@@ -168,13 +168,12 @@ struct KeychainPairingStore: PairingStore {
 
     func load() throws -> PairingRecord? {
         guard let data = try keys.macRecord() else { return nil }
-        return try JSONDecoder().decode(PairingRecord.self, from: data)
+        return try PairingRecord.decoded(from: data)
     }
 
+    /// Kept as `PairingRecord.encoded()` writes it, the form the service extension reads (`PushMacRecord`).
     func save(_ record: PairingRecord) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        try keys.keepMacRecord(try encoder.encode(record))
+        try keys.keepMacRecord(try record.encoded())
     }
 
     func delete() throws {

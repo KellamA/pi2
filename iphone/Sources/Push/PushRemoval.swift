@@ -20,8 +20,12 @@ enum PushRemoval {
         return true
     }
 
-    /// Takes away every notification shown or waiting for these needs.
-    @MainActor static func takeAway(needs: Set<String>, center: UNUserNotificationCenter = .current()) async {
+    /// Takes away every notification shown or waiting for these needs, and forgets what the extension recorded of them
+    /// (`PushNoticeRecords`), so that nothing answers them from a notification any more.
+    @MainActor static func takeAway(
+        needs: Set<String>, center: UNUserNotificationCenter = .current(), records: (any PushNoticeRecords)? = PushNoticeKeychain.shared
+    ) async {
+        records?.forget(needs: needs)
         let shown = await center.deliveredNotifications().map { ($0.request.identifier, $0.request.content.userInfo) }
         let waiting = await center.pendingNotificationRequests().map { ($0.identifier, $0.content.userInfo) }
         center.removeDeliveredNotifications(withIdentifiers: identifiers(of: needs, in: shown))

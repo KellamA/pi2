@@ -5,7 +5,7 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFauxCore } from "@earendil-works/pi-ai/providers/faux";
-import { automaticCompactionReady, SUMMARY_TOKENS, summaryThinking } from "../src/compaction.ts";
+import { automaticCompactionReady, SUMMARY_TOKENS, summaryThinking, taskBeginning } from "../src/compaction.ts";
 import { aProject, EngineClient, standInApp, stop } from "./patience.ts";
 
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
@@ -49,6 +49,27 @@ try {
 	assert.equal(automaticCompactionReady(failed, { head: 1, tokens: 221 }, afterTenMinutes), false);
 	assert.equal(automaticCompactionReady(failed, { head: 1, tokens: 222 }, afterTenMinutes), true);
 	assert.equal(automaticCompactionReady(failed, { head: 2, tokens: 201 }, failed.at), true, "a fresh context is not the failed one");
+
+	// A sub-chat's task goes in the state block by its beginning (#1108). Each brief ends with a marker, so that the
+	// assertions can tell a cut from a whole task.
+	const briefMarker = "LAST-WORDS-OF-THE-BRIEF";
+	const longBrief = `${"The brief says what the sub-chat must do and keep in mind. ".repeat(100).slice(0, 5_000 - briefMarker.length)}${briefMarker}`;
+	assert.equal(Array.from(longBrief).length, 5_000);
+	const briefBeginning = taskBeginning(longBrief);
+	assert.match(briefBeginning, /… \(\d[\d,]* more characters; the sub-chat keeps the whole task\)$/);
+	assert.ok(Array.from(briefBeginning).length <= 600, `the beginning is ${Array.from(briefBeginning).length} characters`);
+	assert.doesNotMatch(briefBeginning, new RegExp(briefMarker));
+	assert.doesNotMatch(briefBeginning.split(" … (")[0], /\s$/, "the beginning ends at a word, not in the space before it");
+	const leftOut = Number(briefBeginning.match(/\(([\d,]+) more characters/)![1].replaceAll(",", ""));
+	assert.equal(leftOut, 5_000 - Array.from(briefBeginning.slice(0, briefBeginning.indexOf(" … ("))).length, "the note counts the characters the line leaves out");
+	assert.equal(taskBeginning("One short brief."), "One short brief.");
+	assert.equal(taskBeginning("x".repeat(400)), "x".repeat(400), "400 characters are given whole");
+	assert.equal(taskBeginning("word ".repeat(100)), `${"word ".repeat(79)}word … (101 more characters; the sub-chat keeps the whole task)`);
+	// The 400th character is the first half of an emoji's surrogate pair: counted by code point, the cut keeps it whole.
+	const withEmoji = `${"a".repeat(399)}😀${"b".repeat(600)}`;
+	assert.equal(taskBeginning(withEmoji), `${"a".repeat(399)}😀 … (600 more characters; the sub-chat keeps the whole task)`);
+	assert.doesNotMatch(taskBeginning(withEmoji).split(" … (")[0], /[\uD800-\uDBFF]$/);
+	console.log("ok  a sub-chat's task is given by its beginning, cut by code point at a word's end");
 
 	const client = await EngineClient.connect(engine, home);
 	await client.until("initial settings and agents", () => client.events.compactionSettings && client.events.agents);
@@ -227,9 +248,14 @@ try {
 	await saveAgent({ id: lead, name: "Compaction Lead", toolsOn: ["compact"] });
 	await answer(id, tool("update_plan", { items: [{ content: "Preserve this in-progress plan", status: "in_progress" }] }));
 	await answer(id, tool("delegate", { agent: worker, title: "Still running", task: `/timeout 600 ${command("subchat")}`, wait: false }));
+	// A brief of thousands of characters, as an orchestrator writes one: the state block gives its beginning (#1108).
+	const longMarker = "LAST-WORDS-OF-THE-LONG-TASK";
+	const longTask = `${`/timeout 600 ${command("longsubchat")} # ${"padding words for the brief. ".repeat(300)}`.slice(0, 5_000 - longMarker.length)}${longMarker}`;
+	assert.equal(Array.from(longTask).length, 5_000);
+	await answer(id, tool("delegate", { agent: worker, title: "Long brief", task: longTask, wait: false }));
 	await answer(id, tool("bash", { command: command("unwatched"), background: true }));
 	await answer(id, tool("bash", { command: command("watched"), background: true, wake: true }));
-	await client.until("all commands at their gates", () => ["subchat", "watched", "unwatched"].every((name) => existsSync(file(`${name}.started`))));
+	await client.until("all commands at their gates", () => ["subchat", "longsubchat", "watched", "unwatched"].every((name) => existsSync(file(`${name}.started`))));
 	armSummary();
 	await submit(id, tool("compact", { note: "Verbatim rule: keep KNOWN-418." }));
 	await client.until("agent summary reaches the model", () => existsSync(`${gate}.started`));
@@ -251,7 +277,7 @@ try {
 	assert.equal(woke.length, 1);
 	assert.ok(marker.id < placed.id && placed.id < woke[0].id);
 	assert.equal((await client.call("submission.get", { id, submissionId: during.submissionId })).submission.status, "done");
-	const context = (await answer(id, "/compaction-context")).text;
+	const context: string = (await answer(id, "/compaction-context")).text;
 	assert.match(context, /Current state recorded by pi²/);
 	assert.match(context, /Open sub-chat \d+ "Still running".*working.*Task:.*subchat/s);
 	assert.match(context, /Background command bg-\d+ is running: .*unwatched.*will not wake you/);
@@ -259,10 +285,28 @@ try {
 	assert.match(context, /Wake awaiting delivery: background command bg-\d+/);
 	assert.match(context, /\[in_progress\] Preserve this in-progress plan/);
 	assert.match(context, /Verbatim rule: keep KNOWN-418/);
+	// What a summary of the parent's conversation pays for each open sub-chat's task (#1108).
+	const stateLine = (title: string) => context.split("\n").find((each) => each.startsWith("- Open sub-chat ") && each.includes(`"${title}"`));
+	const longLine = stateLine("Long brief");
+	assert.ok(longLine !== undefined, "the long sub-chat is in the state block");
+	assert.ok(longLine.length <= 700, `the long sub-chat's line is ${longLine.length} characters`);
+	assert.match(longLine, /… \(\d[\d,]* more characters; the sub-chat keeps the whole task\)"$/);
+	assert.doesNotMatch(longLine, new RegExp(longMarker), "the task's last words are left out");
+	// Read as the model reads it: the task is a JSON string on the line.
+	const longShown: string = JSON.parse(longLine.slice(longLine.indexOf("Task: ") + 6));
+	const longLeftOut = Number(longShown.match(/\(([\d,]+) more characters/)![1].replaceAll(",", ""));
+	const longKept = Array.from(longShown.slice(0, longShown.indexOf(" … ("))).length;
+	assert.ok(longKept <= 400, `the line keeps ${longKept} of the task's characters`);
+	assert.equal(longLeftOut, 5_000 - longKept, "the note counts the characters the line leaves out");
+	const shortLine = stateLine("Still running");
+	assert.ok(shortLine !== undefined, "the short sub-chat is in the state block");
+	assert.ok(shortLine.includes(JSON.stringify(`/timeout 600 ${command("subchat")}`)), "a short task is given whole");
+	assert.doesNotMatch(shortLine, /more characters/);
 	await answer(id, tool("compact", { note: "A later note." }));
 	assert.match((await answer(id, "/compaction-context")).text, /Notes from the agent on what must be kept \(verbatim\):\nVerbatim rule: keep KNOWN-418\.\nA later note\./);
 	release("unwatched");
 	release("subchat");
+	release("longsubchat");
 	console.log("ok  tool boundary, retained live state and notes, and person input then wake delivered once after compaction");
 	passed = true;
 } finally {

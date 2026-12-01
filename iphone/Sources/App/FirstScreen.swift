@@ -130,9 +130,9 @@ private struct EndedNotice: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: ending == .revoked ? "iphone.slash" : "link.badge.plus")
+            Label(ending.title, systemImage: ending == .revoked ? "iphone.slash" : "link.badge.plus")
                 .font(.headline)
-            Text(words)
+            Text(ending.words)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             if !unsent.isEmpty {
@@ -151,19 +151,24 @@ private struct EndedNotice: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.orange.opacity(0.55)))
     }
+}
 
-    private var title: String {
-        switch ending {
+extension PhoneLink.Ending {
+    /// What the first screen says of how the pairing ended.
+    var title: String {
+        switch self {
         case .revoked: "Your Mac unpaired this iPhone"
         case .unpaired: "This iPhone is unpaired"
+        case .unpairedUntold: "Unpaired here, but your Mac wasn't told"
         case .keysGone: "This iPhone's keys are gone"
         }
     }
 
-    private var words: String {
-        switch ending {
+    var words: String {
+        switch self {
         case .revoked: "It was revoked on the Mac, in pi² › Settings › Devices, so everything pi² kept here was deleted. To use it again, pair it again."
         case .unpaired: "Its keys and everything pi² kept here were deleted."
+        case .unpairedUntold: "Its keys and everything pi² kept here were deleted, but neither your Mac nor pi²'s relay could be reached to be told, so your Mac still lists this iPhone and the relay still keeps its place. On your Mac, revoke it in pi² › Settings › Devices."
         case .keysGone: "They are deleted when the passcode is turned off, so this iPhone can no longer reach your Mac. Pair it again."
         }
     }

@@ -12,7 +12,13 @@ Pushing a tag such as `v0.7.0` runs [.github/workflows/release.yml](../.github/w
 | `pi2-<version>.zip` | Copies already installed. Sparkle downloads this to update them. |
 | `appcast.xml` | The update feed: the newest version, its notes from the changelog, and a signature over the zip. The feed itself is signed too. |
 
-Nothing reaches anyone until you publish the draft. Installed copies read the feed at `https://github.com/KellamA/pi2/releases/latest/download/appcast.xml`, which GitHub serves from the newest **published** release, so drafts and pre-releases are never offered as updates.
+The workflow has three jobs, so that each holds only what it needs:
+
+1. **Check the tag and test the engine**: the checks under [Making a release](#making-a-release), and the engine's `npm ci`, type-check and tests. It holds no secret, so no package's install script runs where the keys are.
+2. **Build, sign and notarize the release**, in the `release` environment, with its secrets: `app/build.sh release` (which installs the engine it bundles without install scripts), `app/release.sh`, Gatekeeper's and the stapler's checks, then, with the signing keychain and the notary key already removed, `app/check-release-build.mts` on the zip and the disk image, which starts the packaged app and its engine. Its token can only read. It hands the four files `release.sh` made to the next job as an artifact.
+3. **Draft the GitHub release**: the only job whose token can write, with no secret; it checks out nothing and runs only GitHub's `download-artifact` and `gh`. It makes the draft, then deletes the artifact. Until then, for a few minutes, anyone signed in to GitHub could download the build from the run's page; if the deletion fails, the run says so in a warning and the artifact expires a day after the build.
+
+Nothing reaches installed copies until you publish the draft. Installed copies read the feed at `https://github.com/KellamA/pi2/releases/latest/download/appcast.xml`, which GitHub serves from the newest **published** release, so drafts and pre-releases are never offered as updates.
 
 Builds are for Apple silicon only: the Node copied into the app is the runner's arm64 build.
 
@@ -102,9 +108,9 @@ In the repository's Settings › Environments, make an environment called `relea
 4. When the workflow finishes, open the draft release, download the disk image, and try it.
 5. Publish the draft. Installed copies see the update the next time they check.
 
-The workflow refuses a tag that does not match `app/VERSION`, a commit that is not on `main`, and a version with no changelog section. The build number is the number of commits on `main`, which is what Sparkle compares, so it only goes up as long as releases come from `main`.
+The workflow refuses a tag that does not match `app/VERSION`, a commit that is not on `main`, and a version with no changelog section. The build number is the number of commits on `main`, which is what Sparkle compares, so it only goes up as long as releases come from `main`. These checks and the engine's tests run first, in a job of their own; the `release` environment's approval, if you ask for one, is asked for only once they pass, before anything is built or signed.
 
-If no macOS runner takes the job in time, GitHub cancels it before it starts, and it is run again by itself, as CI's jobs are ([CI](development.md#ci)). Nothing has been built, signed or drafted by then, so running it again is safe.
+If no runner takes a job in time, GitHub cancels it before it starts, and it is run again by itself, as CI's jobs are ([CI](development.md#ci)). Nothing of that job has been built, signed or drafted by then, so running it again is safe. If only the draft fails, **Re-run failed jobs** drafts again from the same build, as long as it is within a day of it; after that the artifact has expired, and **Re-run all jobs** builds it again from the same commit.
 
 ## The iPhone app and TestFlight
 
@@ -112,7 +118,14 @@ pi² for iPhone is given out to the owner alone, through TestFlight's internal t
 
 ### The identifiers, and what each one is
 
-The five App IDs below are the ones the project builds; a build signs for the App ID its bundle identifier names, so they must be registered exactly ([iphone.md](iphone.md#91-given-out-testflights-internal-testing)). The four the app and its extensions need are in `iphone/pi2.xcodeproj`, and each one's capabilities are in the entitlements file beside its sources; `scripts/iphone-release` refuses to archive if any of them has been renamed or has lost its file.
+The five App IDs below are the ones the project builds; a build signs for the App ID its bundle identifier names, so they must be registered exactly ([iphone.md](iphone.md#91-given-out-testflights-internal-testing)). The four the app and its extensions need are in `iphone/pi2.xcodeproj`, and each one's capabilities are in the entitlements file beside its sources; `scripts/iphone-release` refuses to archive if any of them has been renamed or has lost its file. It asks Xcode what the Release configuration it archives would sign each target with (`xcodebuild -showBuildSettings`, with the archive's own scheme, version, build and team), and refuses unless, for each of the four (#1090):
+
+- it is built for its App ID, with its own entitlements file and `Info.plist`, read from this checkout's `iphone/` (the project's folder, `SRCROOT` and `SOURCE_ROOT` all that folder, and neither file reached through a link), so that the files signed are the ones the script's checks of their contents read;
+- it is signed by the team's automatic signing alone: no profile named, no other identity, no other signing flags;
+- nothing else changes what is signed: no entitlements given in a setting (`CODE_SIGN_ENTITLEMENTS_CONTENTS`), Xcode's base entitlements not left out, the entitlements in the signature, no debugger's entitlement kept, no build step allowed to change the entitlements file, no `AppIdentifierPrefix` or `TeamIdentifierPrefix` of the project's own, and `Info.plist` not run through the preprocessor;
+- it is for App Attest's production environment, and compiled without `DEBUG`.
+
+It refuses too a project with any target besides those four and the unit tests, or a scheme that archives anything but the app. The Debug configuration is never what is checked: it is not what is uploaded. What it reads is Xcode's own resolution of the settings, not a signed archive, and that read leaves out a setting made for one architecture only (`[arch=arm64]`); such a setting, like every other in the project, is in `iphone/pi2.xcodeproj/`, which waits for the owner's review. `scripts/test-iphone-release` checks all this with a stand-in for Xcode; `scripts/test-iphone-release --real-xcode` checks the same cases against this Mac's own Xcode, which reads settings and signs nothing, and is worth running after an Xcode update. The project's folder, `iphone/pi2.xcodeproj/`, is an owner's path.
 
 | App ID | What it is | Capabilities to turn on | Given by |
 |---|---|---|---|
@@ -148,7 +161,7 @@ The phone's icon is no asset to draw again by hand: when the Mac app's artwork c
    ```
 
    A password manager that sets them for one command is better than exporting them into a shell's history: nothing in the repository, in a workflow or in a shell history should hold them.
-2. **Look before you upload.** `scripts/iphone-release --dry-run` checks the project, the entitlements, the identifiers, the key file and the credentials, says what it would archive and upload, and stops before signing and uploading anything. It archives nothing, and it cannot upload.
+2. **Look before you upload.** `scripts/iphone-release --dry-run` checks the project, the entitlements, the identifiers and what the Release configuration signs with (read from Xcode, which signs nothing to answer), the key file and the credentials, says what it would archive and upload, and stops before signing and uploading anything. It archives nothing, and it cannot upload.
 3. **Upload.** From `main` in the main checkout, with the working tree committed (it refuses a dirty checkout, since a build nobody can trace is no use in TestFlight; `--allow-dirty` overrides it for a try of your own):
 
    ```bash

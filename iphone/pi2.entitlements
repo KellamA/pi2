@@ -19,8 +19,10 @@
           group listed is where an item written with no group goes; but no item relies on that, since `SystemKeychain`
           names the group of every item it writes and reads, and writes nothing if it cannot.
        2. `$(AppIdentifierPrefix)group.dev.pi2.ios`, the group the notification service extension shares, for the
-          record key and what the phone keeps of the Mac alone (`KeyItem.shared`), so that a push which arrives while
-          the phone is locked can be opened. The extension's entitlements name this one and not the first.
+          record key and what the phone keeps of the Mac (`KeyItem.shared`), so that a push which arrives while the
+          phone is locked can be opened, and for the notice records the extension keeps of the notifications it
+          verified (`PushNoticeKeychain`, #1084), the proof a button may answer, which only the app and the extension
+          can write here; nothing else. The extension's entitlements name this one and not the first.
        `PI2KeychainOwnGroup` and `PI2KeychainAccessGroup` in Info.plist are these two as the app names them at
        runtime, since only the build knows the team's prefix. scripts/iphone-release checks the order, and that the
        extension's file names the shared group alone. -->

@@ -19,6 +19,8 @@ struct PairingTests {
         routes.homeFinder = nil
         routes.dialWithin = .seconds(10)
         routes.relayWithin = .seconds(3)
+        // Unpairing waits this long for a relay that is not there (#1087).
+        routes.leaveWithin = .seconds(2)
         return routes
     }
 
@@ -204,9 +206,14 @@ struct PairingTests {
 
     // MARK: - The flow the screens draw
 
-    static func needs(_ keys: MemoryKeyStore, _ store: MemoryPairingStore, unpaired: @escaping @MainActor @Sendable () async -> Void = {}) -> PairingFlow.Needs {
-        var needs = PairingFlow.Needs(keyStore: keys, attester: NoAttester(), store: store, phone: .test, routes: routes())
-        needs.unpair = unpaired
+    static func needs(
+        _ keys: MemoryKeyStore, _ store: MemoryPairingStore, store reading: (any PairingStore)? = nil, unpaired: @escaping @MainActor @Sendable () async -> Void = {}
+    ) -> PairingFlow.Needs {
+        var needs = PairingFlow.Needs(keyStore: keys, attester: NoAttester(), store: reading ?? store, phone: .test, routes: routes())
+        needs.unpair = {
+            await unpaired()
+            return true
+        }
         return needs
     }
 
@@ -267,6 +274,29 @@ struct PairingTests {
         #expect(try store.load()?.pairing == second.pairing.text)
     }
 
+    @Test func aPairingThatDoesNotReadIsAskedAboutBeforeItIsReplaced() async throws {
+        // A record kept but unreadable (before the first unlock, or damaged) is a pairing all the same: the person is
+        // asked, and nothing is made or deleted until they say yes.
+        let keys = MemoryKeyStore(), kept = MemoryPairingStore()
+        let first = TestMac()
+        defer { first.stop() }
+        _ = try await Self.pair(first, keys: keys, store: kept)
+        let store = UnreadablePairingStore(kept)
+        let second = TestMac()
+        defer { second.stop() }
+        let unpaired = UnpairCount()
+        let flow = PairingFlow(needs: Self.needs(keys, kept, store: store, unpaired: { unpaired.count += 1 }))
+        flow.scanned(try second.payload(relay: Self.noRelay, addresses: []).text)
+        #expect(flow.step == .replace(current: nil, new: second.name), "\(flow.step)")
+        #expect(unpaired.count == 0 && keys.deviceKeysMade.withLock { $0 } == 1, "no new device key, nothing unpaired")
+        #expect(try keys.keys() != nil && (try kept.load()) != nil, "nothing deleted")
+        #expect(PairingReplaceScreen.words(current: nil).contains("revoke this iPhone"))
+
+        // Keep: nothing changes.
+        flow.scanAgain()
+        #expect(try keys.keys() != nil && (try kept.load()) != nil)
+    }
+
     @Test func keepingThePairingChangesNothing() async throws {
         let keys = MemoryKeyStore(), store = MemoryPairingStore()
         let first = TestMac()
@@ -294,6 +324,19 @@ struct PairingTests {
 @MainActor
 final class UnpairCount {
     var count = 0
+}
+
+/// A pairing store whose record is there but does not read, as the Keychain's before the first unlock.
+final class UnreadablePairingStore: PairingStore, Sendable {
+    let store: MemoryPairingStore
+
+    init(_ store: MemoryPairingStore) {
+        self.store = store
+    }
+
+    func load() throws -> PairingRecord? { throw RemoteKitError("pairing record", "does not read") }
+    func save(_ record: PairingRecord) throws { try store.save(record) }
+    func delete() throws { try store.delete() }
 }
 
 /// A relay that answers a join's hello with a challenge and nothing more, for the attestation to be asked for.
