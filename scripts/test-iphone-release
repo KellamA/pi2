@@ -217,6 +217,28 @@ expect_err "declares non-exempt encryption but names no ITSEncryptionExportCompl
 
 reset_repo
 given true
+plutil -insert ITSEncryptionExportComplianceCode -string "   " "$T/repo/iphone/Info.plist"
+run "non-exempt encryption with a compliance code of spaces" --dry-run
+expect_status 1
+expect_err "declares non-exempt encryption but names no ITSEncryptionExportComplianceCode"
+
+# The answer itself has to be a boolean: a string or a number is not one App Store Connect reads as yes or no, so it
+# would upload with an answer nobody declared.
+reset_repo
+plutil -replace ITSAppUsesNonExemptEncryption -string YES "$T/repo/iphone/Info.plist"
+run "the encryption answer as the string YES" --dry-run
+expect_status 1
+expect_err "ITSAppUsesNonExemptEncryption is string, not a boolean"
+expect_err "docs/releasing.md"
+
+reset_repo
+plutil -replace ITSAppUsesNonExemptEncryption -integer 1 "$T/repo/iphone/Info.plist"
+run "the encryption answer as the number 1" --dry-run
+expect_status 1
+expect_err "ITSAppUsesNonExemptEncryption is integer, not a boolean"
+
+reset_repo
+given true
 plutil -insert ITSEncryptionExportComplianceCode -string ABC123 "$T/repo/iphone/Info.plist"
 run "non-exempt encryption with its compliance code" --dry-run
 expect_status 0

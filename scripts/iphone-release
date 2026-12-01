@@ -128,14 +128,20 @@ done
 # So that TestFlight and App Store Connect do not ask the export-compliance question of every build (9.1, 9.5 item 6).
 plutil -extract ITSAppUsesNonExemptEncryption raw "$plist" >/dev/null 2>&1 ||
 	die "$plist has no ITSAppUsesNonExemptEncryption, so every build would be asked about encryption"
+# The answer has to be a boolean: a string such as YES or a number is not one App Store Connect reads as either, and the
+# build would upload with an answer nobody declared.
+declared=$(plutil -type ITSAppUsesNonExemptEncryption "$plist" 2>/dev/null || true)
+[[ $declared == bool ]] ||
+	die "$plist's ITSAppUsesNonExemptEncryption is $declared, not a boolean, so it is not an answer App Store Connect reads (docs/releasing.md, \"The iPhone app and TestFlight\")"
 # A build that declares non-exempt encryption must name the code App Store Connect gives once the app's encryption
 # documentation has been uploaded and reviewed, or App Store Connect refuses the upload after the archive is signed:
 # "Invalid Export Compliance Code. The export compliance key value [] in the app's Info.plist doesn't match the key value
-# of the app's export compliance documentation" (#1106). The two ways out are a code, and the declaration that the
-# encryption is exempt (docs/releasing.md, "The iPhone app and TestFlight").
+# of the app's export compliance documentation" (#1106). A code that is blank or not a string names nothing either. The
+# two ways out are a code, and the declaration that the encryption is exempt (docs/releasing.md, "The iPhone app and
+# TestFlight").
 if [[ $(plutil -extract ITSAppUsesNonExemptEncryption raw "$plist" 2>/dev/null) == true ]]; then
 	code=$(plutil -extract ITSEncryptionExportComplianceCode raw "$plist" 2>/dev/null || true)
-	[[ -n $code ]] ||
+	[[ $(plutil -type ITSEncryptionExportComplianceCode "$plist" 2>/dev/null) == string && -n ${code//[[:space:]]/} ]] ||
 		die "$plist declares non-exempt encryption but names no ITSEncryptionExportComplianceCode, and App Store Connect refuses such an upload (Invalid Export Compliance Code). Upload the app's encryption documentation in App Store Connect (App Information › App Encryption Documentation) and set ITSEncryptionExportComplianceCode to the code it gives, or set ITSAppUsesNonExemptEncryption to false if the encryption is exempt (docs/releasing.md, \"The iPhone app and TestFlight\")."
 fi
 # The Keychain groups (3.2, #1086). The app's own group, which only the app is in, and the group it shares with the
