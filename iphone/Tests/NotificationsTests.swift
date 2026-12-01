@@ -525,9 +525,20 @@ struct NotificationsTests {
         #expect(answers(transport).count == 1)
     }
 
-    /// One record answers once, taken at the moment of answering: two runs of the same notification at once send one
-    /// answer, and a record forgotten while the run waited for Face ID (its notification taken away) sends none.
+    /// One record answers once, taken at the moment of answering: a record forgotten while the run waited for Face ID
+    /// (its notification taken away) sends nothing, which shows the run answers only on its own take; the take is true
+    /// for one caller only, however many try at once; and two runs of the same notification send one answer.
     @Test func aRecordIsTakenOnceAtTheMomentOfAnswering() async throws {
+        let token = try #require(response(.deny).notice)
+        let takes = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<50 { group.addTask { [records] in records.take(token) } }
+            var count = 0
+            for await took in group where took { count += 1 }
+            return count
+        }
+        #expect(takes == 1, "\(takes) callers took one record")
+        #expect(!records.take(token))
+
         let transport = CardTransport(
             needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])],
             inbox: [["id": "n1", "kind": "approval", "conversationId": 9, "callId": "c1", "tool": "bash",
