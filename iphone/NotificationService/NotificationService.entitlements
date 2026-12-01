@@ -8,9 +8,11 @@
 
      - com.apple.security.application-groups: the group it reads what the app left for a push to open or take away
        (`PushInbox`, `PushSeen`), as the app and its other extensions do.
-     - keychain-access-groups: the group the record key is in, so that a push which comes while the phone is locked is
-       opened and shown (3.2). It is the app's group, not the app's own: `PushKeychain` names the same one, and no other
-       item of the phone's is in it. -->
+     - keychain-access-groups: the group the record key and what the phone keeps of the Mac are in, so that a push
+       which comes while the phone is locked is opened and shown (3.2). It is the group the app shares, and only that:
+       never the app's own group, `$(AppIdentifierPrefix)dev.pi2.ios`, where the app keeps its other keys, each named
+       with that group (#1086). `PushKeychain` names the shared one, and no other item of the phone's is in it.
+       scripts/iphone-release refuses a build whose file here names any other group. -->
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
