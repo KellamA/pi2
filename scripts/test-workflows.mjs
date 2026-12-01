@@ -108,6 +108,30 @@ test('release.yml: the run gives its token nothing, and each job says what its o
 	for (const [name, j] of release) assert.ok(j.permissions, `${name} names no permissions of its own`);
 });
 
+test('release.yml: only the job that drafts can write, and it holds no key and runs nothing of the repository', () => {
+	const writers = [...release].filter(([, j]) => Object.values(j.permissions ?? {}).includes('write')).map(([name]) => name);
+	const drafts = [...release].filter(([, j]) => /gh release create/.test(j.code)).map(([name]) => name);
+	assert.deepEqual(writers, drafts, 'the jobs whose token can write are not just the one that drafts');
+	assert.equal(drafts.length, 1);
+	const draft = release.get(drafts[0]);
+	assert.equal(draft.permissions.contents, 'write');
+	assert.deepEqual(Object.keys(draft.permissions).sort(), ['actions', 'contents'], 'the drafting job asks for more than it needs');
+	assert.equal(draft.environment, null);
+	assert.equal(draft.secrets, false);
+	// Nothing of the repository is checked out, so nothing a commit holds runs with that token.
+	assert.doesNotMatch(draft.code, /actions\/checkout@|\.\/|\bnode\b|\bnpm\b|\bbash\b|\.sh\b/);
+	for (const name of holdsKeys) {
+		assert.deepEqual(Object.values(release.get(name).permissions ?? {}).filter(access => access !== 'read'), [], name);
+	}
+	// It drafts what the build made and checked: it waits for that job, and is handed exactly the files it uploads.
+	const build = [...release].filter(([, j]) => /check-release-build\.mts/.test(j.code)).map(([name]) => name);
+	assert.equal(build.length, 1);
+	assert.ok(before(release, drafts[0]).has(build[0]), `${drafts[0]} does not wait for ${build[0]}`);
+	const handed = /uses:\s*actions\/upload-artifact@[\s\S]*?path:\s*\|\n((?:\s+app\/build\/release\/\S+\n)+)/.exec(release.get(build[0]).code)?.[1];
+	assert.ok(handed, `${build[0]} hands nothing on`);
+	assert.deepEqual(handed.trim().split(/\s+/).map(path => path.replace('app/build/release/', '')).sort(), ['appcast.xml', 'notes.md', 'pi2-*.dmg', 'pi2-*.zip']);
+});
+
 test('release.yml: no checkout leaves the token in .git/config', () => {
 	for (const [name, j] of release) {
 		for (const step of j.text.split(/\n(?= {6}- )/)) {

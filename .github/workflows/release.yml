@@ -1,8 +1,12 @@
 name: Release
 
 # Pushing a tag such as v0.7.0 builds pi², signs and notarizes it, and makes a draft GitHub release with the disk
-# image, the update archive and the update feed. Nothing reaches anyone until the draft is published by hand: installed
-# copies look for updates in the newest published release. See docs/releasing.md.
+# image, the update archive and the update feed. Nothing reaches installed copies until the draft is published by hand:
+# they look for updates in the newest published release. See docs/releasing.md.
+#
+# Three jobs, each holding only what it needs (#1092): the engine's tests, with its packages' install scripts and no
+# secret; the build, signing and notarizing, with the release environment's keys and a token that can only read; and the
+# draft, with a token that can write and no key.
 
 on:
   push:
@@ -60,20 +64,23 @@ jobs:
           npm test
 
   release:
-    name: Build, sign, notarize and draft the release
+    name: Build, sign and notarize the release
     needs: test
     runs-on: macos-26
     timeout-minutes: 60
     # Secrets live in this environment, so they can be limited to tags and need an approval if you want one.
     environment: release
+    # Read only: the draft is made by the next job, which holds no key, so the job that holds the keys cannot write to
+    # the repository or its releases.
     permissions:
-      contents: write # the draft release, made by the last step
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the build number is the number of commits
-          # Nothing later fetches or pushes with git: `gh release create` below is given the token in its own step.
-          persist-credentials: false
+          persist-credentials: false # nothing later fetches or pushes with git
 
       # The official Node build, which only uses macOS's own libraries, so it can be copied into the app. No `npm ci`
       # here: build.sh installs the engine inside the app with no install scripts (--ignore-scripts), and applies the
@@ -140,17 +147,61 @@ jobs:
           node app/check-release-build.mts "app/build/release/pi2-$version.zip" --version "$version" --build-number "$build" --commit "$GITHUB_SHA" --open-app
           node app/check-release-build.mts "app/build/release/pi2-$version.dmg" --version "$version" --build-number "$build" --commit "$GITHUB_SHA"
 
-      - name: Draft the GitHub release
-        working-directory: app/build/release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-            --title "pi² ${GITHUB_REF_NAME#v}" --notes-file notes.md \
-            pi2-*.dmg pi2-*.zip appcast.xml
-
       - name: Remove the signing keychain
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/notary.p8"
+
+      # The files the draft is made of, handed to the next job as they are (no compression on top of the disk image's
+      # and the zip's own). Anyone signed in to GitHub can download a public repository's artifacts from the run's page,
+      # so the next job deletes this one as soon as the draft holds the files, and it expires after a day if that fails.
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            app/build/release/pi2-*.dmg
+            app/build/release/pi2-*.zip
+            app/build/release/appcast.xml
+            app/build/release/notes.md
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # The one job whose token can write: it makes the draft release, and runs nothing of the repository's, only GitHub's
+  # download-artifact and gh. It has no environment and no secret.
+  draft:
+    name: Draft the GitHub release
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the draft release and its files
+      actions: write # deleting the artifact once the draft holds its files
+    steps:
+      # Into a folder of its own: the four files at its top, as release.sh left them in app/build/release. The action
+      # fails if what it downloads does not match the digest GitHub recorded at the upload.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Draft the GitHub release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }} # no checkout here, so gh is told the repository
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "pi² ${GITHUB_REF_NAME#v}" --notes-file notes.md \
+            pi2-*.dmg pi2-*.zip appcast.xml
+
+      # Not a failure of the release if it does not go: the draft is made, and the artifact expires after a day.
+      - name: Delete the artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.release.outputs.artifact }}
+        run: |
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" >/dev/null ||
+            echo "::warning::The draft is made, but its files' artifact was not deleted: it stays on the run's page until it expires, a day after the build."
