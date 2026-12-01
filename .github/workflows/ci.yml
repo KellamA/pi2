@@ -510,6 +510,13 @@ jobs:
       - name: Clean the owner's runner
         if: runner.environment == 'self-hosted'
         run: scripts/ci-runner-clean start
+      # scripts/test-iphone-release checks scripts/iphone-release in a stand-in checkout, with a stand-in xcodebuild
+      # first on the PATH: nothing is built, signed or uploaded, and no Apple account, team, key or profile is needed
+      # (#1079). Here and not on Linux, which Scripts (tests) runs on: it makes its cases by editing Info.plist and the
+      # entitlements with plutil's -extract, -replace and -json, and the script reads the key's mode with stat -f, both
+      # of which only macOS has. Before the simulator so that it fails in seconds rather than after the build.
+      - name: Check scripts/iphone-release (stand-in xcodebuild)
+        run: scripts/test-iphone-release
       - name: Xcode and its iOS simulators
         run: |
           xcodebuild -version
