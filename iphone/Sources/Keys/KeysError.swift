@@ -30,6 +30,9 @@ enum KeysError: Error, Equatable, LocalizedError {
     case appAttest(Int)
     /// A Keychain call answered `status` while doing `what`.
     case keychain(OSStatus, String)
+    /// This build does not know the Keychain groups its items go in (`KeychainGroups`), so it keeps no key there rather
+    /// than let iOS choose the group (docs/iphone.md 3.2, #1086).
+    case noKeychainGroup
     /// The Secure Enclave or CryptoKit refused, while doing `what`.
     case crypto(String)
 
@@ -48,6 +51,7 @@ enum KeysError: Error, Equatable, LocalizedError {
         case .appAttestUnavailable: "This iPhone cannot prove it runs a genuine pi² (App Attest is not available)."
         case .appAttest(let code): "App Attest failed (DCError \(code)). Try again in a while."
         case .keychain(let status, let what): "Could not \(what): the Keychain answered \(status)."
+        case .noKeychainGroup: "This build of pi² cannot keep its keys: it does not know its Keychain groups. Install pi² again from TestFlight."
         case .crypto(let what): "Could not \(what) with this iPhone's keys."
         }
     }
