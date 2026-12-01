@@ -75,6 +75,10 @@ export const mayAnswerRequests: Record<string, Handler> = {
 export function serveHandlers(parts: { log: Log; handlers: Record<string, Handler> }): void {
 	if (served !== undefined) throw new Error("The engine's requests are served already");
 	const { handlers } = parts;
+	// A table with no prototype (#1131), as main.ts makes it: a prototype could be handed the table by every assignment
+	// that fills it, and a `__proto__` key filled in makes an entry no list places rather than a prototype. Freezing it
+	// below, with nothing run between, fixes its prototype for good.
+	if (Object.getPrototypeOf(handlers) !== null) throw new Error("The engine's table of requests has a prototype; it must be made with `__proto__: null`");
 	checkDeviceLists(Object.keys(handlers), Object.keys(helperRequests));
 	checkRequestClasses(Object.keys(handlers));
 	Object.freeze(handlers);

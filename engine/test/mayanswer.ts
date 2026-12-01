@@ -5,9 +5,10 @@
 //   other file can mark a connection as the test copy's;
 // - from the text of main.ts and the parts' files, the ways listed there of reaching main.ts's table of requests other
 //   than to fill it and hand it to `serveHandlers` (#1117); what that reading does not find is said there too;
-// - without an engine: no request is handed to a handler before the table was checked, a table with a request in no
-//   list is never served, a device's session is never the app's, and the test copy's key, as a copy laid out as
-//   scripts/test-copy lays one out has it, one an engine;
+// - without an engine: no request is handed to a handler before the table was checked, a table with a prototype or a
+//   request in no list is never served, a `__proto__` key filled into a table with none is an entry of it, a device's
+//   session is never the app's, and the test copy's key, as a copy laid out as scripts/test-copy lays one out has it,
+//   one an engine;
 // - with a real engine that knows no app, so that no connection is the app's: every request of answers.ts's two lists
 //   of the person's (`PERSON_REQUESTS`), sent with parameters that make it the person's, is refused with `personOnly`'s
 //   words before any handler runs. The sweep reads the lists themselves, so a request added to them later is swept
@@ -15,7 +16,8 @@
 //   check that is taken for those; one taken only on a parameter of its own passes it, and the reading above finds
 //   only what it lists.
 //   That every request the engine registers is in exactly one class, so that none can be left out, is checked as the
-//   engine starts (`serveHandlers`), and the last part shows an engine with one left out does not listen.
+//   engine starts (`serveHandlers`), and the last parts show an engine with one left out does not listen, nor one
+//   with a `__proto__` key filled into its table, which has no prototype for the key to set (#1131).
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -73,7 +75,13 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 // sweep sends it. A route in main.ts taken only on a parameter of its own passes the sweep, so this part reads main.ts,
 // once its types are stripped as Node strips them, and finds:
 //
-// - in main.ts: the table (`handlers`) named other than to be declared, filled (`handlers[name] = …`, a statement
+// - in main.ts: the table not made with no prototype, `const handlers = { __proto__: null, …` (#1131: a prototype of
+//   another file's choosing would be handed the table by each assignment that fills it, and a key spelt
+//   `"__pro" + "to__"`, which no reading finds, filled in by a part would set it; with none, that key is an entry of the
+//   table, which no list places, and serveHandlers refuses a table with a prototype and freezes it, which fixes its
+//   prototype for good); `__proto__` anywhere else, as a name, a property or in a string; `setPrototypeOf`,
+//   `defineProperty`, `defineProperties`, `__defineGetter__`, `__defineSetter__` and `super`; the table (`handlers`)
+//   named other than to be declared, filled (`handlers[name] = …`, a statement
 //   `Object.assign(handlers, …);`) and handed to `serveHandlers`, all before that call; a part of it another file
 //   exports (`deviceRequests` and the like) not imported once under its own name, or named other than where it goes
 //   into the table; a feature's `handlers` read outside the one loop that adds them; an import of a part under another
@@ -284,6 +292,12 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 	const declaration = references("handlers").find((k) => named(k - 1, "const") && at(k + 1).text === "=" && at(k + 2).text === "{");
 	const literalEnd = declaration === undefined ? -1 : closer(declaration + 2);
 	if (declaration === undefined) say(0, "no `const handlers = {` to hold the table");
+	// With no prototype (#1131): `__proto__: null` first in its literal, the one `__proto__` of this file. A prototype
+	// would be handed the table by each assignment that fills it, as a key `"__pro" + "to__"` could set it; with none, that
+	// key is an entry, which no list places.
+	const first = declaration === undefined ? -1 : declaration + 3;
+	const noPrototype = at(first).text === "__proto__" && at(first + 1).text === ":" && named(first + 2, "null") && at(first + 3).text === "," ? first : -1;
+	if (declaration !== undefined && noPrototype === -1) say(declaration, "the table of requests is not made with no prototype, `const handlers = { __proto__: null, …`");
 	const parts = new Map<string, number>();
 	for (const k of references("handlers")) {
 		let use: string | undefined;
@@ -356,6 +370,12 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 		// and remote.ts call a handler unbound, #1131, but a caller that did not would), and a getter or setter of the
 		// literal runs as atTheDoor reads it.
 		if (named(k, "this")) say(k, "this, which is the table inside a handler or a getter of it");
+		// Its prototype, or an accessor of it, set another way (#1131): `__proto__` but the table's own `__proto__: null`,
+		// as a name, a property or in a string, and what sets a prototype or defines a property, whatever it is given.
+		const word = token.kind === "string" || token.kind === "template" ? unescaped(token.text) : token.kind === "name" ? token.text : "";
+		if (word === "__proto__" && k !== noPrototype) say(k, "__proto__ other than the table's own `__proto__: null`, which could give it a prototype");
+		if (["setPrototypeOf", "defineProperty", "defineProperties", "__defineGetter__", "__defineSetter__"].includes(word)) say(k, `${word}, which could give the table a prototype or an accessor`);
+		if (named(k, "super") && !isProperty(k)) say(k, "super, which reaches a prototype's methods with this");
 		if ((named(k, "get") || named(k, "set")) && !isProperty(k) && (["name", "string", "number"].includes(at(k + 1).kind) || at(k + 1).text === "[")) say(k, `a ${token.text}ter, which runs with the table as this`);
 		if ((token.kind === "string" || token.kind === "template") && (unescaped(token.text) === "handlers" || parts.has(unescaped(token.text)))) say(k, `"${unescaped(token.text)}" as a string, which names the table or a part of it`);
 	}
@@ -550,6 +570,15 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 		["Reflect.setPrototypeOf in a part's file", inAgents("Reflect.setPrototypeOf(agentRequests, null);"), /setPrototypeOf in the file of agentRequests/],
 		["Object.defineProperty in a part's file", inAgents('Object.defineProperty(agentRequests, "x", { get: () => 1 });'), /defineProperty in the file of agentRequests/],
 		["Object.defineProperties in a part's file", inAgents("Object.defineProperties(agentRequests, {});"), /defineProperties in the file of agentRequests/],
+		// The fifth read's (#1131): a prototype of another file's choosing for the table, which each assignment filling it
+		// then hands the table. Spelt `"__pro" + "to__"` in a part or in main.ts, it is closed by the table having no
+		// prototype (the engine below); spelt as itself, or set another way, it is found here.
+		["the table's prototype set in its literal", inMain((source) => source.replace("\t__proto__: null as never,", "\t__proto__: trap as never,")), /the table of requests is not made with no prototype[\s\S]*__proto__ other than the table's own/],
+		["the table made with a prototype", inMain((source) => source.replace("\t__proto__: null as never,\n", "")), /the table of requests is not made with no prototype/],
+		["__proto__ filled into the table", inMain((source) => source.replace(served, `Object.assign(handlers, { "__proto__": trap });\n${served}`)), /__proto__ other than the table's own/],
+		["Object.setPrototypeOf in main.ts", inMain((source) => source.replace(served, `Object.setPrototypeOf(handlers, trap);\n${served}`)), /setPrototypeOf, which could give the table a prototype/],
+		["Object.defineProperty in main.ts", inMain((source) => source.replace(served, `Object.defineProperty(handlers, "x", { get: () => 1 });\n${served}`)), /defineProperty, which could give the table a prototype or an accessor/],
+		["super in main.ts", beforeDispatch("void { m() { return super.toString(); } };"), /super, which reaches a prototype's methods/],
 		["__defineGetter__ in a part's file", inAgents('export const agentHelper = {}; agentHelper.__defineGetter__("x", () => 1);'), /__defineGetter__ in the file of agentRequests/],
 	];
 	for (const [what, said, expected] of more) assert.match(said, expected, `${what} is found: ${said}`);
@@ -609,13 +638,24 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 	// The fixture's way to a request (#1117) meets the same refusals, and a device's session none of it.
 	await assert.rejects(requestAs(client, "inbox.decide", { id: "x", decision: "once" }), (error: Error) => error.message === NOT_SERVED);
 	await assert.rejects(requestAs(standIn({ id: "device-1", session: "session-1" }).client, "engine.info", {}), /A paired device's session makes no request/);
-	// A table holding a request in no list: refused, and so never served.
+	// A table with a prototype (#1131): refused before anything else is asked of it, since a prototype could be handed
+	// the table by each assignment that fills it. In one with none, as main.ts makes it, a `__proto__` key however it is
+	// spelt is filled in as an entry, which no list places, and the prototype stays none.
 	let handled = false;
-	assert.throws(() => serveHandlers({ log: () => {}, handlers: { "mayanswer.unplaced": async () => (handled = true) } }), /mayanswer\.unplaced belongs to 0 device lists/);
+	assert.throws(() => serveHandlers({ log: () => {}, handlers: { "engine.info": async () => (handled = true) } }), /^Error: The engine's table of requests has a prototype/);
+	const trap = new Proxy({}, { set: () => assert.fail("a prototype was handed the table") });
+	const table: Parameters<typeof serveHandlers>[0]["handlers"] = { __proto__: null as never, "mayanswer.unplaced": async () => (handled = true) };
+	Object.assign(table, { ["__pro" + "to__"]: trap });
+	table["mayanswer.later"] = async () => (handled = true);
+	assert.equal(Object.getPrototypeOf(table), null, "a __proto__ key filled in sets no prototype");
+	assert.ok(Object.hasOwn(table, "__proto__"), "it is an entry");
+	assert.throws(() => serveHandlers({ log: () => {}, handlers: table }), /__proto__ belongs to 0 device lists/);
+	// A table holding a request in no list: refused, and so never served.
+	assert.throws(() => serveHandlers({ log: () => {}, handlers: { __proto__: null as never, "mayanswer.unplaced": async () => (handled = true) } }), /mayanswer\.unplaced belongs to 0 device lists/);
 	takeRequest(client, { id: 3, method: "mayanswer.unplaced" });
 	assert.deepEqual(sent.at(-1), { id: 3, error: NOT_SERVED });
 	assert.equal(handled, false);
-	step("no request reaches a handler before the table is checked, and a table with a request in no list is never served");
+	step("no request reaches a handler before the table is checked, a table with a prototype or a request in no list is never served, and a __proto__ key filled into one with none is an entry");
 }
 
 const DEVICE = { id: "device-1", session: "session-1" };
@@ -764,4 +804,23 @@ const ONLY_IN_TEST_COPIES = ["test-copy.fillProject"];
 	assert.match(errors, /mayanswer\.unplaced belongs to 0 device lists \(expected one\)/);
 	assert.ok(!existsSync(join(home, "engine.sock")), "and never listened");
 	step("an engine with a request in no list stops before it opens its socket");
+}
+
+// ---- A `__proto__` key filled into main.ts's table is an entry of it, not its prototype (#1131): the second security read
+// of #1138 filled one in from a part by `Object.assign`, spelt `"__pro" + "to__"`, with a Proxy from another file that
+// was then handed the table by every assignment after it. The engine's own `handlers[name] = …` for a test's request
+// fills it as `Object.assign` does: with the table made with no prototype, the key is a request in no list, and the
+// engine stops before it listens; made the old way, the key would set its prototype.
+
+{
+	const home = mkdtempSync(join(work, "proto-"));
+	let errors = "";
+	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-mayanswer-${process.pid}`, PI2_UNPLACED_HANDLER: "__proto__" }, stdio: ["ignore", "ignore", "pipe"] });
+	engines.push(engine);
+	engine.stderr!.setEncoding("utf8").on("data", (text: string) => (errors += text));
+	const code = await new Promise<number | null>((resolve) => engine.once("exit", resolve));
+	assert.notEqual(code, 0, "the engine did not start");
+	assert.match(errors, /__proto__ belongs to 0 device lists \(expected one\)/, "the key is an entry of the table, not its prototype");
+	assert.ok(!existsSync(join(home, "engine.sock")), "and never listened");
+	step("a __proto__ key filled into the engine's table is an entry of it, placed in no list, and the engine stops before it listens: the table has no prototype to set");
 }
