@@ -36,7 +36,7 @@ reset_devices() {
 # launch (which writes down the SIMCTL_CHILD_ variables it would pass on), spawn, ui and io. $T/fail-create makes create
 # fail, and $T/boot-hangs makes bootstatus never end. `spawn launchctl list` names SpringBoard with the pid each line of
 # $T/springboard gives in turn, the last one for good (100 with no file): a crash is a pid that changes; and takes the
-# seconds $T/spawn-seconds says on the clock, none without it.
+# seconds $T/spawn-seconds says on the clock, none without it; $T/spawn-hangs makes it never end.
 #
 # The clock: `date +%s` says the seconds in $T/clock, which only `sleep` and a slow spawn move on, so that every wait the
 # script bounds by the clock is checked in no time at all.
@@ -78,6 +78,7 @@ install | uninstall | ui) ;;
 # notifyutil -g answers with the state set last, as the simulator's own does.
 spawn)
 	if [[ $3 == launchctl ]]; then
+		[[ ! -f $(dirname "$LOG")/spawn-hangs ]] || { echo $$ >"$(dirname "$LOG")/spawn-pid"; exec /bin/sleep 600; }
 		slow=$(dirname "$LOG")/spawn-seconds
 		clock=$(dirname "$LOG")/clock
 		[[ ! -f $slow ]] || { echo $(($(cat "$clock") + $(cat "$slow"))) >"$clock.new" && mv "$clock.new" "$clock"; }
@@ -322,6 +323,19 @@ expect_no_log "launchctl"
 rm -f "$T/boot-hangs" "$T/boot-pid" "$T/sleep-seconds"
 run "test a release build" test pi2-1 --release
 expect_refused "test runs the Debug build's tests"
+# A look at SpringBoard that never answers: stopped at the settle's two minutes on the clock, by its pid, and the run
+# goes on and says so (#1139). Each turn of the wait for it counts ten seconds here.
+touch "$T/spawn-hangs"
+echo 10 >"$T/sleep-seconds"
+run "test when a look at SpringBoard never answers" test pi2-1
+expect_status 0
+expect_err "SpringBoard did not last 20s"
+[[ $(grep -c 'launchctl list' "$LOG") == 1 ]] || fail "SpringBoard was asked $(grep -c 'launchctl list' "$LOG") times, not once"
+expect_log "nice -n 15 xcodebuild test"
+! kill -0 "$(cat "$T/spawn-pid")" 2>/dev/null || fail "the look was left running"
+rm -f "$T/spawn-hangs" "$T/spawn-pid" "$T/sleep-seconds"
+run "shut it down after the look that never answered" shutdown pi2-1
+expect_status 0
 run "build with other derived data" build pi2-1 --derived-data "$T/elsewhere"
 expect_status 0
 expect_log "-derivedDataPath $T/elsewhere"

@@ -25,8 +25,9 @@ struct PushNoticeRecord: Codable, Equatable, Sendable {
     let pairing: String?
     /// The push's item id, as the Mac sealed it.
     let item: String
-    /// The need it is about, its kind (`PushKind`'s raw value), and whether its text was shown whole, which decides its
-    /// category's buttons (Allow once, Reply and Accept only when whole).
+    /// The need it is about, its kind (`PushKind`'s raw value), and whether it was filed under its kind's whole category
+    /// (`PushNotice.offersWhole`): its text shown whole, or for a request for more reach nothing of it hidden from the
+    /// phone (#1139). That decides its category's buttons (Allow once, Reply, Accept and Allow… only when whole).
     let need: String?
     let kind: String?
     let whole: Bool
@@ -49,7 +50,7 @@ struct PushNoticeRecord: Codable, Equatable, Sendable {
 
     init(_ notice: PushNotice, pairing: String, kept: Date) {
         self.init(
-            pairing: pairing, item: notice.id, need: notice.need, kind: notice.kind?.rawValue, whole: notice.whole,
+            pairing: pairing, item: notice.id, need: notice.need, kind: notice.kind?.rawValue, whole: notice.offersWhole,
             projectId: notice.projectId, conversationId: notice.conversationId, kept: kept)
     }
 }

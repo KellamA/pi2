@@ -93,6 +93,15 @@ enum NeedHiddenCall {
         return holdsPlaceholder(arguments)
     }
 
+    /// Whether part of a request for more reach was hidden from the phone (#1116, #1139; docs/iphone.md 5.7): the
+    /// engine's mark, which it sets as it sets an approval's, or a placeholder in the summary or the reason the card
+    /// shows, read on the same safe side. Such a request can be allowed only on the Mac; from the phone it can only be
+    /// refused, which is all its card offers.
+    static func isPartlyHidden(reach need: NeedItem) -> Bool {
+        let shown = [need.change?.summary, need.why].compactMap { $0 }.map(JSONValue.string)
+        return isPartlyHidden(mark: need.isPartlyHidden, arguments: .array(shown))
+    }
+
     private static func holdsPlaceholder(_ value: JSONValue) -> Bool {
         switch value {
         case .string(let text): text.contains(keyHidden) || text.contains(tooDeep)
