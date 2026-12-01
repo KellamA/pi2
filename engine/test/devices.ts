@@ -24,6 +24,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
+import { bundledTeam, TEAM_FILE } from "../src/devices.ts";
 import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
 import type { Client } from "../src/clients.ts";
 import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY, PRESENCE_KEY_ALREADY_WAITS, PRESENCE_KEY_CHANGED, PRESENCE_KEY_WAITS } from "../src/devices.ts";
@@ -1133,6 +1134,111 @@ console.log(JSON.stringify(outcome));
 	writeFileSync(join(engine, "BUILD"), "test-release\n");
 	assert.equal(claimIn(), "The claim has no App Attest attestation.", "with a BUILD file beside src, the same claim is refused as on main");
 	step("a release-laid-out engine refuses the claim with no attestation, with both switches set and the copy's folders there; the same engine without BUILD takes it");
+}
+
+// ---- The team a release engine checks App Attest against (#1105): the TEAM file its build wrote, never the environment
+
+{
+	// bundledTeam alone: ten capital letters or digits and at most one line's end, in a plain file, or null.
+	const folder = mkdtempSync(join(work, "team-"));
+	const team = join(folder, TEAM_FILE);
+	assert.equal(bundledTeam(folder), null, "no TEAM file");
+	for (const [text, read] of [
+		["ABCDE12345\n", "ABCDE12345"],
+		["ABCDE12345", "ABCDE12345"],
+		["0123456789\n", "0123456789"],
+		["", null],
+		["\n", null],
+		["abcde12345\n", null],
+		["ABCDE1234\n", null],
+		["ABCDE123456\n", null],
+		["ABCDE12345\n\n", null],
+		["ABCDE12345\r\n", null],
+		[" ABCDE12345\n", null],
+		["ABCDE12345 ", null],
+		["ABCDE-2345\n", null],
+		["ABCDE12345\nZZZZZ99999\n", null],
+		["ＡBCDE12345", null],
+	] as const) {
+		writeFileSync(team, text);
+		assert.equal(bundledTeam(folder), read, JSON.stringify(text));
+	}
+	rmSync(team);
+	const elsewhere = join(work, "team-elsewhere");
+	writeFileSync(elsewhere, "ABCDE12345\n");
+	symlinkSync(elsewhere, team);
+	assert.equal(bundledTeam(folder), null, "a link to a good file");
+	rmSync(team);
+	mkdirSync(team);
+	assert.equal(bundledTeam(folder), null, "a folder");
+	step("bundledTeam reads ten capital letters or digits and one line's end from a plain file, and nothing else: no file, a link, a folder, another length, case, character or line");
+
+	// An engine laid out as a release build lays it out, with a claim that carries an attestation (bytes App Attest will
+	// not take, since only the team is in question here): with no TEAM file, or a malformed one, it does not know the
+	// team and refuses for that; with one, it knows it and goes on to App Attest, which refuses the bytes. Without a BUILD
+	// file (a development engine) a TEAM file is not read. PI2_APP_ATTEST_TEAM is set throughout: a release engine
+	// ignores it, and a development engine takes it only as a test switch, never as IPHONE_TEAM_ID.
+	const checkout = mkdtempSync(join(work, "team-release-"));
+	const engine = join(checkout, "engine");
+	cpSync(join(import.meta.dirname, "..", "src"), join(engine, "src"), { recursive: true });
+	cpSync(join(import.meta.dirname, "..", "package.json"), join(engine, "package.json"));
+	symlinkSync(join(import.meta.dirname, "..", "node_modules"), join(engine, "node_modules"));
+	const userHome = mkdtempSync(join(work, "team-user-"));
+	const probe = join(engine, "probe.ts");
+	writeFileSync(
+		probe,
+		`import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { deviceRequests, Devices, IPHONE_TEAM_ID, pairClaim, remoteHooks, wireDevices } from "./src/devices.ts";
+const b64url = (bytes) => Buffer.from(bytes).toString("base64url");
+const p256 = () => generateKeyPairSync("ec", { namedCurve: "P-256" });
+const spki = (key) => b64url(key.publicKey.export({ type: "spki", format: "der" }));
+const harness = await Harness.open(await openNodeSqliteStorage(process.argv[2]), { registry: createRegistry(), models: createModels() }, context);
+const pairing = b64url(randomBytes(16));
+await harness.commit(async (tx) => {
+	const doc = await tx.doc(Devices);
+	Object.assign(doc, { pairing, relay: "ws://127.0.0.1:9/v1", macKeys: { identity: spki(p256()), channel: b64url(randomBytes(32)), record: spki(p256()), relay: spki(p256()), secureEnclave: false } });
+	doc.remote = { ...doc.remote, preview: true, on: true };
+}, context);
+await wireDevices({ harness, context, log: () => {}, release: true, names: { conversation: () => undefined, project: () => undefined } });
+Object.assign(remoteHooks, { toHelper: () => {}, ready: async () => ({ addresses: [] }), addresses: () => [], changed: () => {} });
+await deviceRequests["devices.pairStart"]({}, { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() });
+const binding = randomBytes(32);
+const device = p256();
+const signed = JSON.stringify({ v: 2, kind: "pair", pairing, binding: b64url(binding) });
+const claim = { v: 2, device: { name: "iPhone", model: "iPhone 17 Pro", system: "iOS 27.1", build: "7", deviceKey: spki(device), presenceKey: spki(p256()), channelKey: b64url(randomBytes(32)), recordKey: spki(p256()) }, attestation: b64url(randomBytes(64)), keyId: randomBytes(32).toString("base64"), signed, signature: b64url(sign("sha256", Buffer.from(signed), { key: device.privateKey, dsaEncoding: "ieee-p1363" })) };
+let outcome = "taken";
+try {
+	await pairClaim({ claim, binding: b64url(binding), challenge: b64url(randomBytes(32)), path: "home" });
+} catch (error) {
+	outcome = error.message;
+}
+await harness.close(context);
+console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
+`,
+	);
+	const env = { ...process.env, HOME: userHome, PI2_HOME: mkdtempSync(join(work, "team-data-")), PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-team", PI2_APP_ATTEST_TEAM: "ZZZZZ99999" };
+	const run = (): { team: string | null; outcome: string } =>
+		JSON.parse(execFileSync(process.execPath, [probe, join(mkdtempSync(join(work, "team-probe-")), "session.sqlite")], { env, encoding: "utf8" }).trim().split("\n").at(-1)!);
+	const unknown = "This build of pi² cannot check App Attest yet: it does not know pi²'s team id.";
+
+	writeFileSync(join(engine, TEAM_FILE), "ABCDE12345\n");
+	assert.equal(run().team, null, "a development engine reads no TEAM file");
+	writeFileSync(join(engine, "BUILD"), "test-release\n");
+	assert.deepEqual(run().team, "ABCDE12345", "a release engine reads its TEAM file");
+	const known = run();
+	assert.equal(known.team, "ABCDE12345");
+	assert.match(known.outcome, /^App Attest: /, "knowing the team, the claim goes on to App Attest");
+	for (const malformed of ["abcde12345\n", "ABCDE12345 \n", "ABCDE12345\nZZZZZ99999\n"]) {
+		writeFileSync(join(engine, TEAM_FILE), malformed);
+		assert.deepEqual(run(), { team: null, outcome: unknown }, JSON.stringify(malformed));
+	}
+	rmSync(join(engine, TEAM_FILE));
+	assert.deepEqual(run(), { team: null, outcome: unknown }, "no TEAM file: no team, and no pairing claim");
+	step("a release engine knows the team its TEAM file names, and goes on to App Attest; with none or a malformed one, or as a development engine, it knows none (PI2_APP_ATTEST_TEAM set throughout), and a release engine refuses the claim for it");
 }
 
 // ---- Starting again at the relay now set (#917): the person's word on the Mac, and only for a pairing elsewhere

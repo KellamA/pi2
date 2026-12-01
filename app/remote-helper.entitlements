@@ -1,17 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- pi² Remote's capability (docs/iphone.md 5.5, 6.4; #682). NOT USED YET: app/remote-helper.sh signs the helper ad hoc
-     in a development build and with the Developer ID alone in a release build, so this file changes nothing until the
-     release signing is changed to sign pi² Remote with its provisioning profile and this file. #682's report to the
-     orchestrator says exactly what changes there, and docs/releasing.md, "The iPhone app and TestFlight", has the
-     owner's steps for the App ID it needs.
+<!-- pi² Remote's entitlements in a release build signed with a Developer ID (docs/iphone.md 5.5, 6.4; #682, #1105).
+     app/remote-helper.sh signs the helper with exactly these, and with its Developer ID provisioning profile embedded
+     at Contents/embedded.provisionprofile, which authorises them; a development build's helper, and an unsigned release
+     build's, is signed ad hoc with none. app/check-release-build.mts allows exactly these three, with exactly these
+     values under the app's own team, and refuses every other (app/remote-helper-signing.mts).
+
+     codesign does not expand Xcode's variables: remote-helper.sh puts the team of the identity it signs with in place
+     of $(AppIdentifierPrefix) (the team id and a dot, on macOS) and $(DEVELOPMENT_TEAM) (the team id), so that no team
+     id is written in this repository, and refuses to sign if anything of the form $(…) is left.
 
      - keychain-access-groups: pi² Remote keeps its keys (the Mac's identity, channel, record, relay and home keys) and
        its own list of paired devices in the data-protection Keychain, service `dev.pi2.remote`
        (app/Sources/pi2-remote/Keychain.swift). On macOS that Keychain answers errSecMissingEntitlement without this
-       entitlement, which comes with a provisioning profile: without it pi² Remote stops rather than keep its keys
-       anywhere else. The group is its own default one, so no other program of the person's may read them. -->
+       entitlement, which only a provisioning profile can authorise: without it pi² Remote stops rather than keep its
+       keys anywhere else. The group is its own default one, so no other program of the person's may read them.
+     - com.apple.application-identifier and com.apple.developer.team-identifier: its App ID and its team, with which
+       macOS matches the embedded profile to the code (Apple DTS, "Resolving Code Signing Crashes on Launch", "Check
+       for Required Entitlements"; Xcode signs every provisioned target with both). They give it nothing more: the App
+       ID is the same name as the Keychain group above. -->
+<plist version="1.0">
 <dict>
+	<key>com.apple.application-identifier</key>
+	<string>$(AppIdentifierPrefix)dev.pi2.app.remote</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>$(DEVELOPMENT_TEAM)</string>
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)dev.pi2.app.remote</string>
