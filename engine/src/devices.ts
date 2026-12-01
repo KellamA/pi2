@@ -971,16 +971,22 @@ export function joiningType(point: string): string {
  * which are marked on their own) as the standard skips them, four at most, as a letter carries; "" at the text's edge,
  * or the fifth transparent character. A ZWNJ beside the edge is marked, and beside a fifth transparent character marked
  * too, but for one: Adlam's nasalization mark (U+1E94B) is a letter (Lm) of a joining script, so beside it a ZWNJ is
- * counted (never free: it is no Arabic letter, FREE_NON_JOINING).
+ * counted (never free: it is no Arabic letter, FREE_NON_JOINING). `ownMarks`: whether every character skipped was a
+ * transparent one of the Arabic block itself (U+0600 to U+06FF), which the phone's Arabic fonts draw on their letter, as
+ * a free ZWNJ needs (#1141's second read): a Latin accent, a mark of Arabic Extended-A or a selector between may be drawn
+ * in another font or as a box, which breaks the join with no ZWNJ.
  */
-function besideNonJoiner(text: string, at: number, step: -1 | 1): string {
+function besideNonJoiner(text: string, at: number, step: -1 | 1): { point: string; ownMarks: boolean } {
 	const next = () => (step < 0 ? pointBefore(text, at) : pointAt(text, at));
 	let point = next();
+	let ownMarks = true;
 	for (let skipped = 0; skipped < 4 && point !== "" && joiningType(point) === "T"; skipped++) {
+		const code = point.codePointAt(0)!;
+		if (code < 0x600 || code > 0x6ff) ownMarks = false;
 		at += step * point.length;
 		point = next();
 	}
-	return point;
+	return { point, ownMarks };
 }
 /**
  * What the approximations have let through so far, counted across one card (#1116's read): every string and key of one
@@ -998,13 +1004,15 @@ const newAllowance = (): Allowance => ({ selectors: 0, nonJoiners: 0 });
  */
 export const APPROXIMATED_SELECTORS = 4;
 /**
- * Where a ZWNJ is free (#1141): between two letters of the Arabic script in its blocks Arabic and Arabic Supplement
- * (U+0620 to U+06FF, U+0750 to U+077F), where Persian, Arabic, Urdu and Kurdish write, that would join without it (the
- * one before Joining_Type D or L, the one after D or R, RFC 5892's CONTEXTJ): there it shows as the break it makes.
- * Nowhere else (#1141's read): letters of two scripts never join, so a ZWNJ between them draws nothing; and a script or
- * block the phone may have no font for draws its letters as boxes alike, joined or not.
+ * Where a ZWNJ is free (#1141): between two letters of the Arabic script that the phone's fonts all draw (Courier New,
+ * SF Arabic and Geeza Pro, iOS 27.2's own files: U+0621 to U+063A, U+0641 to U+06FF and U+0750 to U+076D), where
+ * Persian, Arabic, Urdu, Pashto, Sindhi, Uyghur and Kurdish write, that would join without it (the one before
+ * Joining_Type D or L, the one after D or R, RFC 5892's CONTEXTJ), with only the Arabic block's own marks between
+ * (`besideNonJoiner`'s `ownMarks`): there it shows as the break it makes. Nowhere else (#1141's reads): letters of two
+ * scripts never join, nor glyphs of two fonts, so a ZWNJ between them draws nothing; and a script, block or letter the
+ * phone may have no font for is drawn in another font, or as boxes alike, joined or not.
  */
-const FREE_NON_JOINING = /^(?=\p{L})(?=\p{sc=Arabic})[\u0620-\u06FF\u0750-\u077F]$/u;
+const FREE_NON_JOINING = /^(?=\p{L})(?=\p{sc=Arabic})[\u0621-\u063A\u0641-\u06FF\u0750-\u076D]$/u;
 /**
  * The most ZWNJs one card may hold, over all its texts, between letters of a joining script that are not free
  * (FREE_NON_JOINING; #1116's read, #1141): where no join would have formed (the letter before is of any Joining_Type but
@@ -1078,15 +1086,15 @@ export function readsOtherwise(given: string, allowance: Allowance = newAllowanc
 			}
 		} else if (code === 0x200c) {
 			if (VIRAMA.test(before)) continue;
-			const left = besideNonJoiner(text, at, -1);
-			const right = besideNonJoiner(text, at + 1, 1);
+			const { point: left, ownMarks: leftOwn } = besideNonJoiner(text, at, -1);
+			const { point: right, ownMarks: rightOwn } = besideNonJoiner(text, at + 1, 1);
 			if (JOINING_LETTER.test(left) && JOINING_LETTER.test(right)) {
 				// Between two Arabic letters that would join without it, it shows as the break it makes (#1141). Anything else
 				// is counted: two scripts, another script or block, a letter that joins on neither side; when in doubt, it
 				// may be invisible.
 				const forward = joiningType(left);
 				const backward = joiningType(right);
-				const free = FREE_NON_JOINING.test(left) && FREE_NON_JOINING.test(right);
+				const free = leftOwn && rightOwn && FREE_NON_JOINING.test(left) && FREE_NON_JOINING.test(right);
 				if (free && (forward === "D" || forward === "L") && (backward === "D" || backward === "R")) continue;
 				if (++allowance.nonJoiners <= INVISIBLE_NON_JOINERS) continue;
 			}

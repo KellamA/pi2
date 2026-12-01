@@ -1323,6 +1323,15 @@ class Phone {
 		["between two N'Ko letters that would join", "ߓ\u200Cߓ"],
 		["between two letters of Arabic Extended-A that would join", "\u08A0\u200C\u08A0"],
 		["between an Arabic letter and one of Arabic Extended-B that would join", "ب\u200C\u0889"],
+		// #1141's second read: letters of the two blocks one of the phone's fonts lacks, drawn in another font than ب, so
+		// no join forms; and marks other than the Arabic block's own, drawn in another font or as a box.
+		["between ب and U+0776, which Courier New lacks", "ب\u200C\u0776"],
+		["between ب and U+0620, which Geeza Pro lacks", "ب\u200C\u0620"],
+		["between ب and U+063D, which Courier New lacks", "ب\u200C\u063D"],
+		["between ب and U+077A, which SF Arabic lacks", "ب\u200C\u077A"],
+		["after an Arabic Extended-A mark on ب", "ب\u08CA\u200Cب"],
+		["after a Latin accent on ب", "ب\u0301\u200Cب"],
+		["before a Latin accent on ب", "ب\u200C\u0301ب"],
 	] as const) {
 		assert.equal(readsOtherwise(`echo ${gaps(INVISIBLE_NON_JOINERS, gap)}`), false, `${what}: ${INVISIBLE_NON_JOINERS} pass`);
 		assert.equal(readsOtherwise(`echo ${gaps(INVISIBLE_NON_JOINERS + 1, gap)}`), true, `${what}: one more is marked`);
@@ -1333,6 +1342,7 @@ class Phone {
 	// Where the letters would join: free, the marks between them skipped as the standard skips them, four at most.
 	for (const [what, text, marked] of [
 		["a vowel mark before it", "echo ب\u064E\u200Cت", false],
+		["a fatha before it, between two ب", "echo ب\u064E\u200Cب", false],
 		["a vowel mark after it", "echo ب\u200C\u064Eت", false],
 		["four marks before it", "echo ب\u064E\u0651\u064E\u0651\u200Cت", false],
 		["five marks before it", `echo ب${"\u064E".repeat(5)}\u200Cت`, true],
@@ -1345,6 +1355,8 @@ class Phone {
 	] as const) {
 		assert.equal(readsOtherwise(text), marked, `a non-joiner between joining letters, ${what}: ${marked ? "marked" : "not marked"}`);
 	}
+	// #1141's second read: the same with U+0776, which Courier New lacks, in place of ܒ.
+	assert.equal(hidesSomething(write(Array.from({ length: 301 }, (_, i) => (i % 2 ? "\u0776" : "ب")).join("\u200C"))), true, "a word alternating ب and U+0776 with non-joiners between: marked");
 	// #1141's read: one word of 301 letters alternating ب and ܒ, a non-joiner at each of its 300 script boundaries.
 	const alternating = Array.from({ length: 301 }, (_, i) => (i % 2 ? "ܒ" : "ب")).join("\u200C");
 	for (const [what, card] of [
@@ -1355,7 +1367,7 @@ class Phone {
 		assert.equal(hidesSomething(card), true, `a word alternating Arabic and Syriac letters with non-joiners between, ${what}: marked`);
 		assert.equal(JSON.parse(forDevice(JSON.stringify({ event: "needs", items: [card] }))!).items[0][PART_HIDDEN], true, `the same ${what}: the phone's copy is marked`);
 	}
-	step("only the non-joiners that can be invisible are counted (#1141): twenty ordinary Persian sentences are not marked, in a file, a command or a reach request, nor with an Urdu or a Sorani sentence; a payload of non-joiners where no join would form, between letters of two scripts, or in another script or block, is marked at the 33rd, in one text or across a card's strings, and a word alternating Arabic and Syriac letters is marked; one between two Arabic letters that would join passes, marks between skipped; beside a tatweel, another script, the text's end, a joiner or a direction mark, marked as before");
+	step("only the non-joiners that can be invisible are counted (#1141): twenty ordinary Persian sentences are not marked, in a file, a command or a reach request, nor with an Urdu or a Sorani sentence; a payload of non-joiners where no join would form, between letters of two scripts, in another script or block, beside a letter one of the phone's fonts lacks, or across a mark not the Arabic block's own, is marked at the 33rd, in one text or across a card's strings, and a word alternating Arabic and Syriac letters, or ب and U+0776, is marked; one between two Arabic letters that would join passes, marks between skipped; beside a tatweel, another script, the text's end, a joiner or a direction mark, marked as before");
 }
 
 // ---- #1104's read (#1116) and #1078: the kinds the log keeps apart keep their own newest whatever the others do; a
