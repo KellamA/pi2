@@ -208,7 +208,8 @@ extension Targets {
 	/// The relay's link as a phone's connection reads it (`RelayLink`), driven by a program the input spells: messages
 	/// of lengths it chooses under one slot (the first among them 48 or 96 bytes now and then), pauses and resumes of the
 	/// phones' reading, and a close. The connection reading it ends the link when told the link is broken, as
-	/// `PhoneConnection` does, and now and then pauses or ends it from inside a message. Held to the same program worked
+	/// `PhoneConnection` does, and now and then pauses or ends it from inside a message (as a held line that fills the
+	/// engine's backlog pauses every phone), a held one during a resume among them. Held to the same program worked
 	/// out here apart: the first message taken only at a length the connection takes, and refused otherwise; every later
 	/// message given exactly once, in order, never while paused; what is held while paused never past the link's limit,
 	/// and a message that would pass it refused; nothing given once it closed, and its owner told once.
@@ -217,10 +218,12 @@ extension Targets {
 		let heldLimit = 600
 		let seeds: [[UInt8]] = [
 			[0x00, 0x03, 48 - 0, 0x03, 40, 0x00, 0x03, 200, 0x01],
-			[0x01, 0x03, 96, 0x03, 33, 0x03, 0xEE],
+			[0x01, 0x03, 96, 0x03, 33, 0x23, 9],
 			[0x00, 0x03, 48, 0x00, 0x03, 250, 0x03, 250, 0x03, 250, 0x01],
 			[0x00, 0x03, 47],
-			[0x00, 0x03, 48, 0x03, 20, 0x00, 0x03, 30, 0x03, 0xDD, 0x01, 0x01, 0x02, 0x03, 9],
+			[0x00, 0x03, 48, 0x03, 20, 0x00, 0x03, 30, 0x13, 9, 0x01, 0x01, 0x02, 0x03, 9],
+			// Paused from inside a message during a resume, with more held behind it.
+			[0x00, 0x03, 48, 0x00, 0x13, 20, 0x03, 30, 0x03, 40, 0x01, 0x01],
 		]
 		final class Owner: RelayLinkOwner {
 			var sent = 0
@@ -290,8 +293,14 @@ extension Targets {
 					let length = Int(input[at])
 					at += 1
 					counter &+= 1
-					// Its first byte says what the connection does with it (0xEE, 0xDD), when the input names one; else a count.
-					let lead = at < input.count && (input[at] == 0xEE || input[at] == 0xDD) ? input[at] : counter
+					// Its first byte says what the connection does with it, as the op's spare bits choose: 0xDD pauses the link
+					// from inside its handling, 0xEE ends it; else a count. Taken from the op itself, so that a message that
+					// pauses can be held with more behind it, and the resume that gives it stops there (#1089's security read).
+					let lead: UInt8 = switch op & 0x30 {
+					case 0x10: 0xDD
+					case 0x20: 0xEE
+					default: counter
+					}
 					let message = Data([lead] + [UInt8](repeating: counter, count: max(0, length - 1)))
 					link.received(message.prefix(length))
 					let sent = message.prefix(length)
