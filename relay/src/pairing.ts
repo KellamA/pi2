@@ -385,7 +385,12 @@ export class Pairing extends DurableObject<Env> {
 			else await this.schedule();
 			return;
 		}
-		if (meta.window !== null && meta.window.expires <= now) await this.closeWindow();
+		if (meta.window !== null && meta.window.expires <= now) {
+			await this.closeWindow();
+			// Untying the window's slots waits on other objects, and the pairing may have been deleted meanwhile (#1140), as the
+			// proofs and the leave check too: then it keeps nothing, and the record taken above is no longer its own.
+			if (this.meta !== meta) return;
+		}
 		// Only what changed is written: an alarm that finds nothing to do writes nothing but the next alarm.
 		let changed = this.sockets().some(([, attachment]) => isReady(attachment)) && this.touch(now);
 		if ((meta.pendingUntil !== null && meta.pendingUntil <= now) || now - meta.lastSeen >= IDLE_FOR) {
