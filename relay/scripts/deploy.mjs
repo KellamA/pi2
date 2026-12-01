@@ -8,23 +8,29 @@
 // may be: logs, traces, Issues, Logpush and tail consumers off; no preview or version addresses; no build command;
 // the three Durable Objects and the settings' variables as its only bindings, and no secret among them; the
 // migrations and the compatibility date and flags exactly as listed below; no source maps uploaded; every other key
-// Wrangler knows absent, or as Wrangler leaves it when it is not written (nothing, an empty list or an empty object); for
-// production, one custom domain and no other route, no workers.dev address, and App Attest's production environment
-// with the categories of TestFlight and App Store builds alone (PRODUCTION_ATTEST). Anything else refuses, a dry run
-// included (so CI fails a pull
-// request that changes one), but for production's missing domain, which a dry run only reports.
+// Wrangler knows absent, or as Wrangler leaves it when it is not written (nothing, an empty list or an empty object); no
+// workers.dev address in wrangler.jsonc's top level, which an environment that leaves `workers_dev` out would take; for
+// production, one of its two shapes (#1162): on a domain, one custom domain and no other route with no workers.dev
+// address (a public app's, behind the zone's rate limit), or on workers.dev, its workers.dev address and no route (a
+// relay for the owner alone, with no rule at Cloudflare's edge; docs/relay.md, "A relay for yourself alone"); and App
+// Attest's production environment with the categories of TestFlight and App Store builds alone (PRODUCTION_ATTEST).
+// Anything else refuses, a dry run included, so CI fails a pull request that changes one.
 //
 // Then it runs `wrangler deploy` as scripts/isolated.mjs runs a tool: a throwaway home folder, Wrangler's usage events
 // off, `--config` named, and `--env-file` naming an empty file, so that Wrangler reads no `.env` file of relay/ (one
 // could set CLOUDFLARE_API_BASE_URL and send the token elsewhere). It passes the Cloudflare token and account id on
 // (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID), and nothing else of the caller's environment but PATH. A dry run
-// passes neither. scripts/test-deploy.mjs tests the refusals and the `.env` file left unread.
+// passes neither. A real deploy does not echo Wrangler's output, which can name the account's workers.dev subdomain, its
+// e-mail address and its accounts in the workflow's public log: it says the version deployed, or Wrangler's error lines
+// with the subdomain hidden (deploy-output.mjs). A dry run, which reaches no account, shows Wrangler's output whole.
+// scripts/test-deploy.mjs tests the refusals, what a deploy shows, and the `.env` file left unread.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deployedVersion, failureLines } from "./deploy-output.mjs";
 
 const relay = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 let home;
@@ -104,14 +110,11 @@ const env = {
 
 let status = 1;
 try {
-	const { refuse, noDomain } = check(readConfig());
+	const { top, config } = readConfig();
+	const { refuse, shape } = check(top, config);
 	for (const problem of refuse) process.stderr.write(`deploy: ${problem}\n`);
 	if (refuse.length > 0) fail(`not ${dryRun ? "building" : "deploying"} the ${deployment} relay.`);
-	if (noDomain) {
-		process.stderr.write("deploy: production has no custom domain yet: add it to wrangler.jsonc (docs/relay.md, \"The production relay\")\n");
-		if (!dryRun) fail("not deploying the production relay.");
-		process.stderr.write("deploy: a deploy would stop here; building anyway, since this is a dry run.\n");
-	}
+	if (shape !== null) process.stderr.write(`deploy: ${shape}\n`);
 	const wrangler = ["deploy", "--config", "wrangler.jsonc", "--env", deployment, "--env-file", noEnvFile];
 	if (dryRun) {
 		wrangler.push("--dry-run", "--outdir", join(home, "out"));
@@ -122,24 +125,45 @@ try {
 			env[name] = value;
 		}
 	}
-	const run = spawnSync(join(relay, "node_modules/.bin/wrangler"), wrangler, { cwd: relay, env, stdio: "inherit" });
-	status = run.status ?? 1;
-	if (status === 0 && !dryRun) {
-		process.stdout.write(
-			`\ndeploy: the ${deployment} relay is deployed. Check it with \`node relay/scripts/register.mjs wss://<its address>/v1\` (docs/relay.md).\n`,
-		);
+	if (dryRun) {
+		status = spawnSync(join(relay, "node_modules/.bin/wrangler"), wrangler, { cwd: relay, env, stdio: "inherit" }).status ?? 1;
+	} else {
+		// Nothing read from a terminal, so Wrangler asks nothing (it would offer to register a subdomain), and nothing of
+		// its output shown but the version or its errors (deploy-output.mjs).
+		const run = spawnSync(join(relay, "node_modules/.bin/wrangler"), wrangler, {
+			cwd: relay,
+			env,
+			encoding: "utf8",
+			maxBuffer: 64 * 1024 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		status = run.status ?? 1;
+		const output = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;
+		if (status === 0) {
+			process.stdout.write(`deploy: deployed: ${deployment}, version ${deployedVersion(output) ?? "(Wrangler named none)"}\n`);
+			process.stdout.write(`deploy: check it with \`node relay/scripts/register.mjs wss://<its address>/v1\` (docs/relay.md).\n`);
+		} else {
+			for (const line of failureLines(output)) process.stderr.write(`deploy: wrangler: ${line}\n`);
+			process.stderr.write(
+				`deploy: Wrangler failed (${run.error?.message ?? `exit ${status}`}). Only its error lines are shown: the rest can name the account, and this log may be public.\n`,
+			);
+		}
 	}
 } finally {
 	rmSync(home, { recursive: true, force: true });
 }
 process.exit(status);
 
-/** The deployment's configuration, as Wrangler resolves it, read in a child with the same isolated environment. */
+/**
+ * The deployment's configuration, as Wrangler resolves it, and wrangler.jsonc's top level, which an environment inherits
+ * what it leaves out from, read in a child with the same isolated environment.
+ */
 function readConfig() {
 	const script = `
 		import { unstable_readConfig } from "wrangler";
+		const top = unstable_readConfig({ config: "wrangler.jsonc" }, { hideWarnings: true });
 		const config = unstable_readConfig({ config: "wrangler.jsonc", env: ${JSON.stringify(deployment)} });
-		process.stdout.write(JSON.stringify(config));
+		process.stdout.write(JSON.stringify({ top, config }));
 	`;
 	const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { cwd: relay, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
 	if (run.status !== 0) fail("could not read wrangler.jsonc (has `npm ci` been run in relay/?)");
@@ -162,9 +186,14 @@ function same(a, b) {
 	return JSON.stringify(a) === JSON.stringify(b);
 }
 
-/** What would make this deployment other than docs/iphone.md 5.3 and docs/relay.md say it is. */
-function check(config) {
+/**
+ * What would make this deployment other than docs/iphone.md 5.3 and docs/relay.md say it is; and, for production, which
+ * of its two shapes it is in, in words.
+ */
+function check(top, config) {
 	const refuse = [];
+	// No address but the ones an environment names: one that left `workers_dev` out would take the top level's.
+	if (top.workers_dev !== false) refuse.push("wrangler.jsonc's top level has a workers.dev address: it is `false` there, and each environment says its own");
 	for (const [key, value] of Object.entries(config)) {
 		if (!ALLOWED.has(key) && !empty(value)) refuse.push(`wrangler.jsonc sets \`${key}\`, which no deployment of the relay has`);
 	}
@@ -189,20 +218,30 @@ function check(config) {
 	if (unknown.length > 0) refuse.push(`wrangler.jsonc has variables that are not the relay's settings, or are its secrets: ${unknown.join(", ")}`);
 	const routes = config.routes ?? [];
 	if (routes.some((route) => typeof route !== "object" || route.custom_domain !== true)) refuse.push("a route is not a custom domain");
-	let noDomain = false;
+	let shape = null;
 	if (deployment === "production") {
-		if (config.workers_dev !== false) refuse.push("production has a workers.dev address, which no rate limit of the domain's covers");
-		// One domain: the zone's rate limit and its Pseudo IPv4 setting are made for it (docs/relay.md), and a second, in
-		// another zone or the same, would reach the relay round them.
-		if (routes.length > 1) refuse.push("production has more than one route: it has one custom domain, which the zone's rate limit covers");
+		// Exactly one of two shapes (#1162), each written out in wrangler.jsonc, and no mixture.
+		if (routes.length === 1 && config.workers_dev === false) {
+			shape = "production is on its custom domain, behind the zone's rate limit (docs/relay.md, \"The production relay\")";
+		} else if (routes.length === 0 && config.workers_dev === true) {
+			shape =
+				"production is on its workers.dev address, a relay for the owner alone: no rate limit at Cloudflare's edge, only the relay's own (docs/relay.md, \"A relay for yourself alone\")";
+		} else if (routes.length > 1) {
+			// One domain: the zone's rate limit and its Pseudo IPv4 setting are made for it (docs/relay.md), and a second, in
+			// another zone or the same, would reach the relay round them.
+			refuse.push("production has more than one route: on a domain, it has one custom domain, which the zone's rate limit covers");
+		} else if (routes.length === 1) {
+			refuse.push("production has a custom domain and a workers.dev address: the workers.dev address would reach the relay round the domain's rate limit; one or the other");
+		} else {
+			refuse.push("production has no address: neither one custom domain nor `workers_dev: true` (docs/relay.md, \"The production relay\")");
+		}
 		for (const [name, value] of Object.entries(PRODUCTION_ATTEST)) {
 			if (config.vars?.[name] !== value) refuse.push(`production's ${name} is not "${value}": change PRODUCTION_ATTEST in deploy.mjs in the same pull request`);
 		}
-		noDomain = routes.length === 0;
 	} else if (routes.length > 0) {
 		refuse.push("the development relay has a route: it lives at its workers.dev address");
 	}
-	return { refuse, noDomain };
+	return { refuse, shape };
 }
 
 function fail(message) {

@@ -1,9 +1,12 @@
 // Tests scripts/deploy.mjs without deploying anything: in a copy of relay/ in a temporary folder (its node_modules
 // linked, engine/src/appattest.ts beside it as the bundle needs), with no Cloudflare variable in the environment, it
 // builds both deployments as dry runs, and checks each refusal: a configuration that turns something on, a binding
-// or a build step the relay does not have, a secret among the variables, production with no domain or more than one,
+// or a build step the relay does not have, a secret among the variables, production in neither of its two shapes (on
+// workers.dev, as committed, or on one custom domain) or a mixture of them, a workers.dev address in the top level,
 // production taking App Attest's development environment or other categories, source maps uploaded, an `unsafe` block
-// of `false` or `null` values, a deploy with no token. And that a `.env` file planted in relay/ is not read by Wrangler (it could send the token elsewhere).
+// of `false` or `null` values, a deploy with no token. That a `.env` file planted in relay/ is not read by Wrangler (it
+// could send the token elsewhere). And what a real deploy shows of Wrangler's output (deploy-output.mjs), on Wrangler's
+// own lines: the version, its errors, never the account's subdomain, e-mail address or accounts (#1162).
 //
 //   npm run test-deploy
 
@@ -14,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { deployedVersion, failureLines, hideSubdomain } from "./deploy-output.mjs";
 
 const relay = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const original = readFileSync(join(relay, "wrangler.jsonc"), "utf8");
@@ -49,12 +53,13 @@ function replace(text, from, to) {
 	return text.replace(from, to);
 }
 
-test("both deployments build as dry runs; production says it has no domain yet", () => {
+test("both deployments build as dry runs, wrangler.jsonc unedited; production on workers.dev says so", () => {
 	const development = deploy(["development", "--dry-run"]);
 	assert.equal(development.status, 0, development.output);
+	assert.doesNotMatch(development.output, /production is on/);
 	const production = deploy(["production", "--dry-run"]);
 	assert.equal(production.status, 0, production.output);
-	assert.match(production.output, /production has no custom domain yet/);
+	assert.match(production.output, /production is on its workers\.dev address, a relay for the owner alone/);
 });
 
 test("a .env file in relay/ is not read", () => {
@@ -75,10 +80,11 @@ test("a deploy with no token stops before Wrangler", () => {
 	assert.match(run.output, /CLOUDFLARE_API_TOKEN is not set/);
 });
 
-test("production with no custom domain is not deployed", () => {
+test("a deploy of production with no token stops before Wrangler, its shape checked", () => {
 	const run = deploy(["production"]);
 	assert.equal(run.status, 1);
-	assert.match(run.output, /not deploying the production relay/);
+	assert.match(run.output, /production is on its workers\.dev address/);
+	assert.match(run.output, /CLOUDFLARE_API_TOKEN is not set/);
 });
 
 test("a wrong argument is refused", () => {
@@ -124,6 +130,7 @@ const refusals = [
 	["another compatibility flag", (text) => replace(text, '"compatibility_flags": ["no_nodejs_compat", "no_nodejs_compat_v2"],', '"compatibility_flags": ["no_nodejs_compat", "no_nodejs_compat_v2", "nodejs_compat"],'), /compatibility flags are not exactly/],
 	["another compatibility date", (text) => replace(text, '"compatibility_date": "2026-11-01",', '"compatibility_date": "2026-11-02",'), /compatibility date is not 2026-11-01/],
 	["a route on the development relay", development('"name": "pi2-relay-development",', '"name": "pi2-relay-development",\n\t\t\t"routes": [{ "pattern": "relay.example.com", "custom_domain": true }],'), /development relay has a route/],
+	["a workers.dev address in the top level", (text) => replace(text, '"workers_dev": false,\n\t"preview_urls": false,', '"workers_dev": true,\n\t"preview_urls": false,'), /top level has a workers\.dev address/],
 ];
 
 for (const [what, change, message] of refusals) {
@@ -144,23 +151,38 @@ function production(from, to) {
 }
 
 const domain = '{ "pattern": "relay.example.com", "custom_domain": true }';
-const withDomain = production('"workers_dev": false,', `"workers_dev": false,\n\t\t\t"routes": [${domain}],`);
+/** Production moved to a domain, as docs/relay.md's pull request for one does: a route, and workers.dev off. */
+const withDomain = production('"workers_dev": true,', `"workers_dev": false,\n\t\t\t"routes": [${domain}],`);
 
-test("production with one custom domain builds as a dry run, and says nothing of a missing one", () => {
+test("production on one custom domain, with workers.dev off, builds as a dry run and says so", () => {
 	const run = deploy(["production", "--dry-run"], withDomain);
 	assert.equal(run.status, 0, run.output);
-	assert.doesNotMatch(run.output, /no custom domain/);
+	assert.match(run.output, /production is on its custom domain/);
+	assert.doesNotMatch(run.output, /workers\.dev address/);
+});
+
+test("the development relay is as it was: on workers.dev, a route refused, whatever production's shape", () => {
+	const run = deploy(["development", "--dry-run"], withDomain);
+	assert.equal(run.status, 0, run.output);
+	assert.doesNotMatch(run.output, /production is on/);
 });
 
 // #1085 (the security read for #712, G1): what a dry run accepted and should not have.
 const productionRefusals = [
-	["two custom domains", production('"workers_dev": false,', `"workers_dev": false,\n\t\t\t"routes": [${domain}, { "pattern": "relay.example.net", "custom_domain": true }],`), /more than one route/],
+	// #1162: the two shapes, and nothing between or beside them.
+	["a custom domain and a workers.dev address", production('"workers_dev": true,', `"workers_dev": true,\n\t\t\t"routes": [${domain}],`), /a custom domain and a workers\.dev address/],
+	["neither a custom domain nor a workers.dev address", production('"workers_dev": true,', '"workers_dev": false,'), /production has no address/],
+	["`workers_dev` left out, taking the top level's", production('"workers_dev": true,\n', ""), /production has no address/],
+	["a route that is not a custom domain, on workers.dev", production('"workers_dev": true,', '"workers_dev": true,\n\t\t\t"routes": ["relay.example.com/*"],'), /a route is not a custom domain/],
+	["two custom domains", production('"workers_dev": true,', `"workers_dev": false,\n\t\t\t"routes": [${domain}, { "pattern": "relay.example.net", "custom_domain": true }],`), /more than one route/],
 	["App Attest's development environment as well", production('"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development,production",'), /APP_ATTEST_ENVIRONMENTS is not "production"/],
 	["App Attest's development environment alone", production('"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development",'), /APP_ATTEST_ENVIRONMENTS is not "production"/],
 	["every App Attest category", production('"APP_ATTEST_CATEGORIES": "2,4,none",', '"APP_ATTEST_CATEGORIES": "1,2,3,4,5,6,10,none",'), /APP_ATTEST_CATEGORIES is not "2,4,none"/],
 	["source maps uploaded", (text) => withDomain(replace(text, '"upload_source_maps": false,', '"upload_source_maps": true,')), /source maps would be uploaded/],
-	["an `unsafe` block of false values", production('"workers_dev": false,', '"workers_dev": false,\n\t\t\t"unsafe": { "metadata": { "flag": false } },'), /sets `unsafe`/],
-	["an `unsafe` block of a null", production('"workers_dev": false,', '"workers_dev": false,\n\t\t\t"unsafe": { "metadata": { "flag": null } },'), /sets `unsafe`/],
+	["source maps uploaded, on workers.dev", (text) => replace(text, '"upload_source_maps": false,', '"upload_source_maps": true,'), /source maps would be uploaded/],
+	["App Attest's development environment, on a domain", (text) => withDomain(replace(text, '"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development,production",')), /APP_ATTEST_ENVIRONMENTS is not "production"/],
+	["an `unsafe` block of false values", production('"workers_dev": true,', '"workers_dev": true,\n\t\t\t"unsafe": { "metadata": { "flag": false } },'), /sets `unsafe`/],
+	["an `unsafe` block of a null", production('"workers_dev": true,', '"workers_dev": true,\n\t\t\t"unsafe": { "metadata": { "flag": null } },'), /sets `unsafe`/],
 ];
 
 for (const [what, change, message] of productionRefusals) {
@@ -171,3 +193,44 @@ for (const [what, change, message] of productionRefusals) {
 		assert.match(run.output, /not building the production relay/);
 	});
 }
+
+// What a real deploy shows (#1162), on lines as Wrangler 4 prints them (its deploy, its triggers, its errors and the
+// `whoami` it prints after an authentication error), with a made-up subdomain, account and address.
+const succeeded = [
+	"Total Upload: 412.20 KiB / gzip: 98.31 KiB",
+	"Uploaded pi2-relay-production (3.21 sec)",
+	"Deployed pi2-relay-production triggers (0.88 sec)",
+	"  https://pi2-relay-production.owners-subdomain.workers.dev",
+	"Current Version ID: 0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+].join("\n");
+const failed = [
+	"\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m A request to the Cloudflare API (/accounts/0123/workers/scripts/pi2-relay-production) failed.",
+	"",
+	"  Authentication error [code: 10000]",
+	"",
+	"Getting User settings...",
+	"👋 You are logged in with an User API Token, associated with the email owner@example.com.",
+	"│ Owner's Account │ 0123 │",
+	'✘ [ERROR] Could not automatically register "owners-subdomain" as your `workers.dev` subdomain. Register a subdomain at https://dash.cloudflare.com/0123/workers/onboarding.',
+	"✘ [ERROR] Creating a workers.dev subdomain for your account at https://owners-subdomain.workers.dev. Ok to proceed?",
+].join("\n");
+
+test("a deploy shows the version it deployed, not the address", () => {
+	assert.equal(deployedVersion(succeeded), "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b");
+	assert.equal(deployedVersion("Uploaded pi2-relay-production"), null);
+	assert.equal(hideSubdomain(succeeded).includes("owners-subdomain"), false);
+	assert.match(hideSubdomain(succeeded), /https:\/\/pi2-relay-production\.<subdomain>\.workers\.dev/);
+	assert.equal(hideSubdomain("https://pi2-relay-production.owners-subdomain.fed.workers.dev"), "https://pi2-relay-production.<subdomain>.fed.workers.dev");
+});
+
+test("a failed deploy shows Wrangler's error lines and codes alone, the subdomain hidden", () => {
+	const lines = failureLines(failed);
+	assert.deepEqual(lines, [
+		"✘ [ERROR] A request to the Cloudflare API (/accounts/0123/workers/scripts/pi2-relay-production) failed.",
+		"Authentication error [code: 10000]",
+		'✘ [ERROR] Could not automatically register "<subdomain>" as your `workers.dev` subdomain. Register a subdomain at https://dash.cloudflare.com/0123/workers/onboarding.',
+		"✘ [ERROR] Creating a workers.dev subdomain for your account at https://<subdomain>.workers.dev. Ok to proceed?",
+	]);
+	const shown = lines.join("\n");
+	for (const secret of ["owners-subdomain", "owner@example.com", "Owner's Account"]) assert.equal(shown.includes(secret), false, secret);
+});
