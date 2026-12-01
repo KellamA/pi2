@@ -15,10 +15,15 @@ final class LyingRelay: RelayConnector {
         case readyThenSay(String)
         /// Ready, then answers nothing, a leave among it.
         case readyThenSilent
+        /// Ready, then answers a leave as the relay does: the device removed, the socket closed with `left`. Every leave
+        /// is kept in `leaves`.
+        case readyThenLeave
     }
 
     let script: Script
     let connections = Mutex(0)
+    /// The `leave` messages the phone sent, as their text.
+    let leaves = Mutex<[String]>([])
 
     init(_ script: Script) {
         self.script = script
@@ -26,23 +31,32 @@ final class LyingRelay: RelayConnector {
 
     func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
         connections.withLock { $0 += 1 }
-        return LyingSocket(script)
+        return LyingSocket(script, relay: self)
     }
 }
 
 final class LyingSocket: RelaySocket {
     private let script: LyingRelay.Script
+    private let relay: LyingRelay?
     private let frames = Inbox<RelayFrame>()
     private let closing = Mutex<String?>(nil)
 
-    init(_ script: LyingRelay.Script) {
+    init(_ script: LyingRelay.Script, relay: LyingRelay? = nil) {
         self.script = script
+        self.relay = relay
     }
 
     func send(_ frame: RelayFrame) async throws {
         guard !frames.isFinished else { throw RelaySocketClosed() }
         guard case let .text(text) = frame else { return }
-        if text.hasPrefix(#"{"hello""#) {
+        if text.hasPrefix(#"{"leave""#) {
+            relay?.leaves.withLock { $0.append(text) }
+            if case .readyThenLeave = script {
+                frames.push(.text(JSON.text(.object([("refused", .object([("why", .string("left"))]))]))))
+                closing.withLock { $0 = "left" }
+                frames.finish()
+            }
+        } else if text.hasPrefix(#"{"hello""#) {
             frames.push(.text(JSON.text(.object([("challenge", .string(Base64URL.encode(Bytes.random(32))))]))))
         } else if text.hasPrefix(#"{"proof""#) {
             switch script {
@@ -53,7 +67,7 @@ final class LyingSocket: RelaySocket {
             case let .readyThenSay(lie):
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
                 frames.push(.text(lie))
-            case .readyThenSilent:
+            case .readyThenSilent, .readyThenLeave:
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
             }
         }
@@ -66,5 +80,34 @@ final class LyingSocket: RelaySocket {
 
     func close() {
         frames.finish()
+    }
+}
+
+/// A relay out of reach, as for a phone offline: no connection opens. Counts how often it was tried.
+final class UnreachableRelay: RelayConnector {
+    let connections = Mutex(0)
+
+    func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
+        connections.withLock { $0 += 1 }
+        throw URLError(.notConnectedToInternet)
+    }
+}
+
+/// A relay that refuses the phone's first connection with `word`, then answers as `LyingRelay(.readyThenLeave)`.
+final class RefusingOnceRelay: RelayConnector {
+    let word: String
+    let connections = Mutex(0)
+    let leaving = LyingRelay(.readyThenLeave)
+
+    init(word: String) {
+        self.word = word
+    }
+
+    func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
+        let first = connections.withLock { count in
+            count += 1
+            return count == 1
+        }
+        return first ? LyingSocket(.refuse(word)) : try await leaving.connect(to: url, pairing: pairing)
     }
 }
