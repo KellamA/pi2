@@ -59,9 +59,9 @@ TARGETS=(
 # test-only entry points, or a stand-in for the checks, to whatever builds on the package) and pi² Remote, which runs
 # only as the engine's own child inside the app's bundle (a product would hand it to the iPhone app's project).
 NO_PRODUCT='["pi2-remote-check","pi2-remote-fuzz","pi2-relay-check","pi2-remote","pi2-remote-helper","pi2-remote-helper-check"]'
-# The targets that may depend on each of pi² Remote's three: its code on its program, its check and the fuzzer, and
-# nothing on either of the first two, which carry its code with them.
-REMOTE_USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check","pi2-remote-fuzz"],"pi2-remote-helper":[],"pi2-remote-helper-check":[]}'
+# The targets that may depend on pi² Remote's code: its program, its check and the fuzzer; and nothing on any of those
+# three, which carry its code with them (a target depending on the fuzzer could import pi² Remote's code through it).
+REMOTE_USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check","pi2-remote-fuzz"],"pi2-remote-helper":[],"pi2-remote-helper-check":[],"pi2-remote-fuzz":[]}'
 # The Swift tools version the owner reviewed: a new one can change what a description means, and is the owner's.
 TOOLS_VERSION='6.0.0'
 # The packages app/Package.swift may depend on, by address. A new one is the owner's to allow.
