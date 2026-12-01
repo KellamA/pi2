@@ -24,6 +24,7 @@ enum Units {
 		nothingFromOutside(sources: sources)
 		lineLimitsAsTheEngines(sources: sources)
 		nothingOfMacOSInADevelopmentBuild(helper: helper)
+		developmentMarkers(sources: sources, helper: helper)
 	}
 
 	static func addresses() {
@@ -76,8 +77,8 @@ enum Units {
 		let firsts = (0 ..< 30).filter { _ in gate.firstMessage(from: a, now: now) }.count
 		Check.expect(firsts == Admission.firstMessagesPerSourcePerMinute, "at most \(Admission.firstMessagesPerSourcePerMinute) first messages a minute from one address", "\(firsts)")
 		Check.expect(gate.firstMessage(from: a, now: now + 61), "and more a minute later")
-		for _ in 0 ..< Admission.unknownFirstMessagesPerMinute { gate.unknownFirstMessage(now: now + 61) }
-		Check.expect(!gate.firstMessage(from: IPAddress("10.0.0.7")!, now: now + 62), "after \(Admission.unknownFirstMessagesPerMinute) first messages that found no device in a minute, none more from anyone")
+		for n in 0 ..< Admission.unknownFirstMessagesPerMinute { gate.unknownFirstMessage(from: .v4([10, 1, UInt8(n >> 8), UInt8(n & 0xFF)]), now: now + 61) }
+		Check.expect(!gate.firstMessage(from: IPAddress("10.0.0.7")!, now: now + 62), "after \(Admission.unknownFirstMessagesPerMinute) first messages from IPv4 addresses that found no device in a minute, none more from a new IPv4 address")
 		Check.expect(gate.firstMessage(from: IPAddress("10.0.0.7")!, now: now + 122), "and more a minute later")
 		let shakes = (0 ..< 20).filter { _ in gate.handshake(for: "dev_x", now: now) }.count
 		Check.expect(shakes == Admission.handshakesPerDevicePerMinute, "at most \(Admission.handshakesPerDevicePerMinute) handshakes a minute for one device", "\(shakes)")
@@ -88,6 +89,8 @@ enum Units {
 		gate.remember(recorded, now: now)
 		Check.expect(gate.replayed(recorded, now: now + 5) && !gate.replayed(Bytes.random(48), now: now + 5), "a first message that found its device, seen again, is a replay; another is not")
 		Check.expect(!gate.replayed(recorded, now: now + Admission.replayKept + 1), "and is forgotten after \(Int(Admission.replayKept / 60)) minutes")
+
+		flood()
 
 		Check.section("who the listener takes and keeps (5.4, decision 32; #675's security read B, M4 and D2)")
 		let local = IPAddress("192.168.1.5")!, public4 = IPAddress("8.8.8.8")!, shared = IPAddress("100.100.1.2")!, public6 = IPAddress("2606:4700::1")!
@@ -105,6 +108,65 @@ enum Units {
 		Check.expect(Remote.overBudget([("a", 100), ("b", 150), ("c", 10)], budget: 200) == "b", "over it, the connection leaving the most unread is")
 		Check.expect(Remote.queueBudget == 256 * 1024 * 1024 && Remote.attachedPerDevice == 2, "the budget is 256 MB in all, and a device keeps two attached connections")
 		unfinishedLines()
+	}
+
+	/// A flood of first messages that find no device, from as many addresses as the sender likes (#1089): it cannot keep a
+	/// paired phone out, and what it costs the Mac stays within `Admission.maxTriedPerMinute`. Before #1089, 600 such
+	/// first messages a minute from anyone refused every first message, a paired phone's too.
+	static func flood() {
+		Check.section("a flood of first messages that find no device keeps no paired phone out (#1089)")
+		let gate = Admission(localPrefixes: [(IPAddress("2001:db8:aa:1::5")!, 64)])
+		let now = 5_000.0
+		/// The n-th address of a host on the Mac's own link, which may take as many as it likes.
+		func onLink(_ n: Int) -> IPAddress { .v6([0x20, 0x01, 0x0D, 0xB8, 0, 0xAA, 0, 1, 0, 0, 0, 0x99, UInt8(n >> 24 & 0xFF), UInt8(n >> 16 & 0xFF), UInt8(n >> 8 & 0xFF), UInt8(n & 0xFF)]) }
+		/// What the listener does with a first message from `source` that finds no device; whether it was tried.
+		func unknown(_ source: IPAddress, at time: Double) -> Bool {
+			guard gate.firstMessage(from: source, now: time) else { return false }
+			gate.unknownFirstMessage(from: source, now: time)
+			return true
+		}
+		// A paired phone that attached before, by its IPv4 address and its link-local one.
+		let phone4 = IPAddress("192.168.1.20")!, phone6 = IPAddress("fe80::1c:2")!
+		for phone in [phone4, phone6] {
+			_ = gate.firstMessage(from: phone, now: now)
+			gate.found(from: phone, now: now)
+		}
+		var tried = 0
+		for n in 0 ..< 100_000 where unknown(onLink(n), at: now + 1 + Double(n) / 10_000_000) { tried += 1 }
+		Check.expect(tried == Admission.unknownFirstMessagesPerMinute, "a host on the Mac's own link sending from 100,000 IPv6 addresses has \(Admission.unknownFirstMessagesPerMinute) first messages tried in a minute, no more", "\(tried)")
+		Check.expect(gate.firstMessage(from: phone6, now: now + 2) && gate.firstMessage(from: phone4, now: now + 2), "while it lasts, a paired phone's first message is still tried, from the addresses it attached from before")
+		Check.expect(!gate.firstMessage(from: onLink(200_000), now: now + 2), "a new address on the same link is not")
+		Check.expect(gate.firstMessage(from: IPAddress("192.168.1.77")!, now: now + 2) && gate.firstMessage(from: IPAddress("2001:db8:5:6::1")!, now: now + 2), "a new IPv4 address is, and a new IPv6 address away from the Mac's link: the flood used up its own kind's limit alone")
+		let more = (0 ..< 40).filter { _ in gate.firstMessage(from: phone4, now: now + 3) }.count
+		Check.expect(more + 2 == Admission.firstMessagesPerSourcePerMinute, "a known address is still held to its own \(Admission.firstMessagesPerSourcePerMinute) a minute", "\(more + 2)")
+		gate.unknownFirstMessage(from: phone6, now: now + 3)
+		Check.expect(gate.firstMessage(from: phone6, now: now + 3), "and a known address's own that found no device do not count against the others'")
+		Check.expect(gate.firstMessage(from: onLink(300_000), now: now + 62), "a minute after the flood stops, a new address on the link is tried again")
+
+		// Every kind of source flooded at once, from new addresses, and from as many known ones as are kept and more: what
+		// is tried in a minute stays within the bound the contract states (5.4).
+		let all = Admission(localPrefixes: [(IPAddress("2001:db8:aa:1::5")!, 64)])
+		let start = 10_000.0
+		for n in 0 ..< 100 {
+			let source = IPAddress.v4([10, 9, 0, UInt8(n)])
+			_ = all.firstMessage(from: source, now: start)
+			all.found(from: source, now: start + Double(n) / 1000)
+		}
+		Check.expect(all.isKnown(.v4([10, 9, 0, 99]), now: start + 1) && !all.isKnown(.v4([10, 9, 0, 0]), now: start + 1), "at most \(Admission.knownSourcesKept) known addresses are kept, the least recent let go first")
+		var inMinute = 0
+		let minute = start + 120
+		for n in 0 ..< 30_000 {
+			let time = minute + Double(n) / 1_000_000
+			let four = IPAddress.v4([172, 16, UInt8(n >> 8 & 0xFF), UInt8(n & 0xFF)])
+			let away = IPAddress.v6([0x20, 0x01, 0x0D, 0xB8, 0x77, UInt8(n >> 16 & 0xFF), UInt8(n >> 8 & 0xFF), UInt8(n & 0xFF), 0, 0, 0, 0, 0, 0, 0, 1])
+			for source in [onLink(n), four, away, IPAddress.v4([10, 9, 0, UInt8(n % 100)])] where all.firstMessage(from: source, now: time) {
+				inMinute += 1
+				all.unknownFirstMessage(from: source, now: time)
+			}
+		}
+		Check.expect(inMinute <= Admission.maxTriedPerMinute && inMinute == 3 * Admission.unknownFirstMessagesPerMinute + Admission.knownSourcesKept * Admission.firstMessagesPerSourcePerMinute, "a flood of every kind at once, and from every known address, has at most \(Admission.maxTriedPerMinute) first messages tried in a minute", "\(inMinute)")
+		Check.expect(Admission.maxTriedPerMinute == 3_080, "which is 600 from each of three kinds of address and 20 from each of 64 known ones, as iphone.md 5.4 says")
+		Check.expect(!all.isKnown(.v4([10, 9, 0, 99]), now: start + Admission.knownFor + 1), "an address is known for \(Int(Admission.knownFor / 86_400)) days after its last first message that found a device")
 	}
 
 	/// When a phone's unfinished line ends its connection (#908), on a clock of the check's own: 30 seconds with nothing
@@ -440,6 +502,52 @@ enum Units {
 
 	/// A development build's executable names none of the calls that could ask macOS for anything (CONTRIBUTING.md,
 	/// "Testing safely"): no Keychain item, no Secure Enclave key made or read, no Bonjour.
+	/// The texts app/check-release-build.mts looks for in a release build's helper as signs of the development paths
+	/// (`HELPER_DEVELOPMENT_ONLY`) are real ones (#1089): each is in this development build's executable, and in pi²
+	/// Remote's sources only inside `#if PI2_DEVELOPMENT`. Before #1089 one of them was in no source at all, and that part
+	/// of the release check could never fail.
+	static func developmentMarkers(sources: URL, helper: URL) {
+		Check.section("what the release check looks for in pi² Remote is what only a development build has (#1089)")
+		let script = sources.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("check-release-build.mts")
+		let text = (try? String(contentsOf: script, encoding: .utf8)) ?? ""
+		guard let start = text.range(of: "const HELPER_DEVELOPMENT_ONLY = ["), let end = text[start.upperBound...].range(of: "];") else {
+			return Check.expect(false, "HELPER_DEVELOPMENT_ONLY is read from \(script.path)")
+		}
+		let list = String(text[start.upperBound ..< end.lowerBound])
+		let markers = (try? JSON.parse("[" + list + "]")).flatMap { value -> [String]? in
+			guard case let .array(items) = value else { return nil }
+			return items.compactMap(\.stringValue)
+		} ?? []
+		Check.expect(markers.count >= 2, "check-release-build.mts names what only a development helper has", list)
+		let executable = (try? Data(contentsOf: helper)) ?? Data()
+		// Each source line, with whether it is compiled only under PI2_DEVELOPMENT: inside `#if PI2_DEVELOPMENT` before its
+		// `#else`, or after the `#else` of `#if !PI2_DEVELOPMENT`.
+		var lines: [(file: String, text: Substring, development: Bool)] = []
+		let files = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" } ?? []
+		for file in files {
+			var stack: [Bool?] = []
+			for line in ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n", omittingEmptySubsequences: false) {
+				let trimmed = line.trimmingCharacters(in: .whitespaces)
+				if trimmed.hasPrefix("#if ") {
+					let condition = trimmed.dropFirst(4).trimmingCharacters(in: .whitespaces)
+					stack.append(condition == "PI2_DEVELOPMENT" ? true : condition == "!PI2_DEVELOPMENT" ? false : nil)
+				} else if trimmed.hasPrefix("#else") || trimmed.hasPrefix("#elseif"), let top = stack.popLast() {
+					stack.append(top.map { !$0 })
+				} else if trimmed.hasPrefix("#endif") {
+					_ = stack.popLast()
+				} else if !trimmed.hasPrefix("//") {
+					lines.append((file.lastPathComponent, line, stack.contains(true)))
+				}
+			}
+		}
+		Check.expect(lines.count > 1000, "pi² Remote's sources are read", "\(lines.count) lines in \(sources.path)")
+		for marker in markers {
+			let found = lines.filter { $0.text.contains(marker) }
+			Check.expect(!found.isEmpty && found.allSatisfy(\.development), "\"\(marker)\" is in pi² Remote's sources, only under #if PI2_DEVELOPMENT", found.isEmpty ? "in no source" : found.filter { !$0.development }.map(\.file).joined(separator: ", "))
+			Check.expect(executable.range(of: Data(marker.utf8)) != nil, "and in a development build's executable, where the release check would find it")
+		}
+	}
+
 	static func nothingOfMacOSInADevelopmentBuild(helper: URL) {
 		Check.section("a development build asks macOS for nothing")
 		let output = Pipe()

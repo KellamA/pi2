@@ -38,9 +38,7 @@ protocol PhoneLink: AnyObject {
 /// must then be exactly that many bytes: the initiator waits for the answer before it sends anything more.
 final class TCPLink: PhoneLink {
 	private let io: SocketIO
-	private var framing = LengthFraming()
-	private var firstBytes = Data()
-	private var firstDone = false
+	private var reading = TCPReading()
 
 	var onMessage: (Data) -> Void = { _ in }
 	var acceptsFirst: (Int) -> Bool = { _ in false }
@@ -58,26 +56,10 @@ final class TCPLink: PhoneLink {
 	}
 
 	private func take(_ bytes: Data) {
-		if !firstDone {
-			firstBytes.append(bytes)
-			guard firstBytes.count >= 2 else { return }
-			let length = Int(firstBytes[firstBytes.startIndex]) << 8 | Int(firstBytes[firstBytes.startIndex + 1])
-			guard acceptsFirst(length) else { return onBroken() }
-			guard firstBytes.count >= 2 + length else { return }
-			guard firstBytes.count == 2 + length else { return onBroken() }
-			firstDone = true
-			let message = Data(firstBytes[(firstBytes.startIndex + 2)...])
-			firstBytes = Data()
+		guard let messages = reading.take(bytes, acceptsFirst: acceptsFirst) else { return onBroken() }
+		for message in messages {
 			onMessage(message)
-			return
-		}
-		do {
-			for message in try framing.push(bytes) {
-				onMessage(message)
-				if io.isClosed { return }
-			}
-		} catch {
-			onBroken()
+			if io.isClosed { return }
 		}
 	}
 
@@ -92,6 +74,46 @@ final class TCPLink: PhoneLink {
 	var isClosed: Bool { io.isClosed }
 	func pauseReading() { io.pauseReading() }
 	func resumeReading() { io.resumeReading() }
+}
+
+/// What `TCPLink` makes of the bytes a phone sends, apart from its socket, so that pi2-remote-fuzz runs the very code
+/// (#1089): the first message's length is judged (`acceptsFirst`) before any of its bytes are held, and it must then be
+/// exactly that many bytes, with nothing after it in the same read, since the initiator waits for the answer before it
+/// sends anything more; after it, each message is preceded by its length (`LengthFraming`). Once it gave nil, it gives
+/// nil for good.
+package struct TCPReading: Sendable {
+	private var framing = LengthFraming()
+	private var firstBytes = Data()
+	package private(set) var firstDone = false
+	package private(set) var broken = false
+
+	package init() {}
+
+	/// Bytes as they came from the socket: the whole messages they finish, in order (none yet, or the first message alone),
+	/// or nil when they cannot be read as messages, or as a first message `acceptsFirst` takes, and the link must end.
+	package mutating func take(_ bytes: Data, acceptsFirst: (Int) -> Bool) -> [Data]? {
+		guard !broken else { return nil }
+		if !firstDone {
+			firstBytes.append(bytes)
+			guard firstBytes.count >= 2 else { return [] }
+			let length = Int(firstBytes[firstBytes.startIndex]) << 8 | Int(firstBytes[firstBytes.startIndex + 1])
+			guard acceptsFirst(length) else { return breaks() }
+			guard firstBytes.count >= 2 + length else { return [] }
+			guard firstBytes.count == 2 + length else { return breaks() }
+			firstDone = true
+			let message = Data(firstBytes[(firstBytes.startIndex + 2)...])
+			firstBytes = Data()
+			return [message]
+		}
+		guard let messages = try? framing.push(bytes) else { return breaks() }
+		return messages
+	}
+
+	private mutating func breaks() -> [Data]? {
+		broken = true
+		firstBytes = Data()
+		return nil
+	}
 }
 
 /// Where a phone's connection came from: a TCP peer on the home or direct path, with the interface it came by when that

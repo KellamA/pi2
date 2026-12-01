@@ -1,0 +1,2 @@
+### For contributors
+- `pi2-remote-fuzz` now runs pi² Remote's own parsers too, through its code: `JSONScan` against RemoteKit's reader, a session's lines and the engine's line made of them, the TCP path's first message and the messages after it, and the relay path's link. `pi2-remote-helper-check` now checks that what `app/check-release-build.mts` looks for in a release build of pi² Remote is in a development build and only under `#if PI2_DEVELOPMENT`, which caught a text that was no longer anywhere.

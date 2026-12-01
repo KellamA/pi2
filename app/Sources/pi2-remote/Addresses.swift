@@ -125,13 +125,30 @@ package enum MacAddresses {
 /// message (5.4, 3.4; the security reads of #767 and #675). A first message costs pi² Remote eight trials of key
 /// agreement before anything is authenticated, so it is limited by source and in all; a handshake that found its device
 /// is limited for that device too. A source is an IPv4 address or an IPv6 /64, which one host holds whole.
+///
+/// A flood of first messages that find no device cannot keep a paired device out (#1089): the limit for all applies to
+/// each kind of source apart (`SourceKind`), so that addresses that cost nothing (IPv6 on the Mac's own link) cannot use
+/// up IPv4's; and a source whose first message found a paired device is known for 30 days (`knownSourcesKept` of
+/// them), and its first messages are tried whatever the others sent, within its own limit. What a flood can cost is
+/// bounded all the same: at most `unknownFirstMessagesPerMinute` first messages a minute from each kind of unknown
+/// source, and `firstMessagesPerSourcePerMinute` from each known one, `maxTriedPerMinute` in all, eight trials each.
 package final class Admission: @unchecked Sendable {
 	package static let maxPending = 8
 	package static let maxPendingPerSource = 4
 	package static let firstMessagesPerSourcePerMinute = 20
-	/// First messages that found no paired device, in all: eight trials cost under a millisecond, so this many a minute
-	/// is cheap, and a real phone's, which find their device, are not counted in it (D1).
+	/// First messages that found no paired device, from each kind of source: eight trials cost under a millisecond, so
+	/// this many a minute is cheap, and a real phone's, which find their device, are not counted in it (D1).
 	package static let unknownFirstMessagesPerMinute = 600
+	/// The sources whose first message found a paired device, remembered by when it last did: tried past the limit for
+	/// all (#1089). The least recent goes first when more found one; a real Mac's phones use a few.
+	package static let knownSourcesKept = 64
+	package static let knownFor: TimeInterval = 30 * 24 * 3600
+	/// The most first messages tried in a minute, whatever is sent: each kind's unknown ones, and each known source's.
+	package static let maxTriedPerMinute = SourceKind.allCases.count * unknownFirstMessagesPerMinute + knownSourcesKept * firstMessagesPerSourcePerMinute
+
+	/// What the limit for all is counted by: an IPv4 address, an IPv6 address on the Mac's own link (each a source of its
+	/// own, and so free to a host there, which can take as many as it likes), or any other IPv6 /64.
+	package enum SourceKind: CaseIterable, Sendable { case ipv4, ownLink, elsewhere }
 	package static let handshakesPerDevicePerMinute = 6
 	package static let window: TimeInterval = 60
 	/// How long a connection may take to send its first message (D1): a phone sends it at once.
@@ -145,7 +162,8 @@ package final class Admission: @unchecked Sendable {
 
 	private var pending: [IPAddress: Int] = [:]
 	private var firstMessages: [IPAddress: [TimeInterval]] = [:]
-	private var unknown: [TimeInterval] = []
+	private var unknown: [SourceKind: [TimeInterval]] = [:]
+	private var known: [IPAddress: TimeInterval] = [:]
 	private var handshakes: [String: [TimeInterval]] = [:]
 	private var seen: [Data: TimeInterval] = [:]
 
@@ -170,13 +188,19 @@ package final class Admission: @unchecked Sendable {
 	}
 
 	/// What the limits count `source` as (`IPAddress.limitKey`), with the Mac's own prefixes as they are now.
-	package func sourceKey(_ source: IPAddress) -> IPAddress {
+	package func sourceKey(_ source: IPAddress) -> IPAddress { counted(source).key }
+
+	/// The kind of source `source` is, for the limit for all.
+	package func kind(of source: IPAddress) -> SourceKind { counted(source).kind }
+
+	private func counted(_ source: IPAddress) -> (key: IPAddress, kind: SourceKind) {
 		let now = Date().timeIntervalSince1970
 		if !fixedPrefixes, now - prefixesRead > 10 {
 			localPrefixes = MacAddresses.prefixes()
 			prefixesRead = now
 		}
-		return source.limitKey(localPrefixes: localPrefixes)
+		guard case .v6 = source else { return (source, .ipv4) }
+		return source.countedByItself(localPrefixes: localPrefixes) ? (source, .ownLink) : (source.limitKey(localPrefixes: localPrefixes), .elsewhere)
 	}
 
 	package var pendingCount: Int { pending.values.reduce(0, +) }
@@ -200,13 +224,14 @@ package final class Admission: @unchecked Sendable {
 		pending[key] = count > 1 ? count - 1 : nil
 	}
 
-	/// A first message from `source`, before any key agreement: allowed, or over a limit.
+	/// A first message from `source`, before any key agreement: allowed, or over a limit. Its source's own limit always
+	/// holds; the limit for all, of its kind, only for a source not known (`found`).
 	package func firstMessage(from source: IPAddress, now: TimeInterval) -> Bool {
-		let key = sourceKey(source)
-		unknown.removeAll { now - $0 >= Self.window }
+		let (key, kind) = counted(source)
 		var mine = (firstMessages[key] ?? []).filter { now - $0 < Self.window }
-		guard unknown.count < Self.unknownFirstMessagesPerMinute, mine.count < Self.firstMessagesPerSourcePerMinute else {
-			firstMessages[key] = mine
+		guard mine.count < Self.firstMessagesPerSourcePerMinute, isKnown(key, now: now) || spent(kind, now: now) < Self.unknownFirstMessagesPerMinute else {
+			// Nothing kept for a source refused with nothing this minute: a flood from new addresses holds no memory.
+			firstMessages[key] = mine.isEmpty ? nil : mine
 			return false
 		}
 		mine.append(now)
@@ -215,8 +240,34 @@ package final class Admission: @unchecked Sendable {
 		return true
 	}
 
-	/// A first message found no paired device: it counts against the limit for all.
-	package func unknownFirstMessage(now: TimeInterval) { unknown.append(now) }
+	/// A first message from `source` found no paired device: it counts against the limit for all of its kind, unless its
+	/// source is known (which its own limit holds).
+	package func unknownFirstMessage(from source: IPAddress, now: TimeInterval) {
+		let (key, kind) = counted(source)
+		guard !isKnown(key, now: now) else { return }
+		_ = spent(kind, now: now)
+		unknown[kind, default: []].append(now)
+	}
+
+	/// A first message from `source` found its paired device: the source is known from now on, for `knownFor`.
+	package func found(from source: IPAddress, now: TimeInterval) {
+		let key = counted(source).key
+		known = known.filter { now - $0.value < Self.knownFor }
+		known[key] = now
+		while known.count > Self.knownSourcesKept, let oldest = known.min(by: { $0.value < $1.value }) { known.removeValue(forKey: oldest.key) }
+	}
+
+	/// Whether a first message from `source` found a paired device within `knownFor`.
+	package func isKnown(_ source: IPAddress, now: TimeInterval) -> Bool {
+		guard let at = known[counted(source).key] else { return false }
+		return now - at < Self.knownFor
+	}
+
+	/// How many first messages of this kind found no device in the last minute, forgetting older ones.
+	private func spent(_ kind: SourceKind, now: TimeInterval) -> Int {
+		unknown[kind]?.removeAll { now - $0 >= Self.window }
+		return unknown[kind]?.count ?? 0
+	}
 
 	/// Whether this first message was seen before, from a device, within `replayKept` (its ephemeral key, the first 32
 	/// bytes, is fresh in every real handshake).
@@ -250,10 +301,16 @@ extension IPAddress {
 	/// (link-local, unique-local, or in a prefix the Mac has on an interface) by itself, since every host on that link
 	/// shares its /64 and fe80::/64 with the phone; any other IPv6 address by its /64, which one host holds whole.
 	package func limitKey(localPrefixes: [(IPAddress, Int)]) -> IPAddress {
-		guard case let .v6(bytes) = self else { return self }
-		if isLinkLocal || bytes[0] & 0xFE == 0xFC || isLoopback { return self }
-		if localPrefixes.contains(where: { contains(self, in: $0.0, length: $0.1) }) { return self }
+		guard case let .v6(bytes) = self, !countedByItself(localPrefixes: localPrefixes) else { return self }
 		return .v6(Array(bytes[0 ..< 8]) + Array(repeating: 0, count: 8))
+	}
+
+	/// Whether the listener's limits count this address by itself: IPv4, and IPv6 on the Mac's own link (link-local,
+	/// unique-local, loopback, or in a prefix the Mac has on an interface).
+	package func countedByItself(localPrefixes: [(IPAddress, Int)]) -> Bool {
+		guard case let .v6(bytes) = self else { return true }
+		if isLinkLocal || bytes[0] & 0xFE == 0xFC || isLoopback { return true }
+		return localPrefixes.contains { contains(self, in: $0.0, length: $0.1) }
 	}
 
 	/// 100.64.0.0/10, RFC 6598's shared address space: carrier-grade NAT's, and the range private networks such as

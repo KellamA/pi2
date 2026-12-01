@@ -30,7 +30,7 @@ jq -n '{
 			settings: [{kind: {unsafeFlags: {_0: ["-Xlinker", "-rpath"]}}, tool: "linker"}], packageAccess: true},
 		{name: "pi2-remote-check", path: "Sources/pi2-remote-check", type: "executable", dependencies: [{byName: ["RemoteKit", null]}],
 			exclude: ["vectors"], resources: [], settings: [], packageAccess: true},
-		{name: "pi2-remote-fuzz", path: "Sources/pi2-remote-fuzz", type: "executable", dependencies: [{byName: ["RemoteKit", null]}],
+		{name: "pi2-remote-fuzz", path: "Sources/pi2-remote-fuzz", type: "executable", dependencies: [{byName: ["RemoteKit", null]}, {byName: ["pi2-remote", null]}],
 			exclude: [], resources: [], settings: [], packageAccess: true},
 		{name: "pi2-remote", path: "Sources/pi2-remote", type: "regular", dependencies: [{byName: ["RemoteKit", null]}], exclude: [], resources: [],
 			settings: [{condition: {config: "debug", platformNames: []}, kind: {define: {_0: "PI2_DEVELOPMENT"}}, tool: "swift"}], packageAccess: true},
@@ -100,8 +100,11 @@ expect_refused "RemoteKit with a plugin" "it uses a plugin" "$(target RemoteKit)
 expect_refused "RemoteKit depending on a target" "it depends on other than []" "$(target RemoteKit).dependencies = [{byName: [\"PiModels\", null]}]"
 expect_refused "RemoteKit depending on a product" "it depends on other than []" "$(target RemoteKit).dependencies = [{product: [\"Sparkle\", \"Sparkle\", null, null]}]"
 expect_refused "the check depending on more" "it depends on other than [\"RemoteKit\"]" "$(target pi2-remote-check).dependencies += [{byName: [\"PiModels\", null]}]"
-expect_refused "the fuzzer depending on RemoteKit on one platform only" "it depends on other than [\"RemoteKit\"]" "$(target pi2-remote-fuzz).dependencies = [{byName: [\"RemoteKit\", {platformNames: [\"linux\"]}]}]"
-expect_refused "the fuzzer as a target dependency of another kind" "it depends on other than [\"RemoteKit\"]" "$(target pi2-remote-fuzz).dependencies = [{target: [\"RemoteKit\", null]}]"
+expect_refused "the fuzzer depending on RemoteKit on one platform only" "it depends on other than [\"RemoteKit\",\"pi2-remote\"]" "$(target pi2-remote-fuzz).dependencies = [{byName: [\"RemoteKit\", {platformNames: [\"linux\"]}]}, {byName: [\"pi2-remote\", null]}]"
+expect_refused "the fuzzer as a target dependency of another kind" "it depends on other than [\"RemoteKit\",\"pi2-remote\"]" "$(target pi2-remote-fuzz).dependencies = [{target: [\"RemoteKit\", null]}, {byName: [\"pi2-remote\", null]}]"
+# The fuzzer runs pi² Remote's own parsers through its code (#1089): that, and nothing more of it.
+expect_refused "the fuzzer on RemoteKit alone, so pi² Remote's own parsers go unfuzzed" "it depends on other than [\"RemoteKit\",\"pi2-remote\"]" "$(target pi2-remote-fuzz).dependencies = [{byName: [\"RemoteKit\", null]}]"
+expect_refused "the fuzzer depending on pi² Remote's program too" "pi2-remote-fuzz: it depends on pi2-remote-helper, which no target may depend on" "$(target pi2-remote-fuzz).dependencies += [{byName: [\"pi2-remote-helper\", null]}]"
 expect_refused "RemoteKit made an executable" "it is not a regular target" "$(target RemoteKit).type = \"executable\""
 expect_refused "a field the check does not know" "fields this check does not know: linkerHints" "$(target RemoteKit).linkerHints = []"
 expect_refused "RemoteKit gone" "there are 0 targets of that name" "del(.targets[] | select(.name == \"RemoteKit\"))"
@@ -126,7 +129,7 @@ expect_refused "pi² Remote's program with a define" "pi2-remote-helper: it has 
 expect_refused "pi² Remote depending on more" "pi2-remote: it depends on other than" "$(target pi2-remote).dependencies += [{byName: [\"PiModels\", null]}]"
 expect_refused "pi² Remote's program built from another target" "pi2-remote-helper: it depends on other than" "$(target pi2-remote-helper).dependencies = [{byName: [\"PiModels\", null]}]"
 expect_refused "pi² Remote's check gone" "pi2-remote-helper-check: there are 0 targets of that name" "del(.targets[] | select(.name == \"pi2-remote-helper-check\"))"
-expect_refused "another target depending on pi² Remote's code" "pi2: it depends on pi2-remote, which only pi2-remote-helper and pi2-remote-helper-check may" "$(target pi2).dependencies += [{byName: [\"pi2-remote\", null]}]"
+expect_refused "another target depending on pi² Remote's code" "pi2: it depends on pi2-remote, which only pi2-remote-helper and pi2-remote-helper-check and pi2-remote-fuzz may" "$(target pi2).dependencies += [{byName: [\"pi2-remote\", null]}]"
 expect_refused "another target depending on pi² Remote's code as a target" "Other: it depends on pi2-remote" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"executable\", dependencies: [{target: [\"pi2-remote\", null]}], exclude: [], resources: [], settings: []}]"
 expect_refused "a target built from inside pi² Remote's folder" "which is pi2-remote's" ".targets += [{name: \"Relay\", path: \"Sources/pi2-remote/Relay\", type: \"regular\", dependencies: [], exclude: [], resources: [], settings: []}]"
 expect_refused "another target depending on pi² Remote's program, which carries its code" "Other: it depends on pi2-remote-helper, which no target may depend on" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"regular\", dependencies: [{byName: [\"pi2-remote-helper\", null]}], exclude: [], resources: [], settings: []}]"

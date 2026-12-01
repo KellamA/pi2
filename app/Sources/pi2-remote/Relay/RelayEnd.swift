@@ -107,7 +107,7 @@ package struct RelayRegistration: Sendable, Equatable {
 	}
 }
 
-final class RelayEnd: @unchecked Sendable {
+final class RelayEnd: RelayLinkOwner, @unchecked Sendable {
 	private unowned let remote: Remote
 	/// The relay path's limits before a channel authenticates, apart from the home listener's: a relay cannot use up the
 	/// home path's, nor the home path the relay's.

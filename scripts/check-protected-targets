@@ -47,7 +47,8 @@ PI2_DEVELOPMENT_IN_DEBUG='[{"condition":{"config":"debug","platformNames":[]},"k
 TARGETS=(
 	'RemoteKit|regular|[]|[]|[]'
 	'pi2-remote-check|executable|["vectors"]|["RemoteKit"]|[]'
-	'pi2-remote-fuzz|executable|[]|["RemoteKit"]|[]'
+	# The fuzzer runs pi² Remote's own parsers through its code too (#1089).
+	'pi2-remote-fuzz|executable|[]|["RemoteKit","pi2-remote"]|[]'
 	# The relay client's checks and the protocol test's program (#678).
 	'pi2-relay-check|executable|[]|["RemoteKit"]|[]'
 	"pi2-remote|regular|[]|[\"RemoteKit\"]|$PI2_DEVELOPMENT_IN_DEBUG"
@@ -58,9 +59,9 @@ TARGETS=(
 # test-only entry points, or a stand-in for the checks, to whatever builds on the package) and pi² Remote, which runs
 # only as the engine's own child inside the app's bundle (a product would hand it to the iPhone app's project).
 NO_PRODUCT='["pi2-remote-check","pi2-remote-fuzz","pi2-relay-check","pi2-remote","pi2-remote-helper","pi2-remote-helper-check"]'
-# The targets that may depend on each of pi² Remote's three: its code on its program and its check, and nothing on
-# either of those, which carry its code with them.
-REMOTE_USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check"],"pi2-remote-helper":[],"pi2-remote-helper-check":[]}'
+# The targets that may depend on each of pi² Remote's three: its code on its program, its check and the fuzzer, and
+# nothing on either of the first two, which carry its code with them.
+REMOTE_USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check","pi2-remote-fuzz"],"pi2-remote-helper":[],"pi2-remote-helper-check":[]}'
 # The Swift tools version the owner reviewed: a new one can change what a description means, and is the owner's.
 TOOLS_VERSION='6.0.0'
 # The packages app/Package.swift may depend on, by address. A new one is the owner's to allow.

@@ -446,7 +446,8 @@ jobs:
       - name: Check RemoteKit's channel and sealing
         working-directory: app
         run: .build/debug/pi2-remote-check
-      # Every RemoteKit parser that reads bytes from the network, against mutated and random input: a fixed seed, a minute.
+      # Every RemoteKit and pi² Remote parser that reads bytes from the network (#1089), against mutated and random input:
+      # a fixed seed, a minute.
       - name: Fuzz RemoteKit's parsers
         working-directory: app
         run: .build/debug/pi2-remote-fuzz --seed 674 --seconds 60
