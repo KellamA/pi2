@@ -98,6 +98,10 @@ enum PushCategories {
 
 /// A button or a tap on one of pi²'s notifications, as the app reads it to open the card (P22 answers it): which
 /// button, the need, its kind, project and conversation, and what was typed for **Reply**.
+///
+/// **Everything here but the button and the reply is what the notification's `userInfo` says**, which a push that
+/// skipped the service extension writes as it likes (#1084). Nothing acts on it until `PushNoticeCheck` has found the
+/// record the extension kept under `notice` and the record agrees: the record, never this, says what may be answered.
 struct PushResponse: Equatable, Sendable {
     /// Nil for a tap on the notification itself, or a button this build does not know.
     let action: PushCategories.Action?
@@ -106,9 +110,12 @@ struct PushResponse: Equatable, Sendable {
     let projectId: String?
     let conversationId: Int?
     let reply: String?
+    /// The token the extension recorded the notice under (`PushNoticeRecords`); nil on a notification it did not make.
+    let notice: String?
 
     init(action identifier: String, userInfo: [AnyHashable: Any], reply: String?) {
         action = PushCategories.Action(rawValue: identifier)
+        notice = userInfo[PushUserInfo.notice] as? String
         need = userInfo[PushUserInfo.need] as? String
         kind = (userInfo[PushUserInfo.kind] as? String).flatMap(PushKind.init(rawValue:))
         projectId = userInfo[PushUserInfo.projectId] as? String
@@ -124,8 +131,10 @@ struct PushResponse: Equatable, Sendable {
 }
 
 /// The keys of a shown notification's `userInfo`, which the service extension writes and the app reads. Nothing of the
-/// push's own payload is kept, `sealed` included.
+/// push's own payload is kept, `sealed` included. A push that skips the extension can write any of them, `notice`
+/// included, but cannot know a token the extension made (`PushNoticeRecords`).
 enum PushUserInfo {
+    static let notice = "notice"
     static let need = "need"
     static let kind = "kind"
     static let projectId = "projectId"

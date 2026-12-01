@@ -47,6 +47,9 @@ final class PhoneSurfaces {
     @ObservationIgnored private let answer: @MainActor (PushResponse) async -> Void
     /// The service extension's file, wiped when the pairing ends: nil without the app group (#682).
     @ObservationIgnored private let pushInbox: PushInbox?
+    /// What the service extension recorded of the notices it verified (#1084): a tap opens what its record names, and
+    /// nothing else; wiped when the pairing ends. Nil without the shared Keychain group, where no push opens.
+    @ObservationIgnored private let noticeRecords: (any PushNoticeRecords)?
     /// The needs the Mac listed when last connected, to tell which went.
     @ObservationIgnored private var lastNeeds: Set<String>?
     /// Whether a Mac is paired (`PhoneLink.paired`): nothing of the Mac is written for an extension before pairing.
@@ -71,6 +74,7 @@ final class PhoneSurfaces {
         shareWay: @escaping @MainActor () -> AppShareSender.Way = { .none },
         keep: @escaping @MainActor (_ method: String, _ params: [String: Any]) throws -> Void = { _, _ in throw StoreError("Open pi² with Face ID first.") },
         pushInbox: PushInbox? = nil,
+        noticeRecords: (any PushNoticeRecords)? = nil,
         takeAway: @escaping @MainActor (Set<String>) async -> Void = { _ in },
         notificationsBack: @escaping @MainActor () -> Void = {},
         answer: @escaping @MainActor (PushResponse) async -> Void = { _ in },
@@ -78,6 +82,7 @@ final class PhoneSurfaces {
         activitiesFile: URL? = ProjectActivityFollowing.standardFile
     ) {
         self.pushInbox = pushInbox
+        self.noticeRecords = noticeRecords
         self.takeAway = takeAway
         self.notificationsBack = notificationsBack
         self.answer = answer
@@ -105,6 +110,7 @@ final class PhoneSurfaces {
 
     /// The app's own: made with the link's pairing, store and Outbox.
     convenience init(link: PhoneLink) {
+        let records = PushNoticeKeychain.shared
         self.init(
             session: link.session,
             paired: { [weak link] in link?.paired ?? false },
@@ -115,7 +121,8 @@ final class PhoneSurfaces {
                 _ = try link.outbox.add(method, params)
             },
             pushInbox: PushInbox.shared,
-            takeAway: { needs in await PushRemoval.takeAway(needs: needs) },
+            noticeRecords: records,
+            takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) },
             notificationsBack: { AppNotifications.shared.install() },
             answer: { [weak link] response in
                 guard let link else { return }
@@ -127,8 +134,8 @@ final class PhoneSurfaces {
                         guard let link else { return false }
                         return !link.paired || link.keyring.session.state == .open
                     },
-                    outbox: link.outbox, mailbox: PushMailbox.forLink(link),
-                    takeAway: { needs in await PushRemoval.takeAway(needs: needs) })
+                    outbox: link.outbox, mailbox: PushMailbox.forLink(link), records: records,
+                    takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) })
             }
         )
     }
@@ -240,9 +247,10 @@ final class PhoneSurfaces {
     // MARK: - Notifications (#690)
 
     /// A notification's tap or button: its card's screen, once Face ID has opened the session; a button then answers
-    /// once the card is shown (P22, `PushActions`), with no further tap.
+    /// once the card is shown (P22, `PushActions`), with no further tap. The screen is the one the extension's record of
+    /// the notification names; with none, all of Needs you, and nothing is answered (#1084).
     func pushTapped(_ response: PushResponse) {
-        pendingRoute = response.route
+        pendingRoute = response.route(PushNoticeCheck.record(for: response, in: noticeRecords, now: Date()))
         Task { await answer(response) }
     }
 
@@ -291,6 +299,7 @@ final class PhoneSurfaces {
         forgetTheMac()
         lastNeeds = nil
         Task { await activities.endAll() }
+        noticeRecords?.wipe()
         do {
             try pushInbox?.wipe()
         } catch {

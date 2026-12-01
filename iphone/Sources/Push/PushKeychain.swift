@@ -19,13 +19,24 @@ struct PushKeychain: Sendable {
     /// unsigned build has no Keychain, and in the simulator this finds nothing).
     static let accessGroup: String? = KeychainGroup.id
 
+    /// Reads an item by its name: the Keychain's, or in the tests the stand-in the pairing's own code wrote to.
+    private let item: @Sendable (_ account: String) throws -> Data?
+
+    init() {
+        item = { try Self.read($0) }
+    }
+
+    init(reading item: @escaping @Sendable (_ account: String) throws -> Data?) {
+        self.item = item
+    }
+
     /// The keys, or nil if the phone has none (not paired, or the items cannot be read).
     func keys() throws -> PushKeys? {
-        guard let record = try read(Self.recordKeyItem), let mac = try read(Self.macRecordItem) else { return nil }
+        guard let record = try item(Self.recordKeyItem), let mac = try item(Self.macRecordItem) else { return nil }
         return try PushMacRecord.keys(recordKey: record, macRecord: mac)
     }
 
-    private func read(_ account: String) throws -> Data? {
+    private static func read(_ account: String) throws -> Data? {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -45,18 +56,17 @@ struct PushKeychain: Sendable {
     }
 }
 
-/// What the phone keeps of its Mac (`KeyItem.macRecord`), as far as a push needs it. Its form is the pairing's (#680's
-/// pairing, not built yet: "bytes in, bytes out"); this reads it as #690 assumes the pairing will keep it, a JSON
-/// object holding at least `pairing`, `device` (this phone's id, which `paired` gives), `identityKey` and `recordKey`
-/// (the Mac's, SPKI DER in base64url, as the pairing payload's `i` and `r`). The pairing either keeps it so or changes
-/// this reading with it.
+/// What the phone keeps of its Mac (`KeyItem.macRecord`), as far as a push needs it: the pairing's own record
+/// (`PairingRecord`, which the pairing writes with `encoded()`), read by the same type, so that the two cannot name its
+/// fields differently (#1084). Of it, the pairing's id, this phone's id, and the Mac's identity key and record key (SPKI
+/// DER in base64url, as the pairing payload's `i` and `r`).
 enum PushMacRecord {
     static func keys(recordKey: Data, macRecord: Data) throws -> PushKeys {
-        guard let record = try? JSONSerialization.jsonObject(with: macRecord) as? [String: Any],
-              let pairing = record["pairing"] as? String, let device = record["device"] as? String,
-              let identity = (record["identityKey"] as? String).flatMap(PushBase64URL.decode),
-              let macRecord = (record["recordKey"] as? String).flatMap(PushBase64URL.decode)
+        guard let record = try? PairingRecord.decoded(from: macRecord),
+              !record.pairing.isEmpty, !record.device.isEmpty,
+              let identity = PushBase64URL.decode(record.macIdentityKey),
+              let macRecord = PushBase64URL.decode(record.macRecordKey)
         else { throw PushRefusal.noKeys }
-        return PushKeys(pairing: pairing, device: device, recordKey: recordKey, macRecordKey: macRecord, macIdentityKey: identity)
+        return PushKeys(pairing: record.pairing, device: record.device, recordKey: recordKey, macRecordKey: macRecord, macIdentityKey: identity)
     }
 }

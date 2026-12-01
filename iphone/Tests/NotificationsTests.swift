@@ -97,13 +97,25 @@ struct NotificationsTests {
         try JSONDecoder().decode(T.self, from: try JSONSerialization.data(withJSONObject: object))
     }
 
-    /// A response as a notification's button gives it (`PushUserInfo`'s keys).
-    private func response(_ action: PushCategories.Action?, kind: String? = "approval", need: String? = "n1", reply: String? = nil) -> PushResponse {
+    /// What the service extension recorded of the notices it showed (#1084), as the runner reads it.
+    private let records = PushNoticeMemory()
+
+    /// A response as a notification's button gives it (`PushUserInfo`'s keys), on a notice the extension recorded in
+    /// `records` as it does one it verified, shown whole unless said.
+    private func response(
+        _ action: PushCategories.Action?, kind: String? = "approval", need: String? = "n1", reply: String? = nil, whole: Bool = true
+    ) -> PushResponse {
         var userInfo: [AnyHashable: Any] = [:]
         if let need { userInfo[PushUserInfo.need] = need }
         if let kind { userInfo[PushUserInfo.kind] = kind }
         userInfo[PushUserInfo.projectId] = "p-1"
         userInfo[PushUserInfo.conversationId] = 9
+        if let token = PushNoticeToken.make() {
+            try? records.keep(
+                PushNoticeRecord(item: "item-\(token)", need: need, kind: kind, whole: whole, projectId: "p-1", conversationId: 9, kept: Date()),
+                as: token)
+            userInfo[PushUserInfo.notice] = token
+        }
         return PushResponse(action: action?.rawValue ?? "", userInfo: userInfo, reply: reply)
     }
 
@@ -191,7 +203,7 @@ struct NotificationsTests {
         let engine = session(on: transport)
         var taken: Set<String> = []
         await PushActions.run(
-            response(.deny), session: engine, isOpen: { true }, outbox: nil, mailbox: nil,
+            response(.deny), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
             takeAway: { taken = $0 }, faceIDWithin: .seconds(2), cardWithin: .seconds(5))
         let sent = try #require(try params(transport))
         #expect(sent.method == "inbox.decide")
@@ -205,7 +217,7 @@ struct NotificationsTests {
         let engine = session(on: transport)
         let open = Mutex(false)
         async let run: Void = PushActions.run(
-            response(.deny), session: engine, isOpen: { open.withLock { $0 } }, outbox: nil, mailbox: nil,
+            response(.deny), session: engine, isOpen: { open.withLock { $0 } }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .seconds(30), cardWithin: .seconds(5))
         // Nothing sent while pi² is locked.
         try await Task.sleep(for: .milliseconds(300))
@@ -222,7 +234,7 @@ struct NotificationsTests {
         let transport = CardTransport(needs: [needJSON("n1", kind: "approval")])
         let engine = session(on: transport)
         await PushActions.run(
-            response(.deny), session: engine, isOpen: { false }, outbox: nil, mailbox: nil,
+            response(.deny), session: engine, isOpen: { false }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .milliseconds(300), cardWithin: .milliseconds(300))
         #expect(answers(transport).isEmpty)
     }
@@ -233,7 +245,7 @@ struct NotificationsTests {
         let transport = CardTransport(needs: [needJSON("other", kind: "approval")])
         let engine = session(on: transport)
         await PushActions.run(
-            response(.deny), session: engine, isOpen: { true }, outbox: nil, mailbox: nil,
+            response(.deny), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .milliseconds(500))
         #expect(answers(transport).isEmpty)
     }
@@ -255,11 +267,11 @@ struct NotificationsTests {
         ])])
         let engine = session(on: transport)
         await PushActions.run(
-            response(.allowOnce), session: engine, isOpen: { true }, outbox: nil, mailbox: nil,
+            response(.allowOnce), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
         #expect(answers(transport).isEmpty, "Allow once on a call partly hidden sends nothing")
         await PushActions.run(
-            response(.deny), session: engine, isOpen: { true }, outbox: nil, mailbox: nil,
+            response(.deny), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
         let sent = try #require(try params(transport))
         #expect(sent.method == "inbox.decide" && sent.params.contains(#""decision":"deny""#))
@@ -320,7 +332,7 @@ struct NotificationsTests {
         let ends = mailboxEnds(presence: presence)
         let courier = PushMailbox(ends: { ends.ends }, put: { put.append(($0, $1, $2)) })
         await PushActions.run(
-            response(.allowOnce), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier,
+            response(.allowOnce), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
             takeAway: { taken = $0 }, tell: { said.append($0) }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
         // The Outbox kept it, the mailbox took it: the entry says so, and the notification went.
         #expect(outbox.items.count == 1)
@@ -354,7 +366,7 @@ struct NotificationsTests {
         let ends = mailboxEnds(presence: presence)
         let courier = PushMailbox(ends: { ends.ends }, put: { put.append(($0, $1, $2)) })
         await PushActions.run(
-            response(.allow, kind: "reach"), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier,
+            response(.allow, kind: "reach"), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
             takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
         let handed = try #require(put.first)
         #expect(handed.presence, "a widening answer keeps for an hour")
@@ -370,7 +382,7 @@ struct NotificationsTests {
         let ends = mailboxEnds(presence: SoftwarePresenceKey())
         let courier = PushMailbox(ends: { ends.ends }, put: { _, _, _ in throw KeysError.sessionNotOpen })
         await PushActions.run(
-            response(.allowOnce), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier,
+            response(.allowOnce), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
             takeAway: { _ in }, tell: { said.append($0) }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
         #expect(outbox.items.count == 1)
         #expect(outbox.items.first?.isPending == true, "still waiting, to go when the Mac can be reached")
@@ -384,9 +396,147 @@ struct NotificationsTests {
         let engine = session(on: transport)
         for action in [nil, PushCategories.Action.open] {
             await PushActions.run(
-                response(action), session: engine, isOpen: { true }, outbox: nil, mailbox: nil,
+                response(action), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
                 takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
         }
         #expect(answers(transport).isEmpty)
+    }
+
+    // MARK: - Only a notification the extension verified answers (#1084)
+
+    /// The cards a forged push could name: an approval, a question, a proposed rule and a request for more reach, each
+    /// with the Inbox's approval beside it, as the engine holds them.
+    private func everyKindsCard() -> CardTransport {
+        CardTransport(
+            needs: [
+                needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "rm -rf ~"]]),
+                needJSON("n2", kind: "question", fields: ["question": "Q?", "blocking": false]),
+                needJSON("n3", kind: "rule", fields: ["text": "Push to main", "binds": "everyone"]),
+                needJSON("n4", kind: "reach", fields: ["change": ["summary": "Full access"]]),
+            ],
+            inbox: [["id": "n1", "kind": "approval", "conversationId": 9, "callId": "c1", "tool": "bash",
+                     "arguments": ["command": "rm -rf ~"], "title": "T", "agentName": "Forge", "rootConversationId": 9]])
+    }
+
+    /// The four buttons that answer on what a notification shows, each on the card it names.
+    private static let forgeable: [(action: PushCategories.Action, kind: String, need: String, reply: String?)] = [
+        (.allowOnce, "approval", "n1", nil), (.reply, "question", "n2", "yes"), (.accept, "rule", "n3", nil), (.allow, "reach", "n4", nil),
+    ]
+
+    /// **A push that skipped the service extension answers nothing** (M1 of the reading for #712): its payload, as the
+    /// relay or whoever holds the push key can send it with no `mutable-content`, becomes the notification's `userInfo`
+    /// as it is, and names a real need with pi²'s buttons. Allow once, Reply, Accept and Allow… on it send nothing, even
+    /// where the extension verified a notice of the same need and its item id is known, and even with a token of its own.
+    @Test func aPushTheExtensionNeverSawAnswersNothing() async throws {
+        let transport = everyKindsCard()
+        let engine = session(on: transport)
+        for (action, kind, need, reply) in Self.forgeable {
+            // The real notice of that need, as the extension verified and recorded it.
+            let real = response(action, kind: kind, need: need)
+            let token = try #require(real.notice)
+            let item = try #require(try records.read(token)?.item)
+            let forged: [[AnyHashable: Any]] = [
+                ["aps": ["alert": ["title": "Forge needs approval", "body": "bash: npm test"], "category": "pi2.\(kind)"],
+                 "need": need, "kind": kind, "item": item, "projectId": "p-1", "conversationId": 9],
+                ["aps": ["alert": "bash: npm test", "category": "pi2.\(kind)"], "need": need, "kind": kind,
+                 "notice": try #require(PushNoticeToken.make())],
+                ["aps": ["alert": "bash: npm test", "category": "pi2.\(kind)"], "need": need, "kind": kind, "notice": ""],
+            ]
+            for payload in forged {
+                await PushActions.run(
+                    PushResponse(action: action.rawValue, userInfo: payload, reply: reply), session: engine, isOpen: { true },
+                    outbox: nil, mailbox: nil, records: records, takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+            }
+            #expect(answers(transport).isEmpty, "a forged \(action.rawValue) answered \(need)")
+        }
+        // With no records at all, nothing answers either: fail closed.
+        await PushActions.run(
+            response(.allowOnce, kind: "approval", need: "n1"), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: nil,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(answers(transport).isEmpty)
+    }
+
+    /// A notice the extension verified, whose `need` or `kind` was changed afterwards (or that names another card),
+    /// answers nothing: only the need and kind it recorded may be answered, and only with the buttons of what it showed.
+    @Test func aVerifiedNoticeWhoseNeedOrKindChangedAnswersNothing() async throws {
+        let transport = everyKindsCard()
+        let engine = session(on: transport)
+        func changed(_ response: PushResponse, need: String? = nil, kind: String? = nil) -> PushResponse {
+            var info: [AnyHashable: Any] = [
+                PushUserInfo.need: need ?? response.need ?? "", PushUserInfo.kind: kind ?? response.kind?.rawValue ?? "",
+                PushUserInfo.projectId: "p-1", PushUserInfo.conversationId: 9,
+            ]
+            info[PushUserInfo.notice] = response.notice
+            return PushResponse(action: response.action?.rawValue ?? "", userInfo: info, reply: response.reply)
+        }
+        // A notice of the question n2 made to answer the approval n1, by its need, by its kind, and by both.
+        let question = response(.reply, kind: "question", need: "n2", reply: "yes")
+        for forged in [changed(question, need: "n1"), changed(question, kind: "approval"), changed(question, need: "n1", kind: "approval")] {
+            await PushActions.run(
+                PushResponse(action: PushCategories.Action.allowOnce.rawValue, userInfo: [
+                    PushUserInfo.need: forged.need ?? "", PushUserInfo.kind: forged.kind?.rawValue ?? "", PushUserInfo.notice: forged.notice ?? "",
+                ], reply: nil),
+                session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+                takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+            await PushActions.run(
+                forged, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+                takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        }
+        // A rule's notice made to answer the reach request n4.
+        await PushActions.run(
+            changed(response(.accept, kind: "rule", need: "n3"), need: "n4", kind: "reach"), session: engine, isOpen: { true },
+            outbox: nil, mailbox: nil, records: records, takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        // An approval recorded as cut: Allow once was never its button, whatever the response says.
+        await PushActions.run(
+            response(.allowOnce, kind: "approval", need: "n1", whole: false), session: engine, isOpen: { true },
+            outbox: nil, mailbox: nil, records: records, takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        // A record older than a day.
+        let stale = response(.allowOnce, kind: "approval", need: "n1")
+        await PushActions.run(
+            stale, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5), now: Date().addingTimeInterval(PushNoticeCheck.keptFor + 60))
+        #expect(answers(transport).isEmpty, "\(answers(transport).map(\.method))")
+    }
+
+    /// A notice the extension itself opened, verified and showed still answers as before, once: the push sealed as pi²
+    /// Remote seals it, delivered by the extension's own code into `records`, and the button pressed on what it made.
+    @Test func aVerifiedNoticeStillAnswers() async throws {
+        let transport = CardTransport(
+            needs: [needJSON("need-approval-1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])],
+            inbox: [["id": "need-approval-1", "kind": "approval", "conversationId": 9, "callId": "c1", "tool": "bash",
+                     "arguments": ["command": "npm test"], "title": "T", "agentName": "Forge", "rootConversationId": 9]])
+        let engine = session(on: transport)
+        let now = Recorded.at.addingTimeInterval(30)
+        let shown = PushDelivery.deliver(
+            Recorded.payload(Recorded.approval), opener: RemoteKitPushOpener(), keys: { Recorded.keys }, records: records, now: now)
+        let allow = PushResponse(action: PushCategories.Action.allowOnce.rawValue, userInfo: shown.content.userInfo, reply: nil)
+        var taken: Set<String> = []
+        await PushActions.run(
+            allow, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { taken = $0 }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5), now: now.addingTimeInterval(60))
+        let sent = try #require(try params(transport))
+        #expect(sent.method == "inbox.decide")
+        #expect(sent.params == #"{"decision":"once","id":"need-approval-1"}"#)
+        #expect(taken == ["need-approval-1"])
+        // Its record went with the answer: the same notification answers nothing a second time.
+        await PushActions.run(
+            allow, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5), now: now.addingTimeInterval(90))
+        #expect(answers(transport).count == 1)
+    }
+
+    /// While pi² is in front, a push is presented only with the extension's record of it; the app's own local
+    /// notifications always are.
+    @Test func onlyAVerifiedPushIsPresentedWhilePiIsInFront() throws {
+        let verified = response(.allowOnce, kind: "approval", need: "n1")
+        let shown: [AnyHashable: Any] = [
+            PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: try #require(verified.notice),
+        ]
+        #expect(AppNotifications.presents(shown, fromPush: true, records: records))
+        let forged: [AnyHashable: Any] = ["aps": ["alert": "bash: npm test", "category": "pi2.approval"], "need": "n1", "kind": "approval"]
+        #expect(!AppNotifications.presents(forged, fromPush: true, records: records))
+        #expect(!AppNotifications.presents([:], fromPush: true, records: records), "the placeholder")
+        #expect(!AppNotifications.presents(shown, fromPush: true, records: nil))
+        #expect(AppNotifications.presents([:], fromPush: false, records: nil), "the app's own")
     }
 }

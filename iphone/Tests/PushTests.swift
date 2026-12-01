@@ -562,15 +562,87 @@ struct PushTests {
         #expect(PushKeychain.accessGroup == SystemKeychain.sharedAccessGroup)
     }
 
-    @Test func theMacsRecordGivesTheKeysAPushOpensWith() throws {
-        let record = try JSONSerialization.data(withJSONObject: [
-            "pairing": Recorded.pairing, "device": Recorded.device, "name": "Test Mac",
-            "identityKey": PushBase64URL.encode(Recorded.macIdentityKey.derRepresentation),
-            "recordKey": PushBase64URL.encode(Recorded.macRecordKey.derRepresentation),
-        ])
-        let keys = try PushMacRecord.keys(recordKey: Recorded.phoneRecordKey, macRecord: record)
-        #expect(deliver(Recorded.approval, keys: keys).content.title == "Forge needs approval")
+    /// The record the pairing's own store writes (`KeychainPairingStore.save`, into the items as `PhoneKeys` keeps
+    /// them), read by the extension's own reading (`PushKeychain`, by the items' names), gives the keys a push sealed as
+    /// pi² Remote seals one opens with, through RemoteKit's opening as the extension's (#1084: the extension once read
+    /// field names the pairing never wrote, and opened nothing).
+    @Test func theRecordThePairingKeepsGivesTheKeysAPushOpensWith() throws {
+        let keychain = MemoryKeychain()
+        try keychain.write(Recorded.phoneRecordKey, as: .recordKey)
+        let payload = try PairingPayload(
+            pairing: try #require(PairingID(Recorded.pairing)), macName: "Test Mac",
+            channelKey: Curve25519.KeyAgreement.PrivateKey().publicKey, identityKey: Recorded.macIdentityKey,
+            recordKey: Recorded.macRecordKey, secret: Data(repeating: 7, count: 32), relay: "ws://127.0.0.1:9/v1", addresses: [],
+            expires: 1_900_000_000)
+        let paired = try Paired(
+            device: try #require(DeviceID(Recorded.device)), pairing: payload.pairing, name: "Test Mac", addresses: [], homeKey: .random())
+        let record = PairingRecord(payload: payload, paired: paired, at: Recorded.at)
+        try KeychainPairingStore(keys: PhoneKeys(keychain: keychain, secureEnclave: false)).save(record)
+
+        let reading = PushKeychain(reading: { account in
+            guard let item = KeyItem(rawValue: account) else { return nil }
+            return try keychain.read(item, context: nil)
+        })
+        let keys = try #require(try reading.keys())
+        #expect(keys.pairing == Recorded.pairing && keys.device == Recorded.device)
+        #expect(keys.macIdentityKey == Recorded.macIdentityKey.derRepresentation && keys.macRecordKey == Recorded.macRecordKey.derRepresentation)
+        let shown = PushDelivery.deliver(Recorded.payload(Recorded.approval), opener: RemoteKitPushOpener(), keys: { try reading.keys() }, now: now)
+        #expect(shown.content.title == "Forge needs approval")
         #expect(throws: PushRefusal.noKeys) { try PushMacRecord.keys(recordKey: Recorded.phoneRecordKey, macRecord: Data("{}".utf8)) }
+    }
+
+    // MARK: What the extension records of a notice (#1084)
+
+    /// Each notice shown is recorded, with what was verified of it, under a token the extension made, which it writes
+    /// into that notification alone; the placeholder has neither, whatever the push's own keys said.
+    @Test func theExtensionRecordsWhatItVerifiedUnderATokenOfItsOwn() throws {
+        let records = PushNoticeMemory()
+        func shown(_ payload: [AnyHashable: Any]) -> [AnyHashable: Any] {
+            PushDelivery.deliver(payload, opener: CheckOpener(), keys: { Recorded.keys }, records: records, now: now).content.userInfo
+        }
+        let approval = shown(Recorded.payload(Recorded.approval))
+        let token = try #require(approval[PushUserInfo.notice] as? String)
+        #expect(PushNoticeToken.isWellFormed(token))
+        #expect(try records.read(token) == PushNoticeRecord(
+            item: PushBase64URL.encode(Data(repeating: 0x0a, count: 16)), need: "need-approval-1", kind: "approval", whole: true,
+            projectId: "project-demo", conversationId: 9, kept: now))
+
+        // A cut call is recorded as not whole: its buttons are the cut category's.
+        let cut = shown(Recorded.payload(Recorded.approvalCut))
+        let cutToken = try #require(cut[PushUserInfo.notice] as? String)
+        #expect(cutToken != token)
+        #expect(try records.read(cutToken)?.whole == false)
+
+        // A push that does not open is the placeholder: no token, nothing recorded, even with a token of its own.
+        var forged = Recorded.payload(Recorded.question)
+        forged["sealed"] = nil
+        forged[PushUserInfo.notice] = token
+        forged[PushUserInfo.need] = "need-approval-1"
+        #expect(shown(forged).isEmpty)
+        #expect(records.count == 2)
+
+        // A build with no shared Keychain group (unsigned, the simulator) keeps none, and no push opens there either.
+        #expect(PushNoticeKeychain.shared == nil)
+    }
+
+    /// The records are bounded: what is older than a day goes, then the oldest, as the Keychain's are.
+    @Test func theRecordsAreBoundedAndForgotten() throws {
+        let records = PushNoticeMemory()
+        func keep(_ need: String, at date: Date) throws -> String {
+            let token = try #require(PushNoticeToken.make())
+            try records.keep(PushNoticeRecord(item: need, need: need, kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: date), as: token)
+            return token
+        }
+        let old = try keep("old", at: now.addingTimeInterval(-PushNoticeCheck.keptFor - 60))
+        _ = try keep("n-0", at: now)
+        #expect(try records.read(old) == nil, "older than a day is forgotten as the next is kept")
+        for index in 1..<(PushNoticeCheck.most + 10) { _ = try keep("n-\(index)", at: now.addingTimeInterval(Double(index))) }
+        #expect(records.count == PushNoticeCheck.most)
+        let kept = try keep("answered", at: now.addingTimeInterval(1_000))
+        records.forget(needs: ["answered"])
+        #expect(try records.read(kept) == nil)
+        records.wipe()
+        #expect(records.count == 0)
     }
 
     @Test func anUnsignedBuildFindsNoKeysAndShowsThePlaceholder() {

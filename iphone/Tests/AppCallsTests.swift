@@ -210,21 +210,39 @@ struct AppCallsTests {
 
     // MARK: - Notifications (#690)
 
-    @Test func aNotificationOpensItsCardsScreen() {
+    /// A notification's `userInfo` as the service extension writes it, and its record kept in `records` (#1084).
+    private static func recorded(_ info: [String: Any], in records: any PushNoticeRecords) throws -> [AnyHashable: Any] {
+        let token = try #require(PushNoticeToken.make())
+        try records.keep(PushNoticeRecord(
+            item: "item", need: info["need"] as? String, kind: info["kind"] as? String, whole: true,
+            projectId: info["projectId"] as? String, conversationId: info["conversationId"] as? Int, kept: Date()), as: token)
+        return info.merging([PushUserInfo.notice: token]) { _, token in token }
+    }
+
+    @Test func aNotificationOpensItsCardsScreen() throws {
+        let records = PushNoticeMemory()
         func route(_ info: [AnyHashable: Any], action: String = "com.apple.UNNotificationDefaultActionIdentifier") -> Route {
-            PushResponse(action: action, userInfo: info, reply: nil).route
+            let response = PushResponse(action: action, userInfo: info, reply: nil)
+            return response.route(PushNoticeCheck.record(for: response, in: records, now: Date()))
         }
-        #expect(route(["need": "n-1", "kind": "approval", "projectId": "p-1", "conversationId": 9]) == .needs(project: "p-1"))
-        #expect(route(["need": "n-1", "kind": "question", "projectId": ""], action: "reply") == .needs(), "a card outside projects")
-        #expect(route(["kind": "notice", "projectId": "p-1", "conversationId": 9]) == .conversation(9), "an orchestrator's answer")
-        #expect(route(["kind": "notice", "projectId": "p-1"]) == .project("p-1", tab: .chat))
+        func shown(_ info: [String: Any]) throws -> [AnyHashable: Any] { try Self.recorded(info, in: records) }
+        #expect(route(try shown(["need": "n-1", "kind": "approval", "projectId": "p-1", "conversationId": 9])) == .needs(project: "p-1"))
+        #expect(route(try shown(["need": "n-1", "kind": "question", "projectId": ""]), action: "reply") == .needs(), "a card outside projects")
+        #expect(route(try shown(["kind": "notice", "projectId": "p-1", "conversationId": 9])) == .conversation(9), "an orchestrator's answer")
+        #expect(route(try shown(["kind": "notice", "projectId": "p-1"])) == .project("p-1", tab: .chat))
         #expect(route([:]) == .needs(), "the placeholder names nothing: all of Needs you")
+        // A push that skipped the extension names what it likes; with no record, it opens all of Needs you.
+        #expect(route(["need": "n-1", "kind": "notice", "projectId": "p-1", "conversationId": 9]) == .needs())
     }
 
     @Test func theCategoriesAreSetAtLaunchAndATapWaitsForFaceID() throws {
-        let surfaces = PhoneSurfaces(session: AppSession(), widgets: try Widgets().publisher, paired: { false }, lastHeard: { nil })
-        surfaces.pushTapped(PushResponse(action: "open", userInfo: ["need": "n-1", "kind": "rule", "projectId": "p-2"], reply: nil))
+        let records = PushNoticeMemory()
+        let surfaces = PhoneSurfaces(
+            session: AppSession(), widgets: try Widgets().publisher, paired: { false }, lastHeard: { nil }, noticeRecords: records)
+        surfaces.pushTapped(PushResponse(action: "open", userInfo: try Self.recorded(["need": "n-1", "kind": "rule", "projectId": "p-2"], in: records), reply: nil))
         #expect(surfaces.pendingRoute == .needs(project: "p-2"))
+        surfaces.pushTapped(PushResponse(action: "open", userInfo: ["need": "n-1", "kind": "rule", "projectId": "p-3"], reply: nil))
+        #expect(surfaces.pendingRoute == .needs(), "a notification the extension did not record opens all of Needs you")
         // Pi2App.init installs the app's delegate in the test host too.
         #expect(AppNotifications.shared.surfaces != nil)
         #expect(PushCategories.all.count == PushKind.allCases.count + PushKind.allCases.filter(\.hasCutCategory).count)

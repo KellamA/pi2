@@ -25,9 +25,23 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: - UNUserNotificationCenterDelegate
 
-    /// Shown while pi² is open too: the person may be on another screen than the card's.
+    /// Shown while pi² is open too: the person may be on another screen than the card's. But a push only if the service
+    /// extension verified it and recorded it (#1084): one that skipped the extension, or that it could not verify, is not
+    /// presented while pi² is in front. iOS shows those while pi² is in the background, which no app can prevent.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        let request = notification.request
+        let fromPush = request.trigger is UNPushNotificationTrigger
+        return Self.presents(request.content.userInfo, fromPush: fromPush, records: PushNoticeKeychain.shared) ? [.banner, .list, .sound] : []
+    }
+
+    /// Whether a notification is presented while pi² is in front: the app's own local ones always, a push only with a
+    /// record the extension kept of it that agrees with it.
+    nonisolated static func presents(
+        _ userInfo: [AnyHashable: Any], fromPush: Bool, records: (any PushNoticeRecords)?, now: Date = Date()
+    ) -> Bool {
+        guard fromPush else { return true }
+        let shown = PushResponse(action: UNNotificationDefaultActionIdentifier, userInfo: userInfo, reply: nil)
+        return PushNoticeCheck.record(for: shown, in: records, now: now) != nil
     }
 
     /// A tap or a button opens pi² on the card it came from; doing what a button chose is P22's (#691).
@@ -40,15 +54,18 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
 }
 
 extension PushResponse {
-    /// The screen a notification opens (section 7): an orchestrator's answer opens its conversation; a card, its project's
-    /// Needs you (all of Needs you for the placeholder, *pi²: Something needs you*, which names nothing).
-    var route: Route {
-        if kind == .notice {
-            if let conversationId, conversationId > 0 { return .conversation(conversationId) }
-            if let projectId, !projectId.isEmpty { return .project(projectId, tab: .chat) }
+    /// The screen a notification opens (section 7), from the record the extension kept of it (`PushNoticeCheck`): an
+    /// orchestrator's answer opens its conversation; a card, its project's Needs you. With no record (the placeholder,
+    /// *pi²: Something needs you*, or a push that skipped the extension, whose `userInfo` may name anything), all of
+    /// Needs you, where every real card is.
+    func route(_ record: PushNoticeRecord?) -> Route {
+        guard let record else { return .needs() }
+        if record.kind == PushKind.notice.rawValue {
+            if let conversation = record.conversationId, conversation > 0 { return .conversation(conversation) }
+            if let project = record.projectId, !project.isEmpty { return .project(project, tab: .chat) }
             return .home
         }
-        return .needs(project: projectId.flatMap { $0.isEmpty ? nil : $0 })
+        return .needs(project: record.projectId.flatMap { $0.isEmpty ? nil : $0 })
     }
 }
 
