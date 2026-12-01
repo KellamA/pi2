@@ -144,7 +144,8 @@ final class RelayWire: @unchecked Sendable {
 
 /// The engine's lines to one session, from a thread of the check's own, so that the Mac is sending while the phone
 /// is moved to another path (5.8, #693). One writer at a time on the control socket: this thread's lines and the check's
-/// own each go whole through `LineReader.write`'s lock, while this one's own lock keeps its numbering. Each line is one the Mac sends the session, numbered; the end marker names the last.
+/// own each go whole through `LineReader.write`'s lock, while this one's own lock keeps its numbering. Each line is one
+/// the Mac sends the session, numbered; the end marker names the last.
 final class Streamer: @unchecked Sendable {
 	private let engine: FakeEngine
 	private let session: String

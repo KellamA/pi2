@@ -39,6 +39,9 @@ final class TestMac: @unchecked Sendable {
         var revocationKey: P256.Signing.PrivateKey?
         /// Takes resumes; false answers every resume `resume: false`.
         var resumes = true
+        /// Waits this long before answering an attach that names a session to resume, once it has read and checked it: a
+        /// move whose answer is still to come when the phone stops (#1139).
+        var resumeAnswerAfter: Duration = .zero
         /// Leaves this many attaches unanswered, the first ones: it reads and checks each, then closes the channel, as the
         /// phone sees a Mac whose answer did not come within its ten seconds (3.4).
         var unanswered = 0
@@ -448,6 +451,7 @@ final class TestMac: @unchecked Sendable {
             return true
         }
         if unanswered { return channel.close() }
+        if claim.session != nil, rules.resumeAnswerAfter > .zero { try? await Task.sleep(for: rules.resumeAnswerAfter) }
         state.withLock { state in
             state.attachedCount += 1
             state.current = session

@@ -5,11 +5,7 @@ import SwiftUI
 /// The tabs of the Settings window, by the names a development build can open it on with `PI2_SHOW=settings:<name>`
 /// (docs/development.md). In the order they appear.
 enum SettingsTab: String, CaseIterable {
-    case general, chat, providers, tools, storage
-    #if PI2_DEVELOPMENT
-    // Development builds alone until a real phone is paired (#712; DevicesSettings.swift).
-    case devices
-    #endif
+    case general, chat, providers, tools, storage, devices
 }
 
 /// The sections of those tabs, by the short names `PI2_SHOW=settings:<tab>#<name>` brings to the top of a tab.
@@ -24,10 +20,8 @@ enum SettingsSection: String {
     case servers, commits, priority
     // Storage
     case folder, backup
-    #if PI2_DEVELOPMENT
     // Devices
     case reach, paired
-    #endif
 }
 
 #if PI2_DEVELOPMENT
@@ -206,13 +200,11 @@ struct SettingsView: View {
             StorageSettings(engine: engine)
                 .tabItem { Label("Storage", systemImage: "externaldrive") }
                 .tag(SettingsTab.storage)
-            #if PI2_DEVELOPMENT
-            // Behind the iPhone preview (docs/iphone.md decision 19): with it off, the tab holds its switch alone. And
-            // in development builds alone until a real phone is paired (#712): a release build has no Devices tab.
+            // Behind the iPhone preview (docs/iphone.md decision 19): with it off, the tab holds its switch alone. In
+            // every build, a release build too (#1158; a development build's alone from #679 until then).
             DevicesSettings(engine: engine)
                 .tabItem { Label("Devices", systemImage: "iphone") }
                 .tag(SettingsTab.devices)
-            #endif
         }
         .frame(width: 660, height: 600)
         #if PI2_DEVELOPMENT

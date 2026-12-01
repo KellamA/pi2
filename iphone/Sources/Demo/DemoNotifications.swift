@@ -177,6 +177,8 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
             category(Kind.question.cutCategory, [open], placeholder: "An agent has a question"),
             category(Kind.decision.category, [open], placeholder: "An agent has a question"),
             category(Kind.reach.category, [action("allow", "Allow…"), action("refuse", "Refuse", destructive: true)], placeholder: "An agent asks for more reach"),
+            // The demo's own requests are never partly hidden, so it files none here; registered as the app's are.
+            category(Kind.reach.cutCategory, [open, action("refuse", "Refuse", destructive: true)], placeholder: "An agent asks for more reach"),
             category(Kind.rule.category, [action("accept", "Accept"), action("refuse", "Refuse", destructive: true), open], placeholder: "An agent proposes a rule"),
             category(Kind.rule.cutCategory, [action("refuse", "Refuse", destructive: true), open], placeholder: "An agent proposes a rule"),
             category(Kind.limit.category, [action("startAnyway", "Start anyway…"), action("wait", "Wait")], placeholder: "An agent is held back by a limit"),

@@ -288,6 +288,30 @@ struct NeedsTests {
         #expect(!NeedHiddenCall.isPartlyHidden(mark: plainItem.isPartlyHidden || plainNeed.isPartlyHidden, arguments: plainItem.arguments))
     }
 
+    /// A request for more reach the engine marked as partly hidden from the phone (#1116) is offered Refuse alone, with
+    /// the notice an approval's card shows (#1139, docs/iphone.md 5.7): the engine refuses an allowing answer to it from
+    /// a phone. A placeholder in the summary or the reason the card shows reads as hidden too, on the same safe side.
+    @Test func aReachRequestPartlyHiddenIsOfferedRefuseAlone() throws {
+        func reach(_ more: String = "") throws -> NeedItem {
+            try need("""
+            {"id":"r","projectId":null,"kind":"reach","conversationId":9,"rootConversationId":9,"title":"T","rootTitle":"T",
+             "agentId":null,"agentName":"Atlas","blocking":false,"createdAt":1\(more)}
+            """)
+        }
+        let both: [NeedReply] = [.reach(allow: true), .reach(allow: false)]
+        let summary = #","change":{"summary":"Let Forge merge its own pull requests"},"why":"The reviews all passed.""#
+        #expect(NeedCard.reachAnswers(for: try reach(summary)) == both)
+        #expect(NeedCard.reachAnswers(for: try reach(summary + #","partHidden":false"#)) == both)
+        #expect(NeedCard.reachAnswers(for: try reach(summary + #","partHidden":true"#)) == [.reach(allow: false)])
+        // The mark alone, with nothing on the card that shows it: a character that reads otherwise, say.
+        #expect(NeedCard.reachAnswers(for: try reach(#","partHidden":true"#)) == [.reach(allow: false)])
+        // A key the engine masked, in what the card shows, without the mark.
+        #expect(NeedCard.reachAnswers(for: try reach(#","change":{"summary":"Use the token [key hidden]"}"#)) == [.reach(allow: false)])
+        #expect(NeedCard.reachAnswers(for: try reach(#","change":{"summary":"Merge"},"why":"[too deep to show]""#)) == [.reach(allow: false)])
+        // No mark and no summary: nothing was hidden, so both.
+        #expect(NeedCard.reachAnswers(for: try reach()) == both)
+    }
+
     @Test func aHiddenKeyIsAPieceOfItsOwnNotTheCommandsText() {
         #expect(NeedHiddenCall.pieces(of: "a [key hidden] b[key hidden]") == [.text("a "), .hidden, .text(" b"), .hidden])
         #expect(NeedHiddenCall.pieces(of: "plain") == [.text("plain")])

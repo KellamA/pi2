@@ -185,14 +185,26 @@ export async function sweepRuns(): Promise<void> {
  * handed by the run. `lsof` reads that for the person's own processes, macOS's own programs among them. Anything it does
  * not answer in full, or a file that is gone or was changed, proves nothing.
  */
-async function holding(pids: number[], marker: string): Promise<Set<number>> {
+async function holding(pids: number[], marker: string, timeout = PROOF_TIMEOUT_MS): Promise<Set<number>> {
+	if (pids.length === 0) return new Set<number>();
+	return await holdersOf(marker, pids, timeout);
+}
+
+/**
+ * The processes `lsof` shows with the file of the run `marker` open, as `holding` reads it: among `pids`, or with "all"
+ * among every process the engine's user may look at, by the file's path.
+ */
+async function holdersOf(marker: string, pids: number[] | "all", timeout = PROOF_TIMEOUT_MS): Promise<Set<number>> {
 	const found = new Set<number>();
-	if (runFolder === undefined || pids.length === 0) return found;
-	const file = await lstat(runFile(runFolder, marker), { bigint: true }).catch(() => undefined);
+	if (runFolder === undefined) return found;
+	const path = runFile(runFolder, marker);
+	const file = await lstat(path, { bigint: true }).catch(() => undefined);
 	if (file === undefined || !file.isFile() || (file.mode & 0o7777n) !== 0n || file.uid !== BigInt(process.getuid?.() ?? -1)) return found;
 	const listed = await new Promise<string | undefined>((resolve) => {
-		execFileOffThread("/usr/sbin/lsof", ["-w", "-n", "-P", "-p", pids.join(","), "-F", "pDi"], { timeout: PROOF_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
-			// lsof exits 1 when one of the processes asked about is not there: what it listed of the others still stands.
+		const which = pids === "all" ? ["--", path] : ["-p", pids.join(",")];
+		execFileOffThread("/usr/sbin/lsof", ["-w", "-n", "-P", "-F", "pDi", ...which], { timeout, maxBuffer: 16 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
+			// lsof exits 1 when one of the processes asked about is not there, or when nothing has the file open: what it
+			// listed still stands.
 			resolve(error && (error as { code?: unknown }).code !== 1 ? undefined : String(stdout));
 		});
 	});
@@ -202,7 +214,7 @@ async function holding(pids: number[], marker: string): Promise<Set<number>> {
 	let device: bigint | undefined;
 	let inode: bigint | undefined;
 	const done = () => {
-		if (device === file.dev && inode === file.ino && pids.includes(pid)) found.add(pid);
+		if (device === file.dev && inode === file.ino && (pids === "all" ? signallable(pid) : pids.includes(pid))) found.add(pid);
 		[device, inode] = [undefined, undefined];
 	};
 	for (const line of listed.split("\n")) {
@@ -274,10 +286,15 @@ export async function noteProcess(child: ChildProcess, marker: string): Promise<
  * A newline or tab in either is printed as `\012` or `\011`, so a process is always one line; the whole of it is asked
  * for (`-ww`), however long.
  */
-function commandLines(pids: number[], environment: boolean): Promise<Map<number, Listed & { command: string }>> {
+function commandLines(pids: number[], environment: boolean, timeout = PROOF_TIMEOUT_MS): Promise<Map<number, Listed & { command: string }>> {
+	return listCommands(["-p", pids.join(",")], environment, timeout);
+}
+
+/** The same, for the processes `which` picks: `-p` and pids, or `-U` and a user. */
+function listCommands(which: string[], environment: boolean, timeout = PROOF_TIMEOUT_MS): Promise<Map<number, Listed & { command: string }>> {
 	return new Promise((resolve, reject) => {
-		const args = [...(environment ? ["-E"] : []), "-ww", "-p", pids.join(","), "-o", "pid=,pgid=,stat=,lstart=,command="];
-		execFileOffThread("/bin/ps", args, { timeout: PROOF_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
+		const args = [...(environment ? ["-E"] : []), "-ww", ...which, "-o", "pid=,pgid=,stat=,lstart=,command="];
+		execFileOffThread("/bin/ps", args, { timeout, maxBuffer: 32 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
 			const found = new Map<number, Listed & { command: string }>();
 			for (const line of String(stdout).split("\n")) {
 				// The start time is five words ("Mon Nov 16 20:57:27 2026"); the command is everything after it.
@@ -303,11 +320,11 @@ function commandLines(pids: number[], environment: boolean): Promise<Map<number,
  * A value with a space in it could spell the marker as a word of its own, but only by knowing the run's random value.
  * The files are read first, so that the listing that tells whether each is still the same process comes after.
  */
-async function carrying(members: [number, Listed][], marker: string): Promise<[number, Listed][]> {
+async function carrying(members: [number, Listed][], marker: string, timeout = PROOF_TIMEOUT_MS): Promise<[number, Listed][]> {
 	const pids = members.map(([pid]) => pid).filter(signallable);
 	if (pids.length === 0) return [];
-	const holders = await holding(pids, marker).catch(() => new Set<number>());
-	const [bare, full] = await Promise.all([commandLines(pids, false), commandLines(pids, true)]);
+	const holders = await holding(pids, marker, timeout).catch(() => new Set<number>());
+	const [bare, full] = await Promise.all([commandLines(pids, false, timeout), commandLines(pids, true, timeout)]);
 	return members.filter(([pid, was]) => {
 		const [a, b] = [bare.get(pid), full.get(pid)];
 		if (!signallable(pid) || a === undefined || b === undefined || [a, b].some((each) => each.group !== was.group || each.start !== was.start)) return false;
@@ -339,6 +356,70 @@ export async function killRemaining(members: [number, Listed][], group?: number)
 /** After `graceMs`, SIGKILL whatever of `members` SIGTERM did not end, as `killRemaining` does. */
 export function killLater(members: [number, Listed][], graceMs: number, group?: number): void {
 	setTimeout(() => void killRemaining(members, group), graceMs).unref();
+}
+
+/** What a stop's look outside a command's group did: the processes it signalled, or that it ran out of time first. */
+export type Outside = { stopped: [number, Listed][]; unfinished: boolean };
+
+/**
+ * Stop what a running command started that is outside its process `group`, where a signal to the group does not reach:
+ * a program that moved into a session of its own (`setsid`, `daemon()`, Node's `detached: true`, Python's
+ * `start_new_session`). Only what is proved the run's, by exactly the proof `stopLeftOver` goes by (`carrying`): the
+ * run's file open, or `RUN_VARIABLE` with the value `marker` in the environment. That proves a process came from this
+ * run, not that only the command uses it: a helper the command started and that is still running (a tmux server, an ssh
+ * master, an app it launched) is proved too. Nothing is chosen by its name, its parent or when it started, and a process
+ * that cannot be proved is left alone. Each one proved gets SIGTERM, and whatever of them is still there after
+ * `graceMs`, and still the same process, SIGKILL (`killRemaining`).
+ *
+ * Only the engine's user's processes are looked at: `ps -U` lists them, with their environment where macOS shows it,
+ * and `lsof` the ones with the run's file open. Those are only where to look; the proof is read again for each
+ * candidate by its pid, after the listing, and a candidate is signalled only if it is still the process listed (the same
+ * group and start) after its proof was read, as `stopLeftOver` does. Never this engine, its process group, or the
+ * command's own group, which the caller signals as a whole.
+ *
+ * The whole look has `limitMs`, far less than the two minutes `stopLeftOver` waits for its proof: a stop's answer and
+ * what is said of its end wait for it. Every query is cut off at that time, and a look that has run out of it signals
+ * nothing (`unfinished`): the stop is then of the group alone, as it was before there was this look.
+ *
+ * On macOS only: elsewhere `ps -E` and `lsof` are not what this reads, and a stop reaches the group alone, as before.
+ */
+export async function stopOutside(marker: string | undefined, group: number | undefined, graceMs: number, limitMs: number): Promise<Outside> {
+	const none: Outside = { stopped: [], unfinished: false };
+	if (process.platform !== "darwin" || !isRunMarker(marker) || !signallable(group)) return none;
+	const user = process.getuid?.();
+	if (user === undefined) return none;
+	const deadline = Date.now() + limitMs;
+	const left = () => Math.max(1, deadline - Date.now());
+	const late = () => Date.now() >= deadline;
+	const unfinished: Outside = { stopped: [], unfinished: true };
+	let proved: [number, Listed][];
+	try {
+		const [listed, held] = await Promise.all([listCommands(["-U", String(user)], true, left()), holdersOf(marker, "all", left()).catch(() => new Set<number>())]);
+		if (late()) return unfinished;
+		const ownGroup = listed.get(process.pid)?.group;
+		if (ownGroup === undefined || ownGroup === group) return none;
+		const named = `${RUN_VARIABLE}=${marker}`;
+		const candidates = [...listed]
+			.filter(([pid, each]) => signallable(pid) && each.group !== group && each.group !== ownGroup && (held.has(pid) || each.command.includes(named)))
+			.map(([pid, each]): [number, Listed] => [pid, { group: each.group, start: each.start }]);
+		if (candidates.length === 0) return none;
+		proved = await carrying(candidates, marker, left());
+	} catch (error) {
+		// A query cut off at the limit fails: that is running out of time, not an answer.
+		if (late()) return unfinished;
+		throw error;
+	}
+	// Nothing is signalled once the time is up, whatever the look found.
+	if (late()) return unfinished;
+	for (const [pid] of proved) {
+		try {
+			process.kill(pid, "SIGTERM");
+		} catch {
+			// Gone meanwhile.
+		}
+	}
+	if (proved.length > 0) killLater(proved, graceMs);
+	return { stopped: proved, unfinished: false };
 }
 
 /**

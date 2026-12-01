@@ -195,8 +195,22 @@ boot() {
 }
 
 # The pid of the simulator's SpringBoard, or nothing while it is not running.
+# Nothing too when the look has not answered by the clock's second $1: it is stopped then, by its pid, as a boot is, so
+# that one `simctl spawn` that never returns holds the settle no longer than its limit (#1142's read, #1139).
 springboard() {
-	xcrun simctl spawn "$udid" launchctl list 2>/dev/null | awk '$3 == "com.apple.SpringBoard" && $1 ~ /^[0-9]+$/ { print $1 }'
+	local deadline=$1 list looking
+	list=$(mktemp) || return 0
+	xcrun simctl spawn "$udid" launchctl list >"$list" 2>/dev/null &
+	looking=$!
+	while kill -0 "$looking" 2>/dev/null && (($(clock) < deadline)); do sleep 0.2; done
+	if kill -0 "$looking" 2>/dev/null; then
+		pkill -P "$looking" 2>/dev/null
+		kill "$looking" 2>/dev/null
+	else
+		awk '$3 == "com.apple.SpringBoard" && $1 ~ /^[0-9]+$/ { print $1 }' "$list"
+	fi
+	wait "$looking" 2>/dev/null
+	rm -f "$list"
 }
 
 # Before a test run on a simulator that was shut down (#1122): xcodebuild would boot it itself, and launch the test host
@@ -219,7 +233,7 @@ boot_and_settle() {
 	local last= pid since= now start
 	start=$(clock)
 	while :; do
-		pid=$(springboard)
+		pid=$(springboard $((start + settle_limit)))
 		now=$(clock)
 		if [[ -z $pid || $pid != "$last" ]]; then since=$now; fi
 		last=$pid

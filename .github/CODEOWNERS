@@ -87,6 +87,9 @@
 # Info.plist holds the Keychain group a locked phone opens pushes with, and its URL schemes and background modes.
 /iphone/pi2.xcodeproj/ @KellamA
 /iphone/Info.plist @KellamA
+# A configuration file under iphone/ (#1123): none is there, and scripts/iphone-release refuses a project based on one,
+# but if one is ever added its later edits would change what the project signs with from outside its folder.
+/iphone/**/*.xcconfig @KellamA
 
 # What decides who the person is on the phone, or holds or moves its keys (#1090, from #712's security reads): where
 # every key is made and kept and Face ID gates it, what the phone checks of the scanned code and the Mac at pairing,
@@ -110,6 +113,18 @@
 /iphone/Tests/NotificationsTests.swift @KellamA
 /iphone/Tests/TestMac.swift @KellamA
 /iphone/Tests/RemoteStandIns.swift @KellamA
+# The same through a relay (#1123): pairing and pushes over the relay's suites, and the two stand-in relays they and
+# ConnectionTests use, one that lies and one that passes everything on.
+/iphone/Tests/RelayPairingTests.swift @KellamA
+/iphone/Tests/RelayNotificationsTests.swift @KellamA
+/iphone/Tests/LyingRelay.swift @KellamA
+/iphone/Tests/PassingRelay.swift @KellamA
+# What Siri and Shortcuts may do (#1123): every intent asks for an unlocked phone and runs only in a session Face ID
+# opened, which is all that stops someone holding a locked phone from writing to the Mac through it; with its test.
+/iphone/Sources/Intents/ @KellamA
+/iphone/Tests/IntentsTests.swift @KellamA
+# The store's seal on disk (#1123): the cache and the Outbox, sealed with the cache key that only a Face ID session reads.
+/iphone/Sources/Store/StoreSeal.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
 # and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.

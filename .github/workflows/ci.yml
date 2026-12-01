@@ -399,6 +399,14 @@ jobs:
       - name: Build the app, ComputerKit and the probe
         working-directory: app
         run: swift build
+      # BrowserKit, the part that works web pages (#1113): the probe serves its pages to itself on 127.0.0.1, loads no
+      # real website, shows no window and keeps no profile, so it runs here as the checks below do. A change to the
+      # page script, the navigation policy or what counts as a download is then checked by CI, not only by whoever
+      # runs the probe on their own Mac. Five minutes is more than three times the 45 seconds it takes on a Mac.
+      - name: Browser probe
+        working-directory: app
+        timeout-minutes: 5
+        run: .build/debug/pi2-browser-probe
       # Built with optimisation, as the app is released: closing a pane crashed only in an optimised build (#134).
       - name: Check the pane layout (optimised build)
         working-directory: app
@@ -473,6 +481,14 @@ jobs:
         run: |
           npm --prefix ../engine ci --no-audit --no-fund
           .build/debug/pi2-remote-helper-check --engine ../engine/src/main.ts
+      # The engine and BrowserKit together (#1113): a real engine on a throwaway data folder with the probe as its
+      # browser, so what the approval card says is what gets done. It goes after the step above, which installs the
+      # engine's packages, so it adds its six seconds and no second `npm ci`; the probe is already built. Like the other
+      # checks: no real website, no window, 127.0.0.1 alone.
+      - name: Check the engine and the browser agree
+        working-directory: engine
+        timeout-minutes: 5
+        run: npm run test:browser
       # RemoteKit's relay client (#678): its messages, written and read, and the client against a relay the check plays
       # itself in memory, on a clock it moves. No network. The protocol test against the relay is its own job.
       - name: Check RemoteKit's relay client
