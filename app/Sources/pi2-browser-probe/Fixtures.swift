@@ -21,6 +21,10 @@ enum Fixtures {
             return FixtureServer.Response(headers: ["Content-Type": "application/octet-stream", "Content-Disposition": "attachment; filename=\"report.bin\""], body: Data([1, 2, 3, 4]))
         case "/rows": return .html(rows)
         case "/many-rows": return .html(manyRows)
+        case "/dialog": return .html(dialog)
+        case "/replace": return .html(replace)
+        case "/still-drawing": return .html(stillDrawing)
+        case "/ticking": return .html(ticking)
         // Text answers, as an API gives them: JSON, the same marked to be saved, a type WebKit does not show, XML, too much.
         case "/api/groups.json":
             return FixtureServer.Response(headers: ["Content-Type": "application/json"], body: Data(groupsJSON.utf8))
@@ -188,6 +192,64 @@ enum Fixtures {
         body += "for (const row of document.querySelectorAll('#list tr')) handle(row, () => { location.href = '/next?row=' + row.rowIndex; });</script></body></html>"
         return body
     }()
+
+    /// Sixty numbered elements, and a button that opens a small dialog of three more, as an app's settings page does:
+    /// an action on such a page has to answer with what changed rather than with all of it again.
+    private static let dialog: String = {
+        var body = "<!doctype html><html><head><title>App information</title></head><body><h1>App information</h1>"
+        body += "<p>Sixty things to act on, as an app's settings page has.</p><ul>"
+        for index in 1...30 { body += "<li><a href=\"/next?i=\(index)\">Link \(index)</a></li>" }
+        body += "</ul><p>"
+        for index in 1...29 { body += "<button>Button \(index)</button> " }
+        body += "<button id=\"upload\">Upload</button></p>"
+        body += "<div id=\"dialog\" hidden><p>Choose a file to upload to this app.</p><input aria-label=\"File name\">"
+        body += "<button id=\"cancel\">Cancel</button><button id=\"ok\">Upload file</button></div>"
+        body += """
+        <script>
+          document.getElementById('upload').onclick = () => { document.getElementById('dialog').hidden = false; };
+          document.getElementById('cancel').onclick = () => { document.getElementById('dialog').hidden = true; };
+          document.getElementById('ok').onclick = () => { document.getElementById('dialog').hidden = true; };
+        </script></body></html>
+        """
+        return body
+    }()
+
+    /// A button that replaces everything the page shows, which is too much change to say in a few lines.
+    private static let replace = """
+        <!doctype html><html><head><title>Replace</title></head><body>
+        <h1>Before</h1>
+        <p><a href="/next">A link</a> <button id="go">Replace the page</button></p>
+        <p id="text">Some text that will be replaced.</p>
+        <script>
+          document.getElementById('go').onclick = () => {
+            document.body.innerHTML = '<h1>After</h1><p>New text, and <button>Another button</button>.</p>';
+          };
+        </script>
+        </body></html>
+        """
+
+    /// A page that draws its content by script 1.5 seconds after it has loaded, as an app's page does once its first
+    /// answer arrives. Nothing marks it as unfinished but the content itself.
+    private static let stillDrawing = """
+        <!doctype html><html><head><title>Still drawing</title></head><body>
+        <p id="status">Loading…</p>
+        <div id="content"></div>
+        <script>
+          setTimeout(() => {
+            document.getElementById('status').textContent = 'Ready.';
+            document.getElementById('content').innerHTML = '<p>The content arrived after 1.5 seconds.</p><button>Done</button>';
+          }, 1500);
+        </script>
+        </body></html>
+        """
+
+    /// A page that never stops changing, as a clock or a live feed does.
+    private static let ticking = """
+        <!doctype html><html><head><title>Ticking</title></head><body>
+        <p id="clock">0</p><button>Stop the clock</button>
+        <script>let ticks = 0; setInterval(() => { document.getElementById('clock').textContent = String(++ticks); }, 100);</script>
+        </body></html>
+        """
 
     private static let long: String = {
         var body = "<!doctype html><html><head><title>Long page</title></head><body><h1>A long list</h1>"
