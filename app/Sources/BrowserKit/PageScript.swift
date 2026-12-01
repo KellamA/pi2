@@ -6,6 +6,62 @@
 /// That list lives in the page's document: a new document starts without one, so a number from an earlier page is
 /// never mistaken for something on this one.
 enum PageScript {
+    /// Finds what the page's own scripts listen to clicks on. Unlike `source`, this runs in the page's world, where what
+    /// a script set on an element can be seen: a handler set as a property (`row.onclick = …`), and the handlers React,
+    /// Preact, Vue and jQuery keep on the elements they made. It answers with positions in the document's list of
+    /// elements, which `source` sees in the same order, and only reads: nothing is added to the page or changed in it.
+    /// What it answers only decides which boxes are numbered, each by the words it shows; a page that lied to it could do
+    /// no more than one that gives every box a hand cursor. A handler added with `addEventListener` cannot be seen from
+    /// outside the page without changing the page's own functions, which sites check for to tell people from robots.
+    static let handlers = #"""
+    const all = document.getElementsByTagName('*');
+    const count = all.length;
+    if (count > 40000) return JSON.stringify({ count, marked: [] });
+    const own = ['onclick', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup'];
+    const props = ['onClick', 'onClickCapture', 'onMouseDown', 'onMouseUp', 'onPointerDown', 'onPointerUp'];
+    const preact = /^(click|mousedown|mouseup|pointerdown|pointerup)(true|false)?$/i;
+    let jq = null;
+    try { jq = window.jQuery && typeof window.jQuery._data === 'function' ? window.jQuery : null; } catch (e) {}
+    const listens = (el) => {
+      for (const name of own) if (typeof el[name] === 'function') return true;
+      for (const key of Object.keys(el)) {
+        const value = el[key];
+        if (!value || typeof value !== 'object') continue;
+        if (key.startsWith('__reactProps$') || key.startsWith('__reactEventHandlers$')) { if (props.some((p) => typeof value[p] === 'function')) return true; }
+        else if (key === '_vei') { if (props.some((p) => value[p])) return true; }
+        else if (key === 'l' || key === '_listeners') { if (Object.keys(value).some((k) => preact.test(k) && typeof value[k] === 'function')) return true; }
+      }
+      if (jq) {
+        const events = jq._data(el, 'events');
+        if (events && (events.click || events.mousedown || events.mouseup || events.pointerdown || events.pointerup)) return true;
+      }
+      return false;
+    };
+    const marked = new Map();
+    for (let at = 0; at < count; at++) {
+      try { if (listens(all[at])) marked.set(all[at], at); } catch (e) {}
+    }
+    // A box that holds many others that listen, or rows or items that do, listens for all of them at once: it is not
+    // itself something to click.
+    const inside = new Map(), holdsRows = new Set();
+    for (const el of marked.keys()) {
+      const role = String(el.getAttribute('role') || '').toLowerCase();
+      const row = el.tagName === 'TR' || el.tagName === 'LI' || role === 'row' || role === 'listitem' || role === 'option';
+      for (let up = el.parentElement, steps = 0; up && steps < 60; up = up.parentElement, steps++) {
+        if (!marked.has(up)) continue;
+        inside.set(up, (inside.get(up) || 0) + 1);
+        if (row) holdsRows.add(up);
+      }
+    }
+    const answer = [];
+    for (const [el, at] of marked) {
+      if ((inside.get(el) || 0) >= 10 || holdsRows.has(el)) continue;
+      answer.push(at);
+      if (answer.length >= 5000) break;
+    }
+    return JSON.stringify({ count, marked: answer });
+    """#
+
     static let source = #"""
 const S = globalThis.__pi2 || (globalThis.__pi2 = { records: null });
 
@@ -30,7 +86,26 @@ function hiddenChoice(label) {
   return input.getClientRects().length === 0 ? input : null;
 }
 
-function kindOf(el, tag, style, parentCursor) {
+/** Things that hold many others, which a page often listens on for all of them at once. (A card may well be an article.) */
+const HOLDERS = new Set(['HTML', 'BODY', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'UL', 'OL', 'DL', 'MAIN', 'FORM', 'NAV']);
+const CONTROLS = 'a[href], button, input, select, textarea, summary, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="switch"]';
+
+/**
+ * Whether a box that looks clickable does nothing of its own: all there is to click in it is a link or a button that
+ * is listed already, such as a list item around a link.
+ */
+function onlyWraps(el) {
+  const inner = el.querySelectorAll(CONTROLS);
+  if (!inner.length || inner.length > 30) return false;
+  const rest = squash(plain(el, 0, new Set(inner))).replace(/[\s\p{P}\p{S}]/gu, '');
+  return rest === '';
+}
+
+/**
+ * What something is. `context.within` says it is inside something already listed as a thing to click, and
+ * `context.cursor` is its parent's cursor; `handled` holds what the page's scripts listen to clicks on.
+ */
+function kindOf(el, tag, style, context, handled) {
   const role = squash(el.getAttribute('role')).toLowerCase();
   if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) return role === 'button' ? 'button' : 'link';
   if (tag === 'BUTTON' || tag === 'SUMMARY') return 'button';
@@ -64,19 +139,38 @@ function kindOf(el, tag, style, parentCursor) {
     case 'treeitem': return 'item';
     case 'combobox': case 'textbox': case 'searchbox': return 'clickable';
   }
-  if (el.hasAttribute('onclick')) return 'clickable';
+  // What is left is a box the page made clickable itself: a row that opens its item, a card. Inside something already
+  // listed, it is the same click again.
+  if (context.within) return null;
+  const listens = el.hasAttribute('onclick') || (handled.has(el) && !HOLDERS.has(tag) && !fillsWindow(el));
   // Many pages build their controls from plain boxes; the hand cursor is how they tell the person it can be clicked.
-  if (style.cursor === 'pointer' && parentCursor !== 'pointer' && tag !== 'BODY' && tag !== 'HTML') return 'clickable';
-  return null;
+  const pointer = style.cursor === 'pointer' && context.cursor !== 'pointer' && tag !== 'BODY' && tag !== 'HTML';
+  if (!listens && !pointer) return null;
+  return onlyWraps(el) ? null : 'clickable';
+}
+
+/** Whether a box covers most of the window, as one around a whole page or pane does, which no one means to click. */
+function fillsWindow(el) {
+  const box = el.getBoundingClientRect();
+  return box.width > innerWidth * 0.6 && box.height > innerHeight * 0.6;
+}
+
+/** What a box the page made clickable is, to the agent: a row, an item of a list, or something to click. */
+function clickableName(el, tag) {
+  const role = squash(el.getAttribute('role')).toLowerCase();
+  if (tag === 'TR' || role === 'row') return 'row';
+  if (tag === 'LI' || role === 'listitem') return 'list item';
+  return 'clickable';
 }
 
 /**
  * Text of a node as a label: what the person sees written in it, without the lists of choices and the fields nested
  * inside, and without anything the page keeps out of sight.
  */
-function plain(node, depth) {
+function plain(node, depth, leave) {
   if (node.nodeType === 3) return node.nodeValue;
   if (node.nodeType !== 1 || (depth || 0) > 40) return '';
+  if (leave && leave.has(node)) return ' ';
   const tag = tagOf(node);
   if (SKIP.has(tag) || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'INPUT') return '';
   let style = null;
@@ -84,7 +178,10 @@ function plain(node, depth) {
   if (style && (style.display === 'none' || style.visibility === 'hidden')) return '';
   if (tag === 'IMG') return ' ' + (node.getAttribute('alt') || '') + ' ';
   let out = '';
-  for (const kid of node.childNodes) out += plain(kid, (depth || 0) + 1);
+  for (const kid of node.childNodes) out += plain(kid, (depth || 0) + 1, leave);
+  // The cells of a row are told apart as the page's text tells them apart; boxes stacked one above another by a space.
+  if (style && style.display === 'table-cell' && node.previousElementSibling) return ' | ' + out;
+  if (style && depth && !style.display.startsWith('inline') && style.display !== 'contents') return ' ' + out + ' ';
   return out;
 }
 
@@ -109,7 +206,8 @@ function labelOf(el, kind, tag) {
     // What is written on a button or a link comes before any name given to it out of sight: the words the person
     // sees on the page are the words they are asked to approve.
     if (tag === 'INPUT') label = squash(el.value) || squash(el.getAttribute('alt')) || (el.type === 'submit' ? 'Submit' : el.type === 'reset' ? 'Reset' : '');
-    else label = squash(plain(el));
+    // A row's empty cells leave no marks of their own.
+    else label = squash(plain(el)).replace(/\|(\s*\|)+/g, '|').replace(/^\|\s*|\s*\|$/g, '');
     if (!label) label = named(el);
   }
   if (!label) label = squash(el.getAttribute('placeholder')) || squash(el.getAttribute('title')) || squash(el.getAttribute('alt')) || squash(el.getAttribute('name'));
@@ -159,7 +257,7 @@ const isCard = (el) => {
 
 function infoOf(rec, n) {
   const el = rec.el, kind = rec.kind, tag = tagOf(el);
-  const info = { n, kind, name: kind, label: labelOf(el, kind, tag), connected: el.isConnected };
+  const info = { n, kind, name: kind === 'clickable' ? clickableName(el, tag) : kind, label: labelOf(el, kind, tag), connected: el.isConnected };
   info.disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true' || !!(el.matches && el.matches(':disabled'));
   if (kind === 'link') { const to = plainTarget(el); if (to) info.plain = to; }
   if (kind === 'button' || kind === 'clickable' || kind === 'menu item') {
@@ -267,11 +365,31 @@ function viewportMarks() {
   return marks;
 }
 
-function scan() {
+/** The most boxes the page made clickable itself that one page numbers; a list of thousands of rows stops there. */
+const MOST_CLICKABLE = 500;
+/** The most of those one view lists; the rest of its part are marked in its text. */
+const MOST_LISTED_BOXES = 40;
+
+/**
+ * What the page's own scripts listen to clicks on, as found in the page's world (`PageScript.handlers`): positions in
+ * the document's list of elements, which this world sees in the same order. `stale` when the page changed in between.
+ */
+function handledOf(raw) {
+  const handled = new Set();
+  if (!raw) return { handled, stale: false };
+  let found;
+  try { found = JSON.parse(raw); } catch (e) { return { handled, stale: false }; }
+  const all = document.getElementsByTagName('*');
+  if (!found || all.length !== found.count || !Array.isArray(found.marked)) return { handled, stale: true };
+  for (const at of found.marked) if (all[at]) handled.add(all[at]);
+  return { handled, stale: false };
+}
+
+function scan(handled) {
   const parts = [];
   const records = [];
   const marks = viewportMarks();
-  let length = 0, breaks = 0, gap = false, viewportAt = -1, truncated = false;
+  let length = 0, breaks = 0, gap = false, viewportAt = -1, truncated = false, clickables = 0, leftOut = 0;
   const put = (s) => { parts.push(s); length += s.length; };
   /** Add running text, with white space folded as the page folds it. Answers where it went. */
   const say = (text) => {
@@ -318,8 +436,7 @@ function scan() {
     if (block) apart(APART.has(tag) ? 2 : 1);
     else if (display === 'table-cell' && el.previousElementSibling) { gap = true; say('|'); gap = true; }
 
-    // Inside something that is already listed, a hand cursor says nothing new.
-    let kind = visible ? kindOf(el, tag, style, context.within ? 'pointer' : context.cursor) : null;
+    let kind = visible ? kindOf(el, tag, style, context, handled) : null;
     if (kind === 'frame') {
       // A frame from the same site is part of the page and is read in place. Any other can only be named.
       let inner = null;
@@ -340,11 +457,20 @@ function scan() {
       const empty = () => !squash(el.textContent) && !el.querySelector('img, svg') && !named(el);
       if (kind === 'frame' ? box.width < 40 || box.height < 20 : (box.width === 0 || box.height === 0) && empty()) kind = null;
     }
+    // A box the page made clickable itself, as opposed to a control or something with a role that says what it is.
+    const inferred = kind === 'clickable' && !/^(combobox|textbox|searchbox)$/.test(squash(el.getAttribute('role')).toLowerCase());
+    let leftWithin = false;
+    if (inferred && clickables >= MOST_CLICKABLE) {
+      kind = null;
+      leftOut++;
+      leftWithin = true;
+    }
     if (kind) {
+      if (inferred) clickables++;
       gap = true;
       const at = say('[' + (records.length + 1) + ']');
       gap = true;
-      records.push({ el, kind, at });
+      records.push({ el, kind, at, inferred });
     }
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || kind === 'frame') {
       if (block) apart(1);
@@ -357,7 +483,7 @@ function scan() {
     }
     if (/^H[1-6]$/.test(tag) && visible) { say('#'.repeat(Number(tag[1]))); gap = true; }
     if (tag === 'LI' && visible) { say('-'); gap = true; }
-    const within = context.within || kind === 'link' || kind === 'button' || kind === 'clickable';
+    const within = context.within || leftWithin || kind === 'link' || kind === 'button' || kind === 'clickable';
     const inside = { visible, cursor: style.cursor, within, kept: /^pre/.test(style.whiteSpace || '') && style.whiteSpace !== 'pre-line', depth: context.depth + 1 };
     let kids = el.childNodes;
     if (el.shadowRoot) kids = el.shadowRoot.childNodes;
@@ -377,7 +503,7 @@ function scan() {
     gap = true;
     records.push({ el: input, kind: 'file', at });
   }
-  return { text: parts.join(''), records, viewportAt, truncated };
+  return { text: parts.join(''), records, viewportAt, truncated, leftOut };
 }
 
 /** Signs that the page is checking for a human, which the person has to answer. */
@@ -399,7 +525,8 @@ function humanCheck() {
 async function view(args) {
   const had = Array.isArray(S.records);
   const focus = had && args.element ? (S.records[args.element - 1] || {}).el : null;
-  const page = scan();
+  const { handled, stale } = handledOf(args.handled);
+  const page = scan(handled);
   S.records = page.records;
   const total = page.text.length, limit = args.limit || 8000;
   let start = 0;
@@ -427,7 +554,11 @@ async function view(args) {
   }
   const within = [];
   page.records.forEach((rec, index) => { if (rec.at >= start && rec.at < end) within.push(index); });
-  const shown = within.slice(0, 150);
+  // The page's own controls come before the boxes it made clickable, and a long run of rows is listed only in part:
+  // each row's number is in the text beside its words, which say as much as its line in the list would.
+  const controls = within.filter((index) => !page.records[index].inferred);
+  const boxes = within.filter((index) => page.records[index].inferred);
+  const shown = controls.slice(0, 150).concat(boxes.slice(0, Math.min(MOST_LISTED_BOXES, Math.max(0, 150 - controls.length)))).sort((a, b) => a - b);
   return {
     title: clip(document.title, 200), url: location.href, total, start, end,
     text: page.text.slice(start, end),
@@ -435,6 +566,8 @@ async function view(args) {
     unlisted: within.length - shown.length,
     elsewhere: page.records.length - within.length,
     truncated: page.truncated,
+    leftOut: page.leftOut,
+    stale,
     password: page.records.some((rec) => rec.kind === 'field' && isSecret(rec.el)),
     human: humanCheck(),
   };

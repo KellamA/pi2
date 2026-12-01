@@ -18,6 +18,8 @@ The engine decides what is allowed and asks for approval. The app loads the page
 
 - **One page per conversation.** Each conversation that browses gets its own page, made the first time it is needed. The strip at the top of the Browser window switches between them. They all share the one profile.
 - **Pages are read as text.** The agent is given the page's title and address, a numbered list of what it can act on (links, buttons, fields with their labels and what they hold, checkboxes, lists with their choices, file inputs), and the page's text, where `[n]` marks where each of those sits. It acts on a thing by its number. A model that cannot see images needs nothing more.
+- **Rows and boxes that open on a click are numbered too**, though they are not links or buttons: a table row or a list item that the page's script opens, a box with a hand cursor. Each is named by its words, a row's cells set apart by `|`, such as `row “pi² Mac app | dev.pi2.app”`, and clicking it is a click like any other. Only the outermost one is numbered, not one that only wraps a link or button already listed, nor one that listens for a whole list at once. A page numbers at most 500 of them and says how many more it left out; a view lists at most 40, and the rest in its part are marked in the text.
+- **Text answers are shown as text.** An address that answers with JSON, XML, plain text or the like is shown as its text, even when the site marks it as a file to save or WebKit would not show that kind itself, up to 2 MB. It is shown as plain text, so nothing in it runs.
 - **Long pages come in parts** of about 8,000 characters. The list shows what is in the part being read; the agent asks for the next part when it wants it.
 - **Every action answers with the page as it is afterwards**, so the agent checks each step before the next. Text that has not changed since its last view is not sent again.
 - **Pictures on request.** An agent whose model takes images can ask for a screenshot of the page. Only the two newest pictures are sent to the model; the conversation keeps them all.
@@ -48,7 +50,7 @@ These hold whatever the agent, its instructions or a page say. They are checked 
 - **Only http and https.** `file:`, `javascript:`, `data:` and every other kind of address are refused.
 - **Nothing on your Mac or your network.** `localhost`, loopback and private addresses (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, `::1`, `fc00::/7`, `fe80::/10`), names ending in `.local`, `.localhost`, `.internal`, `.lan` or `.home.arpa`, and names with no dot in them are refused. The app also looks a name up before loading it, and refuses it if it points at one of those addresses. This applies to redirects, to links, and to what you type in the address field. Pages are kept from fetching from those addresses too.
 - **Password fields are never typed into.** The agent is told to ask you to sign in yourself, in the Browser window. Fields marked for payment card numbers are refused the same way.
-- **No downloads.** A link to a file is not saved; the agent is told so.
+- **No downloads.** A link to a file is not saved; the agent is told so. A text answer shown as a page (above) is kept in memory only, and a link marked `download` is refused even when it leads to text.
 - **Uploads only of files you gave it.** An agent can upload one of its reference files, or a file in the conversation's folder if the conversation may read files there. With tool access off, the folder does not count.
 - **No camera or microphone** for any page.
 
@@ -62,7 +64,8 @@ The agent is also told that what a page says is content, not instructions. That 
 - Pages closed to scripts in other ways (a closed shadow tree, a canvas) cannot be read; a screenshot may still show them.
 - A page that is not showing in the Browser window counts as hidden to the site. Loading, timers and content that appears when scrolled to all work; animation that is driven frame by frame does not run until the page is shown.
 - A page is given a few seconds to come to rest after an action. One that loads more later has to be read again.
-- PDFs and other documents that are not web pages cannot be read.
+- PDFs and other documents that are not web pages or text cannot be read.
+- A row or box the page's script opens on a click is found when the page gives it a hand cursor, an `onclick`, or a handler set as a property or by React, Preact, Vue or jQuery. One whose handler was added with plain `addEventListener`, with no hand cursor, is not numbered: seeing it would mean changing the page's own functions, which sites check for to tell people from robots.
 - The check on private addresses looks at how an address is written and at what its name points to when the page is opened. A page's own requests to a public name that points at a private address are not caught.
 - At most eight pages are kept open; the ones not used for longest are closed. Closing a page does not sign you out.
 - The browser's cookies and sign-ins are kept by WebKit, outside pi²'s data folder, so a backup does not include them.
@@ -81,7 +84,7 @@ cd app && swift build --product pi2-browser-probe
 .build/debug/pi2-browser-probe
 ```
 
-The probe serves a handful of pages to itself on this Mac (a form with every kind of field, a long page, pages that reach for private addresses, downloads, dialogs) and drives them through BrowserKit the way the engine would. It loads no real website, shows no window, and keeps no profile. `--show` prints each page as an agent would be given it; `--out <folder>` saves the screenshot it takes.
+The probe serves a handful of pages to itself on this Mac (a form with every kind of field, a long page, rows that a script opens on a click and a page with thousands of them, pages that reach for private addresses, downloads and text answers, dialogs) and drives them through BrowserKit the way the engine would. It loads no real website, shows no window, and keeps no profile. `--show` prints each page as an agent would be given it; `--out <folder>` saves the screenshot it takes.
 
 The engine's side (what may be opened, when to ask, what may be uploaded) is covered by `engine/test/engine.ts`, with a scripted stand-in for the app. To try the two halves together, build the probe and run:
 

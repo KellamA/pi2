@@ -315,6 +315,7 @@ final class RelayEnd: @unchecked Sendable {
 			report(.ready)
 			Seldom.shared.say("relay ready", "the relay path is ready")
 			inStep(with: info)
+			removeOwed()
 			sendWindow()
 			retryAdds()
 			flushOutbox()
@@ -593,11 +594,34 @@ final class RelayEnd: @unchecked Sendable {
 
 	/// A revoked device's slot, mailbox and push token go at the relay (3.6 step 3), once what pi² Remote queued for its
 	/// socket has gone, the signed `revoked` line among it: the relay closes the phone's socket as it removes it. If the
-	/// relay is away, the next `ready` finds the device listed there and not on pi² Remote's own list, and removes it then.
+	/// relay is away, it stays owed (`Remote.owedAtRelay`), and the next `ready` asks again (`removeOwed`); once the relay
+	/// answers, the engine is told (#1088).
 	func removeDevice(_ device: DeviceID) {
 		pendingAdds[device] = nil
 		outbox.removeAll { $0.device == device }
-		afterSent { [unowned self] in self.request("removeDevice", { try await $0.removeDevice(device) }) }
+		afterSent { [unowned self] in self.removeOwed(device) }
+	}
+
+	/// Owed devices whose `removeDevice` is asked and not yet answered: not asked twice at once.
+	private var removing: Set<DeviceID> = []
+
+	/// Asks the relay to remove `device`, a revocation it is owed, unless that is asked already; its answer clears the debt
+	/// (`Remote.relayRemoved`), and a refusal or a dropped socket leaves it for the next `ready`. A device on pi² Remote's
+	/// own list is never asked: a revocation drops it from the list first.
+	private func removeOwed(_ device: DeviceID) {
+		guard remote.owedAtRelay.contains(device), remote.listed(device) == nil, !removing.contains(device) else { return }
+		guard isReady else { return }
+		removing.insert(device)
+		request("removeDevice", { try await $0.removeDevice(device) }) { [unowned self] error in
+			self.removing.remove(device)
+			if error == nil { self.remote.relayRemoved(device) }
+		}
+	}
+
+	/// Every revocation the relay is owed, asked at its `ready` (#1088): those the engine named in `start`, revoked while
+	/// pi² Remote was not running, and any whose `removeDevice` a dropped socket or a refusal left unanswered.
+	private func removeOwed() {
+		for device in remote.owedAtRelay { removeOwed(device) }
 	}
 
 	/// Runs `then` once the channels' bytes queued now have gone to the relay's socket.
@@ -610,8 +634,10 @@ final class RelayEnd: @unchecked Sendable {
 	/// removed there; what the list has and the relay does not is the relay's word, logged.
 	private func inStep(with info: RelayMacReady) {
 		let ours = Set(remote.devices.map(\.id))
+		// What is owed is asked by `removeOwed`, whose answer the engine is told: not asked twice.
+		let owed = Set(remote.owedAtRelay)
 		var removed = 0
-		for listed in info.devices where !ours.contains(listed.device) && removed < 64 {
+		for listed in info.devices where !ours.contains(listed.device) && !owed.contains(listed.device) && removed < 64 {
 			removed += 1
 			request("removeDevice", { try await $0.removeDevice(listed.device) })
 		}

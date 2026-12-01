@@ -25,12 +25,13 @@ final class SimulatorKeyFile: KeychainStore, @unchecked Sendable {
         return SimulatorKeyFile(url: folder.appendingPathComponent("simulator-keys.plist"))
     }
 
-    /// The Keychain if it takes this build's items, else this file.
+    /// The Keychain if it takes this build's items and the build knows the groups to put them in (`KeychainGroups`, which
+    /// `SystemKeychain` refuses to go without), else this file.
     static func orKeychain() -> any KeychainStore {
         let probe = SecItemCopyMatching(
             [kSecClass as String: kSecClassGenericPassword, kSecMatchLimit as String: kSecMatchLimitOne] as CFDictionary, nil
         )
-        return probe == errSecMissingEntitlement ? inAppContainer : SystemKeychain()
+        return probe == errSecMissingEntitlement || KeychainGroups.app == nil ? inAppContainer : SystemKeychain()
     }
 
     private func load() throws -> [String: Data] {

@@ -14,7 +14,10 @@
      export-compliance answers in App Store Connect, and the yearly self-classification report they may owe, are theirs
      (docs/releasing.md, "The iPhone app and TestFlight").
      PI2KeychainAccessGroup: the app's group for the Keychain items the notification service extension reads, as only a
-     signed build knows it (docs/iphone.md 3.2; `KeychainGroup`). -->
+     signed build knows it (docs/iphone.md 3.2; `KeychainGroup`).
+     PI2KeychainOwnGroup: the app's own Keychain group, its application identifier, which the extension cannot read and
+     every other item of the phone's names (3.2, #1086; `KeychainGroup.own`). It is the first group pi2.entitlements
+     lists, which scripts/iphone-release checks. -->
 <dict>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<true/>
@@ -24,6 +27,8 @@
 	</array>
 	<key>PI2KeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)group.dev.pi2.ios</string>
+	<key>PI2KeychainOwnGroup</key>
+	<string>$(AppIdentifierPrefix)dev.pi2.ios</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

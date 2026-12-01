@@ -420,6 +420,7 @@ enum Relayed {
 		guard let (revoked, _) = Flows.attach(engine, mac: fmac, device: device, keys: keys1, session: "r_three", path: "relay", make: { Phone(relay: wire) }) else {
 			Check.stop("attached over the relay before the revocation")
 		}
+		let removalsBefore = engine.removals.count
 		let pushesAfter = RelayedPushes.revokedWhileWaiting(engine, device: device, relay: relay, home: home) {
 			engine.event("revoke", [("device", .string(device.text))])
 			engine.event("sessionClosed", [("session", .string("r_three")), ("why", .string("revoked"))])
@@ -431,6 +432,8 @@ enum Relayed {
 		}
 		let removed = wire.ended(within: 15)
 		Check.expect(removed?.contains("removed") == true, "and its slot at the relay is removed: the relay closes its socket", removed ?? "still open")
+		let told = engine.relayRemovals(from: removalsBefore, count: 1)
+		Check.expect(told == [device.text], "and once the relay answered, the engine is told the revocation is owed no longer (remote.relayRemoved, #1088)", told.joined(separator: ", "))
 		pushesAfter()
 		Check.expect(kept(home)?.devices.isEmpty == true, "and it is dropped from pi² Remote's own list")
 		let log = (try? String(contentsOf: home.appendingPathComponent("remote.log"), encoding: .utf8)) ?? ""
@@ -912,6 +915,12 @@ final class LyingRelay: @unchecked Sendable {
 	/// Devices it lists in `ready` besides its own making, 16 in all: the ones on pi² Remote's own list, set before it
 	/// connects.
 	var alsoListed: [DeviceID] = []
+	/// Whether `ready` lists devices of its own making beside `alsoListed`, up to 16 (the flood's), or `alsoListed` alone.
+	var fillsList = true
+	/// Each `removeDevice` asked, in order, and whether it was answered `ok`: refused unless this says yes (#1088).
+	var answersRemove: ((DeviceID) -> Bool)?
+	private let removes = Locked<[(device: String, ok: Bool)]>([])
+	var removesAsked: [(device: String, ok: Bool)] { removes.get() }
 
 	init?() {
 		let options = NWProtocolWebSocket.Options()
@@ -935,6 +944,11 @@ final class LyingRelay: @unchecked Sendable {
 	func stop() {
 		listener.cancel()
 		state.get().mac?.cancel()
+	}
+
+	/// Drops the Mac's socket, as a relay that went away does: its client connects again, and is sent `ready` again.
+	func dropMac() {
+		queue.async { [self] in state.get().mac?.cancel() }
 	}
 
 	/// `notices` each of `anotherMac`, `left`, `joined` and `held` to the Mac, as many `left` more naming each of
@@ -1004,12 +1018,19 @@ final class LyingRelay: @unchecked Sendable {
 			case "proof":
 				state.update { $0.mac = connection }
 				// 16 devices in all, the most a `ready` lists; those pi² Remote's list does not have it asks to remove, and is refused.
-				let listed: [JSONValue] = (0 ..< 16 - alsoListed.count).map { _ in .object([("device", .string(DeviceID.random().text)), ("online", .bool(false))]) }
+				let listed: [JSONValue] = (0 ..< (fillsList ? 16 - alsoListed.count : 0)).map { _ in .object([("device", .string(DeviceID.random().text)), ("online", .bool(false))]) }
 					+ alsoListed.map { .object([("device", .string($0.text)), ("online", .bool(false))]) }
 				send(connection, "ready", [("devices", .array(listed)), ("left", .array([])), ("pending", .bool(false)), ("mail", .integer(0))])
 			case "removeDevice":
-				state.update { $0.refused += 1 }
-				send(connection, "refused", [("what", .string("removeDevice")), ("why", .string("unavailable"))])
+				let device = message["removeDevice"]?["device"]?.stringValue ?? ""
+				let ok = DeviceID(device).map { answersRemove?($0) ?? false } ?? false
+				removes.update { $0.append((device, ok)) }
+				if ok {
+					send(connection, "ok", [("what", .string("removeDevice"))])
+				} else {
+					state.update { $0.refused += 1 }
+					send(connection, "refused", [("what", .string("removeDevice")), ("why", .string("unavailable"))])
+				}
 			case "ping":
 				send(connection, "pong", [])
 			case "take":
