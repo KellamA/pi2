@@ -1293,6 +1293,9 @@ class Phone {
 		["in a file an agent writes", write(page)],
 		["in a command", approval(`echo '${page}'`)],
 		["in a request for more reach's reason and summary", reach({ summary: page }, page)],
+		// Urdu writes few, between compounds' parts; Sorani as typed before its own letter ە, ه and a non-joiner for it.
+		["with an Urdu sentence", write(`${page} میں آج\u200Cکل ہر روز صبح اخبار پڑھتا ہوں اور یہ میری خوش\u200Cقسمتی ہے۔`)],
+		["with a Sorani sentence", write(`${page} به\u200Cیانی ده\u200Cچین بۆ قوتابخانه\u200Cکه\u200Cمان و لەوێ کتێب دەخوێنین.`)],
 	] as const) {
 		assert.equal(hidesSomething(card), false, `twenty ordinary Persian sentences ${what}: not marked`);
 		assert.equal(JSON.parse(forDevice(JSON.stringify({ event: "needs", items: [card] }))!).items[0][PART_HIDDEN], undefined, `twenty ordinary Persian sentences ${what}: the phone's copy is not marked`);
@@ -1311,6 +1314,15 @@ class Phone {
 		["before ء", "ب\u200Cء"],
 		["after a vowel mark on ر", "ر\u064E\u200Cب"],
 		["after Syriac's alaph", "ܐ\u200Cܒ"],
+		// Free only between two Arabic letters of its two first blocks (#1141's read): letters of two scripts never join,
+		// so a non-joiner between them draws nothing; another script or block may be drawn as boxes alike, so it counts.
+		["between an Arabic and a Syriac letter that each join", "ب\u200Cܒ"],
+		["between a Syriac and an Arabic letter that each join", "ܒ\u200Cب"],
+		["between an Arabic and an N'Ko letter that each join", "ب\u200Cߓ"],
+		["between two Syriac letters that would join", "ܒ\u200Cܒ"],
+		["between two N'Ko letters that would join", "ߓ\u200Cߓ"],
+		["between two letters of Arabic Extended-A that would join", "\u08A0\u200C\u08A0"],
+		["between an Arabic letter and one of Arabic Extended-B that would join", "ب\u200C\u0889"],
 	] as const) {
 		assert.equal(readsOtherwise(`echo ${gaps(INVISIBLE_NON_JOINERS, gap)}`), false, `${what}: ${INVISIBLE_NON_JOINERS} pass`);
 		assert.equal(readsOtherwise(`echo ${gaps(INVISIBLE_NON_JOINERS + 1, gap)}`), true, `${what}: one more is marked`);
@@ -1329,10 +1341,21 @@ class Phone {
 		["the text's end after it", "ب\u200C", true],
 		["a joiner after it", "echo ب\u200C\u200Dت", true],
 		["a right-to-left mark after it", "echo ب\u200C\u200Fت", true],
+		["33, between letters of Arabic Supplement", `echo ${gaps(INVISIBLE_NON_JOINERS + 1, "\u0750\u200C\u0750")}`, false],
 	] as const) {
 		assert.equal(readsOtherwise(text), marked, `a non-joiner between joining letters, ${what}: ${marked ? "marked" : "not marked"}`);
 	}
-	step("only the non-joiners that can be invisible are counted (#1141): twenty ordinary Persian sentences are not marked, in a file, a command or a reach request; a payload of non-joiners where no join would form is marked at the 33rd, in one text or across a card's strings; one between letters that would join passes, marks between skipped; beside a tatweel, another script, the text's end, a joiner or a direction mark, marked as before");
+	// #1141's read: one word of 301 letters alternating ب and ܒ, a non-joiner at each of its 300 script boundaries.
+	const alternating = Array.from({ length: 301 }, (_, i) => (i % 2 ? "ܒ" : "ب")).join("\u200C");
+	for (const [what, card] of [
+		["in a file an agent writes", write(alternating)],
+		["across 11 keys, 26 a key", mcp(Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`${alternating.slice(0, 53)} ${i}`, i])))],
+		["in a reach request's summary", reach({ summary: alternating })],
+	] as const) {
+		assert.equal(hidesSomething(card), true, `a word alternating Arabic and Syriac letters with non-joiners between, ${what}: marked`);
+		assert.equal(JSON.parse(forDevice(JSON.stringify({ event: "needs", items: [card] }))!).items[0][PART_HIDDEN], true, `the same ${what}: the phone's copy is marked`);
+	}
+	step("only the non-joiners that can be invisible are counted (#1141): twenty ordinary Persian sentences are not marked, in a file, a command or a reach request, nor with an Urdu or a Sorani sentence; a payload of non-joiners where no join would form, between letters of two scripts, or in another script or block, is marked at the 33rd, in one text or across a card's strings, and a word alternating Arabic and Syriac letters is marked; one between two Arabic letters that would join passes, marks between skipped; beside a tatweel, another script, the text's end, a joiner or a direction mark, marked as before");
 }
 
 // ---- #1104's read (#1116) and #1078: the kinds the log keeps apart keep their own newest whatever the others do; a
