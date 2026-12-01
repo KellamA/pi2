@@ -19,6 +19,19 @@ enum Fixtures {
         case "/links": return .html(links(other: other))
         case "/download":
             return FixtureServer.Response(headers: ["Content-Type": "application/octet-stream", "Content-Disposition": "attachment; filename=\"report.bin\""], body: Data([1, 2, 3, 4]))
+        case "/rows": return .html(rows)
+        case "/many-rows": return .html(manyRows)
+        // Text answers, as an API gives them: JSON, the same marked to be saved, a type WebKit does not show, XML, too much.
+        case "/api/groups.json":
+            return FixtureServer.Response(headers: ["Content-Type": "application/json"], body: Data(groupsJSON.utf8))
+        case "/api/saved.json":
+            return FixtureServer.Response(headers: ["Content-Type": "application/vnd.api+json", "Content-Disposition": "attachment; filename=\"groups.json\""], body: Data(groupsJSON.utf8))
+        case "/api/lines":
+            return FixtureServer.Response(headers: ["Content-Type": "application/x-ndjson"], body: Data("{\"line\":1}\n{\"line\":2}\n".utf8))
+        case "/api/feed.xml":
+            return FixtureServer.Response(headers: ["Content-Type": "application/xml"], body: Data(#"<?xml version="1.0"?><feed><entry id="1">First entry</entry></feed>"#.utf8))
+        case "/api/huge.txt":
+            return FixtureServer.Response(headers: ["Content-Type": "text/plain", "Content-Disposition": "attachment"], body: Data(repeating: UInt8(ascii: "a"), count: 2_500_000))
         case "/set-cookie":
             return FixtureServer.Response(headers: ["Content-Type": "text/html; charset=utf-8", "Set-Cookie": "probe=remembered; Path=/"], body: Data("<title>Cookie set</title><p>Cookie set.</p>".utf8))
         case "/cookie":
@@ -119,6 +132,62 @@ enum Fixtures {
         </body></html>
         """
     }
+
+    private static let groupsJSON = #"{"data":[{"type":"appGroups","id":"group.dev.pi2","attributes":{"name":"pi2 shared"}}]}"#
+
+    /// What React does with a handler given to an element: it keeps it on the element, out of sight of other scripts'
+    /// worlds, and listens for every click once, at the top of the page.
+    private static let reactLike = """
+        function handle(el, onClick) { el['__reactProps$probe'] = { onClick, children: [] }; }
+        document.addEventListener('click', (event) => {
+          for (let el = event.target; el; el = el.parentElement) {
+            const props = el['__reactProps$probe'];
+            if (props && props.onClick) { props.onClick(event); return; }
+          }
+        });
+        """
+
+    /// A list of identifiers as a developer site shows it: rows that open their item when clicked, with no link, no role
+    /// and no hand cursor, the click handled by the page's script.
+    private static let rows = """
+        <!doctype html><html><head><title>Identifiers</title>
+        <style>td, th { padding: 2px 8px; text-align: left; }</style></head><body>
+        <div id="app">
+        <h1>Identifiers</h1>
+        <p><button id="add">Add new identifier</button></p>
+        <table><thead><tr><th><button>Name</button></th><th><button>Identifier</button></th><th></th></tr></thead>
+        <tbody id="list">
+          <tr data-id="dev.pi2.app"><td>pi² Mac app</td><td>dev.pi2.app</td><td></td></tr>
+          <tr data-id="dev.pi2.remote"><td>pi² Remote</td><td>dev.pi2.remote</td><td><button class="remove">Remove</button></td></tr>
+          <tr data-id="group.dev.pi2"><td>pi² shared group</td><td>group.dev.pi2</td><td></td></tr>
+        </tbody></table>
+        <h2>Teams</h2>
+        <ul id="teams"><li data-team="one">First team</li><li data-team="two">Second team</li></ul>
+        <ul><li id="wraps"><a href="/next?from=wrapper">Only a link inside</a></li></ul>
+        <p id="state">Nothing removed.</p>
+        </div>
+        <script>
+          \(reactLike)
+          handle(document.getElementById('app'), () => {});
+          handle(document.getElementById('list'), () => {});
+          for (const row of document.querySelectorAll('#list tr')) handle(row, () => { location.href = '/next?id=' + row.dataset.id; });
+          for (const button of document.querySelectorAll('.remove')) {
+            handle(button, (event) => { event.stopPropagation(); document.getElementById('state').textContent = 'Removed one.'; });
+          }
+          for (const item of document.querySelectorAll('#teams li')) item.onclick = () => location.assign('/next?team=' + item.dataset.team);
+          document.getElementById('wraps').onclick = () => {};
+        </script>
+        </body></html>
+        """
+
+    /// Thousands of rows that open on a click: more than one page numbers.
+    private static let manyRows: String = {
+        var body = "<!doctype html><html><head><title>Many rows</title></head><body><h1>All identifiers</h1><table><tbody id=\"list\">"
+        for index in 1...3000 { body += "<tr><td>Identifier \(index)</td><td>dev.example.app\(index)</td></tr>" }
+        body += "</tbody></table><p><button>Load more</button></p><script>\(reactLike)\n"
+        body += "for (const row of document.querySelectorAll('#list tr')) handle(row, () => { location.href = '/next?row=' + row.rowIndex; });</script></body></html>"
+        return body
+    }()
 
     private static let long: String = {
         var body = "<!doctype html><html><head><title>Long page</title></head><body><h1>A long list</h1>"
