@@ -291,7 +291,11 @@ export const projectAgents: Feature = (host, engine) => {
 					{ ...settings, id: copy.id, name: copy.name },
 					{ marks: { template: { id: template.id, copiedAt: now, templateUpdatedAt: template.updatedAt ?? template.createdAt } } },
 				);
-				if (changes.some((change) => change.setting === "memory")) await memoryFeature()?.handlers?.["memory.setEnabled"]?.({ agentId: copy.id, enabled: memory.template });
+				if (changes.some((change) => change.setting === "memory")) {
+					// Called unbound, as every handler is (#1131).
+					const setEnabled = memoryFeature()?.handlers?.["memory.setEnabled"];
+					await setEnabled?.({ agentId: copy.id, enabled: memory.template });
+				}
 				return { changes, applied: true };
 			},
 		},

@@ -896,6 +896,11 @@ async function handOverToOrchestrator(projectId: string, agent: AgentProfile, ch
 // ---- Requests
 
 const handlers: Record<string, (params: Params, client: Client) => Promise<unknown>> = {
+	// No prototype (#1131): a `__proto__` key filled in below by a part, spelt however it is, is then an entry of its own,
+	// which no list places, and never a prototype that would be handed the table as it is filled. serveHandlers refuses
+	// a table with one, and test/mayanswer.ts allows this `__proto__` alone in this file. TypeScript takes the key for an
+	// entry, hence `as never`, which Node strips.
+	__proto__: null as never,
 	// `backup`: whether the last backup did not finish, for Settings › Storage (backup.ts, #792). A device is told no path of
 	// the Mac's, and nothing of its upkeep (docs/iphone.md 5.7).
 	"engine.info": async (_params, client) =>
