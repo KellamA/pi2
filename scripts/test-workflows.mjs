@@ -378,12 +378,42 @@ test('release.yml: no checkout leaves the token in .git/config', () => {
 
 test('release.yml: no install script runs in a job that holds the keys', () => {
 	for (const name of holdsKeys) assert.deepEqual(withScripts(release.get(name).code), [], name);
-	// build.sh and release.sh run in that job too.
-	for (const script of ['app/build.sh', 'app/release.sh']) {
-		const code = readFileSync(join(root, script), 'utf8').split('\n').filter(line => !/^\s*#/.test(line)).join('\n');
-		assert.deepEqual(withScripts(code), [], script);
+	// And every script of the repository that job runs, and every one those run, found by following them.
+	const ran = scriptsRun(holdsKeys.map(name => release.get(name).code).join('\n'));
+	for (const script of ['app/build.sh', 'app/release.sh', 'app/remote-helper.sh', 'app/check-release-build.mts', 'app/release-notes.mjs']) {
+		assert.ok(ran.has(script), `${script} runs where the keys are, but following the scripts did not find it`);
 	}
+	for (const script of ran) assert.deepEqual(withScripts(codeOf(readFileSync(join(root, script), 'utf8'))), [], script);
 });
+
+/** A script's text without its whole-line comments (`#`, `//`, ` * `), which run nothing. */
+const codeOf = text => text.split('\n').filter(line => !/^\s*(#|\/\/|\/?\*)/.test(line)).join('\n');
+
+/** Every script of the repository that `code` runs (`./x.sh`, `node x.mjs`, `swift x.swift`, `bash x`), and every one
+ * those run in turn, as paths from the top of the checkout. A name is looked for from the top and from app/, where the
+ * release job's steps and build.sh run. */
+function scriptsRun(code) {
+	const found = new Set();
+	const queue = [code];
+	while (queue.length) {
+		const text = codeOf(queue.shift());
+		for (const [, name] of text.matchAll(/(?:^|[\s;&|("'])(?:\.\/|(?:node|swift|bash|zsh|sh)\s+"?)([\w./-]+\.(?:sh|mjs|mts|js|ts|swift))\b/gm)) {
+			for (const path of [name.replace(/^\.\//, ''), `app/${name.replace(/^\.\//, '')}`]) {
+				if (found.has(path)) break;
+				let text;
+				try {
+					text = readFileSync(join(root, path), 'utf8');
+				} catch {
+					continue;
+				}
+				found.add(path);
+				queue.push(text);
+				break;
+			}
+		}
+	}
+	return found;
+}
 
 test('release.yml: the same checks as before, and every one of them before the keys are used', () => {
 	const all = [...release.values()].map(j => j.code).join('\n');
