@@ -63,8 +63,8 @@ jobs:
         run: npm run deploy -- "$RELAY" --dry-run
 
   # Reads the chosen relay's environment from GitHub before either deploying job names it, and refuses one that does not
-  # exist, does not wait for the owner's approval, lets administrators bypass it, or allows anything but the branch main
-  # (scripts/check-environment.mjs, tested by test-environment.mjs). No secret, no environment: its token reads only.
+  # exist, does not have the owner as its one required reviewer, lets administrators bypass it, or allows anything but
+  # the branch main (scripts/check-environment.mjs, tested by test-environment.mjs). No secret, no environment: its token reads only.
   # Not a lock, as a branch's own relay.yml can leave it out (docs/relay.md, "What only the environment stops"); it keeps
   # this workflow from deploying into an environment that would not have held it back.
   environment:

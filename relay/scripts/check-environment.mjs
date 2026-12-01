@@ -3,7 +3,7 @@
 //
 //   node scripts/check-environment.mjs <environment> <owner> <environment.json> <branch-policies.json>
 //
-// It passes only when the environment is as docs/relay.md step 3 makes it: the owner a required reviewer, no bypass for
+// It passes only when the environment is as docs/relay.md step 3 makes it: the owner its only required reviewer, no bypass for
 // administrators, and deploys limited to the branch main and nothing else. Exits 1, with a line for each fault, otherwise.
 // GitHub creates an environment a job names when it does not exist, with no protection at all; the owner makes both
 // first, and this is the second fence behind that, for one made late, made wrong or loosened since.
@@ -19,8 +19,13 @@ export function environmentFaults({ name, owner, environment, branches }) {
 	}
 	const rules = Array.isArray(environment.protection_rules) ? environment.protection_rules : [];
 	const reviewers = rules.filter((rule) => rule?.type === "required_reviewers").flatMap((rule) => (Array.isArray(rule.reviewers) ? rule.reviewers : []));
-	const ownerReviews = reviewers.some((entry) => entry?.type === "User" && typeof entry.reviewer?.login === "string" && entry.reviewer.login.toLowerCase() === owner.toLowerCase());
-	if (!ownerReviews) faults.push(`${name} does not wait for ${owner}'s approval: add ${owner} under Required reviewers.`);
+	const isOwner = (entry) => entry?.type === "User" && typeof entry.reviewer?.login === "string" && entry.reviewer.login.toLowerCase() === owner.toLowerCase();
+	// The owner alone: any one reviewer's approval lets a deploy go on, so another reviewer, a team or a second rule
+	// would let someone else approve it.
+	if (!reviewers.some(isOwner)) faults.push(`${name} does not wait for ${owner}'s approval: add ${owner} under Required reviewers.`);
+	else if (reviewers.length !== 1 || rules.filter((rule) => rule?.type === "required_reviewers").length !== 1) {
+		faults.push(`${name} has required reviewers besides ${owner}, any of whom could approve a deploy: keep ${owner} alone.`);
+	}
 	if (environment.can_admins_bypass !== false) faults.push(`${name} lets administrators bypass its rules: untick "Allow administrators to bypass configured protection rules".`);
 	const policy = environment.deployment_branch_policy;
 	if (!policy || policy.custom_branch_policies !== true || policy.protected_branches !== false) {

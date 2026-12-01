@@ -37,11 +37,23 @@ test("an environment made as step 3 says passes", () => {
 	assert.deepEqual(faults(), []);
 	// The owner's login in another case, and the list of branch rules as GitHub's documentation shows it, with no type.
 	assert.deepEqual(environmentFaults({ name, owner: "theowner", environment: made(), branches: { branch_policies: [{ id: 4, name: "main" }] } }), []);
-	// Another reviewer beside the owner, and a wait timer, change nothing.
+	// A wait timer, and preventing self-review, change nothing.
 	assert.deepEqual(faults((e) => {
-		e.protection_rules[0].reviewers.push(user("someone"));
+		e.protection_rules[0].prevent_self_review = true;
 		e.protection_rules.push({ id: 5, type: "wait_timer", wait_timer: 5 });
 	}), []);
+});
+
+test("one with a reviewer besides the owner is refused: any one approval lets a deploy go on", () => {
+	const cases = [
+		(e) => e.protection_rules[0].reviewers.push(user("someone")),
+		(e) => e.protection_rules[0].reviewers.unshift(user("someone")),
+		(e) => e.protection_rules[0].reviewers.push({ type: "Team", reviewer: { slug: "agents", name: "agents" } }),
+		(e) => e.protection_rules[0].reviewers.push(user(owner)),
+		(e) => e.protection_rules.push({ id: 6, type: "required_reviewers", reviewers: [user("someone")] }),
+		(e) => e.protection_rules.push({ id: 6, type: "required_reviewers", reviewers: [] }),
+	];
+	for (const change of cases) assert.deepEqual(faults(change).map((f) => /besides/.test(f)), [true], String(change));
 });
 
 test("one that does not exist, or that GitHub did not describe, is refused", () => {
