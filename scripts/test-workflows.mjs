@@ -48,7 +48,8 @@ function job(body) {
 	}
 	const environment = /^ {4}environment:\s*(\S+)/m.exec(text)?.[1] ?? null;
 	// The job's own lines only, comments left out, so that a comment naming a secret or a command does not count.
-	const code = body.filter(line => !/^\s*#/.test(line)).map(line => line.replace(/\s+#\s.*$/, '')).join('\n');
+	// Trailing comments stay: ` # ` inside a quoted shell argument is no comment.
+	const code = body.filter(line => !/^\s*#/.test(line)).join('\n');
 	return { text, code, needs, permissions, environment, secrets: namesSecrets(text) };
 }
 
@@ -71,9 +72,14 @@ function before(all, name, seen = new Set()) {
 	return seen;
 }
 
-// A package manager's command that runs install scripts unless told not to.
-const INSTALLS = /\b(?:npm\s+(?:ci|install|i|add|rebuild)|npx|yarn|pnpm)\b[^\n]*/g;
-const withScripts = code => (code.match(INSTALLS) ?? []).filter(command => !/--ignore-scripts\b/.test(command));
+// Every program that installs packages, builds them or runs one from the registry, by name or by path, up to the end of
+// its command. An allow-list, not a list of what runs scripts: where the keys are, the one command allowed is `npm ci`
+// with --ignore-scripts (build.sh's), so npm exec, npm it, install-test, rebuild, update, a package's own scripts, npx,
+// yarn, pnpm, bun, node-gyp and corepack are all refused, and so is anything npm adds later. Not seen: npm reached
+// some other way, such as `node …/npm-cli.js` or a variable holding its path.
+const PACKAGE_TOOLS = /(?<![\w.-])(?:npm|npx|yarn|pnpm|pnpx|bun|bunx|node-gyp|corepack)(?![\w.-])[^\n;&|)]*/g;
+const withScripts = code =>
+	(code.match(PACKAGE_TOOLS) ?? []).filter(command => !/^npm\s+ci\b(?=[^\n]*\s--ignore-scripts(?:=true)?(?![=\w-]))/.test(command));
 
 test('a secret is seen in every form a workflow can name it', () => {
 	for (const named of [
@@ -90,6 +96,22 @@ test('a secret is seen in every form a workflow can name it', () => {
 	for (const plain of ['run: echo "no secrets here"', 'X: ${{ vars.SPARKLE_PUBLIC_KEY }}', 'X: ${{ github.token }} secrets', '# secrets.X', 'X: ${{ inputs.secretsfolder }}']) {
 		assert.equal(namesSecrets(plain), false, plain);
 	}
+});
+
+test('where the keys are, only npm ci with --ignore-scripts may run a package tool', () => {
+	for (const refused of [
+		'npm ci', 'npm install', 'npm i', 'npm add left-pad', 'npm exec foo', 'npm x foo', 'npm it', 'npm install-test',
+		'npm cit', 'npm install-ci-test', 'npm rebuild', 'npm update', 'npm link', 'npm run build', 'npm test', 'npm start',
+		'npx foo', 'yarn', 'yarn install --ignore-scripts', 'pnpm i', 'pnpx foo', 'bun install', 'bunx foo', 'node-gyp rebuild',
+		'corepack enable', '/usr/local/bin/npm ci', 'npm ci --ignore-scripts=false', 'npm ci --ignore-scripts-not',
+		'npm exec --ignore-scripts foo', 'npm ci; npm ci --ignore-scripts', 'true && npm exec foo', '(cd x && npm rebuild)',
+		'npm --prefix engine ci --ignore-scripts',
+	]) assert.notDeepEqual(withScripts(refused), [], refused);
+	for (const allowed of [
+		'npm ci --ignore-scripts', 'npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null 2>&1',
+		'(cd "$ENGINE" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null 2>&1)', 'npm ci --ignore-scripts=true',
+		'ls node_modules', 'echo npm-shrinkwrap.json', 'cat .npmrc', 'package-manager-cache: false', 'mynpm ci',
+	]) assert.deepEqual(withScripts(allowed), [], allowed);
 });
 
 test('every workflow is read', () => {
