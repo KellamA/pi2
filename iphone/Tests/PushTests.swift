@@ -634,10 +634,21 @@ struct PushTests {
             return token
         }
         let old = try keep("old", at: now.addingTimeInterval(-PushNoticeCheck.keptFor - 60))
-        _ = try keep("n-0", at: now)
+        var tokens = [try keep("n-0", at: now)]
         #expect(try records.read(old) == nil, "older than a day is forgotten as the next is kept")
-        for index in 1..<(PushNoticeCheck.most + 10) { _ = try keep("n-\(index)", at: now.addingTimeInterval(Double(index))) }
+        for index in 1..<(PushNoticeCheck.most + 10) { tokens.append(try keep("n-\(index)", at: now.addingTimeInterval(Double(index)))) }
         #expect(records.count == PushNoticeCheck.most)
+        // The oldest ten went, the newest stayed.
+        #expect(try tokens.prefix(10).allSatisfy { try records.read($0) == nil }, "the oldest go first")
+        #expect(try tokens.suffix(PushNoticeCheck.most).allSatisfy { try records.read($0) != nil }, "the newest are kept")
+
+        // The rule both stores follow, on its own: the day-old ones, then the oldest, until one more fits.
+        let day = PushNoticeCheck.keptFor
+        let many = (0..<PushNoticeCheck.most).map { (token: "t\($0)", kept: now.addingTimeInterval(Double($0))) }
+        #expect(PushNoticeCheck.toForget(many, now: now.addingTimeInterval(1_000)) == ["t0"])
+        #expect(PushNoticeCheck.toForget(Array(many.reversed()), now: now.addingTimeInterval(1_000)) == ["t0"], "whatever order they are listed in")
+        #expect(PushNoticeCheck.toForget([("a", now), ("b", now.addingTimeInterval(-day - 1))], now: now) == ["b"])
+        #expect(PushNoticeCheck.toForget([("a", now)], now: now).isEmpty)
         let kept = try keep("answered", at: now.addingTimeInterval(1_000))
         records.forget(needs: ["answered"])
         #expect(try records.read(kept) == nil)

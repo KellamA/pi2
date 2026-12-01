@@ -12,10 +12,7 @@ final class PushNoticeMemory: PushNoticeRecords, @unchecked Sendable {
     func keep(_ record: PushNoticeRecord, as token: String) throws {
         guard PushNoticeToken.isWellFormed(token) else { return }
         lock.withLock {
-            records = records.filter { record.kept.timeIntervalSince($0.value.kept) <= PushNoticeCheck.keptFor }
-            for oldest in records.sorted(by: { $0.value.kept < $1.value.kept }) where records.count >= PushNoticeCheck.most {
-                records[oldest.key] = nil
-            }
+            for gone in PushNoticeCheck.toForget(records.map { ($0.key, $0.value.kept) }, now: record.kept) { records[gone] = nil }
             records[token] = record
         }
     }

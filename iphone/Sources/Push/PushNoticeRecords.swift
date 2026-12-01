@@ -104,6 +104,19 @@ enum PushNoticeCheck {
         return record
     }
 
+    /// The records to forget so that one more, kept at `now`, fits: every one older than a day, then the oldest, until
+    /// fewer than `most` are left. One rule for every store (`PushNoticeKeychain`, `PushNoticeMemory`).
+    static func toForget(_ kept: [(token: String, kept: Date)], now: Date) -> [String] {
+        var left = kept.count
+        var forget: [String] = []
+        for record in kept.sorted(by: { ($0.kept, $0.token) < ($1.kept, $1.token) }) {
+            guard now.timeIntervalSince(record.kept) > keptFor || left >= most else { break }
+            forget.append(record.token)
+            left -= 1
+        }
+        return forget
+    }
+
     /// Whether `action` is one of the buttons the recorded notice was given: its kind's, for what it showed whole.
     static func offers(_ action: PushCategories.Action, _ record: PushNoticeRecord) -> Bool {
         guard let kind = record.kind.flatMap(PushKind.init(rawValue:)) else { return false }
@@ -135,7 +148,9 @@ struct PushNoticeKeychain: PushNoticeRecords {
 
     func keep(_ record: PushNoticeRecord, as token: String) throws {
         guard PushNoticeToken.isWellFormed(token) else { return }
-        makeRoom(now: record.kept)
+        // The bound rests on the listing: a store that cannot be listed takes no record (and the notice's buttons
+        // then answer nothing), rather than grow past it.
+        try makeRoom(now: record.kept)
         var attributes = base()
         attributes[kSecAttrAccount as String] = token
         attributes[kSecAttrLabel as String] = record.need ?? ""
@@ -182,24 +197,20 @@ struct PushNoticeKeychain: PushNoticeRecords {
         SecItemDelete(base() as CFDictionary)
     }
 
-    /// Forgets what is old, then the oldest, until one more fits under `PushNoticeCheck.most`.
-    private func makeRoom(now: Date) {
+    /// Forgets what is old, then the oldest, until one more fits under `PushNoticeCheck.most` (`toForget`), by the
+    /// date the Keychain made each item; throws if the records cannot be listed.
+    private func makeRoom(now: Date) throws {
         var query = base()
         query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitAll
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return }
-        let items = (result as? [[String: Any]] ?? []).compactMap { attributes -> (token: String, made: Date)? in
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw PushNoticeKeychainError(status: status) }
+        let kept = (result as? [[String: Any]] ?? []).compactMap { attributes -> (token: String, kept: Date)? in
             guard let token = attributes[kSecAttrAccount as String] as? String else { return nil }
             return (token, attributes[kSecAttrCreationDate as String] as? Date ?? .distantPast)
-        }.sorted { $0.made < $1.made }
-        var left = items.count
-        for item in items {
-            let old = now.timeIntervalSince(item.made) > PushNoticeCheck.keptFor
-            guard old || left >= PushNoticeCheck.most else { break }
-            forget(item.token)
-            left -= 1
         }
+        for token in PushNoticeCheck.toForget(kept, now: now) { forget(token) }
     }
 }
 
