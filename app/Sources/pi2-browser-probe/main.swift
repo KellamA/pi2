@@ -45,12 +45,38 @@ func check(_ name: String, _ holds: Bool, _ detail: @autoclosure () -> String = 
     }
 }
 
-/// The number the newest view gave the element whose line holds `words`.
-func element(_ words: String, in text: String) -> Int {
-    for line in text.split(separator: "\n") where line.hasPrefix("[") && line.contains(words) {
-        if let close = line.firstIndex(of: "]"), let number = Int(line[line.index(after: line.startIndex)..<close]) { return number }
+/// The numbers the probe has been given: what an agent keeps of the page it is on. A page keeps an element's number
+/// while the element is on it, so a number from an earlier view still clicks the same element, and the probe has to
+/// remember them as an agent does rather than look each one up afresh.
+var known: [Int: String] = [:]
+var knownAddress = ""
+
+/// Learn the elements an answer listed, and forget those it said were gone. Only the listed elements count: a line of
+/// the page's own text can begin with a number too, where the page marks where something sits.
+func learn(_ text: String) {
+    let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+    if let address = lines.first(where: { $0.hasPrefix("Address: ") }) {
+        let now = String(address.dropFirst("Address: ".count))
+        // Another page numbers its elements from the start: nothing from the last one carries over.
+        if now != knownAddress { known.removeAll(); knownAddress = now }
     }
-    return 0
+    var listed = false
+    var gone = false
+    for line in lines {
+        if line.hasPrefix("What can be acted on here") { listed = true; gone = false; continue }
+        if line == "New:" || line == "Changed:" { listed = true; gone = false; continue }
+        if line == "Gone:" { listed = true; gone = true; continue }
+        if line.isEmpty || line.hasPrefix("(") { listed = false; continue }
+        guard listed, line.hasPrefix("["), let close = line.firstIndex(of: "]"),
+              let number = Int(line[line.index(after: line.startIndex)..<close]) else { continue }
+        if gone { known[number] = nil } else { known[number] = String(line) }
+    }
+}
+
+/// The number of the element whose line holds `words`, from this answer or an earlier one.
+func element(_ words: String, in text: String) -> Int {
+    learn(text)
+    return known.sorted { $0.key > $1.key }.first { $0.value.contains(words) }?.key ?? 0
 }
 
 /// The lines of the list of what can be acted on, without the text after it.
@@ -195,7 +221,12 @@ check("a disabled button is refused", !said.ok && said.text.contains("disabled")
 
 page = await ask(BrowserRequest(action: "type", element: nameField, text: "Ada Lovelace", conversationId: 1))
 check("typing puts text into a field", page.ok && page.text.hasPrefix("Typed “Ada Lovelace” into “Full name”.") && line("“Full name”", in: page.text).contains("holds “Ada Lovelace”"), page.text)
-check("text that did not change is not sent again", page.text.contains("the same as in your last view"), page.text)
+check(
+    "an action on the same page answers with what changed, not the page again",
+    page.text.contains("Same page; ") && page.text.contains(" numbered elements unchanged (their numbers still hold).") && !page.text.contains("Apply: Senior Engineer")
+        && !page.text.contains("Fill in the form"),
+    page.text
+)
 page = await ask(BrowserRequest(action: "type", element: emailField, text: "ada@example.com", conversationId: 1))
 check("typing replaces what a field held", line("“Email”", in: page.text).contains("holds “ada@example.com”"), line("“Email”", in: page.text))
 page = await ask(BrowserRequest(action: "type", element: element("“Controlled field”", in: page.text), text: "hello", conversationId: 1))
@@ -232,7 +263,8 @@ check("and is then described as unchecking", said.text == "Uncheck “Remote onl
 page = await click(element("“I agree to the terms”", in: page.text))
 check("a hidden checkbox is checked through its label", line("“I agree to the terms”", in: page.text).hasSuffix(", checked"), page.text)
 page = await click(element("radio button “Yes”", in: page.text))
-check("a radio button is chosen", line("radio button “Yes”", in: page.text).hasSuffix(", chosen") && line("radio button “No”", in: page.text).hasSuffix(", not chosen"), page.text)
+let radioNo = known.values.first { $0.contains("radio button “No”") } ?? ""
+check("a radio button is chosen, and the other in its group left as it was", line("radio button “Yes”", in: page.text).hasSuffix(", chosen") && radioNo.hasSuffix(", not chosen"), page.text + "\n" + radioNo)
 page = await click(element("“Greet”", in: page.text))
 check("a button that changes the page is clicked, and the page comes back changed", page.ok && page.text.contains("Hello, Ada Lovelace!"), page.text)
 page = await click(element("“Show more”", in: page.text))
@@ -404,6 +436,91 @@ page = await open("/many-rows")
 page = await click(element("row “Identifier 2 |", in: page.text))
 check("and one of the numbered rows opens on a click", page.text.contains("Address: \(site)/next?row=1"), String(page.text.prefix(600)))
 
+// ---- An action on the same page answers with what changed, not the page again
+
+page = await open("/dialog")
+let wholeSize = page.text.count
+check("a page of 60 elements opens whole", listed(page.text).count == 60 && page.text.contains("What can be acted on here"), "\(listed(page.text).count) listed\n" + String(page.text.prefix(400)))
+let upload = element("button “Upload”", in: page.text)
+let row12 = element("link “Link 12”", in: page.text)
+page = await click(upload)
+let opened = page
+print("info  a click that opens a small dialog on a 60-element page: \(wholeSize) characters whole, \(opened.text.count) for what changed")
+let newcomers = opened.text.split(separator: "\n").filter { $0.hasPrefix("[") }.compactMap { Int($0.dropFirst().prefix { $0.isNumber }) }
+check(
+    "clicking a button that opens a small dialog answers with what changed, and not the page again",
+    opened.text.contains("numbered elements unchanged (their numbers still hold).") && opened.text.contains("New:") && !opened.text.contains("Sixty things to act on") && !opened.text.contains("Link 1 "),
+    opened.text
+)
+check(
+    "the dialog's three elements are new, and numbered above the page's own",
+    newcomers.count == 3 && newcomers.allSatisfy { $0 > 60 } && opened.text.contains("button “Cancel”") && opened.text.contains("button “Upload file”")
+        && opened.text.contains("text field “File name”"),
+    "\(newcomers) new in:\n\(opened.text)"
+)
+check("and the text the dialog adds is given with them", opened.text.contains("Choose a file to upload to this app."), opened.text)
+page = await click(element("button “Cancel”", in: opened.text))
+check(
+    "cancelling the dialog says what has gone, and repeats nothing",
+    page.text.contains("Gone:") && page.text.contains("button “Cancel”") && !page.text.contains("New:") && !page.text.contains("Sixty things to act on"),
+    page.text
+)
+// The numbers from the first view still name the same elements: an agent may keep using them.
+page = await click(row12)
+check("a number from an earlier view still clicks the same element", page.ok && page.text.contains("Address: \(site)/next?i=12"), page.text)
+page = await open("/dialog")
+check("a page opened again numbers its elements from the start", listed(page.text).count == 60 && element("button “Upload”", in: page.text) == 60, page.text)
+page = await click(upload)
+let fileField = element("text field “File name”", in: page.text)
+page = await ask(BrowserRequest(action: "type", element: fileField, text: "build.ipa", conversationId: 1))
+check(
+    "a field typed into is listed as changed, with what it now holds",
+    page.text.contains("Changed:") && line("“File name”", in: page.text).contains("holds “build.ipa”") && !page.text.contains("New:"),
+    page.text
+)
+page = await open("/replace")
+page = await click(element("button “Replace the page”", in: page.text))
+check(
+    "a click that replaces what the page shows gives the whole view, and says so",
+    page.text.contains("The page changed a lot: the whole view follows.") && page.text.contains("What can be acted on here") && page.text.contains("New text, and"),
+    page.text
+)
+page = await open("/dialog")
+page = await click(element("link “Link 1”", in: page.text))
+check(
+    "a click that goes to another address gives the whole view",
+    page.text.contains("Address: \(site)/next?i=1") && page.text.contains("What can be acted on here") && !page.text.contains("Same page;"),
+    page.text
+)
+page = await read()
+check("read gives the whole page however little has changed", page.text.contains("What can be acted on here") && page.text.contains("You followed the link") && !page.text.contains("Same page;"), page.text)
+page = await open("/dialog")
+page = await click(element("button “Button 1”", in: page.text))
+check("a page with nothing to change says so", page.text.contains("Same page;") && page.text.contains("Nothing on the page changed."), page.text)
+
+// ---- A page that is still drawing is waited for
+
+let drawingBegan = ContinuousClock.now
+page = await open("/still-drawing")
+let drawingTook = Int((ContinuousClock.now - drawingBegan) / .milliseconds(1))
+check(
+    "a page that draws its content 1.5 s after it loads is waited for (\(drawingTook) ms)",
+    page.text.contains("The content arrived after 1.5 seconds.") && element("button “Done”", in: page.text) > 0,
+    page.text
+)
+let tickingBegan = ContinuousClock.now
+page = await open("/ticking")
+let tickingTook = Int((ContinuousClock.now - tickingBegan) / .milliseconds(1))
+check(
+    "a page that never stops changing is answered at the bound, and says it was still changing (\(tickingTook) ms)",
+    page.text.contains("The page was still changing when it was read: read again for the rest.") && tickingTook >= 3_500 && tickingTook < 8_000,
+    page.text
+)
+let stillBegan = ContinuousClock.now
+page = await open("/form")
+let stillTook = Int((ContinuousClock.now - stillBegan) / .milliseconds(1))
+check("a page that is not changing is answered once it is still (\(stillTook) ms)", stillTook < 3_000 && !page.text.contains("still changing"), page.text)
+
 // ---- Text answers
 
 page = await open("/api/groups.json")
@@ -523,6 +640,7 @@ try? await Task.sleep(for: .milliseconds(700))
 var running = await read()
 _ = await ask(BrowserRequest(action: "type", element: element("“One”", in: running.text), text: "a", conversationId: 1))
 running = await ask(BrowserRequest(action: "type", element: element("“Two”", in: running.text), text: "b", conversationId: 1))
+running = await read()
 let facts = running.text.split(separator: "\n").filter { $0.hasPrefix("visibility:") || $0.hasPrefix("frame:") || $0.hasPrefix("timer:") || $0.hasPrefix("seen:") || $0.hasPrefix("focus:") }
 print("info  a page that is not on screen: \(facts.joined(separator: "; "))")
 check("a page that is not on screen still runs its timers", state.ok && running.text.contains("timer: ") && !running.text.contains("timer: no"), running.text)
