@@ -187,17 +187,17 @@ function readGroups(text: string, last: boolean): number[] | null {
 	return out;
 }
 
+/** The next midnight UTC after `now`, when the day's key, and so every address's object, changes. */
+function nextMidnight(now: number): number {
+	return (Math.floor(now / DAY) + 1) * DAY;
+}
+
 /**
  * The stored mark of a minute's connections: what the object found stored when it last loaded (`base`), and on top of it
  * the connections since, as themselves while one or two, then the next power of two; at most the minute's limit. Built
  * on the passes since the last load, never on a mark, so a mark stays at most twice what passed however often the
  * object leaves memory: by induction, base ≤ 2 × what passed before it, and the ladder ≤ 2 × what passed since.
  */
-/** The next midnight UTC after `now`, when the day's key, and so every address's object, changes. */
-function nextMidnight(now: number): number {
-	return (Math.floor(now / DAY) + 1) * DAY;
-}
-
 function markFor(count: number, base: number, limit: number): number {
 	const since = count - base;
 	return Math.min(limit, base + (since <= 2 ? since : 2 ** Math.ceil(Math.log2(since))));
