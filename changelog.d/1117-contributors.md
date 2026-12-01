@@ -1,3 +1,0 @@
-### For contributors
-- `engine/test/protectedtests.ts`, an owner's path that CI's Linux engine job also runs by name, fails when an engine test that `.github/CODEOWNERS` names is left off the list of tests in `engine/scripts/test-files.ts`. `engine/src/clients.ts`, which `mayAnswer` and every device session rely on, is now an owner's path too.
-- A test copy's engine makes one answer key: a second call to `testCopyAnswerer` throws. The test copy's demo-project fixture now calls the engine's requests through `requestAs` in `engine/src/mayanswer.ts`, with the same refusals as a request from the socket, since `main.ts` no longer reads its own table of requests.
