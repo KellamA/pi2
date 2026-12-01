@@ -20,8 +20,10 @@ import RemoteKit
 ///   handshake message, so a wrong try is counted (`remote.pairWrong`) when the claimer's first transport message fails
 ///   to open, or when the connection closes or ten seconds pass after the second message with none; never for a
 ///   first handshake message that fails, or any peer on the network could close the window. Anyone who once saw a QR
-///   code holds the Mac's channel key and the pairing's id, which outlive the window, and so can use up its three
-///   tries: that blocks pairing until the person opens another window, and is no way in.
+///   code holds the Mac's channel key and the pairing's id, which outlive the window, and so does every phone ever
+///   paired, a revoked one too (#1089): each can use up a window's three tries on the home path, from a network it
+///   shares with the Mac, or from anywhere with Direct from any address on (3.3). That blocks pairing until the person
+///   opens another window, and is no way in.
 /// - A connection whose phone offers a new presence key in place of `attach` (#891): the offer is checked against the
 ///   device key on the list as an attach is, and passed as `remote.presenceKey` with this channel's binding; the
 ///   engine's answer is told the phone (`presenceKeyAccepted`, or `refused` `presence` while the key waits), and the
@@ -57,6 +59,35 @@ package enum EngineWords {
 	}
 }
 
+/// What pi² Remote does with a line from an attached phone (4.1, 5.6), apart from the connection, so that pi2-remote-fuzz
+/// runs the very code (#1089). Every line is read strictly as one JSON object before it is put in a line to the engine,
+/// so that nothing in it can end that line or name another session; scanned, not built, so that a long line costs only
+/// itself (#675's security read B, M2). The channel's own lines (5.6), named by a one-member object (or the Mac's proof,
+/// by `challenge`), are read as RemoteKit reads a phone's (`parse(_:from: .phone)`): `sessionEnd` ends the session; any
+/// other, a line of the Mac's (`refused`, `homeKey`, …) or a first line again, is passed to no one and closes the channel.
+package enum PhoneLine: Equatable, Sendable {
+	/// To the engine, in its session.
+	case engine
+	/// The phone ends its session.
+	case sessionEnd
+	/// One of the channel's own lines, where only a session's belong: the channel closes.
+	case channelLine
+	/// Not one JSON object: the channel closes.
+	case notObject
+
+	/// The channel's own lines (remotekit.md), and `refused` (#820) and `pairRefused` (#881), by their one member's name.
+	package static let macLines = ["pair", "paired", "pairRefused", "attach", "attached", "revoked", "refused", "presenceKey", "presenceKeyAccepted", "homeKey", "mac", "sessionEnd"]
+
+	package static func read(_ line: Data) -> PhoneLine {
+		guard let names = JSONScan.object(line) else { return .notObject }
+		guard (names.count == 1 && macLines.contains(where: { names[0].utf8.elementsEqual($0.utf8) })) || names.contains(where: { $0.utf8.elementsEqual("challenge".utf8) }) else {
+			return .engine
+		}
+		if case .sessionEnd? = try? ControlLine.parse(line, from: .phone) { return .sessionEnd }
+		return .channelLine
+	}
+}
+
 final class PhoneConnection: @unchecked Sendable {
 	private enum Phase {
 		case first
@@ -72,9 +103,6 @@ final class PhoneConnection: @unchecked Sendable {
 		/// channel ends.
 		case offering(Channel)
 		case attached(Channel, Session)
-		/// Its session was closed by the engine: nothing more is taken from the phone, and the channel ends shortly,
-		/// after a `revoked` line if the engine revokes the device (it closes the sessions first, then says `revoke`).
-		case closing(Channel)
 		case ended
 	}
 
@@ -219,7 +247,7 @@ final class PhoneConnection: @unchecked Sendable {
 	private var channel: Channel? {
 		switch phase {
 		case let .pairing(channel, _), let .claiming(channel), let .claimed(channel, _), let .connecting(channel), let .awaitingAttach(channel, _),
-		     let .attaching(channel), let .offering(channel), let .attached(channel, _), let .closing(channel):
+		     let .attaching(channel), let .offering(channel), let .attached(channel, _):
 			channel
 		case .first, .ended:
 			nil
@@ -272,11 +300,13 @@ final class PhoneConnection: @unchecked Sendable {
 			let candidates = relaySlot.map { slot in remote.channelKeys.filter { $0.0 == slot } } ?? remote.channelKeys
 			found = try ChannelHandshake.respond(toFirstMessage: message, pairing: pairing, channelKey: remote.keys.channel, devices: candidates)
 		} catch {
-			admission.unknownFirstMessage(now: remote.now)
+			admission.unknownFirstMessage(from: source, now: remote.now)
 			Seldom.shared.say("\(path) no device", "a connection's first message from \(from) was made for no paired device; closed")
 			return end()
 		}
 		admission.remember(message, now: remote.now)
+		// Finding the device by trial proves nothing of the sender: a recorded first message, replayed, finds it too. Its
+		// source becomes known only once the phone has attached (`attach`, #1089's security read).
 		let (device, handshake) = found
 		guard admission.handshake(for: device.text, now: remote.now) else {
 			Seldom.shared.say("\(path) handshakes", "more than \(Admission.handshakesPerDevicePerMinute) handshakes this minute for device \(device); closed")
@@ -300,8 +330,13 @@ final class PhoneConnection: @unchecked Sendable {
 		guard let window = remote.openWindow, let pairing = remote.pairing,
 		      let handshake = try? ChannelHandshake.pairingResponder(pairing: pairing, secret: window.secret, channelKey: remote.keys.channel)
 		else { return end() }
-		// A first message that fails is not counted: it proves nothing of the secret, and anyone could send one.
-		guard (try? handshake.readMessage(message)) != nil, let answer = try? handshake.writeMessage(), let channel = try? handshake.channel() else { return end() }
+		// A first message that fails is no wrong try: it proves nothing of the secret, and anyone could send one. It cost key
+		// agreement, so it counts against the limit for all, as a connection's that finds no device does (#1089).
+		guard (try? handshake.readMessage(message)) != nil else {
+			admission.unknownFirstMessage(from: source, now: remote.now)
+			return end()
+		}
+		guard let answer = try? handshake.writeMessage(), let channel = try? handshake.channel() else { return end() }
 		send(answer)
 		awaitingClaimerProof = true
 		let challenge = Bytes.random(32)
@@ -356,7 +391,6 @@ final class PhoneConnection: @unchecked Sendable {
 		case let .pairing(_, challenge): claim(line, channel: channel, challenge: challenge)
 		case let .awaitingAttach(_, challenge): attach(line, channel: channel, challenge: challenge)
 		case let .attached(_, session): fromPhone(line, session: session)
-		case .closing: return
 		default: end()
 		}
 	}
@@ -516,6 +550,12 @@ final class PhoneConnection: @unchecked Sendable {
 				return self.refuse(.presence)
 			}
 			self.passedFirstLines()
+			// The phone has proved itself: its attach, on this channel's binding, signed by the device key on pi² Remote's own
+			// list, taken by the engine, and its presence signature by the key on the list. Its source is known from now on, so
+			// that a flood of first messages that find no device does not keep it out (#1089). Not before: a replayed first
+			// message finds its device by trial and is answered, but the replayer lacks the phone's ephemeral and static keys,
+			// so it can open nothing on the channel and sign no attach for its binding.
+			self.admission.found(from: self.source, now: self.remote.now)
 			channel.maxLineLength = Remote.phoneLineLimit
 			guard self.remote.attached(self, device: device, session: session, resumed: resumed, received: claim.received) else { return self.end() }
 		}
@@ -622,7 +662,7 @@ final class PhoneConnection: @unchecked Sendable {
 
 	private func tooSlow() {
 		switch phase {
-		case .claiming, .claimed, .attaching, .offering, .attached, .closing, .ended: return
+		case .claiming, .claimed, .attaching, .offering, .attached, .ended: return
 		default:
 			wrongTry("no message from the claimer within ten seconds")
 			refusedClaim("silent")
@@ -635,22 +675,18 @@ final class PhoneConnection: @unchecked Sendable {
 	private func fromPhone(_ line: Data, session: Session) {
 		received += 1
 		receivedBytesSinceAck += line.count
-		// Every line is read strictly as one JSON object before it is put in a line to the engine, so that nothing in it
-		// can end that line or name another session; scanned, not built, so that a long line costs only itself (M2).
-		guard let names = JSONScan.object(line) else {
+		switch PhoneLine.read(line) {
+		case .notObject:
 			log("device \(session.device) sent a line that is not one JSON object; closed")
 			return end()
-		}
-		// The channel's own lines (5.6), named by a one-member object (or the Mac's proof, by `challenge`), are read as
-		// RemoteKit reads a phone's (`parse(_:from: .phone)`): `sessionEnd` ends the session; any other, a line of the
-		// Mac's (`refused`, `homeKey`, …) or a first line again, is passed to no one and closes the channel.
-		if (names.count == 1 && Self.macLines.contains(where: { names[0].utf8.elementsEqual($0.utf8) })) || names.contains(where: { $0.utf8.elementsEqual("challenge".utf8) }) {
-			if case .sessionEnd? = try? ControlLine.parse(line, from: .phone) {
-				remote.end(session, why: "the phone's session ended")
-				return
-			}
+		case .sessionEnd:
+			remote.end(session, why: "the phone's session ended")
+			return
+		case .channelLine:
 			log("device \(session.device) sent one of the channel's own lines in its session; closed")
 			return end()
+		case .engine:
+			break
 		}
 		remote.engine.send(session: session.id, message: line)
 		remote.engineMayBeFull()
@@ -665,24 +701,18 @@ final class PhoneConnection: @unchecked Sendable {
 		}
 	}
 
-	/// The channel's own lines (remotekit.md), and `refused` (#820) and `pairRefused` (#881), by their one member's name.
-	static let macLines = ["pair", "paired", "pairRefused", "attach", "attached", "revoked", "refused", "presenceKey", "presenceKeyAccepted", "homeKey", "mac", "sessionEnd"]
-
 	private func sendAck() {
 		guard case let .attached(channel, _) = phase, let ack = try? channel.sealAck(received) else { return }
 		receivedBytesSinceAck = 0
 		link.send(ack)
 	}
 
-	/// The session moved to another channel, or ended: this one is closed, at once or after `grace` seconds.
-	func detach(grace: TimeInterval = 0) {
-		guard case let .attached(channel, _) = phase else { return end() }
-		guard grace > 0 else {
-			phase = .attaching(channel)
-			return end()
-		}
-		phase = .closing(channel)
-		remote.queue.asyncAfter(deadline: .now() + grace) { [weak self] in self?.end() }
+	/// The session moved to another channel, or ended: this one is closed at once, and no longer its session's to lose.
+	/// A revoked device's `revoked` line went before (the engine says `revoke` before it closes the device's sessions,
+	/// `Remote.heard`'s `sessionClosed`).
+	func detach() {
+		if case let .attached(channel, _) = phase { phase = .attaching(channel) }
+		end()
 	}
 
 	// ---- Writing
@@ -892,14 +922,14 @@ package final class Session: @unchecked Sendable {
 		remote.queue.asyncAfter(deadline: .now() + remote.resumeWindow, execute: lapse)
 	}
 
-	/// The session is over: its channel, if any, is ended, at once or after `grace` seconds.
-	func closed(grace: TimeInterval = 0) {
+	/// The session is over: its channel, if any, is ended at once.
+	func closed() {
 		lapse?.cancel()
 		lapse = nil
 		lines.removeAll()
 		bytes = 0
 		let connection = self.connection
 		self.connection = nil
-		connection?.detach(grace: grace)
+		connection?.detach()
 	}
 }

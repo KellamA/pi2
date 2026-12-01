@@ -47,7 +47,7 @@ struct PairingView: View {
         case let .digits(digits, mac, path):
             PairingDigitsScreen(digits: digits, mac: mac, path: path)
         case let .paired(mac):
-            PairingDoneScreen(mac: mac) { done(flow.record) }
+            PairingDoneScreen(mac: mac, notTold: flow.notTold) { done(flow.record) }
         case let .failed(failure):
             PairingFailedScreen(failure: failure, again: { flow.scanAgain() })
         }
@@ -148,20 +148,28 @@ private struct Notice: View {
 }
 
 struct PairingReplaceScreen: View {
-    let current: String
+    /// The Mac paired now, or nil when the pairing kept here does not read.
+    let current: String?
     let new: String
     let replace: () -> Void
     let keep: () -> Void
 
+    static func words(current: String?) -> String {
+        guard let current else {
+            return "This iPhone holds a pairing pi² can't read just now. It can be paired with one Mac at a time: replacing deletes that pairing first, and its Mac is not told, so revoke this iPhone on it in pi² › Settings › Devices."
+        }
+        return "This iPhone is paired with \(current). It can be paired with one Mac at a time: replacing unpairs it from \(current) first."
+    }
+
     var body: some View {
-        PairingPage(symbol: "arrow.triangle.2.circlepath", tint: .orange, title: "Replace your pairing with \(new)?", words: "This iPhone is paired with \(current). It can be paired with one Mac at a time: replacing unpairs it from \(current) first.") {
+        PairingPage(symbol: "arrow.triangle.2.circlepath", tint: .orange, title: "Replace your pairing with \(new)?", words: Self.words(current: current)) {
             VStack(spacing: 12) {
                 Button(role: .destructive, action: replace) {
                     Text("Replace with \(new)").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 Button(action: keep) {
-                    Text("Keep \(current)").frame(maxWidth: .infinity)
+                    Text(current.map { "Keep \($0)" } ?? "Keep the pairing").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
             }
@@ -221,10 +229,25 @@ struct PairingDigitsScreen: View {
 
 struct PairingDoneScreen: View {
     let mac: String
+    /// The pairing this one replaced, if its Mac and relay could not be told (#1087).
+    var notTold: PairingFlow.NotTold?
     let next: () -> Void
+
+    /// What the paired screen says of a replaced pairing whose relay was not told.
+    static func notToldWords(_ notTold: PairingFlow.NotTold) -> String {
+        let old = notTold.mac ?? "the Mac this iPhone was paired with before"
+        return "pi² couldn't tell \(old) or pi²'s relay that this iPhone left, so \(old) still lists this iPhone. On \(old), revoke it in pi² › Settings › Devices."
+    }
 
     var body: some View {
         PairingPage(symbol: "checkmark.circle.fill", tint: .green, title: "Paired with \(mac)", words: "This iPhone can now reach \(mac) from any network. Next, pi² asks to send you notifications and to use Face ID, which opens pi² so that only you can answer for your Mac.") {
+            if let notTold {
+                Label(Self.notToldWords(notTold), systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Button(action: next) {
                 Text("Continue").frame(maxWidth: .infinity)
             }

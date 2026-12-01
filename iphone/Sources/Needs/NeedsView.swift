@@ -16,6 +16,7 @@ struct NeedsView: View {
     }
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneSurfaces.self) private var surfaces: PhoneSurfaces?
     @Environment(\.placement) private var placement
     /// The card opened on a screen of its own, by its need's id.
     @State private var opened: OpenedNeed?
@@ -57,6 +58,12 @@ struct NeedsView: View {
                         .foregroundStyle(.secondary)
                 }
                 NeedsConnectionLine(status: session.engine.status, connection: session.connection)
+                if let surfaces, surfaces.notificationNotChecked {
+                    // A notification's button did nothing (#1084): said here, where the real cards are.
+                    Label(PhoneSurfaces.notCheckedWords, systemImage: "exclamationmark.shield")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                }
                 #if DEBUG
                 NeedsSamples.note
                 #endif
@@ -65,6 +72,7 @@ struct NeedsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
+        .onDisappear { surfaces?.notificationNotChecked = false }
         .background(Color(.systemGroupedBackground))
         #if DEBUG
         .defaultScrollAnchor(NeedsSamples.bottom ? .bottom : .top)

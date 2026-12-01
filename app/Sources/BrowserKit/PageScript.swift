@@ -1,10 +1,11 @@
 /// The JavaScript that reads a page and acts on it.
 ///
 /// It runs in a content world of pi²'s own, so the page's scripts can neither see nor change it, and it is sent whole
-/// with every call, so nothing depends on a script having been injected when the page loaded. The one thing it keeps
-/// between calls is the list of elements from the newest view, which is what the numbers the agent uses refer to.
-/// That list lives in the page's document: a new document starts without one, so a number from an earlier page is
-/// never mistaken for something on this one.
+/// with every call, so nothing depends on a script having been injected when the page loaded. What it keeps between
+/// calls lives in the page's document: the list of elements from the newest view, and the number each element was given
+/// the first time it was listed. An element keeps that number while it is on the page, so a number from an earlier view
+/// of the same page still names it; a new document starts without any, so a number from an earlier page is never
+/// mistaken for something on this one.
 enum PageScript {
     /// Finds what the page's own scripts listen to clicks on. Unlike `source`, this runs in the page's world, where what
     /// a script set on an element can be seen: a handler set as a property (`row.onclick = …`), and the handlers React,
@@ -385,6 +386,17 @@ function handledOf(raw) {
   return { handled, stale: false };
 }
 
+/**
+ * The number an element is given, the first time it is listed. It keeps it while the page is this document, so that a
+ * number the agent was given still names the same element in a later view; anything new is numbered above them all.
+ */
+function numberOf(el) {
+  if (!S.numbers) { S.numbers = new WeakMap(); S.highest = 0; }
+  let n = S.numbers.get(el);
+  if (!n) { n = ++S.highest; S.numbers.set(el, n); }
+  return n;
+}
+
 function scan(handled) {
   const parts = [];
   const records = [];
@@ -468,9 +480,10 @@ function scan(handled) {
     if (kind) {
       if (inferred) clickables++;
       gap = true;
-      const at = say('[' + (records.length + 1) + ']');
+      const n = numberOf(el);
+      const at = say('[' + n + ']');
       gap = true;
-      records.push({ el, kind, at, inferred });
+      records.push({ el, kind, at, inferred, n });
     }
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || kind === 'frame') {
       if (block) apart(1);
@@ -499,9 +512,10 @@ function scan(handled) {
   for (const input of document.querySelectorAll('input[type="file"]')) {
     if (known.has(input) || records.length >= 4000) continue;
     gap = true;
-    const at = say('[' + (records.length + 1) + ']');
+    const n = numberOf(input);
+    const at = say('[' + n + ']');
     gap = true;
-    records.push({ el: input, kind: 'file', at });
+    records.push({ el: input, kind: 'file', at, inferred: false, n });
   }
   return { text: parts.join(''), records, viewportAt, truncated, leftOut };
 }
@@ -524,10 +538,17 @@ function humanCheck() {
  */
 async function view(args) {
   const had = Array.isArray(S.records);
-  const focus = had && args.element ? (S.records[args.element - 1] || {}).el : null;
+  const shownBefore = had && args.element && S.byNumber ? S.byNumber.get(args.element) : null;
+  const focus = shownBefore ? shownBefore.el : null;
   const { handled, stale } = handledOf(args.handled);
   const page = scan(handled);
   S.records = page.records;
+  S.byNumber = new Map();
+  for (const rec of page.records) S.byNumber.set(rec.n, rec);
+  // Which of the numbers the last view gave are still on the page, though this view may not list them (another part of
+  // it, or past the number of rows one view lists). The app tells those apart from elements that have gone.
+  const alive = [];
+  if (Array.isArray(args.known)) for (const n of args.known) if (S.byNumber.has(n)) alive.push(n);
   const total = page.text.length, limit = args.limit || 8000;
   let start = 0;
   if (args.mode === 'offset') start = args.offset || 0;
@@ -562,11 +583,13 @@ async function view(args) {
   return {
     title: clip(document.title, 200), url: location.href, total, start, end,
     text: page.text.slice(start, end),
-    lines: shown.map((index) => lineOf(infoOf(page.records[index], index + 1))),
+    lines: shown.map((index) => lineOf(infoOf(page.records[index], page.records[index].n))),
+    alive,
     unlisted: within.length - shown.length,
     elsewhere: page.records.length - within.length,
     truncated: page.truncated,
     leftOut: page.leftOut,
+    fresh: !had,
     stale,
     password: page.records.some((rec) => rec.kind === 'field' && isSecret(rec.el)),
     human: humanCheck(),
@@ -576,9 +599,9 @@ async function view(args) {
 // ---- Acting
 
 function find(n) {
-  if (!Array.isArray(S.records)) return { error: 'This page has changed since your last view of it. Read the page first: element numbers come from the newest view.' };
-  const rec = S.records[n - 1];
-  if (!rec) return { error: 'There is no element ' + n + ' in the newest view of this page; it has ' + S.records.length + '. Read the page to see what is there now.' };
+  if (!Array.isArray(S.records) || !S.byNumber) return { error: 'This page has changed since your last view of it. Read the page first: element numbers come from the newest view.' };
+  const rec = S.byNumber.get(n);
+  if (!rec) return { error: 'There is no element ' + n + ' on this page; its newest view numbered ' + S.records.length + ' of them. Read the page to see what is there now.' };
   if (!rec.el.isConnected) return { error: 'Element ' + n + ' is no longer on the page; the page has changed. Read it again to see it as it is now.' };
   return { rec };
 }
@@ -758,12 +781,37 @@ async function scroll(args) {
   return { ok: true, did: '', moved: Math.abs(el.scrollTop - before) > 1 };
 }
 
-/** A cheap fingerprint of the page, to tell when it has stopped changing. */
-async function signature() {
-  const body = document.body;
-  return document.readyState + '|' + location.href + '|' + (body ? body.getElementsByTagName('*').length + '/' + (body.innerText || '').length : 0);
+// ---- Waiting for the page to stop changing
+
+/** How many resources have finished loading, to notice a page that is still fetching as it draws. */
+function resources() {
+  try { return performance.getEntriesByType('resource').length; } catch (e) { return 0; }
 }
 
-const pi2 = { view, describe, click, type, select, chooseFile, files, scroll, signature };
+/**
+ * How long the page has gone without changing, for the app to wait on until it has been still for a moment. It watches
+ * with a MutationObserver on the document and the count of finished resource loads, both read-only: nothing of the
+ * page's own functions is wrapped, which sites check for to tell people from robots (docs/browser.md says why).
+ * `reset` starts the wait again from now, for an action whose own change is the first one to wait out.
+ */
+async function quiet(args) {
+  const now = performance.now();
+  let finished = resources();
+  const watched = !!S.watch;
+  if (!S.watch) {
+    const watch = { at: now, finished };
+    try {
+      watch.observer = new MutationObserver(() => { watch.at = performance.now(); });
+      watch.observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    } catch (e) {}
+    S.watch = watch;
+  }
+  if (args.reset) S.watch.at = now;
+  if (finished !== S.watch.finished) { S.watch.finished = finished; S.watch.at = now; }
+  // `watched` is false for a document nothing has watched yet: the page has just loaded, or has just gone somewhere.
+  return { ok: true, watched, waited: Math.round(now - S.watch.at) };
+}
+
+const pi2 = { view, describe, click, type, select, chooseFile, files, scroll, quiet };
 """#
 }

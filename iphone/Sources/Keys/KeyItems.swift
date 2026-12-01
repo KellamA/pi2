@@ -56,8 +56,26 @@ enum KeyItem: String, CaseIterable, Sendable {
 /// An item a store holds, with the access group the Keychain says it is in: for the wipe's check, and for a debug
 /// build's look at where each item landed (#1086), which only a signed phone can show.
 struct KeyPlacement: Equatable, Sendable {
-    /// The item's name (its account), or its label for an item that has none.
+    /// The item's name (its account), or its label for an item that has none. Never a notice record's account, which is
+    /// its token (`PushNoticeKeychain`, #1084): such an item is named `noticeRecord`.
     let name: String
+
+    /// The name every notice record is listed under, in place of its account: the account is the token that proves a
+    /// notification was verified, and nothing that lists the Keychain may show or keep it.
+    static let noticeRecord = "notice record"
+
+    /// An item as a Keychain search's attributes describe it: its account, or its label, as its name, except a notice
+    /// record's (by its service), which is `noticeRecord` whatever its account says.
+    static func from(_ attributes: [String: Any]) -> KeyPlacement {
+        let group = attributes[kSecAttrAccessGroup as String] as? String
+        if attributes[kSecAttrService as String] as? String == PushNoticeKeychain.service {
+            return KeyPlacement(name: noticeRecord, group: group)
+        }
+        let name = attributes[kSecAttrAccount as String] as? String
+            ?? attributes[kSecAttrLabel as String] as? String
+            ?? "an item with no name"
+        return KeyPlacement(name: name, group: group)
+    }
     /// The access group the Keychain reports it in; nil in a store that has no groups (the simulator's file, a test's
     /// stand-in).
     let group: String?
@@ -252,10 +270,7 @@ struct SystemKeychain: KeychainStore {
                 if let reference = attributes[kSecValuePersistentRef as String] as? Data {
                     guard seen.insert(reference).inserted else { continue }
                 }
-                let name = attributes[kSecAttrAccount as String] as? String
-                    ?? attributes[kSecAttrLabel as String] as? String
-                    ?? "an item with no name"
-                placements.append(KeyPlacement(name: name, group: attributes[kSecAttrAccessGroup as String] as? String))
+                placements.append(KeyPlacement.from(attributes))
             }
         }
         return placements.sorted { ($0.name, $0.group ?? "") < ($1.name, $1.group ?? "") }

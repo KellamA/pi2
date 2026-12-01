@@ -104,9 +104,9 @@ let package = Package(
         // Checks RemoteKit against the published Noise and HPKE test vectors in vectors/, and runs a pairing and a
         // connection between two ends of its own, in memory. Touches no key store and no network.
         .executableTarget(name: "pi2-remote-check", dependencies: ["RemoteKit"], path: "Sources/pi2-remote-check", exclude: ["vectors"]),
-        // Runs every parser in RemoteKit that reads bytes from the network against mutated and random input, from a fixed
-        // seed for a bounded time (#674).
-        .executableTarget(name: "pi2-remote-fuzz", dependencies: ["RemoteKit"], path: "Sources/pi2-remote-fuzz"),
+        // Runs every parser in RemoteKit and pi² Remote that reads bytes from the network against mutated and random input,
+        // from a fixed seed for a bounded time (#674, #1089): pi² Remote's own through its code, pi2-remote, below.
+        .executableTarget(name: "pi2-remote-fuzz", dependencies: ["RemoteKit", "pi2-remote"], path: "Sources/pi2-remote-fuzz"),
         // pi² Remote (#675, docs/pi2-remote.md): the helper inside the app's bundle that holds the Mac's ends of the paths
         // to a phone, its keys and the channels, started by the engine. Its code is a library so that its check can drive
         // it; its program is pi2-remote-helper, which build.sh copies into the app as Contents/Helpers/pi² Remote.app.

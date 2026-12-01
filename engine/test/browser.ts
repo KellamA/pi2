@@ -64,11 +64,58 @@ function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
 
-/** The number the newest view gave the element whose line holds `words`. */
+/**
+ * The numbers the agent has been given. An action on the same page answers with what changed, and a page keeps an
+ * element's number while it is on the page, so a number from an earlier view still names it: the test keeps them as an
+ * agent does, rather than expecting every view to list every element.
+ */
+const known = new Map<number, string>();
+let knownAddress = "";
+
+function learn(view: string): void {
+	const lines = view.split("\n");
+	const address = lines.find((line) => line.startsWith("Address: "));
+	if (address !== undefined && address !== knownAddress) {
+		// Another page numbers its elements from the start: nothing from the last one carries over.
+		known.clear();
+		knownAddress = address;
+	}
+	let listed = false;
+	let gone = false;
+	for (const line of lines) {
+		if (line.startsWith("What can be acted on here")) {
+			listed = true;
+			gone = false;
+			continue;
+		}
+		if (line === "New:" || line === "Changed:") {
+			listed = true;
+			gone = false;
+			continue;
+		}
+		if (line === "Gone:") {
+			listed = true;
+			gone = true;
+			continue;
+		}
+		if (line === "" || line.startsWith("(")) {
+			listed = false;
+			continue;
+		}
+		const match = listed ? /^\[(\d+)\] /.exec(line) : null;
+		if (match === null) continue;
+		if (gone) known.delete(Number(match[1]));
+		else known.set(Number(match[1]), line);
+	}
+}
+
+/** The number of the element whose line holds `words`, from this view or an earlier one. */
 function element(view: string, words: string): number {
-	const line = view.split("\n").find((candidate) => /^\[\d+\] /.test(candidate) && candidate.includes(words));
-	assert.ok(line, `the page lists something with ${words}:\n${view}`);
-	return Number(line.slice(1, line.indexOf("]")));
+	learn(view);
+	let found = 0;
+	for (const [number, line] of known) if (line.includes(words) && number > found) found = number;
+	assert.ok(found > 0, `the page has given a number for ${words}:\n${view}`);
+	return found;
 }
 
 const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE }, stdio: ["ignore", "ignore", "inherit"] });

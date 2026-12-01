@@ -12,7 +12,13 @@ Pushing a tag such as `v0.7.0` runs [.github/workflows/release.yml](../.github/w
 | `pi2-<version>.zip` | Copies already installed. Sparkle downloads this to update them. |
 | `appcast.xml` | The update feed: the newest version, its notes from the changelog, and a signature over the zip. The feed itself is signed too. |
 
-Nothing reaches anyone until you publish the draft. Installed copies read the feed at `https://github.com/KellamA/pi2/releases/latest/download/appcast.xml`, which GitHub serves from the newest **published** release, so drafts and pre-releases are never offered as updates.
+The workflow has three jobs, so that each holds only what it needs:
+
+1. **Check the tag and test the engine**: the checks under [Making a release](#making-a-release), and the engine's `npm ci`, type-check and tests. It holds no secret, so no package's install script runs where the keys are.
+2. **Build, sign and notarize the release**, in the `release` environment, with its secrets: `app/build.sh release` (which installs the engine it bundles without install scripts), `app/release.sh`, Gatekeeper's and the stapler's checks, then, with the signing keychain and the notary key already removed, `app/check-release-build.mts` on the zip and the disk image, which starts the packaged app and its engine. Its token can only read. It hands the four files `release.sh` made to the next job as an artifact.
+3. **Draft the GitHub release**: the only job whose token can write, with no secret; it checks out nothing and runs only GitHub's `download-artifact` and `gh`. It makes the draft, then deletes the artifact. Until then, for a few minutes, anyone signed in to GitHub could download the build from the run's page; if the deletion fails, the run says so in a warning and the artifact expires a day after the build.
+
+Nothing reaches installed copies until you publish the draft. Installed copies read the feed at `https://github.com/KellamA/pi2/releases/latest/download/appcast.xml`, which GitHub serves from the newest **published** release, so drafts and pre-releases are never offered as updates.
 
 Builds are for Apple silicon only: the Node copied into the app is the runner's arm64 build.
 
@@ -78,6 +84,7 @@ In the repository's Settings › Environments, make an environment called `relea
 | `NOTARY_KEY_ID` | the key's ID |
 | `NOTARY_ISSUER` | the issuer ID |
 | `SPARKLE_PRIVATE_KEY` | the contents of `sparkle-private-key.txt` |
+| `REMOTE_PROVISIONPROFILE` | `base64 -i <profile>.provisionprofile`: pi² Remote's Developer ID provisioning profile ([below](#pi-remotes-provisioning-profile)) |
 
 | Variable | Value |
 |---|---|
@@ -102,9 +109,43 @@ In the repository's Settings › Environments, make an environment called `relea
 4. When the workflow finishes, open the draft release, download the disk image, and try it.
 5. Publish the draft. Installed copies see the update the next time they check.
 
-The workflow refuses a tag that does not match `app/VERSION`, a commit that is not on `main`, and a version with no changelog section. The build number is the number of commits on `main`, which is what Sparkle compares, so it only goes up as long as releases come from `main`.
+The workflow refuses a tag that does not match `app/VERSION`, a commit that is not on `main`, and a version with no changelog section. The build number is the number of commits on `main`, which is what Sparkle compares, so it only goes up as long as releases come from `main`. These checks and the engine's tests run first, in a job of their own; the `release` environment's approval, if you ask for one, is asked for only once they pass, before anything is built or signed.
 
-If no macOS runner takes the job in time, GitHub cancels it before it starts, and it is run again by itself, as CI's jobs are ([CI](development.md#ci)). Nothing has been built, signed or drafted by then, so running it again is safe.
+If no runner takes a job in time, GitHub cancels it before it starts, and it is run again by itself, as CI's jobs are ([CI](development.md#ci)). Nothing of that job has been built, signed or drafted by then, so running it again is safe. If only the draft fails, **Re-run failed jobs** drafts again from the same build, as long as it is within a day of it; after that the artifact has expired, and **Re-run all jobs** builds it again from the same commit.
+
+## pi² Remote's provisioning profile
+
+pi² Remote, the helper inside the app that holds the Mac's keys for a paired iPhone ([pi2-remote.md](pi2-remote.md#packaging-and-signing)), keeps them in the data-protection Keychain under an access group of its own. On macOS that group is a restricted entitlement, which only a provisioning profile embedded in the helper can authorise: claimed without one, macOS kills the helper as it starts, and with neither, the Keychain refuses it and the helper stops rather than keep its keys anywhere else.[^restricted] So every signed release carries a **Developer ID provisioning profile** for `dev.pi2.app.remote` in `pi² Remote.app/Contents/embedded.provisionprofile`, and `app/build.sh` refuses to sign a release without one. The profile is no key: it holds no private key, and every copy of the app carries it. It reaches the release job only from the `release` environment all the same, as the certificate does, and is never in this repository.
+
+The same release writes the team it signs with into the engine it bundles, which checks a phone's App Attest against it ([pi2-remote.md](pi2-remote.md#packaging-and-signing)): so pi² for iPhone must be of the same team as the Developer ID the Mac app is signed with.
+
+### Making it, once
+
+1. **The App ID** `dev.pi2.app.remote`, registered as the [table of identifiers](#the-identifiers-and-what-each-one-is) says. Keychain Sharing needs nothing turned on for it.
+2. **The profile.** [Certificates, Identifiers & Profiles](https://developer.apple.com/account/resources) → **Profiles** → **+** → under **Distribution**, **Developer ID** → **Continue**; the type **Mac** (not Mac Catalyst); the App ID `dev.pi2.app.remote` (not a wildcard) → **Continue**; the **Developer ID Application** certificate the release signs with, the one in `DEVELOPER_ID_P12` that `SIGN_IDENTITY` names → **Continue**; a name of plain letters, such as `pi2 Remote Developer ID` → **Generate** → **Download**. It is a `.provisionprofile` file.[^devidprofile]
+3. **Look at it** before it goes in, from a checkout:
+
+   ```bash
+   node app/remote-helper-signing.mts profile ~/Downloads/pi2_Remote_Developer_ID.provisionprofile
+   ```
+
+   It says whether it is a Developer ID profile for `dev.pi2.app.remote`, under the one team it names, that authorises pi² Remote's Keychain group, and until when, and prints no team id. With `--certificate developer-id.cer` (the certificate alone, exported from Keychain Access as a `.cer`) it says too whether the profile names that certificate. The release run checks the same with the certificate the build is signed by. It reads what the file says, and cannot show that the file came from Apple: it does not verify the profile's signature (macOS does, when the helper starts). So download the profile yourself, from Apple's page in step 2, and never take one from anywhere else.
+4. **Put it in the release environment**: the secret `REMOTE_PROVISIONPROFILE`, set to `base64 -i <file>.provisionprofile` (the table under [GitHub](#4-github)). The signing job alone (**Build, sign and notarize the release**) reads it: it writes it to `$RUNNER_TEMP/pi2-remote.provisionprofile` in its own step, right after the notary key's, gives that path to `build.sh` as `REMOTE_PROFILE`, and removes it with the notary key in **Remove the signing keychain**, which runs whether the job passed or not, once Gatekeeper's check is done and before the packaged app and its engine are started. A release run whose environment has no such secret stops there, before anything is built.
+
+To sign a release on your own Mac, give `build.sh` the file as `REMOTE_PROFILE` ([below](#building-a-signed-copy-on-your-own-mac)).
+
+### When it expires, and when the certificate changes
+
+- **A Developer ID profile is valid for 18 years** from the day it is made, and Gatekeeper checks it at every launch of the code that carries it: once it has expired, that code no longer launches.[^expiry] Here that is pi² Remote, not the app. An installed copy whose helper carries an expired profile still opens and works on the Mac, but its pi² Remote cannot start, so no phone reaches it until an update carries a new profile. The release check refuses a profile that has expired; make the next one well before, and replace the secret.
+- **A profile names the certificates it vouches for.** When the Developer ID Application certificate changes (it expires, or a new one is made), edit the profile at Apple to name the new certificate (**Profiles** → the profile → **Edit**), download it again and replace `REMOTE_PROVISIONPROFILE` with `DEVELOPER_ID_P12`, `DEVELOPER_ID_P12_PASSWORD` and `SIGN_IDENTITY`. The release check refuses a profile that does not name the certificate the helper is signed with. Copies already installed keep the profile they carry, with the certificate they were signed with, and go on working; a **revoked** certificate stops them, as it stops any app it signed.[^expiry]
+
+### What only the first release with it shows
+
+No agent signs with the owner's identity, so the signing was made and checked on builds signed ad hoc, with made-up teams and a made-up profile (#1105). These show for the first time in the first release that carries the profile:
+
+- **The release run.** `build.sh`'s signing of the helper with the profile and its entitlements, which reads the signature back and stops on anything else; notarization of the app with it (a helper the notary service refused would fail the build with `notarytool`'s log); Gatekeeper's `spctl --assess` on the app and the disk image, as before; then, in the check of the update archive and of the disk image, the lines `pi² Remote is there, dev.pi2.app.remote, signed as the app is with the hardened runtime, with its Keychain group, App ID and team, and its Developer ID provisioning profile, which names its certificate and expires on …`, `macOS lets pi² Remote start, and with no engine it refuses at once: …` (macOS on the runner took the profile and the entitlements; it kills a helper whose profile it refuses, and the check then says so), and `the engine inside knows the team the app is signed by, from its TEAM file`. None of them names the team.
+- **The installed app.** `codesign -d --entitlements - "/Applications/pi².app/Contents/Helpers/pi² Remote.app"` lists the three entitlements, its Keychain group and App ID under the team and the team, and the profile is beside its `Info.plist`.
+- **pi² Remote opening its Keychain** is seen only once it runs, which in a release build waits for the Devices tab (#712): pi² Remote runs while a device is paired or a pairing is open. Then opening a pairing in **Settings › Devices** starts it: `remote.log` in pi²'s data folder says `pi² Remote started: a release build`, and no line after it says the keys could not be read; Keychain Access shows its items under the service `dev.pi2.remote`; the Devices page shows pi² Remote ready; and a phone that pairs shows that the engine checks App Attest against the right team (with a wrong one, every phone's claim is refused). If it stops at start, `remote.log` says why, and the system log's `taskgated-helper` and `amfid` lines say whether macOS refused the profile.
 
 ## The iPhone app and TestFlight
 
@@ -112,7 +153,14 @@ pi² for iPhone is given out to the owner alone, through TestFlight's internal t
 
 ### The identifiers, and what each one is
 
-The five App IDs below are the ones the project builds; a build signs for the App ID its bundle identifier names, so they must be registered exactly ([iphone.md](iphone.md#91-given-out-testflights-internal-testing)). The four the app and its extensions need are in `iphone/pi2.xcodeproj`, and each one's capabilities are in the entitlements file beside its sources; `scripts/iphone-release` refuses to archive if any of them has been renamed or has lost its file.
+The five App IDs below are the ones the project builds; a build signs for the App ID its bundle identifier names, so they must be registered exactly ([iphone.md](iphone.md#91-given-out-testflights-internal-testing)). The four the app and its extensions need are in `iphone/pi2.xcodeproj`, and each one's capabilities are in the entitlements file beside its sources; `scripts/iphone-release` refuses to archive if any of them has been renamed or has lost its file. It asks Xcode what the Release configuration it archives would sign each target with (`xcodebuild -showBuildSettings`, with the archive's own scheme, version, build and team), and refuses unless, for each of the four (#1090):
+
+- it is built for its App ID, with its own entitlements file and `Info.plist`, read from this checkout's `iphone/` (the project's folder, `SRCROOT` and `SOURCE_ROOT` all that folder, and neither file reached through a link), so that the files signed are the ones the script's checks of their contents read;
+- it is signed by the team's automatic signing alone: no profile named, no other identity, no other signing flags;
+- nothing else changes what is signed: no entitlements given in a setting (`CODE_SIGN_ENTITLEMENTS_CONTENTS`), Xcode's base entitlements not left out, the entitlements in the signature, no debugger's entitlement kept, no build step allowed to change the entitlements file, no `AppIdentifierPrefix` or `TeamIdentifierPrefix` of the project's own, and `Info.plist` not run through the preprocessor;
+- it is for App Attest's production environment, and compiled without `DEBUG`.
+
+It refuses too a project with any target besides those four and the unit tests, or a scheme that archives anything but the app. The Debug configuration is never what is checked: it is not what is uploaded. What it reads is Xcode's own resolution of the settings, not a signed archive, and that read leaves out a setting made for one architecture only (`[arch=arm64]`); such a setting, like every other in the project, is in `iphone/pi2.xcodeproj/`, which waits for the owner's review. `scripts/test-iphone-release` checks all this with a stand-in for Xcode; `scripts/test-iphone-release --real-xcode` checks the same cases against this Mac's own Xcode, which reads settings and signs nothing, and is worth running after an Xcode update. The project's folder, `iphone/pi2.xcodeproj/`, is an owner's path.
 
 | App ID | What it is | Capabilities to turn on | Given by |
 |---|---|---|---|
@@ -124,7 +172,7 @@ The five App IDs below are the ones the project builds; a build signs for the Ap
 
 The App Group is one group for the app and its three extensions: make it first, then give it to each App ID. Keychain Sharing is in no column of the table: the entitlement needs no capability turned on for any App ID — Apple's form has no box for it and nothing to configure for it — and is given by the entitlements file alone.[^keyshar] Its shared group is the same name, `group.dev.pi2.ios`: Apple files it under the team's prefix, which is why the entitlements say `$(AppIdentifierPrefix)group.dev.pi2.ios` and no team id is written in this repository. Only the record key and what the phone keeps of the Mac are kept there, so that a notification that arrives while the phone is locked can be opened; the phone's other keys stay in the app's own group, `$(AppIdentifierPrefix)dev.pi2.ios`, which the app's entitlements list first and the extension's do not list, so the extension cannot read them ([iphone.md](iphone.md#32-the-keys), 3.2). `scripts/iphone-release` refuses to archive unless the app's file lists exactly those two, its own first, the extension's the shared group alone, the widgets' and the share sheet's none, and both Info.plist files name the same groups (`PI2KeychainOwnGroup`, `PI2KeychainAccessGroup`).
 
-**pi² Remote is not signed with its profile yet.** `app/remote-helper.sh` signs it ad hoc in a development build and with the Developer ID alone in a release build, so its `keychain-access-groups` entitlement reaches no build: a release build's helper cannot open its Keychain yet, and `app/Sources/pi2-remote/Keychain.swift` stops rather than keep its keys anywhere else. What changes that is #682's report to the orchestrator: a Developer ID provisioning profile for `dev.pi2.app.remote`, `app/build.sh` and `.github/workflows/release.yml` passing it to `app/remote-helper.sh`, which signs the helper with the entitlements and the profile, and `app/check-release-build.mts` allowing exactly that entitlement. Register the App ID now; make the profile when that change lands.
+**pi² Remote is signed with its profile** in every signed release (#1105): a Developer ID provisioning profile for `dev.pi2.app.remote`, made by hand at Apple, not by Xcode, which [pi² Remote's provisioning profile](#pi-remotes-provisioning-profile) says how to make, look at, put in the `release` environment and renew. Without it a signed release is refused before it is built.
 
 The phone's icon is no asset to draw again by hand: when the Mac app's artwork changes, `app/make-icon.swift` makes the phone's icon again, drawn into the 1024-pixel PNG that `iphone/Assets.xcassets` keeps ([iphone-app.md](iphone-app.md#the-icon)).
 
@@ -148,7 +196,7 @@ The phone's icon is no asset to draw again by hand: when the Mac app's artwork c
    ```
 
    A password manager that sets them for one command is better than exporting them into a shell's history: nothing in the repository, in a workflow or in a shell history should hold them.
-2. **Look before you upload.** `scripts/iphone-release --dry-run` checks the project, the entitlements, the identifiers, the key file and the credentials, says what it would archive and upload, and stops before signing and uploading anything. It archives nothing, and it cannot upload.
+2. **Look before you upload.** `scripts/iphone-release --dry-run` checks the project, the entitlements, the identifiers and what the Release configuration signs with (read from Xcode, which signs nothing to answer), the key file and the credentials, says what it would archive and upload, and stops before signing and uploading anything. It archives nothing, and it cannot upload.
 3. **Upload.** From `main` in the main checkout, with the working tree committed (it refuses a dirty checkout, since a build nobody can trace is no use in TestFlight; `--allow-dirty` overrides it for a try of your own):
 
    ```bash
@@ -179,7 +227,7 @@ The first shows the notes the entries in `changelog.d` would make for the next v
 node app/check-release-build.mts "app/build/pi².app"
 ```
 
-This does not tag, publish, draft or use release secrets. Without `SIGN_IDENTITY`, the build is signed ad hoc. The check starts **the Node and engine inside the app**, from `/` with macOS's bare `PATH`, a temporary `PI2_HOME`, its own Keychain service and `PI2_LOGIN_SHELL=off`. It checks the bundle's version, build number, build id and signature, asks `engine.info` and compares its build, entry point and process id, checks that the engine ignores a switch only tests may set (`PI2_DEMO_TOKENS_PER_SECOND`, which it is given) and names it in its log (#720), gets an answer from the scripted demo model without a provider, and stops the engine cleanly. A failure names what was wrong and shows the end of the engine log; the temporary data and processes go away on failure too.
+This does not tag, publish, draft or use release secrets. Without `SIGN_IDENTITY`, the build is signed ad hoc. The check starts **the Node and engine inside the app**, from `/` with macOS's bare `PATH`, a temporary `PI2_HOME`, its own Keychain service and `PI2_LOGIN_SHELL=off`. It checks the bundle's version, build number, build id and signature, asks `engine.info` and compares its build, entry point and process id, checks that the engine ignores a switch only tests may set (`PI2_DEMO_TOKENS_PER_SECOND`, which it is given) and names it in its log (#720), gets an answer from the scripted demo model without a provider, and stops the engine cleanly. On the way it checks pi² Remote's signing ([pi2-remote.md](pi2-remote.md#packaging-and-signing)): signed ad hoc, as here, with no entitlement and no profile, and no `TEAM` file for the engine; signed with a Developer ID, exactly its three entitlements under the app's team, its profile for them, and the engine's `TEAM` file naming that team. It starts the helper once with no engine, which must refuse at once rather than be killed by macOS. A failure names what was wrong and shows the end of the engine log; the temporary data and processes go away on failure too.
 
 `--version`, `--build-number` and `--commit` pin the expected release. A `.zip` or `.dmg` instead of an app checks the app **inside that package** (and that the disk image has its Applications link). The release workflow runs this after packaging and Gatekeeper's checks, before drafting: it opens the app from the unpacked update archive too (`--open-app`), verifies that it started its own packaged engine and connected to it, and checks the engine from the mounted disk image. Any failure stops the run before a draft exists. The owner's download-and-try step above stays: this is not a check of every feature or an actual Sparkle update.
 
@@ -196,14 +244,14 @@ Ordinary CI's existing **App (build)** job builds a release-configuration app wi
 ## Building a signed copy on your own Mac
 
 ```bash
-SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE=profile SPARKLE_PUBLIC_KEY=… ./app/build.sh release
+SIGN_IDENTITY="Developer ID Application: …" REMOTE_PROFILE=path/to/pi2_Remote.provisionprofile NOTARY_PROFILE=profile SPARKLE_PUBLIC_KEY=… ./app/build.sh release
 ```
 
 ```bash
 SPARKLE_PRIVATE_KEY="$(cat sparkle-private-key.txt)" SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE=profile ./app/release.sh
 ```
 
-`NOTARY_PROFILE` is a profile saved with `xcrun notarytool store-credentials`. The files end up in `app/build/release`.
+`NOTARY_PROFILE` is a profile saved with `xcrun notarytool store-credentials`. `REMOTE_PROFILE` is pi² Remote's Developer ID provisioning profile ([above](#pi-remotes-provisioning-profile)), without which a signed release build is refused. A development build signed with `SIGN_IDENTITY` signs its pi² Remote ad hoc, with no entitlement and no profile, since a development helper runs only so. The files end up in `app/build/release`.
 
 ## Trying an update without publishing anything
 
@@ -224,3 +272,6 @@ This is how updating was first tested. Keep it away from the copy of pi² you us
 [^autosign]: Apple, [Signing & Capabilities workflow](https://help.apple.com/xcode/mac/current/en.lproj/dev60b6fbbc7.html): "Later, Xcode can create your distribution signing assets when you upload your app to App Store Connect", and "If needed, Xcode enables the app service for the associated App ID and regenerates provisioning profiles it manages"; and [Create an App Store Connect provisioning profile](https://developer.apple.com/help/account/provisioning-profiles/create-an-app-store-provisioning-profile): "If you choose 'Automatically manage signing' when you upload an app to App Store Connect, Xcode manages distribution provisioning profiles for you."
 [^testinfo]: Apple, [Provide test information](https://developer.apple.com/help/app-store-connect/test-a-beta-version/provide-test-information): "When you distribute your app to external testers, you need to enter additional TestFlight test information about your app for TestFlight App Review." The same page's steps are for the TestFlight tab of an app, with no step that internal testing asks for.
 [^autodist]: Apple, [Add internal testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers): the Create New Internal Group dialog's checkbox — "To enable Xcode to automatically deliver builds to all group members, select the 'Enable automatic distribution' checkbox. If automatic distribution isn't enabled, you must manually add all builds to the group." That the box cannot be changed afterwards is what the form showed on the day; Apple's help does not say it either way.
+[^restricted]: Apple, [TN3125: Inside Code Signing: Provisioning Profiles](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles), "Entitlements on macOS": restricted entitlements "must be authorized by a provisioning profile … the fact that the `keychain-access-groups` entitlement must be authorized by a profile means that other developers can't impersonate your app in order to steal its keychain items"; "Profile location": "macOS expects to find the profile at `MyApp.app/Contents/embedded.provisionprofile`"; and [TN3137: On Mac keychain APIs and implementations](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains): the data-protection keychain's access groups come from the code's entitlements, which "must be authorized by a provisioning profile". Apple DTS, [Resolving Code Signing Crashes on Launch](https://developer.apple.com/forums/thread/706427), "Check for Required Entitlements": code that claims a restricted entitlement should claim `com.apple.application-identifier`, its App ID, with which "macOS uses this value to confirm that the embedded provisioning profile is appropriate for your app" (from macOS 12 the profile is used without it), and `com.apple.developer.team-identifier` beside it, as Xcode does; so the helper claims those two besides its Keychain group, and nothing else.
+[^devidprofile]: Apple, [Supported capabilities (macOS)](https://developer.apple.com/help/account/reference/supported-capabilities-macos): Keychain sharing is available to Developer ID; TN3125 (above), "The where": "Developer ID … distribution profiles have the `ProvisionsAllDevices` property". The steps are the form's as Apple's site lays out its other profiles ([Create an App Store Connect provisioning profile](https://developer.apple.com/help/account/provisioning-profiles/create-an-app-store-provisioning-profile)); Apple's help has no page of its own for a Developer ID profile today, so check them against the form on the day.
+[^expiry]: Apple, [Developer ID certificates](https://developer.apple.com/help/account/certificates/create-developer-id-certificates), "Manage Developer ID certificate and provisioning profile expiration": "Developer ID provisioning profiles generated after February 22, 2017, are valid for 18 years from the creation date, regardless of the expiration date of your Developer ID certificate"; Gatekeeper "will evaluate the validity of your Developer ID provisioning profile at every app launch … if your Developer ID provisioning profile expires, the app will no longer launch"; and "Any Developer ID app signed with a certificate that has been revoked can no longer be installed nor launch if it's already installed."
