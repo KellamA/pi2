@@ -165,6 +165,8 @@ decide "a phone file and the relay" $PR "true false false true" "" "put iphone/S
 # A change to one engine test needs only the Engine job (#1034): neither other macOS job reads engine/test/, since the
 # App job and the protocol test run engine/src/main.ts and install the engine's packages, not its tests.
 decide "one engine test" $PR "false true false false" "" "put engine/test/wipe.ts"
+# ...but the browser test (#1113) starts the probe, which App (build) builds and runs, so it needs that job as well.
+decide "the engine's browser test" $PR "false true true false" "" "put engine/test/browser.ts"
 decide "two engine tests" $PR "false true false false" "" "put engine/test/wipe.ts; put engine/test/load-script.ts"
 decide "an engine test and the app" $PR "false true true false" "" "put engine/test/wipe.ts; put app/Sources/PaneKit/Pane.swift"
 decide "an engine test and a RemoteKit file" $PR "true true true true" "" "put engine/test/wipe.ts; put app/Sources/RemoteKit/Frames.swift"
