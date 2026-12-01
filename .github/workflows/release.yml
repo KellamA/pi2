@@ -84,12 +84,15 @@ jobs:
 
       # The official Node build, which only uses macOS's own libraries, so it can be copied into the app. No `npm ci`
       # here: build.sh installs the engine inside the app with no install scripts (--ignore-scripts), and applies the
-      # engine's own fixes to its dependencies itself (engine/scripts/patch-dependencies.ts).
+      # engine's own fixes to its dependencies itself (engine/scripts/patch-dependencies.ts). No npm cache either: the
+      # test job's install scripts could write into ~/.npm before its cache is saved, and this job would restore it. npm
+      # checks each package against the lockfile's integrity anyway, but this way nothing passes from that job to this
+      # one; build.sh's packages come from the registry. `package-manager-cache: false` keeps setup-node from turning
+      # the cache on by itself, as it would for a package.json naming npm as its packageManager.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-          cache: npm
-          cache-dependency-path: engine/package-lock.json
+          package-manager-cache: false
 
       - name: Import the signing certificate
         env:

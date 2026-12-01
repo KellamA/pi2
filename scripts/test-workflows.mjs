@@ -171,6 +171,19 @@ test('release.yml: the draft is made from the very upload the signing job report
 	assert.ok(release.get(draft).needs.includes(build));
 });
 
+test('release.yml: no cache reaches a job that holds the keys', () => {
+	for (const name of holdsKeys) {
+		const found = steps(release.get(name));
+		assert.ok(found.length > 0, name);
+		for (const step of found) {
+			assert.doesNotMatch(step, /uses:\s*actions\/cache(\/\w+)?@/, `${name}: ${step.trim()}`);
+			if (!/uses:\s*actions\/setup-(node|python|go|java|dotnet)@/.test(step)) continue;
+			assert.doesNotMatch(step, /^\s+cache(-dependency-path)?:/m, `${name}: ${step.trim()}`);
+			if (/setup-node@/.test(step)) assert.match(step, /^\s+package-manager-cache:\s*false\s*$/m, `${name}: setup-node may turn its cache on by itself`);
+		}
+	}
+});
+
 test('release.yml: no checkout leaves the token in .git/config', () => {
 	for (const [name, j] of release) {
 		for (const step of j.text.split(/\n(?= {6}- )/)) {
