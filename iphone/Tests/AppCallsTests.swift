@@ -243,6 +243,29 @@ struct AppCallsTests {
         #expect(surfaces.pendingRoute == .needs(project: "p-2"))
         surfaces.pushTapped(PushResponse(action: "open", userInfo: ["need": "n-1", "kind": "rule", "projectId": "p-3"], reply: nil))
         #expect(surfaces.pendingRoute == .needs(), "a notification the extension did not record opens all of Needs you")
+        #expect(!surfaces.notificationNotChecked, "Open sends nothing anyway: nothing to say")
+    }
+
+    /// A button that would answer, pressed on a notification the extension did not record, sends nothing, and Needs you
+    /// says so (#1084); on a recorded one, nothing is said.
+    @Test func aButtonThatDidNothingIsSaidOnNeedsYou() throws {
+        let records = PushNoticeMemory()
+        let surfaces = PhoneSurfaces(
+            session: AppSession(), widgets: try Widgets().publisher, paired: { true }, lastHeard: { nil }, noticeRecords: records)
+        let forged: [AnyHashable: Any] = ["aps": ["alert": "bash: npm test", "category": "pi2.approval"], "need": "n-1", "kind": "approval"]
+        surfaces.pushTapped(PushResponse(action: "allowOnce", userInfo: forged, reply: nil))
+        #expect(surfaces.notificationNotChecked)
+        #expect(surfaces.pendingRoute == .needs())
+        surfaces.pushTapped(PushResponse(action: "reply", userInfo: forged, reply: "yes"))
+        #expect(surfaces.notificationNotChecked)
+        // A tap on it says nothing: a tap never answers.
+        surfaces.pushTapped(PushResponse(action: "com.apple.UNNotificationDefaultActionIdentifier", userInfo: forged, reply: nil))
+        #expect(!surfaces.notificationNotChecked)
+        // A recorded notice's button: nothing to say.
+        let recorded = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records)
+        surfaces.pushTapped(PushResponse(action: "deny", userInfo: recorded, reply: nil))
+        #expect(!surfaces.notificationNotChecked)
+        #expect(PhoneSurfaces.notCheckedWords.contains("nothing was sent"))
         // Pi2App.init installs the app's delegate in the test host too.
         #expect(AppNotifications.shared.surfaces != nil)
         #expect(PushCategories.all.count == PushKind.allCases.count + PushKind.allCases.filter(\.hasCutCategory).count)

@@ -62,6 +62,13 @@ final class PhoneSurfaces {
     /// opens once Face ID has opened the session, then sets back to nil.
     var pendingRoute: Route?
 
+    /// Whether the last notification button pressed did nothing because the notification could not be checked: no
+    /// record of it from the service extension (#1084). Needs you says so, and sets it back once it is left.
+    var notificationNotChecked = false
+
+    /// What Needs you says while `notificationNotChecked`.
+    static let notCheckedWords = "That notification could not be checked, so nothing was sent from it. Answer on the card here."
+
     /// The last connection seen, so that what happens on a change (the demo starting) happens once.
     @ObservationIgnored private var lastConnection: AppSession.Connection?
 
@@ -250,7 +257,15 @@ final class PhoneSurfaces {
     /// once the card is shown (P22, `PushActions`), with no further tap. The screen is the one the extension's record of
     /// the notification names; with none, all of Needs you, and nothing is answered (#1084).
     func pushTapped(_ response: PushResponse) {
-        pendingRoute = response.route(PushNoticeCheck.record(for: response, in: noticeRecords, now: Date()))
+        let record = PushNoticeCheck.record(for: response, in: noticeRecords, now: Date())
+        pendingRoute = response.route(record)
+        // A button that would answer, on a notification with no record that offers it: nothing is sent, and the person
+        // is told so on Needs you, rather than left to think they answered (what they typed stays on the phone).
+        if let action = response.action, action != .open {
+            notificationNotChecked = record.map { !PushNoticeCheck.offers(action, $0) } ?? true
+        } else {
+            notificationNotChecked = false
+        }
         Task { await answer(response) }
     }
 
