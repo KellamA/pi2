@@ -70,6 +70,8 @@ import {
 	fromBase64url,
 	helperReported,
 	helperWant,
+	owedClock,
+	OWED_LONGEST_WAIT_MS,
 	logDevice,
 	macNameNow,
 	MINIMUM_PHONE_BUILD,
@@ -277,7 +279,7 @@ function reconsider(): void {
 	clearTimeout(owedTimer);
 	owedTimer = undefined;
 	if (recheckAt !== null) {
-		owedTimer = setTimeout(reconsider, Math.max(0, recheckAt - Date.now()) + 50);
+		owedTimer = setTimeout(reconsider, owedTimerDelay(recheckAt));
 		owedTimer.unref();
 	}
 	if (mode === null) {
@@ -303,6 +305,19 @@ function reconsider(): void {
 	clearTimeout(stopTimer);
 	stopTimer = undefined;
 	if (mode !== null && helper === null && restartTimer === undefined) startHelper(mode === "listen");
+}
+
+/** The fewest ms the schedule of owed revocations' tries is looked at again after (#1116's read): never a busy loop. */
+export const OWED_TIMER_FLOOR_MS = 1_000;
+
+/**
+ * The delay the schedule's timer is set with, to look again at `recheckAt` (on `owedClock`, monotonic): at least
+ * OWED_TIMER_FLOOR_MS, and at most a day (OWED_LONGEST_WAIT_MS, the schedule's longest wait), well under the 2^31 − 1 ms
+ * past which Node fires a timer after 1 ms. A timer that fires early only looks again.
+ */
+export function owedTimerDelay(recheckAt: number, now = owedClock.now()): number {
+	const delay = Math.ceil(recheckAt - now) + 50;
+	return Math.min(OWED_LONGEST_WAIT_MS, Math.max(OWED_TIMER_FLOOR_MS, Number.isFinite(delay) ? delay : OWED_TIMER_FLOOR_MS));
 }
 
 /** Ends pi² Remote's connection, which it exits on, and signals it five seconds later; `gone` follows. */
