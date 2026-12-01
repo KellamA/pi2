@@ -1,16 +1,16 @@
 // The engine's tests that .github/CODEOWNERS gives the owner are run (#1117). Such a test holds an owner's file to what
 // it must do (mayanswer.ts holds main.ts to calling src/mayanswer.ts, devices.ts names every request a phone may send),
-// and scripts/test-files.ts, which is no owner's path, says which files of test/ are tests: a pull request that put one
-// on its list of files that are not tests would take it out of `npm test` and CI unreviewed, in the same change that
-// weakened what it checks. So every engine test CODEOWNERS names must be in that list. This file is an owner's path
-// too, and CI's Linux job runs it by name as well as in the list (.github/workflows/ci.yml), so that the list cannot
-// take it out with the rest.
+// and scripts/test-files.ts, an owner's path since #1152, says which files of test/ are tests: a pull request that put
+// one on its list of files that are not tests would take it out of `npm test` and CI, which the owner, reading that
+// change, should not have to check by hand. So every engine test CODEOWNERS names must be in that list. This file is
+// an owner's path too, and CI's Linux job runs it by name as well as in the list (.github/workflows/ci.yml), so that
+// the list cannot take it out with the rest.
 //
 // It asks scripts/test-files.ts, the file it guards, for the list, so it holds against a mistake there, not against a
 // pull request that changes that file too (one that answers this test with one list and the real run with another).
 // What it does not hold either: scripts/test-platform.ts and scripts/test-run.ts, which run the list, and package.json's
-// scripts, which start them, are no owner's paths either; one changed to leave a file of the list out is for the reader
-// of the change to see.
+// scripts, which start them, are the owner's paths since #1152; one changed to leave a file of the list out is for the
+// owner's review to catch.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
