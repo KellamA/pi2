@@ -7,7 +7,8 @@
 // reads them; every refusal of an entitlement and of a profile; and, through the whole check, what an ad hoc build may
 // not carry (entitlements, a profile, a TEAM file for the engine) and a helper macOS kills as it starts.
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { checkedLine, entitlementFaults, helperEntitlements, parsePlist, type PlistDict, profileFaults, profilePayload } from "./remote-helper-signing.mts";
@@ -306,6 +307,8 @@ case "$mode" in
   hand-line) echo '${checkedLine(new Date("2044-11-26T00:00:00Z"), 2, { team: false, certificate: true })}'; exit 0 ;;
   twice) echo '${rightLine}'; echo '${rightLine}'; exit 0 ;;
   trailing) echo '${rightLine} and more'; exit 0 ;;
+  nul) printf '%s\\000and more\\n' '${rightLine}'; exit 0 ;;
+  hang) echo $$ > '${nodeStandIn}/pid'; exec sleep 600 ;;
   failing) echo '${rightLine}'; exit 1 ;;
   rewrite) "$real" "$@"; status=$?; printf 'not the profile that was checked' > '${original}'; exit $status ;;
   *) exec "$real" "$@" ;;
@@ -327,6 +330,8 @@ esac
 			["hand-line", /did not say that it checked the provisioning profile/],
 			["twice", /did not say that it checked the provisioning profile/],
 			["trailing", /did not say that it checked the provisioning profile/],
+			// #1148: zsh's =~ stops at a NUL, so the line, a NUL and more would match.
+			["nul", /printed a NUL byte, which its line never holds/],
 			["failing", /is not one it may be signed with/],
 			["old", /Node 26 or later/],
 		] as const) {
@@ -350,7 +355,36 @@ esac
 		assert.ok(rewritten.embedded && readFileSync(embedded).equals(goodProfile), "the profile embedded is not the one checked");
 		assert.match(rewritten.given ?? "", /^700 \//, "the profile checked is not in a folder of mode 700");
 		assert.ok(!rewritten.given!.slice(4).startsWith(scratch) && !existsSync(rewritten.given!.slice(4)), "the profile checked is the original's folder, or its folder is left behind");
-		console.log("ok  remote-helper.sh goes on only on the check's own line and exit 0: a check that prints nothing and exits 0 (a Node that runs no module's main part), another line, the line twice or with more, and a Node older than 26 are refusals before anything is embedded or signed; the profile checked is a copy of its own, which is what is embedded, the original rewritten after the check notwithstanding");
+		console.log("ok  remote-helper.sh goes on only on the check's own line and exit 0: a check that prints nothing and exits 0 (a Node that runs no module's main part), another line, the line twice, with more or with a NUL and more, and a Node older than 26 are refusals before anything is embedded or signed; the profile checked is a copy of its own, which is what is embedded, the original rewritten after the check notwithstanding");
+
+		// #1148: a signal ends the script with its folder removed and the status the signal would give. zsh runs no EXIT
+		// trap for a signal, so without traps of their own the copy of the profile stayed behind. The stand-in check waits,
+		// as a slow one would, while the script is sent the signal.
+		for (const [signal, status] of [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]] as const) {
+			writeFileSync(join(nodeStandIn, "mode"), "hang");
+			for (const file of ["given", "pid"]) rmSync(join(nodeStandIn, file), { force: true });
+			rmSync(copy, { recursive: true, force: true });
+			rmSync(join(standIn, "calls"), { force: true });
+			execFileSync("/usr/bin/ditto", [app, copy]);
+			writeFileSync(original, goodProfile);
+			const child = spawn(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { env: withNode, stdio: "ignore" });
+			const ended = once(child, "exit");
+			// A hang guard, not a measure: the stand-in writes its pid once it holds the profile's copy.
+			const giveUp = Date.now() + 120_000;
+			while (!existsSync(join(nodeStandIn, "pid")) && child.exitCode === null && Date.now() < giveUp) await new Promise((wake) => setTimeout(wake, 50));
+			assert.ok(existsSync(join(nodeStandIn, "pid")), `${signal}: the stand-in check never started`);
+			const given = readFileSync(join(nodeStandIn, "given"), "utf8").trim().slice(4);
+			assert.ok(existsSync(join(given, "profile")), `${signal}: the profile's copy is not where the check was given it`);
+			child.kill(signal);
+			const [code, killedBy] = await ended;
+			try {
+				process.kill(Number(readFileSync(join(nodeStandIn, "pid"), "utf8")), "SIGKILL");
+			} catch {}
+			assert.ok(!existsSync(given), `${signal}: remote-helper.sh left its temporary folder, with the profile's copy, behind`);
+			assert.equal(code, status, `${signal}: remote-helper.sh ended with ${code ?? killedBy}, not ${status}`);
+			assert.ok(!existsSync(embedded), `${signal}: the profile was embedded`);
+		}
+		console.log("ok  remote-helper.sh sent TERM, INT or HUP while the check runs removes its temporary folder and ends with 143, 130 or 129");
 
 		rmSync(join(standIn, "certificate"));
 		const noCertificate = signWith(madeUpProfile(certificate));
