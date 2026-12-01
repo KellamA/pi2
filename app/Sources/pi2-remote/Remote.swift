@@ -61,6 +61,13 @@ package final class Remote: @unchecked Sendable {
 	/// given in `paired` and on every attach, made anew at every revocation, none once no device is left. Never sent to
 	/// the engine, never logged. While it is not nil, the vault holds exactly it and `devices` (`keep`).
 	package private(set) var homeKey: HomeKey?
+	/// Revoked devices whose slot, push token and mailbox the relay has not yet answered removed (3.6 step 3, #1088): those
+	/// the engine names in `start`, and each it revokes while pi² Remote runs. Asked of the relay at every `ready`
+	/// (`RelayEnd.removeOwed`) until it answers, then told to the engine (`remote.relayRemoved`), which names them in every
+	/// `start` until then. Never a device on the list; at most `owedMost`; in memory alone, the engine keeping them.
+	package private(set) var owedAtRelay: [DeviceID] = []
+	/// The engine's own bound on the revocations `start` names (`MAX_OWED` in devices.ts).
+	static let owedMost = 32
 	private var started = false
 	var switches = Switches()
 	var relay = ""
@@ -198,6 +205,14 @@ package final class Remote: @unchecked Sendable {
 				if let key = item["presenceKey"] { presence[id] = key }
 			}
 		}
+		// Revocations the relay has not been told of (#1088): removed there at the next `ready`. A device the engine also
+		// lists as paired is never one of them.
+		if case let .array(items)? = event["unremoved"] {
+			for item in items.prefix(Self.owedMost) {
+				guard let text = item.stringValue, !listed.contains(text), let id = DeviceID(text), !owedAtRelay.contains(id) else { continue }
+				owedAtRelay.append(id)
+			}
+		}
 		let kept = devices.filter { listed.contains($0.id.text) }
 		if kept.count != devices.count {
 			log("\(devices.count - kept.count) device(s) the engine no longer lists were dropped from pi² Remote's own list")
@@ -293,6 +308,8 @@ package final class Remote: @unchecked Sendable {
 			return log("forgetPairing: not this Mac's pairing; left")
 		}
 		for device in devices.map(\.id) { revoke(device) }
+		// Nothing of the forgotten pairing is asked of a relay again (#1088): the engine owes it nothing either.
+		owedAtRelay = []
 		relayEnd.forgetPairing()
 		window = nil
 		self.pairing = nil
@@ -657,9 +674,23 @@ package final class Remote: @unchecked Sendable {
 		}
 		for connection in connections.values where connection.device == device { connection.end() }
 		log("revoked device \(device): dropped from pi² Remote's own list")
+		// Owed to the relay until it answers (#1088): if it is away now, the next `ready` asks again.
+		if !owedAtRelay.contains(device) {
+			owedAtRelay.append(device)
+			if owedAtRelay.count > Self.owedMost { owedAtRelay.removeFirst(owedAtRelay.count - Self.owedMost) }
+		}
 		relayEnd.removeDevice(device)
 		// The remaining phones attached now are sent the new key at once; the others at their next attach.
 		for connection in connections.values where connection.isAttached { connection.sendHomeKey() }
+	}
+
+	/// The relay answered `removeDevice` for a revoked device (#1088): it is owed no longer, and the engine is told, so that
+	/// it names it in no `start` again. A device on the list is never told so: `removeDevice` is asked only of revoked ones.
+	func relayRemoved(_ device: DeviceID) {
+		guard let index = owedAtRelay.firstIndex(of: device) else { return }
+		owedAtRelay.remove(at: index)
+		log("the relay removed revoked device \(device): its slot, push token and mailbox")
+		engine.request("remote.relayRemoved", .object([("device", .string(device.text))]))
 	}
 
 	/// The engine's word that the person accepted a device's new presence key on the Mac (iphone.md 3.2, #891), sent

@@ -3,11 +3,11 @@
 // { id, error }; the methods are the keys of `handlers` below. The engine also pushes { event, ... } messages:
 // "library", "providers", "conversation" (for opened conversations) and "auth" (during a sign-in).
 
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { connect, createServer, type Socket } from "node:net";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
@@ -33,9 +33,9 @@ import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { USER_ENTRY_KIND, userContent, userEntryData, validateAttachments } from "./attachments.ts";
 import { backupStatus, createBackup, restoreBackup, tidyBackups } from "./backup.ts";
-import { appBundle, AppCheck, checkDeviceLists, checkRequestClasses, forTheHelper, ONLY_FROM_THE_HELPER, personOnly } from "./answers.ts";
-import { deviceRequests, devicesClientGone, flushDeviceLog, hidesSomething, wireDevices } from "./devices.ts";
-import { helperRequests, stopRemote, wireRemote } from "./remote.ts";
+import { mayAnswer, mayAnswerRequests, openDeviceSessions, serveHandlers, takeRequest, testCopyAnswerer } from "./mayanswer.ts";
+import { deviceRequests, devicesClientGone, flushDeviceLog, wireDevices } from "./devices.ts";
+import { stopRemote } from "./remote.ts";
 import { backgroundForSubChat, hasRunningCommands } from "./background.ts";
 import { bashForSubChat } from "./commands.ts";
 import { BrowserHost } from "./browser.ts";
@@ -90,7 +90,6 @@ import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend } from "./projectspend.ts";
-import { refusal } from "./requesterror.ts";
 import { delegateTargets } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
 import { engineBuild, ignoredLine, ignoredTestSwitches, testCopySuffix, testSwitch } from "./testswitches.ts";
@@ -673,18 +672,7 @@ async function editMeta(id: ConversationId, change: (meta: Meta) => void): Promi
 
 // ---- Clients
 
-/** Whether a connection is the app's, which alone may answer or make changes for the person (answers.ts, #504, #513). */
-const appCheck = new AppCheck(appBundle(engineMain, build, process.env), log);
-
-/** Whether `client` may act for the person — answer what waits, or change what the person set — and why. */
-async function mayAnswer(client: Client): Promise<{ allowed: boolean; why: string }> {
-	// A device session is never the app's (docs/iphone.md 4.1): what it may do is its table's (answers.ts, remote.ts).
-	if (client.device !== undefined) return { allowed: false, why: "this is a paired device's session, which is never the app" };
-	if (client.testCopy === true) return { allowed: true, why: "this connection gave the test copy's key" };
-	// Every other client is a connection to the socket, made below.
-	const verdict = await appCheck.verdict(client.socket as Socket);
-	return { allowed: verdict.app, why: verdict.why };
-}
+// Whether a client may act for the person is mayanswer.ts's (`mayAnswer`), an owner's path: this file only asks it.
 /** Clients that registered as the computer host; the host object is kept per client so the right one is dropped. */
 const computerClients = new Set<Client>();
 const computerHostOf = new WeakMap<Client, { send: (message: unknown) => void }>();
@@ -912,11 +900,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	// the Mac's, and nothing of its upkeep (docs/iphone.md 5.7).
 	"engine.info": async (_params, client) =>
 		client.device !== undefined ? { build, pid: process.pid } : { build, main: engineMain, pid: process.pid, backup: backupStatus(home), presented: presentedStorage(home) },
-	/** Whether this connection may act for the person (#504): the app asks once it has connected. */
-	"connection.mayAnswer": async (_params, client) => {
-		const { allowed, why } = await mayAnswer(client);
-		return { mayAnswer: allowed, why };
-	},
+	// Whether this connection may act for the person (#504): the app asks once it has connected.
+	...mayAnswerRequests,
 	/** How late the engine's thread ran since the last time this was asked (lag.ts): for the load script. */
 	"engine.lag": async () => lag.take(),
 	"conversation.create": async (params, client) => {
@@ -1528,31 +1513,12 @@ schedulesWatch.start(async (call) => {
 // outside src, so an installed engine has neither the handler nor the module, even with the switch in its environment;
 // and a release engine never reads the switch (testswitches.ts).
 const testSuffix = testCopySuffix();
-const checkout = dirname(dirname(dirname(engineMain)));
 const fixtureSource = new URL("../scripts/test-copy-fixture.ts", import.meta.url);
 if (testSuffix !== undefined && existsSync(fixtureSource)) {
 	const { fixtureSize, seedTranscript } = await import("../scripts/test-copy-fixture.ts");
-	// The key with which scripts/test-copy answers for the person in this copy (`answer`, `call`; #504), since it is not
-	// the app. A new one at each start, in the copy's own folder in the checkout, which test-copy made and removes at
-	// stop: never in the data folder, where the copy's agents work. Only the person's own files hold it.
-	const copyFolder = join(checkout, "app", "build", "test-copies", testSuffix);
-	const answerKey = randomBytes(32).toString("hex");
-	try {
-		if (!lstatSync(copyFolder).isDirectory()) throw new Error(`${copyFolder} is not a folder`);
-		const pending = join(copyFolder, `.answer-key-${process.pid}`);
-		rmSync(pending, { force: true });
-		writeFileSync(pending, `${answerKey}\n`, { mode: 0o600, flag: "wx" });
-		renameSync(pending, join(copyFolder, "answer-key"));
-		handlers["test-copy.answerer"] = async (params, client) => {
-			const given = Buffer.from(typeof params.key === "string" ? params.key : "");
-			const expected = Buffer.from(answerKey);
-			if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new Error("That is not this test copy's key");
-			client.testCopy = true;
-			return {};
-		};
-	} catch (error) {
-		log("test-copy cannot answer for the person in this copy:", error instanceof Error ? error.message : error);
-	}
+	// The key with which scripts/test-copy answers for the person in this copy (`answer`, `call`; #504): mayanswer.ts's.
+	const answerer = testCopyAnswerer(log);
+	if (answerer !== undefined) handlers["test-copy.answerer"] = answerer;
 	const { fillProject } = await import("../scripts/test-copy-project.ts");
 	const { Reports } = await import("./reports.ts");
 	let fillingProject = false;
@@ -1609,11 +1575,10 @@ if (testSuffix !== undefined && existsSync(fixtureSource)) {
 // A request placed in no list, in a development engine's test alone: the check below must stop the engine (#673).
 const unplaced = testSwitch("PI2_UNPLACED_HANDLER");
 if (unplaced !== undefined && unplaced !== "") handlers[unplaced] = async () => ({});
-// Check only once the features and any test-copy methods have registered, and fail before opening the socket: every
-// request in one class of who may send it, and in one of the device lists, pi² Remote's in theirs alone.
-checkDeviceLists(Object.keys(handlers), Object.keys(helperRequests));
-checkRequestClasses(Object.keys(handlers));
-Object.freeze(handlers);
+// Checked only once the features and any test-copy methods have registered, failing before the socket opens: every
+// request in one class of who may send it, and in one of the device lists, pi² Remote's in theirs alone (mayanswer.ts).
+// From here the table is frozen, and the socket's requests and the device sessions reach it only through that file.
+serveHandlers({ log, handlers });
 
 /** What an app is sent as it connects; a device session is sent the same, less what never goes to a device (remote.ts). */
 function greet(client: Client): void {
@@ -1679,36 +1644,8 @@ const server = createServer((socket) => {
 				send(client, { id: request?.id ?? null, error: "A request must have a method name" });
 				continue;
 			}
-			const method = request.method;
-			// pi² Remote's requests are taken on the connection the engine made for it alone, never here (docs/iphone.md 5.5).
-			if (forTheHelper(method)) {
-				send(client, { id: request.id, error: ONLY_FROM_THE_HELPER });
-				continue;
-			}
-			if (!Object.hasOwn(handlers, method)) {
-				send(client, { id: request.id, error: `Unknown method: ${method}` });
-				continue;
-			}
-			const handler = handlers[method]!;
-			const params = request.params ?? {};
-			if (typeof params !== "object" || Array.isArray(params)) {
-				send(client, { id: request.id, error: "Request parameters must be an object" });
-				continue;
-			}
-			const handle = () =>
-				handler(params, client).then(
-					(result) => send(client, { id: request.id, result }),
-					// A refusal may carry data beside its message (requesterror.ts): a changed plan's new report, a limit's reading.
-					(error: unknown) => send(client, { id: request.id, ...refusal(error) }),
-				);
-			// A request that is the person's alone — an answer to what waits, or a change to what they set — is taken only
-			// from the app (#504, #513).
-			const reason = personOnly(method, params);
-			if (reason === undefined) handle();
-			else {
-				const refuse = () => send(client, { id: request.id, error: reason });
-				void mayAnswer(client).then(({ allowed }) => (allowed ? handle() : refuse()), refuse);
-			}
+			// Refused there, or handed to its handler: what is the person's alone is taken only from the app (#504, #513).
+			takeRequest(client, { id: request.id, method: request.method, params: request.params });
 		}
 	});
 	const drop = () => void dropClient(client);
@@ -1725,11 +1662,9 @@ if (stopWhenStarted) await stop();
 // Tool calls the last engine left, or anything started early, are decided only from here on (see `Host.ready`).
 markReady();
 // pi² Remote, the engine's own child, and the device sessions it carries (remote.ts): the phone's door opens only now,
-// with the engine ready and the person's PATH set, as the socket's does just below.
-wireRemote({ log, bundle: appBundle(engineMain, build, process.env), handlers, greet, drop: dropClient, approvalSwitch: (id) => inbox.get(id)?.projectSwitch ?? null, approvalHidden: (id) => {
-	const item = inbox.get(id);
-	return item !== undefined && item.kind === "approval" && hidesSomething(item);
-} });
+// with the engine ready and the person's PATH set, as the socket's does just below. Which pi² Remote, on which table,
+// and how an approval a device answers is judged, are mayanswer.ts's.
+openDeviceSessions({ inbox, greet, drop: dropClient });
 server.listen(socketPath, () => {
 	log(`listening on ${socketPath}`);
 	harness.resume(); // continue any run the last process left unfinished

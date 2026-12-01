@@ -29,6 +29,9 @@ struct SettingsView: View {
                     }
                 }
                 SettingsPhoneSection(connection: session.connection, macName: session.macName).id("phone")
+                #if DEBUG
+                KeychainGroupsDebugSection()
+                #endif
                 generalSection(source).id("mac")
                 chatSection(source).id("chat")
                 coauthorSection(source).id("commits")

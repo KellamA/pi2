@@ -362,6 +362,11 @@ final class PhoneKeys: PresenceKeyHolding {
     func itemNames() throws -> [String] {
         try keychain.names()
     }
+
+    /// The items kept now, each with the Keychain group it is in, for the debug build's look at the groups (#1086).
+    func itemPlacements() throws -> [KeyPlacement] {
+        try keychain.placements()
+    }
 }
 
 /// Reading what CryptoKit, the Security framework and LocalAuthentication say went wrong.
