@@ -42,6 +42,8 @@ import { fileURLToPath } from "node:url";
  * set by `scripts/test-copy start --remote`, #681);
  * `PI2_UNPLACED_HANDLER`, a request added to the engine's table and placed in no list, which must stop it starting
  * (main.ts); `PI2_DEVICE_SESSION_MS`, the engine's own bound on a device session, shortened (remote.ts);
+ * `PI2_DEVICE_LOGGED_PER_MINUTE`, the most requests the devices' log records that a device may run in a minute, raised
+ * for the tests that walk a device's table (remote.ts, #1088);
  * `PI2_APPROVAL_DEPTH_THROWS`, with which an approval met deeper than a phone's forms put one throws rather than being
  * said in the log (devices.ts, #881); `PI2_DEVICE_FAULT`, a method whose log line and handling from a device's line
  * throw, which must not end the engine (devices.ts, remote.ts); `PI2_DEVICE_FAULT_AFTER`, a method whose answer goes out
@@ -73,6 +75,7 @@ export const TEST_SWITCHES = [
 	"PI2_DEMO_TOKENS_PER_SECOND",
 	"PI2_DEVICE_FAULT",
 	"PI2_DEVICE_FAULT_AFTER",
+	"PI2_DEVICE_LOGGED_PER_MINUTE",
 	"PI2_DEVICE_SESSION_MS",
 	"PI2_LIMITS_ANTHROPIC_URL",
 	"PI2_LIMITS_CODEX_URL",

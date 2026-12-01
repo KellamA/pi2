@@ -73,6 +73,9 @@ final class FakeEngine {
 	/// the relay path's state comes whenever the relay's connection changes (#678).
 	var answersStates = false
 	private(set) var states: [JSONValue] = []
+	/// Each `remote.relayRemoved` pi² Remote sent, its device's id (#1088): answered at once and kept here, never among the
+	/// requests the check waits for, since it comes whenever the relay answers a removal.
+	private(set) var removals: [String] = []
 
 	init(descriptor: Int32) { lines = LineReader(descriptor: descriptor) }
 
@@ -105,6 +108,11 @@ final class FakeEngine {
 				states.append(value["params"] ?? .null)
 				return true
 			}
+			if value["method"]?.stringValue == "remote.relayRemoved" {
+				answer(value["id"] ?? .null)
+				removals.append(value["params"]?["device"]?.stringValue ?? "?")
+				return true
+			}
 			heard.append(value)
 		} else {
 			heard.append(.string("not JSON: \(String(decoding: line, as: UTF8.self))"))
@@ -135,6 +143,13 @@ final class FakeEngine {
 			if let found = states.dropFirst(index).first(where: matches) { return found }
 			guard read(within: max(0, deadline.timeIntervalSinceNow)) else { return states.dropFirst(index).first(where: matches) }
 		}
+	}
+
+	/// The `remote.relayRemoved` pi² Remote sent from `index` on, waiting up to `seconds` for at least `count` of them.
+	func relayRemovals(from index: Int, count: Int, within seconds: Double = 30) -> [String] {
+		let deadline = Date().addingTimeInterval(seconds)
+		while removals.count - index < count, read(within: max(0, deadline.timeIntervalSinceNow)) {}
+		return Array(removals.dropFirst(index))
 	}
 
 	/// The relay path's state pi² Remote last told, waiting up to `seconds` for `wanted`.
