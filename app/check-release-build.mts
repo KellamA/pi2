@@ -23,7 +23,9 @@ import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { entitlementFaults, HELPER_ID, parsePlist, type PlistDict, profileFaults } from "./remote-helper-signing.mts";
 
 /** How long the engine may take to listen, and the app to start it: far more than either takes, so only a hang fails. */
 const START_MS = 5 * 60_000;
@@ -47,14 +49,13 @@ const DEVELOPMENT_ONLY = ["PI2_SHOW", "PI2_HUB", "PI2_MENU", "PI2_TEST_COPY", "P
 const DEVICES_PAGE = ["devices.watch", "devices.pairStart", "devices.pairConfirm", "DevicesSettings", "PairingSheet", "DevicesAttachedLine"];
 
 /**
- * pi² Remote's bundle id, whatever the app's (a copy given its own keeps the helper's), and the entitlements its release
- * build may have: none until its Keychain access group comes with its provisioning profile (P14, #686), which adds it
- * here and in app/remote-helper.sh. Above all none that lets a program load a library into it
- * (`com.apple.security.cs.allow-dyld-environment-variables`, `disable-library-validation`) or attach to it
- * (`get-task-allow`): it holds the Mac's keys (docs/pi2-remote.md).
+ * pi² Remote's bundle id is HELPER_ID whatever the app's (a copy given its own keeps the helper's). The entitlements its
+ * release build may have, and the provisioning profile that must authorise them, are app/remote-helper-signing.mts's
+ * rules (#1105): with a team, exactly its Keychain group, its App ID and its team; with none, nothing. Above all none
+ * that lets a program load a library into it or attach to it: it holds the Mac's keys (docs/pi2-remote.md).
  */
-const HELPER_ID = "dev.pi2.app.remote";
-const HELPER_ENTITLEMENTS: string[] = [];
+/** The exit code with which pi² Remote refuses at once to run without the engine that starts it (RemoteHelper.swift). */
+const HELPER_REFUSED_AT_START = 78;
 /**
  * What only a development build of pi² Remote has, compiled under PI2_DEVELOPMENT: its key files and the pairing id it
  * makes itself. A release helper that names one was built with the development paths in it.
@@ -251,24 +252,42 @@ function checkSignature(app: string): void {
 	step("its code signature holds");
 }
 
-type Signing = { team: string | null; runtime: boolean; entitlements: string[] };
+type Signing = { team: string | null; runtime: boolean; entitlements: PlistDict };
 
-/** How `path` is signed: its team, whether it has the hardened runtime, and the names of its entitlements. */
+/** How `path` is signed: its team, whether it has the hardened runtime, and its entitlements. */
 function signingOf(path: string): Signing {
 	const details = spawnSync("/usr/bin/codesign", ["-d", "--verbose=2", path], { encoding: "utf8" });
 	const text = `${details.stdout}${details.stderr}`;
 	const team = /^TeamIdentifier=(.+)$/m.exec(text)?.[1]?.trim() ?? null;
 	const runtime = /flags=0x[0-9a-f]+\([^)]*\bruntime\b[^)]*\)/.test(text);
-	const entitlements = spawnSync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", path], { encoding: "utf8" }).stdout ?? "";
-	return { team: team === "not set" ? null : team, runtime, entitlements: [...entitlements.matchAll(/<key>([^<]+)<\/key>/g)].map((match) => match[1]!) };
+	const xml = spawnSync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", path], { encoding: "utf8" }).stdout ?? "";
+	let entitlements: PlistDict = {};
+	if (xml.trim() !== "") {
+		try {
+			const read = parsePlist(xml);
+			if (typeof read !== "object" || Array.isArray(read) || read instanceof Date || Buffer.isBuffer(read)) throw new Error("they are not a dictionary");
+			entitlements = read;
+		} catch (error) {
+			fail(`The entitlements of ${basename(path)} cannot be read: ${(error as Error).message}.`);
+		}
+	}
+	return { team: team === "not set" ? null : team, runtime, entitlements };
+}
+
+/** The certificate `path` is signed with, as DER, or null for an ad hoc signature. */
+function signingCertificate(path: string): Buffer | null {
+	const prefix = join(temporaryFolder("pi2-check-certificates-"), "signed-with-");
+	run("/usr/bin/codesign", ["-d", `--extract-certificates=${prefix}`, path]);
+	return existsSync(`${prefix}0`) ? readFileSync(`${prefix}0`) : null;
 }
 
 /**
  * pi² Remote, the helper that holds the Mac's keys for a paired iPhone (#675, docs/pi2-remote.md): there, a release
- * build of it, signed by the app's team with the hardened runtime when the app is, and with no entitlement it may not
- * have. app/remote-helper.sh packages and signs it; this is the check that it did.
+ * build of it, signed by the app's team with the hardened runtime when the app is, with exactly the entitlements it may
+ * have and, with a team, the provisioning profile that authorises them (#1105); and macOS lets it start.
+ * app/remote-helper.sh packages and signs it; this is the check that it did.
  */
-function checkHelper(app: string): void {
+async function checkHelper(app: string): Promise<void> {
 	const helper = join(app, "Contents", "Helpers", "pi² Remote.app");
 	const executable = join(helper, "Contents", "MacOS", "pi² Remote");
 	if (!existsSync(executable)) fail("The app has no pi² Remote in Contents/Helpers/pi² Remote.app, so its engine could not reach a paired iPhone.");
@@ -281,15 +300,89 @@ function checkHelper(app: string): void {
 	}
 	const outer = signingOf(app);
 	const mine = signingOf(helper);
-	if (mine.team !== outer.team) fail(`pi² Remote is signed by team ${mine.team ?? "none"}, not the app's (${outer.team ?? "none"}).`);
+	// Without naming either team: no team id goes into a release run's log (#1105).
+	if (mine.team !== outer.team) fail(`pi² Remote is not signed by the app's team${mine.team === null ? ": it is signed by none" : outer.team === null ? ": the app is signed by none" : ""}.`);
 	if ((outer.team !== null || outer.runtime) && !mine.runtime) fail("pi² Remote does not have the hardened runtime, which the app has: any program could load a library into it.");
-	const extra = mine.entitlements.filter((name) => !HELPER_ENTITLEMENTS.includes(name));
-	if (extra.length > 0) fail(`pi² Remote has entitlements it may not have: ${extra.join(", ")}. It holds the Mac's keys; nothing may load a library into it or attach to it.`);
+	const entitlementFault = entitlementFaults(mine.entitlements, outer.team);
+	if (entitlementFault.length > 0) fail(entitlementFault.join(" "));
+	const profile = join(helper, "Contents", "embedded.provisionprofile");
+	const profileInfo = lstatSync(profile, { throwIfNoEntry: false });
+	let signedWith = "with no entitlement and no profile";
+	if (outer.team === null) {
+		if (profileInfo !== undefined) fail("pi² Remote carries a provisioning profile, but the app is signed by no team: only a signed release build is given one.");
+	} else {
+		if (profileInfo === undefined) fail("pi² Remote has no provisioning profile in Contents/embedded.provisionprofile, so macOS would not let it claim its Keychain group, and it could not keep its keys.");
+		if (!profileInfo.isFile()) fail("pi² Remote's Contents/embedded.provisionprofile is not a plain file.");
+		const certificate = signingCertificate(helper);
+		if (certificate === null) fail("pi² Remote's signing certificate could not be read.");
+		const reading = profileFaults(readFileSync(profile), outer.team, { now: new Date(), certificate });
+		if (reading.faults.length > 0) fail(reading.faults.join(" "));
+		signedWith = `with its Keychain group, App ID and team, and its Developer ID provisioning profile, which names its certificate and expires on ${reading.expires!.toISOString().slice(0, 10)}`;
+	}
 	const bytes = readFileSync(executable);
 	const development = HELPER_DEVELOPMENT_ONLY.filter((text) => bytes.includes(text));
 	if (development.length > 0) fail(`pi² Remote's executable names ${development.join(", ")}, which only a development build has: it was built with PI2_DEVELOPMENT.`);
 	if (!bytes.includes("_SecItemCopyMatching")) fail("pi² Remote's executable names no Keychain call, so it is not a release build of it.");
-	step(`pi² Remote is there, ${HELPER_ID}, signed as the app is${mine.runtime ? " with the hardened runtime" : ""}, with no entitlement, and a release build of it`);
+	step(`pi² Remote is there, ${HELPER_ID}, signed as the app is${mine.runtime ? " with the hardened runtime" : ""}, ${signedWith}, and a release build of it`);
+	await checkHelperStarts(executable);
+}
+
+/**
+ * pi² Remote started by itself, with no engine: macOS checks its signature, its entitlements and its profile as it
+ * starts, and kills it there if it refuses any of them, as it would on the person's Mac. Started so, it refuses at once,
+ * before it reads a key or writes anything: descriptor 3, the engine's socket, is not open (Startup.swift).
+ */
+async function checkHelperStarts(executable: string): Promise<void> {
+	const child = spawn(executable, [], { cwd: "/", env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }, stdio: ["ignore", "ignore", "pipe"] });
+	let said = "";
+	child.stderr!.setEncoding("utf8").on("data", (text: string) => (said += text));
+	const ended = await Promise.race([
+		new Promise<{ code: number | null; signal: NodeJS.Signals | null } | string>((resolve) => {
+			child.once("exit", (code, signal) => resolve({ code, signal }));
+			child.once("error", (error) => resolve(error.message));
+		}),
+		sleep(STOP_MS).then(() => "timeout" as const),
+	]);
+	if (ended === "timeout") {
+		child.kill("SIGKILL");
+		fail(`pi² Remote, started with no engine, was still running after ${STOP_MS / 1000} seconds: it should refuse at once.`);
+	}
+	if (typeof ended === "string") fail(`pi² Remote could not be started: ${ended}`);
+	if (ended.signal !== null) {
+		fail(`macOS stopped pi² Remote as it started (${ended.signal}), as it would on the person's Mac: it refused its signature, its entitlements or its provisioning profile. The system log's taskgated-helper and amfid lines say which.`);
+	}
+	if (ended.code !== HELPER_REFUSED_AT_START) {
+		fail(`pi² Remote, started with no engine, exited with ${ended.code}, not ${HELPER_REFUSED_AT_START}: it should refuse at once to run without the engine that starts it. It said: ${said.trim().slice(-500) || "nothing"}`);
+	}
+	step(`macOS lets pi² Remote start, and with no engine it refuses at once: ${said.trim().split("\n").at(-1) ?? ""}`);
+}
+
+/**
+ * The team the engine inside checks a phone's App Attest against (#1105): the release build writes the team the app is
+ * signed by into Contents/Resources/engine/TEAM, inside the seal, and an app signed by none has no such file. Then the
+ * engine itself is asked, with the Node inside, what it read, so that a file it would not take fails here.
+ */
+function checkTeam(build: Build): void {
+	const team = signingOf(build.app).team;
+	const file = join(build.app, "Contents", "Resources", "engine", "TEAM");
+	const info = lstatSync(file, { throwIfNoEntry: false });
+	if (team === null) {
+		if (info !== undefined) fail("The engine has a TEAM file, but the app is signed by no team: the engine would check a phone's App Attest against a team nobody signed with.");
+	} else {
+		if (info === undefined) fail("The engine has no TEAM file, so a release engine would refuse every pairing claim: build.sh writes the team the app is signed by into it.");
+		if (!info.isFile() || readFileSync(file, "latin1") !== `${team}\n`) fail("The engine's TEAM file does not name exactly the team the app is signed by.");
+	}
+	const home = join(temporaryFolder("pi2-check-team-"), "home");
+	execFileSync("/bin/mkdir", ["-p", home]);
+	const devices = pathToFileURL(join(build.app, "Contents", "Resources", "engine", "src", "devices.ts")).href;
+	const probe = spawnSync(
+		build.node,
+		["--input-type=module", "-e", `const { IPHONE_TEAM_ID } = await import(${JSON.stringify(devices)}); process.exit(IPHONE_TEAM_ID === (process.env.PI2_CHECK_TEAM || null) ? 0 : 3);`],
+		{ cwd: "/", env: { ...engineEnvironment(home), PI2_CHECK_TEAM: team ?? "" }, encoding: "utf8", timeout: START_MS },
+	);
+	if (probe.status === 3) fail("The engine inside does not take the team the app is signed by as the one it checks App Attest against.");
+	if (probe.status !== 0) fail(`The engine's devices.ts could not be loaded to ask it its team: ${`${probe.error?.message ?? ""}${probe.stderr ?? ""}`.trim().slice(-2000)}`);
+	step(team === null ? "the engine inside knows no team, as the app is signed by none: it would take no pairing claim" : "the engine inside knows the team the app is signed by, from its TEAM file, and checks App Attest against it");
 }
 
 // ---- Talking to the engine
@@ -696,7 +789,8 @@ try {
 	const build = checkBundle(app);
 	if (options["open-app"]) mayOpen(build);
 	checkSignature(app);
-	checkHelper(app);
+	await checkHelper(app);
+	checkTeam(build);
 	await checkEngine(build);
 	if (options["open-app"]) await checkOpenedApp(build);
 } catch (error) {

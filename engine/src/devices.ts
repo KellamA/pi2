@@ -14,7 +14,10 @@
 // goes only into the answer to `devices.pairStart`, on the app's own connection, and to pi² Remote, never into an event or a log (3.1).
 
 import { createHash, createHmac, createPublicKey, type KeyObject, randomBytes, timingSafeEqual, verify } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
 import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, ONLY_ON_THE_MAC } from "./answers.ts";
@@ -124,11 +127,41 @@ const SUSPEND_WITHIN = 10 * 60_000;
 export const MINIMUM_PHONE_BUILD = "1";
 /** pi² for iPhone's bundle id, which its App Attest key is made for. */
 export const IPHONE_BUNDLE_ID = "dev.pi2.ios";
+/** The file a release build writes beside the engine's `src` (app/build.sh, #1105): the team of the identity it signed the
+ * app with, ten capital letters or digits and a line's end. */
+export const TEAM_FILE = "TEAM";
+
 /**
- * pi²'s team id, the App ID prefix App Attest checks. Null until signing is set up (P14, #686): until then a release
- * engine takes no pairing claim at all, and a development engine only with the team its tests name.
+ * The team `engineFolder`'s TEAM file names, or null when there is none or it holds anything else: a link, a folder,
+ * more than one line, or other characters. Read once, without following a link.
  */
-export const IPHONE_TEAM_ID: string | null = null;
+export function bundledTeam(engineFolder: string): string | null {
+	let file: number;
+	try {
+		file = openSync(join(engineFolder, TEAM_FILE), constants.O_RDONLY | constants.O_NOFOLLOW);
+	} catch {
+		return null;
+	}
+	try {
+		const info = fstatSync(file);
+		if (!info.isFile() || info.size > 11) return null;
+		const match = /^([A-Z0-9]{10})\n?$/.exec(readFileSync(file, "latin1"));
+		return match?.[1] ?? null;
+	} catch {
+		return null;
+	} finally {
+		closeSync(file);
+	}
+}
+
+/**
+ * pi²'s team id, the App ID prefix App Attest checks: in a release engine, the team the app it came in was signed by,
+ * which the release build wrote inside the signed bundle (`bundledTeam`); null in a development engine, and in a release
+ * engine whose file is missing or malformed. With null a release engine takes no pairing claim at all, and a development
+ * engine only with the team its tests name (`PI2_APP_ATTEST_TEAM`). Not from the environment, which any program could
+ * set, and read once, at start: nothing a running engine is sent changes it.
+ */
+export const IPHONE_TEAM_ID: string | null = releaseEngine ? bundledTeam(join(dirname(fileURLToPath(import.meta.url)), "..")) : null;
 
 // ---- Wiring
 
