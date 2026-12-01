@@ -621,9 +621,11 @@ final class RelayEnd: RelayLinkOwner, @unchecked Sendable {
 	}
 
 	/// Every revocation the relay is owed, asked at its `ready` (#1088): those the engine named in `start`, revoked while
-	/// pi² Remote was not running, and any whose `removeDevice` a dropped socket or a refusal left unanswered.
-	private func removeOwed() {
-		for device in remote.owedAtRelay { removeOwed(device) }
+	/// pi² Remote was not running, and any whose `removeDevice` a dropped socket or a refusal left unanswered; and at once,
+	/// if the relay is ready, when the engine names more (`owed`, #1116).
+	func removeOwed() {
+		// The newest first, as the engine names them: `owedAtRelay` keeps the oldest first.
+		for device in remote.owedAtRelay.reversed() { removeOwed(device) }
 	}
 
 	/// Runs `then` once the channels' bytes queued now have gone to the relay's socket.
