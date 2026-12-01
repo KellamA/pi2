@@ -59,6 +59,9 @@ final class TestMac: @unchecked Sendable {
         /// Answers the engine's answer requests (`needs.answer`, `inbox.decide`, `inbox.answer`) as the engine takes
         /// them: `{ "id": id, "result": {} }`, once for each request id. The recording alone refuses them.
         var answersNeeds = false
+        /// Answers `devices.forgetSelf` as the engine does once it revoked the device: `{ "id": id, "result": {} }`. The
+        /// recording alone answers nothing to it.
+        var answersForgetSelf = false
     }
 
     enum OfferAnswer: Sendable {
@@ -612,6 +615,10 @@ final class EngineEnd: @unchecked Sendable {
         // The answers of a phone's cards, taken as the engine takes them (`rules.answersNeeds`), once for each request id.
         if mac?.rules.withLock({ $0.answersNeeds }) == true, let request, let id = request["id"] as? Int,
            ["needs.answer", "inbox.decide", "inbox.answer"].contains(request["method"] as? String) {
+            if let data = try? JSONSerialization.data(withJSONObject: ["id": id, "result": [String: Any]()]) { send(data) }
+            return
+        }
+        if mac?.rules.withLock({ $0.answersForgetSelf }) == true, let request, let id = request["id"] as? Int, request["method"] as? String == "devices.forgetSelf" {
             if let data = try? JSONSerialization.data(withJSONObject: ["id": id, "result": [String: Any]()]) { send(data) }
             return
         }

@@ -1,4 +1,5 @@
 
+import CryptoKit
 import Foundation
 import os
 import RemoteKit
@@ -84,6 +85,48 @@ final class RelayPath: Sendable {
         }
         closing?.close()
         if let status { changes(status) }
+    }
+
+    /// Removes this phone from the pairing at the relay (3.6): `leave`, signed with the device key, once the connection is
+    /// ready, and the relay's answer. True once the relay answered it (its client stops with `left`); false if the
+    /// connection did not come ready, the relay stopped it with another word, or no answer came, all within `limit`,
+    /// which bounds the whole: the person waits on it. A leave cut off by a dropped socket is sent again on the next one,
+    /// within the same limit. The client is stopped either way, so nothing signed by the device key goes after it returns,
+    /// and the caller may delete the key.
+    func leave(mac identityKey: P256.Signing.PublicKey, within limit: Duration) async -> Bool {
+        let client = client
+        let deadline = ContinuousClock.now + limit
+        let leaving = Task { () -> Bool in
+            while ContinuousClock.now < deadline {
+                guard self.status.ready else {
+                    // A relay that refused this phone (`left`, `not-listed`, any word) takes no leave on this client.
+                    if self.status.stopped != nil { return false }
+                    try? await Task.sleep(for: .milliseconds(50))
+                    continue
+                }
+                do {
+                    try await client.leave(mac: identityKey)
+                    return true
+                } catch RelayClientError.notConnected, RelayClientError.disconnected {
+                    // The socket went between the ready and the leave, or under it: the next one is tried.
+                    try? await Task.sleep(for: .milliseconds(50))
+                } catch {
+                    // No answer within the client's own limit, or the client stopped: not told, as far as the phone knows.
+                    return false
+                }
+            }
+            return false
+        }
+        // At the limit, the client is stopped: a leave still waiting for its answer ends then, as not answered.
+        let limiter = Task {
+            guard (try? await Task.sleep(until: deadline)) != nil else { return }
+            await client.stop()
+        }
+        let told = await leaving.value
+        limiter.cancel()
+        await client.stop()
+        state.withLock { $0.link }?.close()
+        return told
     }
 
     /// A link to the Mac for one channel, once the relay is ready: within `limit`, or `LinkError.timedOut`. A link

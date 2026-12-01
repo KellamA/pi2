@@ -273,7 +273,47 @@ struct AppStartTests {
         #expect(Array(phone.link.steps.dropFirst(before)) == [.sessionEnded, .wiped(.unpaired)])
         #expect(!phone.link.paired && phone.link.connection == nil && phone.link.carrier == .none)
         #expect(phone.session.connection == .notPaired, "the stopped connection's state is not shown")
+        // Locked, the Mac is not asked; and the code's relay is one where nothing listens: neither was told (#1087).
+        #expect(phone.link.ended == .unpairedUntold)
+    }
+
+    @Test func unpairingWithTheMacAttachedSaysItWasTold() async throws {
+        // The Mac answers `devices.forgetSelf`, and revokes the phone itself, which removes it at the relay too (3.6):
+        // the relay out of reach here leaves nothing to tell the person.
+        let phone = try await Self.livePhone()
+        defer { phone.stop() }
+        phone.mac.rules.withLock { $0.answersForgetSelf = true }
+        await phone.link.unpairThisIPhone()
+        #expect(phone.mac.state.withLock { $0.requests.contains("devices.forgetSelf") })
         #expect(phone.link.ended == .unpaired)
+        #expect(try phone.keyring.keys.deviceKey() == nil && (try phone.link.pairingStore.load()) == nil)
+    }
+
+    @Test func unpairingWithNoConnectionYetStillTellsTheRelay() async throws {
+        // Paired, and no session has opened on this launch: no connection was made. One is made for the leave, which a
+        // relay that answers takes.
+        let phone = try await Self.pairedPhone()
+        defer { phone.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        var routes = PairingTests.routes()
+        routes.relayConnector = relay
+        var record = phone.record
+        record.relay = "wss://relay.example.dev/v1"
+        try phone.link.pairingStore.save(record)
+        let link = PhoneLink(session: phone.session, keyring: phone.keyring, store: phone.store, pairingStore: phone.link.pairingStore, routes: routes, phone: { .test })
+        link.startPaired(record)
+        #expect(link.connection == nil)
+        await link.unpairThisIPhone()
+        #expect(relay.leaves.withLock { $0.count } == 1, "the relay was told")
+        #expect(link.ended == .unpaired)
+        #expect(try phone.keyring.keys.deviceKey() == nil && (try link.pairingStore.load()) == nil)
+    }
+
+    @Test func everyEndingHasWordsOfItsOwn() {
+        let endings: [PhoneLink.Ending] = [.revoked, .unpaired, .unpairedUntold, .keysGone]
+        #expect(Set(endings.map(\.title)).count == endings.count && Set(endings.map(\.words)).count == endings.count)
+        let untold = PhoneLink.Ending.unpairedUntold.words
+        #expect(untold.contains("neither your Mac nor pi²'s relay") && untold.contains("revoke it in pi² › Settings › Devices"), "\(untold)")
     }
 
     @Test func locksAndUnlocksAddNoWatchOfTheConnection() async throws {

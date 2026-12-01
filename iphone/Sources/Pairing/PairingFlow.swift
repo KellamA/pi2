@@ -11,8 +11,9 @@ import RemoteKit
 final class PairingFlow {
     enum Step: Equatable {
         case scanning
-        /// A phone already paired scanned another Mac's code (3.3, "Pairing again").
-        case replace(current: String, new: String)
+        /// A phone already paired scanned another Mac's code (3.3, "Pairing again"). `current` is nil when the pairing
+        /// kept here does not read: it is still a pairing, and the person is asked before it is replaced.
+        case replace(current: String?, new: String)
         case reaching(mac: String)
         case digits(String, mac: String, path: AppSession.Path)
         case paired(mac: String)
@@ -57,7 +58,17 @@ final class PairingFlow {
             step = .failed(.expired)
             return
         }
-        if let current = try? needs.store.load() {
+        // A record that does not read is a pairing all the same, never none: replacing it makes a new device key and
+        // deletes the old one, so the person is asked first.
+        let current: PairingRecord?
+        do {
+            current = try needs.store.load()
+        } catch {
+            pending = payload
+            step = .replace(current: nil, new: payload.macName)
+            return
+        }
+        if let current {
             pending = payload
             step = .replace(current: current.macName, new: payload.macName)
             return

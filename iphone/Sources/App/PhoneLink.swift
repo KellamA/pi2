@@ -68,6 +68,9 @@ final class PhoneLink {
         case revoked
         /// The person unpaired it, here.
         case unpaired
+        /// The person unpaired it here, and neither the Mac (`devices.forgetSelf`) nor the relay (`leave`) could be told:
+        /// the Mac still lists it, and the relay keeps its slot and push token, until it is revoked on the Mac (3.6).
+        case unpairedUntold
         /// The keys were gone (the passcode was turned off): the pairing could not be used.
         case keysGone
     }
@@ -163,23 +166,31 @@ final class PhoneLink {
     private func unpairBeforeReplacing() async {
         // Not the Mac's revocation: the connection's `unpaired` is not to be taken for one.
         watchGeneration += 1
-        await connection?.unpairHere()
-        forget(.unpaired)
+        let told = await connection?.unpairHere() ?? false
+        forget(told ? .unpaired : .unpairedUntold)
     }
 
     /// **Unpair this iPhone** (3.6), for Settings to offer: `devices.forgetSelf` through the client if the Mac is
-    /// attached, the relay told `leave`, the keys and the record wiped, the store wiped, and the first screen.
+    /// attached, the relay told `leave` (on a connection made for it if no session made one), the keys and the record
+    /// wiped, the store wiped, and the first screen, which says so if neither the Mac nor the relay could be told.
     func unpairThisIPhone() async {
+        var macTold = false
         if carrier == .live, session.engine.status == .connected {
-            _ = try? await session.engine.call("devices.forgetSelf", [:])
+            macTold = (try? await session.engine.call("devices.forgetSelf", [:])) != nil
         }
         watchGeneration += 1
+        // The relay is told whether or not a session reached the Mac (3.6): a connection is made for the leave alone
+        // when this launch has none.
+        var connection = self.connection
+        if connection == nil { connection = await RemoteConnection.paired(keyStore: keyring, store: pairingStore, routes: routes) }
+        var relayTold = false
         if let connection {
-            await connection.unpairHere()
+            relayTold = await connection.unpairHere()
         } else {
+            // The record or the keys do not read: there is nothing to sign a leave with.
             try? keyring.wipe()
         }
-        forget(.unpaired)
+        forget(macTold || relayTold ? .unpaired : .unpairedUntold)
     }
 
     // MARK: - The Face ID session

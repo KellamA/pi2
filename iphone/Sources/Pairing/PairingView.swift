@@ -148,20 +148,28 @@ private struct Notice: View {
 }
 
 struct PairingReplaceScreen: View {
-    let current: String
+    /// The Mac paired now, or nil when the pairing kept here does not read.
+    let current: String?
     let new: String
     let replace: () -> Void
     let keep: () -> Void
 
+    static func words(current: String?) -> String {
+        guard let current else {
+            return "This iPhone holds a pairing pi² can't read just now. It can be paired with one Mac at a time: replacing deletes that pairing first, and its Mac is not told, so revoke this iPhone on it in pi² › Settings › Devices."
+        }
+        return "This iPhone is paired with \(current). It can be paired with one Mac at a time: replacing unpairs it from \(current) first."
+    }
+
     var body: some View {
-        PairingPage(symbol: "arrow.triangle.2.circlepath", tint: .orange, title: "Replace your pairing with \(new)?", words: "This iPhone is paired with \(current). It can be paired with one Mac at a time: replacing unpairs it from \(current) first.") {
+        PairingPage(symbol: "arrow.triangle.2.circlepath", tint: .orange, title: "Replace your pairing with \(new)?", words: Self.words(current: current)) {
             VStack(spacing: 12) {
                 Button(role: .destructive, action: replace) {
                     Text("Replace with \(new)").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 Button(action: keep) {
-                    Text("Keep \(current)").frame(maxWidth: .infinity)
+                    Text(current.map { "Keep \($0)" } ?? "Keep the pairing").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
             }

@@ -19,6 +19,8 @@ struct Routes: Sendable {
     var findWithin: Duration = .seconds(6)
     /// How long the relay may take to be ready, or a join to be answered.
     var relayWithin: Duration = .seconds(30)
+    /// How long unpairing waits for the relay to be ready and to answer its `leave` (3.6), the person waiting on it.
+    var leaveWithin: Duration = .seconds(10)
 }
 
 /// A link and the path it came by.
