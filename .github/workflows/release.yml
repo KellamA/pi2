@@ -186,7 +186,12 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # the draft release and its files
-      actions: write # deleting the artifact once the draft holds its files
+      # Deleting the artifact once the draft holds its files. The same scope would also let this job's token cancel and
+      # re-run this repository's runs, dispatch its workflows, enable or disable them, and delete their artifacts, caches
+      # and logs. Nothing here asks for any of that: the job runs only download-artifact and gh, on files, not on the
+      # commit. A dispatch by this token's account (github-actions[bot]) deploys no relay: relay.yml's deploying jobs
+      # run only when the repository's owner started the run.
+      actions: write
     steps:
       # Into a folder of its own: the four files at its top, as release.sh left them in app/build/release. By the ID the
       # signing job's upload reported, not by the name: any job of the run can upload an artifact, the test job's install
