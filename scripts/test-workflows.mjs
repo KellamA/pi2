@@ -265,6 +265,26 @@ test('release.yml: the keys are gone before the packaged app and its engine star
 	}
 });
 
+test('release.yml: the draft refuses an empty or malformed artifact ID before it downloads anything', () => {
+	// download-artifact with an empty artifact-ids downloads every artifact of the run.
+	const [draft] = [...release].filter(([, j]) => /gh release create/.test(j.code)).map(([name]) => name);
+	const found = steps(release.get(draft));
+	const download = found.findIndex(step => /uses:\s*actions\/download-artifact@/.test(step));
+	const output = /^\s+artifact-ids:\s*(\$\{\{\s*needs\.[\w-]+\.outputs\.[\w-]+\s*\}\})\s*$/m.exec(found[download] ?? '')?.[1];
+	assert.ok(output, 'the download names no artifact ID from a job output');
+	const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const guards = found.slice(0, download).filter(step => {
+		const variable = new RegExp(`^\\s+([A-Z_][A-Z0-9_]*):\\s*${escape(output)}\\s*$`, 'm').exec(step)?.[1];
+		if (!variable) return false;
+		const script = /^\s+run:\s*\|\n([\s\S]*)$/m.exec(step)?.[1] ?? '';
+		return !/\$\{\{/.test(script)
+			&& new RegExp(`\\[\\[\\s*!\\s*"?\\$\\{?${variable}\\}?"?\\s*=~\\s*\\^\\[0-9\\]\\+\\$\\s*\\]\\]`).test(script)
+			&& /\bexit 1\b/.test(script)
+			&& !/^\s+(if|continue-on-error):/m.test(step);
+	});
+	assert.equal(guards.length, 1, 'no step before the download reads the ID from env and stops on anything but digits');
+});
+
 test('release.yml: no checkout leaves the token in .git/config', () => {
 	for (const [name, j] of release) {
 		for (const step of j.text.split(/\n(?= {6}- )/)) {
