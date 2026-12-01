@@ -6,7 +6,9 @@
 // too, and CI's Linux job runs it by name as well as in the list (.github/workflows/ci.yml), so that the list cannot
 // take it out with the rest.
 //
-// What it does not hold: scripts/test-platform.ts and scripts/test-run.ts, which run the list, and package.json's
+// It asks scripts/test-files.ts, the file it guards, for the list, so it holds against a mistake there, not against a
+// pull request that changes that file too (one that answers this test with one list and the real run with another).
+// What it does not hold either: scripts/test-platform.ts and scripts/test-run.ts, which run the list, and package.json's
 // scripts, which start them, are no owner's paths either; one changed to leave a file of the list out is for the reader
 // of the change to see.
 
