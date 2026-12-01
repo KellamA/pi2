@@ -108,9 +108,12 @@ PLIST
     command -v node >/dev/null || refuse "node is needed to check pi² Remote's provisioning profile (remote-helper-signing.mts)"
     [[ "$(node -p process.version)" =~ '^v([0-9]+)\.' ]] && (( match[1] >= NODE_LEAST )) \
       || refuse "pi² Remote's provisioning profile is checked with Node $NODE_LEAST or later, and the node on PATH is older"
-    # A folder of the script's own (mktemp -d: mode 700), removed however it ends; the trap keeps the exit status.
+    # A folder of the script's own (mktemp -d: mode 700), removed however it ends; the trap keeps the exit status. zsh
+    # runs no EXIT trap when a signal ends it, so each of these ends it by exit instead, with the status the signal would
+    # have given, and the EXIT trap then runs (#1148).
     WORK="$(mktemp -d)"
     trap 'rm -rf "$WORK"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
     # The profile is read once, into that folder: the copy is what is checked and what is embedded, so that the file
     # given cannot change between the two (#1134).
     cp "$PROFILE" "$WORK/profile"
@@ -128,7 +131,10 @@ PLIST
     CHECKED="$(node "${0:A:h}/remote-helper-signing.mts" profile "$WORK/profile" --team "$TEAM" --certificate "$WORK/certificate0")" \
       || refuse "pi² Remote's provisioning profile is not one it may be signed with, for the reasons above: make it as docs/releasing.md says, for $HELPER_ID with the Developer ID Application certificate SIGN_IDENTITY names"
     # Exit 0 alone is not enough: the check passes only by saying so, in exactly its line (checkedLine), so that one
-    # that never ran cannot pass (#1134). What it said otherwise is not printed.
+    # that never ran cannot pass (#1134). What it said otherwise is not printed. zsh's =~ stops at a NUL byte, so output
+    # holding one is refused first: the line, a NUL and anything after it would match (#1148).
+    [[ "$CHECKED" != *$'\0'* ]] \
+      || refuse "the check of pi² Remote's provisioning profile (remote-helper-signing.mts) printed a NUL byte, which its line never holds: nothing is signed with it"
     [[ "$CHECKED" =~ '^Checked: a Developer ID profile for dev\.pi2\.app\.remote, for macOS alone, of the team given, that authorises its Keychain group, until [0-9]{4}-[0-9]{2}-[0-9]{2}; it names [1-9][0-9]* certificates?, the one given among them\.$' ]] \
       || refuse "the check of pi² Remote's provisioning profile (remote-helper-signing.mts) did not say that it checked the provisioning profile, so it may not have run: nothing is signed with it"
     print -r -- "$CHECKED"
@@ -147,6 +153,7 @@ PLIST
     [[ $# -eq 2 ]] || usage
     WORK="$(mktemp -d)"
     trap 'rm -rf "$WORK"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
     expand_entitlements "$2" "$WORK/remote.entitlements"
     cat "$WORK/remote.entitlements"
     ;;
