@@ -39,7 +39,9 @@ function job(body) {
 	if (at >= 0) {
 		permissions = {};
 		if (!/^ {4}permissions:\s*\{\}\s*(#.*)?$/.test(body[at])) {
+			// A comment or a blank line inside the block does not end it; anything indented less does.
 			for (const line of body.slice(at + 1)) {
+				if (/^\s*(#.*)?$/.test(line)) continue;
 				const entry = /^ {6}([\w-]+):\s*([\w-]+)/.exec(line);
 				if (!entry) break;
 				permissions[entry[1]] = entry[2];
@@ -80,6 +82,13 @@ function before(all, name, seen = new Set()) {
 const PACKAGE_TOOLS = /(?<![\w.-])(?:npm|npx|yarn|pnpm|pnpx|bun|bunx|node-gyp|corepack)(?![\w.-])[^\n;&|)]*/g;
 const withScripts = code =>
 	(code.match(PACKAGE_TOOLS) ?? []).filter(command => !/^npm\s+ci\b(?=[^\n]*\s--ignore-scripts(?:=true)?(?![=\w-]))/.test(command));
+
+test('a job\'s permissions are read whole, comments between them included', () => {
+	const found = jobs(['jobs:', '  sign:', '    permissions:', '      # why', '      contents: read', '', '      # and why', '      actions: write', '    steps:', '      - run: true', ''].join('\n'));
+	assert.deepEqual(found.get('sign').permissions, { contents: 'read', actions: 'write' });
+	assert.deepEqual(jobs('jobs:\n  a:\n    permissions: {}\n    steps: []\n').get('a').permissions, {});
+	assert.equal(jobs('jobs:\n  a:\n    steps: []\n').get('a').permissions, null);
+});
 
 test('a secret is seen in every form a workflow can name it', () => {
 	for (const named of [
