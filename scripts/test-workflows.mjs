@@ -22,7 +22,8 @@
 // workflow or a script it runs that sets or writes GITHUB_ENV, GITHUB_PATH, BASH_ENV, ENV or NODE_OPTIONS (LOADS_CODE
 // says how each is matched); no workflow's own defaults:; and every script they run followed, as `follow` does, or the
 // test fails. No workflow may name a secret outside its jobs (its own env:, wherever it stands), which would give it to
-// every job. Comments are told by the file's kind (commentLines): only `#` in shell, so `//usr/bin/env` is a command.
+// every job. Comments are told by the file's kind (commentLines): only `#` in shell, so `//usr/bin/env` is a command;
+// and a file run directly with no `#!` is shell, whatever its name, as the shell that runs it reads it.
 //
 // Still not caught, by this reading or the floor:
 // - What an allowed action is given: its `with:` inputs (checkout's `repository:` and `ref:`, setup-node's `mirror:`)
@@ -41,8 +42,12 @@
 //   `ENV` set by `select` or `getopts`, `Reflect.set`, or a JavaScript shorthand `{ ENV }`. Other variables that make a
 //   program load code (DYLD_INSERT_LIBRARIES, LD_PRELOAD, ZDOTDIR, PERL5OPT, PYTHONSTARTUP), and a file a shell reads by
 //   itself (~/.zshenv, ~/.bashrc) written by an earlier step. A line that names `ENV:` only in text is refused too.
-// - The copy of KEY_HOLDER_COPIES, if something not named in its block's words put a file in its place before it runs
+// - The copy of KEY_HOLDER_COPIES, if something not named in its step's words put a file in its place before it runs
 //   (a name spelt in pieces, as above).
+// - `GIT_*` names (GIT_DIR and the like) in the `changes` job's own `env:`, which would point its step's `git` elsewhere.
+// - An earlier step of the `changes` job changing git's state (`git replace`), so that `HEAD^1:` names another file.
+// - A `/*` inside a JavaScript template literal, which makes the reader take a later line starting `*` for a comment.
+// - Folders macOS links to the data volume, as read from one macOS version's /usr/share/firmlinks (DATA_FOLDERS).
 // - A `cd` before a relative path: a script's paths are read from the folder its step runs in, not from where an
 //   earlier `cd` of the same script left it. The script's own folder from `$0` after a `cd` (or a `.` or `source`) is
 //   refused.
@@ -910,7 +915,10 @@ function follow(sources, readScript) {
 		const cds = commands.filter(c => {
 			if (c.sub) return false;
 			const words = c.words.slice(c.start).map(said);
-			return words.some(word => CHANGES_FOLDER.has(word)) || words[0] === '.' || (/^(builtin|command)$/.test(words[0]) && words[1] === '.');
+			if (words.some(word => CHANGES_FOLDER.has(word)) || words[0] === '.' || (/^(builtin|command)$/.test(words[0]) && words[1] === '.')) return true;
+			// A trap whose code, as the shell passes it, names one of them: a DEBUG trap runs it before every command
+			// after, and any other when its signal comes (#1136).
+			return words[0] === 'trap' && /(?:^|[\s;&|(){}`'"])(?:cd|pushd|popd|chdir|source|\.)(?=[\s;&|(){}`'"]|$)/.test(words.slice(1).join(' '));
 		});
 		const firstCd = cds.length ? Math.min(...cds.map(endOf)) : Infinity;
 		const bodies = functionBodies(units);
@@ -1147,6 +1155,8 @@ function follow(sources, readScript) {
 }
 
 function typeOf(path, text) {
+	// A file run directly with no `#!` line is run by the shell that runs it, whatever its name says (#1136).
+	if (!text.startsWith('#!')) return 'shell';
 	const shebang = /^#!(.*)/.exec(text)?.[1] ?? '';
 	if (/\b(?:ba|z|k|da)?sh\b/.test(shebang)) return 'shell';
 	if (/\bnode\b/.test(shebang)) return 'module';
@@ -1319,16 +1329,27 @@ function loadsCode(text, where, first = 1, slashes = false) {
 }
 
 /** Scripts a job that holds a key runs in a way `follow` cannot, each by the one command that runs it, the file of the
- * checkout it is a copy of, which is followed in its place, and why. The command must be run once, from inside `block`,
- * the lines that write the copy and run it, which must be in the workflow exactly once as they are here (their own
- * indentation aside). Every other line of the workflow, or of a script its job runs, that names the copy (`names`) must
- * be one of `also`, so that nothing else writes it: following `copy` in its place then holds what runs (#1136). */
+ * checkout it is a copy of, which is followed in its place, and why. The command must be run once, from inside `step`,
+ * the whole step that writes the copy and runs it: each of its lines that is not blank or a comment, without its
+ * indentation, in this order and nothing else, its `env:` and its whole script included, which must be in the workflow
+ * exactly once. So any change to that step fails the test until the copy of it here is changed in the same change, where
+ * a reviewer reads it: a function or a variable set before the lines that write the copy changes what they do. Every
+ * other line of the workflow, or of a script its job runs, that names the copy (`names`) is refused, so that nothing
+ * else writes it: following `copy` in its place then holds what runs (#1136). */
 const KEY_HOLDER_COPIES = [
 	{
 		workflow: 'ci.yml',
 		command: 'bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer"',
 		copy: 'scripts/ci-runner-free',
-		block: [
+		step: [
+			'- id: runner',
+			'env:',
+			'RUNNER_LABEL: ${{ vars.CI_MAC_RUNNER }}',
+			'APP_NEEDED: ${{ steps.files.outputs.app }}',
+			'ENGINE_NEEDED: ${{ steps.files.outputs.engine }}',
+			'run: |',
+			'word=',
+			'answer="$RUNNER_TEMP/ci-runners.json"',
 			'if [[ -f $answer ]]; then',
 			"if [[ $(git cat-file -t 'HEAD^1:scripts/ci-runner-free' 2>/dev/null) != blob ]]; then",
 			'echo "The commit this one is merged on has no scripts/ci-runner-free: every macOS job on GitHub\'s runners."',
@@ -1336,18 +1357,32 @@ const KEY_HOLDER_COPIES = [
 			'word=$(bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer") || word=',
 			'fi',
 			'fi',
+			'rm -f "$answer" "$RUNNER_TEMP/ci-runner-free"',
+			'case $word in',
+			'app | engine) ;;',
+			'*)',
+			'[[ -z $word ]] || echo "The answer was \'$word\', which is no job\'s name: every macOS job on GitHub\'s runners."',
+			'word=',
+			';;',
+			'esac',
+			'printf \'runner=%s\\n\' "$word" >>"$GITHUB_OUTPUT"',
 		],
 		names: /(?<![\w/.-])ci-runner-free\b|RUNNER_TEMP[}"']*\/+ci-runner-free/,
-		also: ['rm -f "$answer" "$RUNNER_TEMP/ci-runner-free"'],
 		why: "main's own scripts/ci-runner-free, written out of git's objects of the commit this one is merged on",
 	},
 ];
 
-/** Where `block` stands in `text`, as the numbers of its first and last lines, each line compared without its
- * indentation; every place, so that the caller can ask for exactly one. */
-const blockAt = (text, block) => {
-	const lines = text.split('\n').map(line => line.trim());
-	return lines.flatMap((_, i) => (block.every((line, k) => lines[i + k] === line) ? [[i + 1, i + block.length]] : []));
+/** Where `step` stands in `text`, as the numbers of its first and last lines: its lines, each without its indentation,
+ * one after the other once blank lines and comments are left out, starting a step (`      - `) and followed by nothing
+ * deeper than a step's dash. Every place, so that the caller can ask for exactly one. */
+const stepAt = (text, step) => {
+	const lines = text.split('\n').flatMap((line, i) => (line.trim() === '' || /^\s*#/.test(line) ? [] : [{ line, trimmed: line.trim(), number: i + 1 }]));
+	return lines.flatMap((first, i) => {
+		if (!/^ {6}- /.test(first.line) || !step.every((line, k) => lines[i + k]?.trimmed === line)) return [];
+		const after = lines[i + step.length];
+		if (after && /^ */.exec(after.line)[0].length > 6) return [];
+		return [[first.number, lines[i + step.length - 1].number]];
+	});
 };
 
 /** What the jobs of `workflow` that hold a key load besides their own steps, each naming its line: an action not on
@@ -1378,13 +1413,13 @@ function loadedBesideSteps(workflow, text, readScript) {
 	});
 	const copies = KEY_HOLDER_COPIES.filter(c => c.workflow === workflow);
 	const copied = new Map(copies.map(c => [c, 0]));
-	const blocks = new Map(copies.map(c => [c, blockAt(text, c.block)]));
+	const blocks = new Map(copies.map(c => [c, stepAt(text, c.step)]));
 	for (const c of copies) {
 		const at = blocks.get(c);
-		if (at.length !== 1) faults.push(`${file}: the lines excepted for ${c.why}, which write the copy and run it, are there ${at.length} times, not once: read the change, then update KEY_HOLDER_COPIES`);
+		if (at.length !== 1) faults.push(`${file}: the step excepted for ${c.why}, which writes the copy and runs it, is there ${at.length} times as KEY_HOLDER_COPIES holds it, not once: any change to that step must change its copy in KEY_HOLDER_COPIES in the same change, where a reviewer reads it`);
 		text.split('\n').forEach((line, i) => {
-			if (/^\s*#/.test(line) || !c.names.test(line) || c.also.includes(line.trim()) || at.some(([from, to]) => i + 1 >= from && i + 1 <= to)) return;
-			faults.push(`${file}:${i + 1}: ${line.trim()}: names the copy excepted for ${c.why} outside the lines that write and run it: leave it to them`);
+			if (/^\s*#/.test(line) || !c.names.test(line) || at.some(([from, to]) => i + 1 >= from && i + 1 <= to)) return;
+			faults.push(`${file}:${i + 1}: ${line.trim()}: names the copy excepted for ${c.why} outside the step that writes and runs it: leave it to that step`);
 		});
 	}
 	for (const [name, j] of holders) {
@@ -1427,13 +1462,13 @@ function loadedBesideSteps(workflow, text, readScript) {
 			for (const c of copies) {
 				if (path === c.copy) continue;
 				script.split('\n').forEach((line, i) => {
-					if (!comments[i] && c.names.test(line)) faults.push(`${path}:${i + 1}: ${line.trim()}: names the copy excepted for ${c.why}: leave it to the lines of ${file} that write and run it`);
+					if (!comments[i] && c.names.test(line)) faults.push(`${path}:${i + 1}: ${line.trim()}: names the copy excepted for ${c.why}: leave it to the step of ${file} that writes and runs it`);
 				});
 			}
 		}
 	}
 	for (const [c, times] of copied) {
-		if (times !== 1) faults.push(`${file}: the command excepted for ${c.why} is run ${times} times from its lines, not once: read the change, then update KEY_HOLDER_COPIES`);
+		if (times !== 1) faults.push(`${file}: the command excepted for ${c.why} is run ${times} times from its step, not once: read the change, then update KEY_HOLDER_COPIES`);
 	}
 	return { faults, unfollowed };
 }
@@ -2030,6 +2065,7 @@ test('every way a script is run is followed (#1118)', () => {
 		['app/sub/kept.sh', ['D="${0:A:h}"', 'cd /tmp', 'node "$D/../extra.mjs"'], '#!/bin/zsh'],
 		['app/sub/own.sh', ['node "$(dirname "$0")/../extra.mjs"', 'cd "$(dirname "$0")"'], '#!/bin/bash'],
 		['app/sub/sub.sh', ['X="$(cd "$(dirname "$0")" && pwd)"', 'node "$(dirname "$0")/../extra.mjs"'], '#!/bin/bash'],
+		['app/sub/traps.sh', ['W="$(mktemp -d)"', 'trap \'rm -rf "$W"\' EXIT', "trap 'exit 129' HUP", "trap 'exit 130' INT", "trap 'exit 143' TERM", 'node "${0:A:h}/../extra.mjs"'], '#!/bin/zsh'],
 	]) {
 		files[script] = `${shebang}\n${lines.join('\n')}\n`;
 		assert.deepEqual(found(`./sub/${script.split('/').pop()}`).filter(path => path !== script), ['app/extra.mjs', 'app/more.mjs'], lines.join('; '));
@@ -2050,6 +2086,8 @@ test('every way a script is run is followed (#1118)', () => {
 		[['\\cd /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['command cd /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
 		[['GO=cd', '$GO /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['. ./lib.sh', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'],
 		[['source lib.sh', 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'], [['builtin . ./lib.sh', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
+		[["trap 'cd /tmp' DEBUG", 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['trap "c""d /tmp" DEBUG', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
+		[["trap -- '. ./lib.sh' DEBUG", 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'],
 	]) {
 		files['app/lib.sh'] = 'true\n';
 		files['app/moved.sh'] = `${shebang}\n${lines.join('\n')}\n`;
@@ -2462,13 +2500,17 @@ const OTHER_PLANTS = [
 	{ what: 'a job that comes to hold a key', workflow: 'ci.yml', change: text => `${text.replace(/\n*$/, '')}\n  extra:\n    runs-on: ubuntu-latest\n    environment: extra\n    steps:\n      - run: true\n`, expect: /ci\.yml: the job extra holds a key but has no list of its actions/ },
 	{ what: 'a job that no longer holds a key', workflow: 'relay.yml', change: text => text.replace(/^ {4}environment: relay-production\n/m, () => '').replace(/(\n {2}production:[\s\S]*)/, job => job.replace(/ {10}CLOUDFLARE_\w+: .*\n/g, '')), expect: /relay\.yml: the job production is on KEY_HOLDER_ACTIONS but holds no key/ },
 	{ what: 'a checkout pinned to another commit', workflow: 'ci.yml', change: text => text.replace(/actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1\n {8}with:\n {10}# A pull request/, m => m.replace('3d3c42e5', 'ffffffff')), expect: /ci\.yml:\d+: actions\/checkout@ffffffff\w+: an action the job changes/ },
-	{ what: 'the excepted copy of ci-runner-free run twice in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)(word=\$\(bash "\$RUNNER_TEMP\/ci-runner-free" .*)$/m, (_, indent, line) => `${indent}${line}\n${indent}${line}`), expect: /the lines excepted for .* are there 0 times/ },
+	{ what: 'the excepted copy of ci-runner-free run twice in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)(word=\$\(bash "\$RUNNER_TEMP\/ci-runner-free" .*)$/m, (_, indent, line) => `${indent}${line}\n${indent}${line}`), expect: /the step excepted for .* is there 0 times/ },
 	{ what: 'a script the deploy runs writes GITHUB_ENV', workflow: 'relay.yml', scripts: { 'relay/scripts/deploy.mjs': text => `import { appendFileSync } from "node:fs";\nappendFileSync(process.env.GITHUB_ENV, "X=1\\n");\n${text}` }, expect: /^relay\/scripts\/deploy\.mjs:2: .*GITHUB_ENV/ },
 	{ what: 'ci-runner-free, followed in place of its copy, sets ENV', workflow: 'ci.yml', scripts: { 'scripts/ci-runner-free': text => `${text}\nexport ENV=./x.sh\n` }, expect: /^scripts\/ci-runner-free:\d+: export ENV=.*sets or writes ENV/ },
 	// The second read of #1136: the copy written from elsewhere, and the workflow's own env: and defaults:.
-	{ what: 'the copy written from another file in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)elif git cat-file blob 'HEAD\^1:scripts\/ci-runner-free' >"\$RUNNER_TEMP\/ci-runner-free"; then$/m, (_, indent) => `${indent}elif cp scripts/free-x "$RUNNER_TEMP/ci-runner-free"; then`), scripts: { 'scripts/free-x': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\nnpm install\n' }, expect: /the lines excepted for .* are there 0 times/ },
-	{ what: 'the copy written again before its block', workflow: 'ci.yml', change: text => text.replace(/^( +)answer="\$RUNNER_TEMP\/ci-runners\.json"$/m, (line, indent) => `${line}\n${indent}cp scripts/free-x "\${RUNNER_TEMP}"/ci-runner-free`), scripts: { 'scripts/free-x': () => 'npm install\n' }, expect: /ci\.yml:\d+: cp scripts\/free-x .*: names the copy excepted for .* outside the lines that write and run it/ },
-	{ what: 'the copy run again after its block', workflow: 'ci.yml', change: text => text.replace(/^( +)rm -f "\$answer" "\$RUNNER_TEMP\/ci-runner-free"$/m, line => `${line.replace(/rm.*/, '')}bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer"\n${line}`), expect: /names the copy excepted for .* outside the lines/ },
+	{ what: 'the copy written from another file in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)elif git cat-file blob 'HEAD\^1:scripts\/ci-runner-free' >"\$RUNNER_TEMP\/ci-runner-free"; then$/m, (_, indent) => `${indent}elif cp scripts/free-x "$RUNNER_TEMP/ci-runner-free"; then`), scripts: { 'scripts/free-x': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\nnpm install\n' }, expect: /the step excepted for .* is there 0 times/ },
+	{ what: 'the copy written again before its block', workflow: 'ci.yml', change: text => text.replace(/^( +)answer="\$RUNNER_TEMP\/ci-runners\.json"$/m, (line, indent) => `${line}\n${indent}cp scripts/free-x "\${RUNNER_TEMP}"/ci-runner-free`), scripts: { 'scripts/free-x': () => 'npm install\n' }, expect: /ci\.yml:\d+: cp scripts\/free-x .*: names the copy excepted for .* outside the step that writes and runs it/ },
+	{ what: 'the copy run again after its block', workflow: 'ci.yml', change: text => text.replace(/^( +)rm -f "\$answer" "\$RUNNER_TEMP\/ci-runner-free"$/m, line => `${line.replace(/rm.*/, '')}bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer"\n${line}`), expect: /names the copy excepted for .* outside the step/ },
+	// The third read: what the step around those lines does to them. Any change to the step fails until its copy changes.
+	{ what: 'a function named git, set before the lines that write the copy', workflow: 'ci.yml', change: text => text.replace(/^( +)answer="\$RUNNER_TEMP\/ci-runners\.json"$/m, (line, indent) => `${line}\n${indent}git() { cat scripts/free-x; }`), scripts: { 'scripts/free-x': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\n' }, expect: /the step excepted for .* is there 0 times as KEY_HOLDER_COPIES holds it, not once: any change to that step must change its copy/ },
+	{ what: "GIT_DIR in the step's env", workflow: 'ci.yml', change: text => text.replace(/^( +)ENGINE_NEEDED: \$\{\{ steps\.files\.outputs\.engine \}\}$/m, (line, indent) => `${line}\n${indent}GIT_DIR: /tmp/other.git`), expect: /the step excepted for .* is there 0 times/ },
+	{ what: "a command added at the end of the step's script", workflow: 'ci.yml', change: text => text.replace(/^( +)(printf 'runner=%s\\n' "\$word" >>"\$GITHUB_OUTPUT")$/m, (line, indent) => `${line}\n${indent}bash scripts/free-x`), scripts: { 'scripts/free-x': () => 'npm install\n' }, expect: /the step excepted for .* is there 0 times/ },
 	{ what: 'a script the job runs writes the copy', workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, line => `${line}\ncp scripts/free-x "$RUNNER_TEMP/ci-runner-free"`), 'scripts/free-x': () => 'npm install\n' }, expect: /^scripts\/ci-changes:\d+: cp scripts\/free-x .*names the copy excepted/ },
 	{ what: "a secret in the workflow's own env, and an action of someone else's in a job without one", workflow: 'ci.yml', change: text => text.replace(/^permissions:\n {2}contents: read\n/m, block => `${block}\nenv:\n  CI_RUNNER_STATUS_TOKEN: \${{ secrets.CI_RUNNER_STATUS_TOKEN }}\n`).replace(/(\n {6}- uses: actions\/checkout@\w+ # v7\n)/, step => `${step}      - uses: someone/tool@${'a'.repeat(40)} # v1.0.0\n`), expect: /ci\.yml: the workflow names a secret outside its jobs/ },
 	{ what: "a secret in the workflow's own env, after its jobs, where no job holds a key", workflow: 'rerun.yml', change: text => `${text.replace(/\n*$/, '')}\nenv:\n  T: \${{ secrets.X }}\n`, expect: /rerun\.yml: the workflow names a secret outside its jobs/ },
@@ -2749,6 +2791,14 @@ const PLANTS = [
 		what: `remote-helper.sh runs ${line}, whose single quotes keep the form as typed`,
 		scripts: { 'app/remote-helper.sh': replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, work => `${work}\n    ${line}`), [path]: () => text, 'app/f2.mjs': () => '', 'app/f2.sh': () => 'true\n' },
 		expect: new RegExp(`^no install script.*${path.replace(/[$(){}./"]/g, m => `\\${m}`)}`, 's'),
+	})),
+
+	// The third read: a script run directly with no #! is run as shell, whatever its name; and a cd in a trap's code.
+	{ what: 'release.sh runs ./x3.mjs, which has no #! and holds //usr/bin/env npm install', scripts: { 'app/release.sh': afterNotes('./x3.mjs'), 'app/x3.mjs': () => '//usr/bin/env npm install\n' }, expect: /^no install script runs in a job that holds the keys: .*app\/x3\.mjs: npm install/s },
+	...[['cd "$WORK"', 'DEBUG'], ['source "${0:A:h}/moves.sh"', 'DEBUG'], ['pushd /tmp', 'ZERR']].map(([code, signal]) => ({
+		what: `remote-helper.sh sets a trap that runs ${code.split(' ')[0]} on ${signal}, then runs a module from \${0:A:h}`,
+		scripts: { 'app/remote-helper.sh': replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, work => `${work}\n    trap '${code}' ${signal}\n    node "\${0:A:h}/f3.mjs"`), 'app/moves.sh': () => 'cd "$WORK"\n', 'app/f3.mjs': () => '' },
+		expect: /^every script.*app\/remote-helper\.sh:\d+: node "\$\{0:A:h\}\/f3\.mjs": the script's own folder from \$0 after a cd/s,
 	})),
 
 	// #1136, 2. The script's folder from $0 after a cd, where a relative $0 names another file.
