@@ -131,7 +131,10 @@ package enum MacAddresses {
 /// up IPv4's; and a source a paired phone attached from is known for 30 days (`knownSourcesKept` of them), and its
 /// first messages are tried whatever the others sent, within its own limit. What a flood can cost is
 /// bounded all the same: at most `unknownFirstMessagesPerMinute` first messages a minute from each kind of unknown
-/// source, and `firstMessagesPerSourcePerMinute` from each known one, `maxTriedPerMinute` in all, eight trials each.
+/// source, and `firstMessagesPerSourcePerMinute` from each known one, `maxTriedPerMinute` in all, eight trials each;
+/// beside a first message from an unknown source that finds its device (a phone's, or a replay, which `seen` and a
+/// device's handshakes bound) and a pairing's that reads (each a try of the window's
+/// three, unless its sender holds the secret).
 package final class Admission: @unchecked Sendable {
 	package static let maxPending = 8
 	package static let maxPendingPerSource = 4

@@ -501,8 +501,6 @@ enum Units {
 		Check.expect(toHelper == Lines.defaultMaxLength, "and the longest a phone takes once attached", "\(Lines.defaultMaxLength) in RemoteKit, \(toHelper.map(String.init) ?? "none") in remote.ts")
 	}
 
-	/// A development build's executable names none of the calls that could ask macOS for anything (CONTRIBUTING.md,
-	/// "Testing safely"): no Keychain item, no Secure Enclave key made or read, no Bonjour.
 	/// The texts app/check-release-build.mts looks for in a release build's helper as signs of the development paths
 	/// (`HELPER_DEVELOPMENT_ONLY`) are real ones (#1089): each is in this development build's executable, and in pi²
 	/// Remote's sources only inside `#if PI2_DEVELOPMENT`. Before #1089 one of them was in no source at all, and that part
@@ -549,6 +547,8 @@ enum Units {
 		}
 	}
 
+	/// A development build's executable names none of the calls that could ask macOS for anything (CONTRIBUTING.md,
+	/// "Testing safely"): no Keychain item, no Secure Enclave key made or read, no Bonjour.
 	static func nothingOfMacOSInADevelopmentBuild(helper: URL) {
 		Check.section("a development build asks macOS for nothing")
 		let output = Pipe()

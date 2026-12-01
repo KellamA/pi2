@@ -22,7 +22,8 @@ import RemoteKit
 ///   first handshake message that fails, or any peer on the network could close the window. Anyone who once saw a QR
 ///   code holds the Mac's channel key and the pairing's id, which outlive the window, and so does every phone ever
 ///   paired, a revoked one too (#1089): each can use up a window's three tries on the home path, from a network it
-///   shares with the Mac (3.3). That blocks pairing until the person opens another window, and is no way in.
+///   shares with the Mac, or from anywhere with Direct from any address on (3.3). That blocks pairing until the person
+///   opens another window, and is no way in.
 /// - A connection whose phone offers a new presence key in place of `attach` (#891): the offer is checked against the
 ///   device key on the list as an attach is, and passed as `remote.presenceKey` with this channel's binding; the
 ///   engine's answer is told the phone (`presenceKeyAccepted`, or `refused` `presence` while the key waits), and the
