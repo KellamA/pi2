@@ -108,6 +108,44 @@ import Testing
         #expect(KeychainGroupCheck.summary(file, groups: nil).contains("check on a signed phone"))
         #expect(KeychainGroupCheck.summary([], groups: nil).contains("check on a signed phone"))
     }
+    /// The notice records (#1084) are counted, by group, and never named: a record's account is its token, the proof a
+    /// notification was verified, and nothing in the section, a line, a group's words or the summary to send back, may
+    /// hold one.
+    @Test func theDebugSectionCountsNoticeRecordsAndNeverShowsAToken() throws {
+        let tokens = try (0..<3).map { _ in try #require(PushNoticeToken.make()) }
+        func record(_ token: String, in group: String) -> [String: Any] {
+            [kSecAttrService as String: PushNoticeKeychain.service, kSecAttrAccount as String: token,
+             kSecAttrLabel as String: "n-1", kSecAttrAccessGroup as String: group]
+        }
+        // As the Keychain's search describes them: two records in the shared group, one in the app's own, and a key.
+        let attributes: [[String: Any]] = [
+            record(tokens[0], in: Self.shared), record(tokens[1], in: Self.shared), record(tokens[2], in: Self.own),
+            [kSecAttrService as String: SystemKeychain.service, kSecAttrAccount as String: "mac", kSecAttrAccessGroup as String: Self.shared],
+        ]
+        let placements = attributes.map(KeyPlacement.from)
+        #expect(placements.map(\.name) == [KeyPlacement.noticeRecord, KeyPlacement.noticeRecord, KeyPlacement.noticeRecord, "mac"])
+
+        // A token that reached a placement's name by another way is counted with them, not shown.
+        let lines = KeychainGroupCheck.lines(placements + [KeyPlacement(name: tokens[0], group: Self.shared)], groups: Self.groups)
+        #expect(lines.map(\.name) == ["mac", "1 notice record", "3 notice records"])
+        #expect(lines.map(\.verdict) == [.right, .wrong(expected: Self.shared), .right])
+        let summary = KeychainGroupCheck.summary(lines, groups: Self.groups)
+        let shown = lines.flatMap { [$0.name, $0.group ?? "", $0.id, KeychainGroupCheck.role(of: $0.group, groups: Self.groups)] } + [summary]
+        for token in tokens {
+            #expect(!shown.contains { $0.contains(token) }, "a token is shown")
+        }
+        #expect(summary == "Keychain groups: WRONG for 1 notice record.")
+
+        // Nor as text: a response and the records in memory say only whether there is one.
+        let response = PushResponse(action: "allowOnce", userInfo: [PushUserInfo.notice: tokens[0], PushUserInfo.need: "n-1"], reply: "secret")
+        let memory = PushNoticeMemory()
+        try memory.keep(PushNoticeRecord(item: "i", need: "n-1", kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: Date()), as: tokens[1])
+        for text in [String(describing: response), String(reflecting: response), "\(Mirror(reflecting: response).children.map(\.value))",
+                     String(describing: memory), "\(Mirror(reflecting: memory).children.map(\.value))"] {
+            #expect(!tokens.contains { text.contains($0) } && !text.contains("secret"), "\(text.count) characters hold a token or the reply")
+        }
+    }
+
     @Test func aSignedBuildsGroupIsTheOneTheEntitlementsGive() {
         #expect(KeychainGroup.group(from: "ABCDE12345.group.dev.pi2.ios") == "ABCDE12345.group.dev.pi2.ios")
     }

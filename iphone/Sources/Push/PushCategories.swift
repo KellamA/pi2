@@ -130,6 +130,24 @@ struct PushResponse: Equatable, Sendable {
     }
 }
 
+/// A response as text never holds its token (the proof a notification was verified, #1084), nor what was typed: a log
+/// line, a test's failure or a debugger's look at it says only whether there is one.
+extension PushResponse: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var description: String {
+        "PushResponse(action: \(action?.rawValue ?? "none"), need: \(need ?? "none"), kind: \(kind?.rawValue ?? "none"), "
+            + "notice: \(notice == nil ? "none" : "hidden"), reply: \(reply == nil ? "none" : "hidden"))"
+    }
+
+    var debugDescription: String { description }
+
+    var customMirror: Mirror {
+        Mirror(self, children: [
+            "action": action as Any, "need": need as Any, "kind": kind as Any, "projectId": projectId as Any,
+            "conversationId": conversationId as Any, "notice": notice == nil ? "none" : "hidden",
+        ], displayStyle: .struct)
+    }
+}
+
 /// The keys of a shown notification's `userInfo`, which the service extension writes and the app reads. Nothing of the
 /// push's own payload is kept, `sealed` included. A push that skips the extension can write any of them, `notice`
 /// included, but cannot know a token the extension made (`PushNoticeRecords`).

@@ -39,3 +39,9 @@ final class PushNoticeMemory: PushNoticeRecords, @unchecked Sendable {
     /// How many are kept, for the tests.
     var count: Int { lock.withLock { records.count } }
 }
+
+/// Seen as text or in a debugger, the records are a count: their keys are tokens, never shown (#1084).
+extension PushNoticeMemory: CustomStringConvertible, CustomReflectable {
+    var description: String { "PushNoticeMemory(\(count) records)" }
+    var customMirror: Mirror { Mirror(self, children: ["count": count]) }
+}
