@@ -487,8 +487,9 @@ check "auto-merge on: turned off" logged "gh pr merge 5 --disable-auto"
 check "auto-merge on: says so" said "Auto-merge is off"
 check "auto-merge on: not turned on again" refused
 
-# Each path the issue names, the guard's own files and the owner's instructions are the owner's in this checkout's
-# CODEOWNERS; a file beside one of them is not.
+# Each path the issue names, the guard's own files and the owner's instructions, and the three scripts that decide
+# which engine tests npm test and CI run (#1152), are the owner's in this checkout's CODEOWNERS; a file beside one of
+# them is not.
 for f in relay/src/index.ts app/Sources/RemoteKit/Relay/Client.swift app/Sources/pi2-remote/main.swift \
 	engine/src/devices.ts engine/src/remote.ts engine/src/appattest.ts engine/src/answers.ts \
 	.github/workflows/relay.yml .github/workflows/iphone.yml .github/workflows/ci.yml .github/workflows/mini-qualify.yml \
@@ -505,7 +506,8 @@ for f in relay/src/index.ts app/Sources/RemoteKit/Relay/Client.swift app/Sources
 	app/Sources/pi2-peer-check/main.swift app/Sources/pi2/DevicesSettings.swift app/build.sh app/release.sh \
 	iphone/Release.xcconfig iphone/Sources/App/Base.xcconfig iphone/Tests/RelayPairingTests.swift \
 	iphone/Tests/RelayNotificationsTests.swift iphone/Tests/LyingRelay.swift iphone/Tests/PassingRelay.swift \
-	iphone/Sources/Intents/IntentRun.swift iphone/Tests/IntentsTests.swift iphone/Sources/Store/StoreSeal.swift; do
+	iphone/Sources/Intents/IntentRun.swift iphone/Tests/IntentsTests.swift iphone/Sources/Store/StoreSeal.swift \
+	engine/scripts/test-files.ts engine/scripts/test-platform.ts engine/scripts/test-run.ts; do
 	pr owned OPEN BLOCKED null
 	files "$f"
 	run owned
