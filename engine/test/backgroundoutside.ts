@@ -1,0 +1,222 @@
+// What a background command started that left its process group (#1130): a stop ends it too, where it is proved the
+// command's own by its run's marker or file, as `stopLeftOver` proves what an engine that died left behind
+// (src/processes.ts `stopOutside`), and leaves everything else alone. A real engine on a throwaway data folder, driven
+// over its socket with the demo model, with a three-second limit for a command that is waited for, as #1126's look had.
+
+import assert from "node:assert/strict";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { aProject, EngineClient, exited, PATIENT_MS, running, standInApp, stop, until } from "./patience.ts";
+
+if (process.platform !== "darwin") {
+	// The look outside a command's group is made on macOS alone (docs/background.md): elsewhere a stop is as it was.
+	console.log("SKIP: macOS only");
+	process.exit(0);
+}
+
+const home = mkdtempSync(join(tmpdir(), "pi2-bgout-"));
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-bgout-work-")));
+const main = join(import.meta.dirname, "..", "src", "main.ts");
+process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "1000";
+process.env.PI2_LOGIN_SHELL ??= "off";
+process.env.PI2_APP_BUNDLE = standInApp();
+const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-background-outside", PI2_COMMAND_TIMEOUT_SECONDS: "3" };
+const engineLog = join(home, "engine.log");
+/** The grace between SIGTERM and SIGKILL in a stop, and a margin for a busy Mac. */
+const AFTER_GRACE_MS = 3_000 + 2_000;
+
+function step(name: string): void {
+	console.log(`ok  ${name}`);
+}
+
+type Event = Record<string, any>;
+class Client extends EngineClient {
+	static async attach(engine: ChildProcess): Promise<Client> {
+		const client = await Client.connect(engine, home);
+		await client.until("first events", () => client.events.providers && client.events.background);
+		return client;
+	}
+	items(id: number, kind: string): Event[] {
+		return this.conversations.get(id)?.items.filter((item: Event) => item.kind === kind) ?? [];
+	}
+	running(): Event[] {
+		return this.events.background?.commands ?? [];
+	}
+	#answered(id: number, count: number): Event | undefined {
+		const conv = this.conversations.get(id);
+		if (conv === undefined || conv.state.busy) return undefined;
+		const results = conv.items.filter((item: Event) => item.kind === "tool");
+		if (results.length < count) return undefined;
+		const result = results[count - 1];
+		const after = conv.items.slice(conv.items.indexOf(result) + 1);
+		return after.some((item: Event) => item.kind === "assistant") ? result : undefined;
+	}
+	/** Sends a message the demo model answers with a tool call, and returns that call's result once the answer is in. */
+	async tool(id: number, text: string): Promise<Event> {
+		const count = this.items(id, "tool").length + 1;
+		await this.call("submit", { id, text });
+		return await this.until(`result of ${text}`, () => this.#answered(id, count));
+	}
+	background(id: number, args: Record<string, unknown>): Promise<Event> {
+		return this.tool(id, `/tool background ${JSON.stringify(args)}`);
+	}
+}
+
+const alive = (pid: number) => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+};
+const LONG_SECONDS = (2 * PATIENT_MS) / 1000;
+/** Every process this test notes down, so that none outlives it whatever fails. */
+const noted: number[] = [];
+const pidIn = async (file: string): Promise<number> => {
+	await until(`${file} to be written`, () => existsSync(file) && readFileSync(file, "utf8").trim() !== "");
+	const pid = Number(readFileSync(file, "utf8").trim());
+	assert.ok(pid > 1, `${file}: ${pid}`);
+	noted.push(pid);
+	return pid;
+};
+let files = 0;
+const pidFile = (what: string) => join(scratch, `${what}-${++files}.pid`);
+const q = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
+/** node, whose environment macOS lets another process read, writing its own pid to `file` and then waiting. */
+const waiter = (file: string) => `require("fs").writeFileSync(${JSON.stringify(file)}, String(process.pid)); setTimeout(() => {}, ${LONG_SECONDS * 1000})`;
+/**
+ * A shell line that starts node, which starts `waiter(file)` with Node's `detached: true` (a session and group of its
+ * own) and the environment `env` makes of its own, then exits: the shape #1107 and the issue saw. Node starts it with
+ * every descriptor but the three closed, so it never has the run's file: only its environment can prove it.
+ */
+const detachedNode = (file: string, env = "process.env", args = "[]") =>
+	`${q(process.execPath)} -e ${q(`require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(waiter(file))}, ...${args}], { detached: true, stdio: "ignore", env: ${env} }).unref()`)}`;
+/**
+ * A shell line that forks a process into a session of its own (`setsid`), which then runs `/bin/sleep`: macOS shows no
+ * environment for a program that comes with it, but the fork keeps the run's file open, which proves it.
+ */
+const setsidSleep = (file: string) =>
+	`perl -MPOSIX -e ${q(`my $p = fork(); if ($p == 0) { POSIX::setsid(); open(STDOUT, ">/dev/null"); open(STDERR, ">/dev/null"); exec("/bin/sleep", "${LONG_SECONDS}"); } open(my $f, ">", "${file}"); print $f $p; close($f);`)}`;
+/** The process group and session leader `pid` is in, as `ps` says. */
+const groupOf = (pid: number) => Number(execFileSync("/bin/ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).trim());
+
+const boot = () => {
+	const log = openSync(engineLog, "a");
+	try {
+		return spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", log] });
+	} finally {
+		closeSync(log);
+	}
+};
+let passed = false;
+let engine: ChildProcess = boot();
+/** Processes the test itself started, outside any command. */
+const own: ChildProcess[] = [];
+try {
+	const client = await Client.attach(engine);
+	const work = join(scratch, "work");
+	mkdirSync(work);
+	const { id: projectId } = await aProject(client, work, []);
+	const agentId = (await client.call("projects.addAgent", { projectId, agent: { name: "Worker", access: "full", cwd: work } })).id;
+	const { id: z } = await client.call("conversation.create", { agentId });
+	await client.call("conversation.open", { id: z });
+	await client.until("conversation open", () => client.conversations.get(z)?.state.agent.cwd === work);
+
+	// ---- The issue's two reproductions, each with a child proved by its environment and one proved by its file
+	for (const mode of ["background", "foreground"] as const) {
+		const [byMarker, byFile, leaderFile] = [pidFile(`${mode}-detached-node`), pidFile(`${mode}-setsid-sleep`), pidFile(`${mode}-leader`)];
+		const cmd = `${detachedNode(byMarker)}; ${setsidSleep(byFile)}; echo $$ > ${q(leaderFile)}; sleep ${LONG_SECONDS}`;
+		const result = await client.tool(z, mode === "background" ? `/background ${cmd}` : `/bash ${cmd}`);
+		const bg = result.details?.background?.id as string;
+		assert.match(bg ?? "", /^bg-\d+$/, result.text);
+		if (mode === "foreground") assert.match(result.text, /was moved to the background as bg-\d+ rather than stopped/, result.text);
+		const [leader, marked, holding] = [await pidIn(leaderFile), await pidIn(byMarker), await pidIn(byFile)];
+		await until("both children running", () => alive(marked) && alive(holding));
+		for (const pid of [marked, holding]) assert.notEqual(groupOf(pid), leader, `${pid} is outside the command's group`);
+		const answer = await client.background(z, { action: "stop", id: bg });
+		assert.match(answer.text, new RegExp(`^Stopped ${bg} \\(.*\\) and everything it started, after \\d+ seconds?\\. That included 2 processes it had started outside its process group\\.$`), answer.text);
+		await until(`${mode}: the command and both children outside its group stopped`, () => !alive(leader) && !alive(marked) && !alive(holding), { patience: AFTER_GRACE_MS });
+		step(`a command ${mode === "foreground" ? "moved to" : "started in"} the background: a stop ends what it started in a session of its own, proved by its environment or its run's file, and says how many`);
+	}
+
+	// ---- What is not proved the command's is never signalled, beside what is
+	{
+		const other = randomBytes(16).toString("hex");
+		const proved = pidFile("proved");
+		const forged = pidFile("forged");
+		const inArgs = pidFile("in-args");
+		const otherName = pidFile("other-name");
+		const leaderFile = pidFile("refusals-leader");
+		const without = "Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== \"PI2_RUN\"))";
+		const cmd = [
+			detachedNode(proved),
+			// Another run's marker in its environment.
+			detachedNode(forged, `{ ...process.env, PI2_RUN: ${JSON.stringify(other)} }`),
+			// This run's marker, but in its arguments rather than its environment.
+			detachedNode(inArgs, without, `["PI2_RUN=" + process.env.PI2_RUN]`),
+			// This run's marker under another name.
+			detachedNode(otherName, `{ ...${without}, NOT_PI2_RUN: process.env.PI2_RUN }`),
+			`echo $$ > ${q(leaderFile)}; sleep ${LONG_SECONDS}`,
+		].join("; ");
+		// And one the test starts itself, in a session of its own, with nothing of the command's.
+		const unrelatedFile = pidFile("unrelated");
+		const unrelated = spawn(process.execPath, ["-e", waiter(unrelatedFile)], { detached: true, stdio: "ignore", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+		own.push(unrelated);
+		const result = await client.tool(z, `/background ${cmd}`);
+		const bg = result.details?.background?.id as string;
+		assert.match(bg ?? "", /^bg-\d+$/, result.text);
+		const leader = await pidIn(leaderFile);
+		const [yes, ...nos] = [await pidIn(proved), await pidIn(forged), await pidIn(inArgs), await pidIn(otherName), await pidIn(unrelatedFile)];
+		const argsLine = execFileSync("/bin/ps", ["-ww", "-o", "command=", "-p", String(nos[1])], { encoding: "utf8" });
+		assert.match(argsLine, /PI2_RUN=[0-9a-f]{32}/, `the look-alike names the run's marker in its arguments: ${argsLine}`);
+		const answer = await client.background(z, { action: "stop", id: bg });
+		assert.match(answer.text, new RegExp(`^Stopped ${bg} \\(.*\\) and everything it started, after \\d+ seconds?\\. That included 1 process it had started outside its process group\\.$`), answer.text);
+		await until("the command and its proved child stopped", () => !alive(leader) && !alive(yes), { patience: AFTER_GRACE_MS });
+		// Past the grace, when anything it signalled would have had its SIGKILL.
+		await sleep(AFTER_GRACE_MS);
+		const names = ["another run's marker", "the marker in its arguments", "the marker under another name", "a process the test started"];
+		nos.forEach((pid, at) => assert.ok(alive(pid), `${names[at]}: not signalled`));
+		for (const pid of nos) process.kill(pid, "SIGKILL");
+		step("a stop leaves alone what is outside the command's group without its proof: another run's marker, the marker in arguments or under another name, an unrelated process");
+	}
+
+	// ---- The person's Stop, from Activity, goes the same way
+	{
+		const child = pidFile("person");
+		const leaderFile = pidFile("person-leader");
+		const { details } = await client.tool(z, `/background ${detachedNode(child)}; echo $$ > ${q(leaderFile)}; sleep ${LONG_SECONDS}`);
+		const bg = details.background.id as string;
+		const [leader, outside] = [await pidIn(leaderFile), await pidIn(child)];
+		await client.call("background.stop", { id: bg });
+		await until("the person's stop ended it and what it started outside its group", () => !alive(leader) && !alive(outside), { patience: AFTER_GRACE_MS });
+		assert.ok(readFileSync(engineLog, "utf8").includes(`background command ${bg} of conversation ${z} stopped 1 process it had started outside its process group: ${outside}`), "engine.log names it");
+		step("the person's Stop ends what the command started outside its group too, and engine.log says so");
+	}
+	console.log("PASS");
+	passed = true;
+} finally {
+	if (running(engine)) {
+		engine.kill("SIGTERM");
+		await Promise.race([exited(engine), sleep(8_000)]);
+		await stop(engine, "SIGKILL");
+	}
+	for (const child of own) if (running(child)) child.kill("SIGKILL");
+	// Only a process that is still what this test started, never just a number that was written down.
+	for (const pid of noted) {
+		try {
+			const line = execFileSync("/bin/ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+			if (line.includes(scratch) || line === `/bin/sleep ${LONG_SECONDS}` || line === `sleep ${LONG_SECONDS}`) process.kill(pid, "SIGKILL");
+		} catch {
+			// Gone, as it should be.
+		}
+	}
+	if (!passed && existsSync(engineLog)) process.stderr.write(readFileSync(engineLog, "utf8"));
+	rmSync(home, { recursive: true, force: true });
+	rmSync(scratch, { recursive: true, force: true });
+}
+process.exit(0);

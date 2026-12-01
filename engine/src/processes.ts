@@ -186,13 +186,25 @@ export async function sweepRuns(): Promise<void> {
  * not answer in full, or a file that is gone or was changed, proves nothing.
  */
 async function holding(pids: number[], marker: string): Promise<Set<number>> {
+	if (pids.length === 0) return new Set<number>();
+	return await holdersOf(marker, pids);
+}
+
+/**
+ * The processes `lsof` shows with the file of the run `marker` open, as `holding` reads it: among `pids`, or with "all"
+ * among every process the engine's user may look at, by the file's path.
+ */
+async function holdersOf(marker: string, pids: number[] | "all"): Promise<Set<number>> {
 	const found = new Set<number>();
-	if (runFolder === undefined || pids.length === 0) return found;
-	const file = await lstat(runFile(runFolder, marker), { bigint: true }).catch(() => undefined);
+	if (runFolder === undefined) return found;
+	const path = runFile(runFolder, marker);
+	const file = await lstat(path, { bigint: true }).catch(() => undefined);
 	if (file === undefined || !file.isFile() || (file.mode & 0o7777n) !== 0n || file.uid !== BigInt(process.getuid?.() ?? -1)) return found;
 	const listed = await new Promise<string | undefined>((resolve) => {
-		execFileOffThread("/usr/sbin/lsof", ["-w", "-n", "-P", "-p", pids.join(","), "-F", "pDi"], { timeout: PROOF_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
-			// lsof exits 1 when one of the processes asked about is not there: what it listed of the others still stands.
+		const which = pids === "all" ? ["--", path] : ["-p", pids.join(",")];
+		execFileOffThread("/usr/sbin/lsof", ["-w", "-n", "-P", "-F", "pDi", ...which], { timeout: PROOF_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
+			// lsof exits 1 when one of the processes asked about is not there, or when nothing has the file open: what it
+			// listed still stands.
 			resolve(error && (error as { code?: unknown }).code !== 1 ? undefined : String(stdout));
 		});
 	});
@@ -202,7 +214,7 @@ async function holding(pids: number[], marker: string): Promise<Set<number>> {
 	let device: bigint | undefined;
 	let inode: bigint | undefined;
 	const done = () => {
-		if (device === file.dev && inode === file.ino && pids.includes(pid)) found.add(pid);
+		if (device === file.dev && inode === file.ino && (pids === "all" ? signallable(pid) : pids.includes(pid))) found.add(pid);
 		[device, inode] = [undefined, undefined];
 	};
 	for (const line of listed.split("\n")) {
@@ -275,8 +287,13 @@ export async function noteProcess(child: ChildProcess, marker: string): Promise<
  * for (`-ww`), however long.
  */
 function commandLines(pids: number[], environment: boolean): Promise<Map<number, Listed & { command: string }>> {
+	return listCommands(["-p", pids.join(",")], environment);
+}
+
+/** The same, for the processes `which` picks: `-p` and pids, or `-U` and a user. */
+function listCommands(which: string[], environment: boolean): Promise<Map<number, Listed & { command: string }>> {
 	return new Promise((resolve, reject) => {
-		const args = [...(environment ? ["-E"] : []), "-ww", "-p", pids.join(","), "-o", "pid=,pgid=,stat=,lstart=,command="];
+		const args = [...(environment ? ["-E"] : []), "-ww", ...which, "-o", "pid=,pgid=,stat=,lstart=,command="];
 		execFileOffThread("/bin/ps", args, { timeout: PROOF_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
 			const found = new Map<number, Listed & { command: string }>();
 			for (const line of String(stdout).split("\n")) {
@@ -339,6 +356,47 @@ export async function killRemaining(members: [number, Listed][], group?: number)
 /** After `graceMs`, SIGKILL whatever of `members` SIGTERM did not end, as `killRemaining` does. */
 export function killLater(members: [number, Listed][], graceMs: number, group?: number): void {
 	setTimeout(() => void killRemaining(members, group), graceMs).unref();
+}
+
+/**
+ * Stop what a running command started that is outside its process `group`, where a signal to the group does not reach:
+ * a program that moved into a session of its own (`setsid`, `daemon()`, Node's `detached: true`, Python's
+ * `start_new_session`). Only what is proved the run's, by exactly the proof `stopLeftOver` goes by (`carrying`): the
+ * run's file open, or `RUN_VARIABLE` with the value `marker` in the environment. Nothing is chosen by its name, its
+ * parent or when it started, and a process that cannot be proved is left alone. Each one proved gets SIGTERM, and
+ * whatever of them is still there after `graceMs`, and still the same process, SIGKILL (`killRemaining`). Answers those
+ * signalled.
+ *
+ * Only the engine's user's processes are looked at: `ps -U` lists them, with their environment where macOS shows it,
+ * and `lsof` the ones with the run's file open. Those are only where to look; the proof is read again for each
+ * candidate by its pid, after the listing, and a candidate is signalled only if it is still the process listed (the same
+ * group and start) after its proof was read, as `stopLeftOver` does. Never this engine, its process group, or the
+ * command's own group, which the caller signals as a whole.
+ *
+ * On macOS only: elsewhere `ps -E` and `lsof` are not what this reads, and a stop reaches the group alone, as before.
+ */
+export async function stopOutside(marker: string | undefined, group: number | undefined, graceMs = GRACE_MS): Promise<[number, Listed][]> {
+	if (process.platform !== "darwin" || !isRunMarker(marker) || !signallable(group)) return [];
+	const user = process.getuid?.();
+	if (user === undefined) return [];
+	const [listed, held] = await Promise.all([listCommands(["-U", String(user)], true), holdersOf(marker, "all").catch(() => new Set<number>())]);
+	const ownGroup = listed.get(process.pid)?.group;
+	if (ownGroup === undefined || ownGroup === group) return [];
+	const named = `${RUN_VARIABLE}=${marker}`;
+	const candidates = [...listed]
+		.filter(([pid, each]) => signallable(pid) && each.group !== group && each.group !== ownGroup && (held.has(pid) || each.command.includes(named)))
+		.map(([pid, each]): [number, Listed] => [pid, { group: each.group, start: each.start }]);
+	if (candidates.length === 0) return [];
+	const proved = await carrying(candidates, marker);
+	for (const [pid] of proved) {
+		try {
+			process.kill(pid, "SIGTERM");
+		} catch {
+			// Gone meanwhile.
+		}
+	}
+	if (proved.length > 0) killLater(proved, graceMs);
+	return proved;
 }
 
 /**
