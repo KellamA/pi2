@@ -31,12 +31,13 @@ enum PushActions {
     /// How long the mailbox put waits for the relay to be ready (section 7: the connection is given four seconds).
     static let relayLimit: Duration = .seconds(4)
 
-    /// Answers `response` when it carries a button that acts, on a notification `records` holds the record of; a tap
-    /// and **Open** answer nothing, and nor does anything without a record (`records` nil included).
+    /// Answers `response` when it carries a button that acts, on a notification `records` holds the record of, kept
+    /// under the pairing `pairing` says is the one now (`PushNoticePairing`, #1122); a tap and **Open** answer nothing,
+    /// and nor does anything without a record (`records` nil included) or a record of another pairing.
     static func run(
         _ response: PushResponse, session: AppSession, isOpen: @MainActor () -> Bool,
         outbox: Outbox?, mailbox: (any OutboxCourier)?,
-        records: (any PushNoticeRecords)?,
+        records: (any PushNoticeRecords)?, pairing: @MainActor () -> String?,
         takeAway: @MainActor (Set<String>) async -> Void,
         tell: (@MainActor (String) async -> Void)? = nil,
         faceIDWithin: Duration? = nil, cardWithin: Duration? = nil, now: Date? = nil
@@ -45,7 +46,7 @@ enum PushActions {
         // The record the extension kept of this notification, not what its `userInfo` says, names the need, its kind
         // and what its buttons may do: a push that skipped the extension has none.
         guard let records, let token = response.notice,
-              let record = PushNoticeCheck.record(for: response, in: records, now: now ?? Date()),
+              let record = PushNoticeCheck.record(for: response, in: records, pairing: pairing(), now: now ?? Date()),
               PushNoticeCheck.offers(action, record),
               let needID = record.need, !needID.isEmpty
         else { return }
@@ -67,7 +68,12 @@ enum PushActions {
         if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return }
         // One answer for one notification: the record is taken at the moment of answering, and only the run that took
         // it answers. A record forgotten during the wait (its notification taken away, the pairing ended) answers
-        // nothing, and nor does a second press, or a second run, on the same notification.
+        // nothing, and nor does a second press, or a second run, on the same notification. A pairing that ended during
+        // the wait (and another made) is not the record's: its record goes, unanswered.
+        guard pairing() == record.pairing else {
+            records.forget(token)
+            return
+        }
         guard records.take(token) else { return }
         let agent = need.agentName
         let outcome = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)

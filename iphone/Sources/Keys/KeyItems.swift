@@ -64,8 +64,13 @@ struct KeyPlacement: Equatable, Sendable {
     /// notification was verified, and nothing that lists the Keychain may show or keep it.
     static let noticeRecord = "notice record"
 
+    /// The name an item of any other service is listed under when its own name has a token's shape (#1122): it is not
+    /// a notice record, and is shown as what it is, but its name could still be a token, so it is never shown.
+    static let tokenShaped = "an item named like a token"
+
     /// An item as a Keychain search's attributes describe it: its account, or its label, as its name, except a notice
-    /// record's (by its service), which is `noticeRecord` whatever its account says.
+    /// record's (by its service alone), which is `noticeRecord` whatever its account says, and a name with a token's
+    /// shape, which is `tokenShaped`.
     static func from(_ attributes: [String: Any]) -> KeyPlacement {
         let group = attributes[kSecAttrAccessGroup as String] as? String
         if attributes[kSecAttrService as String] as? String == PushNoticeKeychain.service {
@@ -74,7 +79,7 @@ struct KeyPlacement: Equatable, Sendable {
         let name = attributes[kSecAttrAccount as String] as? String
             ?? attributes[kSecAttrLabel as String] as? String
             ?? "an item with no name"
-        return KeyPlacement(name: name, group: group)
+        return KeyPlacement(name: PushNoticeToken.isWellFormed(name) ? tokenShaped : name, group: group)
     }
     /// The access group the Keychain reports it in; nil in a store that has no groups (the simulator's file, a test's
     /// stand-in).

@@ -497,7 +497,8 @@ struct DemoTests {
         #expect(records.count == requests.count)
         for request in requests {
             let response = PushResponse(action: UNNotificationDefaultActionIdentifier, userInfo: request.content.userInfo, reply: nil)
-            let record = try #require(PushNoticeCheck.record(for: response, in: records, now: Date()), "\(request.identifier)")
+            let record = try #require(
+                PushNoticeCheck.record(for: response, in: records, pairing: PushNoticePairing.demo, now: Date()), "\(request.identifier)")
             #expect(record.need == response.need && record.kind == response.kind?.rawValue)
             #expect(record.whole == !request.content.categoryIdentifier.hasSuffix(".cut"))
         }
@@ -505,7 +506,8 @@ struct DemoTests {
         let approval = try #require(requests.first { $0.content.userInfo["kind"] as? String == "approval" })
         var forged = approval.content.userInfo
         forged[PushUserInfo.notice] = nil
-        #expect(PushNoticeCheck.record(for: PushResponse(action: "allowOnce", userInfo: forged, reply: nil), in: records, now: Date()) == nil)
+        #expect(PushNoticeCheck.record(
+            for: PushResponse(action: "allowOnce", userInfo: forged, reply: nil), in: records, pairing: PushNoticePairing.demo, now: Date()) == nil)
     }
 }
 

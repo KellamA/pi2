@@ -133,7 +133,7 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard let content = content as? UNMutableNotificationContent, let token = PushNoticeToken.make() else { return }
         let info = content.userInfo
         let record = PushNoticeRecord(
-            item: identifier, need: info[PushUserInfo.need] as? String, kind: info[PushUserInfo.kind] as? String,
+            pairing: PushNoticePairing.demo, item: identifier, need: info[PushUserInfo.need] as? String, kind: info[PushUserInfo.kind] as? String,
             whole: !content.categoryIdentifier.hasSuffix(".cut"), projectId: info[PushUserInfo.projectId] as? String,
             conversationId: (info[PushUserInfo.conversationId] as? NSNumber)?.intValue, kept: now)
         guard (try? records.keep(record, as: token)) != nil else { return }
@@ -213,6 +213,7 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard let session else { return }
         await PushActions.run(
             PushResponse(response), session: session, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            pairing: { PushNoticePairing.demo },
             takeAway: { needs in await DemoNotifications.shared.takeAwayDemo(needs) },
             tell: { _ in })
     }

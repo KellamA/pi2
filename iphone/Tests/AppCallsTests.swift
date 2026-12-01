@@ -210,11 +210,17 @@ struct AppCallsTests {
 
     // MARK: - Notifications (#690)
 
-    /// A notification's `userInfo` as the service extension writes it, and its record kept in `records` (#1084).
-    private static func recorded(_ info: [String: Any], in records: any PushNoticeRecords) throws -> [AnyHashable: Any] {
+    /// The pairing the notices below are kept under (#1122).
+    private static let pairing = PushNoticePairing.of(pairing: "AQEBAQEBAQEBAQEBAQEBAQ", device: "dev_AgICAgICAgICAgICAgICAg")
+
+    /// A notification's `userInfo` as the service extension writes it, and its record kept in `records` (#1084), under
+    /// `pairing`.
+    private static func recorded(
+        _ info: [String: Any], in records: any PushNoticeRecords, pairing: String = AppCallsTests.pairing
+    ) throws -> [AnyHashable: Any] {
         let token = try #require(PushNoticeToken.make())
         try records.keep(PushNoticeRecord(
-            item: "item", need: info["need"] as? String, kind: info["kind"] as? String, whole: true,
+            pairing: pairing, item: "item", need: info["need"] as? String, kind: info["kind"] as? String, whole: true,
             projectId: info["projectId"] as? String, conversationId: info["conversationId"] as? Int, kept: Date()), as: token)
         return info.merging([PushUserInfo.notice: token]) { _, token in token }
     }
@@ -223,7 +229,7 @@ struct AppCallsTests {
         let records = PushNoticeMemory()
         func route(_ info: [AnyHashable: Any], action: String = "com.apple.UNNotificationDefaultActionIdentifier") -> Route {
             let response = PushResponse(action: action, userInfo: info, reply: nil)
-            return response.route(PushNoticeCheck.record(for: response, in: records, now: Date()))
+            return response.route(PushNoticeCheck.record(for: response, in: records, pairing: Self.pairing, now: Date()))
         }
         func shown(_ info: [String: Any]) throws -> [AnyHashable: Any] { try Self.recorded(info, in: records) }
         #expect(route(try shown(["need": "n-1", "kind": "approval", "projectId": "p-1", "conversationId": 9])) == .needs(project: "p-1"))
@@ -233,12 +239,15 @@ struct AppCallsTests {
         #expect(route([:]) == .needs(), "the placeholder names nothing: all of Needs you")
         // A push that skipped the extension names what it likes; with no record, it opens all of Needs you.
         #expect(route(["need": "n-1", "kind": "notice", "projectId": "p-1", "conversationId": 9]) == .needs())
+        // A record of another pairing names nothing either (#1122).
+        #expect(route(try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records, pairing: "another")) == .needs())
     }
 
     @Test func theCategoriesAreSetAtLaunchAndATapWaitsForFaceID() throws {
         let records = PushNoticeMemory()
         let surfaces = PhoneSurfaces(
-            session: AppSession(), widgets: try Widgets().publisher, paired: { false }, lastHeard: { nil }, noticeRecords: records)
+            session: AppSession(), widgets: try Widgets().publisher, paired: { false }, lastHeard: { nil }, noticeRecords: records,
+            pairing: { Self.pairing })
         surfaces.pushTapped(PushResponse(action: "open", userInfo: try Self.recorded(["need": "n-1", "kind": "rule", "projectId": "p-2"], in: records), reply: nil))
         #expect(surfaces.pendingRoute == .needs(project: "p-2"))
         surfaces.pushTapped(PushResponse(action: "open", userInfo: ["need": "n-1", "kind": "rule", "projectId": "p-3"], reply: nil))
@@ -251,7 +260,8 @@ struct AppCallsTests {
     @Test func aButtonThatDidNothingIsSaidOnNeedsYou() throws {
         let records = PushNoticeMemory()
         let surfaces = PhoneSurfaces(
-            session: AppSession(), widgets: try Widgets().publisher, paired: { true }, lastHeard: { nil }, noticeRecords: records)
+            session: AppSession(), widgets: try Widgets().publisher, paired: { true }, lastHeard: { nil }, noticeRecords: records,
+            pairing: { Self.pairing })
         let forged: [AnyHashable: Any] = ["aps": ["alert": "bash: npm test", "category": "pi2.approval"], "need": "n-1", "kind": "approval"]
         surfaces.pushTapped(PushResponse(action: "allowOnce", userInfo: forged, reply: nil))
         #expect(surfaces.notificationNotChecked)
@@ -265,7 +275,14 @@ struct AppCallsTests {
         let recorded = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records)
         surfaces.pushTapped(PushResponse(action: "deny", userInfo: recorded, reply: nil))
         #expect(!surfaces.notificationNotChecked)
-        #expect(PhoneSurfaces.notCheckedWords.contains("nothing was sent"))
+        // One recorded under another pairing (#1122) is said as one with no record.
+        let ended = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records, pairing: "ended")
+        surfaces.pushTapped(PushResponse(action: "deny", userInfo: ended, reply: nil))
+        #expect(surfaces.notificationNotChecked)
+        #expect(surfaces.pendingRoute == .needs())
+        // The line sends the person to the card, to read it before answering, not to what the notification said.
+        #expect(PhoneSurfaces.notCheckedWords
+            == "That notification could not be checked, so nothing was sent from it. Read the card here before answering it.")
         // Pi2App.init installs the app's delegate in the test host too.
         #expect(AppNotifications.shared.surfaces != nil)
         #expect(PushCategories.all.count == PushKind.allCases.count + PushKind.allCases.filter(\.hasCutCategory).count)

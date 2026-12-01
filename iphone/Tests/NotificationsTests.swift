@@ -29,8 +29,28 @@ private final class RequestLog: @unchecked Sendable {
     }
 }
 
+/// The runner as the app calls it, under the pairing every notice in these tests was kept under
+/// (`NotificationsTests.pairing`, #1122). A test about the pairing gives its own.
+fileprivate extension PushActions {
+    static func run(
+        _ response: PushResponse, session: AppSession, isOpen: @MainActor () -> Bool,
+        outbox: Outbox?, mailbox: (any OutboxCourier)?, records: (any PushNoticeRecords)?,
+        takeAway: @MainActor (Set<String>) async -> Void, tell: (@MainActor (String) async -> Void)? = nil,
+        faceIDWithin: Duration? = nil, cardWithin: Duration? = nil, now: Date? = nil
+    ) async {
+        await run(
+            response, session: session, isOpen: isOpen, outbox: outbox, mailbox: mailbox, records: records,
+            pairing: { NotificationsTests.pairing }, takeAway: takeAway, tell: tell, faceIDWithin: faceIDWithin,
+            cardWithin: cardWithin, now: now)
+    }
+}
+
 @MainActor
 struct NotificationsTests {
+    /// The pairing the tests' notices are kept under, and the runner answers under: the one `Recorded.keys` names, so
+    /// that a push the extension's own code delivers is of it too.
+    nonisolated static let pairing = PushNoticePairing.of(Recorded.keys)
+
     // MARK: - Stand-ins
 
     /// An engine that holds cards (`needs`, and the Inbox's items) and takes an answer as the engine does: `needs.answer`,
@@ -112,7 +132,9 @@ struct NotificationsTests {
         userInfo[PushUserInfo.conversationId] = 9
         if let token = PushNoticeToken.make() {
             try? records.keep(
-                PushNoticeRecord(item: "item-\(token)", need: need, kind: kind, whole: whole, projectId: "p-1", conversationId: 9, kept: Date()),
+                PushNoticeRecord(
+                    pairing: Self.pairing, item: "item-\(token)", need: need, kind: kind, whole: whole, projectId: "p-1", conversationId: 9,
+                    kept: Date()),
                 as: token)
             userInfo[PushUserInfo.notice] = token
         }
@@ -567,6 +589,72 @@ struct NotificationsTests {
         #expect(answers(transport).count == 1)
     }
 
+    /// **A record names its pairing** (#1122). The end of a pairing deletes the keys, then the records, and the
+    /// extension can keep a record in between, having read the keys just before they went: such a record, outliving the
+    /// wipe, answers nothing under the next pairing, even the same Mac's again (same pairing at the relay, a new device
+    /// id), whose needs are numbered by the same counter; and it goes as it is found. Nor does a record a build before
+    /// this one kept, which names no pairing; nor any while no Mac is paired; nor one whose pairing ended while the run
+    /// waited for Face ID. Under its own pairing, a record answers as before.
+    @Test func aRecordOfAnotherPairingAnswersNothing() async throws {
+        let transport = CardTransport(
+            needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])],
+            inbox: [["id": "n1", "kind": "approval", "conversationId": 9, "callId": "c1", "tool": "bash",
+                     "arguments": ["command": "npm test"], "title": "T", "agentName": "Forge", "rootConversationId": 9]])
+        let engine = session(on: transport)
+        let old = Self.pairing
+        let new = PushNoticePairing.of(pairing: Recorded.pairing, device: "dev_AwMDAwMDAwMDAwMDAwMDAw")
+        #expect(new != old && new != PushNoticePairing.of(pairing: "AQEBAQEBAQEBAQEBAQEBAg", device: Recorded.device))
+        func run(_ response: PushResponse, pairing: @MainActor () -> String?, isOpen: @MainActor () -> Bool = { true }) async {
+            await PushActions.run(
+                response, session: engine, isOpen: isOpen, outbox: nil, mailbox: nil, records: records, pairing: pairing,
+                takeAway: { _ in }, faceIDWithin: .seconds(5), cardWithin: .seconds(5))
+        }
+
+        // The old pairing's record that outlived the wipe, pressed under the new pairing.
+        let survivor = response(.deny)
+        let token = try #require(survivor.notice)
+        await run(survivor, pairing: { new })
+        #expect(answers(transport).isEmpty, "a record of the old pairing answered under the new one")
+        #expect(try records.read(token) == nil, "forgotten as it is found")
+        // Nor is it presented while pi² is in front.
+        let presented = response(.deny)
+        let shown: [AnyHashable: Any] = [PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: try #require(presented.notice)]
+        #expect(!AppNotifications.presents(shown, fromPush: true, records: records, pairing: new))
+        #expect(try records.read(try #require(presented.notice)) == nil)
+
+        // A record as a build before #1122 wrote it: no pairing in its JSON.
+        let unnamed = try #require(PushNoticeToken.make())
+        let json = #"{"item":"i","need":"n1","kind":"approval","whole":true,"projectId":"p-1","conversationId":9,"kept":\#(Date().timeIntervalSinceReferenceDate)}"#
+        let decoded = try JSONDecoder().decode(PushNoticeRecord.self, from: Data(json.utf8))
+        #expect(decoded.pairing == nil)
+        try records.keep(decoded, as: unnamed)
+        await run(
+            PushResponse(action: "deny", userInfo: [PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: unnamed], reply: nil),
+            pairing: { old })
+        #expect(answers(transport).isEmpty, "a record naming no pairing answered")
+        #expect(try records.read(unnamed) == nil)
+
+        // No Mac paired now: nothing.
+        await run(response(.deny), pairing: { nil })
+        #expect(answers(transport).isEmpty)
+
+        // The pairing ended while the run waited for Face ID, and another began: nothing goes once it opens.
+        let paired = Mutex(old)
+        let open = Mutex(false)
+        let waiting = response(.deny)
+        async let waited: Void = run(waiting, pairing: { paired.withLock { $0 } }, isOpen: { open.withLock { $0 } })
+        try await Task.sleep(for: .milliseconds(300))
+        paired.withLock { $0 = new }
+        open.withLock { $0 = true }
+        await waited
+        #expect(answers(transport).isEmpty, "a record answered under the pairing made while it waited")
+        #expect(try records.read(try #require(waiting.notice)) == nil)
+
+        // Under its own pairing, it answers, once.
+        await run(response(.deny), pairing: { old })
+        #expect(answers(transport).count == 1)
+    }
+
     /// While pi² is in front, a push is presented only with the extension's record of it; the app's own local
     /// notifications always are.
     @Test func onlyAVerifiedPushIsPresentedWhilePiIsInFront() throws {
@@ -574,11 +662,12 @@ struct NotificationsTests {
         let shown: [AnyHashable: Any] = [
             PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: try #require(verified.notice),
         ]
-        #expect(AppNotifications.presents(shown, fromPush: true, records: records))
+        #expect(AppNotifications.presents(shown, fromPush: true, records: records, pairing: Self.pairing))
         let forged: [AnyHashable: Any] = ["aps": ["alert": "bash: npm test", "category": "pi2.approval"], "need": "n1", "kind": "approval"]
-        #expect(!AppNotifications.presents(forged, fromPush: true, records: records))
-        #expect(!AppNotifications.presents([:], fromPush: true, records: records), "the placeholder")
-        #expect(!AppNotifications.presents(shown, fromPush: true, records: nil))
-        #expect(AppNotifications.presents([:], fromPush: false, records: nil), "the app's own")
+        #expect(!AppNotifications.presents(forged, fromPush: true, records: records, pairing: Self.pairing))
+        #expect(!AppNotifications.presents([:], fromPush: true, records: records, pairing: Self.pairing), "the placeholder")
+        #expect(!AppNotifications.presents(shown, fromPush: true, records: nil, pairing: Self.pairing))
+        #expect(!AppNotifications.presents(shown, fromPush: true, records: records, pairing: nil), "no pairing now")
+        #expect(AppNotifications.presents([:], fromPush: false, records: nil, pairing: nil), "the app's own")
     }
 }
