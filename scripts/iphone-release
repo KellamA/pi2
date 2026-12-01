@@ -118,9 +118,10 @@ say() { echo "iphone-release: $1"; }
 # ---------------------------------------------------------------------------------------------------------------------
 # What has to be here before anything is signed.
 
-for tool in xcodebuild xcrun plutil jq; do
+for tool in xcodebuild xcrun plutil; do
 	command -v "$tool" >/dev/null || die "$tool is not on the PATH: install Xcode and its command line tools."
 done
+command -v jq >/dev/null || die "jq is not on the PATH: macOS 15 and later have it as /usr/bin/jq, so put /usr/bin back on the PATH."
 
 [[ -f $project/project.pbxproj ]] || die "there is no iPhone project at $project"
 [[ -f $plist ]] || die "there is no $plist"
@@ -295,8 +296,27 @@ problems=$(jq -nr --slurpfile scheme "$temporary/scheme.json" --slurpfile all "$
 		differs($e; $s; "PI2_APP_ATTEST_ENVIRONMENT"; "production"),
 		(if value($s; "CODE_SIGN_IDENTITY") as $i | $identities | index($i) then empty
 			else "\($e.target) (\($e.id)): CODE_SIGN_IDENTITY is \"\(value($s; "CODE_SIGN_IDENTITY"))\", not what automatic signing gives (\($identities | join(" or ")))" end),
-		(if value($s; "CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION") == "YES"
-			then "\($e.target) (\($e.id)): CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION is YES, which lets the build change its entitlements" else empty end),
+		# What changes what is signed without changing the path of the entitlements file (#1090; read in swift-build, the
+		# build system Xcode uses): CODE_SIGN_ENTITLEMENTS_CONTENTS is merged over the file, its keys winning
+		# (PlanningOperation.swift); CODE_SIGN_INJECT_BASE_ENTITLEMENTS NO leaves out the application identifier and
+		# team Xcode adds; ENTITLEMENTS_DESTINATION other than Signature puts them in a section of the program instead
+		# of the signature, as for a simulator; ENTITLEMENTS_DONT_REMOVE_GET_TASK_ALLOW keeps the entitlement a debugger needs
+		# in an archive (ProductPackaging.swift); CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION lets the build change the
+		# file after it was read; AppIdentifierPrefix and TeamIdentifierPrefix, which the entitlements and Info.plist
+		# name, come from the provisioning profile unless the project sets them; INFOPLIST_PREPROCESS runs the C
+		# preprocessor over Info.plist, whose Keychain groups the content checks above read as written.
+		# ENTITLEMENTS_REQUIRED only chooses a file of the SDK when CODE_SIGN_ENTITLEMENTS is empty
+		# (Provisioning.swift), which the check above already refuses, so it is left to Xcode.
+		differs($e; $s; "CODE_SIGN_ENTITLEMENTS_CONTENTS"; ""),
+		(if value($s; "CODE_SIGN_INJECT_BASE_ENTITLEMENTS") | . == "" or . == "YES" then empty
+			else "\($e.target) (\($e.id)): CODE_SIGN_INJECT_BASE_ENTITLEMENTS is \"\(value($s; "CODE_SIGN_INJECT_BASE_ENTITLEMENTS"))\", not YES" end),
+		(if value($s; "ENTITLEMENTS_DESTINATION") | . == "" or . == "Signature" then empty
+			else "\($e.target) (\($e.id)): ENTITLEMENTS_DESTINATION is \"\(value($s; "ENTITLEMENTS_DESTINATION"))\", not Signature" end),
+		(["ENTITLEMENTS_DONT_REMOVE_GET_TASK_ALLOW", "CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION", "INFOPLIST_PREPROCESS"][] as $k
+			| if value($s; $k) | . == "" or . == "NO" then empty
+			  else "\($e.target) (\($e.id)): \($k) is \"\(value($s; $k))\", not NO" end),
+		differs($e; $s; "AppIdentifierPrefix"; ""),
+		differs($e; $s; "TeamIdentifierPrefix"; ""),
 		(if (value($s; "SWIFT_ACTIVE_COMPILATION_CONDITIONS") | split(" ") | index("DEBUG"))
 				or (value($s; "OTHER_SWIFT_FLAGS") | test("-D *DEBUG([^A-Za-z0-9_]|$)"))
 			then "\($e.target) (\($e.id)): it is compiled with DEBUG, which only a development build may be" else empty end);
@@ -309,15 +329,40 @@ problems=$(jq -nr --slurpfile scheme "$temporary/scheme.json" --slurpfile all "$
 	($expected[] | select(.target as $t | $all | map(.target) | index($t) | not) | "the project has no target \(.target) (\(.id))"),
 	(($scheme + $all)[] | select($want[.target] != null) | check($want[.target]; .buildSettings))
 ' | awk '!seen[$0]++') || die "could not read Xcode's answer about the Release configuration, so nothing is archived."
-# The folder each entitlements path is read from: the project's own, iphone/ (a project that moved it would read a file
-# of the same name from elsewhere). Compared as the file system resolves both, since Xcode writes /tmp for /private/tmp.
-while IFS=$'\t' read -r target folder; do
+# The folders and files, as the file system resolves them (Xcode writes /tmp for /private/tmp). Xcode reads the
+# entitlements file and Info.plist from the project's own folder, PROJECT_DIR (swift-build's Provisioning.swift), which
+# SRCROOT need not be: each of PROJECT_DIR, SRCROOT and SOURCE_ROOT must be this checkout's iphone/, and
+# PROJECT_FILE_PATH its pi2.xcodeproj (#1090). Then the entitlements file and the Info.plist Xcode would read must be
+# the very files the checks above read, with no link on the way: a link would put the signed file outside what they
+# and CODEOWNERS see.
+resolved() { # <path>: the path with every folder resolved; fails if there is none, or if the last name is a link
+	local folder
+	folder=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
+	[[ ! -L $1 ]] || return 1
+	echo "$folder/$(basename -- "$1")"
+}
+add_problem() { problems+="${problems:+$'\n'}$1"; }
+while IFS=$'\t' read -r target project_dir project_file srcroot source_root entitlements info_plist want_entitlements want_plist; do
 	[[ -n $target ]] || continue
-	resolved=$(cd -P -- "$folder" 2>/dev/null && pwd -P) || resolved=""
-	[[ -n $folder && $resolved == "$root/iphone" ]] ||
-		problems+="${problems:+$'\n'}$target: SRCROOT is \"$folder\", not this checkout's iphone folder"
-done < <(jq -r --argjson expected "$expected" -s '(.[0] + .[1])[] | select(.target as $t | $expected | map(.target) | index($t))
-	| [.target, (.buildSettings.SRCROOT // "")] | @tsv' "$temporary/scheme.json" "$temporary/targets.json" | sort -u)
+	for pair in "PROJECT_DIR|$project_dir" "SRCROOT|$srcroot" "SOURCE_ROOT|$source_root"; do
+		name=${pair%%|*} folder=${pair#*|}
+		[[ -n $folder && $(cd -P -- "$folder" 2>/dev/null && pwd -P) == "$root/iphone" ]] ||
+			add_problem "$target: $name is \"$folder\", not this checkout's iphone folder"
+	done
+	[[ -n $project_file && $(resolved "$project_file") == "$root/iphone/pi2.xcodeproj" ]] ||
+		add_problem "$target: PROJECT_FILE_PATH is \"$project_file\", not this checkout's iphone/pi2.xcodeproj"
+	for pair in "CODE_SIGN_ENTITLEMENTS|$entitlements|$want_entitlements" "INFOPLIST_FILE|$info_plist|$want_plist"; do
+		IFS='|' read -r name file want <<<"$pair"
+		[[ $file == /* ]] || file="$project_dir/$file"
+		[[ -n $project_dir && $(resolved "$file") == "$root/iphone/$want" ]] ||
+			add_problem "$target: its $name would be read from \"$file\", which is not the file checked, iphone/$want, or is reached through a link"
+	done
+done < <(jq -r --argjson expected "$expected" -s '
+	($expected | map({key: .target, value: .}) | from_entries) as $want
+	| (.[0] + .[1])[] | select($want[.target] != null) | .buildSettings as $s
+	| [.target, ($s.PROJECT_DIR // ""), ($s.PROJECT_FILE_PATH // ""), ($s.SRCROOT // ""), ($s.SOURCE_ROOT // ""),
+		($s.CODE_SIGN_ENTITLEMENTS // ""), ($s.INFOPLIST_FILE // ""), $want[.target].entitlements, $want[.target].plist] | @tsv' \
+	"$temporary/scheme.json" "$temporary/targets.json" | sort -u)
 if [[ -n $problems ]]; then
 	echo "iphone-release: the Release configuration Xcode would archive is not the one reviewed:" >&2
 	sed 's/^/  - /' <<<"$problems" >&2

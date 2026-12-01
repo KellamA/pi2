@@ -8,8 +8,10 @@
 # fail on purpose (FAIL_MODE=archive, export or settings), as Xcode would.
 #
 # It answers `-showBuildSettings -json` (#1090) from the stand-in's project file, as Xcode resolves it for the Release
-# configuration: the project's settings, then the target's (a conditional `[sdk=iphoneos*]` one over its plain one),
-# then the command line's, with the defaults automatic signing gives; for `-scheme pi2`, the app's target alone, as
+# configuration: the defaults automatic signing gives and the project's folder (PROJECT_DIR, which SRCROOT and
+# SOURCE_ROOT follow unless the project sets them), then the project's settings, then the target's (a conditional
+# `[sdk=iphoneos*]` one over its plain one), then the command line's, with `$(PROJECT_FILE_PATH)` and `$(PROJECT_DIR)`
+# expanded and nothing else; for `-scheme pi2`, the app's target alone, as
 # Xcode lists it, and for `-alltargets`, every target. SETTINGS_EDIT, a jq filter, changes that answer (with $mode
 # "scheme" or "all"), for what a project file cannot easily be made to say.
 #
@@ -126,8 +128,9 @@ if [[ " $* " == *" -showBuildSettings "* ]]; then
 	else
 		[[ -n $mode && -f $project/project.pbxproj ]] || { echo "stand-in xcodebuild: what settings?" >&2; exit 64; }
 		plutil -convert json -o - "$project/project.pbxproj" | jq --arg mode "$mode" --arg scheme "$scheme" \
-			--argjson overrides "$overrides" --arg folder "$(dirname "$project")" '
+			--argjson overrides "$overrides" --arg folder "$(dirname "$project")" --arg file "$project" '
 			.objects as $o | $o[.rootObject] as $root
+			| ($folder + (if ($root.projectDirPath // "") == "" then "" else "/" + $root.projectDirPath end)) as $dir
 			| def release($list): [$o[$list].buildConfigurations[] | $o[.] | select(.name == "Release")] | first // {buildSettings: {}};
 			  def level: with_entries(.value |= (if type == "array" then join(" ") else tostring end
 					| gsub("\\$\\(inherited\\) ?"; "") | sub(" +$"; "")))
@@ -136,10 +139,13 @@ if [[ " $* " == *" -showBuildSettings "* ]]; then
 			  release($root.buildConfigurationList).buildSettings as $project
 			| [$root.targets[] | $o[.] | select($mode == "all" or .name == $scheme) | . as $t
 				| {action: (if $mode == "scheme" then "archive" else "build" end), target: .name,
-					buildSettings: ({CODE_SIGN_IDENTITY: "Apple Development", CODE_SIGNING_ALLOWED: "YES", SDKROOT: "iphoneos"}
+					buildSettings: ({CODE_SIGN_IDENTITY: "Apple Development", CODE_SIGNING_ALLOWED: "YES", SDKROOT: "iphoneos",
+							CODE_SIGN_INJECT_BASE_ENTITLEMENTS: "YES", ENTITLEMENTS_DESTINATION: "Signature",
+							PROJECT_DIR: $dir, PROJECT_FILE_PATH: $file, SRCROOT: $dir, SOURCE_ROOT: $dir}
 						+ ($project | level) + (release($t.buildConfigurationList).buildSettings | level) + $overrides
-						+ {CONFIGURATION: "Release", TARGET_NAME: .name, PRODUCT_TYPE: .productType,
-							SRCROOT: ($folder + (if ($root.projectDirPath // "") == "" then "" else "/" + $root.projectDirPath end))})}]'
+						+ {CONFIGURATION: "Release", TARGET_NAME: .name, PRODUCT_TYPE: .productType}
+						| . as $m | with_entries(.value |= (gsub("\\$\\(PROJECT_FILE_PATH\\)"; $m.PROJECT_FILE_PATH)
+							| gsub("\\$\\(PROJECT_DIR\\)"; $m.PROJECT_DIR))))}]'
 	fi | jq --arg mode "$mode" "${SETTINGS_EDIT:-.}"
 	exit "${PIPESTATUS[0]}"
 fi
@@ -191,6 +197,7 @@ run() {
 }
 expect_status() { [[ $status == "$1" ]] || fail "exit $status, expected $1"; }
 expect_err() { grep -qF -- "$1" "$T/err" || fail "stderr lacks: $1"; }
+expect_no_err() { ! grep -qF -- "$1" "$T/err" || fail "stderr holds: $1"; }
 expect_out() { grep -qF -- "$1" "$T/out" || fail "stdout lacks: $1"; }
 expect_no_out() { ! grep -qF -- "$1" "$T/out" || fail "stdout holds: $1"; }
 expect_log() { grep -qF -- "$1" "$LOG" || fail "no call with: $1"; }
@@ -318,7 +325,7 @@ run "another identity, an unsigned extension, entitlements the build may change,
 expect_status 1
 expect_err "pi2 (dev.pi2.ios): CODE_SIGN_IDENTITY is \"Apple Distribution: Someone Else (ZZZZZ99999)\""
 expect_err "Widgets (dev.pi2.ios.widgets): CODE_SIGNING_ALLOWED is \"NO\", not \"YES\""
-expect_err "Widgets (dev.pi2.ios.widgets): CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION is YES"
+expect_err "Widgets (dev.pi2.ios.widgets): CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION is \"YES\", not NO"
 expect_err "pi2 (dev.pi2.ios): INFOPLIST_FILE is \"Other.plist\", not \"Info.plist\""
 
 # The project's own Release settings, which every target inherits: App Attest's development environment, and DEBUG.
@@ -344,7 +351,81 @@ run "the project's folder moved" --dry-run
 expect_status 1
 expect_err "nothing is archived"
 # Xcode itself refuses this one sooner: its scheme's read fails ("not currently configured for the archive action").
-[[ -n $REAL_XCODEBUILD ]] || expect_err "pi2: SRCROOT is \"$T/repo/iphone/../elsewhere\", not this checkout's iphone folder"
+[[ -n $REAL_XCODEBUILD ]] || expect_err "pi2: PROJECT_DIR is \"$T/repo/iphone/../elsewhere\", not this checkout's iphone folder"
+
+# The security read's case (#1090): the project's folder moved, SRCROOT set back to iphone/, and the scheme pointed at
+# the project from there, so that both reads succeed with SRCROOT as before, while Xcode would read the entitlements
+# and Info.plist from the folder moved to (PROJECT_DIR), which neither CODEOWNERS nor the content checks see.
+reset_repo
+mkdir -p "$T/repo/elsewhere"
+cp -R "$T/repo/iphone/pi2.entitlements" "$T/repo/iphone/Info.plist" "$T/repo/iphone/NotificationService" \
+	"$T/repo/iphone/Widgets" "$T/repo/iphone/ShareExtension" "$T/repo/elsewhere/"
+perl -0pi -e 's/projectDirPath = "";/projectDirPath = ..\/elsewhere;/' "$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
+release_setting project 'SRCROOT = "$(PROJECT_FILE_PATH)/..";'
+perl -pi -e 's|container:pi2\.xcodeproj|container:../iphone/pi2.xcodeproj|' \
+	"$T/repo/iphone/pi2.xcodeproj/xcshareddata/xcschemes/pi2.xcscheme"
+run "the project's folder moved and SRCROOT set back" --dry-run
+expect_status 1
+# Paths as Xcode writes them: /var for /private/var, and iphone/../elsewhere made elsewhere.
+expect_err "pi2: PROJECT_DIR is \""
+expect_err "elsewhere\", not this checkout's iphone folder"
+expect_err "ShareExtension: its CODE_SIGN_ENTITLEMENTS would be read from \""
+expect_err "elsewhere/ShareExtension/ShareExtension.entitlements\", which is not the file checked"
+expect_no_err "SRCROOT is"
+expect_settings_calls 2
+
+# SRCROOT alone moved, PROJECT_DIR left: refused too, since the three must agree.
+reset_repo
+release_setting project 'SRCROOT = "$(PROJECT_DIR)/../elsewhere";'
+mkdir -p "$T/repo/elsewhere"
+run "SRCROOT alone moved" --dry-run
+expect_status 1
+expect_err "pi2: SRCROOT is \""
+expect_err "elsewhere\", not this checkout's iphone folder"
+
+# The signed files reached through a link: the content checks read through it as Xcode would, but the file signed is
+# not the one CODEOWNERS names.
+reset_repo
+mkdir -p "$T/repo/elsewhere"
+mv "$T/repo/iphone/pi2.entitlements" "$T/repo/elsewhere/pi2.entitlements"
+ln -s ../elsewhere/pi2.entitlements "$T/repo/iphone/pi2.entitlements"
+mv "$T/repo/iphone/Widgets" "$T/repo/elsewhere/Widgets"
+ln -s ../elsewhere/Widgets "$T/repo/iphone/Widgets"
+run "the signed files reached through links" --dry-run
+expect_status 1
+expect_err "pi2: its CODE_SIGN_ENTITLEMENTS would be read from \""
+expect_err "iphone/pi2.entitlements\", which is not the file checked, iphone/pi2.entitlements, or is reached through a link"
+expect_err "Widgets: its CODE_SIGN_ENTITLEMENTS would be read from \""
+expect_err "Widgets: its INFOPLIST_FILE would be read from \""
+expect_err "iphone/Widgets/Info.plist\", which is not the file checked"
+
+# What changes what is signed without changing the path of the entitlements file (#1090). The security read's case
+# first: entitlements given in a setting, merged over the file, giving the extension the app's own Keychain group.
+reset_repo
+release_setting NotificationService 'CODE_SIGN_ENTITLEMENTS_CONTENTS = "{\"keychain-access-groups\" = (\"$(AppIdentifierPrefix)dev.pi2.ios\");}";'
+run "entitlements given in a setting" --dry-run
+expect_status 1
+expect_err "NotificationService (dev.pi2.ios.notifications): CODE_SIGN_ENTITLEMENTS_CONTENTS is \""
+expect_err "dev.pi2.ios"
+expect_err "where it must not be set"
+reset_repo
+release_setting pi2 'CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;'
+release_setting Widgets 'ENTITLEMENTS_DESTINATION = __entitlements;'
+release_setting ShareExtension 'ENTITLEMENTS_DONT_REMOVE_GET_TASK_ALLOW = YES;'
+release_setting NotificationService 'INFOPLIST_PREPROCESS = YES;'
+run "base entitlements left out, entitlements out of the signature, a debugger's entitlement kept, Info.plist preprocessed" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): CODE_SIGN_INJECT_BASE_ENTITLEMENTS is \"NO\", not YES"
+expect_err "Widgets (dev.pi2.ios.widgets): ENTITLEMENTS_DESTINATION is \"__entitlements\", not Signature"
+expect_err "ShareExtension (dev.pi2.ios.share): ENTITLEMENTS_DONT_REMOVE_GET_TASK_ALLOW is \"YES\", not NO"
+expect_err "NotificationService (dev.pi2.ios.notifications): INFOPLIST_PREPROCESS is \"YES\", not NO"
+reset_repo
+release_setting project 'AppIdentifierPrefix = ZZZZZ99999.;'
+release_setting project 'TeamIdentifierPrefix = ZZZZZ99999.;'
+run "the prefixes the entitlements and Info.plist name, set by the project" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): AppIdentifierPrefix is \"ZZZZZ99999.\", where it must not be set"
+expect_err "Widgets (dev.pi2.ios.widgets): TeamIdentifierPrefix is \"ZZZZZ99999.\", where it must not be set"
 
 # What the project's file cannot easily be made to say here: Xcode's answer changed instead.
 reset_repo
