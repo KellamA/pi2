@@ -56,6 +56,22 @@ export const RETENTION_INSTRUCTIONS =
 const textOf = (content: unknown): string => typeof content === "string" ? content : Array.isArray(content)
 	? content.flatMap((part) => part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n") : "";
 
+/**
+ * A sub-chat's task in the state block is given by its beginning. Briefs run to thousands of characters, and the
+ * whole of each is paid for again at every summary while the sub-chat stays open (#1108).
+ */
+export function taskBeginning(task: string, limit = 400): string {
+	// Counted by code point, so that a cut never splits a surrogate pair.
+	const characters = Array.from(task);
+	if (characters.length <= limit) return task;
+	let kept = characters.slice(0, limit);
+	// A word cut in half reads worse than the few characters a cut back to its end costs.
+	const space = kept.findLastIndex((character) => character.trim() === "");
+	if (space >= limit - 60) kept = kept.slice(0, space);
+	const beginning = kept.join("").trimEnd();
+	return `${beginning} … (${(characters.length - Array.from(beginning).length).toLocaleString("en-US")} more characters; the sub-chat keeps the whole task)`;
+}
+
 async function subChatTask(tx: Tx, id: ConversationId, submissionId: number | undefined): Promise<string> {
 	if (submissionId !== undefined) {
 		const submission = await tx.submission(submissionId as SubmissionId);
@@ -92,7 +108,7 @@ export async function compactionCheckpoint(tx: Tx, id: ConversationId, reason: s
 		const standing = live.run !== undefined ? "working" : live.runFailure !== undefined ? `stopped (${live.runFailure.reason})` : "idle";
 		const agent = agentOf(meta, agents.agents)?.name;
 		const task = await subChatTask(tx, child, meta.subChatTask);
-		lines.push(`- Open sub-chat ${key} ${JSON.stringify(meta.title)}${agent === undefined ? "" : ` (${agent})`}: ${standing}.${task === "" ? "" : ` Task: ${JSON.stringify(task)}`}`);
+		lines.push(`- Open sub-chat ${key} ${JSON.stringify(meta.title)}${agent === undefined ? "" : ` (${agent})`}: ${standing}.${task === "" ? "" : ` Task: ${JSON.stringify(taskBeginning(task))}`}`);
 	}
 	for (const each of Object.values(commands.running)) {
 		if (each.conversationId !== id) continue;
