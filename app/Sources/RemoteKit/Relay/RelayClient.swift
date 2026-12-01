@@ -488,7 +488,8 @@ public actor RelayClient {
 	/// challenge, and leaves its Mac the notice it believes (`RelayLeft`): the device key's signature over the leave text
 	/// for this pairing, this device, `identityKey` (the Mac's, as the phone keeps it from pairing) and the time now. The
 	/// relay closes the socket, and the client stops with `left`. Throws `lost` if no answer came within
-	/// `RelayOptions.answerWithin`. The phone's Unpair does not wait on it: its keys are deleted either way (3.6).
+	/// `RelayOptions.answerWithin`. The phone's Unpair waits on it for up to ten seconds (`Routes.leaveWithin`, the relay
+	/// to be ready and its answer together), then deletes its keys whether an answer came or not (3.6).
 	public func leave(mac identityKey: P256.Signing.PublicKey) async throws {
 		guard case let .device(pairing, device) = role else { throw RelayClientError.wrongEnd }
 		guard !finished else { throw RelayClientError.stopped }

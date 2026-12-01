@@ -3,21 +3,25 @@
 //
 // - that main.ts decides nothing of it itself: it imports nothing of answers.ts, never names the check's parts, and no
 //   other file can mark a connection as the test copy's;
+// - that main.ts reaches its table of requests only to fill it and hand it to `serveHandlers` (#1117), read from its
+//   text, with what that reading does not see said where it is done;
 // - without an engine: no request is handed to a handler before the table was checked, a table with a request in no
 //   list is never served, a device's session is never the app's, and the test copy's key, as a copy laid out as
-//   scripts/test-copy lays one out has it;
+//   scripts/test-copy lays one out has it, one an engine;
 // - with a real engine that knows no app, so that no connection is the app's: every request of answers.ts's two lists
 //   of the person's (`PERSON_REQUESTS`), sent with parameters that make it the person's, is refused with `personOnly`'s
 //   words before any handler runs. The sweep reads the lists themselves, so a request added to them later is swept
-//   too, and any way main.ts found to hand one to its handler without mayanswer.ts's check fails here. That every
-//   request the engine registers is in exactly one class, so that none can be left out, is checked as the engine
-//   starts (`serveHandlers`), and the last part shows an engine with one left out does not listen.
+//   too. It sends each request with one set of parameters, so it catches a way to its handler round mayanswer.ts's
+//   check that is taken for those; one taken only on a parameter of its own passes it, and is the reading's to catch.
+//   That every request the engine registers is in exactly one class, so that none can be left out, is checked as the
+//   engine starts (`serveHandlers`), and the last part shows an engine with one left out does not listen.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { stripTypeScriptTypes } from "node:module";
+import { join, relative, resolve } from "node:path";
 import { ONLY_FROM_THE_HELPER, PERSON_REQUESTS, personOnly } from "../src/answers.ts";
 import type { Client } from "../src/clients.ts";
 import { EngineClient, stop } from "./patience.ts";
@@ -27,7 +31,7 @@ process.env.PI2_LOGIN_SHELL ??= "off";
 // without the app has none, so that no connection is the app's.
 delete process.env.PI2_APP_BUNDLE;
 delete process.env.PI2_TEST_COPY;
-const { mayAnswer, NOT_SERVED, openDeviceSessions, serveHandlers, takeRequest, testCopyAnswerer } = await import("../src/mayanswer.ts");
+const { mayAnswer, NOT_SERVED, openDeviceSessions, requestAs, serveHandlers, takeRequest, testCopyAnswerer } = await import("../src/mayanswer.ts");
 
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-mayanswer-")));
 const src = join(import.meta.dirname, "..", "src");
@@ -62,6 +66,336 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 	step("main.ts only calls mayanswer.ts: it imports nothing of answers.ts and names none of the check's parts");
 }
 
+// ---- main.ts reaches the table of requests only to fill it and hand it to serveHandlers (#1117)
+//
+// The sweep below catches a request of the person's that reaches its handler whatever its parameters. A route in
+// main.ts that hands one to its handler only now and then (on a parameter of its own, say) passes the sweep, so this
+// part reads main.ts, as the parser reads it, and holds it to never reading the table: the table it builds (`handlers`)
+// is named only to be declared, filled (`handlers[name] = …`, `Object.assign(handlers, …)`) and handed to
+// `serveHandlers`, all before that call; each part of it another file exports (`deviceRequests` and the like) is
+// imported once, under its own name, and named only where it goes into the table; a feature's handlers are read in the
+// one loop that adds them. It also refuses what would reach them out of its sight: an import of a part under another
+// name, or of all of its file (`import * as`), a dynamic `import()` of such a file or of a name worked out as it runs,
+// `require` and `createRequire`, `eval`, an `export` from main.ts, and the name of the table or a part as a string;
+// and in every other file of src/ and scripts/, any mention of a part's name, or `export *` from its file, which a
+// re-export would need. What it cannot see: a handler's own function, or what it calls, reached some other way (an
+// open request's handler that calls `claim` itself, a file that exports a handler's function under another name), a
+// name worked out as it runs (`"hand" + "lers"`), and a module that changes what every module shares (`Object.assign`,
+// `Object.freeze`, a setter on `Object.prototype`). For those a reader of the change is still the guard.
+
+type Token = { kind: "name" | "punct" | "string" | "template" | "regex" | "number"; text: string; line: number; opener?: number };
+
+const BEFORE_A_REGEX = new Set(["return", "typeof", "case", "do", "else", "in", "instanceof", "new", "delete", "void", "throw", "yield", "await"]);
+const PUNCTUATORS = [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>"];
+
+/**
+ * The tokens of a TypeScript file once its types are stripped, as Node runs it, comments left out. What it could misread
+ * it refuses rather than guess: a backslash outside a string, template or regular expression (a name spelt with an
+ * escape), and a `/` after `}` or `of`, where a division cannot be told from a regular expression without a parse.
+ */
+function tokenize(typescript: string, file: string): Token[] {
+	const source = stripTypeScriptTypes(typescript, { mode: "strip" });
+	const out: Token[] = [];
+	const open: number[] = [];
+	let i = source.startsWith("#!") ? source.indexOf("\n") : 0;
+	const line = () => source.slice(0, i).split("\n").length;
+	const fail = (why: string): never => assert.fail(`${file}:${line()}: ${why}`);
+	const push = (kind: Token["kind"], text: string) => out.push({ kind, text, line: line() });
+	const quoted = (end: string) => {
+		const start = ++i;
+		while (source[i] !== end) {
+			if (i >= source.length || source[i] === "\n") fail("a string that does not end on its line");
+			i += source[i] === "\\" ? 2 : 1;
+		}
+		return source.slice(start, i++);
+	};
+	// From just after a backtick, or the `}` that ends an expression in a template, to its end or its next `${`.
+	const template = () => {
+		const start = i;
+		for (;;) {
+			if (i >= source.length) fail("a template that does not end");
+			if (source[i] === "\\") i += 2;
+			else if (source[i] === "`") {
+				push("template", source.slice(start, i++));
+				return;
+			} else if (source.startsWith("${", i)) {
+				push("template", source.slice(start, i));
+				i += 2;
+				push("punct", "${");
+				open.push(out.length - 1);
+				return;
+			} else i++;
+		}
+	};
+	const regexMayStart = (): boolean => {
+		const last = out.at(-1);
+		if (last === undefined) return true;
+		if (last.kind === "name") {
+			if (out.at(-2)?.text === "." || out.at(-2)?.text === "?.") return false;
+			if (last.text === "of") fail("a / after `of`: write it another way, so that this check can read it");
+			return BEFORE_A_REGEX.has(last.text);
+		}
+		if (last.kind !== "punct") return false;
+		if (last.text === "}") fail("a / after }: write it another way, so that this check can read it");
+		if (last.text === ")") return ["if", "while", "for", "with"].includes(out[last.opener! - 1]?.text ?? "");
+		return !["]", "++", "--"].includes(last.text);
+	};
+	while (i < source.length) {
+		const c = source[i]!;
+		if (/\s/.test(c)) i++;
+		else if (source.startsWith("//", i)) i = source.includes("\n", i) ? source.indexOf("\n", i) : source.length;
+		else if (source.startsWith("/*", i)) {
+			const end = source.indexOf("*/", i + 2);
+			if (end === -1) fail("a comment that does not end");
+			i = end + 2;
+		} else if (c === '"' || c === "'") push("string", quoted(c));
+		else if (c === "`") {
+			i++;
+			template();
+		} else if (c === "/" && regexMayStart()) {
+			const start = i++;
+			for (let inClass = false; inClass || source[i] !== "/"; i++) {
+				if (i >= source.length || source[i] === "\n") fail("a regular expression that does not end on its line");
+				if (source[i] === "\\") i++;
+				else if (source[i] === "[") inClass = true;
+				else if (source[i] === "]") inClass = false;
+			}
+			i++;
+			while (i < source.length && /[\p{ID_Continue}$]/u.test(source[i]!)) i++;
+			push("regex", source.slice(start, i));
+		} else if (/[\p{ID_Start}$_#]/u.test(c)) {
+			const start = i++;
+			while (i < source.length && /[\p{ID_Continue}$\u200c\u200d]/u.test(source[i]!)) i++;
+			push("name", source.slice(start, i));
+		} else if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(source[i + 1] ?? ""))) {
+			const start = i++;
+			while (i < source.length && /[\w.]/.test(source[i]!)) i++;
+			push("number", source.slice(start, i));
+		} else if (c === "\\") fail("a backslash outside a string: a name spelt with an escape, which this check does not read");
+		else if (c === "}" && out[open.at(-1) ?? -1]?.text === "${") {
+			push("punct", "}");
+			out.at(-1)!.opener = open.pop();
+			i++;
+			template();
+		} else {
+			const text = PUNCTUATORS.find((punctuator) => source.startsWith(punctuator, i)) ?? c;
+			i += text.length;
+			push("punct", text);
+			if ("([{".includes(text)) open.push(out.length - 1);
+			else if (")]}".includes(text)) out.at(-1)!.opener = open.pop();
+		}
+	}
+	return out;
+}
+
+/** A string's or a template's text as it is read, its escapes undone. */
+function unescaped(raw: string): string {
+	const single: Record<string, string> = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0", "\n": "" };
+	return raw.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])/g, (_, escape: string) => {
+		if (escape.startsWith("u{")) return String.fromCodePoint(Number.parseInt(escape.slice(2, -1), 16));
+		if (escape.length > 1) return String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+		return single[escape] ?? escape;
+	});
+}
+
+/** Every .ts file of src/ and scripts/, by its path from the engine's folder: what main.ts can import, and what it does. */
+function engineFiles(): Map<string, string> {
+	const engine = join(import.meta.dirname, "..");
+	const files = new Map<string, string>();
+	for (const folder of ["src", "scripts"]) {
+		for (const name of readdirSync(join(engine, folder), { recursive: true, encoding: "utf8" })) {
+			if (name.endsWith(".ts")) files.set(`${folder}/${name}`, readFileSync(join(engine, folder, name), "utf8"));
+		}
+	}
+	return files;
+}
+
+/**
+ * What in `files` (engineFiles's) reaches main.ts's table of requests other than to fill it and hand it to
+ * `serveHandlers`, each with where: none, as main.ts is meant to be.
+ */
+function reachesOfTheTable(files: Map<string, string>): string[] {
+	const found: string[] = [];
+	const main = tokenize(files.get("src/main.ts")!, "src/main.ts");
+	const at = (k: number) => main[k] ?? { kind: "punct", text: "", line: 0 };
+	const say = (k: number, what: string) => found.push(`src/main.ts:${at(k).line}: ${what}`);
+	const named = (k: number, name: string) => at(k).kind === "name" && at(k).text === name;
+	const isProperty = (k: number) => at(k - 1).text === "." || at(k - 1).text === "?.";
+	/** A reference to a binding: a name that is no property, and no key of an object literal. */
+	const references = (name: string) =>
+		main.flatMap((_token, k) => (named(k, name) && !isProperty(k) && !(at(k + 1).text === ":" && ["{", ","].includes(at(k - 1).text)) ? [k] : []));
+	/** Where a statement may start, just after token `k`. */
+	const startsAfter = (k: number) =>
+		k < 0 || [";", "{", "}"].includes(at(k).text) || named(k, "else") || (at(k).text === ")" && ["for", "if", "while"].includes(at(at(k).opener! - 1).text));
+	const closer = (k: number) => main.findIndex((candidate, j) => j > k && candidate.opener === k);
+	/** The file a module specifier names, by its path from the engine's folder, or the specifier as it is for a package. */
+	const moduleOf = (specifier: string) => (specifier.startsWith(".") ? relative(join(import.meta.dirname, ".."), resolve(join(import.meta.dirname, "..", "src"), specifier)) : specifier);
+
+	// The table: declared once, then only filled, and handed to serveHandlers, all before that call.
+	const serves = main.flatMap((_token, k) => (named(k, "serveHandlers") && at(k + 1).text === "(" ? [k] : []));
+	if (serves.length !== 1) say(serves[1] ?? 0, `serveHandlers is called ${serves.length} times, not once`);
+	const serve = serves[0] ?? main.length;
+	const declaration = references("handlers").find((k) => named(k - 1, "const") && at(k + 1).text === "=" && at(k + 2).text === "{");
+	const literalEnd = declaration === undefined ? -1 : closer(declaration + 2);
+	if (declaration === undefined) say(0, "no `const handlers = {` to hold the table");
+	const parts = new Map<string, number>();
+	for (const k of references("handlers")) {
+		let use: string | undefined;
+		if (k === declaration && !named(k - 2, "export")) use = "declared";
+		else if (k === serve + 5 && main.slice(serve, serve + 9).map((token) => token.text).join(" ") === "serveHandlers ( { log , handlers } ) ;" && startsAfter(serve - 1)) use = "served";
+		else if (named(k - 4, "Object") && at(k - 3).text === "." && named(k - 2, "assign") && at(k - 1).text === "(" && at(k + 1).text === "," && startsAfter(k - 5) && at(closer(k - 1) + 1).text === ";") {
+			use = "filled";
+			if (at(k + 2).kind === "name" && [")", "("].includes(at(k + 3).text)) parts.set(at(k + 2).text, k + 2);
+		} else if (at(k + 1).text === "[" && at(closer(k + 1) + 1).text === "=" && startsAfter(k - 1)) use = "filled";
+		if (use === undefined) say(k, "the table of requests is read, not only filled and handed to serveHandlers");
+		else if (k > serve && use !== "served") say(k, "the table of requests is named after serveHandlers");
+	}
+	// Parts spread into the literal, at its own level.
+	if (declaration !== undefined) {
+		let depth = 0;
+		for (let k = declaration + 3; k < literalEnd; k++) {
+			if (at(k).opener !== undefined) depth--;
+			else if (["(", "[", "{", "${"].includes(at(k).text)) depth++;
+			else if (depth === 0 && at(k).text === "..." && at(k + 1).kind === "name" && [",", "}"].includes(at(k + 2).text)) parts.set(at(k + 1).text, k + 1);
+		}
+	}
+
+	// main.ts's imports: each part once, under its own name, from a file this check reads; nothing of a part's file
+	// imported whole; no dynamic import of a part's file or of a name worked out as it runs; nothing exported.
+	/** Each binding a static import makes: the name its file exports (`*` for all of it, `default`), and its own. */
+	const bindings: { file: string; exported: string; local: string; k: number }[] = [];
+	const dynamicImports: { file: string; k: number }[] = [];
+	for (let k = 0; k < main.length; k++) {
+		if (!named(k, "import") || isProperty(k) || at(k + 1).text === ".") continue;
+		if (at(k + 1).text === "(") {
+			if (at(k + 2).kind !== "string" || at(k + 3).text !== ")") say(k, "a dynamic import of a name worked out as it runs");
+			else dynamicImports.push({ file: moduleOf(at(k + 2).text), k });
+			continue;
+		}
+		const from = main.findIndex((token, j) => j > k && token.kind === "string");
+		const file = moduleOf(at(from).text);
+		if (at(from).text.includes("\\")) say(from, "a module named with an escape");
+		if (file.startsWith("..") || (file.includes("/") && !/^(src\/|scripts\/|node:|@)/.test(file))) say(from, `an import from outside src/ and scripts/: ${file}`);
+		for (let j = k + 1; j < from; j++) {
+			if (at(j).text === "*") bindings.push({ file, exported: "*", local: at(j + 2).text, k: j + 2 });
+			else if (j === k + 1 && at(j).kind === "name") bindings.push({ file, exported: "default", local: at(j).text, k: j });
+			else if (at(j).kind === "name" && ["{", ","].includes(at(j - 1).text)) {
+				const renamed = named(j + 1, "as");
+				bindings.push({ file, exported: at(j).text, local: renamed ? at(j + 2).text : at(j).text, k: renamed ? j + 2 : j });
+			}
+		}
+		k = from;
+	}
+	const partFiles = new Set<string>();
+	for (const [part, filler] of parts) {
+		const own = bindings.filter((binding) => binding.local === part);
+		if (own.length !== 1 || own[0]!.exported !== part) {
+			say(filler, `${part} is no part of the table imported once, under its own name`);
+			continue;
+		}
+		partFiles.add(own[0]!.file);
+		for (const k of references(part)) if (k !== filler && k !== own[0]!.k) say(k, `${part}, a part of the table of requests, is named where it does not go into the table`);
+	}
+	for (const binding of bindings) {
+		if (parts.has(binding.exported) && binding.local !== binding.exported) say(binding.k, `${binding.exported} is imported under another name, ${binding.local}`);
+		if ((binding.exported === "*" || binding.exported === "default") && partFiles.has(binding.file)) say(binding.k, `all of ${binding.file}, which holds a part of the table, is imported`);
+	}
+	for (const { file, k } of dynamicImports) if (partFiles.has(file)) say(k, `a dynamic import of ${file}, which holds a part of the table`);
+	for (let k = 0; k < main.length; k++) {
+		const token = at(k);
+		if (token.kind === "name" && ["require", "createRequire", "getBuiltinModule"].includes(token.text)) say(k, `${token.text}: a module loaded out of this check's sight`);
+		if (named(k, "eval") && !isProperty(k)) say(k, "eval, which could read the table by a name in a string");
+		if (named(k, "export") && !isProperty(k)) say(k, "main.ts exports something, which another file could import");
+		if ((token.kind === "string" || token.kind === "template") && (unescaped(token.text) === "handlers" || parts.has(unescaped(token.text)))) say(k, `"${unescaped(token.text)}" as a string, which names the table or a part of it`);
+	}
+	// A feature's handlers: read in the one loop that adds them, before serveHandlers.
+	const featureReads = main.flatMap((_token, k) => (named(k, "handlers") && isProperty(k) ? [k] : []));
+	const loop = featureReads.length === 1 ? featureReads[0]! : -1;
+	const inTheLoop = loop !== -1 && loop < serve && main.slice(loop - 6, loop + 5).map((token) => token.text).join(" ").match(/^Object \. entries \( \S+ \. handlers \?\? \{ \} \)$/) !== null;
+	if (!inTheLoop) for (const k of featureReads) say(k, "a feature's handlers are read outside the one loop that adds them to the table");
+
+	// Every other file: no mention of a part's name, and no `export *` of a part's file, which a re-export would need.
+	const homes = new Map([...parts.keys()].map((part) => [part, bindings.find((binding) => binding.local === part)?.file]));
+	for (const [file, source] of files) {
+		if (file === "src/main.ts") continue;
+		if (![...homes.keys()].some((part) => source.includes(part)) && !/export\s*\*/.test(source)) continue;
+		const tokens = tokenize(source, file);
+		// What an `export { … }` lists: from its `{` to its `}`.
+		const exportLists = tokens.flatMap((token, k) => (token.text === "export" && tokens[k + 1]?.text === "{" ? [[k + 1, tokens.findIndex((later, j) => j > k && later.opener === k + 1)] as const] : []));
+		for (let k = 0; k < tokens.length; k++) {
+			const token = tokens[k]!;
+			if (token.text === "export" && tokens[k + 1]?.text === "*") {
+				const from = tokens.slice(k).find((later) => later.kind === "string");
+				const target = from === undefined ? "" : relative(join(import.meta.dirname, ".."), resolve(join(import.meta.dirname, "..", file, ".."), from.text));
+				if (partFiles.has(target)) found.push(`${file}:${token.line}: export * from ${target}, which holds a part of the table`);
+			}
+			const text = token.kind === "string" || token.kind === "template" ? unescaped(token.text) : token.kind === "name" ? token.text : "";
+			if (!homes.has(text)) continue;
+			if (file !== homes.get(text)) found.push(`${file}:${token.line}: names ${text}, a part of the table of requests, which only its own file and main.ts may`);
+			else if (tokens[k - 1]?.text === "default" || exportLists.some(([start, end]) => start < k && k < end)) found.push(`${file}:${token.line}: ${text} exported again`);
+			else if (tokens[k - 1]?.text === "=" && tokens[k - 3]?.text === "const" && tokens[k - 4]?.text === "export") found.push(`${file}:${token.line}: ${text} exported again under another name`);
+		}
+	}
+	return found;
+}
+
+{
+	const files = engineFiles();
+	assert.deepEqual(reachesOfTheTable(files), [], "main.ts reaches the table of requests only to fill it and hand it to serveHandlers");
+
+	// Each way round it, planted in a copy of the files, is found. The first is the security read's of #1100: a request
+	// handed to its handler only when it carries a parameter of its own, which the sweep below never sends.
+	const dispatch = "\t\t\ttakeRequest(client, { id: request.id, method: request.method, params: request.params });";
+	const served = "serveHandlers({ log, handlers });";
+	const devicesImport = 'import { deviceRequests, devicesClientGone, flushDeviceLog, wireDevices } from "./devices.ts";';
+	const planted = (what: Record<string, (source: string) => string>, added: Record<string, string> = {}) => {
+		const copy = new Map(files);
+		for (const [file, change] of Object.entries(what)) {
+			const changed = change(copy.get(file)!);
+			assert.notEqual(changed, copy.get(file), `the plant changed ${file}`);
+			copy.set(file, changed);
+		}
+		for (const [file, source] of Object.entries(added)) copy.set(file, source);
+		return reachesOfTheTable(copy).join("\n");
+	};
+	const inMain = (change: (source: string) => string, added?: Record<string, string>) => planted({ "src/main.ts": change }, added);
+	const beforeDispatch = (line: string) => inMain((source) => source.replace(dispatch, `\t\t\t${line}\n${dispatch}`));
+	const plants: [string, string, RegExp][] = [
+		["the table read on a parameter of its own", beforeDispatch("if ((request.params as any)?.via === 1) { void handlers[request.method]!(request.params!, client).then((result) => send(client, { id: request.id, result })); continue; }"), /:\d+: the table of requests is read, not only filled/],
+		["the table kept under another name before it is served", inMain((source) => source.replace(served, `const table = handlers;\n${served}`)), /the table of requests is read, not only filled/],
+		["the table handed to a function of another file", inMain((source) => source.replace(served, `wireDevices({ handlers } as never);\n${served}`)), /the table of requests is read, not only filled/],
+		["the table filled after it is served", inMain((source) => source.replace(served, `${served}\nhandlers["late"] = async () => ({});`)), /the table of requests is named after serveHandlers/],
+		["Object.assign's answer, which is the table", inMain((source) => source.replace("Object.assign(handlers, deviceRequests);", "const table = Object.assign(handlers, deviceRequests);")), /the table of requests is read/],
+		["a part of the table called directly", beforeDispatch('if ((request.params as any)?.via === 1) void deviceRequests["devices.revoke"]!(request.params!, client);'), /deviceRequests, a part of the table of requests, is named where it does not go into the table/],
+		["a part imported under another name", inMain((source) => source.replace(devicesImport, `${devicesImport}\nimport { deviceRequests as devicesTable } from "./devices.ts";`)), /deviceRequests is imported under another name, devicesTable/],
+		["all of a part's file imported", inMain((source) => source.replace(devicesImport, `${devicesImport}\nimport * as devicesFile from "./devices.ts";`)), /all of src\/devices\.ts, which holds a part of the table, is imported/],
+		["a part's file imported by default", inMain((source) => source.replace(devicesImport, `${devicesImport}\nimport devicesFile from "./devices.ts";`)), /all of src\/devices\.ts, which holds a part of the table, is imported/],
+		["a dynamic import of a part's file", beforeDispatch('void import("./devices.ts").then((devices) => devices.deviceRequests);'), /a dynamic import of src\/devices\.ts/],
+		["a dynamic import of a name worked out", beforeDispatch('void import(["./dev", "ices.ts"].join(""));'), /a dynamic import of a name worked out as it runs/],
+		["require", beforeDispatch('void createRequire(import.meta.url)("./devices.ts");'), /createRequire: a module loaded out of this check's sight/],
+		["eval", beforeDispatch('void eval("hand" + "lers");'), /eval, which could read the table/],
+		["the table's name as a string", beforeDispatch('void Reflect.get(host.features[0]!, "handlers");'), /"handlers" as a string/],
+		["a part's name as a string, escaped", beforeDispatch('void Reflect.get(globalThis, "device\\u0052equests");'), /"deviceRequests" as a string/],
+		["a feature's handlers read elsewhere", beforeDispatch("void host.features[0]?.handlers;"), /a feature's handlers are read outside the one loop/],
+		["the table exported", inMain((source) => `${source}\nexport { handlers };\n`), /main\.ts exports something/],
+		["an import from outside src/ and scripts/", inMain((source) => source.replace(devicesImport, `${devicesImport}\nimport { deviceRequests as fromTheTest } from "../test/devices.ts";`)), /an import from outside src\/ and scripts\/: test\/devices\.ts/],
+		[
+			"a re-export under another name, in another file",
+			inMain((source) => source.replace(devicesImport, `${devicesImport}\nimport { table } from "./relaytable.ts";`), { "src/relaytable.ts": 'export { deviceRequests as table } from "./devices.ts";\n' }),
+			/src\/relaytable\.ts:1: names deviceRequests, a part of the table of requests/,
+		],
+		["export * of a part's file", planted({}, { "src/relaytable.ts": 'export * from "./devices.ts";\n' }), /src\/relaytable\.ts:1: export \* from src\/devices\.ts/],
+		["a part exported again by its own file", planted({ "src/devices.ts": (source) => `${source}\nexport { deviceRequests as devicesTable };\n` }), /src\/devices\.ts:\d+: deviceRequests exported again/],
+		["a part exported again under another name by its own file", planted({ "src/devices.ts": (source) => `${source}\nexport const devicesTable = deviceRequests;\n` }), /src\/devices\.ts:\d+: deviceRequests exported again under another name/],
+		["a part another file of src/ names", planted({ "src/clients.ts": (source) => `${source}\nimport { deviceRequests } from "./devices.ts";\nexport const call = (method: string) => deviceRequests[method];\n` }), /src\/clients\.ts:\d+: names deviceRequests/],
+	];
+	for (const [what, said, expected] of plants) assert.match(said, expected, `${what} is found: ${said}`);
+	// What it cannot read it refuses, rather than guess: a name spelt with an escape, a / it cannot tell.
+	assert.throws(() => inMain((source) => source.replace(served, `const table = h\\u0061ndlers;\n${served}`)), /src\/main\.ts:\d+: a backslash outside a string/);
+	assert.throws(() => inMain((source) => source.replace(served, `const half = {} / 2;\n${served}`)), /src\/main\.ts:\d+: a \/ after \}/);
+	step(`main.ts names the table of requests and each part of it only to fill it and hand it to serveHandlers; ${plants.length} ways round that, planted, are each found`);
+}
+
 // ---- Without an engine
 
 {
@@ -70,6 +404,9 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 	takeRequest(client, { id: 2, method: "inbox.decide", params: { id: "x", decision: "once" } });
 	assert.deepEqual(sent, [{ id: 1, error: NOT_SERVED }, { id: 2, error: NOT_SERVED }]);
 	assert.throws(() => openDeviceSessions({ inbox: undefined as never, greet: () => {}, drop: () => {} }), /not checked/);
+	// The fixture's way to a request (#1117) meets the same refusals, and a device's session none of it.
+	await assert.rejects(requestAs(client, "inbox.decide", { id: "x", decision: "once" }), (error: Error) => error.message === NOT_SERVED);
+	await assert.rejects(requestAs(standIn({ id: "device-1", session: "session-1" }).client, "engine.info", {}), /A paired device's session makes no request/);
 	// A table holding a request in no list: refused, and so never served.
 	let handled = false;
 	assert.throws(() => serveHandlers({ log: () => {}, handlers: { "mayanswer.unplaced": async () => (handled = true) } }), /mayanswer\.unplaced belongs to 0 device lists/);
@@ -99,7 +436,10 @@ const DEVICE = { id: "device-1", session: "session-1" };
 	const copies = join(import.meta.dirname, "..", "..", "app", "build", "test-copies");
 	const copyFolder = join(copies, suffix);
 	const elsewhere = join(work, "copy-elsewhere");
-	process.on("exit", () => rmSync(copyFolder, { recursive: true, force: true }));
+	process.on("exit", () => {
+		rmSync(copyFolder, { recursive: true, force: true });
+		rmSync(`${copyFolder}-aside`, { recursive: true, force: true });
+	});
 	const layOut = (folder: string) => {
 		mkdirSync(join(folder, `pi² ${suffix}.app`, "Contents", "MacOS"), { recursive: true });
 		writeFileSync(join(folder, `pi² ${suffix}.app`, "Contents", "MacOS", "pi2"), "");
@@ -109,6 +449,16 @@ const DEVICE = { id: "device-1", session: "session-1" };
 	Object.assign(process.env, { HOME: userHome, PI2_HOME: data, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.${suffix}`, PI2_TEST_COPY: suffix });
 	try {
 		const said: unknown[][] = [];
+		// The copy's folder in the checkout a link to one elsewhere: no key is written through it, and none is made.
+		renameSync(copyFolder, `${copyFolder}-aside`);
+		layOut(elsewhere);
+		symlinkSync(elsewhere, copyFolder);
+		assert.equal(testCopyAnswerer((...parts) => said.push(parts)), undefined);
+		assert.match(String(said.at(-1)), /^test-copy cannot answer for the person in this copy:,.* is not a folder$/);
+		assert.ok(!existsSync(join(elsewhere, "answer-key")), "and wrote no key there");
+		rmSync(copyFolder);
+		renameSync(`${copyFolder}-aside`, copyFolder);
+
 		const answerer = testCopyAnswerer((...parts) => said.push(parts));
 		assert.ok(answerer !== undefined, `a test copy's engine has the answerer: ${JSON.stringify(said)}`);
 		const keyFile = join(copyFolder, "answer-key");
@@ -130,21 +480,21 @@ const DEVICE = { id: "device-1", session: "session-1" };
 		assert.deepEqual(await answerer({ key }, device), {});
 		assert.deepEqual(await mayAnswer(device), { allowed: false, why: "this is a paired device's session, which is never the app" }, "a device's session is never the app's, with the key too");
 
-		// The copy's folder in the checkout a link to one elsewhere: no key is written through it.
-		rmSync(copyFolder, { recursive: true, force: true });
-		layOut(elsewhere);
-		symlinkSync(elsewhere, copyFolder);
-		assert.equal(testCopyAnswerer((...parts) => said.push(parts)), undefined);
-		assert.match(String(said.at(-1)), /^test-copy cannot answer for the person in this copy:,.* is not a folder$/);
-		assert.ok(!existsSync(join(elsewhere, "answer-key")), "and wrote no key there");
+		// One key an engine (#1117): a second call throws, and the first key, the one in the file, still answers.
+		assert.throws(() => testCopyAnswerer((...parts) => said.push(parts)), /^Error: This engine's test copy key is made already$/);
+		assert.equal(readFileSync(keyFile, "utf8").trim(), key, "the key file is the first key's");
+		const another = standIn().client;
+		assert.deepEqual(await answerer({ key }, another), {});
+		assert.equal((await mayAnswer(another)).allowed, true, "and the first key still answers");
 	} finally {
 		for (const [name, value] of Object.entries(before)) {
 			if (value === undefined) delete process.env[name];
 			else process.env[name] = value;
 		}
 		rmSync(copyFolder, { recursive: true, force: true });
+		rmSync(`${copyFolder}-aside`, { recursive: true, force: true });
 	}
-	step("a test copy's key: written for the person alone, a wrong one refused, the right one making that connection alone the person's, never a device's, and never through a link");
+	step("a test copy's key: never through a link, written for the person alone, a wrong one refused, the right one making that connection alone the person's, never a device's, and one key an engine");
 }
 
 // ---- A real engine that knows no app: every request of the person's is refused, from its handler's door

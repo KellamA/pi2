@@ -206,6 +206,9 @@ jobs:
           cache: npm
           cache-dependency-path: engine/package-lock.json
       - run: npm ci
+      # Every engine test CODEOWNERS gives the owner is on the list the tests are run from (#1117): run by name, so that
+      # the list, which is no owner's path, cannot take this check out with the test it would leave out.
+      - run: node test/protectedtests.ts
       - run: npm run test:linux
 
   transcript:

@@ -324,6 +324,42 @@ struct AppStartTests {
         #expect(try phone.keyring.keys.deviceKey() == nil && (try phone.link.pairingStore.load()) == nil)
     }
 
+    @Test func aLockAndFaceIDWhileUnpairingWaitsForTheMacEndThePairingOnce() async throws {
+        // #1117: the person locks pi² and opens it again while unpairing waits for the Mac, and the Mac revokes the phone
+        // at the attach the new session makes. That session's watch must not end the pairing as well: one ending, one
+        // wipe of the store, and what the Outbox had not sent still shown.
+        let relay = LyingRelay(.readyThenLeave)
+        let phone = try await Self.livePhone(relay: relay)
+        defer { phone.stop() }
+        let item = try phone.link.outbox.add("submit", ["id": 9, "text": "Not yet sent"])
+        phone.mac.rules.withLock { $0.forgetSelf = .silent }
+        let before = phone.link.steps.count
+        var endings: [PhoneLink.Ending] = []
+        phone.link.onEnded = { endings.append($0) }
+
+        let unpairing = Task { await phone.link.unpairThisIPhone() }
+        #expect(await Wait.until { phone.mac.state.withLock { $0.requests.contains("devices.forgetSelf") } }, "the Mac was asked")
+        phone.mac.rules.withLock { $0.revokeWithLine = true }
+        // Locked and opened again with nothing run between, and the new session started here, before what the lock
+        // queued: the client is on the new session's transport before the locked one's close could fail the request, so
+        // the wait for the Mac ends on its revocation, as in the security read of #1097, not on a failed request.
+        phone.keyring.session.end(.lockButton)
+        await phone.keyring.session.open()
+        await phone.link.sessionOpened()
+        await unpairing.value
+        await Self.settle()
+        try await Task.sleep(for: .seconds(1))
+
+        let steps = Array(phone.link.steps.dropFirst(before))
+        #expect(steps.contains(.connectionStarted), "the session opened during the wait started the connection: \(steps)")
+        #expect(relay.leaves.withLock { $0.isEmpty }, "the Mac's revocation came in the wait: no leave signed with the keys it deleted")
+        #expect(endings == [.unpaired], "ended once: \(endings)")
+        #expect(steps.filter { if case .wiped = $0 { true } else { false } } == [.wiped(.unpaired)], "the store wiped once: \(steps)")
+        #expect(phone.link.unsent.map(\.id) == [item.id], "what the Outbox had not sent, still shown")
+        #expect(!phone.link.paired && phone.link.connection == nil && phone.session.connection == .notPaired)
+        #expect(try phone.keyring.keys.deviceKey() == nil && (try phone.link.pairingStore.load()) == nil)
+    }
+
     /// A paired phone on the first screen of a launch that has not opened its pairing, as when the record did not read at
     /// launch (before the first unlock) and reads at the scan: a link with no connection, its relay `relay`.
     private static func firstScreenLink(_ phone: Phone, relay: any RelayConnector) throws -> PhoneLink {
