@@ -8,11 +8,17 @@
      UIBackgroundModes: remote-notification, the Mac's background push that takes a notification away once its card is
      answered (docs/iphone.md section 7, PushRemoval); it needs no entitlement of its own, and now arrives because #682
      gives the App ID its Push Notifications capability (pi2.entitlements).
-     ITSAppUsesNonExemptEncryption: the answer App Store Connect and TestFlight would otherwise ask for every build
-     (9.1, 9.5 item 6). pi²'s channel is its own composition of CryptoKit's standard algorithms (Noise, HPKE, ECDSA over
-     P-256), so it is declared as using encryption that is not exempt; with this key set, no build asks. The owner's
-     export-compliance answers in App Store Connect, and the yearly self-classification report they may owe, are theirs
-     (docs/releasing.md, "The iPhone app and TestFlight").
+     ITSAppUsesNonExemptEncryption: false. Every cryptographic operation the app relies on is done by the operating
+     system's own code: CryptoKit's for the algorithms, the Secure Enclave's for the device and Face ID keys, App
+     Attest's for attestation, and the system's networking for the relay connection's TLS. This repository's code only
+     puts those calls together (the Noise handshake, signed statements, items sealed with HPKE for one reader, and a
+     few labelled hashes and HMACs); it implements no cipher, hash, curve, signature or MAC itself, and it links no
+     other cryptography library. The full list is in docs/releasing.md, "Encryption is your answer to give". App
+     Store Connect asks for encryption documentation only for proprietary algorithms, or for standard ones used
+     instead of or in addition to the encryption within Apple's operating system, so neither applies and the answer is
+     no (9.5 item 6). A build that says true and names no ITSEncryptionExportComplianceCode is refused at the upload,
+     which is what the third TestFlight upload met (#1106). The declaration is the owner's to make, and a yearly
+     self-classification report to the US government may still be due for exempt encryption, as Apple's page says.
      PI2KeychainAccessGroup: the app's group for the Keychain items the notification service extension reads, as only a
      signed build knows it (docs/iphone.md 3.2; `KeychainGroup`).
      PI2KeychainOwnGroup: the app's own Keychain group, its application identifier, which the extension cannot read and
@@ -20,7 +26,7 @@
      lists, which scripts/iphone-release checks. -->
 <dict>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<true/>
+	<false/>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_pi2._tcp</string>

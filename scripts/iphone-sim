@@ -42,8 +42,10 @@ pi2-681); every command but create works only on a simulator this checkout's cre
                          iphone/build/DerivedData without one; never under ~/Library).
   build <name>           Build the app for it, unsigned, at nice 15. --release for a Release build.
   test <name>            Run the app's unit tests on it, unsigned, at nice 15. A simulator that is shut down is
-                         booted first, and waited on until its SpringBoard has run 15 seconds, and stays booted
-                         after the run. --repeat N runs each test N times
+                         booted first (five minutes at most), and waited on until its SpringBoard has run 20
+                         seconds (two minutes at most). It stays booted after the run, holding some GB of
+                         memory, until shutdown or delete, which shuts it down: delete it once you are done.
+                         --repeat N runs each test N times
                          (up to 1000) in one build, and ends with one line: how many iterations passed and
                          failed, and each test that failed, with how often. --until-failure stops each test at
                          its first failure. The whole output stays in <derived data>/Logs/iphone-sim-test-repeat.log.
@@ -167,9 +169,28 @@ resolve() {
 	state=$(jq -r --arg u "$udid" '[.devices[][] | select(.udid == $u)] | first | .state' <<<"$json")
 }
 
+# Seconds on the clock: what every wait here is bounded by, never a count of its turns (#1128).
+clock() { date +%s; }
+
+# How long a boot may take, on the clock: a new simulator's first boot takes a minute or two on a busy Mac. Past it
+# the boot is given up, rather than wait for ever on a simulator that never says it is booted.
+boot_seconds=300
 boot() {
 	[[ $state == Booted ]] && return
-	xcrun simctl bootstatus "$udid" -b >/dev/null || die "could not boot $udid"
+	xcrun simctl bootstatus "$udid" -b >/dev/null &
+	local booting=$! deadline=$(($(clock) + boot_seconds))
+	while kill -0 "$booting" 2>/dev/null; do
+		if (($(clock) >= deadline)); then
+			# xcrun runs simctl as its child: both are stopped, by their pids, never by a name.
+			pkill -P "$booting" 2>/dev/null
+			kill "$booting" 2>/dev/null
+			wait "$booting" 2>/dev/null
+			die "$udid did not finish booting within ${boot_seconds}s: scripts/iphone-sim shutdown $name, then try again"
+		fi
+		# A fifth of a second: the run goes on at most that long after the boot.
+		sleep 0.2
+	done
+	wait "$booting" || die "could not boot $udid"
 	state=Booted
 }
 
@@ -182,23 +203,32 @@ springboard() {
 # a few seconds into the boot, when the iOS 27.2 simulator's SpringBoard sometimes crashes (an assertion as it takes the
 # wallpaper's snapshot). The host then runs in the background, with no window scene for the whole run, and a test that
 # draws cannot pass. So the simulator is booted here, and the run waits until one SpringBoard process has lasted
-# $settle_seconds, which a crash and its restart start again, two minutes at most. Booted here, it is also left booted
-# when xcodebuild ends, which shuts down a simulator it booted itself: the next run needs no boot at all.
-settle_seconds=15
+# $settle_seconds on the clock, which a crash and its restart start again, two minutes on the clock at most, however
+# slow each look at SpringBoard is (#1128). Booted here, it is also left booted when xcodebuild ends, which shuts down a
+# simulator it booted itself: the next run needs no boot at all.
+#
+# 20 seconds: the crashes seen came 8.0 to 18.5 seconds after their SpringBoard started (#1124's read), and the count
+# starts only once the boot is over, after SpringBoard started, so a SpringBoard that lasts it is past every one seen.
+# 15 was under the latest; 25 would buy margin against a crash later than any seen, at five more seconds of CI's
+# iPhone job on every run, which is near its limit; a later crash still starts the count again.
+settle_seconds=20
+settle_limit=120
 boot_and_settle() {
 	[[ $state == Booted ]] && return
 	boot
-	local last= pid lasted=0 waited=0
-	while ((lasted < settle_seconds)); do
-		if ((waited >= 120)); then
+	local last= pid since= now start
+	start=$(clock)
+	while :; do
+		pid=$(springboard)
+		now=$(clock)
+		if [[ -z $pid || $pid != "$last" ]]; then since=$now; fi
+		last=$pid
+		[[ -n $pid ]] && ((now - since >= settle_seconds)) && return
+		if ((now - start >= settle_limit)); then
 			echo "iphone-sim: SpringBoard did not last ${settle_seconds}s in the simulator within two minutes of its boot; testing anyway" >&2
 			return
 		fi
-		pid=$(springboard)
-		if [[ -n $pid && $pid == "$last" ]]; then lasted=$((lasted + 1)); else lasted=0; fi
-		last=$pid
 		sleep 1
-		waited=$((waited + 1))
 	done
 }
 

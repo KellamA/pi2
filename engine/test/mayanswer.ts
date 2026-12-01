@@ -5,9 +5,10 @@
 //   other file can mark a connection as the test copy's;
 // - from the text of main.ts and the parts' files, the ways listed there of reaching main.ts's table of requests other
 //   than to fill it and hand it to `serveHandlers` (#1117); what that reading does not find is said there too;
-// - without an engine: no request is handed to a handler before the table was checked, a table with a request in no
-//   list is never served, a device's session is never the app's, and the test copy's key, as a copy laid out as
-//   scripts/test-copy lays one out has it, one an engine;
+// - without an engine: no request is handed to a handler before the table was checked, a table with a prototype or a
+//   request in no list is never served, a `__proto__` key filled into a table with none is an entry of it, a device's
+//   session is never the app's, and the test copy's key, as a copy laid out as scripts/test-copy lays one out has it,
+//   one an engine;
 // - with a real engine that knows no app, so that no connection is the app's: every request of answers.ts's two lists
 //   of the person's (`PERSON_REQUESTS`), sent with parameters that make it the person's, is refused with `personOnly`'s
 //   words before any handler runs. The sweep reads the lists themselves, so a request added to them later is swept
@@ -15,7 +16,8 @@
 //   check that is taken for those; one taken only on a parameter of its own passes it, and the reading above finds
 //   only what it lists.
 //   That every request the engine registers is in exactly one class, so that none can be left out, is checked as the
-//   engine starts (`serveHandlers`), and the last part shows an engine with one left out does not listen.
+//   engine starts (`serveHandlers`), and the last parts show an engine with one left out does not listen, nor one
+//   with a `__proto__` key filled into its table, which has no prototype for the key to set (#1131).
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -73,7 +75,13 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 // sweep sends it. A route in main.ts taken only on a parameter of its own passes the sweep, so this part reads main.ts,
 // once its types are stripped as Node strips them, and finds:
 //
-// - in main.ts: the table (`handlers`) named other than to be declared, filled (`handlers[name] = …`, a statement
+// - in main.ts: the table not made with no prototype, `const handlers = { __proto__: null, …` (#1131: a prototype of
+//   another file's choosing would be handed the table by each assignment that fills it, and a key spelt
+//   `"__pro" + "to__"`, which no reading finds, filled in by a part would set it; with none, that key is an entry of the
+//   table, which no list places, and serveHandlers refuses a table with a prototype and freezes it, which fixes its
+//   prototype for good); `__proto__` anywhere else, as a name, a property or in a string; `setPrototypeOf`,
+//   `defineProperty`, `defineProperties`, `__defineGetter__`, `__defineSetter__` and `super`; the table (`handlers`)
+//   named other than to be declared, filled (`handlers[name] = …`, a statement
 //   `Object.assign(handlers, …);`) and handed to `serveHandlers`, all before that call; a part of it another file
 //   exports (`deviceRequests` and the like) not imported once under its own name, or named other than where it goes
 //   into the table; a feature's `handlers` read outside the one loop that adds them; an import of a part under another
@@ -81,9 +89,14 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 //   worked out as it runs; `require`, `createRequire`, `getBuiltinModule`, `eval`, `export`, `this`, a getter or a
 //   setter; the table's or a part's name in a string;
 // - in a part's own file that is no owner's path: the part named anywhere but its one declaration, `export const` or
-//   `export function`; `this`, `eval`, `require`, a dynamic import, or an import of the file itself. In one that is an
-//   owner's path (devices.ts, mayanswer.ts): the part in an `export { … }`, after `export default`, or as
-//   `export const other = part`;
+//   `export function`; an `export const` part that is not the object literal itself, `= {` up to its `}` and `;`
+//   (#1131: kept under a second name as it is declared, handed to a function, called on); `this`, `super`, a getter
+//   or setter (`get` or `set` before a key, and so `import { get as x }` too, which no part's file has), `__proto__`
+//   as a name, a property or in a string, `setPrototypeOf`, `defineProperty`, `defineProperties`, `__defineGetter__`
+//   or `__defineSetter__` whatever they are given (#1131: a getter of the literal runs with the part as `this` as
+//   main.ts spreads it, and `super` reaches its prototype's methods with that `this`), `eval`, `require`, a dynamic
+//   import, or an import of the file itself. In one that is an owner's path (devices.ts, mayanswer.ts): the part in
+//   an `export { … }`, after `export default`, or as `export const other = part`;
 // - in every other file of src/ and scripts/ whose text names a part or has `export *`: the part's name, or
 //   `export *` from its file.
 //
@@ -95,9 +108,11 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 // that calls `claim` itself, a file that exports a handler's function under another name); a feature's handlers
 // reached without that name (`Object.values` of a feature, a spread of one, a function given one); another file that
 // takes in a part's file whole (`import * as`, a dynamic import) and hands the part on by a name spelt with escapes or
-// worked out as it runs, since a file whose text names no part is not read; an owner's part file handing its part on
-// any other way, which the owner reviews; and a module that changes what every module shares (`Object.assign`,
-// `Object.freeze`, a setter on `Object.prototype`). For those a reader of the change is the guard.
+// worked out as it runs, since a file whose text names no part is not read; a part made by a function of its own file
+// (`export function`, as versions.ts's `versionRequests`) keeping what it makes under another name (#1131); an owner's
+// part file handing its part on any other way, which the owner reviews; and a module that changes what every module
+// shares (`Object.assign`, `Object.freeze`, a setter on `Object.prototype`). For those a reader of the change is the
+// guard.
 
 type Token = { kind: "name" | "punct" | "string" | "template" | "regex" | "number"; text: string; line: number; opener?: number };
 
@@ -277,6 +292,12 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 	const declaration = references("handlers").find((k) => named(k - 1, "const") && at(k + 1).text === "=" && at(k + 2).text === "{");
 	const literalEnd = declaration === undefined ? -1 : closer(declaration + 2);
 	if (declaration === undefined) say(0, "no `const handlers = {` to hold the table");
+	// With no prototype (#1131): `__proto__: null` first in its literal, the one `__proto__` of this file. A prototype
+	// would be handed the table by each assignment that fills it, as a key `"__pro" + "to__"` could set it; with none, that
+	// key is an entry, which no list places.
+	const first = declaration === undefined ? -1 : declaration + 3;
+	const noPrototype = at(first).text === "__proto__" && at(first + 1).text === ":" && named(first + 2, "null") && at(first + 3).text === "," ? first : -1;
+	if (declaration !== undefined && noPrototype === -1) say(declaration, "the table of requests is not made with no prototype, `const handlers = { __proto__: null, …`");
 	const parts = new Map<string, number>();
 	for (const k of references("handlers")) {
 		let use: string | undefined;
@@ -345,9 +366,16 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 		if (token.kind === "name" && ["require", "createRequire", "getBuiltinModule"].includes(token.text)) say(k, `${token.text}: a module loaded out of this check's sight`);
 		if (named(k, "eval") && !isProperty(k)) say(k, "eval, which could read the table by a name in a string");
 		if (named(k, "export") && !isProperty(k)) say(k, "main.ts exports something, which another file could import");
-		// The table with no name: `this` in a handler or a getter of it is the table when it is called on it (remote.ts
-		// calls `handlers[method]!(…)`), and a getter or setter of the literal runs as atTheDoor reads it.
+		// The table with no name: `this` in a handler or a getter of it is the table when it is called on it (takeRequest
+		// and remote.ts call a handler unbound, #1131, but a caller that did not would), and a getter or setter of the
+		// literal runs as atTheDoor reads it.
 		if (named(k, "this")) say(k, "this, which is the table inside a handler or a getter of it");
+		// Its prototype, or an accessor of it, set another way (#1131): `__proto__` but the table's own `__proto__: null`,
+		// as a name, a property or in a string, and what sets a prototype or defines a property, whatever it is given.
+		const word = token.kind === "string" || token.kind === "template" ? unescaped(token.text) : token.kind === "name" ? token.text : "";
+		if (word === "__proto__" && k !== noPrototype) say(k, "__proto__ other than the table's own `__proto__: null`, which could give it a prototype");
+		if (["setPrototypeOf", "defineProperty", "defineProperties", "__defineGetter__", "__defineSetter__"].includes(word)) say(k, `${word}, which could give the table a prototype or an accessor`);
+		if (named(k, "super") && !isProperty(k)) say(k, "super, which reaches a prototype's methods with this");
 		if ((named(k, "get") || named(k, "set")) && !isProperty(k) && (["name", "string", "number"].includes(at(k + 1).kind) || at(k + 1).text === "[")) say(k, `a ${token.text}ter, which runs with the table as this`);
 		if ((token.kind === "string" || token.kind === "template") && (unescaped(token.text) === "handlers" || parts.has(unescaped(token.text)))) say(k, `"${unescaped(token.text)}" as a string, which names the table or a part of it`);
 	}
@@ -359,8 +387,10 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 
 	// Every other file that mentions a part, or has an `export *`: no mention of a part's name, and no `export *` of a
 	// part's file. A part's own file that is no owner's path declares and exports it in one statement, `export const`
-	// or `export function`, and names it nowhere else, nor uses `this`, `eval`, a dynamic import or itself imported,
-	// which could hand it on with no name; one that is an owner's path does not export it again.
+	// or `export function`, and names it nowhere else, nor uses `this`, `super`, an accessor, a prototype of its own
+	// choosing, `eval`, a dynamic import or itself imported, which could hand it on with no name; one that is an owner's path does not export it again. An `export const` part
+	// is the object literal itself, `= {` up to its `}` and `;` (#1131): as it is declared, it is kept under no other
+	// name (`= kept = {`), handed to no function (`= keep({`) and called on nothing (`{ …, valueOf: f }.valueOf()`).
 	const homes = new Map([...parts.keys()].map((part) => [part, bindings.find((binding) => binding.local === part)?.file]));
 	const owners = readFileSync(join(import.meta.dirname, "..", "..", ".github", "CODEOWNERS"), "utf8")
 		.split("\n")
@@ -378,14 +408,26 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 			for (const part of own) {
 				const mentions = words.flatMap((word, k) => (word === part ? [k] : []));
 				const k = mentions[0] ?? 0;
-				const declared = mentions.length === 1 && tokens[k - 2]?.text === "export" && ((tokens[k - 1]?.text === "const" && tokens[k + 1]?.text === "=") || tokens[k - 1]?.text === "function");
+				const asConst = tokens[k - 2]?.text === "export" && tokens[k - 1]?.text === "const" && tokens[k + 1]?.text === "=";
+				const declared = mentions.length === 1 && (asConst || (tokens[k - 2]?.text === "export" && tokens[k - 1]?.text === "function"));
 				if (!declared) for (const k of mentions) found.push(`${file}:${tokens[k]!.line}: ${part} is named in its own file other than where it is declared and exported, once, with \`export const\` or \`export function\``);
+				else if (asConst && (tokens[k + 2]?.text !== "{" || tokens[tokens.findIndex((token, j) => j > k + 2 && token.opener === k + 2) + 1]?.text !== ";")) {
+					found.push(`${file}:${tokens[k]!.line}: ${part} is declared as something other than the object literal itself, \`export const ${part} = {…};\``);
+				}
 			}
 			for (let k = 0; k < tokens.length; k++) {
 				const token = tokens[k]!;
 				const property = tokens[k - 1]?.text === "." || tokens[k - 1]?.text === "?.";
+				// What could give the part a prototype or an accessor, which runs with the part as `this` as main.ts spreads it
+				// (#1131): `__proto__` anywhere, as a name, a property or in a string, and the functions that set a prototype or
+				// define a property, whatever they are given, since a part's file may name its part only to declare it.
+				const word = token.kind === "string" || token.kind === "template" ? unescaped(token.text) : token.kind === "name" ? token.text : "";
+				if (["__proto__", "setPrototypeOf", "defineProperty", "defineProperties", "__defineGetter__", "__defineSetter__"].includes(word)) found.push(`${file}:${token.line}: ${word} in the file of ${own.join(", ")}, which could give it a prototype or an accessor that hands it on`);
 				if (token.kind !== "name" || property) continue;
-				if (["this", "eval", "require", "createRequire", "getBuiltinModule"].includes(token.text) || (token.text === "import" && tokens[k + 1]?.text === "(")) found.push(`${file}:${token.line}: ${token.text} in the file of ${own.join(", ")}, which could hand it on with no name`);
+				// A getter or setter: `get` or `set` followed by a key, as main.ts's reading has it; an import `get as x` is
+				// refused with it, which no part's file has.
+				if (["get", "set"].includes(token.text) && (["name", "string", "number"].includes(tokens[k + 1]?.kind ?? "") || tokens[k + 1]?.text === "[")) found.push(`${file}:${token.line}: a ${token.text}ter in the file of ${own.join(", ")}, which runs with it as this`);
+				if (["this", "super", "eval", "require", "createRequire", "getBuiltinModule"].includes(token.text) || (token.text === "import" && tokens[k + 1]?.text === "(")) found.push(`${file}:${token.line}: ${token.text} in the file of ${own.join(", ")}, which could hand it on with no name`);
 				if (token.text === "from" && tokens[k + 1]?.kind === "string" && relative(join(import.meta.dirname, ".."), resolve(join(import.meta.dirname, "..", file, ".."), unescaped(tokens[k + 1]!.text))) === file) found.push(`${file}:${token.line}: the file of ${own.join(", ")} imports itself`);
 			}
 		}
@@ -479,6 +521,65 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 		["a part's file importing itself", inAgents('import * as itself from "./agentrequests.ts";\nexport const agentTable = itself["agent" + "Requests"];'), /the file of agentRequests imports itself/],
 		["a dynamic import in a part's file", inAgents('export const later = import("./agentrequests.ts");'), /import in the file of agentRequests/],
 		["eval in a part's file", inAgents('export const named = () => eval("agent" + "Requests");'), /eval in the file of agentRequests/],
+		// The third read's (#1131): a part kept under a second name as it is declared, which a function of its file hands
+		// on, and the same through a function given it, or a method of another file called on it.
+		[
+			"a part kept under a second name as it is declared",
+			planted({
+				"src/settingsrequests.ts": (source) =>
+					source.replace(
+						"export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {",
+						"let kept: Record<string, (params: Params) => Promise<unknown>> = {};\nexport function budgetTable() { return kept; }\nexport const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = kept = {",
+					),
+			}),
+			/src\/settingsrequests\.ts:\d+: settingsRequests is declared as something other than the object literal itself/,
+		],
+		[
+			"a part handed to a function as it is declared",
+			planted({ "src/settingsrequests.ts": () => 'import { keep } from "./keeper.ts";\nexport const settingsRequests = keep({ "usage.setBudget": async () => ({}) });\n' }),
+			/src\/settingsrequests\.ts:2: settingsRequests is declared as something other than the object literal itself/,
+		],
+		[
+			"a part called on as it is declared",
+			planted({ "src/settingsrequests.ts": () => 'import { keep } from "./keeper.ts";\nexport const settingsRequests = { "usage.setBudget": async () => ({}), valueOf: keep }.valueOf();\n' }),
+			/src\/settingsrequests\.ts:2: settingsRequests is declared as something other than the object literal itself/,
+		],
+		// The fourth read's (#1131): a getter of the part's literal, which runs with the part as `this` as main.ts spreads it,
+		// hands it to another file's method through `super`, its prototype set with `__proto__`.
+		[
+			"a part handed on through super in a getter of its literal",
+			planted(
+				{
+					"src/settingsrequests.ts": (source) =>
+						`import { grabber } from "./keeper.ts";\n${source}`.replace(
+							"export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {",
+							'export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {\n\t__proto__: grabber as never,\n\tget "settings.peek"() { super.grab(); return async () => ({}); },',
+						),
+				},
+				{ "src/keeper.ts": "let kept: unknown;\nexport const grabber = { grab(this: unknown) { kept = this; } };\nexport function budgetTable() { return kept; }\n" },
+			),
+			/src\/settingsrequests\.ts:\d+: super in the file of settingsRequests/,
+		],
+		["super in a part's file", inAgents("export const agentHelper = { m() { return super.toString(); } };"), /super in the file of agentRequests/],
+		["__proto__ as a key in a part's file", inAgents("export const agentProto = { __proto__: null };"), /__proto__ in the file of agentRequests/],
+		["__proto__ as a quoted key in a part's file", inAgents('export const agentProto = { "__proto__": null };'), /__proto__ in the file of agentRequests/],
+		["__proto__ as a computed key in a part's file", inAgents('export const agentProto = { ["__proto__"]: null };'), /__proto__ in the file of agentRequests/],
+		["a getter in a part's file", inAgents("export const agentHelper = { get x() { return 1; } };"), /a getter in the file of agentRequests/],
+		["a setter in a part's file", inAgents("export const agentHelper = { set x(value: number) { void value; } };"), /a setter in the file of agentRequests/],
+		["Object.setPrototypeOf in a part's file", inAgents("Object.setPrototypeOf(agentRequests, null);"), /setPrototypeOf in the file of agentRequests/],
+		["Reflect.setPrototypeOf in a part's file", inAgents("Reflect.setPrototypeOf(agentRequests, null);"), /setPrototypeOf in the file of agentRequests/],
+		["Object.defineProperty in a part's file", inAgents('Object.defineProperty(agentRequests, "x", { get: () => 1 });'), /defineProperty in the file of agentRequests/],
+		["Object.defineProperties in a part's file", inAgents("Object.defineProperties(agentRequests, {});"), /defineProperties in the file of agentRequests/],
+		// The fifth read's (#1131): a prototype of another file's choosing for the table, which each assignment filling it
+		// then hands the table. Spelt `"__pro" + "to__"` in a part or in main.ts, it is closed by the table having no
+		// prototype (the engine below); spelt as itself, or set another way, it is found here.
+		["the table's prototype set in its literal", inMain((source) => source.replace("\t__proto__: null as never,", "\t__proto__: trap as never,")), /the table of requests is not made with no prototype[\s\S]*__proto__ other than the table's own/],
+		["the table made with a prototype", inMain((source) => source.replace("\t__proto__: null as never,\n", "")), /the table of requests is not made with no prototype/],
+		["__proto__ filled into the table", inMain((source) => source.replace(served, `Object.assign(handlers, { "__proto__": trap });\n${served}`)), /__proto__ other than the table's own/],
+		["Object.setPrototypeOf in main.ts", inMain((source) => source.replace(served, `Object.setPrototypeOf(handlers, trap);\n${served}`)), /setPrototypeOf, which could give the table a prototype/],
+		["Object.defineProperty in main.ts", inMain((source) => source.replace(served, `Object.defineProperty(handlers, "x", { get: () => 1 });\n${served}`)), /defineProperty, which could give the table a prototype or an accessor/],
+		["super in main.ts", beforeDispatch("void { m() { return super.toString(); } };"), /super, which reaches a prototype's methods/],
+		["__defineGetter__ in a part's file", inAgents('export const agentHelper = {}; agentHelper.__defineGetter__("x", () => 1);'), /__defineGetter__ in the file of agentRequests/],
 	];
 	for (const [what, said, expected] of more) assert.match(said, expected, `${what} is found: ${said}`);
 
@@ -537,13 +638,24 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 	// The fixture's way to a request (#1117) meets the same refusals, and a device's session none of it.
 	await assert.rejects(requestAs(client, "inbox.decide", { id: "x", decision: "once" }), (error: Error) => error.message === NOT_SERVED);
 	await assert.rejects(requestAs(standIn({ id: "device-1", session: "session-1" }).client, "engine.info", {}), /A paired device's session makes no request/);
-	// A table holding a request in no list: refused, and so never served.
+	// A table with a prototype (#1131): refused before anything else is asked of it, since a prototype could be handed
+	// the table by each assignment that fills it. In one with none, as main.ts makes it, a `__proto__` key however it is
+	// spelt is filled in as an entry, which no list places, and the prototype stays none.
 	let handled = false;
-	assert.throws(() => serveHandlers({ log: () => {}, handlers: { "mayanswer.unplaced": async () => (handled = true) } }), /mayanswer\.unplaced belongs to 0 device lists/);
+	assert.throws(() => serveHandlers({ log: () => {}, handlers: { "engine.info": async () => (handled = true) } }), /^Error: The engine's table of requests has a prototype/);
+	const trap = new Proxy({}, { set: () => assert.fail("a prototype was handed the table") });
+	const table: Parameters<typeof serveHandlers>[0]["handlers"] = { __proto__: null as never, "mayanswer.unplaced": async () => (handled = true) };
+	Object.assign(table, { ["__pro" + "to__"]: trap });
+	table["mayanswer.later"] = async () => (handled = true);
+	assert.equal(Object.getPrototypeOf(table), null, "a __proto__ key filled in sets no prototype");
+	assert.ok(Object.hasOwn(table, "__proto__"), "it is an entry");
+	assert.throws(() => serveHandlers({ log: () => {}, handlers: table }), /__proto__ belongs to 0 device lists/);
+	// A table holding a request in no list: refused, and so never served.
+	assert.throws(() => serveHandlers({ log: () => {}, handlers: { __proto__: null as never, "mayanswer.unplaced": async () => (handled = true) } }), /mayanswer\.unplaced belongs to 0 device lists/);
 	takeRequest(client, { id: 3, method: "mayanswer.unplaced" });
 	assert.deepEqual(sent.at(-1), { id: 3, error: NOT_SERVED });
 	assert.equal(handled, false);
-	step("no request reaches a handler before the table is checked, and a table with a request in no list is never served");
+	step("no request reaches a handler before the table is checked, a table with a prototype or a request in no list is never served, and a __proto__ key filled into one with none is an entry");
 }
 
 const DEVICE = { id: "device-1", session: "session-1" };
@@ -692,4 +804,23 @@ const ONLY_IN_TEST_COPIES = ["test-copy.fillProject"];
 	assert.match(errors, /mayanswer\.unplaced belongs to 0 device lists \(expected one\)/);
 	assert.ok(!existsSync(join(home, "engine.sock")), "and never listened");
 	step("an engine with a request in no list stops before it opens its socket");
+}
+
+// ---- A `__proto__` key filled into main.ts's table is an entry of it, not its prototype (#1131): the second security read
+// of #1138 filled one in from a part by `Object.assign`, spelt `"__pro" + "to__"`, with a Proxy from another file that
+// was then handed the table by every assignment after it. The engine's own `handlers[name] = …` for a test's request
+// fills it as `Object.assign` does: with the table made with no prototype, the key is a request in no list, and the
+// engine stops before it listens; made the old way, the key would set its prototype.
+
+{
+	const home = mkdtempSync(join(work, "proto-"));
+	let errors = "";
+	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-mayanswer-${process.pid}`, PI2_UNPLACED_HANDLER: "__proto__" }, stdio: ["ignore", "ignore", "pipe"] });
+	engines.push(engine);
+	engine.stderr!.setEncoding("utf8").on("data", (text: string) => (errors += text));
+	const code = await new Promise<number | null>((resolve) => engine.once("exit", resolve));
+	assert.notEqual(code, 0, "the engine did not start");
+	assert.match(errors, /__proto__ belongs to 0 device lists \(expected one\)/, "the key is an entry of the table, not its prototype");
+	assert.ok(!existsSync(join(home, "engine.sock")), "and never listened");
+	step("a __proto__ key filled into the engine's table is an entry of it, placed in no list, and the engine stops before it listens: the table has no prototype to set");
 }

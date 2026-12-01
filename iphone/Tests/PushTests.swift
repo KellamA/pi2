@@ -121,6 +121,25 @@ struct CheckOpener: PushOpening {
     }
 }
 
+/// iOS's notification centre standing in (#1128): what is shown, by identifier with its `userInfo`, and how many wait.
+/// An unsigned test host can be sent no push, and sees no notification of its own to take away.
+@MainActor
+final class StandInCentre: NotificationCentre {
+    var shown: [(String, [AnyHashable: Any])] = []
+    var waiting = 0
+
+    func delivered() async -> [(String, [AnyHashable: Any])] { shown }
+
+    func removeDelivered(_ identifiers: [String]) {
+        shown.removeAll { identifiers.contains($0.0) }
+    }
+
+    func removeAll() {
+        shown = []
+        waiting = 0
+    }
+}
+
 /// An opener that gives what it is told, for what a push says once opened.
 struct GivenOpener: PushOpening {
     let kind: String
@@ -536,16 +555,18 @@ struct PushTests {
         let folder = FileManager.default.temporaryDirectory.appending(path: "push-inbox-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         let inbox = PushInbox(folder: folder)
-        #expect(try inbox.take().isEmpty)
+        let pairing = PushNoticePairing.of(Recorded.keys)
+        #expect(try inbox.take(pairing: pairing).isEmpty)
         for sealed in [Recorded.question, Recorded.approval, Recorded.approval] {
             guard case let .shown(notice) = deliver(sealed).outcome else { Issue.record("not shown"); return }
-            try inbox.keep(notice)
+            try inbox.keep(notice, pairing: pairing)
         }
         #expect(try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
-        let entries = try inbox.take()
+        let entries = try inbox.take(pairing: pairing)
         #expect(entries.map(\.need) == ["need-approval-1", "need-question-1"])
         #expect(entries.first?.title == "Forge needs approval" && entries.first?.subtitle == "Demo project" && entries.first?.whole == true)
-        #expect(try inbox.take().isEmpty)
+        #expect(entries.allSatisfy { $0.pairing == pairing })
+        #expect(try inbox.take(pairing: pairing).isEmpty)
         try inbox.wipe()
         #expect(!FileManager.default.fileExists(atPath: folder.path))
         // One app group for the app and its extensions; an unsigned build has none, and keeps nothing.
@@ -684,12 +705,17 @@ struct PushTests {
         #expect(PushNoticeKeychain.shared == nil)
     }
 
-    /// The pairing may end while the extension opens a push (#1122): the app deletes the keys, then the records, and
-    /// the extension read the keys before they went. It reads them again once the record is kept: gone, or another
-    /// pairing's, and the record is forgotten at once and the notice shown with no token, so no button of it answers.
-    @Test func aRecordKeptAsThePairingEndsIsForgotten() throws {
+    /// The pairing may end while the extension opens a push (#1122, #1128): the app deletes the keys, then the records,
+    /// the extension's file and the notifications, and the extension read the keys before they went. It reads them again
+    /// once the record and the file's notice are kept: gone, or another pairing's, and both are forgotten at once and
+    /// the placeholder is shown, not the ended pairing's words. Under its own pairing a notice is shown, its record and
+    /// its file's notice kept, and the notification names the pairing, which takes it away once that pairing ends.
+    @Test func aNoticeKeptAsThePairingEndsIsForgottenAndNotShown() throws {
         let records = PushNoticeMemory()
-        func shown(_ later: PushKeys?) throws -> [AnyHashable: Any] {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "push-inbox-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let inbox = PushInbox(folder: folder)
+        func delivered(_ later: PushKeys?) -> (content: UNNotificationContent, outcome: PushDelivery.Outcome) {
             var reads = 0
             let delivered = PushDelivery.deliver(
                 Recorded.payload(Recorded.approval), opener: CheckOpener(),
@@ -697,26 +723,106 @@ struct PushTests {
                     reads += 1
                     return reads == 1 ? Recorded.keys : later
                 },
-                records: records, now: now)
-            guard case .shown = delivered.outcome else {
-                Issue.record("not shown: \(delivered.outcome.logLine)")
-                return [:]
-            }
-            #expect(reads == 2, "the keys are read again once the record is kept")
-            return delivered.content.userInfo
+                records: records, inbox: inbox, now: now)
+            #expect(reads == 2, "the keys are read again once the record and the notice are kept")
+            return delivered
         }
-        // The keys gone as the record was kept: the notice is shown, with no token, and nothing is kept.
-        #expect(try shown(nil)[PushUserInfo.notice] == nil)
+        func kept() throws -> [String] {
+            FileManager.default.fileExists(atPath: folder.path) ? try FileManager.default.contentsOfDirectory(atPath: folder.path) : []
+        }
+        // The keys gone as the record was kept: the placeholder, and nothing is kept, in the records or the file.
+        let gone = delivered(nil)
+        #expect(gone.outcome == .placeholder(.pairingEnded))
+        #expect(gone.content.title == PushDelivery.placeholderTitle && gone.content.body == PushDelivery.placeholderBody)
+        #expect(gone.content.userInfo.isEmpty && gone.content.categoryIdentifier.isEmpty, "no token, no pairing, no buttons")
         #expect(records.count == 0)
+        #expect(try kept().isEmpty)
         // Another pairing's keys by then (the phone paired again at once): the same.
         let other = PushKeys(
             pairing: Recorded.pairing, device: "dev_AwMDAwMDAwMDAwMDAwMDAw", recordKey: Recorded.phoneRecordKey,
             macRecordKey: Recorded.macRecordKey.derRepresentation, macIdentityKey: Recorded.macIdentityKey.derRepresentation)
-        #expect(try shown(other)[PushUserInfo.notice] == nil)
+        #expect(delivered(other).outcome == .placeholder(.pairingEnded))
         #expect(records.count == 0)
-        // The same pairing's: kept, under it.
-        let token = try #require(try shown(Recorded.keys)[PushUserInfo.notice] as? String)
-        #expect(try records.read(token)?.pairing == PushNoticePairing.of(Recorded.keys))
+        #expect(try kept().isEmpty)
+        // The same pairing's: shown, kept under it, and named by it.
+        let shown = delivered(Recorded.keys)
+        guard case .shown = shown.outcome else {
+            Issue.record("not shown: \(shown.outcome.logLine)")
+            return
+        }
+        let pairing = PushNoticePairing.of(Recorded.keys)
+        #expect(shown.content.title == "Forge needs approval")
+        #expect(shown.content.userInfo[PushUserInfo.pairing] as? String == pairing)
+        let token = try #require(shown.content.userInfo[PushUserInfo.notice] as? String)
+        #expect(try records.read(token)?.pairing == pairing)
+        #expect(try kept().count == 1)
+        #expect(try inbox.take(pairing: pairing).map(\.need) == ["need-approval-1"])
+    }
+
+    /// The extension's file takes into the store only the notices of the pairing of now (#1128): one it kept as a
+    /// pairing ended, after the end's wipe, is never shown under the next; and as pi² comes to the foreground every
+    /// notice of another pairing, or of none (a build before this one), is removed unread.
+    @Test func theExtensionsFileGivesOnlyThePairingOfNow() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "push-inbox-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let inbox = PushInbox(folder: folder)
+        guard case let .shown(approval) = deliver(Recorded.approval).outcome,
+              case let .shown(question) = deliver(Recorded.question).outcome
+        else { Issue.record("not shown"); return }
+        let ended = PushNoticePairing.of(Recorded.keys)
+        let now = PushNoticePairing.of(pairing: Recorded.pairing, device: "dev_AwMDAwMDAwMDAwMDAwMDAw")
+        try inbox.keep(approval, pairing: ended)
+        try inbox.keep(question, pairing: now)
+        #expect(try inbox.take(pairing: now).map(\.need) == ["need-question-1"], "the ended pairing's is not taken")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty, "and is removed unshown")
+
+        // As pi² comes to the foreground: the ended pairing's goes, and one a build before this one kept, naming none.
+        try inbox.keep(approval, pairing: ended)
+        try inbox.keep(question, pairing: now)
+        let unnamed = #"{"item":"AAAAAAAAAAAAAAAAAAAAAA","at":0,"title":"t","body":"b","whole":true}"#
+        try Data(unnamed.utf8).write(to: folder.appending(path: "AAAAAAAAAAAAAAAAAAAAAA.json"))
+        try inbox.forgetOthers(than: now)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["\(question.id).json"])
+        // With no pairing now, every one goes.
+        try inbox.forgetOthers(than: nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+
+    /// What the end of a pairing and the next foreground take away of iOS's notifications (#1128): at the end, every
+    /// one shown or waiting; as pi² comes to the foreground, each one that names a pairing other than the one of now
+    /// (the extension's, handed iOS after the end), and none that names none (the placeholder, the app's own, the demo's).
+    @MainActor @Test func theEndOfAPairingAndTheNextForegroundTakeItsNotificationsAway() async throws {
+        let centre = StandInCentre()
+        let ended = PushNoticePairing.of(Recorded.keys)
+        let now = PushNoticePairing.of(pairing: Recorded.pairing, device: "dev_AwMDAwMDAwMDAwMDAwMDAw")
+        // The extension's own notice, as it names its pairing.
+        let old = deliver(Recorded.approval).content.userInfo
+        #expect(old[PushUserInfo.pairing] as? String == ended)
+        centre.shown = [
+            ("old", old),
+            ("new", [PushUserInfo.need: "n-1", PushUserInfo.pairing: now]),
+            ("placeholder", [:]),
+            ("demo.question.n1", [PushUserInfo.need: "n1"]),
+            ("odd", [PushUserInfo.pairing: 7]),
+        ]
+        await PushRemoval.sweep(keeping: now, in: centre)
+        #expect(centre.shown.map(\.0) == ["new", "placeholder", "demo.question.n1"])
+        await PushRemoval.sweep(keeping: nil, in: centre)
+        #expect(centre.shown.map(\.0) == ["placeholder", "demo.question.n1"], "with none paired, every one that names a pairing")
+        PushRemoval.pairingEnded(in: centre)
+        #expect(centre.shown.isEmpty && centre.waiting == 0)
+    }
+
+    /// The pairing's value holds the two ids apart whatever they hold (#1128): each goes after its length, so no two
+    /// pairs of ids give the same bytes, where a zero byte between them made `a␀b`, `c` and `a`, `b␀c` one. The value
+    /// is exactly SHA-256 of the label, then each id after its length in four bytes, big-endian.
+    @Test func thePairingsValueHoldsItsTwoIdsApart() {
+        #expect(PushNoticePairing.of(pairing: "a\u{0}b", device: "c") != PushNoticePairing.of(pairing: "a", device: "b\u{0}c"))
+        #expect(PushNoticePairing.of(pairing: "ab", device: "c") != PushNoticePairing.of(pairing: "a", device: "bc"))
+        var bytes = Data("pi2-notice-pairing".utf8)
+        bytes.append(contentsOf: [0, 0, 0, 22] + Array(Recorded.pairing.utf8))
+        bytes.append(contentsOf: [0, 0, 0, UInt8(Recorded.device.utf8.count)] + Array(Recorded.device.utf8))
+        #expect(PushNoticePairing.of(Recorded.keys) == PushBase64URL.encode(Data(SHA256.hash(data: bytes))))
     }
 
     /// The records are bounded: what is older than a day goes, then the oldest, as the Keychain's are.

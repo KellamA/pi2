@@ -10,7 +10,7 @@ import SwiftUI
 struct WhatNeedsMeIntent: AppIntent {
     static let title: LocalizedStringResource = "What Needs Me"
     static let description = IntentDescription(
-        "Says what waits for you on your Mac: questions, decisions and approvals, in one project or all of them.",
+        "Says what waits for you on your computer: questions, decisions and approvals, in one project or all of them.",
         categoryName: "Projects"
     )
     /// Nothing runs on a locked phone (docs/iphone.md 4.5).

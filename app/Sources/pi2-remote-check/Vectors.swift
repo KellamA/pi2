@@ -121,6 +121,82 @@ enum Vectors {
 		}
 	}
 
+	/// Noise's HKDF, which is CryptoKit's (#1120), against the construction as section 4.3 of the specification writes
+	/// it: a temporary key HMAC(chaining key, input), then output i = HMAC(temporary key, output i-1 ‖ byte i). This is
+	/// what RemoteKit ran before #1120, so equal bytes mean a phone or a Mac built before it derives the same keys. It is
+	/// written here only, never in RemoteKit. Fixed inputs, then random ones from a seed it prints: `--hkdf-seed N` runs
+	/// one again. RemoteKit's chaining key is always 32 bytes (the protocol name's hash, then an HKDF output); other
+	/// lengths are compared too, since HMAC takes a key of any length.
+	static func noiseHKDF() {
+		Check.section("Noise: HKDF against section 4.3's construction")
+		func reference(_ chainingKey: Data, _ input: Data, outputs: Int) -> [Data] {
+			let temporary = SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(for: input, using: SymmetricKey(data: chainingKey))))
+			var result: [Data] = []
+			var previous = Data()
+			for index in 1...outputs {
+				previous = Data(HMAC<SHA256>.authenticationCode(for: previous + [UInt8(index)], using: temporary))
+				result.append(previous)
+			}
+			return result
+		}
+		var compared = 0
+		var equal = 0
+		var unequal: [String] = []
+		func compare(_ chainingKey: Data, _ input: Data, _ name: String) {
+			for outputs in [2, 3] {
+				let ours = Noise.hkdf(chainingKey, input, outputs: outputs)
+				let theirs = reference(chainingKey, input, outputs: outputs)
+				compared += 1
+				if ours.count == outputs, ours.allSatisfy({ $0.count == Noise.hashLength }), ours == theirs {
+					equal += 1
+				} else {
+					unequal.append("\(name), \(outputs) outputs")
+				}
+			}
+		}
+		// Fixed: the chaining keys each pattern starts from, and two of every byte alike, with inputs from empty to a mebibyte.
+		var chainingKeys = NoisePattern.allCases.map { (Data(SHA256.hash(data: Data($0.protocolName.utf8))), $0.protocolName) }
+		chainingKeys += [(Data(repeating: 0, count: 32), "zeros"), (Data(repeating: 0xff, count: 32), "0xff")]
+		let inputs: [(Data, String)] = [
+			(Data(), "empty input"), (Data([0]), "1 byte"), (Data(repeating: 0x5a, count: 32), "32 bytes"),
+			(Data(repeating: 0xa5, count: 64), "64 bytes"), (Data(repeating: 0x3c, count: 65), "65 bytes"),
+			(Data((0..<(1 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 31) }), "a mebibyte"),
+		]
+		for (key, keyName) in chainingKeys {
+			for (input, inputName) in inputs { compare(key, input, "chaining key \(keyName), \(inputName)") }
+		}
+		// Chaining keys no caller passes: empty, shorter, longer, and longer than SHA-256's 64-byte block.
+		for length in [0, 1, 31, 33, 64, 65, 200] {
+			let key = Data((0..<length).map { UInt8(truncatingIfNeeded: $0 &+ 7) })
+			for (input, inputName) in inputs.prefix(3) { compare(key, input, "a \(length)-byte chaining key, \(inputName)") }
+		}
+		let fixed = compared
+		// Random: 32-byte chaining keys, inputs of 0 to 128 bytes, and one in ten up to 64 KiB.
+		var seed = UInt64.random(in: 0...UInt64.max)
+		if let index = CommandLine.arguments.firstIndex(of: "--hkdf-seed"), index + 1 < CommandLine.arguments.count,
+			let given = UInt64(CommandLine.arguments[index + 1]) {
+			seed = given
+		}
+		var state = seed
+		func next() -> UInt64 {
+			// SplitMix64.
+			state &+= 0x9e37_79b9_7f4a_7c15
+			var z = state
+			z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+			z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+			return z ^ (z >> 31)
+		}
+		func bytes(_ count: Int) -> Data { Data((0..<count).map { _ in UInt8(truncatingIfNeeded: next()) }) }
+		for index in 0..<300 {
+			let key = bytes(32)
+			let length = next() % 10 == 0 ? Int(next() % 65537) : Int(next() % 129)
+			compare(key, bytes(length), "random case \(index) (\(length) bytes of input)")
+		}
+		print("   seed \(seed) (--hkdf-seed \(seed) runs it again): \(fixed) fixed and \(compared - fixed) random comparisons")
+		for name in unequal.prefix(10) { print("FAIL differs from section 4.3: \(name)") }
+		Check.that(compared > 0 && equal == compared, "CryptoKit's HKDF gives section 4.3's bytes in each of \(compared) cases, two and three outputs (\(equal) equal)")
+	}
+
 	/// The vector with one bit changed: in each message's published ciphertext in turn, in each side's prologue, and in
 	/// each side's pre-shared key.
 	static func oneBitChanges(_ vector: NoiseVector) -> [NoiseVector] {

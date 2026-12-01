@@ -5,11 +5,13 @@
 //
 //   cd app && swift build --product pi2-remote-check && .build/debug/pi2-remote-check
 //
-// `--vectors <folder>` reads the fixtures from another folder than the one beside this file.
+// `--vectors <folder>` reads the fixtures from another folder than the one beside this file. `--hkdf-seed N` runs the
+// random part of the comparison of Noise's HKDF with section 4.3's construction again from the seed a run printed.
 
 import Foundation
 
 Vectors.noise()
+Vectors.noiseHKDF()
 Vectors.hpke()
 Formats.run()
 Sessions.run()

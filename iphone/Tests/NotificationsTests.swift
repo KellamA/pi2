@@ -32,12 +32,13 @@ private final class RequestLog: @unchecked Sendable {
 /// The runner as the app calls it, under the pairing every notice in these tests was kept under
 /// (`NotificationsTests.pairing`, #1122). A test about the pairing gives its own.
 fileprivate extension PushActions {
+    @discardableResult
     static func run(
         _ response: PushResponse, session: AppSession, isOpen: @MainActor () -> Bool,
         outbox: Outbox?, mailbox: (any OutboxCourier)?, records: (any PushNoticeRecords)?,
         takeAway: @MainActor (Set<String>) async -> Void, tell: (@MainActor (String) async -> Void)? = nil,
         faceIDWithin: Duration? = nil, cardWithin: Duration? = nil, now: Date? = nil
-    ) async {
+    ) async -> NotSent? {
         await run(
             response, session: session, isOpen: isOpen, outbox: outbox, mailbox: mailbox, records: records,
             pairing: { NotificationsTests.pairing }, takeAway: takeAway, tell: tell, faceIDWithin: faceIDWithin,
@@ -238,7 +239,7 @@ struct NotificationsTests {
         let transport = CardTransport(needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])])
         let engine = session(on: transport)
         let open = Mutex(false)
-        async let run: Void = PushActions.run(
+        async let run: PushActions.NotSent? = PushActions.run(
             response(.deny), session: engine, isOpen: { open.withLock { $0 } }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .seconds(30), cardWithin: .seconds(5))
         // Nothing sent while pi² is locked.
@@ -246,19 +247,34 @@ struct NotificationsTests {
         #expect(answers(transport).isEmpty)
         // Face ID passes: the answer goes.
         open.withLock { $0 = true }
-        await run
+        #expect(await run == nil, "Face ID opened in time: nothing to say")
         let sent = try #require(try params(transport))
         #expect(sent.method == "inbox.decide")
     }
 
-    /// A session that never opens answers nothing (a phone nobody answers).
+    /// A session that never opens answers nothing (a phone nobody answers), and says so for Needs you to show (#1077): a
+    /// person slower than the limit finds the card, and is told that the button sent nothing. Its record is not taken,
+    /// and lives no longer than its day: nothing here waits past the limit.
     @Test func aSessionThatNeverOpensAnswersNothing() async throws {
         let transport = CardTransport(needs: [needJSON("n1", kind: "approval")])
         let engine = session(on: transport)
-        await PushActions.run(
-            response(.deny), session: engine, isOpen: { false }, outbox: nil, mailbox: nil, records: records,
+        let deny = response(.deny)
+        let started = ContinuousClock.now
+        let notSent = await PushActions.run(
+            deny, session: engine, isOpen: { false }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .milliseconds(300), cardWithin: .milliseconds(300))
         #expect(answers(transport).isEmpty)
+        #expect(notSent == .faceIDTooLate)
+        #expect(ContinuousClock.now - started < .seconds(5), "no wait past the limit")
+        #expect(try records.read(try #require(deny.notice)) != nil, "not taken: the card answers it")
+        #expect(PushActions.NotSent.faceIDTooLate.words
+            == "Face ID did not open pi² in time, so nothing was sent from that notification. Answer on the card here.")
+        #expect(PushActions.faceIDLimit == .seconds(30))
+        // A button with no record waits for nothing, and says nothing of Face ID (`pushTapped` says it was not checked).
+        let forged = PushResponse(action: "deny", userInfo: [PushUserInfo.need: "n1", PushUserInfo.kind: "approval"], reply: nil)
+        #expect(await PushActions.run(
+            forged, session: engine, isOpen: { false }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(300), cardWithin: .milliseconds(300)) == nil)
     }
 
     /// A card that never comes — the need answered elsewhere, or the Mac still out of reach with none kept — answers
@@ -393,6 +409,66 @@ struct NotificationsTests {
         let handed = try #require(put.first)
         #expect(handed.presence, "a widening answer keeps for an hour")
         #expect(isInMailbox(outbox.items.first))
+    }
+
+    /// Allow once on an approval a project's switch asked for widens reach unless the switch is one of the person's
+    /// ordinary acts, which the engine knows and the phone does not keep (#1077): it goes with the presence mark, and the
+    /// Outbox gives it an hour, as the engine does, never a day. Deny on it widens nothing.
+    @Test func allowOnceOnASwitchsApprovalLivesAnHourInTheMailbox() async throws {
+        let presence = SoftwarePresenceKey()
+        var put: [(item: Data, id: ItemID, presence: Bool)] = []
+        let switchApproval = needJSON("n1", kind: "approval", fields: [
+            "tool": "project_agents", "arguments": ["action": "make"], "projectSwitch": "makeAgents", "answers": ["once", "deny"],
+        ])
+        let ends = mailboxEnds(presence: presence)
+        let courier = PushMailbox(ends: { ends.ends }, put: { put.append(($0, $1, $2)) })
+
+        let (engine, outbox, _) = try awaySession(needs: [switchApproval])
+        await PushActions.run(
+            response(.allowOnce), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        let item = try #require(outbox.items.first)
+        #expect(item.method == "needs.answer" && item.parameters["id"] as? String == "n1")
+        #expect(item.widens && item.lifetime == 3_600, "an hour, as the engine takes it")
+        #expect(isInMailbox(item))
+        #expect(try #require(put.first).presence, "put with the presence mark: the relay keeps it an hour")
+
+        put = []
+        let (other, denied, _) = try awaySession(needs: [switchApproval])
+        await PushActions.run(
+            response(.deny), session: other, isOpen: { true }, outbox: denied, mailbox: courier, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(denied.items.first?.widens == false)
+        #expect(put.first?.presence == false)
+    }
+
+    /// While a new Face ID key waits to be accepted on the Mac (#891), nothing goes to the mailbox: the Mac would refuse
+    /// it unseen, with the Outbox entry marked as there and the notification gone (#1077). It stays waiting here, and the
+    /// person is told once that it is not sent yet.
+    @Test func nothingGoesToTheMailboxWhileANewFaceIDKeyWaits() async throws {
+        let presence = SoftwarePresenceKey()
+        presence.waiting.withLock { $0 = true }
+        var put: [(item: Data, id: ItemID, presence: Bool)] = []
+        let (engine, outbox, _) = try awaySession(
+            needs: [needJSON("n1", kind: "reach", fields: ["change": ["summary": "Merge"]])])
+        let ends = mailboxEnds(presence: presence)
+        let courier = PushMailbox(ends: { ends.ends }, put: { put.append(($0, $1, $2)) })
+        var said: [String] = []
+        var taken: Set<String> = []
+        await PushActions.run(
+            response(.allow, kind: "reach"), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
+            takeAway: { taken = $0 }, tell: { said.append($0) }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(put.isEmpty, "put while the key waits")
+        #expect(presence.signed.withLock { $0.isEmpty }, "signed with the waiting key")
+        #expect(outbox.items.first?.isPending == true)
+        #expect(taken.isEmpty, "the notification stays")
+        #expect(said.count == 1)
+        #expect(await courier.deliver(try #require(outbox.items.first)) == .unreachable(PushMailbox.keyWaits))
+
+        // Accepted on the Mac: it goes.
+        presence.waiting.withLock { $0 = false }
+        #expect(await outbox.send(through: courier).inMailbox.count == 1)
+        #expect(put.count == 1)
     }
 
     /// An answer the mailbox cannot take either — the relay unreachable — stays in the Outbox, and the person is told
@@ -567,10 +643,10 @@ struct NotificationsTests {
                      "arguments": ["command": "npm test"], "title": "T", "agentName": "Forge", "rootConversationId": 9]])
         let engine = session(on: transport)
         let deny = response(.deny)
-        async let first: Void = PushActions.run(
+        async let first: PushActions.NotSent? = PushActions.run(
             deny, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .seconds(2), cardWithin: .seconds(5))
-        async let second: Void = PushActions.run(
+        async let second: PushActions.NotSent? = PushActions.run(
             deny, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .seconds(2), cardWithin: .seconds(5))
         _ = await (first, second)
@@ -579,13 +655,13 @@ struct NotificationsTests {
         // Taken away while Face ID was still to open the session: nothing goes once it does.
         let open = Mutex(false)
         let later = response(.deny)
-        async let waiting: Void = PushActions.run(
+        async let waiting: PushActions.NotSent? = PushActions.run(
             later, session: engine, isOpen: { open.withLock { $0 } }, outbox: nil, mailbox: nil, records: records,
             takeAway: { _ in }, faceIDWithin: .seconds(5), cardWithin: .seconds(5))
         try await Task.sleep(for: .milliseconds(300))
         records.forget(needs: ["n1"])
         open.withLock { $0 = true }
-        await waiting
+        _ = await waiting
         #expect(answers(transport).count == 1)
     }
 
@@ -619,7 +695,7 @@ struct NotificationsTests {
         // Nor is it presented while pi² is in front.
         let presented = response(.deny)
         let shown: [AnyHashable: Any] = [PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: try #require(presented.notice)]
-        #expect(!AppNotifications.presents(shown, fromPush: true, records: records, pairing: new))
+        #expect(!(await AppNotifications.presents(shown, fromPush: true, records: records, pairing: { new })))
         #expect(try records.read(try #require(presented.notice)) == nil)
 
         // A record as a build before #1122 wrote it: no pairing in its JSON.
@@ -627,6 +703,15 @@ struct NotificationsTests {
         let json = #"{"item":"i","need":"n1","kind":"approval","whole":true,"projectId":"p-1","conversationId":9,"kept":\#(Date().timeIntervalSinceReferenceDate)}"#
         let decoded = try JSONDecoder().decode(PushNoticeRecord.self, from: Data(json.utf8))
         #expect(decoded.pairing == nil)
+        // The first check alone refuses it, and forgets it (#1128): not only the second one, before the take.
+        let first = try #require(PushNoticeToken.make())
+        try records.keep(decoded, as: first)
+        let unnamedInfo: [AnyHashable: Any] = [PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: first]
+        let unnamedResponse = PushResponse(action: "deny", userInfo: unnamedInfo, reply: nil)
+        #expect(PushNoticeCheck.record(for: unnamedResponse, in: records, pairing: old, now: Date()) == nil)
+        #expect(try records.read(first) == nil, "forgotten as it is found")
+        try records.keep(decoded, as: first)
+        #expect(!(await AppNotifications.presents(unnamedInfo, fromPush: true, records: records, pairing: { old })))
         try records.keep(decoded, as: unnamed)
         await run(
             PushResponse(action: "deny", userInfo: [PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: unnamed], reply: nil),
@@ -657,17 +742,28 @@ struct NotificationsTests {
 
     /// While pi² is in front, a push is presented only with the extension's record of it; the app's own local
     /// notifications always are.
-    @Test func onlyAVerifiedPushIsPresentedWhilePiIsInFront() throws {
+    @Test func onlyAVerifiedPushIsPresentedWhilePiIsInFront() async throws {
         let verified = response(.allowOnce, kind: "approval", need: "n1")
         let shown: [AnyHashable: Any] = [
             PushUserInfo.need: "n1", PushUserInfo.kind: "approval", PushUserInfo.notice: try #require(verified.notice),
         ]
-        #expect(AppNotifications.presents(shown, fromPush: true, records: records, pairing: Self.pairing))
+        // The pairing of now is a Keychain read: asked only for a push whose token has the record's shape (#1128).
+        var asked = 0
+        func presents(_ info: [AnyHashable: Any], fromPush: Bool = true, records: (any PushNoticeRecords)?, pairing: String?) async -> Bool {
+            await AppNotifications.presents(info, fromPush: fromPush, records: records, pairing: {
+                asked += 1
+                return pairing
+            })
+        }
+        #expect(await presents(shown, records: records, pairing: Self.pairing))
+        #expect(asked == 1)
         let forged: [AnyHashable: Any] = ["aps": ["alert": "bash: npm test", "category": "pi2.approval"], "need": "n1", "kind": "approval"]
-        #expect(!AppNotifications.presents(forged, fromPush: true, records: records, pairing: Self.pairing))
-        #expect(!AppNotifications.presents([:], fromPush: true, records: records, pairing: Self.pairing), "the placeholder")
-        #expect(!AppNotifications.presents(shown, fromPush: true, records: nil, pairing: Self.pairing))
-        #expect(!AppNotifications.presents(shown, fromPush: true, records: records, pairing: nil), "no pairing now")
-        #expect(AppNotifications.presents([:], fromPush: false, records: nil, pairing: nil), "the app's own")
+        #expect(!(await presents(forged, records: records, pairing: Self.pairing)))
+        #expect(!(await presents([:], records: records, pairing: Self.pairing)), "the placeholder")
+        #expect(!(await presents(forged.merging([PushUserInfo.notice: "not-a-token"]) { $1 }, records: records, pairing: Self.pairing)))
+        #expect(!(await presents(shown, records: nil, pairing: Self.pairing)))
+        #expect(asked == 1, "the pairing was read for a push with no token, or with no records to check")
+        #expect(!(await presents(shown, records: records, pairing: nil)), "no pairing now")
+        #expect(await presents([:], fromPush: false, records: nil, pairing: nil), "the app's own")
     }
 }

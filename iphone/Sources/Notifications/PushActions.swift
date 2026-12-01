@@ -22,8 +22,28 @@ import UserNotifications
 @MainActor
 enum PushActions {
     /// How long the runner waits for Face ID to open the session: the person tapped the button, and Face ID's own
-    /// prompt has no time limit, but a phone nobody answers must not leave a task waiting for ever.
+    /// prompt has no time limit, but a phone nobody answers must not leave a task waiting for ever. It is not longer
+    /// because the wait runs in iOS's time to finish (`BackgroundTime`), which ends about 30 seconds after the person
+    /// leaves pi²; a slower person finds the card open and is told on Needs you that nothing was sent (#1077).
     static let faceIDLimit: Duration = .seconds(30)
+
+    /// Why a button sent nothing, when the person would otherwise take it that it answered: Needs you says it.
+    enum NotSent: Equatable, Sendable {
+        /// The notification could not be checked: no record of it from the service extension (#1084).
+        case notChecked
+        /// Face ID did not open pi² within `faceIDLimit` of the press (#1077).
+        case faceIDTooLate
+
+        var words: String {
+            switch self {
+            case .notChecked:
+                "That notification could not be checked, so nothing was sent from it. Read the card here before answering it."
+            case .faceIDTooLate:
+                "Face ID did not open pi² in time, so nothing was sent from that notification. Answer on the card here."
+            }
+        }
+    }
+
     /// How long it waits for the card's need once a session is open: the greeting on an attached channel, or the
     /// store's last state, is there within seconds; a Mac that cannot be reached takes the connection's own backoff
     /// first, which this does not wait past — the card is on screen either way.
@@ -33,7 +53,9 @@ enum PushActions {
 
     /// Answers `response` when it carries a button that acts, on a notification `records` holds the record of, kept
     /// under the pairing `pairing` says is the one now (`PushNoticePairing`, #1122); a tap and **Open** answer nothing,
-    /// and nor does anything without a record (`records` nil included) or a record of another pairing.
+    /// and nor does anything without a record (`records` nil included) or a record of another pairing. Gives
+    /// `.faceIDTooLate` when the record offered the button but Face ID did not open pi² in time; nil otherwise.
+    @discardableResult
     static func run(
         _ response: PushResponse, session: AppSession, isOpen: @MainActor () -> Bool,
         outbox: Outbox?, mailbox: (any OutboxCourier)?,
@@ -41,40 +63,40 @@ enum PushActions {
         takeAway: @MainActor (Set<String>) async -> Void,
         tell: (@MainActor (String) async -> Void)? = nil,
         faceIDWithin: Duration? = nil, cardWithin: Duration? = nil, now: Date? = nil
-    ) async {
-        guard let action = response.action, action != .open else { return }
+    ) async -> NotSent? {
+        guard let action = response.action, action != .open else { return nil }
         // The record the extension kept of this notification, not what its `userInfo` says, names the need, its kind
         // and what its buttons may do: a push that skipped the extension has none.
         guard let records, let token = response.notice,
               let record = PushNoticeCheck.record(for: response, in: records, pairing: pairing(), now: now ?? Date()),
               PushNoticeCheck.offers(action, record),
               let needID = record.need, !needID.isEmpty
-        else { return }
+        else { return nil }
         let time = BackgroundTime()
         time.begin()
         defer { time.end() }
         // Face ID opens the session (the presence gate asks as pi² comes to the foreground); nothing is answered
         // before it has.
         let open = await wait(faceIDWithin ?? faceIDLimit, isOpen)
-        guard open else { return }
+        guard open else { return .faceIDTooLate }
         // The card, whole: the need is in the engine's list, live or from the store's last state. The route is
         // already on it; this is the card's own data to answer from.
         let card = await wait(cardWithin ?? cardLimit) { session.engine.needs.contains { $0.id == needID } }
-        guard card, let need = session.engine.needs.first(where: { $0.id == needID }) else { return }
+        guard card, let need = session.engine.needs.first(where: { $0.id == needID }) else { return nil }
         let inbox = session.engine.inbox.first { $0.id == need.id && $0.kind == need.kind }
-        guard let reply = PushReply.reply(for: response, of: need, inbox: inbox) else { return }
+        guard let reply = PushReply.reply(for: response, of: need, inbox: inbox) else { return nil }
         // Allow once acts only after the card has shown the whole call (4.5): the notification offered it only when
         // the Mac said the call is shown whole, and the card agrees here.
-        if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return }
+        if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return nil }
         // One answer for one notification: the record is taken at the moment of answering, and only the run that took
         // it answers. A record forgotten during the wait (its notification taken away, the pairing ended) answers
         // nothing, and nor does a second press, or a second run, on the same notification. A pairing that ended during
         // the wait (and another made) is not the record's: its record goes, unanswered.
         guard pairing() == record.pairing else {
             records.forget(token)
-            return
+            return nil
         }
-        guard records.take(token) else { return }
+        guard records.take(token) else { return nil }
         let agent = need.agentName
         let outcome = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)
         switch outcome {
@@ -83,11 +105,17 @@ enum PushActions {
         case .kept:
             // The Mac is out of reach: the Outbox keeps the answer, and what may wait in the mailbox goes to it
             // now, sealed, rather than wait for a session that may not come (section 7, step 4).
-            guard let outbox, let mailbox else { return }
+            guard let outbox, let mailbox else { return nil }
             let mine = outbox.items.last(where: { item in
                 item.kind == .answer && item.isPending && item.parameters["id"] as? String == need.id
             })
-            guard let item = mine else { return }
+            guard let item = mine else { return nil }
+            // Allow once on an approval a project's switch asked for: the engine takes it as one that widens, within
+            // the hour, unless the switch is one of the person's ordinary acts (`NARROW_SWITCHES`, answers.ts). The
+            // request alone does not say a switch asked, so the Outbox cannot tell; the need here does. The phone keeps
+            // no copy of that list, so every such answer goes with the presence mark and an hour's life, never a
+            // day's: shorter than it might be for three switches, never longer than the engine allows (#1077).
+            if reply == .switchApproval(.once) { try? outbox.widen(item.id) }
             let report = await outbox.send(through: mailbox)
             let line = "Your answer to \(agent ?? "your Mac") is not sent yet. pi² will send it when it can reach your Mac."
             if report.inMailbox.contains(item.id) {
@@ -97,12 +125,13 @@ enum PushActions {
                 // session next reaches the Mac.
                 await tell(line)
             } else {
-                await tellOnce(line)
+                await tellOnce(line, pairing: record.pairing)
             }
         case .refused:
             // The engine refused the answer in its own words; the person answers by hand on the card and sees why.
             break
         }
+        return nil
     }
 
     /// Polls `condition` every fiftieth of a second until it holds or `limit` is past.
@@ -116,12 +145,13 @@ enum PushActions {
     }
 
     /// The one line the person is told when nothing took the answer (section 7, step 5): a local notification, shown
-    /// once, whatever iOS's settings for pi² allow.
-    private static func tellOnce(_ words: String) async {
+    /// once, whatever iOS's settings for pi² allow, named by its pairing as a notice is, so that it goes with it (#1128).
+    private static func tellOnce(_ words: String, pairing: String?) async {
         let content = UNMutableNotificationContent()
         content.title = "pi²"
         content.body = words
         content.sound = .default
+        if let pairing { content.userInfo = [PushUserInfo.pairing: pairing] }
         try? await UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: "pi2.not-sent." + UUID().uuidString, content: content, trigger: nil))
     }

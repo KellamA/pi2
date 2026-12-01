@@ -165,6 +165,12 @@ else
 		# ---- The engine's tests alone (#1034). The Engine job runs them (`npm run test:macos`), and neither other
 		# macOS job reads engine/test/: the App job and the protocol test run engine/src/main.ts, and install the
 		# engine's packages, but no test file.
+		#
+		# The one exception is the browser test (#1113): it needs the probe, which the App job builds and runs, and
+		# reads it at app/.build/debug/pi2-browser-probe, so a change to it runs that job too. The other way round is
+		# not needed: app/Sources/BrowserKit/ and app/Sources/pi2-browser-probe/ are under app/ below, which already
+		# needs the App job, and no other macOS job's steps read them.
+		engine/test/browser.ts) need engine app ;;
 		engine/test/*) need engine ;;
 		# The rest of the engine: the Engine job type-checks and tests it; the App job runs it
 		# (pi2-remote-helper-check --engine ../engine/src/main.ts) and build.sh copies engine/src, package.json,

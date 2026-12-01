@@ -115,11 +115,8 @@ final class EngineClient: EngineSessionHost {
     /// How many times the app has connected to an engine: what was read on an earlier connection, and the events it
     /// missed while it had none, are read again (the transcript's presentations).
     @ObservationIgnored private(set) var connections = 0
-    #if PI2_DEVELOPMENT
-    /// Paired devices and remote access, for Settings › Devices, the menu bar item and the sidebar (DevicesSettings.swift):
-    /// development builds alone until a real phone is paired (#712).
+    /// Paired devices and remote access, for Settings › Devices, the menu bar item and the sidebar (DevicesSettings.swift).
     let devices = DevicesStore()
-    #endif
 
     let home: URL
     private var lastLaunch = Date.distantPast
@@ -230,11 +227,8 @@ final class EngineClient: EngineSessionHost {
         Task { await self.reconcileEngine(on: connection) }
         Task { await self.noteEngineFromAnotherCheckout() }
         Task { await self.noteIfAnswersRefused(on: connection) }
-        #if PI2_DEVELOPMENT
         // The `devices` event comes only to a connection that asks for it, and only from the app's (docs/iphone.md 3.3).
-        // A release build never asks (#712).
         Task { await self.devices.watch(self) }
-        #endif
     }
 
     /// The session let the connection go: make sure an engine is running, and try again shortly.
@@ -261,10 +255,8 @@ final class EngineClient: EngineSessionHost {
             presentedFollowers.take(line)
         case "present.draw":
             presentedDrawing.take(line, engine: self)
-        #if PI2_DEVELOPMENT
         case "devices":
             devices.take(line: line, decoder: decoder, engine: self)
-        #endif
         default:
             break
         }

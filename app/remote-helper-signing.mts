@@ -13,6 +13,9 @@
 //       as DER, which Keychain Access exports as a .cer). It says when it expires, and changes nothing.
 //       With --team, the profile must be of that team, not just of one: remote-helper.sh runs it so, with the team and
 //       the certificate of the identity it signs with, before it embeds the profile or signs with it (#1127).
+//       A profile that passes is said in one line on standard output, beginning "Checked:" (checkedLine), and nothing
+//       else is printed there; remote-helper.sh requires that line whole, so that a run that did nothing cannot pass
+//       (#1134). The faults go to standard error.
 
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -246,6 +249,19 @@ export function profileFaults(bytes: Buffer, team: string, options: { now: Date;
 	return { faults, expires, certificates: certificates.length };
 }
 
+/**
+ * The one line the check prints on standard output when a profile passes: what was checked, until when, and how many
+ * certificates it names; never the team. remote-helper.sh requires exactly this line, with the team and the certificate
+ * given, before it embeds the profile, so that a check that never ran cannot pass for one: Node 23.6 to 24.1 run this
+ * file without `import.meta.main`, and so print nothing and exit 0 (#1134).
+ */
+export function checkedLine(expires: Date, certificates: number, given: { team: boolean; certificate: boolean }): string {
+	return (
+		`Checked: a Developer ID profile for ${HELPER_ID}, for macOS alone, ${given.team ? "of the team given" : "of the one team it names"}, that authorises its Keychain group, ` +
+		`until ${expires.toISOString().slice(0, 10)}; it names ${certificates} certificate${certificates === 1 ? "" : "s"}${given.certificate ? ", the one given among them" : ""}.`
+	);
+}
+
 // ---- Run by hand, on a profile before it goes into the release environment
 
 if (import.meta.main) {
@@ -267,8 +283,5 @@ if (import.meta.main) {
 	const reading = team === null ? { faults: ["The provisioning profile names no single team."], expires: null, certificates: 0 } : profileFaults(bytes, team, { now: new Date(), certificate: values.certificate === undefined ? undefined : readFileSync(values.certificate) });
 	for (const fault of reading.faults) console.error(fault);
 	if (reading.faults.length > 0) process.exit(1);
-	console.log(
-		`A Developer ID profile for ${HELPER_ID}, under the one team it names, that authorises its Keychain group, until ${reading.expires!.toISOString().slice(0, 10)}; ` +
-			`it names ${reading.certificates} certificate${reading.certificates === 1 ? "" : "s"}${values.certificate === undefined ? "" : ", the one given among them"}.`,
-	);
+	console.log(checkedLine(reading.expires!, reading.certificates, { team: values.team !== undefined, certificate: values.certificate !== undefined }));
 }

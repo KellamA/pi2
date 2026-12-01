@@ -103,12 +103,16 @@ enum PushNoticePairing {
     /// What the demo's records are kept under, and its buttons answer under: it runs only with no Mac paired.
     static let demo = "demo"
 
-    /// SHA-256 of a fixed label, the pairing's id and the device's id, each after a zero byte, in base64url.
+    /// SHA-256 of a fixed label, then the pairing's id and the device's id, each after its length in UTF-8 bytes as
+    /// four bytes, big-endian, in base64url. The lengths make the two ids read one way whatever they hold (#1128): a
+    /// zero byte between them did only because both are checked to be ids first. A record kept under the value before
+    /// this one (#1122's) names no pairing of now, so it answers nothing and is forgotten as it is found: once.
     static func of(pairing: String, device: String) -> String {
         var bytes = Data("pi2-notice-pairing".utf8)
         for part in [pairing, device] {
-            bytes.append(0)
-            bytes.append(contentsOf: part.utf8)
+            let utf8 = Data(part.utf8)
+            withUnsafeBytes(of: UInt32(utf8.count).bigEndian) { bytes.append(contentsOf: $0) }
+            bytes.append(utf8)
         }
         return PushBase64URL.encode(Data(SHA256.hash(data: bytes)))
     }
