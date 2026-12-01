@@ -221,19 +221,83 @@ describe("proving within ten seconds", () => {
 		expect(await mac.client.settle()).toEqual([]);
 	});
 
-	it("closes the oldest waiting socket when sixteen wait", async () => {
+	it("never closes a socket proving itself to make room: a phone mid-handshake outlasts 64 bare connections (#1085)", async () => {
 		const mac = await register();
-		const first = await connect(mac.pairing);
-		const rest = [];
-		for (let index = 0; index < 15; index++) {
+		const phone = await addPhone(mac);
+		const proving = await connect(mac.pairing);
+		proving.send({ hello: { v: 1, role: "device", pairing: mac.pairing, device: phone.device, build: "3" } });
+		const { challenge } = await proving.json();
+		// Someone who knows the pairing's id opens connections that send nothing, each from another address.
+		const bare = [];
+		for (let index = 0; index < 63; index++) {
 			vi.setSystemTime(Date.now() + 1);
-			rest.push(await connect(mac.pairing));
+			bare.push(await connect(mac.pairing));
 		}
-		await connect(mac.pairing);
-		await first.refused("too-many");
-		// The others still wait for their hello.
-		rest[0].send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
-		expect(Object.keys(await rest[0].json())).toEqual(["challenge"]);
+		// 64 wait, none past the five seconds for its first message: the newcomer is refused, not the oldest closed.
+		const newcomer = await connect(mac.pairing);
+		await newcomer.refused("too-many");
+		proving.send({ proof: { signature: await phone.key.sign(proofText("device", mac.pairing, phone.device, challenge)) } });
+		expect(await proving.json()).toEqual({ ready: { mac: true, mail: 0 } });
+		expect(await mac.client.json()).toEqual({ online: { device: phone.device } });
+		// The bare ones still wait: refusing the newcomer closed none of them.
+		bare[0].send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+		expect(Object.keys(await bare[0].json())).toEqual(["challenge"]);
+	});
+
+	it("makes room only by closing sockets that said nothing for five seconds, the oldest first (#1085)", async () => {
+		const mac = await register();
+		const challenged = [];
+		for (let index = 0; index < 32; index++) {
+			const client = await connect(mac.pairing);
+			client.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+			await client.json();
+			challenged.push(client);
+		}
+		const bare = [];
+		for (let index = 0; index < 32; index++) {
+			vi.setSystemTime(Date.now() + 1);
+			bare.push(await connect(mac.pairing));
+		}
+		vi.setSystemTime(Date.now() + 5 * 1000 - 31);
+		// The first bare one has said nothing for five seconds; the second not yet.
+		const first = await connect(mac.pairing);
+		await bare[0].refused("timeout");
+		first.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+		expect(Object.keys(await first.json())).toEqual(["challenge"]);
+		const second = await connect(mac.pairing);
+		await second.refused("too-many");
+		// The challenged ones, older than any, were never candidates.
+		for (const client of [challenged[0], challenged[31]]) {
+			client.send({ proof: { signature: await mac.key.sign(proofText("mac", mac.pairing, "", "x".repeat(43))) } });
+			await client.refused("signature");
+		}
+		// Nor the bare ones younger than five seconds: still open, to be refused for what they say.
+		bare[1].send({ proof: { signature: "x" } });
+		await bare[1].refused("malformed");
+		expect(await mac.client.settle()).toEqual([]);
+	});
+
+	it("takes no Mac's proof for a pairing deleted while its signature was checked (#1085)", async () => {
+		const mac = await register();
+		mac.client.close();
+		const client = await connect(mac.pairing);
+		client.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+		const { challenge } = await client.json();
+		const signature = await mac.key.sign(proofText("mac", mac.pairing, "", challenge));
+		// The proof is taken in hand, and the pairing deleted while its signature is checked, which waits on the runtime.
+		type Inside = { prove(ws: WebSocket, attachment: unknown, signature: string, now: number): Promise<void>; deletePairing(): Promise<void> };
+		const outcome = await runInDurableObject(pairingObject(mac.pairing), async (instance: Pairing, state) => {
+			const inside = instance as unknown as Inside;
+			const [ws] = state.getWebSockets().filter((socket) => (socket.deserializeAttachment() as { kind?: string } | null)?.kind === "mac?");
+			const proving = inside.prove(ws, ws.deserializeAttachment(), signature, Date.now());
+			await inside.deletePairing();
+			return proving.then(
+				() => "done",
+				(error: unknown) => `threw: ${error}`,
+			);
+		});
+		expect(outcome).toBe("done");
+		await client.refused("deleted");
 	});
 
 	it("keeps nothing for a pairing nobody registered", async () => {

@@ -456,8 +456,9 @@ enum SealedSession {
 
 		// Leaving (3.6, #813): three more phones join one window and are added, and each leaves with its notice for the Mac,
 		// signed over a text naming the Mac's identity key, which the relay must pass on and never see. One leaves while the
-		// Mac is connected (`left`); one while it is away, which the Mac's next `ready` lists; and one while it is away
-		// again, still kept when the relay's storage is read.
+		// Mac is connected (`left`), and the Mac removes it, as pi² Remote does once it has acted, which the relay takes as
+		// the notice confirmed (#1085); one while it is away, which the Mac's next `ready` lists, and the one after until
+		// the Mac removes it; and one while it is away again, still kept when the relay's storage is read.
 		let leaveToken = Bytes.random(32)
 		try await mac.openJoin(tokenHash: PairingSecrets.joinTokenHash(leaveToken), expires: SystemRelayClock().now() + 300_000)
 		func addLeavingPhone() async throws -> (DeviceID, P256.Signing.PrivateKey) {
@@ -496,6 +497,7 @@ enum SealedSession {
 		try await leave(leaving[0].0, leaving[0].1, macThere: true)
 		let leftNow = try await macEvents.next("left") { if case let .left(left) = $0 { left } else { nil } }
 		Check.that(believed(leftNow, leaving[0]), "a phone that left while the Mac was there: its notice verifies for this Mac alone")
+		try await mac.removeDevice(leaving[0].0)
 		await mac.stop()
 		try await leave(leaving[1].0, leaving[1].1, macThere: false)
 		let macAgain = try RelayClient(
@@ -503,8 +505,16 @@ enum SealedSession {
 		let macAgainEvents = Inbox(macAgain.events)
 		await macAgain.start()
 		let ready = try await macAgainEvents.next("the Mac's ready again") { if case let .macReady(ready) = $0 { ready } else { nil } }
-		Check.that(ready.left.count == 1 && believed(ready.left[0], leaving[1]), "a phone that left while the Mac was away: kept, and its notice verifies")
+		Check.that(ready.left.count == 1 && believed(ready.left[0], leaving[1]), "a phone that left while the Mac was away: kept, and its notice verifies; the one the Mac removed, forgotten")
 		await macAgain.stop()
+		let macThird = try RelayClient(
+			relay: url, role: .mac(pairing), build: macBuild, signer: RelaySigner(relayKey), connector: connector, options: ProtocolTest.options())
+		let macThirdEvents = Inbox(macThird.events)
+		await macThird.start()
+		let readyAgain = try await macThirdEvents.next("the Mac's ready a third time") { if case let .macReady(ready) = $0 { ready } else { nil } }
+		Check.that(readyAgain.left.count == 1 && believed(readyAgain.left[0], leaving[1]), "and given again at the Mac's next connection, until the Mac removes the device (#1085)")
+		try await macThird.removeDevice(leaving[1].0)
+		await macThird.stop()
 		try await leave(leaving[2].0, leaving[2].1, macThere: false)
 		print("ok   three phones left, each with its notice for the Mac")
 	}

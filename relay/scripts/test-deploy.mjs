@@ -1,8 +1,9 @@
 // Tests scripts/deploy.mjs without deploying anything: in a copy of relay/ in a temporary folder (its node_modules
 // linked, engine/src/appattest.ts beside it as the bundle needs), with no Cloudflare variable in the environment, it
 // builds both deployments as dry runs, and checks each refusal: a configuration that turns something on, a binding
-// or a build step the relay does not have, a secret among the variables, production with no domain, a deploy with no
-// token. And that a `.env` file planted in relay/ is not read by Wrangler (it could send the token elsewhere).
+// or a build step the relay does not have, a secret among the variables, production with no domain or more than one,
+// production taking App Attest's development environment or other categories, source maps uploaded, an `unsafe` block
+// of `false` or `null` values, a deploy with no token. And that a `.env` file planted in relay/ is not read by Wrangler (it could send the token elsewhere).
 //
 //   npm run test-deploy
 
@@ -131,5 +132,42 @@ for (const [what, change, message] of refusals) {
 		assert.equal(run.status, 1, run.output);
 		assert.match(run.output, message);
 		assert.match(run.output, /not building the development relay/);
+	});
+}
+
+/** A change to the production environment of wrangler.jsonc alone. */
+function production(from, to) {
+	return (text) => {
+		const start = text.indexOf('"production": {');
+		return text.slice(0, start) + replace(text.slice(start), from, to);
+	};
+}
+
+const domain = '{ "pattern": "relay.example.com", "custom_domain": true }';
+const withDomain = production('"workers_dev": false,', `"workers_dev": false,\n\t\t\t"routes": [${domain}],`);
+
+test("production with one custom domain builds as a dry run, and says nothing of a missing one", () => {
+	const run = deploy(["production", "--dry-run"], withDomain);
+	assert.equal(run.status, 0, run.output);
+	assert.doesNotMatch(run.output, /no custom domain/);
+});
+
+// #1085 (the security read for #712, G1): what a dry run accepted and should not have.
+const productionRefusals = [
+	["two custom domains", production('"workers_dev": false,', `"workers_dev": false,\n\t\t\t"routes": [${domain}, { "pattern": "relay.example.net", "custom_domain": true }],`), /more than one route/],
+	["App Attest's development environment as well", production('"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development,production",'), /APP_ATTEST_ENVIRONMENTS is not "production"/],
+	["App Attest's development environment alone", production('"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development",'), /APP_ATTEST_ENVIRONMENTS is not "production"/],
+	["every App Attest category", production('"APP_ATTEST_CATEGORIES": "2,4,none",', '"APP_ATTEST_CATEGORIES": "1,2,3,4,5,6,10,none",'), /APP_ATTEST_CATEGORIES is not "2,4,none"/],
+	["source maps uploaded", (text) => withDomain(replace(text, '"upload_source_maps": false,', '"upload_source_maps": true,')), /source maps would be uploaded/],
+	["an `unsafe` block of false values", production('"workers_dev": false,', '"workers_dev": false,\n\t\t\t"unsafe": { "metadata": { "flag": false } },'), /sets `unsafe`/],
+	["an `unsafe` block of a null", production('"workers_dev": false,', '"workers_dev": false,\n\t\t\t"unsafe": { "metadata": { "flag": null } },'), /sets `unsafe`/],
+];
+
+for (const [what, change, message] of productionRefusals) {
+	test(`a dry run of production refuses ${what}`, () => {
+		const run = deploy(["production", "--dry-run"], change);
+		assert.equal(run.status, 1, run.output);
+		assert.match(run.output, message);
+		assert.match(run.output, /not building the production relay/);
 	});
 }

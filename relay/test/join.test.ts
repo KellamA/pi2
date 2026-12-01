@@ -90,7 +90,21 @@ describe("join", () => {
 		await joining.refused("window-closed");
 	});
 
-	it("counts a wrong token, a refused attestation and a key already tied against three tries, and the third closes the window", async () => {
+	it("does not count a wrong token: made-up ones, however many, leave the window open (#1085)", async () => {
+		const mac = await register();
+		await standInVerifier(mac.pairing);
+		const token = await openWindow(mac);
+		for (let index = 0; index < 5; index++) {
+			const wrongToken = await joinHello(mac.pairing);
+			sendJoin(mac.pairing, wrongToken, random(32));
+			await wrongToken.client.refused("token");
+		}
+		const joining = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, joining, token);
+		expect(Object.keys((await joining.client.json()).joined)).toEqual(["device"]);
+	});
+
+	it("counts a refused attestation and a key already tied against three tries, and the third closes the window", async () => {
 		const mac = await register();
 		let genuine = false;
 		await standInVerifier(mac.pairing, () => {
@@ -99,18 +113,28 @@ describe("join", () => {
 		});
 		const token = await openWindow(mac);
 
-		const wrongToken = await joinHello(mac.pairing);
-		sendJoin(mac.pairing, wrongToken, random(32));
-		await wrongToken.client.refused("token");
-
 		const badAttestation = await joinHello(mac.pairing);
 		sendJoin(mac.pairing, badAttestation, token);
 		await badAttestation.client.refused("attestation");
 
+		// A wrong token between them counts for nothing.
+		const wrongToken = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, wrongToken, random(32));
+		await wrongToken.client.refused("token");
+
+		const second = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, second, token);
+		await second.client.refused("attestation");
+
 		genuine = true;
-		const third = await joinHello(mac.pairing);
-		sendJoin(mac.pairing, third, random(32));
-		await third.client.refused("token");
+		const joined = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, joined, token);
+		const { joined: slot } = await joined.client.json();
+		expect(await mac.client.json()).toMatchObject({ joined: { device: slot.device } });
+		// The same App Attest key again: tied already, the third refusal.
+		const taken = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, { ...taken, keyId: joined.keyId }, token);
+		await taken.client.refused("attest-key-taken");
 
 		// Closed: even a right token and a genuine attestation are refused now.
 		const after = await joiningHello(mac.pairing);

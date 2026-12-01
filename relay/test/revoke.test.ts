@@ -13,8 +13,10 @@ import {
 	leaveMessage,
 	joinHello,
 	macHello,
+	newDeviceId,
 	newKey,
 	openWindow,
+	type Phone,
 	pairingObject,
 	phoneHello,
 	register,
@@ -32,6 +34,19 @@ afterEach(() => {
 });
 
 const DAY = 24 * 60 * 60 * 1000;
+
+/** A listed phone connects, and leaves on that connection; gives what it sent. `macThere`: whether `ready` says the Mac is. */
+async function leaves(pairing: string, phone: Phone, at: number, macThere: boolean) {
+	const leaving = await connect(pairing);
+	leaving.send({ hello: { v: 1, role: "device", pairing, device: phone.device, build: "3" } });
+	const { challenge } = await leaving.json();
+	leaving.send({ proof: { signature: await phone.key.sign(proofText("device", pairing, phone.device, challenge)) } });
+	expect(await leaving.json()).toEqual({ ready: { mac: macThere, mail: 0 } });
+	const { leave } = await leaveMessage(pairing, phone, challenge, at);
+	leaving.send({ leave });
+	await leaving.refused("left");
+	return leave;
+}
 
 async function stored(pairing: string): Promise<Map<string, unknown>> {
 	return runInDurableObject(pairingObject(pairing), async (_: Pairing, state) => state.storage.list());
@@ -214,7 +229,7 @@ describe("leave", () => {
 		expect((await stored(mac.pairing)).get("devices")).toEqual({});
 	});
 
-	it("tells a Mac that was away at its next connection, once", async () => {
+	it("tells a Mac that was away at each connection until it removes the device, which forgets the notice (#1085)", async () => {
 		const mac = await register();
 		const phone = await addPhone(mac);
 		mac.client.close();
@@ -222,23 +237,91 @@ describe("leave", () => {
 		const client = await connect(mac.pairing);
 		void client;
 		device.client.close();
-		const leaving = await connect(mac.pairing);
-		leaving.send({ hello: { v: 1, role: "device", pairing: mac.pairing, device: phone.device, build: "3" } });
-		const { challenge } = await leaving.json();
-		leaving.send({ proof: { signature: await phone.key.sign(proofText("device", mac.pairing, phone.device, challenge)) } });
-		expect(await leaving.json()).toEqual({ ready: { mac: false, mail: 0 } });
-		const { leave } = await leaveMessage(mac.pairing, phone, challenge, Date.now() - 1000);
-		leaving.send({ leave });
-		await leaving.refused("left");
+		const leave = await leaves(mac.pairing, phone, Date.now() - 1000, false);
 		// Kept with the time and the notice, for the Mac to check when it comes; written once the slot is gone.
 		const left = { device: phone.device, at: leave.at, notice: leave.notice };
 		await vi.waitFor(async () => expect((await stored(mac.pairing)).get("meta")).toMatchObject({ left: [left] }));
 
 		const first = await macHello(mac);
-		expect(first.ready).toMatchObject({ devices: [], left: [left] });
+		// As the phone gave it, and nothing of the relay's own beside it.
+		expect(first.ready).toEqual({ devices: [], left: [left], pending: false, mail: 0 });
 		first.client.close();
+		// The Mac's socket may have died before `ready` arrived, or before it acted: it is told again.
 		const second = await macHello(mac);
-		expect(second.ready).toMatchObject({ left: [] });
+		expect(second.ready).toMatchObject({ left: [left] });
+		// pi² Remote removes every device it revokes, this one too once its notice verified: that is the confirmation.
+		second.client.send({ removeDevice: { device: phone.device } });
+		expect(await second.client.json()).toEqual({ ok: { what: "removeDevice" } });
+		expect((await stored(mac.pairing)).get("meta")).toMatchObject({ left: [] });
+		second.client.close();
+		const third = await macHello(mac);
+		expect(third.ready).toMatchObject({ left: [] });
+	});
+
+	it("keeps a notice it sent into a Mac socket that looked open, for the Mac's next connection (#1085)", async () => {
+		const mac = await register();
+		const phone = await addPhone(mac);
+		// The Mac's socket stays open at the relay, but the Mac has gone to sleep: what is sent to it is never read.
+		const leave = await leaves(mac.pairing, phone, Date.now(), true);
+		const left = { device: phone.device, at: leave.at, notice: leave.notice };
+		expect(await mac.client.json()).toEqual({ online: { device: phone.device } });
+		expect(await mac.client.json()).toEqual({ left });
+		// The Mac wakes and connects again, its old socket taken for gone.
+		vi.setSystemTime(Date.now() + 91 * 1000);
+		const back = await macHello(mac);
+		expect(back.ready).toMatchObject({ devices: [], left: [left] });
+		// A removeDevice for another device forgets nothing.
+		back.client.send({ removeDevice: { device: newDeviceId() } });
+		expect(await back.client.json()).toEqual({ ok: { what: "removeDevice" } });
+		expect((await stored(mac.pairing)).get("meta")).toMatchObject({ left: [left] });
+	});
+
+	it("keeps sixteen notices at most, the newest, each for 60 days at most (#1085)", async () => {
+		const mac = await register();
+		const lefts: { device: string; at: number; notice: string }[] = [];
+		for (let index = 0; index < 17; index++) {
+			// Past the minute's ten join windows.
+			vi.setSystemTime(Date.now() + 10 * 1000);
+			const phone = await addPhone(mac);
+			const leave = await leaves(mac.pairing, phone, Date.now(), true);
+			const left = { device: phone.device, at: leave.at, notice: leave.notice };
+			expect(await mac.client.json()).toEqual({ online: { device: phone.device } });
+			expect(await mac.client.json()).toEqual({ left });
+			lefts.push(left);
+		}
+		mac.client.close();
+		const back = await macHello(mac);
+		expect(back.ready.left).toEqual(lefts.slice(1));
+		back.client.close();
+
+		// 59 days on, the Mac connects and is told again; the pairing lives on from then.
+		vi.setSystemTime(Date.now() + 59 * DAY);
+		const later = await macHello(mac);
+		expect(later.ready.left).toEqual(lefts.slice(1));
+		later.client.close();
+		vi.setSystemTime(Date.now() + 2 * DAY);
+		await runDurableObjectAlarm(pairingObject(mac.pairing));
+		expect((await stored(mac.pairing)).get("meta")).toMatchObject({ left: [] });
+		const last = await macHello(mac);
+		expect(last.ready.left).toEqual([]);
+	});
+
+	it("does not count a removeDevice that forgets a notice, so a Mac past its day can still confirm one (#1085)", async () => {
+		const mac = await register();
+		const phone = await addPhone(mac);
+		const leave = await leaves(mac.pairing, phone, Date.now(), true);
+		expect(await mac.client.json()).toEqual({ online: { device: phone.device } });
+		expect(await mac.client.json()).toEqual({ left: { device: phone.device, at: leave.at, notice: leave.notice } });
+		await runInDurableObject(pairingObject(mac.pairing), (instance: Pairing) => {
+			instance.limits = { ...instance.limits, messagesPerSecond: 1 };
+		});
+		// A second of its own, with nothing counted in it yet.
+		vi.setSystemTime(Date.now() + 1000);
+		mac.client.send({ removeDevice: { device: phone.device } });
+		expect(await mac.client.json()).toEqual({ ok: { what: "removeDevice" } });
+		// The second's one message is still there for a message that is counted; the confirmation was not.
+		mac.client.send({ take: {} });
+		expect(await mac.client.json()).toEqual({ taken: { count: 0 } });
 		expect((await stored(mac.pairing)).get("meta")).toMatchObject({ left: [] });
 	});
 });

@@ -52,8 +52,17 @@ import { type Env, readSettings, type Settings } from "./settings.ts";
 
 /** How long a connection has to prove itself (3.4: ten seconds). */
 const PROVE_WITHIN = 10 * 1000;
-/** Connections waiting to prove themselves, at most; a newer one closes the oldest. */
-const MAX_WAITING = 16;
+/**
+ * Connections waiting to prove themselves, at most. Past it a newcomer is refused: no socket that has said its first
+ * message, or proved itself, is ever closed to make room for one that has not (#1085).
+ */
+const MAX_WAITING = 64;
+/**
+ * How long a connection has to send its first message (`hello` or `register`) before it may be closed to make room for
+ * a newcomer when `MAX_WAITING` wait. An end sends it as soon as its socket opens, one round trip after the relay took
+ * it; one that has said nothing for this long is no end of the pairing's, and gives up only its own place.
+ */
+const FIRST_WITHIN = 5 * 1000;
 /** A pending pairing, which no device was ever added to, is deleted after 15 minutes (6.6). */
 const PENDING_FOR = 15 * 60 * 1000;
 /** How often the time an end was last connected is written, at most. */
@@ -62,7 +71,11 @@ const TOUCH_EVERY = 60 * 1000;
 const IDLE_FOR = 60 * DAY;
 /** A join window lasts five minutes at most (5.3). */
 const WINDOW_FOR = 5 * 60 * 1000;
-/** Three refused joins close the window (3.3). */
+/**
+ * Three refused joins that gave the window's token close the window (3.3). A join with a wrong token is refused and not
+ * counted (#1085): a 32-byte token cannot be guessed, so counting wrong ones would protect nothing, and would let anyone
+ * who knows the pairing's id close the owner's window with three made-up ones.
+ */
 const WINDOW_TRIES = 3;
 /** Phones that may join one window: the engine needs to see a second claim to close it (3.3 step 6). */
 const WINDOW_JOINS = 3;
@@ -77,6 +90,10 @@ const MINUTE = 60 * 1000;
 const MAX_DEVICES = 5;
 /** A Mac socket that has sent nothing, not even a ping, for this long is taken for gone (it pings every 30 seconds). */
 const MAC_GONE_AFTER = 90 * 1000;
+/** Phones' leave notices kept for the Mac at most (#1085); past it the oldest goes. Only a listed phone's leave adds one. */
+const MAX_LEFT = 16;
+/** How long a leave notice is kept for a Mac that does not confirm it: as long as a pairing with no connection lives. */
+const LEFT_FOR = IDLE_FOR;
 const PING = '{"ping":{}}';
 const PONG = '{"pong":{}}';
 
@@ -93,15 +110,21 @@ type Meta = {
 	blocked: Record<string, number>;
 	window: Window | null;
 	/**
-	 * Devices that left while the Mac was away, which it is told when it next connects (3.6), each with the time and the
-	 * notice its phone signed for the Mac. At most five: only the Mac adds a device, and the list is emptied when it connects.
+	 * Devices that left, each with the time and the notice its phone signed for the Mac (3.6), and when the relay took it
+	 * (`since`; absent from a record written before #1085). Each is sent to the Mac at once if a Mac socket is open, and in
+	 * every `ready` until the Mac confirms it has acted on it by removing that device (`removeDevice`), which pi² Remote
+	 * does for every device it revokes, so that a notice sent into a Mac socket that was dead, or a `ready` that never
+	 * arrived, is not lost (#1085). At most `MAX_LEFT`, each for `LEFT_FOR` at most.
 	 */
-	left: Left[];
+	left: KeptLeft[];
 	/** When the join windows of the last minute were opened, for their limit (`WINDOWS_A_MINUTE`). */
 	opened?: number[];
 };
 
 type Window = { id: string; tokenHash: string; expires: number; tries: number; joins: number };
+
+/** A phone's leave notice as kept for the Mac: what `left` says, and when the relay took it. */
+type KeptLeft = Left & { since?: number };
 
 /** A device's slot: listed once the Mac added it; until then, a phone that joined the open window. */
 type Device = {
@@ -228,13 +251,28 @@ export class Pairing extends DurableObject<Env> {
 		if ((route !== "hello" && route !== "register") || pairing === null) return new Response(null, { status: 400 });
 		const now = Date.now();
 
+		// Room for a newcomer is made only by closing sockets that have not sent their first message within FIRST_WITHIN,
+		// oldest first; if none has, the newcomer is refused. A socket that said its hello and is proving itself, or one
+		// that proved itself, never gives up its place to one that has not (#1085), whoever opens however many.
+		const [client, server] = Object.values(new WebSocketPair());
 		const waiting = this.sockets().filter(([, attachment]) => !isReady(attachment));
 		if (waiting.length >= MAX_WAITING) {
-			const [oldest] = waiting.sort(([, a], [, b]) => a.at - b.at)[0];
-			this.refuse(oldest, "too-many");
+			let room = MAX_WAITING - waiting.length;
+			for (const [ws, attachment] of waiting.sort(([, a], [, b]) => a.at - b.at)) {
+				if (room > 0) break;
+				if (!saidNothing(attachment) || now - attachment.at < FIRST_WITHIN) continue;
+				this.refuse(ws, "timeout");
+				room += 1;
+			}
+			if (room <= 0) {
+				// Taken outside hibernation, only to be told why and closed: it never counts among the pairing's sockets.
+				server.accept();
+				send(server, { refused: { why: "too-many" } });
+				server.close(CLOSE["too-many"], "too-many");
+				return new Response(null, { status: 101, webSocket: client });
+			}
 		}
 
-		const [client, server] = Object.values(new WebSocketPair());
 		this.ctx.acceptWebSocket(server);
 		server.serializeAttachment({ at: now, kind: route, pairing } satisfies Attachment);
 		await this.schedule(now + PROVE_WITHIN);
@@ -267,7 +305,7 @@ export class Pairing extends DurableObject<Env> {
 		const control =
 			attachment.kind === "mac" &&
 			!pending &&
-			((read?.type === "removeDevice" && this.devices[read.device] !== undefined) ||
+			((read?.type === "removeDevice" && (this.devices[read.device] !== undefined || meta.left.some((left) => left.device === read.device))) ||
 				(read?.type === "closeJoin" && meta.window !== null) ||
 				read?.type === "deletePairing");
 		if (!control) {
@@ -328,6 +366,12 @@ export class Pairing extends DurableObject<Env> {
 		for (const [sender, until] of Object.entries(meta.blocked)) {
 			if (until > now) continue;
 			delete meta.blocked[sender];
+			changed = true;
+		}
+		// Leave notices the Mac never confirmed go after LEFT_FOR; one kept before #1085, with no time, is timed from now.
+		const left = meta.left.filter((kept) => (kept.since ?? now) + LEFT_FOR > now).map((kept) => ({ ...kept, since: kept.since ?? now }));
+		if (left.length !== meta.left.length || meta.left.some((kept) => kept.since === undefined)) {
+			meta.left = left;
 			changed = true;
 		}
 		// The push counts of an hour that is over are not kept past it.
@@ -420,6 +464,9 @@ export class Pairing extends DurableObject<Env> {
 		if (meta === null) return this.refuse(ws, "unknown-pairing");
 		if (attachment.kind === "mac?") {
 			if (!(await verifySignature(meta.relayKey, signature, proofText("mac", meta.pairing, "", challenge)))) return this.refuse(ws, "signature");
+			// The pairing may have been deleted while the signature was checked (#1085), as the device's and the join's paths
+			// check too: nothing is marked ready on a pairing that is gone.
+			if (this.meta !== meta) return this.refuse(ws, "unknown-pairing");
 			// A Mac socket is connected and alive (or proved itself while this one's signature was being checked).
 			if (this.macAlive(now)) return this.anotherMac(ws);
 			const old = this.mac();
@@ -431,15 +478,12 @@ export class Pairing extends DurableObject<Env> {
 					devices: Object.entries(this.devices)
 						.filter(([, device]) => device.listed)
 						.map(([device]) => ({ device, online: this.deviceSocket(device) !== null })),
-					left: meta.left,
+					// Every notice not yet confirmed, again: kept until the Mac removes its device (#1085).
+					left: meta.left.map(leftNotice),
 					pending: meta.pendingUntil !== null,
 					mail: this.mailbox.count("mac"),
 				},
 			});
-			if (meta.left.length > 0) {
-				meta.left = [];
-				await this.save();
-			}
 			for (const [socket, other] of this.sockets()) {
 				if (other.kind === "device" || other.kind === "joined") send(socket, { mac: { online: true } });
 			}
@@ -463,15 +507,16 @@ export class Pairing extends DurableObject<Env> {
 
 	/**
 	 * A phone's join (3.3 step 2): the window is open, the token is the window's, and its attestation is a genuine
-	 * pi² for iPhone's for this device key, with an App Attest key tied to no other pairing or device. Each refusal
-	 * counts against the window's three tries, and the third closes it.
+	 * pi² for iPhone's for this device key, with an App Attest key tied to no other pairing or device. A wrong token is
+	 * refused and not counted (`WINDOW_TRIES`); each refusal of a join that gave the window's token counts against the
+	 * window's three tries, and the third closes it.
 	 */
 	private async join(ws: WebSocket, attachment: Attachment, join: Join, settings: Settings, now: number): Promise<void> {
 		const meta = this.meta;
 		if (meta === null || join.pairing !== meta.pairing) return this.refuse(ws, "unknown-pairing");
 		if (!this.windowOpen(now)) return this.refuse(ws, "window-closed");
 		const window = meta.window!;
-		if (!same(await sha256(join.token), fromBase64url(window.tokenHash, 32)!)) return this.refuseJoin(ws, window.id, "token");
+		if (!same(await sha256(join.token), fromBase64url(window.tokenHash, 32)!)) return this.refuse(ws, "token");
 
 		const deviceKey = publicKeyBytes(join.deviceKey)!;
 		const clientDataHash = await this.clientDataHash(fromBase64url(attachment.challenge!, 32)!, deviceKey);
@@ -560,6 +605,8 @@ export class Pairing extends DurableObject<Env> {
 			case "removeDevice":
 				// A device already gone is removed: the Mac asking again, after a failure it could not see, is answered as done.
 				await this.removeDevice(message.device, "removed");
+				// And its leave notice, if it left, is forgotten: the Mac has acted on it (#1085).
+				await this.forgetLeft(message.device);
 				return ok(ws, "removeDevice");
 			case "deletePairing":
 				ok(ws, "deletePairing");
@@ -638,16 +685,20 @@ export class Pairing extends DurableObject<Env> {
 				if (!(await verifySignature(device.key, message.signature, proofText("leave", meta.pairing, id, attachment.challenge!)))) {
 					return this.refuse(ws, "signature");
 				}
-				await this.removeDevice(id, "left");
+				// Removed, or the pairing deleted, while the signature was checked: its socket is closed already, and the Mac
+				// has nothing left to be told.
+				if (this.meta !== meta || this.devices[id] !== device) return this.refuse(ws, "removed");
 				// The phone's notice goes to the Mac as it came: the relay cannot check it, and the Mac believes nothing else.
+				// It is kept, in the same write that forgets the slot, until the Mac confirms it by removing the device (#1085):
+				// a Mac socket that looks open may be dead (a Mac gone to sleep without closing it), and what is sent into it is
+				// lost. The alarm, always set for the idle pairing's 60 days from a time no later than now, sees to its age.
 				const left: Left = { device: id, at: message.at, notice: message.notice };
+				const keyIds = this.dropSlot(id, "left");
+				meta.left = [...meta.left.filter((kept) => kept.device !== id), { ...left, since: now }].slice(-MAX_LEFT);
+				await this.save();
 				const mac = this.mac();
 				if (mac !== null) send(mac, { left });
-				else if (this.meta !== null) {
-					this.meta.left.push(left);
-					await this.save();
-				}
-				return;
+				return this.untie(meta.pairing, id, keyIds);
 			}
 			default:
 				return this.refuse(ws, "malformed");
@@ -807,6 +858,18 @@ export class Pairing extends DurableObject<Env> {
 			if (attachment.kind !== "mac" && attachment.device === id) this.refuse(ws, why);
 		}
 		return keyIds;
+	}
+
+	/**
+	 * Forgets a phone's leave notice once the Mac has removed its device (#1085): pi² Remote removes every device it
+	 * revokes, so a `removeDevice` naming a device that left shows that the Mac has acted on its notice, or has no such
+	 * device to act on. Writes only when there was one.
+	 */
+	private async forgetLeft(device: string): Promise<void> {
+		const meta = this.meta;
+		if (meta === null || !meta.left.some((left) => left.device === device)) return;
+		meta.left = meta.left.filter((left) => left.device !== device);
+		await this.save();
 	}
 
 	/** Unties App Attest keys, as well as it can: a call that fails leaves a tie that goes by itself (claims.ts). */
@@ -1068,6 +1131,7 @@ export class Pairing extends DurableObject<Env> {
 			if (meta.pendingUntil !== null) times.push(meta.pendingUntil);
 			times.push(...Object.values(meta.blocked));
 			times.push(meta.lastSeen + IDLE_FOR);
+			for (const kept of meta.left) if (kept.since !== undefined) times.push(kept.since + LEFT_FOR);
 			const expiry = this.mailbox.nextExpiry();
 			if (expiry !== null) times.push(expiry);
 			const pushesEnd = this.pushCounts.ends;
@@ -1084,6 +1148,16 @@ export class Pairing extends DurableObject<Env> {
 
 function isReady(attachment: Attachment): boolean {
 	return attachment.kind === "mac" || attachment.kind === "device" || attachment.kind === "joined";
+}
+
+/** A socket that has not sent its first message yet. */
+function saidNothing(attachment: Attachment): boolean {
+	return attachment.kind === "hello" || attachment.kind === "register";
+}
+
+/** A kept leave notice as `left` and `ready` say it: without the time the relay took it. */
+function leftNotice({ device, at, notice }: KeptLeft): Left {
+	return { device, at, notice };
 }
 
 function send(ws: WebSocket, message: object): void {

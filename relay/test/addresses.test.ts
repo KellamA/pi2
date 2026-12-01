@@ -364,8 +364,22 @@ describe("registrations by address", () => {
 		vi.setSystemTime(NOON + 4 * HOUR);
 		const refused = await knock(null, quad);
 		expect(refused.status).toBe(429);
-		// The first of the day's twenty is a day old at noon tomorrow (though the day's object is another by then).
-		expect(refused.headers.get("Retry-After")).toBe(String(20 * HOUR / 1000));
+		// A day is the UTC day (#1085): the counts start afresh at midnight, when the day's object is another, and that is
+		// when it may come again, not when the first of the twenty is a day old.
+		expect(refused.headers.get("Retry-After")).toBe(String(8 * HOUR / 1000));
+		vi.setSystemTime(NOON + 12 * HOUR);
+		await register(quad);
+	});
+
+	it("says no hour's refusal lasts past midnight UTC, when the address's counts start afresh (#1085)", async () => {
+		const quad = newQuad();
+		vi.setSystemTime(NOON + 11 * HOUR + 30 * 60 * 1000);
+		for (let index = 0; index < 5; index++) await register(quad);
+		const refused = await knock(null, quad);
+		expect(refused.status).toBe(429);
+		expect(refused.headers.get("Retry-After")).toBe(String(30 * 60));
+		vi.setSystemTime(NOON + 12 * HOUR);
+		await register(quad);
 	});
 
 	it("refuses a connection with no address, or one that does not read as one, before any object is woken", async () => {
@@ -589,7 +603,8 @@ describe("an IPv6 address's block", () => {
 		vi.setSystemTime(NOON + 4 * HOUR);
 		const refused = await knock(null, block(0xfff));
 		expect(refused.status).toBe(429);
-		expect(refused.headers.get("Retry-After")).toBe(String((20 * HOUR) / 1000));
+		// Until midnight UTC, when the block's counts start afresh (#1085).
+		expect(refused.headers.get("Retry-After")).toBe(String((8 * HOUR) / 1000));
 	});
 
 	it(`takes ${BLOCK_CONNECTIONS_A_MINUTE} connections a minute from a /48's /64s in twelve writes of its own, a /64 meeting its own ${CONNECTIONS_A_MINUTE} first; refuses the next, counting it nowhere`, async () => {
@@ -804,7 +819,7 @@ describe("the tunnelling ranges, 6to4 and Teredo", () => {
 		vi.setSystemTime(day + 4 * HOUR);
 		const held = await knock(null, sixToFourOf(newQuad()));
 		expect(held.status).toBe(429);
-		expect(held.headers.get("Retry-After")).toBe(String((20 * HOUR) / 1000));
+		expect(held.headers.get("Retry-After")).toBe(String((8 * HOUR) / 1000));
 	});
 
 	it(`takes one address's ${CONNECTIONS_A_MINUTE} connections a minute from a whole range, then holds it in the Worker; connections as a chosen IPv4 address's 6to4 or Teredo address take nothing of its own`, async () => {

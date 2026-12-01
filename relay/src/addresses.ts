@@ -193,6 +193,11 @@ function readGroups(text: string, last: boolean): number[] | null {
  * on the passes since the last load, never on a mark, so a mark stays at most twice what passed however often the
  * object leaves memory: by induction, base ≤ 2 × what passed before it, and the ladder ≤ 2 × what passed since.
  */
+/** The next midnight UTC after `now`, when the day's key, and so every address's object, changes. */
+function nextMidnight(now: number): number {
+	return (Math.floor(now / DAY) + 1) * DAY;
+}
+
 function markFor(count: number, base: number, limit: number): number {
 	const since = count - base;
 	return Math.min(limit, base + (since <= 2 ? since : 2 ** Math.ceil(Math.log2(since))));
@@ -271,13 +276,16 @@ export class Address extends DurableObject<Env> {
 	private async count(registering: boolean, limits: Limits, by: "group" | "block", block: DurableObjectStub<Address> | null): Promise<BlockAdmission> {
 		await this.load();
 		const now = Date.now();
+		// The address's counts start afresh at midnight UTC, when its object's name changes (`addressNames`): no refusal
+		// lasts past it, and none says it does (#1085).
+		const midnight = nextMidnight(now);
 		const refused = this.connectionsRefused(now, limits);
-		if (refused !== null) return { pass: false, until: refused, limit: "connections", by };
+		if (refused !== null) return { pass: false, until: Math.min(refused, midnight), limit: "connections", by };
 		this.times = this.times.filter((time) => now - time < DAY);
 		if (registering) {
 			const hour = this.times.filter((time) => now - time < HOUR);
-			if (this.times.length >= limits.registrationsADay) return { pass: false, until: this.times[0] + DAY, limit: "registrations", by };
-			if (hour.length >= limits.registrationsAnHour) return { pass: false, until: hour[0] + HOUR, limit: "registrations", by };
+			if (this.times.length >= limits.registrationsADay) return { pass: false, until: Math.min(this.times[0] + DAY, midnight), limit: "registrations", by };
+			if (hour.length >= limits.registrationsAnHour) return { pass: false, until: Math.min(hour[0] + HOUR, midnight), limit: "registrations", by };
 		}
 		const minute = Math.floor(now / MINUTE);
 		// Counted at once, so that the connections that come while the block is asked see this one; given back if the
