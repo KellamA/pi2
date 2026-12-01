@@ -502,7 +502,10 @@ for f in relay/src/index.ts app/Sources/RemoteKit/Relay/Client.swift app/Sources
 	iphone/Tests/PushTests.swift iphone/Tests/NotificationsTests.swift iphone/Tests/TestMac.swift \
 	iphone/Tests/RemoteStandIns.swift engine/src/testswitches.ts engine/test/testswitches.ts engine/src/presented.ts \
 	engine/test/presented.ts app/Sources/PeerKit/PeerCheck.swift app/Sources/pi2-peer/main.swift \
-	app/Sources/pi2-peer-check/main.swift app/Sources/pi2/DevicesSettings.swift app/build.sh app/release.sh; do
+	app/Sources/pi2-peer-check/main.swift app/Sources/pi2/DevicesSettings.swift app/build.sh app/release.sh \
+	iphone/Release.xcconfig iphone/Sources/App/Base.xcconfig iphone/Tests/RelayPairingTests.swift \
+	iphone/Tests/RelayNotificationsTests.swift iphone/Tests/LyingRelay.swift iphone/Tests/PassingRelay.swift \
+	iphone/Sources/Intents/IntentRun.swift iphone/Tests/IntentsTests.swift iphone/Sources/Store/StoreSeal.swift; do
 	pr owned OPEN BLOCKED null
 	files "$f"
 	run owned
@@ -512,7 +515,9 @@ done
 for f in engine/src/answer.ts engine/src/answers.tsx engine/src/state.ts engine/src/main.ts app/Sources/pi2/ContentView.swift \
 	scripts/issue .github/PULL_REQUEST_TEMPLATE.md docs/iphone.md x/relay/y.ts iphone/Common/Accent.swift \
 	iphone/Widgets/Info.plist iphone/ShareExtension/Info.plist iphone/Info.plist.orig iphone/Sources/Outbox/Outbox.swift \
-	iphone/Tests/WidgetsTests.swift app/Sources/PeerKitten/x.swift app/build.sh.orig; do
+	iphone/Tests/WidgetsTests.swift app/Sources/PeerKitten/x.swift app/build.sh.orig \
+	iphone/Release.xcconfig.orig app/Base.xcconfig iphone/Sources/Store/PhoneStore.swift iphone/Tests/StoreOutboxTests.swift \
+	engine/package-lock.json engine/scripts/patch-dependencies.ts; do
 	pr not-owned OPEN BLOCKED null
 	files "$f"
 	still_running

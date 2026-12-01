@@ -289,7 +289,7 @@ cd app && swift build --product pi2-remote-fuzz && .build/debug/pi2-remote-fuzz 
 scripts/check-protected-targets && scripts/test-check-protected-targets
 ```
 
-The same script holds pi² Remote's three targets to their folders (#675), fails if anything but pi² Remote's program, its check and the fuzzer depends on its code, if a product names it, if the package's Swift tools version is not 6.0.0, if the package sets a language mode of its own (which could turn off the protected targets' data-race checks), or if any Swift file names `@testable import` of RemoteKit or pi² Remote.
+The same script holds pi² Remote's three targets to their folders (#675), fails if anything but pi² Remote's program, its check and the fuzzer depends on its code, if a product names it, if the package's Swift tools version is not 6.0.0, if the package sets a language mode of its own (which could turn off the protected targets' data-race checks), or if any Swift file names `@testable import` of RemoteKit or pi² Remote. It holds `PeerKit`, `pi2-peer` and `pi2-peer-check` the same way: nothing may depend on the helper or its check, and nothing but those two on `PeerKit` (#1123). Another target's path or sources are read through any link on the way, so a link into a protected folder counts as the folder, and a protected folder may not be a link; and `app/` may hold no version-specific manifest (`Package@swift-6.1.swift` and the like), which SwiftPM would build from in place of `Package.swift` on that toolchain (#1123).
 
 RemoteKit builds for iOS as well as macOS, and CI builds it for iOS too:
 
