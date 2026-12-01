@@ -40,10 +40,12 @@ pi2-681); every command but create works only on a simulator this checkout's cre
                          --runtime <runtime id> (default: the newest iOS), --derived-data <folder> (where build,
                          test and run put and find the build; default $PI2_SCRATCH/iphone-build, or
                          iphone/build/DerivedData without one; never under ~/Library).
-  build <name>           Build the app for it, unsigned, at nice 15. --release for a Release build.
-  test <name>            Run the app's unit tests on it, unsigned, at nice 15. A simulator that is shut down is
-                         booted first (five minutes at most), and waited on until its SpringBoard has run 20
-                         seconds (two minutes at most). It stays booted after the run, holding some GB of
+  build <name>           Build the app for it, unsigned, at nice 15, for the simulator's architecture alone.
+                         --release for a Release build.
+  test <name>            Run the app's unit tests on it, unsigned, at nice 15: build them, then run them. A
+                         simulator that is shut down is booted while they build (five minutes at most once the
+                         build is done), and waited on until its SpringBoard has run 20 seconds (two minutes at
+                         most) before they run. It stays booted after the run, holding some GB of
                          memory, until shutdown or delete, which shuts it down: delete it once you are done.
                          --repeat N runs each test N times
                          (up to 1000) in one build, and ends with one line: how many iterations passed and
@@ -172,25 +174,46 @@ resolve() {
 # Seconds on the clock: what every wait here is bounded by, never a count of its turns (#1128).
 clock() { date +%s; }
 
-# How long a boot may take, on the clock: a new simulator's first boot takes a minute or two on a busy Mac. Past it
-# the boot is given up, rather than wait for ever on a simulator that never says it is booted.
+# How long a boot may take, on the clock: a new simulator's first boot takes a minute or two on a busy Mac, and four to
+# six on GitHub's runners (#1146). Past it the boot is given up, rather than wait for ever on a simulator that never
+# says it is booted. A boot started early, as test starts one before it builds, is given as long again from the moment
+# the run has nothing left to do but wait for it.
 boot_seconds=300
+
+# The boot started and not yet waited for: the pid of its `xcrun simctl bootstatus -b`, which boots the simulator and
+# ends once it is booted.
+booting=
+start_boot() {
+	[[ $state == Booted || -n $booting ]] && return
+	xcrun simctl bootstatus "$udid" -b >/dev/null &
+	booting=$!
+}
+
+# xcrun runs simctl as its child: both are stopped, by their pids, never by a name. The simulator itself is not shut
+# down: it goes on booting, and the next command finds it so.
+stop_boot() {
+	[[ -n $booting ]] || return 0
+	pkill -P "$booting" 2>/dev/null
+	kill "$booting" 2>/dev/null
+	wait "$booting" 2>/dev/null
+	booting=
+}
+trap stop_boot EXIT
+
 boot() {
 	[[ $state == Booted ]] && return
-	xcrun simctl bootstatus "$udid" -b >/dev/null &
-	local booting=$! deadline=$(($(clock) + boot_seconds))
+	start_boot
+	local deadline=$(($(clock) + boot_seconds))
 	while kill -0 "$booting" 2>/dev/null; do
 		if (($(clock) >= deadline)); then
-			# xcrun runs simctl as its child: both are stopped, by their pids, never by a name.
-			pkill -P "$booting" 2>/dev/null
-			kill "$booting" 2>/dev/null
-			wait "$booting" 2>/dev/null
+			stop_boot
 			die "$udid did not finish booting within ${boot_seconds}s: scripts/iphone-sim shutdown $name, then try again"
 		fi
 		# A fifth of a second: the run goes on at most that long after the boot.
 		sleep 0.2
 	done
-	wait "$booting" || die "could not boot $udid"
+	wait "$booting" || { booting=; die "could not boot $udid"; }
+	booting=
 	state=Booted
 }
 
@@ -346,15 +369,22 @@ repeat_summary() {
 	' "$1"
 }
 
+# xcodebuild <action> in <configuration>, for this simulator, with the options after them. ONLY_ACTIVE_ARCH=YES builds
+# the simulator's own architecture alone (arm64 on Apple silicon), as the project's Debug configuration does already:
+# its Release configuration leaves it at Xcode's default, NO, which for a simulator builds x86_64 as well, and that
+# second architecture was a third of CI's Release build (#1146) while proving nothing the first does not. Nothing in the
+# app or the targets it shares is written for one architecture, and what TestFlight is sent is built for iOS devices,
+# arm64 alone, by scripts/iphone-release.
 xcodebuild_for() {
 	local action=$1 configuration=$2
+	shift 2
 	nice -n 15 xcodebuild "$action" \
 		-project "$project" -scheme pi2 -configuration "$configuration" \
 		-destination "platform=iOS Simulator,id=$udid" \
 		-derivedDataPath "$derived_data" -packageCachePath "$derived_data/PackageCache" \
 		-parallel-testing-enabled NO \
-		${xcode_options[@]+"${xcode_options[@]}"} \
-		CODE_SIGNING_ALLOWED=NO
+		"$@" \
+		ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
 }
 
 check_text_size() {
@@ -454,9 +484,20 @@ build | test)
 	[[ -z $repeat || -z $quiet ]] ||
 		refuse "--repeat counts the runs from each test's lines in xcodebuild's output, which -quiet leaves out: drop -quiet"
 	derived_data=$(derived_data_folder "$derived_data") || exit
-	[[ $command != test ]] || boot_and_settle
+	if [[ $command == build ]]; then
+		xcodebuild_for build "$configuration" ${xcode_options[@]+"${xcode_options[@]}"}
+		exit
+	fi
+	# What `xcodebuild test` does, in its two halves (#1146): the build, with the simulator booting meanwhile, then the
+	# run, once the boot is over and SpringBoard has settled. A new simulator's first boot took four to six minutes on
+	# GitHub's runners, which the run used to wait out before it compiled anything. The build reads nothing of the
+	# simulator but its id; the run is given the same project, scheme, configuration, destination and derived data, and
+	# runs the tests that build made. -quiet goes to both; which tests, how often and where the results go, to the run.
+	start_boot
+	xcodebuild_for build-for-testing "$configuration" ${quiet:+-quiet} || exit
+	boot_and_settle
 	if [[ -z $repeat ]]; then
-		xcodebuild_for "$command" "$configuration"
+		xcodebuild_for test-without-building "$configuration" ${xcode_options[@]+"${xcode_options[@]}"}
 		exit
 	fi
 	xcode_options+=(-test-iterations "$repeat")
@@ -464,7 +505,7 @@ build | test)
 	# The whole output stays for reading what failed, and is read again for the line that sums it up.
 	mkdir -p -- "$derived_data/Logs" || die "cannot make $derived_data/Logs"
 	log="$derived_data/Logs/iphone-sim-test-repeat.log"
-	xcodebuild_for "$command" "$configuration" 2>&1 | tee "$log"
+	xcodebuild_for test-without-building "$configuration" "${xcode_options[@]}" 2>&1 | tee "$log"
 	status=${PIPESTATUS[0]}
 	repeat_summary "$log"
 	exit "$status"
