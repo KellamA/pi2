@@ -83,7 +83,7 @@ jobs:
             rm -f "$RUNNER_TEMP/ci-runners.json"
             echo "The request about the owner's runner failed or took more than five seconds: every macOS job on GitHub's runners."
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request: the merge commit CI tests, and main's commit it was made on. A push: the pushed commit and
           # its first parent, which for a merge is main before it.
@@ -199,8 +199,8 @@ jobs:
       run:
         working-directory: engine
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
           cache: npm
@@ -217,8 +217,8 @@ jobs:
       run:
         working-directory: app/Web
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
       # Markdown, escaping, tool summaries, diffs, what a selection copies as and what Return does in an answer. No dependencies to install.
@@ -239,7 +239,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: scripts/test-issue
@@ -256,6 +256,9 @@ jobs:
       - run: node --test scripts/test-rerun-if-no-runner.mjs
       # What scripts/ci-runner-clean removes and keeps on the owner's runner, in a stand-in of it with stand-in tools (#990).
       - run: scripts/test-ci-runner-clean
+      # The workflows themselves, read as text: every action pinned to a commit, and what the jobs that hold secrets may
+      # run and hold (#1092).
+      - run: node --test scripts/test-workflows.mjs
 
   relay:
     name: Relay (tests)
@@ -269,10 +272,10 @@ jobs:
       run:
         working-directory: relay
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
           cache: npm

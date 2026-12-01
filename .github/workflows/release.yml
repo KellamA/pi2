@@ -23,7 +23,7 @@ jobs:
     # Secrets live in this environment, so they can be limited to tags and need an approval if you want one.
     environment: release
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the build number is the number of commits
 
@@ -42,7 +42,7 @@ jobs:
           grep -q "^## $version\$" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version."; exit 1; }
 
       # The official Node build, which only uses macOS's own libraries, so it can be copied into the app.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
           cache: npm
