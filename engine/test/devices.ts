@@ -953,12 +953,15 @@ class Phone {
 	await wire();
 	const saved = { ...remoteHooks };
 	// remote.ts in this process, with no pi² Remote to start (no bundle, no stand-in): its handlers are stand-ins that
-	// say they ran.
+	// say they ran, and what they were called on.
 	const ran: string[] = [];
-	const ranHandler = (name: string) => async () => {
-		ran.push(name);
-		return {};
-	};
+	const calledOn: unknown[] = [];
+	const ranHandler = (name: string) =>
+		async function (this: unknown) {
+			ran.push(name);
+			calledOn.push(this);
+			return {};
+		};
 	wireRemote({ log: () => {}, bundle: null, handlers: { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort") }, greet: () => {}, drop: () => {}, approvalSwitch: () => null, approvalHidden: () => false });
 	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
 	const current = { hello: { addresses: [] } } as unknown as Parameters<(typeof helperRequests)[string]>[0];
@@ -979,6 +982,9 @@ class Phone {
 	const widening = () => racing.item(pairing, "inbox.decide", { id: "a", decision: "always" });
 	assert.deepEqual(await mailbox(racing, widening()), { taken: true, outcome: "done" }, "with nothing meanwhile, a widening answer by mailbox runs");
 	assert.deepEqual(ran, ["inbox.decide"]);
+	// A handler a device's request reaches is called unbound, as one from the socket is (#1131): a handler that read
+	// `this` would otherwise have every request of the table, past what the device may send.
+	assert.deepEqual(calledOn, [undefined], "its handler is called on nothing, not on the table of requests");
 	assert.equal((await entries()).findLast((entry) => entry.device === racing.id)?.widens, true, "its entry says it widened reach");
 	ran.length = 0;
 	const refusedWhile = async (what: string, step: () => Promise<unknown>, why: string) => {
