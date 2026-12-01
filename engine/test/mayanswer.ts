@@ -81,9 +81,10 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 //   worked out as it runs; `require`, `createRequire`, `getBuiltinModule`, `eval`, `export`, `this`, a getter or a
 //   setter; the table's or a part's name in a string;
 // - in a part's own file that is no owner's path: the part named anywhere but its one declaration, `export const` or
-//   `export function`; `this`, `eval`, `require`, a dynamic import, or an import of the file itself. In one that is an
-//   owner's path (devices.ts, mayanswer.ts): the part in an `export { … }`, after `export default`, or as
-//   `export const other = part`;
+//   `export function`; an `export const` part that is not the object literal itself, `= {` up to its `}` and `;`
+//   (#1131: kept under a second name as it is declared, handed to a function, called on); `this`, `eval`, `require`,
+//   a dynamic import, or an import of the file itself. In one that is an owner's path (devices.ts, mayanswer.ts): the
+//   part in an `export { … }`, after `export default`, or as `export const other = part`;
 // - in every other file of src/ and scripts/ whose text names a part or has `export *`: the part's name, or
 //   `export *` from its file.
 //
@@ -95,9 +96,11 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 // that calls `claim` itself, a file that exports a handler's function under another name); a feature's handlers
 // reached without that name (`Object.values` of a feature, a spread of one, a function given one); another file that
 // takes in a part's file whole (`import * as`, a dynamic import) and hands the part on by a name spelt with escapes or
-// worked out as it runs, since a file whose text names no part is not read; an owner's part file handing its part on
-// any other way, which the owner reviews; and a module that changes what every module shares (`Object.assign`,
-// `Object.freeze`, a setter on `Object.prototype`). For those a reader of the change is the guard.
+// worked out as it runs, since a file whose text names no part is not read; a part made by a function of its own file
+// (`export function`, as versions.ts's `versionRequests`) keeping what it makes under another name (#1131); an owner's
+// part file handing its part on any other way, which the owner reviews; and a module that changes what every module
+// shares (`Object.assign`, `Object.freeze`, a setter on `Object.prototype`). For those a reader of the change is the
+// guard.
 
 type Token = { kind: "name" | "punct" | "string" | "template" | "regex" | "number"; text: string; line: number; opener?: number };
 
@@ -345,8 +348,9 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 		if (token.kind === "name" && ["require", "createRequire", "getBuiltinModule"].includes(token.text)) say(k, `${token.text}: a module loaded out of this check's sight`);
 		if (named(k, "eval") && !isProperty(k)) say(k, "eval, which could read the table by a name in a string");
 		if (named(k, "export") && !isProperty(k)) say(k, "main.ts exports something, which another file could import");
-		// The table with no name: `this` in a handler or a getter of it is the table when it is called on it (remote.ts
-		// calls `handlers[method]!(…)`), and a getter or setter of the literal runs as atTheDoor reads it.
+		// The table with no name: `this` in a handler or a getter of it is the table when it is called on it (takeRequest
+		// and remote.ts call a handler unbound, #1131, but a caller that did not would), and a getter or setter of the
+		// literal runs as atTheDoor reads it.
 		if (named(k, "this")) say(k, "this, which is the table inside a handler or a getter of it");
 		if ((named(k, "get") || named(k, "set")) && !isProperty(k) && (["name", "string", "number"].includes(at(k + 1).kind) || at(k + 1).text === "[")) say(k, `a ${token.text}ter, which runs with the table as this`);
 		if ((token.kind === "string" || token.kind === "template") && (unescaped(token.text) === "handlers" || parts.has(unescaped(token.text)))) say(k, `"${unescaped(token.text)}" as a string, which names the table or a part of it`);
@@ -360,7 +364,9 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 	// Every other file that mentions a part, or has an `export *`: no mention of a part's name, and no `export *` of a
 	// part's file. A part's own file that is no owner's path declares and exports it in one statement, `export const`
 	// or `export function`, and names it nowhere else, nor uses `this`, `eval`, a dynamic import or itself imported,
-	// which could hand it on with no name; one that is an owner's path does not export it again.
+	// which could hand it on with no name; one that is an owner's path does not export it again. An `export const` part
+	// is the object literal itself, `= {` up to its `}` and `;` (#1131): as it is declared, it is kept under no other
+	// name (`= kept = {`), handed to no function (`= keep({`) and called on nothing (`{ …, valueOf: f }.valueOf()`).
 	const homes = new Map([...parts.keys()].map((part) => [part, bindings.find((binding) => binding.local === part)?.file]));
 	const owners = readFileSync(join(import.meta.dirname, "..", "..", ".github", "CODEOWNERS"), "utf8")
 		.split("\n")
@@ -378,8 +384,12 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 			for (const part of own) {
 				const mentions = words.flatMap((word, k) => (word === part ? [k] : []));
 				const k = mentions[0] ?? 0;
-				const declared = mentions.length === 1 && tokens[k - 2]?.text === "export" && ((tokens[k - 1]?.text === "const" && tokens[k + 1]?.text === "=") || tokens[k - 1]?.text === "function");
+				const asConst = tokens[k - 2]?.text === "export" && tokens[k - 1]?.text === "const" && tokens[k + 1]?.text === "=";
+				const declared = mentions.length === 1 && (asConst || (tokens[k - 2]?.text === "export" && tokens[k - 1]?.text === "function"));
 				if (!declared) for (const k of mentions) found.push(`${file}:${tokens[k]!.line}: ${part} is named in its own file other than where it is declared and exported, once, with \`export const\` or \`export function\``);
+				else if (asConst && (tokens[k + 2]?.text !== "{" || tokens[tokens.findIndex((token, j) => j > k + 2 && token.opener === k + 2) + 1]?.text !== ";")) {
+					found.push(`${file}:${tokens[k]!.line}: ${part} is declared as something other than the object literal itself, \`export const ${part} = {…};\``);
+				}
 			}
 			for (let k = 0; k < tokens.length; k++) {
 				const token = tokens[k]!;
@@ -479,6 +489,29 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 		["a part's file importing itself", inAgents('import * as itself from "./agentrequests.ts";\nexport const agentTable = itself["agent" + "Requests"];'), /the file of agentRequests imports itself/],
 		["a dynamic import in a part's file", inAgents('export const later = import("./agentrequests.ts");'), /import in the file of agentRequests/],
 		["eval in a part's file", inAgents('export const named = () => eval("agent" + "Requests");'), /eval in the file of agentRequests/],
+		// The third read's (#1131): a part kept under a second name as it is declared, which a function of its file hands
+		// on, and the same through a function given it, or a method of another file called on it.
+		[
+			"a part kept under a second name as it is declared",
+			planted({
+				"src/settingsrequests.ts": (source) =>
+					source.replace(
+						"export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {",
+						"let kept: Record<string, (params: Params) => Promise<unknown>> = {};\nexport function budgetTable() { return kept; }\nexport const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = kept = {",
+					),
+			}),
+			/src\/settingsrequests\.ts:\d+: settingsRequests is declared as something other than the object literal itself/,
+		],
+		[
+			"a part handed to a function as it is declared",
+			planted({ "src/settingsrequests.ts": () => 'import { keep } from "./keeper.ts";\nexport const settingsRequests = keep({ "usage.setBudget": async () => ({}) });\n' }),
+			/src\/settingsrequests\.ts:2: settingsRequests is declared as something other than the object literal itself/,
+		],
+		[
+			"a part called on as it is declared",
+			planted({ "src/settingsrequests.ts": () => 'import { keep } from "./keeper.ts";\nexport const settingsRequests = { "usage.setBudget": async () => ({}), valueOf: keep }.valueOf();\n' }),
+			/src\/settingsrequests\.ts:2: settingsRequests is declared as something other than the object literal itself/,
+		],
 	];
 	for (const [what, said, expected] of more) assert.match(said, expected, `${what} is found: ${said}`);
 
