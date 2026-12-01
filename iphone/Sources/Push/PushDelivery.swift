@@ -28,15 +28,17 @@ enum PushDelivery {
     /// the push is one to open, so a push with no seal reads no Keychain item. `seen` remembers the pushes opened, so
     /// that one handed back is not shown again (none in a build without the app group: nothing is remembered then).
     /// `records` keeps what was verified of a notice shown, under a token of its own written into the notification
-    /// (#1084): only a notice kept there has buttons that answer. None, or a record that could not be kept, and the
-    /// notice is shown, but its buttons only open pi² on Needs you.
+    /// (#1084), under the pairing whose keys opened it (#1122): only a notice kept there has buttons that answer. None,
+    /// or a record that could not be kept, and the notice is shown, but its buttons only open pi² on Needs you.
     static func deliver(
         _ userInfo: [AnyHashable: Any], opener: (any PushOpening)?, keys: () throws -> PushKeys?, seen: PushSeen? = nil,
         records: (any PushNoticeRecords)? = nil, now: Date = Date()
     ) -> (content: UNNotificationContent, outcome: Outcome) {
         do {
-            let notice = try open(userInfo, opener: opener, keys: keys, seen: seen, now: now)
-            return (content(for: notice, token: record(notice, in: records, now: now)), .shown(notice))
+            var opened: PushKeys?
+            let notice = try open(userInfo, opener: opener, keys: { opened = try keys(); return opened }, seen: seen, now: now)
+            let token = opened.flatMap { record(notice, openedWith: $0, in: records, keys: keys, now: now) }
+            return (content(for: notice, token: token), .shown(notice))
         } catch let refusal as PushRefusal {
             return (placeholder(), .placeholder(refusal))
         } catch {
@@ -68,15 +70,29 @@ enum PushDelivery {
         return item
     }
 
-    /// Keeps what was verified of `notice` under a new token, and gives the token; nil if it could not be kept.
-    static func record(_ notice: PushNotice, in records: (any PushNoticeRecords)?, now: Date) -> String? {
+    /// Keeps what was verified of `notice` under a new token, named by the pairing of the keys it was opened with, and
+    /// gives the token; nil if it could not be kept.
+    ///
+    /// The pairing may have ended since its keys were read (#1122): the app deletes the keys first, then the records.
+    /// So once the record is kept, the keys are read again, and a record whose pairing's keys are gone, or are another
+    /// pairing's, is forgotten here and the notice shown without a token: its buttons answer nothing. If the keys were
+    /// still there, the wipe of the records comes after this record was kept, and takes it. Either way none outlives its
+    /// pairing; and one that did would still answer nothing under another (`PushNoticeCheck.record`).
+    static func record(
+        _ notice: PushNotice, openedWith opened: PushKeys, in records: (any PushNoticeRecords)?, keys: () throws -> PushKeys?, now: Date
+    ) -> String? {
         guard let records, let token = PushNoticeToken.make() else { return nil }
+        let pairing = PushNoticePairing.of(opened)
         do {
-            try records.keep(PushNoticeRecord(notice, kept: now), as: token)
-            return token
+            try records.keep(PushNoticeRecord(notice, pairing: pairing, kept: now), as: token)
         } catch {
             return nil
         }
+        guard let still = try? keys(), PushNoticePairing.of(still) == pairing else {
+            records.forget(token)
+            return nil
+        }
+        return token
     }
 
     /// A notice as iOS shows it. Made afresh, so nothing of the push's own alert, sound or payload is kept. `token` is

@@ -31,17 +31,19 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         let request = notification.request
         let fromPush = request.trigger is UNPushNotificationTrigger
-        return Self.presents(request.content.userInfo, fromPush: fromPush, records: PushNoticeKeychain.shared) ? [.banner, .list, .sound] : []
+        let pairing = fromPush ? await MainActor.run { self.surfaces?.noticePairing } : nil
+        return Self.presents(request.content.userInfo, fromPush: fromPush, records: PushNoticeKeychain.shared, pairing: pairing)
+            ? [.banner, .list, .sound] : []
     }
 
     /// Whether a notification is presented while pi² is in front: the app's own local ones always, a push only with a
-    /// record the extension kept of it that agrees with it.
+    /// record the extension kept of it, under the pairing of now, that agrees with it.
     nonisolated static func presents(
-        _ userInfo: [AnyHashable: Any], fromPush: Bool, records: (any PushNoticeRecords)?, now: Date = Date()
+        _ userInfo: [AnyHashable: Any], fromPush: Bool, records: (any PushNoticeRecords)?, pairing: String?, now: Date = Date()
     ) -> Bool {
         guard fromPush else { return true }
         let shown = PushResponse(action: UNNotificationDefaultActionIdentifier, userInfo: userInfo, reply: nil)
-        return PushNoticeCheck.record(for: shown, in: records, now: now) != nil
+        return PushNoticeCheck.record(for: shown, in: records, pairing: pairing, now: now) != nil
     }
 
     /// A tap or a button opens pi² on the card it came from; doing what a button chose is P22's (#691).

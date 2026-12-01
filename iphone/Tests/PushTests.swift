@@ -591,6 +591,61 @@ struct PushTests {
         #expect(throws: PushRefusal.noKeys) { try PushMacRecord.keys(recordKey: Recorded.phoneRecordKey, macRecord: Data("{}".utf8)) }
     }
 
+    /// The extension reads only the four fields of the pairing record a push needs (#1122): a record with a field it does
+    /// not know, or with any other field changed or gone, still opens every push; one without a field it needs opens
+    /// none, and the extension's log line says why in fixed words, with nothing of the record in it.
+    @Test func theExtensionReadsOnlyWhatItNeedsOfThePairingRecord() throws {
+        let payload = try PairingPayload(
+            pairing: try #require(PairingID(Recorded.pairing)), macName: "Test Mac",
+            channelKey: Curve25519.KeyAgreement.PrivateKey().publicKey, identityKey: Recorded.macIdentityKey,
+            recordKey: Recorded.macRecordKey, secret: Data(repeating: 7, count: 32), relay: "ws://127.0.0.1:9/v1", addresses: [],
+            expires: 1_900_000_000)
+        let paired = try Paired(
+            device: try #require(DeviceID(Recorded.device)), pairing: payload.pairing, name: "Test Mac", addresses: [], homeKey: .random())
+        let written = try PairingRecord(payload: payload, paired: paired, at: Recorded.at).encoded()
+        let fields = try #require(try JSONSerialization.jsonObject(with: written) as? [String: Any])
+        func record(_ change: (inout [String: Any]) -> Void) throws -> Data {
+            var changed = fields
+            change(&changed)
+            return try JSONSerialization.data(withJSONObject: changed)
+        }
+        func shown(_ mac: Data) -> PushDelivery.Outcome {
+            PushDelivery.deliver(
+                Recorded.payload(Recorded.approval), opener: RemoteKitPushOpener(),
+                keys: { try PushMacRecord.keys(recordKey: Recorded.phoneRecordKey, macRecord: mac) }, now: now).outcome
+        }
+
+        // A later build's record: a field this one does not know, others of another type, the secrets gone.
+        let later = try record {
+            $0["devices"] = [["id": "another"]]
+            $0["addresses"] = "192.0.2.1:7000"
+            $0["pairedAt"] = "yesterday"
+            $0["homeKey"] = nil
+            $0["macChannelKey"] = nil
+            $0["macName"] = 7
+        }
+        #expect((try? PairingRecord.decoded(from: later)) == nil, "the whole record no longer reads")
+        let keys = try PushMacRecord.keys(recordKey: Recorded.phoneRecordKey, macRecord: later)
+        #expect(keys.pairing == Recorded.pairing && keys.device == Recorded.device)
+        #expect(keys.macIdentityKey == Recorded.macIdentityKey.derRepresentation && keys.macRecordKey == Recorded.macRecordKey.derRepresentation)
+        guard case .shown = shown(later) else {
+            Issue.record("a record whose other fields changed stopped notifications")
+            return
+        }
+
+        // Without any one of the four, nothing opens: the placeholder, said as such.
+        for needed in ["pairing", "device", "macIdentityKey", "macRecordKey"] {
+            let without = try record { $0[needed] = nil }
+            #expect(throws: PushRefusal.noKeys, "\(needed)") { try PushMacRecord.keys(recordKey: Recorded.phoneRecordKey, macRecord: without) }
+            let outcome = shown(without)
+            #expect(outcome == .placeholder(.noKeys), "\(needed)")
+            #expect(outcome.logLine == "placeholder: \(PushRefusal.noKeys.words)")
+            for value in fields.values.compactMap({ $0 as? String }) where value.count > 8 {
+                #expect(!outcome.logLine.contains(value), "the log line holds a field of the record")
+            }
+        }
+    }
+
     // MARK: What the extension records of a notice (#1084)
 
     /// Each notice shown is recorded, with what was verified of it, under a token the extension made, which it writes
@@ -604,8 +659,12 @@ struct PushTests {
         let token = try #require(approval[PushUserInfo.notice] as? String)
         #expect(PushNoticeToken.isWellFormed(token))
         #expect(try records.read(token) == PushNoticeRecord(
+            pairing: PushNoticePairing.of(Recorded.keys),
             item: PushBase64URL.encode(Data(repeating: 0x0a, count: 16)), need: "need-approval-1", kind: "approval", whole: true,
             projectId: "project-demo", conversationId: 9, kept: now))
+        #expect(PushNoticePairing.of(Recorded.keys) == PushNoticePairing.of(pairing: Recorded.pairing, device: Recorded.device))
+        #expect(!PushNoticePairing.of(Recorded.keys).contains(Recorded.pairing) && !PushNoticePairing.of(Recorded.keys).contains("AgICAgICAg"),
+                "names neither id")
 
         // A cut call is recorded as not whole: its buttons are the cut category's.
         let cut = shown(Recorded.payload(Recorded.approvalCut))
@@ -625,12 +684,49 @@ struct PushTests {
         #expect(PushNoticeKeychain.shared == nil)
     }
 
+    /// The pairing may end while the extension opens a push (#1122): the app deletes the keys, then the records, and
+    /// the extension read the keys before they went. It reads them again once the record is kept: gone, or another
+    /// pairing's, and the record is forgotten at once and the notice shown with no token, so no button of it answers.
+    @Test func aRecordKeptAsThePairingEndsIsForgotten() throws {
+        let records = PushNoticeMemory()
+        func shown(_ later: PushKeys?) throws -> [AnyHashable: Any] {
+            var reads = 0
+            let delivered = PushDelivery.deliver(
+                Recorded.payload(Recorded.approval), opener: CheckOpener(),
+                keys: {
+                    reads += 1
+                    return reads == 1 ? Recorded.keys : later
+                },
+                records: records, now: now)
+            guard case .shown = delivered.outcome else {
+                Issue.record("not shown: \(delivered.outcome.logLine)")
+                return [:]
+            }
+            #expect(reads == 2, "the keys are read again once the record is kept")
+            return delivered.content.userInfo
+        }
+        // The keys gone as the record was kept: the notice is shown, with no token, and nothing is kept.
+        #expect(try shown(nil)[PushUserInfo.notice] == nil)
+        #expect(records.count == 0)
+        // Another pairing's keys by then (the phone paired again at once): the same.
+        let other = PushKeys(
+            pairing: Recorded.pairing, device: "dev_AwMDAwMDAwMDAwMDAwMDAw", recordKey: Recorded.phoneRecordKey,
+            macRecordKey: Recorded.macRecordKey.derRepresentation, macIdentityKey: Recorded.macIdentityKey.derRepresentation)
+        #expect(try shown(other)[PushUserInfo.notice] == nil)
+        #expect(records.count == 0)
+        // The same pairing's: kept, under it.
+        let token = try #require(try shown(Recorded.keys)[PushUserInfo.notice] as? String)
+        #expect(try records.read(token)?.pairing == PushNoticePairing.of(Recorded.keys))
+    }
+
     /// The records are bounded: what is older than a day goes, then the oldest, as the Keychain's are.
     @Test func theRecordsAreBoundedAndForgotten() throws {
         let records = PushNoticeMemory()
         func keep(_ need: String, at date: Date) throws -> String {
             let token = try #require(PushNoticeToken.make())
-            try records.keep(PushNoticeRecord(item: need, need: need, kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: date), as: token)
+            try records.keep(
+                PushNoticeRecord(pairing: "p", item: need, need: need, kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: date),
+                as: token)
             return token
         }
         let old = try keep("old", at: now.addingTimeInterval(-PushNoticeCheck.keptFor - 60))

@@ -61,8 +61,9 @@ struct RelayNotificationsTests {
         // The notice as the service extension recorded it when it verified the push (#1084).
         let records = PushNoticeMemory()
         let token = try #require(PushNoticeToken.make())
+        let pairing = PushNoticePairing.of(pairing: record.pairing, device: record.device)
         try records.keep(
-            PushNoticeRecord(item: "item", need: approval.id, kind: "approval", whole: true, projectId: approval.projectId,
+            PushNoticeRecord(pairing: pairing, item: "item", need: approval.id, kind: "approval", whole: true, projectId: approval.projectId,
                              conversationId: approval.conversationId, kept: Date()),
             as: token)
         await PushActions.run(
@@ -71,7 +72,7 @@ struct RelayNotificationsTests {
                 userInfo: [PushUserInfo.need: approval.id, PushUserInfo.kind: "approval", PushUserInfo.notice: token,
                            PushUserInfo.projectId: approval.projectId ?? "", PushUserInfo.conversationId: approval.conversationId],
                 reply: nil),
-            session: session, isOpen: { true }, outbox: nil, mailbox: nil, records: records, takeAway: { taken = $0 },
+            session: session, isOpen: { true }, outbox: nil, mailbox: nil, records: records, pairing: { pairing }, takeAway: { taken = $0 },
             faceIDWithin: .seconds(2), cardWithin: .seconds(30))
         #expect(mac.state.withLock { $0.requests.contains("inbox.decide") || $0.requests.contains("needs.answer") },
                 "the answer reached the engine over the relay")

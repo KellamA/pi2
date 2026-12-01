@@ -1,0 +1,2 @@
+### For contributors
+- `scripts/iphone-sim test` boots a simulator that is shut down itself and waits until its SpringBoard has run 15 seconds before testing, and leaves it booted for the next run. The iOS 27.2 simulator's SpringBoard sometimes crashes as it boots, and a test host launched in that moment had no window for its whole run, so `DemoTests.everyScreenOpensInTheDemoWithNoSocket` failed now and then on a simulator `xcodebuild` had just booted.

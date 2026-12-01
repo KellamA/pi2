@@ -34,7 +34,8 @@ reset_devices() {
 
 # xcrun simctl: list, create (a new id each time, from a counter), bootstatus -b, shutdown, delete, install, uninstall,
 # launch (which writes down the SIMCTL_CHILD_ variables it would pass on), spawn, ui and io. $T/fail-create makes create
-# fail.
+# fail. `spawn launchctl list` names SpringBoard with the pid each line of $T/springboard gives in turn, the last one
+# for good (100 with no file): a crash is a pid that changes.
 cat >"$T/bin/xcrun" <<'EOF'
 #!/bin/bash
 { printf 'xcrun'; printf ' %q' "$@"; echo; } >>"$LOG"
@@ -64,7 +65,15 @@ launch) env | grep '^SIMCTL_CHILD_' | sort | sed 's/^/child-env /' >>"$LOG" ;;
 install | uninstall | ui) ;;
 # notifyutil -g answers with the state set last, as the simulator's own does.
 spawn)
-	if [[ $3 == notifyutil && $4 == -s ]]; then
+	if [[ $3 == launchctl ]]; then
+		pids=$(dirname "$LOG")/springboard
+		pid=100
+		if [[ -s $pids ]]; then
+			pid=$(head -n 1 "$pids")
+			(($(wc -l <"$pids") < 2)) || { tail -n +2 "$pids" >"$pids.new" && mv "$pids.new" "$pids"; }
+		fi
+		printf 'PID\tStatus\tLabel\n-\t0\tcom.apple.springboard.other\n%s\t0\tcom.apple.SpringBoard\n' "$pid"
+	elif [[ $3 == notifyutil && $4 == -s ]]; then
 		echo "$6" >"$DEVICES.notify"
 	elif [[ $3 == notifyutil && $4 == -g ]]; then
 		echo "$5 $(cat "$DEVICES.notify" 2>/dev/null || echo 0)"
@@ -82,6 +91,11 @@ cat >"$T/bin/xcodebuild" <<'EOF'
 here=$(dirname "$LOG")
 [[ ! -f $here/xcodebuild-says ]] || cat "$here/xcodebuild-says"
 exit "$(cat "$here/xcodebuild-status" 2>/dev/null || echo 0)"
+EOF
+# sleep: written down, and over at once.
+cat >"$T/bin/sleep" <<'EOF'
+#!/bin/bash
+{ printf 'sleep'; printf ' %q' "$@"; echo; } >>"$LOG"
 EOF
 cat >"$T/bin/nice" <<'EOF'
 #!/bin/bash
@@ -226,10 +240,38 @@ expect_log "-project $T/repo/iphone/pi2.xcodeproj -scheme pi2"
 run "build a release build" build pi2-1 --release
 expect_status 0
 expect_log "-configuration Release"
+run "build boots nothing" build pi2-1
+expect_no_log "simctl bootstatus"
+expect_no_log "launchctl"
+# A test run on a simulator that is shut down boots it first and waits for SpringBoard to last 15 seconds, starting
+# again when it crashes (#1122); one already booted is tested at once.
+printf '%s\n' 7 7 7 8 >"$T/springboard"
 run "test" test pi2-1 -- -only-testing:pi2Tests/PiModelsOnIOSTests -quiet -resultBundlePath "$T/results"
 expect_status 0
+expect_log "xcrun simctl bootstatus $U1 -b"
+expect_log "xcrun simctl spawn $U1 launchctl list"
+[[ $(grep -c 'launchctl list' "$LOG") == 19 ]] || fail "SpringBoard was asked for $(grep -c 'launchctl list' "$LOG") times, not 19: 3 before its crash, then 16"
+grep -A1000 -F "bootstatus" "$LOG" | grep -qF "xcodebuild test" || fail "xcodebuild ran before the boot"
+[[ $(grep -c 'launchctl list' <(grep -B1000 -F 'xcodebuild test' "$LOG")) == 19 ]] || fail "xcodebuild ran before SpringBoard settled"
 expect_log "nice -n 15 xcodebuild test"
 expect_log "-parallel-testing-enabled NO -only-testing:pi2Tests/PiModelsOnIOSTests -quiet -resultBundlePath $T/results CODE_SIGNING_ALLOWED=NO"
+run "test on a booted simulator" test pi2-1
+expect_status 0
+expect_no_log "simctl bootstatus"
+expect_no_log "launchctl"
+expect_log "nice -n 15 xcodebuild test"
+run "shut it down again" shutdown pi2-1
+expect_status 0
+# A SpringBoard that never lasts: two minutes, then the run goes on, and says so.
+seq 1000 1200 >"$T/springboard"
+run "test when SpringBoard never settles" test pi2-1
+expect_status 0
+expect_err "SpringBoard did not last 15s"
+[[ $(grep -c '^sleep 1$' "$LOG") == 120 ]] || fail "waited $(grep -c '^sleep 1$' "$LOG") seconds, not 120"
+expect_log "nice -n 15 xcodebuild test"
+rm -f "$T/springboard"
+run "shut it down once more" shutdown pi2-1
+expect_status 0
 run "test a release build" test pi2-1 --release
 expect_refused "test runs the Debug build's tests"
 run "build with other derived data" build pi2-1 --derived-data "$T/elsewhere"
@@ -398,6 +440,9 @@ expect_status 0
 grep -qF "no test ran, so nothing was repeated" <(tail -n 1 "$T/out") || fail "no line saying no test ran"
 grep -qF "a single Swift Testing test needs () after its name" "$T/out" || fail "no word on ()"
 rm "$T/xcodebuild-says" "$T/xcodebuild-status"
+# The test runs above left it booted.
+run "shut it down before run" shutdown pi2-1
+expect_status 0
 
 # run.
 run "run before a build" run pi2-1

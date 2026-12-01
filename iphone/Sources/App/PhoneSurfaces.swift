@@ -50,6 +50,9 @@ final class PhoneSurfaces {
     /// What the service extension recorded of the notices it verified (#1084): a tap opens what its record names, and
     /// nothing else; wiped when the pairing ends. Nil without the shared Keychain group, where no push opens.
     @ObservationIgnored private let noticeRecords: (any PushNoticeRecords)?
+    /// The pairing of now as the notice records name theirs (`PushNoticePairing`, #1122), nil with none: a record kept
+    /// under another is never acted on.
+    @ObservationIgnored private let pairing: @MainActor () -> String?
     /// The needs the Mac listed when last connected, to tell which went.
     @ObservationIgnored private var lastNeeds: Set<String>?
     /// Whether a Mac is paired (`PhoneLink.paired`): nothing of the Mac is written for an extension before pairing.
@@ -67,7 +70,7 @@ final class PhoneSurfaces {
     var notificationNotChecked = false
 
     /// What Needs you says while `notificationNotChecked`.
-    static let notCheckedWords = "That notification could not be checked, so nothing was sent from it. Answer on the card here."
+    static let notCheckedWords = "That notification could not be checked, so nothing was sent from it. Read the card here before answering it."
 
     /// The last connection seen, so that what happens on a change (the demo starting) happens once.
     @ObservationIgnored private var lastConnection: AppSession.Connection?
@@ -82,6 +85,7 @@ final class PhoneSurfaces {
         keep: @escaping @MainActor (_ method: String, _ params: [String: Any]) throws -> Void = { _, _ in throw StoreError("Open pi² with Face ID first.") },
         pushInbox: PushInbox? = nil,
         noticeRecords: (any PushNoticeRecords)? = nil,
+        pairing: @escaping @MainActor () -> String? = { nil },
         takeAway: @escaping @MainActor (Set<String>) async -> Void = { _ in },
         notificationsBack: @escaping @MainActor () -> Void = {},
         answer: @escaping @MainActor (PushResponse) async -> Void = { _ in },
@@ -90,6 +94,7 @@ final class PhoneSurfaces {
     ) {
         self.pushInbox = pushInbox
         self.noticeRecords = noticeRecords
+        self.pairing = pairing
         self.takeAway = takeAway
         self.notificationsBack = notificationsBack
         self.answer = answer
@@ -118,6 +123,11 @@ final class PhoneSurfaces {
     /// The app's own: made with the link's pairing, store and Outbox.
     convenience init(link: PhoneLink) {
         let records = PushNoticeKeychain.shared
+        // The pairing kept on the phone, as the extension reads it for each push (the same item, `KeyItem.macRecord`).
+        let pairing: @MainActor () -> String? = { [weak link] in
+            guard let link, link.paired, let record = link.record else { return nil }
+            return PushNoticePairing.of(pairing: record.pairing, device: record.device)
+        }
         self.init(
             session: link.session,
             paired: { [weak link] in link?.paired ?? false },
@@ -129,6 +139,7 @@ final class PhoneSurfaces {
             },
             pushInbox: PushInbox.shared,
             noticeRecords: records,
+            pairing: pairing,
             takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) },
             notificationsBack: { AppNotifications.shared.install() },
             answer: { [weak link] response in
@@ -141,7 +152,7 @@ final class PhoneSurfaces {
                         guard let link else { return false }
                         return !link.paired || link.keyring.session.state == .open
                     },
-                    outbox: link.outbox, mailbox: PushMailbox.forLink(link), records: records,
+                    outbox: link.outbox, mailbox: PushMailbox.forLink(link), records: records, pairing: pairing,
                     takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) })
             }
         )
@@ -257,7 +268,7 @@ final class PhoneSurfaces {
     /// once the card is shown (P22, `PushActions`), with no further tap. The screen is the one the extension's record of
     /// the notification names; with none, all of Needs you, and nothing is answered (#1084).
     func pushTapped(_ response: PushResponse) {
-        let record = PushNoticeCheck.record(for: response, in: noticeRecords, now: Date())
+        let record = PushNoticeCheck.record(for: response, in: noticeRecords, pairing: pairing(), now: Date())
         pendingRoute = response.route(record)
         // A button that would answer, on a notification with no record that offers it: nothing is sent, and the person
         // is told so on Needs you, rather than left to think they answered (what they typed stays on the phone).
@@ -308,8 +319,13 @@ final class PhoneSurfaces {
         sharedList = nil
     }
 
+    /// The pairing of now, as the notice records name theirs: for `willPresent` (`AppNotifications`).
+    var noticePairing: String? { pairing() }
+
     /// The pairing ended (unpaired, revoked, the keys gone): beside what `forgetTheMac` takes away, the service
-    /// extension's notices go (3.6).
+    /// extension's notices go (3.6). The keys went first, so a record the extension keeps from here on is forgotten by
+    /// the extension itself, and one it kept just before is taken by this wipe; one that outlived it anyway names the
+    /// ended pairing, and answers nothing under another (`PushNoticePairing`, #1122).
     func pairingEnded() {
         forgetTheMac()
         lastNeeds = nil
