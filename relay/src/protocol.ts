@@ -14,6 +14,12 @@ import { MAILBOX } from "./mailbox.ts";
 /** The headers the Worker gives a pairing's object, made afresh: the object sees nothing else of the client's request. */
 export const ROUTE_HEADER = "Pi2-Route";
 export const PAIRING_HEADER = "Pi2-Pairing";
+/**
+ * The name of the connection's address as the Worker counted it today (addresses.ts, `addressNames`): an IPv6 address's
+ * block's, else its group's. A keyed hash, never the address; set by the Worker alone, for the waiting sockets' cap for
+ * each address (pairing.ts, `MAX_WAITING_FROM_ONE`).
+ */
+export const ADDRESS_HEADER = "Pi2-Address";
 
 /**
  * What an end signs to prove itself (`proof`) or to leave (`leave`): the UTF-8 bytes of `pi2-relay-v1`, then, each after
