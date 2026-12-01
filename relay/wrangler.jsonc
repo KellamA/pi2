@@ -5,8 +5,8 @@
 // (docs/relay.md, "Deploying"), always through scripts/deploy.mjs.
 //
 // What a deployment needs that is not here: its two secrets, `APP_ATTEST_TEAM_ID` and `ADDRESS_KEY`, which the owner
-// adds in Cloudflare's dashboard (README.md, "Settings"); and, for production, its custom domain, which the per-address
-// rate limit needs (docs/relay.md).
+// adds in Cloudflare's dashboard (README.md, "Settings"); and the account's workers.dev subdomain, which is the owner's
+// and named nowhere in the repository (docs/relay.md, "A relay for yourself alone").
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "pi2-relay",
@@ -37,8 +37,8 @@
 	// No source maps uploaded: with logs off nothing would use them.
 	"upload_source_maps": false,
 
-	// No address but the ones an environment names: no workers.dev address unless it says so, and never version or
-	// preview addresses, which would reach the relay round the production domain's rate limit.
+	// No address but the ones an environment names: no workers.dev address unless it says so (scripts/deploy.mjs refuses
+	// one here), and never version or preview addresses, which would reach the relay round a domain's rate limit.
 	"workers_dev": false,
 	"preview_urls": false,
 
@@ -57,8 +57,8 @@
 	"env": {
 		// The development relay: development builds of pi² for iPhone, signed for development, and App Attest's
 		// development environment. At its workers.dev address, which needs no domain. Has no rate limit per address in
-		// front of it (a workers.dev address has no rules of the owner's), which is why the production relay is on a
-		// domain of its own.
+		// front of it (a workers.dev address has no rules of the owner's), which is why a production relay for a public
+		// app is on a domain of its own.
 		"development": {
 			"name": "pi2-relay-development",
 			"workers_dev": true,
@@ -83,13 +83,16 @@
 			"streaming_tail_consumers": []
 		},
 
-		// The production relay: TestFlight builds and later, App Attest's production environment. Deployed only once
-		// #712's settings are made (docs/iphone.md 12.3), and only to a custom domain: add it here, as
-		// `"routes": [{ "pattern": "relay.<domain>", "custom_domain": true }]`, in the pull request that gives it.
-		// scripts/deploy.mjs refuses to deploy production without one.
+		// The production relay: TestFlight builds and later, App Attest's production environment. In one of two shapes,
+		// and scripts/deploy.mjs refuses any other (#1162):
+		// - on workers.dev, as now: `"workers_dev": true` and no route. A relay for the owner's own phones, with no rate
+		//   limit at Cloudflare's edge, only the relay's own (docs/relay.md, "A relay for yourself alone").
+		// - on a domain, for a public app: `"workers_dev": false` and
+		//   `"routes": [{ "pattern": "relay.<domain>", "custom_domain": true }]`, in the pull request that gives the domain
+		//   (docs/relay.md, "The production relay"). Every phone pairs again then.
 		"production": {
 			"name": "pi2-relay-production",
-			"workers_dev": false,
+			"workers_dev": true,
 			"preview_urls": false,
 			"vars": {
 				"APP_ATTEST_BUNDLE_ID": "dev.pi2.ios",

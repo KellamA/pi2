@@ -1,0 +1,2 @@
+### For contributors
+- `app/remote-helper.sh` refuses the profile check's output when it holds a NUL byte, at which zsh's `=~` stopped matching, so the `Checked: …` line followed by a NUL and anything else no longer passes. Its temporary folder, with the copy of the profile, is now removed when the script is ended by INT, TERM or HUP as well, and the script still ends with 130, 143 or 129. `docs/releasing.md` says that a profile checked by hand passes only by printing a line beginning `Checked:`.
