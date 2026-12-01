@@ -308,9 +308,9 @@ final class PhoneConnection: @unchecked Sendable {
 		}
 		admission.remember(message, now: remote.now)
 		// Finding the device by trial proves nothing of the sender: a recorded first message, replayed, finds it too. Its
-		// source becomes known only once the phone has attached (`attach`, #1089's security read), and the device's
-		// handshakes are counted apart by whether it came from a source the device attached from, so that replays from
-		// anywhere else spend none of the phone's own there (#1115).
+		// source becomes known only once the phone has attached (`attach`, #1089's security read), and on the home and
+		// direct paths the device's handshakes are counted apart by where it came from (its last address, its other known
+		// ones, anywhere else), so that a replay spends only the share of the address it is sent from (#1115).
 		let (device, handshake) = found
 		guard admission.handshake(for: device.text, from: source, now: remote.now) else {
 			Seldom.shared.say("\(path) handshakes", "more than \(Admission.handshakesPerDevicePerMinute) handshakes this minute for device \(device) from where its first message came; closed")
@@ -577,8 +577,8 @@ final class PhoneConnection: @unchecked Sendable {
 	///
 	/// How many an offer costs the engine: one `remote.attachBegin` and one `remote.presenceKey` for each channel, since a
 	/// channel carries one first line and ends after the answer; and a device has at most six handshakes a minute in
-	/// each of its two shares on each path's limits (`Admission.handshakesPerDevicePerMinute`: from sources it attached
-	/// from and from others, #1115; one set for home and direct, one for the relay, so 24 in all), as for attaches.
+	/// each of its shares (`Admission.handshakesPerDevicePerMinute`: on home and direct, three, by where the first message
+	/// came from, #1115; on the relay, one; so 24 in all), as for attaches.
 	private func offer(_ offer: PresenceKeyOffer, channel: Channel, challenge: Data, pairing: PairingID, device: DeviceID, listed: ListedDevice) {
 		do {
 			try offer.verifyDevice(deviceKey: listed.deviceKey, pairing: pairing, device: device, binding: channel.handshakeHash)

@@ -85,6 +85,8 @@ package final class Remote: @unchecked Sendable {
 	var window: JoinWindow?
 	package private(set) var listener: Listener?
 	package let admission = Admission()
+	/// The relay path's limits (`Admission.forRelay`), for the check.
+	package var relayAdmission: Admission { relayEnd.admission }
 	#if PI2_DEVELOPMENT
 	/// The address a TCP peer is taken to be: itself, but in pi2-remote-helper-check, whose phones over loopback play
 	/// callers from many addresses (#1089). Compiled only into a development build; nothing in pi² Remote sets it.

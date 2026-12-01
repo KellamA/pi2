@@ -81,17 +81,7 @@ enum Units {
 		for n in 0 ..< Admission.unknownFirstMessagesPerMinute { gate.unknownFirstMessage(from: .v4([10, 1, UInt8(n >> 8), UInt8(n & 0xFF)]), now: now + 61) }
 		Check.expect(!gate.firstMessage(from: IPAddress("10.0.0.7")!, now: now + 62), "after \(Admission.unknownFirstMessagesPerMinute) first messages from IPv4 addresses that found no device in a minute, none more from a new IPv4 address")
 		Check.expect(gate.firstMessage(from: IPAddress("10.0.0.7")!, now: now + 122), "and more a minute later")
-		// A device's handshakes, counted apart by whether they came from an address it attached from (#1115).
-		let attachedFrom = IPAddress("10.0.0.20")!
-		gate.found(from: attachedFrom, device: "dev_x", now: now)
-		let shakes = (0 ..< 20).filter { gate.handshake(for: "dev_x", from: .v4([10, 0, 1, UInt8($0)]), now: now) }.count
-		Check.expect(shakes == Admission.handshakesPerDevicePerMinute, "at most \(Admission.handshakesPerDevicePerMinute) handshakes a minute for one device from addresses it did not attach from", "\(shakes)")
-		let own = (0 ..< 20).filter { _ in gate.handshake(for: "dev_x", from: attachedFrom, now: now) }.count
-		Check.expect(own == Admission.handshakesPerDevicePerMinute, "which spend none of its \(Admission.handshakesPerDevicePerMinute) from the address it attached from, held to as many (#1115)", "\(own)")
-		Check.expect(gate.handshake(for: "dev_y", from: .v4([10, 0, 1, 0]), now: now), "which does not hold back another device")
-		Check.expect(gate.handshake(for: "dev_y", from: attachedFrom, now: now) && !gate.isKnown(attachedFrom, for: "dev_y", now: now), "nor is another device's address its own: an address is known for the device that attached from it")
-		// What the relay run's minute's wait after a seventh handshake showed before #1016, on the check's own clock.
-		Check.expect(gate.handshake(for: "dev_x", from: .v4([10, 0, 1, 0]), now: now + 61) && gate.handshake(for: "dev_x", from: attachedFrom, now: now + 61), "and the device has more a minute later")
+		handshakeShares()
 		let recorded = Bytes.random(48)
 		gate.remember(recorded, now: now)
 		Check.expect(gate.replayed(recorded, now: now + 5) && !gate.replayed(Bytes.random(48), now: now + 5), "a first message that found its device, seen again, is a replay; another is not")
@@ -197,6 +187,49 @@ enum Units {
 		gate.forget(device: "dev_a")
 		Check.expect(!gate.isKnown(phone, for: "dev_a", now: now + 202) && gate.isKnown(phone, for: "dev_b", now: now + 202), "a revoked device's addresses are forgotten at once, and another device's kept")
 		Check.expect(gate.isKnown(many(Admission.knownSourcesKept - 1), for: "dev_b", now: now + 202) && !gate.isKnown(many(Admission.knownSourcesKept - Admission.knownPerDevice), now: now + 202), "the other device's newest still known, and its own least recent let go for the address it added")
+	}
+
+	/// A device's handshakes, six a minute in each share (#1115): on the home and direct paths, from the very address it
+	/// last attached from, from its other known addresses, and from anywhere else; on the relay path, one share.
+	static func handshakeShares() {
+		Check.section("a device's handshakes, by where its first message came from (#1115)")
+		let gate = Admission(localPrefixes: [(IPAddress("2001:db8:aa:1::5")!, 64)])
+		let now = 1_000.0, six = Admission.handshakesPerDevicePerMinute
+		let before = IPAddress("10.0.0.21")!, lastFrom = IPAddress("10.0.0.20")!
+		gate.found(from: before, device: "dev_x", now: now - 10)
+		gate.found(from: lastFrom, device: "dev_x", now: now - 5)
+		Check.expect(gate.lastAttached("dev_x", now: now) == lastFrom && gate.isKnown(before, for: "dev_x", now: now), "the phone attached from one address, then another: the second is its last, the first still known")
+		let elsewhere = (0 ..< 20).filter { gate.handshake(for: "dev_x", from: .v4([10, 0, 1, UInt8($0)]), now: now) }.count
+		Check.expect(elsewhere == six, "at most \(six) handshakes a minute for one device from addresses it never attached from", "\(elsewhere)")
+		let fromBefore = (0 ..< 20).filter { _ in gate.handshake(for: "dev_x", from: before, now: now) }.count
+		Check.expect(fromBefore == six, "and \(six) from the other addresses it attached from, which those did not spend", "\(fromBefore)")
+		let fromLast = (0 ..< 20).filter { _ in gate.handshake(for: "dev_x", from: lastFrom, now: now) }.count
+		Check.expect(fromLast == six, "and \(six) from the address it last attached from, which neither spent: \(3 * six) a minute at most", "\(fromLast)")
+		Check.expect(gate.handshake(for: "dev_y", from: .v4([10, 0, 1, 0]), now: now), "which does not hold back another device")
+		Check.expect(gate.handshake(for: "dev_y", from: lastFrom, now: now) && !gate.isKnown(lastFrom, for: "dev_y", now: now), "nor is another device's address its own: an address is known for the device that attached from it")
+		// What the relay run's minute's wait after a seventh handshake showed before #1016, on the check's own clock.
+		Check.expect([IPAddress.v4([10, 0, 1, 0]), before, lastFrom].allSatisfy { gate.handshake(for: "dev_x", from: $0, now: now + 61) }, "and the device has more a minute later")
+
+		// "That very address": the whole address, as the listener reads the peer.
+		let v6 = Admission(localPrefixes: [(IPAddress("2001:db8:aa:1::5")!, 64)])
+		let away = IPAddress("2001:db8:5:6::1")!, neighbour = IPAddress("2001:db8:5:6::2")!
+		v6.found(from: away, device: "dev_v", now: now)
+		Check.expect(v6.isKnown(neighbour, for: "dev_v", now: now) && v6.lastAttached("dev_v", now: now) == away, "an IPv6 address away from the Mac's link: another host in its /64 is a known source of the device, as the limits count it")
+		let byNeighbour = (0 ..< 20).filter { _ in v6.handshake(for: "dev_v", from: neighbour, now: now) }.count
+		Check.expect(byNeighbour == six && v6.handshake(for: "dev_v", from: away, now: now), "but not the last address: its first messages spend the known share, and the phone's own address still has its \(six)", "\(byNeighbour)")
+		let mapped = Admission(localPrefixes: [])
+		mapped.found(from: IPAddress("::ffff:192.168.1.30")!, device: "dev_m", now: now)
+		Check.expect(mapped.lastAttached("dev_m", now: now) == IPAddress("192.168.1.30"), "an IPv4 address mapped into IPv6 is the IPv4 address it is")
+
+		// The relay path: one share for each device, whatever its slot's standing (#1115's security read).
+		let relay = Admission.forRelay()
+		let slot = Admission.relaySource(DeviceID.random())
+		let early = (0 ..< 3).filter { _ in relay.handshake(for: "dev_r", from: slot, now: now) }.count
+		relay.found(from: slot, device: "dev_r", now: now)
+		let later = (0 ..< 10).filter { _ in relay.handshake(for: "dev_r", from: slot, now: now) }.count
+		Check.expect(early + later == six, "on the relay path a device has \(six) handshakes a minute in all, before and after its slot is known", "\(early) + \(later)")
+		relay.forget(device: "dev_r")
+		Check.expect(relay.handshake(for: "dev_r", from: slot, now: now) && !relay.isKnown(slot, now: now), "and forgetting a device forgets its slot and its handshakes")
 	}
 
 	/// When a phone's unfinished line ends its connection (#908), on a clock of the check's own: 30 seconds with nothing
