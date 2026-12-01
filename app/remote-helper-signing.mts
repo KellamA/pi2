@@ -6,11 +6,13 @@
 // Nothing here prints a team id: the faults say what is wrong, not with which value, so that a release run's log names
 // none (the team is in the app's signature, but it is written nowhere of the project's own).
 //
-//   node app/remote-helper-signing.mts profile <file.provisionprofile> [--certificate <file.cer>]
+//   node app/remote-helper-signing.mts profile <file.provisionprofile> [--certificate <file.cer>] [--team <team>]
 //       reads a profile before it is put in the release environment (docs/releasing.md): whether it is a Developer ID
 //       profile for dev.pi2.app.remote, under the one team it names, that authorises the helper's entitlements and has
 //       not expired, and with --certificate, that it names that certificate (the Developer ID Application certificate,
 //       as DER, which Keychain Access exports as a .cer). It says when it expires, and changes nothing.
+//       With --team, the profile must be of that team, not just of one: remote-helper.sh runs it so, with the team and
+//       the certificate of the identity it signs with, before it embeds the profile or signs with it (#1127).
 
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -198,7 +200,7 @@ export type ProfileReading = { faults: string[]; expires: Date | null; certifica
 
 /**
  * What is wrong with `bytes` as pi² Remote's provisioning profile for an app signed by `team`: it must be a Developer ID
- * profile (all devices, for macOS) for exactly `<team>.dev.pi2.app.remote`, of that team alone, that authorises the
+ * profile (all devices, for macOS and no other platform) for exactly `<team>.dev.pi2.app.remote`, of that team alone, that authorises the
  * helper's Keychain group, its App ID and its team, that has not expired at `now`, and, when `certificate` is given (the
  * helper's signing certificate, DER), that names that certificate: a profile names the certificates whose signatures it
  * vouches for, and macOS refuses it for code signed by another.
@@ -214,8 +216,11 @@ export function profileFaults(bytes: Buffer, team: string, options: { now: Date;
 	}
 	if (!isDict(profile)) return { faults: ["pi² Remote's provisioning profile is not a dictionary."], expires: null, certificates: 0 };
 	const faults: string[] = [];
+	// A Developer ID profile for a Mac app names macOS alone (Apple's form makes it for the type Mac). One naming any
+	// other platform was made for something else, so it is refused, though it could authorise nothing more: the helper's
+	// own entitlements are held to exactly three, whatever a profile allows (#1127).
 	const platforms = profile.Platform;
-	if (!Array.isArray(platforms) || !platforms.includes("OSX")) faults.push("The provisioning profile is not for macOS.");
+	if (!Array.isArray(platforms) || platforms.length !== 1 || platforms[0] !== "OSX") faults.push("The provisioning profile is not for macOS alone: a Developer ID profile for a Mac app names macOS and no other platform.");
 	if (profile.ProvisionsAllDevices !== true || profile.ProvisionedDevices !== undefined) {
 		faults.push("The provisioning profile is not a Developer ID profile: it does not provision every Mac, so the helper would not start on the person's.");
 	}
@@ -244,19 +249,21 @@ export function profileFaults(bytes: Buffer, team: string, options: { now: Date;
 // ---- Run by hand, on a profile before it goes into the release environment
 
 if (import.meta.main) {
-	const { values, positionals } = parseArgs({ allowPositionals: true, options: { certificate: { type: "string" } } });
-	if (positionals.length !== 2 || positionals[0] !== "profile") {
-		console.error("Usage: node app/remote-helper-signing.mts profile <file.provisionprofile> [--certificate <file.cer>]");
+	const { values, positionals } = parseArgs({ allowPositionals: true, options: { certificate: { type: "string" }, team: { type: "string" } } });
+	if (positionals.length !== 2 || positionals[0] !== "profile" || (values.team !== undefined && !isTeam(values.team))) {
+		console.error("Usage: node app/remote-helper-signing.mts profile <file.provisionprofile> [--certificate <file.cer>] [--team <team>]");
 		process.exit(2);
 	}
 	const bytes = readFileSync(positionals[1]!);
 	const payload = profilePayload(bytes);
-	let team: string | null = null;
-	try {
-		const profile = payload === null ? undefined : parsePlist(payload);
-		const teams = isDict(profile) ? profile.TeamIdentifier : undefined;
-		if (Array.isArray(teams) && teams.length === 1 && isTeam(teams[0])) team = teams[0];
-	} catch {}
+	let team: string | null = values.team ?? null;
+	if (team === null) {
+		try {
+			const profile = payload === null ? undefined : parsePlist(payload);
+			const teams = isDict(profile) ? profile.TeamIdentifier : undefined;
+			if (Array.isArray(teams) && teams.length === 1 && isTeam(teams[0])) team = teams[0];
+		} catch {}
+	}
 	const reading = team === null ? { faults: ["The provisioning profile names no single team."], expires: null, certificates: 0 } : profileFaults(bytes, team, { now: new Date(), certificate: values.certificate === undefined ? undefined : readFileSync(values.certificate) });
 	for (const fault of reading.faults) console.error(fault);
 	if (reading.faults.length > 0) process.exit(1);

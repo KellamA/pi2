@@ -12,19 +12,20 @@
 // suspension, the end of a session, revocation, and the preview switch, with which off no socket pair is made.
 
 import assert from "node:assert/strict";
-import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, sign } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
-import { bundledTeam, TEAM_FILE } from "../src/devices.ts";
+import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
 import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
 import type { Client } from "../src/clients.ts";
 import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY, PRESENCE_KEY_ALREADY_WAITS, PRESENCE_KEY_CHANGED, PRESENCE_KEY_WAITS } from "../src/devices.ts";
@@ -1348,7 +1349,27 @@ console.log(JSON.stringify(outcome));
 	rmSync(team);
 	mkdirSync(team);
 	assert.equal(bundledTeam(folder), null, "a folder");
-	step("bundledTeam reads ten capital letters or digits and one line's end from a plain file, and nothing else: no file, a link, a folder, another length, case, character or line");
+	rmSync(team, { recursive: true });
+	// #1127: other characters than a team's, and a file larger than a team, read no further than TEAM_FILE_MOST bytes.
+	for (const text of ["\uFEFFABCDE12345\n", "ABCDE12345\0", "ABCDE12345\u00e9", `ABCDE12345\n${" ".repeat(TEAM_FILE_MOST)}`, `ABCDE12345\n${"\0".repeat(4 << 20)}`]) {
+		writeFileSync(team, text);
+		assert.equal(bundledTeam(folder), null, `${JSON.stringify(text.slice(0, 16))}, ${Buffer.byteLength(text)} bytes`);
+	}
+	// A named pipe in its place: opened as a file is, it would wait for a writer, and the engine's start with it. So it is
+	// tried in a child process, which a hang ends in a failure here rather than holding the test, then once more here.
+	rmSync(team);
+	execFileSync("mkfifo", [team]);
+	const devicesModule = pathToFileURL(join(import.meta.dirname, "..", "src", "devices.ts")).href;
+	const piped = spawnSync(process.execPath, ["--input-type=module", "-e", `const { bundledTeam } = await import(${JSON.stringify(devicesModule)}); console.log(JSON.stringify(bundledTeam(process.argv[1])));`, folder], { encoding: "utf8", timeout: 60_000 });
+	assert.ifError(piped.error);
+	assert.equal(piped.status, 0, piped.stderr);
+	assert.equal(piped.stdout.trim().split("\n").at(-1), "null", "a named pipe");
+	assert.equal(bundledTeam(folder), null, "a named pipe, in the test's own process");
+	rmSync(team);
+	symlinkSync(join(folder, "missing"), team);
+	assert.equal(bundledTeam(folder), null, "a link to nothing");
+	rmSync(team);
+	step("bundledTeam reads ten capital letters or digits and one line's end from a plain file, and nothing else, without waiting: no file, a link, a folder, a named pipe, a large file, another length, case, character or line");
 
 	// An engine laid out as a release build lays it out, with a claim that carries an attestation (bytes App Attest will
 	// not take, since only the team is in question here): with no TEAM file, or a malformed one, it does not know the
