@@ -158,4 +158,7 @@ enum PushUserInfo {
     static let projectId = "projectId"
     static let conversationId = "conversationId"
     static let item = "item"
+    /// The pairing the notice was opened under (`PushNoticePairing`, #1128): what takes a notification of an ended
+    /// pairing away (`PushRemoval.sweep`). Never what decides an answer, which only the record's own pairing does.
+    static let pairing = "pairing"
 }

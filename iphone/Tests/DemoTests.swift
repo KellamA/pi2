@@ -514,6 +514,21 @@ struct DemoTests {
         #expect(PushNoticeCheck.record(
             for: PushResponse(action: "allowOnce", userInfo: forged, reply: nil), in: records, pairing: PushNoticePairing.demo, now: Date()) == nil)
     }
+
+    /// Taking the demo's notifications of a need away takes that need's alone, by the need each names, never by a part
+    /// of its identifier (#1077): `n1`'s, not `n12`'s; and nothing that is not the demo's.
+    @Test func theDemoTakesAwayOnlyTheNeedsOwnNotifications() {
+        let shown: [(String, [AnyHashable: Any])] = [
+            ("demo.question.n1", [PushUserInfo.need: "n1"]),
+            ("demo.question.n12", [PushUserInfo.need: "n12"]),
+            ("demo.approval.xn1", [PushUserInfo.need: "xn1"]),
+            ("demo.notice.p-n1", [PushUserInfo.kind: "notice", PushUserInfo.projectId: "p-n1"]),
+            ("n1", [PushUserInfo.need: "n1"]),
+        ]
+        #expect(DemoNotifications.identifiers(of: ["n1"], in: shown) == ["demo.question.n1"])
+        #expect(DemoNotifications.identifiers(of: ["n12", "xn1"], in: shown) == ["demo.question.n12", "demo.approval.xn1"])
+        #expect(DemoNotifications.identifiers(of: [], in: shown).isEmpty)
+    }
 }
 
 // MARK: - The screens' requests, answered (#684, second part)

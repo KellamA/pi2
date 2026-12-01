@@ -22,16 +22,12 @@ final class NotificationService: UNNotificationServiceExtension {
     ) {
         handler = contentHandler
         PushCategories.register()
+        // The notice is kept for the app in the extension's own file inside `deliver`, before the keys are read again,
+        // so that one kept as the pairing ends is taken by the end's wipe or forgotten here (#1128).
         let (content, outcome) = PushDelivery.deliver(
             request.content.userInfo, opener: PushOpeners.standard, keys: { try PushKeychain().keys() }, seen: PushSeen.shared,
-            records: PushNoticeKeychain.shared)
-        if case let .shown(notice) = outcome {
-            do {
-                try PushInbox.shared?.keep(notice)
-            } catch {
-                Self.log.error("pi² notification service: the notice was shown but not kept for the app")
-            }
-        }
+            records: PushNoticeKeychain.shared, inbox: PushInbox.shared,
+            notKept: { Self.log.error("pi² notification service: the notice was shown but not kept for the app") })
         // The outcome in fixed words, never the text (docs/remotekit.md, "Errors").
         Self.log.notice("pi² notification service: \(outcome.logLine, privacy: .public)")
         hand(content)

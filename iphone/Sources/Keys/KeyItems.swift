@@ -56,9 +56,22 @@ enum KeyItem: String, CaseIterable, Sendable {
 /// An item a store holds, with the access group the Keychain says it is in: for the wipe's check, and for a debug
 /// build's look at where each item landed (#1086), which only a signed phone can show.
 struct KeyPlacement: Equatable, Sendable {
+    /// What an item is, as the listing tells it: by the records' service alone for a notice record, by the shape of its
+    /// name for an item named like a token, never by a name it was given (#1128).
+    enum Kind: Equatable, Sendable {
+        /// Any item but those two, shown by its name.
+        case named
+        /// A notice record (`PushNoticeKeychain`, #1084), whatever its account says.
+        case noticeRecord
+        /// An item of another service whose name has a token's shape (#1122): not pi²'s, and never shown by name.
+        case tokenShaped
+    }
+
     /// The item's name (its account), or its label for an item that has none. Never a notice record's account, which is
-    /// its token (`PushNoticeKeychain`, #1084): such an item is named `noticeRecord`.
+    /// its token (`PushNoticeKeychain`, #1084): such an item is named `noticeRecord`; nor a name of a token's shape, named
+    /// `tokenShaped`.
     let name: String
+    let kind: Kind
 
     /// The name every notice record is listed under, in place of its account: the account is the token that proves a
     /// notification was verified, and nothing that lists the Keychain may show or keep it.
@@ -74,16 +87,37 @@ struct KeyPlacement: Equatable, Sendable {
     static func from(_ attributes: [String: Any]) -> KeyPlacement {
         let group = attributes[kSecAttrAccessGroup as String] as? String
         if attributes[kSecAttrService as String] as? String == PushNoticeKeychain.service {
-            return KeyPlacement(name: noticeRecord, group: group)
+            return .noticeRecord(in: group)
         }
         let name = attributes[kSecAttrAccount as String] as? String
             ?? attributes[kSecAttrLabel as String] as? String
             ?? "an item with no name"
-        return KeyPlacement(name: PushNoticeToken.isWellFormed(name) ? tokenShaped : name, group: group)
+        return KeyPlacement(name: name, group: group)
     }
     /// The access group the Keychain reports it in; nil in a store that has no groups (the simulator's file, a test's
     /// stand-in).
     let group: String?
+
+    /// An item of any kind but a notice record, by its name: one with a token's shape is `tokenShaped`, and its name is
+    /// not kept. A name that reads like one of the two sentinels is still only a name (#1128).
+    init(name: String, group: String?) {
+        if PushNoticeToken.isWellFormed(name) {
+            self.init(name: Self.tokenShaped, kind: .tokenShaped, group: group)
+        } else {
+            self.init(name: name, kind: .named, group: group)
+        }
+    }
+
+    /// A notice record, told by its service.
+    static func noticeRecord(in group: String?) -> KeyPlacement {
+        KeyPlacement(name: noticeRecord, kind: .noticeRecord, group: group)
+    }
+
+    private init(name: String, kind: Kind, group: String?) {
+        self.name = name
+        self.kind = kind
+        self.group = group
+    }
 }
 
 /// Where the items are kept: the Keychain on a phone, a stand-in in tests and, where the Keychain refuses an unsigned

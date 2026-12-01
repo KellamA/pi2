@@ -31,12 +31,12 @@ enum KeychainGroupCheck {
     /// the notice records the notification extension keeps (#1084), told by their service alone (`KeyPlacement.from`),
     /// whose account is a token, the proof that a notification was verified, while this section is one to read out or
     /// send back; and items of any other kind with a name of a token's shape, which are not pi²'s (#1122): shown as such,
-    /// so that nothing of another kind in the shared group passes for a record, and still never by name.
+    /// so that nothing of another kind in the shared group passes for a record, and still never by name. Each is told by
+    /// its `kind`, never by its name (#1128): an item of another kind literally named "notice record" is one line of its
+    /// own, not pi²'s.
     static func lines(_ placements: [KeyPlacement], groups: KeychainGroups?) -> [Line] {
-        let isRecord = { (placement: KeyPlacement) in placement.name == KeyPlacement.noticeRecord }
-        let isTokenShaped = { (placement: KeyPlacement) in
-            placement.name == KeyPlacement.tokenShaped || PushNoticeToken.isWellFormed(placement.name)
-        }
+        let isRecord = { (placement: KeyPlacement) in placement.kind == .noticeRecord }
+        let isTokenShaped = { (placement: KeyPlacement) in placement.kind == .tokenShaped }
         var records: [String?: Int] = [:]
         var tokenShaped: [String?: Int] = [:]
         for placement in placements {

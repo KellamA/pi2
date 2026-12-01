@@ -157,7 +157,7 @@ import Testing
         let other = KeyPlacement.from([
             kSecAttrService as String: "someone.else", kSecAttrAccount as String: stranger, kSecAttrAccessGroup as String: Self.shared,
         ])
-        #expect(other == KeyPlacement(name: KeyPlacement.tokenShaped, group: Self.shared))
+        #expect(other.kind == .tokenShaped && other.name == KeyPlacement.tokenShaped && other.group == Self.shared)
         let lines = KeychainGroupCheck.lines(
             placements + [other, KeyPlacement(name: tokens[0], group: Self.shared)], groups: Self.groups)
         #expect(lines.map(\.name) == ["mac", "1 notice record", "2 notice records", "2 items named like a token"])
@@ -183,6 +183,29 @@ import Testing
                      String(describing: memory), "\(Mirror(reflecting: memory).children.map(\.value))"] {
             #expect(!tokens.contains { text.contains($0) } && !text.contains("secret"), "\(text.count) characters hold a token or the reply")
         }
+    }
+
+    /// Each kind is told by what the item is, never by a name it was given (#1128): an item of another service whose
+    /// account is literally "notice record", or "an item named like a token", is one line of its own, not pi²'s, and is
+    /// counted as neither; a record is a record whatever its account says.
+    @Test func theDebugSectionTellsAKindByItsServiceNotItsName() throws {
+        let named = [KeyPlacement.noticeRecord, KeyPlacement.tokenShaped].map { name in
+            KeyPlacement.from([
+                kSecAttrService as String: "someone.else", kSecAttrAccount as String: name, kSecAttrAccessGroup as String: Self.shared,
+            ])
+        }
+        #expect(named.map(\.kind) == [.named, .named])
+        let record = KeyPlacement.from([
+            kSecAttrService as String: PushNoticeKeychain.service, kSecAttrAccount as String: "mac", kSecAttrAccessGroup as String: Self.shared,
+        ])
+        #expect(record.kind == .noticeRecord && record.name == KeyPlacement.noticeRecord)
+        // Given by name alone, as a store with no groups lists it, the same.
+        let listed = named + [KeyPlacement(name: KeyPlacement.noticeRecord, group: Self.shared), record]
+        let lines = KeychainGroupCheck.lines(listed, groups: Self.groups)
+        #expect(lines.map(\.name) == [KeyPlacement.noticeRecord, KeyPlacement.tokenShaped, KeyPlacement.noticeRecord, "1 notice record"])
+        #expect(lines.map(\.verdict) == [.notOurs, .notOurs, .notOurs, .right])
+        #expect(KeychainGroupCheck.summary(lines, groups: Self.groups)
+            == "Keychain groups: all 1 of pi²'s items are where 3.2 puts them. 3 other item(s) the app can reach.")
     }
 
     @Test func aSignedBuildsGroupIsTheOneTheEntitlementsGive() {
