@@ -293,7 +293,7 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 			`#!/bin/sh
 real='${process.execPath}'
 mode="$(cat '${nodeStandIn}/mode')"
-if [ "$1" = --version ] && [ "$mode" = old ]; then echo v24.1.0; exit 0; fi
+if [ "$1 $2" = "-p process.version" ] && [ "$mode" = old ]; then echo v24.1.0; exit 0; fi
 case "$1" in
   */remote-helper-signing.mts) ;;
   *) exec "$real" "$@" ;;

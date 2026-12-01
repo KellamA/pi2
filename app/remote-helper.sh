@@ -106,7 +106,7 @@ PLIST
     BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$REMOTE/Contents/Info.plist")"
     [[ "$BUNDLE_ID" == "$HELPER_ID" ]] || refuse "pi² Remote's bundle id is $BUNDLE_ID, not $HELPER_ID, the App ID its entitlements and profile are for: only a release build is signed with them"
     command -v node >/dev/null || refuse "node is needed to check pi² Remote's provisioning profile (remote-helper-signing.mts)"
-    [[ "$(node --version)" =~ '^v([0-9]+)\.' ]] && (( match[1] >= NODE_LEAST )) \
+    [[ "$(node -p process.version)" =~ '^v([0-9]+)\.' ]] && (( match[1] >= NODE_LEAST )) \
       || refuse "pi² Remote's provisioning profile is checked with Node $NODE_LEAST or later, and the node on PATH is older"
     # A folder of the script's own (mktemp -d: mode 700), removed however it ends; the trap keeps the exit status.
     WORK="$(mktemp -d)"
