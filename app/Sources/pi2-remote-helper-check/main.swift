@@ -114,6 +114,8 @@ if let relayURL {
 	Pushes.run(home: root)
 	Starts.refusals(helper: bundled, home: home)
 	Flows.run(helper: bundled, home: home)
+	// Revocations owed to the relay (#1088), on a relay of the check's own on 127.0.0.1.
+	Owed.run(helper: bundled, home: home)
 	if let engineMain { RealEngine.run(engineMain: engineMain, helper: built, root: root) }
 }
 

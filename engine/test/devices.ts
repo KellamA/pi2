@@ -43,7 +43,8 @@ import { NOT_PRESENTED } from "../src/presented.ts";
 import { forTheHelper } from "../src/answers.ts";
 import { activeDevices, devicesEvent, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
-import { helperRequests } from "../src/remote.ts";
+import { helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
+import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
@@ -931,6 +932,182 @@ class Phone {
 	step(`the devices' log: a method it does not know is "unknown", every field cut short, refusals made one entry with a count, one device's flood of ${flood} pushes out neither another's entries nor its own pairing, and entries wait in memory but for urgent ones and a stop`);
 }
 
+// ---- #712's security read (#1088): a device checked again at the last moment, the rate of what the log records, what
+// the log keeps apart, a revocation owed to the relay, and an approval that reads otherwise than it runs
+
+{
+	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "race-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	const pairing = b64url(randomBytes(16));
+	const [racing, eager] = [new Phone("Racing iPhone"), new Phone("Eager iPhone")];
+	for (const phone of [racing, eager]) phone.id = `dev_${b64url(randomBytes(16))}`;
+	const recordOf = (phone: Phone): Device => ({ id: phone.id, ...phone.description(), pendingPresenceKey: null, attestKeyId: phone.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null });
+	await harness.commit(async (tx) => {
+		const doc = await tx.doc(Devices);
+		Object.assign(doc, { pairing, relay: "ws://127.0.0.1:9/v1" });
+		doc.remote = { ...doc.remote, preview: true, on: true, relay: true };
+		doc.devices.push(recordOf(racing), recordOf(eager));
+	}, context);
+	const wire = () => wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	await wire();
+	const saved = { ...remoteHooks };
+	// remote.ts in this process, with no pi² Remote to start (no bundle, no stand-in): its handlers are stand-ins that
+	// say they ran.
+	const ran: string[] = [];
+	const ranHandler = (name: string) => async () => {
+		ran.push(name);
+		return {};
+	};
+	wireRemote({ log: () => {}, bundle: null, handlers: { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort") }, greet: () => {}, drop: () => {}, approvalSwitch: () => null, approvalHidden: () => false });
+	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	const current = { hello: { addresses: [] } } as unknown as Parameters<(typeof helperRequests)[string]>[0];
+	const mailbox = (phone: Phone, item: ReturnType<Phone["item"]>) => helperRequests["remote.mailboxIn"]!(current, { device: phone.id, id: JSON.parse(item.signed).nonce, item }) as Promise<{ taken: boolean; outcome: string }>;
+	const entries = async () => {
+		await flushDeviceLog();
+		return (await harness.snapshot(DeviceLog, context))?.entries ?? [];
+	};
+	// A step taken while the next commit waits: the first after it is armed is the mailbox item's nonce's (checkRequestItem).
+	const commit = harness.commit.bind(harness);
+	let meanwhile: (() => Promise<unknown>) | null = null;
+	(harness as unknown as { commit: typeof commit }).commit = (async (...given: Parameters<typeof commit>) => {
+		const step = meanwhile;
+		meanwhile = null;
+		if (step !== null) await step();
+		return commit(...given);
+	}) as typeof commit;
+	const widening = () => racing.item(pairing, "inbox.decide", { id: "a", decision: "always" });
+	assert.deepEqual(await mailbox(racing, widening()), { taken: true, outcome: "done" }, "with nothing meanwhile, a widening answer by mailbox runs");
+	assert.deepEqual(ran, ["inbox.decide"]);
+	assert.equal((await entries()).findLast((entry) => entry.device === racing.id)?.widens, true, "its entry says it widened reach");
+	ran.length = 0;
+	const refusedWhile = async (what: string, step: () => Promise<unknown>, why: string) => {
+		await flushDeviceLog();
+		meanwhile = step;
+		assert.deepEqual(await mailbox(racing, widening()), { taken: true, outcome: "refused" }, `${what} while its nonce was stored: taken, and refused`);
+		assert.equal(meanwhile, null, `${what} came while the nonce was stored`);
+		assert.deepEqual(ran, [], `and its handler never ran: ${what}`);
+		const last = (await entries()).findLast((entry) => entry.device === racing.id && entry.method === "inbox.decide");
+		assert.deepEqual([last?.outcome, last?.why], ["refused", why], `logged as refused, in words that say why, not as failed: ${what}`);
+	};
+	await refusedWhile("remote access turned off", () => deviceRequests["devices.set"]!({ on: false }, mac), "Reach from an iPhone is off on this Mac.");
+	await deviceRequests["devices.set"]!({ on: true }, mac);
+	const suspend = async () => {
+		for (let i = 0; i < 5; i++) {
+			const binding = randomBytes(32);
+			await assert.rejects(checkAttach({ attach: racing.attach({ pairing, challenge: attachChallenge().challenge, binding }, { presence: p256().privateKey }), binding: b64url(binding), path: "relay" }));
+		}
+		assert.notEqual(devicesState().devices.find((one) => one.id === racing.id)!.suspendedAt, null, "five refused attaches suspend it");
+	};
+	await refusedWhile("the device suspended", suspend, "This device is suspended. Resume it on the Mac's Devices page.");
+	await deviceRequests["devices.resume"]!({ device: racing.id }, mac);
+	await refusedWhile("the device revoked", () => deviceRequests["devices.revoke"]!({ device: racing.id }, mac), "No such device is paired with this Mac.");
+	step("a mailbox item whose device is revoked or suspended, or remote access turned off, while its nonce is stored never runs: refused at the last moment, and logged as refused (#1088)");
+
+	// The rate of what the log records: 61 items at once pass mailboxIn's own count, and the last is refused where every
+	// path's request is (deviceRequest); one more after them is left for a later take, its nonce not stored.
+	const burst = await Promise.all(Array.from({ length: LOGGED_PER_MINUTE + 1 }, () => mailbox(eager, eager.item(pairing, "abort", { id: 4 }))));
+	assert.deepEqual([burst.filter((one) => one.outcome === "done").length, burst.filter((one) => one.outcome === "refused").length], [LOGGED_PER_MINUTE, 1], "61 at once: 60 run, one refused");
+	assert.equal(ran.filter((name) => name === "abort").length, LOGGED_PER_MINUTE);
+	assert.ok((await entries()).some((entry) => entry.device === eager.id && entry.outcome === "refused" && entry.why === TOO_MANY_LOGGED), "the refusal logged in words the phone is told");
+	const later = eager.item(pairing, "abort", { id: 4 });
+	await assert.rejects(mailbox(eager, later), (error: Error) => error.message === TOO_MANY_LOGGED, "one more is not taken now");
+	assert.ok(!Object.hasOwn((await harness.snapshot(DeviceNonces, context))?.taken ?? {}, `${eager.id}:${JSON.parse(later.signed).nonce}`), "and its nonce is not stored, so a later take takes it");
+	assert.equal(ran.filter((name) => name === "abort").length, LOGGED_PER_MINUTE, "nor run");
+	step(`a device runs at most ${LOGGED_PER_MINUTE} requests the log records in a minute: past that refused where every path's request is checked, and a mailbox item left for a later take (#1088)`);
+
+	// A revocation owed to the relay (3.6 step 3): remembered through a restart, keeping pi² Remote wanted with no phone
+	// paired, until pi² Remote says the relay removed it; none while the relay path is off or the pairing elsewhere.
+	assert.deepEqual(owedAtRelay(), [racing.id], "Racing's revocation is owed to the relay");
+	await deviceRequests["devices.revoke"]!({ device: eager.id }, mac);
+	assert.deepEqual(owedAtRelay(), [eager.id, racing.id], "both, the newest first");
+	assert.equal(activeDevices().length, 0);
+	assert.equal(helperWanted(), true, "with no phone paired and no window, pi² Remote is wanted for them");
+	await wire();
+	assert.deepEqual(owedAtRelay(), [eager.id, racing.id], "through a restart");
+	await harness.commit(async (tx) => void ((await tx.doc(Devices)).remote.relay = false), context);
+	await wire();
+	assert.deepEqual([owedAtRelay(), helperWanted()], [[], false], "none with the relay switch off");
+	await harness.commit(async (tx) => void ((await tx.doc(Devices)).remote.relay = true), context);
+	await wire();
+	for (const registered of ["another-relay", "none"]) {
+		remoteHooks.lastRelayWord = () => ({ state: "unavailable", registered });
+		assert.deepEqual([owedAtRelay(), helperWanted()], [[], false], `none while pi² Remote says the pairing is registered at ${registered}`);
+	}
+	remoteHooks.lastRelayWord = () => ({ state: "ready", registered: "here" });
+	const removed = (params: Record<string, unknown>) => helperRequests["remote.relayRemoved"]!(current, params);
+	await assert.rejects(removed({ device: "dev_none" }), /not one revoked on this Mac/, "a device never paired");
+	await assert.rejects(removed({ device: racing.id, extra: 1 }), /takes a device/, "another field");
+	await assert.rejects(removed({}), /takes a device/, "no device");
+	assert.deepEqual(await removed({ device: racing.id }), {});
+	assert.deepEqual(owedAtRelay(), [eager.id], "the relay's removal clears Racing's alone");
+	assert.deepEqual(await removed({ device: racing.id }), {}, "and again, harmlessly");
+	await removed({ device: eager.id });
+	assert.deepEqual([owedAtRelay(), helperWanted()], [[], false], "nothing owed: pi² Remote no longer wanted");
+	await wire();
+	assert.deepEqual(owedAtRelay(), [], "and through a restart");
+	step("a revocation the relay was not told of is remembered through a restart and keeps pi² Remote wanted, with no phone paired, until pi² Remote says the relay removed it; none with the relay off or the pairing elsewhere (#1088)");
+	(harness as unknown as { commit: typeof commit }).commit = commit;
+	Object.assign(remoteHooks, saved);
+
+	// What the log keeps apart (4.4): a device's ordinary requests push none of it out, only newer ones of its kind.
+	const device = `dev_${b64url(randomBytes(16))}`;
+	const done = { device, path: "relay" as const, presence: true, outcome: "done" as const };
+	const apart = [
+		{ method: "conversation.export", summary: "Exported in “Plans”" },
+		{ method: "files.preview", summary: "Showed the file “notes.md”" },
+		{ method: "github.merge", summary: "Merged #617 (pi2)", widens: true as const },
+		{ method: "inbox.decide", summary: "Answered an approval: once" },
+		{ method: "inbox.answer", summary: "Answered a question" },
+		{ method: "needs.answer", summary: "Answered under Needs you" },
+	];
+	for (const one of apart) await logDevice({ ...done, ...one });
+	for (let i = 0; i < 2_000; i++) await logDevice({ ...done, method: i % 2 === 0 ? "pushes.set" : "conversation.pin", summary: `ordinary ${i}` });
+	let mine = (await entries()).filter((entry) => entry.device === device);
+	assert.deepEqual(apart.map((one) => mine.some((entry) => entry.method === one.method && entry.summary === one.summary)), apart.map(() => true), "2,000 ordinary requests after an export, a file shown, a merge and three answers push none of them out");
+	assert.deepEqual([mine.length, mine.filter((entry) => entry.summary.startsWith("ordinary ")).length], [2_000, 2_000 - apart.length], "the ordinary ones give up their oldest instead");
+	for (let i = 0; i < 2_000; i++) await logDevice({ ...done, method: "conversation.export", summary: `Exported ${i}` });
+	mine = (await entries()).filter((entry) => entry.device === device);
+	assert.ok(mine.length === 2_000 && mine.every((entry) => /^Exported \d+$/.test(entry.summary)), "2,000 newer exports push out the ordinary ones first, then the older ones kept apart");
+	assert.equal(ofRecord({ at: 0, ...done, method: "github.merge", summary: "", widens: true, outcome: "failed" }), false, "a request that failed is on the refused and failed side, as before");
+	step("the devices' log keeps what widened reach, answered for the person or copied data out apart: 2,000 ordinary requests push none of it out, only newer ones of its kind (#1088)");
+	await harness.close(context);
+}
+
+// An approval whose text reads otherwise than it runs (#712's G3, #1088): marked partHidden on the phone, never allowed
+// from it, and sent as it is; a line break, a tab, an emoji's joiners and selectors, and anything outside an approval, not.
+{
+	const approval = (command: string) => ({ kind: "approval", id: "ap-1", tool: "bash", arguments: { command } });
+	for (const [what, command] of [
+		["a right-to-left override", "echo \u202Etxt.exe"],
+		["a left-to-right isolate", "rm \u2066x\u2069 -rf"],
+		["a right-to-left mark", "git push origin \u200Fmain"],
+		["a zero-width space", "git push origin ma\u200Bin"],
+		["a byte order mark", "cat \uFEFFa"],
+		["a soft hyphen", "curl ex\u00ADample.com"],
+		["a line separator", "echo a\u2028rm -rf ~"],
+		["a tag character", "echo \u{E0041}"],
+		["a Hangul filler", "echo \u3164"],
+		["an escape", "echo \u001b[2J"],
+		["half a character", "echo \uD800"],
+	] as const) {
+		assert.equal(hidesSomething(approval(command)), true, `${what}: the gate takes no allowing answer from a device`);
+		assert.equal(hidesSomething({ ...approval("ls"), [`${what}\u202E`]: 1 }), true, `${what}: in a key too`);
+		const sent = JSON.parse(forDevice(JSON.stringify({ event: "inbox", items: [approval(command)] }))!);
+		assert.equal(sent.items[0][PART_HIDDEN], true, `${what}: the phone's copy is marked`);
+		assert.equal(sent.items[0].arguments.command, command, `${what}: and sent as it is`);
+	}
+	for (const [what, command] of [
+		["a line break, a tab and a carriage return", "printf 'a\tb'\r\necho c"],
+		["an emoji with a variation selector", "echo ❤️"],
+		["a family emoji's joiners", "echo 👨‍👩‍👧"],
+		["Persian's zero-width non-joiner", "echo می‌خواهم"],
+		["plain text", "npm test"],
+	] as const) {
+		assert.equal(hidesSomething(approval(command)), false, what);
+	}
+	assert.equal(hidesSomething({ kind: "message", text: "echo \u202Etxt.exe" }), false, "outside an approval, nothing is marked: a transcript is sent as it holds it (5.7)");
+	step("an approval holding a direction control or another character that reads as nothing is marked partHidden on the phone and never allowed from it, and sent as it is; a line break, a tab, an emoji's joiners and selectors, and text outside an approval are not (#1088)");
+}
+
 // ---- A pairing whose device cannot be saved: the phone is told, not left waiting (3.3 step 8)
 
 {
@@ -1732,6 +1909,9 @@ const env = {
 	PI2_REMOTE_STAND_IN: standIn,
 	PI2_APP_ATTEST_STAND_IN: "1",
 	PI2_APP_ATTEST_TEAM: "ABCDE12345",
+	// The steps below walk a device's table, hundreds of logged requests a minute from one phone: the rate of what the log
+	// records (#1088) is checked above, in this process, where every path's request is checked (deviceRequest).
+	PI2_DEVICE_LOGGED_PER_MINUTE: "100000",
 	// Every line a device is sent here is checked for an approval deeper than the gate judges (#881).
 	PI2_APPROVAL_DEPTH_THROWS: "1",
 	// Its log line and its handling from a device's line or a mailbox item throw (#895): the engine must answer and carry
@@ -1925,7 +2105,7 @@ try {
 	await assert.rejects(app.call("devices.pairStart"), /Turn on Reach from an iPhone first/);
 	await app.call("devices.set", { on: true });
 	await assert.rejects(app.call("devices.pairStart"), /Turn on Reach from an iPhone first/, "remote access on, the preview off");
-	for (const method of ["remote.attach", "remote.attachBegin", "remote.pairClaim", "remote.pairRefused", "remote.pairUnkept", "remote.hello", "remote.sessionEnd", "remote.pushRefused", "remote.left"]) {
+	for (const method of ["remote.attach", "remote.attachBegin", "remote.pairClaim", "remote.pairRefused", "remote.pairUnkept", "remote.hello", "remote.sessionEnd", "remote.pushRefused", "remote.left", "remote.relayRemoved"]) {
 		await assert.rejects(app.call(method, {}), (error: Error) => error.message === ONLY_FROM_THE_HELPER, `${method} on the socket, from a process PeerKit takes for the app`);
 	}
 	assert.ok(!childrenOf(engine.pid!).some((command) => command.includes(standIn)), "no pi² Remote, and no socket pair, was made");
@@ -3914,7 +4094,14 @@ try {
 	await app.until("the window closed with pi² Remote", () => /pi² Remote stopped while the code was open/.test(app.devicesEvents.at(-1)?.closed?.why ?? ""));
 	await assert.rejects(app.call("devices.pairConfirm", { digits: waiting.digits }), /No phone is waiting/, "nothing is saved that the phone could never be told of");
 	const third3 = await nextRemote(3);
-	assert.deepEqual((await third3.event("start")).devices.map((one: any) => one.id), [phone2.id]);
+	const thirdStart = await third3.event("start");
+	assert.deepEqual(thirdStart.devices.map((one: any) => one.id), [phone2.id]);
+	// Alex's revocation, which the pi² Remote before was told and never said the relay took (#1088): named for this one to
+	// remove at the relay, until it says so.
+	assert.ok(Array.isArray(thirdStart.unremoved) && thirdStart.unremoved.includes(phone.id) && !thirdStart.unremoved.includes(phone2.id), `a revocation the relay was not told of is in start: ${JSON.stringify(thirdStart.unremoved)}`);
+	assert.match((await third3.call("remote.relayRemoved", { device: phone2.id })).error ?? "", /not one revoked on this Mac/, "a device still paired is no revocation to clear");
+	assert.deepEqual((await third3.call("remote.relayRemoved", { device: phone.id })).result, {});
+	await app.until("Alex's revocation no longer owed", () => app.devicesEvents.at(-1)?.devices.some((one: any) => one.id === phone.id && one.revokedAt !== null && one.relayOwed === undefined));
 	// Robin's pairing was the engine's last, this last minute, and never attached: a pi² Remote started since was sent
 	// no `paired` for it, and takes it back no more than any other (#887).
 	assert.match((await third3.call("remote.pairUnkept", { device: phone2.id })).error ?? "", /may take back only the device it was last sent paired for/, "after pi² Remote restarted");
