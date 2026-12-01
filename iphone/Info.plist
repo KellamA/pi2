@@ -8,16 +8,19 @@
      UIBackgroundModes: remote-notification, the Mac's background push that takes a notification away once its card is
      answered (docs/iphone.md section 7, PushRemoval); it needs no entitlement of its own, and now arrives because #682
      gives the App ID its Push Notifications capability (pi2.entitlements).
-     ITSAppUsesNonExemptEncryption: false. Every cipher, hash, curve, signature and MAC the app uses is CryptoKit's,
-     which is the operating system's: Curve25519 key agreement, P-256 ECDSA signatures, P-256 key agreement,
-     ChaCha20-Poly1305, AES-256-GCM (the phone's store on disk, and HPKE's cipher), SHA-256, HMAC-SHA256 and
-     HKDF-SHA256, with HPKE as RFC 9180's authenticated mode, ciphersuite P256_SHA256_AES_GCM_256. The app links no
-     other cryptography library, and it implements no cipher, hash, curve, signature or MAC itself. The one piece of
-     key derivation written in this repository is Noise's: HKDF (RFC 5869), as calls of CryptoKit's HMAC-SHA256
-     (RemoteKit/Noise.swift), which #1120 changes to CryptoKit's own HKDF for the same bytes. App Store Connect asks for
-     encryption documentation only for proprietary algorithms, or for standard ones used instead of or in addition to
-     the encryption within Apple's operating system, so neither applies and the answer is no (9.5 item 6). A build that
-     says true and names no ITSEncryptionExportComplianceCode is refused at the upload, which is what the third
+     ITSAppUsesNonExemptEncryption: false. Every cryptographic operation is done by the operating system's own code:
+     CryptoKit's for Curve25519 key agreement, P-256 ECDSA signatures, P-256 key agreement, ChaCha20-Poly1305,
+     AES-256-GCM (the phone's store on disk, and HPKE's cipher), SHA-256, HMAC-SHA256, HKDF-SHA256 and HPKE (RFC 9180,
+     authenticated mode, P256_SHA256_AES_GCM_256), and the system's networking for the relay connection's TLS
+     (URLSessionWebSocketTask). This repository's own code puts those calls together, and what it makes is: the Noise
+     handshake; Noise's key derivation, HKDF (RFC 5869), through CryptoKit's own HKDF once #1120 is merged and until
+     then written as calls of CryptoKit's HMAC-SHA256 (RemoteKit/Noise.swift); labelled HMAC-SHA256 values of the
+     pairing secret (the relay's join token and the six digits); the home tag's key, SHA-256 of a label, the home key
+     and the pairing id; and the push collapse id, an HMAC-SHA256 under a key from CryptoKit's HKDF. It implements no
+     cipher, hash, curve, signature or MAC itself, and it links no other cryptography library. App Store Connect asks
+     for encryption documentation only for proprietary algorithms, or for standard ones used instead of or in addition
+     to the encryption within Apple's operating system, so neither applies and the answer is no (9.5 item 6). A build
+     that says true and names no ITSEncryptionExportComplianceCode is refused at the upload, which is what the third
      TestFlight upload met (#1106). The declaration is the owner's to make, and a yearly self-classification report to
      the US government may still be due for exempt encryption, as Apple's page says (docs/releasing.md, "The iPhone app
      and TestFlight").
