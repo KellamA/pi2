@@ -27,12 +27,16 @@ enum PushDelivery {
     /// The notification to show for a push whose payload is `userInfo`, and what happened. `keys` is read only once
     /// the push is one to open, so a push with no seal reads no Keychain item. `seen` remembers the pushes opened, so
     /// that one handed back is not shown again (none in a build without the app group: nothing is remembered then).
+    /// `records` keeps what was verified of a notice shown, under a token of its own written into the notification
+    /// (#1084): only a notice kept there has buttons that answer. None, or a record that could not be kept, and the
+    /// notice is shown, but its buttons only open pi² on Needs you.
     static func deliver(
-        _ userInfo: [AnyHashable: Any], opener: (any PushOpening)?, keys: () throws -> PushKeys?, seen: PushSeen? = nil, now: Date = Date()
+        _ userInfo: [AnyHashable: Any], opener: (any PushOpening)?, keys: () throws -> PushKeys?, seen: PushSeen? = nil,
+        records: (any PushNoticeRecords)? = nil, now: Date = Date()
     ) -> (content: UNNotificationContent, outcome: Outcome) {
         do {
             let notice = try open(userInfo, opener: opener, keys: keys, seen: seen, now: now)
-            return (content(for: notice), .shown(notice))
+            return (content(for: notice, token: record(notice, in: records, now: now)), .shown(notice))
         } catch let refusal as PushRefusal {
             return (placeholder(), .placeholder(refusal))
         } catch {
@@ -64,8 +68,20 @@ enum PushDelivery {
         return item
     }
 
-    /// A notice as iOS shows it. Made afresh, so nothing of the push's own alert, sound or payload is kept.
-    static func content(for notice: PushNotice) -> UNMutableNotificationContent {
+    /// Keeps what was verified of `notice` under a new token, and gives the token; nil if it could not be kept.
+    static func record(_ notice: PushNotice, in records: (any PushNoticeRecords)?, now: Date) -> String? {
+        guard let records, let token = PushNoticeToken.make() else { return nil }
+        do {
+            try records.keep(PushNoticeRecord(notice, kept: now), as: token)
+            return token
+        } catch {
+            return nil
+        }
+    }
+
+    /// A notice as iOS shows it. Made afresh, so nothing of the push's own alert, sound or payload is kept. `token` is
+    /// the one its record was kept under, if it was.
+    static func content(for notice: PushNotice, token: String? = nil) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = notice.title
         content.subtitle = notice.subtitle ?? ""
@@ -74,6 +90,7 @@ enum PushDelivery {
         content.threadIdentifier = notice.thread
         content.sound = .default
         var info: [String: Any] = [PushUserInfo.item: notice.id]
+        if let token { info[PushUserInfo.notice] = token }
         if let need = notice.need { info[PushUserInfo.need] = need }
         if let kind = notice.kind { info[PushUserInfo.kind] = kind.rawValue }
         if let project = notice.projectId { info[PushUserInfo.projectId] = project }

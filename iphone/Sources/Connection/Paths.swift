@@ -84,10 +84,14 @@ struct Paths: Sendable {
 
 /// What the phone reads of the Mac's `device` event (docs/iphone.md 5.6): the addresses it tries.
 enum MacEvent {
-    /// The Mac's addresses, as its `device` event gives them; nil for a line that is not one. An event with no addresses
-    /// is an empty list: the Mac has none to give now, and the phone tries none.
+    /// The Mac's addresses, as its `device` event gives them; nil for a line that is not one, or whose addresses are not
+    /// what the pairing code and `paired` take (`PairingPayload.maxAddresses` at most, each a host and a port): those
+    /// are not kept, and the ones held stay. An event with no addresses is an empty list: the Mac has none to give now,
+    /// and the phone tries none.
     static func addresses(in line: Data) -> [String]? {
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any], object["event"] as? String == "device" else { return nil }
-        return object["addresses"] as? [String] ?? []
+        guard let given = object["addresses"] else { return [] }
+        guard let addresses = given as? [String], addresses.count <= PairingPayload.maxAddresses, addresses.allSatisfy(PairingPayload.isHostAndPort) else { return nil }
+        return addresses
     }
 }

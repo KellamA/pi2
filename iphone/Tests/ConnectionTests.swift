@@ -584,21 +584,173 @@ struct ConnectionTests {
         #expect(try paired.store.load() != nil && (try paired.keys.keys()) != nil)
     }
 
-    @Test func unpairingDoesNotWaitForTheRelaysAnswer() async throws {
-        let paired = try await Self.paired()
-        defer { paired.mac.stop() }
+    // MARK: - Unpairing here: the relay told whether the Mac is reachable or not (3.6, #1087)
+
+    /// A connection whose relay is `relay`, for unpairing, with `leaveWithin` for the leave.
+    static func relayed(_ paired: PairedPhone, relay: any RelayConnector, leaveWithin: Duration = .seconds(10)) throws -> RemoteConnection {
         var routes = PairingTests.routes()
-        routes.relayConnector = LyingRelay(.readyThenSilent)
+        routes.relayConnector = relay
+        routes.leaveWithin = leaveWithin
         var record = paired.record
         record.relay = "wss://relay.example.dev/v1"
-        let connection = try RemoteConnection(record: record, keys: try #require(try paired.keys.keys()), keyStore: paired.keys, store: paired.store, routes: routes)
+        return try RemoteConnection(record: record, keys: try #require(try paired.keys.keys()), keyStore: paired.keys, store: paired.store, routes: routes)
+    }
+
+    /// Whether the leave the relay was given carries a notice the Mac believes: the device key's, over the leave text for
+    /// this pairing, this device and the Mac's identity key (remotekit.md, "The leave notice").
+    static func noticeVerifies(_ text: String, paired: PairedPhone, deviceKey: P256.Signing.PublicKey) throws -> Bool {
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        let leave = try #require(object["leave"] as? [String: Any])
+        let at = try #require((leave["at"] as? NSNumber)?.int64Value)
+        let noticeText = try #require(leave["notice"] as? String)
+        let notice = try #require(Base64URL.decode(noticeText))
+        let mac = try paired.record.mac()
+        return RelayLeft(device: mac.device, at: at, notice: notice).verified(pairing: mac.pairing, identityKey: mac.identityKey, deviceKey: deviceKey, now: at) != nil
+    }
+
+    @Test func unpairingWithNoRelayConnectionOpensOneForTheLeave() async throws {
+        // The phone offline until now, or a session that never reached the relay: no relay connection is ready, and one
+        // is opened for the leave alone, before the device key that signs it is deleted.
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let connection = try Self.relayed(paired, relay: relay)
+        let deviceKey = try #require(paired.keys.software).device.publicKey
+        #expect(relay.connections.withLock { $0 } == 0, "not started: nothing reached the relay")
+
+        let told = await connection.unpairHere()
+        #expect(told, "the relay answered the leave")
+        let leaves = relay.leaves.withLock { $0 }
+        #expect(leaves.count == 1 && relay.connections.withLock { $0 } == 1, "one connection, one leave: \(leaves.count)")
+        let leave = try #require(leaves.first)
+        #expect(try Self.noticeVerifies(leave, paired: paired, deviceKey: deviceKey), "signed for the Mac by the device key")
+        #expect(connection.connection == .notPaired)
+        #expect(try paired.store.load() == nil && (try paired.keys.keys()) == nil, "and only then the keys and the record are deleted")
+    }
+
+    @Test func unpairingTellsTheRelayOnTheSessionsConnection() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let connection = try Self.relayed(paired, relay: relay)
+        let deviceKey = try #require(paired.keys.software).device.publicKey
+        connection.start()
+        #expect(await Wait.until { connection.connection == .connected(.direct, relayReachable: true) }, "the relay says it is ready")
+
+        #expect(await connection.unpairHere())
+        #expect(relay.connections.withLock { $0 } == 1, "the session's own connection carried it")
+        let leaves = relay.leaves.withLock { $0 }
+        #expect(leaves.count == 1)
+        let leave = try #require(leaves.first)
+        #expect(try Self.noticeVerifies(leave, paired: paired, deviceKey: deviceKey))
+        #expect(try paired.store.load() == nil && (try paired.keys.keys()) == nil)
+    }
+
+    @Test func aLeaveTheRelayNeverAnswersIsSaidSoInTime() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenSilent)
+        let connection = try Self.relayed(paired, relay: relay, leaveWithin: .seconds(1))
         connection.start()
         #expect(await Wait.until { connection.connection == .connected(.direct, relayReachable: true) }, "the relay says it is ready")
         let started = ContinuousClock.now
-        await connection.unpairHere()
-        #expect(ContinuousClock.now - started < .seconds(2), "a leave the relay never answers holds nothing up")
+        let told = await connection.unpairHere()
+        #expect(ContinuousClock.now - started < .seconds(5), "the wait is bounded: \(ContinuousClock.now - started)")
+        #expect(!told, "no answer: the relay is not taken to have been told")
+        #expect(relay.leaves.withLock { $0.count } == 1, "the leave went")
+        #expect(connection.connection == .notPaired)
+        #expect(try paired.store.load() == nil && (try paired.keys.keys()) == nil, "the person's unpairing is done all the same")
+    }
+
+    @Test func aRelayOutOfReachIsSaidSoInTime() async throws {
+        // Offline: the relay's connection never opens. The leave cannot go, and the caller is told so.
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = UnreachableRelay()
+        let connection = try Self.relayed(paired, relay: relay, leaveWithin: .seconds(1))
+        let started = ContinuousClock.now
+        let told = await connection.unpairHere()
+        #expect(ContinuousClock.now - started < .seconds(5), "the wait is bounded: \(ContinuousClock.now - started)")
+        #expect(!told)
+        #expect(relay.connections.withLock { $0 } >= 1, "it tried")
         #expect(connection.connection == .notPaired)
         #expect(try paired.store.load() == nil && (try paired.keys.keys()) == nil)
+        // Nothing reaches for the relay once it returned: the client was stopped before the keys went.
+        let tries = relay.connections.withLock { $0 }
+        try await Task.sleep(for: .seconds(2))
+        #expect(relay.connections.withLock { $0 } == tries)
+    }
+
+    @Test func aRelayThatStoppedTheSessionsConnectionIsAskedAgainForTheLeave() async throws {
+        // The relay refused the session's connection with a word: that client takes no leave, and a new one is opened.
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = RefusingOnceRelay(word: "removed")
+        let connection = try Self.relayed(paired, relay: relay)
+        connection.start()
+        #expect(await Wait.until { connection.problem == .relaySaid("removed") })
+        #expect(await connection.unpairHere())
+        #expect(relay.connections.withLock { $0 } == 2, "a connection of its own for the leave")
+        #expect(relay.leaving.leaves.withLock { $0.count } == 1)
+    }
+
+    // MARK: - The Mac's addresses and the channel's life
+
+    @Test func aDeviceEventsAddressesAreHeldToWhatACodeTakes() {
+        func line(_ addresses: Any?) -> Data {
+            var event: [String: Any] = ["event": "device"]
+            if let addresses { event["addresses"] = addresses }
+            return try! JSONSerialization.data(withJSONObject: event)
+        }
+        let max = PairingPayload.maxAddresses
+        let many = (0..<max).map { "192.168.1.\($0 + 1):4000" }
+        #expect(MacEvent.addresses(in: line(many)) == many, "as many as a code may name")
+        #expect(MacEvent.addresses(in: line(many + ["192.168.2.1:4000"])) == nil, "one more is not kept")
+        #expect(MacEvent.addresses(in: line(["[fd00::1]:4000", "10.0.0.2:4000"])) == ["[fd00::1]:4000", "10.0.0.2:4000"])
+        #expect(MacEvent.addresses(in: line(["example.com:4000"])) == nil, "a name is no address")
+        #expect(MacEvent.addresses(in: line(["10.0.0.2"])) == nil, "nor an address with no port")
+        #expect(MacEvent.addresses(in: line("10.0.0.2:4000")) == nil, "nor anything but a list")
+        #expect(MacEvent.addresses(in: line(nil)) == [], "no addresses: none to try")
+        #expect(MacEvent.addresses(in: Data(#"{"event":"other","addresses":["10.0.0.2:4000"]}"#.utf8)) == nil)
+    }
+
+    @Test func tooManyAddressesFromTheMacAreNotKept() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let (_, transport, connection) = try await Self.attached(paired)
+        defer { connection.stop() }
+        // Every line the Mac sent has come, so that the count below is of the two lines sent next.
+        #expect(await Wait.until { transport.received > 0 && Int(transport.received) == paired.mac.sentInSession })
+        let kept = try #require(try paired.store.load()).addresses
+        let had = transport.received
+        let many = (0...PairingPayload.maxAddresses).map { "\"10.0.\($0).1:4000\"" }.joined(separator: ",")
+        paired.mac.sendEvent(#"{"event":"device","addresses":["# + many + "]}")
+        paired.mac.sendEvent(#"{"event":"pi2-test","n":1}"#)
+        #expect(await Wait.until { transport.received == had + 2 }, "both lines are the session's, passed on")
+        #expect(try paired.store.load()?.addresses == kept, "the addresses held stay")
+
+        paired.mac.sendEvent(#"{"event":"device","addresses":["10.0.0.1:4000"]}"#)
+        #expect(await Wait.until { (try? paired.store.load())?.addresses == ["10.0.0.1:4000"] }, "a list a code could hold is kept")
+    }
+
+    @Test func aChannelIsMadeAgainAtTheEndOfItsLife() async throws {
+        // 5.2: a channel lasts at most its life, then is made again; the session resumes on the new one (5.8).
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let connection = try Self.connection(paired)
+        connection.channelLife = .seconds(2)
+        let app = AppSession()
+        let transport = connection.transport()
+        app.start(transport, as: .connecting)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { !app.engine.projects.isEmpty })
+        #expect(await Wait.until(20) { paired.mac.state.withLock { $0.attachedCount } >= 2 }, "a new channel once the first one's life ended")
+        let (first, second) = try #require(paired.mac.state.withLock { state in state.attaches.count >= 2 ? (state.attaches[0], state.attaches[1]) : nil })
+        #expect(second.session != nil && second.binding != first.binding, "the session resumed, on a new channel")
+        #expect(paired.mac.state.withLock { $0.sessionEnds } == 0, "the session goes on")
+        #expect(await Wait.until { Self.isConnected(connection) })
+        #expect(connection.transport() === transport, "the same session: no new greeting")
     }
 
     // MARK: - Two paths: the first channel, not the first link (#898)

@@ -25,7 +25,10 @@ T=$(cd -P -- "$T" && pwd -P)
 #
 # The owner's paths (#668). Commits are folders: $CASE/commits/main, and $CASE/commits/<sha> for the pull request's
 # head (headRefOid, $H1 unless a case moves it); a ref with no folder is one this repository cannot read, which GitHub
-# answers with a 404. In a commit's folder, CODEOWNERS is `.github/CODEOWNERS` (none: not there), `mode` its git mode
+# answers with a 404. Main is a commit too, $HM, which `git/ref/heads/main` names ($CASE/main-ref, if there, is GitHub's
+# answer instead, and $CASE/ref-error an error); its trees are served from $CASE/commits/main. The bare name `main` is
+# what a tag of that name would answer: $CASE/commits/tag-main, if a case makes one, or a 404. The repository's owner is
+# $CASE/repo-owner, or KellamA, whom this checkout's CODEOWNERS names ($CASE/owner-error is an error instead). In a commit's folder, CODEOWNERS is `.github/CODEOWNERS` (none: not there), `mode` its git mode
 # if not 100644, `size` the size GitHub gives if not its own, and `no-github` says the commit has no .github at all.
 # They are served as git's trees (`git/trees/<ref>`, then the .github tree) and blob, each through the script's own
 # --jq; $CASE/tree-error is an error of gh's for every tree. The files the pull request changes are $CASE/files.json,
@@ -57,6 +60,16 @@ now() {
 	jq --slurpfile f "$CASE/files.json" "{changedFiles: (\$f[0] | length)} + . | $moved" "$CASE/view.json"
 }
 case "$1 $2" in
+"api repos/{owner}/{repo}")
+	if [[ -f $CASE/owner-error ]]; then cat "$CASE/owner-error" >&2; exit 1; fi
+	jq -n --arg login "$(cat "$CASE/repo-owner" 2>/dev/null || echo KellamA)" '{owner: {login: $login}}' | jq -r "$filter"
+	;;
+"api repos/{owner}/{repo}/git/ref/heads/main")
+	if [[ -f $CASE/ref-error ]]; then cat "$CASE/ref-error" >&2; exit 1; fi
+	if [[ -f $CASE/main-ref ]]; then cat "$CASE/main-ref"; else
+		jq -n --arg sha "$HM" '{ref: "refs/heads/main", object: {type: "commit", sha: $sha}}'
+	fi | jq -r "$filter"
+	;;
 "pr view")
 	now
 	echo $(($(cat "$CASE/views" 2>/dev/null || echo 0) + 1)) >"$CASE/views"
@@ -64,6 +77,11 @@ case "$1 $2" in
 "api repos/{owner}/{repo}/git/trees/"*)
 	if [[ -f $CASE/tree-error ]]; then cat "$CASE/tree-error" >&2; exit 1; fi
 	ref=${2#repos/\{owner\}/\{repo\}/git/trees/}
+	# main's commit is served from commits/main; the bare name main only as a tag of that name would be.
+	case $ref in
+		"$HM") ref=main ;;
+		main) ref=tag-main ;;
+	esac
 	if [[ $ref == gh-* ]]; then
 		c=$CASE/commits/${ref#gh-}
 		if [[ -f $c/CODEOWNERS ]]; then
@@ -147,7 +165,9 @@ esac
 exit 0
 EOF
 chmod +x "$T/bin/gh"
-export PATH="$T/bin:$PATH" CASE
+# main's commit, as `git/ref/heads/main` names it.
+HM=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export PATH="$T/bin:$PATH" CASE HM
 pass=0 fail=0
 
 report() {
@@ -428,7 +448,10 @@ pr ordinary OPEN BLOCKED null
 still_running
 run ordinary
 report 3 "$status" "an ordinary change: exit status"
-check "an ordinary change: main's tree read" logged "git/trees/main"
+check "an ordinary change: main read by its full name" logged "git/ref/heads/main"
+check "an ordinary change: main's tree read at the commit that names" logged "git/trees/$HM"
+check "an ordinary change: main's tree never read by the bare name" not_logged "git/trees/main"
+check "an ordinary change: whose repository it is read" logged "--jq .owner.login"
 check "an ordinary change: the head's tree read, at its sha" logged "git/trees/$H1"
 check "an ordinary change: main's CODEOWNERS read from its blob" logged "git/blobs/blob-main"
 check "an ordinary change: the head's CODEOWNERS read from its blob" logged "git/blobs/blob-$H1"
@@ -469,15 +492,27 @@ check "auto-merge on: not turned on again" refused
 for f in relay/src/index.ts app/Sources/RemoteKit/Relay/Client.swift app/Sources/pi2-remote/main.swift \
 	engine/src/devices.ts engine/src/remote.ts engine/src/appattest.ts engine/src/answers.ts \
 	.github/workflows/relay.yml .github/workflows/iphone.yml .github/workflows/ci.yml .github/workflows/mini-qualify.yml \
-	.github/CODEOWNERS scripts/auto-merge scripts/test-auto-merge scripts/ci-changes scripts/test-ci-changes docs/relay.md; do
+	.github/CODEOWNERS scripts/auto-merge scripts/test-auto-merge scripts/ci-changes scripts/test-ci-changes docs/relay.md \
+	iphone/pi2.xcodeproj/project.pbxproj iphone/pi2.xcodeproj/xcshareddata/xcschemes/pi2.xcscheme iphone/Info.plist \
+	iphone/NotificationService/Info.plist iphone/NotificationService/NotificationService.swift \
+	iphone/Common/KeychainGroup.swift iphone/Common/AppGroup.swift iphone/Sources/Keys/KeyItems.swift \
+	iphone/Sources/Pairing/PairingFlow.swift iphone/Sources/Connection/Paths.swift iphone/Sources/Push/PushWire.swift \
+	iphone/Sources/Notifications/PushReply.swift iphone/Tests/KeysTests.swift iphone/Tests/KeysAdapterTests.swift \
+	iphone/Tests/KeychainGroupTests.swift iphone/Tests/PairingTests.swift iphone/Tests/ConnectionTests.swift \
+	iphone/Tests/PushTests.swift iphone/Tests/NotificationsTests.swift iphone/Tests/TestMac.swift \
+	iphone/Tests/RemoteStandIns.swift engine/src/testswitches.ts engine/test/testswitches.ts engine/src/presented.ts \
+	engine/test/presented.ts app/Sources/PeerKit/PeerCheck.swift app/Sources/pi2-peer/main.swift \
+	app/Sources/pi2-peer-check/main.swift app/Sources/pi2/DevicesSettings.swift app/build.sh app/release.sh; do
 	pr owned OPEN BLOCKED null
 	files "$f"
 	run owned
 	report 4 "$status" "$f is the owner's: exit status"
 	check "$f is the owner's: named" said "- $f ("
 done
-for f in engine/src/answer.ts engine/src/answers.tsx engine/src/state.ts app/Sources/pi2/DevicesSettings.swift \
-	scripts/issue .github/PULL_REQUEST_TEMPLATE.md docs/iphone.md x/relay/y.ts; do
+for f in engine/src/answer.ts engine/src/answers.tsx engine/src/state.ts engine/src/main.ts app/Sources/pi2/ContentView.swift \
+	scripts/issue .github/PULL_REQUEST_TEMPLATE.md docs/iphone.md x/relay/y.ts iphone/Common/Accent.swift \
+	iphone/Widgets/Info.plist iphone/ShareExtension/Info.plist iphone/Info.plist.orig iphone/Sources/Outbox/Outbox.swift \
+	iphone/Tests/WidgetsTests.swift app/Sources/PeerKitten/x.swift app/build.sh.orig; do
 	pr not-owned OPEN BLOCKED null
 	files "$f"
 	still_running
@@ -511,14 +546,14 @@ check "CODEOWNERS changed to take relay/ out: CODEOWNERS named" said "- .github/
 # The head's copy, alone: a path it adds is refused, naming it; a path neither copy has is not.
 pr head-adds OPEN BLOCKED null
 files newpath/x.ts
-{ cat "$root/.github/CODEOWNERS"; echo '/newpath/ @owner'; } | owners "$H1" -
+{ cat "$root/.github/CODEOWNERS"; echo '/newpath/ @KellamA'; } | owners "$H1" -
 run head-adds
 report 4 "$status" "a path only the head's copy owns: exit status"
 check "a path only the head's copy owns: named, from its copy" \
 	said "- newpath/x.ts (/newpath/, in this pull request's CODEOWNERS)"
 pr head-adds-other OPEN BLOCKED null
 files otherpath/x.ts
-{ cat "$root/.github/CODEOWNERS"; echo '/newpath/ @owner'; } | owners "$H1" -
+{ cat "$root/.github/CODEOWNERS"; echo '/newpath/ @KellamA'; } | owners "$H1" -
 still_running
 run head-adds-other
 report 3 "$status" "a path neither copy owns: exit status"
@@ -600,7 +635,8 @@ check "an ownerless line in the head's copy: named" said "this pull request's CO
 
 # Patterns: `*` within one name, `**` across folders, a folder's files, a comment after the owners.
 pr patterns OPEN BLOCKED null
-printf '%s\n' '# owners' '/apps/ @o' '**/logs @o' '*.js @o # a comment' '/docs/*.md @o' | owners main -
+printf '%s\n' '# owners' '/apps/ @KellamA' '**/logs @KellamA' '*.js @kellama # a comment, the owner in other letters' \
+	'/docs/*.md @KellamA @KellamA' | owners main -
 owners "$H1" "$CASE/commits/main/CODEOWNERS"
 files apps/x.txt a/b/logs/z.txt src/w.js docs/a.md other/v.txt
 run patterns
@@ -610,6 +646,66 @@ check "patterns: ** across folders" said "- a/b/logs/z.txt (**/logs,"
 check "patterns: * in any folder" said "- src/w.js (*.js,"
 check "patterns: * within a name" said "- docs/a.md (/docs/*.md,"
 check "patterns: a file no line matches" not said "other/v.txt"
+
+# Every line names the repository's owner and no one else (#1090): another account, a team or an e-mail address, beside
+# the owner or instead, refuses, naming the line and whom it names; in either copy.
+for line in '/x/ @KellamA @agents' '/x/ @agents' '/x/ @KellamA/reviewers' '/x/ owner@example.com' '/x/ @KellamA @agents # a comment'; do
+	pr foreign OPEN BLOCKED null
+	files docs/notes.md
+	{ cat "$root/.github/CODEOWNERS"; echo "$line"; } | owners main -
+	run foreign
+	report 4 "$status" "main's line '$line': exit status"
+	check "main's line '$line': named" said "main's CODEOWNERS, line $(($(wc -l <"$root/.github/CODEOWNERS") + 1)): $line"
+	check "main's line '$line': whom it names" said "who is not the repository's owner)"
+	check "main's line '$line': not merged" refused
+done
+pr foreign-head OPEN BLOCKED null
+files docs/notes.md
+{ cat "$root/.github/CODEOWNERS"; echo '/newpath/ @KellamA @agents'; } | owners "$H1" -
+run foreign-head
+report 4 "$status" "another account in the head's copy: exit status"
+check "another account in the head's copy: named" said "this pull request's CODEOWNERS, line"
+check "another account in the head's copy: says whose repository it is" said "repository's owner, @KellamA"
+# Another repository's owner: this checkout's CODEOWNERS names someone else, so every line refuses.
+pr other-owner OPEN BLOCKED null
+echo someone >"$CASE/repo-owner"
+run other-owner
+report 4 "$status" "a repository someone else owns: exit status"
+check "a repository someone else owns: the lines named" said "(it names @KellamA, who is not the repository's owner)"
+pr owner-error OPEN BLOCKED "$automerge_on"
+echo "gh: Server Error (HTTP 502)" >"$CASE/owner-error"
+run owner-error
+report 1 "$status" "whose repository not read: exit status"
+check "whose repository not read: says so" said "Could not read whose repository this is"
+check "whose repository not read: auto-merge turned off" logged "gh pr merge 5 --disable-auto"
+check "whose repository not read: not merged or turned on" refused
+
+# Main by its full name (#1090): a tag called main, at a commit whose CODEOWNERS names nothing of relay/, is never read.
+pr tag-main OPEN BLOCKED null
+files relay/src/index.ts
+grep -v '^/relay/' "$root/.github/CODEOWNERS" | owners tag-main -
+run tag-main
+report 4 "$status" "a tag called main: exit status"
+check "a tag called main: relay/ still named, from main's copy" said "- relay/src/index.ts (/relay/, in main's CODEOWNERS)"
+check "a tag called main: the bare name never read" not_logged "git/trees/main"
+pr ref-error OPEN BLOCKED "$automerge_on"
+echo "gh: Server Error (HTTP 502)" >"$CASE/ref-error"
+run ref-error
+report 1 "$status" "main's commit not read: exit status"
+check "main's commit not read: says so" said "Could not read main's newest commit"
+check "main's commit not read: gh's error shown" said "HTTP 502"
+check "main's commit not read: auto-merge turned off" logged "gh pr merge 5 --disable-auto"
+check "main's commit not read: not merged or turned on" refused
+for answer in '{"ref": "refs/tags/main", "object": {"type": "commit", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' \
+	'{"ref": "refs/heads/main", "object": {"type": "tag", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' \
+	'{"ref": "refs/heads/main", "object": {"type": "commit", "sha": "main"}}' '[]'; do
+	pr main-ref OPEN BLOCKED null
+	echo "$answer" >"$CASE/main-ref"
+	run main-ref
+	report 1 "$status" "main given as $answer: exit status"
+	check "main given as $answer: says so" said "GitHub did not give main as a branch at a commit"
+	check "main given as $answer: not merged or turned on" refused
+done
 
 # Moves: both names count, out of an owned path and into one; and a deletion.
 pr moved-out OPEN BLOCKED null

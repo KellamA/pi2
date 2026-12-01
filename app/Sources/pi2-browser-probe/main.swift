@@ -53,6 +53,11 @@ func element(_ words: String, in text: String) -> Int {
     return 0
 }
 
+/// The lines of the list of what can be acted on, without the text after it.
+func listed(_ text: String) -> [Substring] {
+    (text.components(separatedBy: "\nText").first ?? text).split(separator: "\n").filter { $0.hasPrefix("[") }
+}
+
 func line(_ words: String, in text: String) -> String {
     text.split(separator: "\n").first { $0.hasPrefix("[") && $0.contains(words) }.map(String.init) ?? ""
 }
@@ -340,6 +345,77 @@ check("a link to a private address is not followed", !privateLink.ok && privateL
 let viaRedirect = await click(element("“Redirects to the local service”", in: page.text))
 check("nor is a link that redirects to one", !viaRedirect.ok && viaRedirect.text.contains("was not opened"), viaRedirect.text)
 check("nothing reached the private server: no page, picture, frame, fetch, socket or redirect", other.requests.count == before, "it was asked for: \(other.requests.dropFirst(before).map(\.path))")
+
+// ---- Rows that open on a click
+
+page = await open("/rows")
+let rowLines = listed(page.text)
+check(
+    "rows and list items the page's script opens on a click are listed, named by their text",
+    line("row “pi² Mac app | dev.pi2.app”", in: page.text).hasSuffix("row “pi² Mac app | dev.pi2.app”")
+        && line("row “pi² Remote | dev.pi2.remote | Remove”", in: page.text).hasSuffix("row “pi² Remote | dev.pi2.remote | Remove”")
+        && element("row “pi² shared group | group.dev.pi2”", in: page.text) > 0
+        && element("list item “First team”", in: page.text) > 0 && element("list item “Second team”", in: page.text) > 0,
+    page.text
+)
+check(
+    "the page's own buttons are still listed beside them, the one inside a row too",
+    ["button “Name”", "button “Identifier”", "button “Add new identifier”", "button “Remove”"].allSatisfy { element($0, in: page.text) > 0 },
+    page.text
+)
+check(
+    "what listens for all of them at once, and a box around nothing but a link, are not listed",
+    rowLines.count == 10 && !page.text.contains("clickable") && !page.text.contains("list item “Only a link inside”")
+        && element("link “Only a link inside”", in: page.text) > 0,
+    page.text
+)
+said = await describe("click", element("row “pi² Mac app", in: page.text))
+check("a row is described as a click on its words", said.ok && !said.navigates && said.text == "Click “pi² Mac app | dev.pi2.app” on 127.0.0.1", said.text)
+page = await click(element("row “pi² Mac app", in: page.text), expect: said.text)
+check(
+    "clicking a row opens what it opens, and the view is of the page it opened",
+    page.ok && page.text.hasPrefix("Clicked “pi² Mac app | dev.pi2.app”.") && page.text.contains("Address: \(site)/next?id=dev.pi2.app")
+        && page.text.contains("You followed the link"),
+    page.text
+)
+page = await open("/rows")
+page = await click(element("button “Remove”", in: page.text))
+check("a button inside a row is clicked on its own", page.text.contains("Removed one.") && page.text.contains("Address: \(site)/rows"), page.text)
+page = await click(element("list item “Second team”", in: page.text))
+check("a list item with a handler set by script opens on a click", page.text.contains("Address: \(site)/next?team=two"), page.text)
+
+page = await open("/many-rows")
+let manyLines = listed(page.text)
+check(
+    "a page with thousands of such rows numbers a bounded number, lists fewer, and says how many it left out",
+    manyLines.count == 40 && page.text.contains("more in this part are marked in the text below.") && line("row “Identifier 1 | dev.example.app1”", in: page.text).hasPrefix("[1] ")
+        && page.text.contains("(2500 more rows or boxes that open on a click are not numbered: the page has too many to list."),
+    "\(manyLines.count) listed\n" + String(page.text.suffix(1500))
+)
+let manyHeading = page.text.split(separator: "\n").first { $0.hasPrefix("Text, characters ") }.map(String.init) ?? ""
+let manyTotal = manyHeading.components(separatedBy: " of ").last.flatMap { Int($0.prefix { $0.isNumber }) } ?? 0
+let manyEnd = await read(offset: max(0, manyTotal - 3000))
+check(
+    "past the last numbered row, the rows are text and the page's own button is still numbered",
+    element("button “Load more”", in: manyEnd.text) == 501 && manyEnd.text.contains("Identifier 3000") && !manyEnd.text.contains("row “Identifier 3000"),
+    String(manyEnd.text.prefix(300)) + "\n…\n" + String(manyEnd.text.suffix(1200))
+)
+page = await open("/many-rows")
+page = await click(element("row “Identifier 2 |", in: page.text))
+check("and one of the numbered rows opens on a click", page.text.contains("Address: \(site)/next?row=1"), String(page.text.prefix(600)))
+
+// ---- Text answers
+
+page = await open("/api/groups.json")
+check("an address that answers with JSON is shown as text", page.ok && page.text.contains("Address: \(site)/api/groups.json") && page.text.contains(#""id":"group.dev.pi2""#), page.text)
+page = await open("/api/saved.json")
+check("so is JSON the site marks to be saved", page.ok && page.text.contains("Address: \(site)/api/saved.json") && page.text.contains(#""name":"pi2 shared""#), page.text)
+page = await open("/api/lines")
+check("and a kind of text WebKit would not show itself", page.ok && page.text.contains(#"{"line":2}"#), page.text)
+page = await open("/api/feed.xml")
+check("XML is shown as its text, marks and all", page.ok && page.text.contains(#"<entry id="1">First entry</entry>"#), page.text)
+page = await open("/api/huge.txt")
+check("text too long to show as a page is refused, and says why", !page.ok && page.text.contains("too much to show") && page.text.contains("does not download files"), page.text)
 
 // ---- Downloads
 

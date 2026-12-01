@@ -3,8 +3,8 @@ import SwiftUI
 
 /// Where each Keychain item is, against where docs/iphone.md 3.2 puts it (#1086): what a debug build shows in Settings,
 /// so the owner can see on a signed phone that the device key, the presence key, the channel key, the cache key and the
-/// Face ID marks are in the app's own group and only the record key and the Mac's record in the one the notification
-/// extension reads. An unsigned simulator build has no Keychain groups to show; it says so. Reads attributes only, never
+/// Face ID marks are in the app's own group and only the record key, the Mac's record and the notice records (counted,
+/// never named, #1084) in the one the notification extension reads. An unsigned simulator build has no Keychain groups to show; it says so. Reads attributes only, never
 /// a key, and is not compiled into a release build.
 enum KeychainGroupCheck {
     enum Verdict: Equatable {
@@ -25,8 +25,23 @@ enum KeychainGroupCheck {
         var id: String { "\(name) \(group ?? "")" }
     }
 
+    /// One line for each item, except the notice records the notification extension keeps (#1084), which are counted, a
+    /// line for each group they are in, and never named: a record's account is its token, the proof that a notification
+    /// was verified, and this section is one to read out or send back. A name with a token's shape is counted with them
+    /// too, whatever store it came from.
     static func lines(_ placements: [KeyPlacement], groups: KeychainGroups?) -> [Line] {
-        placements.map { placement in
+        let isRecord = { (placement: KeyPlacement) in
+            placement.name == KeyPlacement.noticeRecord || PushNoticeToken.isWellFormed(placement.name)
+        }
+        var records: [String?: Int] = [:]
+        for placement in placements where isRecord(placement) { records[placement.group, default: 0] += 1 }
+        let counted = records.sorted { ($0.key ?? "") < ($1.key ?? "") }.map { group, count in
+            let name = count == 1 ? "1 notice record" : "\(count) notice records"
+            guard let group else { return Line(name: name, group: nil, verdict: .noGroup) }
+            guard let groups else { return Line(name: name, group: group, verdict: .wrong(expected: "none: this build writes no record")) }
+            return Line(name: name, group: group, verdict: group == groups.shared ? .right : .wrong(expected: groups.shared))
+        }
+        return placements.filter { !isRecord($0) }.map { placement in
             guard let item = KeyItem(rawValue: placement.name) else {
                 return Line(name: placement.name, group: placement.group, verdict: .notOurs)
             }
@@ -37,7 +52,7 @@ enum KeychainGroupCheck {
             }
             let expected = SystemKeychain.group(of: item, in: groups)
             return Line(name: placement.name, group: found, verdict: found == expected ? .right : .wrong(expected: expected))
-        }
+        } + counted
     }
 
     /// One sentence for the whole list, the one to send back.

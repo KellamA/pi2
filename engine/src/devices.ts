@@ -48,6 +48,11 @@ export type Device = {
 	revokedAt: number | null; // kept 90 days for the log, then removed
 	/** Once revoked: the SHA-256 of its device key (base64url), so that the same key cannot pair again while the record is kept. */
 	deviceKeyHash?: string;
+	/**
+	 * Once revoked: pi² Remote has not yet said the relay removed its slot, push token and mailbox (3.6 step 3, #1088).
+	 * Told to pi² Remote in `start` until it says so (`remote.relayRemoved`), and kept while the record is.
+	 */
+	relayOwed?: true;
 };
 
 export type RemoteSwitches = { on: boolean; relay: boolean; home: boolean; direct: boolean; preview: boolean };
@@ -92,6 +97,8 @@ export type DeviceLogEntry = {
 	/** Refusals of the same request for the same reason within a minute of each other, made one entry: how many, and the last's time. */
 	count?: number;
 	lastAt?: number;
+	/** A request that widened reach (4.2's rows that say so), done or tried: kept apart from the device's ordinary entries (#1088). */
+	widens?: true;
 };
 
 /** The document `pi2.deviceLog`: 90 days, at most 10,000 entries, the oldest going first (4.4). */
@@ -258,7 +265,8 @@ function devicesProblem(value: unknown): string | null {
 			timeOrNull(device.revokedAt) &&
 			typeof device.pairedAt === "number" &&
 			[null, "relay", "home", "direct", "mailbox"].includes(device.lastPath as string | null) &&
-			(device.deviceKeyHash === undefined || isText(device.deviceKeyHash));
+			(device.deviceKeyHash === undefined || isText(device.deviceKeyHash)) &&
+			(device.relayOwed === undefined || device.relayOwed === true);
 		if (!fine) return "a device in it is not one";
 	}
 	return null;
@@ -324,14 +332,71 @@ export function activeDevices(): Device[] {
 	return state.devices.filter((device) => device.revokedAt === null);
 }
 
-/** Whether pi² Remote should run (5.5): the preview and remote access on, and a device paired or a pairing open. */
+/**
+ * Whether pi² Remote should run (5.5): the preview and remote access on, and a device paired, a pairing open, or a
+ * revocation the relay has not been told of (`owedAtRelay`, #1088).
+ */
 export function helperWanted(): boolean {
-	return unreadable === null && state.remote.preview && state.remote.on && (activeDevices().length > 0 || window !== null || saving > 0 || askingAgain > 0);
+	return unreadable === null && state.remote.preview && state.remote.on && (activeDevices().length > 0 || window !== null || saving > 0 || askingAgain > 0 || owedAtRelay().length > 0);
+}
+
+/** The most revoked devices `start` names for pi² Remote to remove at the relay: the newest first. */
+export const MAX_OWED = 32;
+
+/**
+ * The revoked devices whose slot, push token and mailbox the relay is not yet known to have removed (3.6 step 3,
+ * #1088), newest first, at most MAX_OWED: a revocation made while pi² Remote was not running (Reach from an iPhone off,
+ * a restart's wait, the last phone revoked), or one whose `removeDevice` the relay never answered. `start` names them,
+ * and pi² Remote asks the relay to remove each at its next `ready` and says so (`remote.relayRemoved`); until then they
+ * keep pi² Remote wanted, with no phone paired too. None while the relay path is off, or while pi² Remote's last word
+ * says this pairing is registered at another relay or at none: no relay that holds its slots can be reached then, and a
+ * new pairing (`devices.startAgain`) forgets them.
+ */
+export function owedAtRelay(): string[] {
+	if (state.pairing === null || !state.remote.relay || state.relay === "") return [];
+	const registered = remoteHooks.lastRelayWord()?.registered;
+	if (registered === "another-relay" || registered === "none") return [];
+	return state.devices
+		.filter((device) => device.revokedAt !== null && device.relayOwed === true)
+		.sort((a, b) => b.revokedAt! - a.revokedAt!)
+		.slice(0, MAX_OWED)
+		.map((device) => device.id);
+}
+
+/**
+ * `remote.relayRemoved { device }`, pi² Remote's alone: the relay answered its `removeDevice` for a revoked device, so
+ * its slot, push token and mailbox are gone (3.6 step 3, #1088), and it is no longer owed. pi² Remote is the one that
+ * speaks to the relay, so its word is taken; it can clear only a revocation's debt, never revoke or bring back a device.
+ */
+export async function relayRemoved(params: Params): Promise<Record<string, never>> {
+	if (Object.keys(params).some((key) => key !== "device") || typeof params.device !== "string") throw new Error("remote.relayRemoved takes a device.");
+	const id = params.device;
+	const record = state.devices.find((one) => one.id === id);
+	if (record === undefined || record.revokedAt === null) throw new Error("That device is not one revoked on this Mac.");
+	if (record.relayOwed !== true) return {};
+	await change((doc) => {
+		for (const one of doc.devices) if (one.id === id) delete one.relayOwed;
+	});
+	return {};
 }
 
 /** Whether devices may pair and attach at all: the preview (decision 19) and remote access on. */
 export function remoteOn(): boolean {
 	return unreadable === null && state.remote.preview && state.remote.on;
+}
+
+/**
+ * Why a device's request may not run now, or null (#1088): remote access on, the device paired, not revoked and not
+ * suspended. remote.ts asks it with nothing awaited between it and the request's handler, on every path a device's
+ * request takes (`deviceRequest`), so that a revocation, a suspension or remote access turned off while the request
+ * waited (a mailbox item's nonce being read and stored) stops it before it runs.
+ */
+export function deviceHolds(id: string): string | null {
+	if (!remoteOn()) return "Reach from an iPhone is off on this Mac.";
+	const record = pairedDevice(id);
+	if (record === undefined) return "No such device is paired with this Mac.";
+	if (record.suspendedAt !== null) return "This device is suspended. Resume it on the Mac's Devices page.";
+	return null;
 }
 
 async function change(edit: (doc: DevicesState) => void): Promise<void> {
@@ -657,7 +722,7 @@ export const PART_HIDDEN = "partHidden";
 export function maskValue(value: unknown, masking: { hidden: boolean } = { hidden: false }, depth = 0, inApproval = false): unknown {
 	if (typeof value === "string") {
 		const masked = maskKeys(value);
-		if (masked !== value) masking.hidden = true;
+		if (masked !== value || (inApproval && readsOtherwise(value))) masking.hidden = true;
 		return masked;
 	}
 	if (typeof value !== "object" || value === null) return value;
@@ -676,7 +741,7 @@ export function maskValue(value: unknown, masking: { hidden: boolean } = { hidde
 	const out: Record<string, unknown> = Object.create(null);
 	for (const [key, item] of Object.entries(record)) {
 		const name = maskKeys(key);
-		if (name !== key) own.hidden = true;
+		if (name !== key || ((inApproval || approval) && readsOtherwise(key))) own.hidden = true;
 		out[name] = maskValue(item, own, at + 1, inApproval || approval);
 	}
 	if (approval && own.hidden) {
@@ -685,6 +750,22 @@ export function maskValue(value: unknown, masking: { hidden: boolean } = { hidde
 	}
 	return out;
 }
+
+/**
+ * What makes an approval's text read on a card other than it runs (#1088): `unhidden`'s set (NOT_SHOWN_IN_TEXT, what a
+ * push takes out), less what an ordinary command or text holds and shows as it is: a line break, a tab, a carriage
+ * return, and the joiners and variation selectors an emoji or a script is made with (U+200C, U+200D, U+FE00 to U+FE0F,
+ * U+E0100 to U+E01EF). So a direction control (U+202E …), a zero-width space, a word joiner, a soft hyphen, a tag
+ * character, a Hangul filler, a line or paragraph separator, any other control character, half a character.
+ */
+const READS_OTHERWISE = /(?![\n\t\r\u200C\u200D\uFE00-\uFE0F\u{E0100}-\u{E01EF}])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
+/**
+ * Whether `text`, inside an approval, holds a character that makes it read otherwise than it runs: then the approval is
+ * marked PART_HIDDEN in a device's copy, as a key masked is, and the gate takes no allowing answer to it from a device
+ * (`hidesSomething`, `approvalHidden`), so that it is allowed on the Mac, where the person sees it with the Mac's card.
+ * The text itself is sent as the transcript holds it (5.7): nothing is taken out of a device's copy.
+ */
+export const readsOtherwise = (text: string): boolean => READS_OTHERWISE.test(text);
 
 /** Whether a device's copy of `value` would hide anything of it: then a device may not allow it (answers.ts). */
 export function hidesSomething(value: unknown): boolean {
@@ -851,6 +932,18 @@ const MAX_WHY = 200;
  * it, what was done and what was refused or failed each keep their newest half whatever the other does (#997).
  */
 const MAX_PER_DEVICE = MAX_LOG / MAX_DEVICES;
+/**
+ * Requests the log keeps apart from a device's ordinary ones once done (#1088), beside any that widened reach (`widens`):
+ * the answers for the person, and the copies of data out, whose only record is often this log (4.4).
+ */
+const OF_RECORD: ReadonlySet<string> = new Set(["inbox.decide", "inbox.answer", "needs.answer", "conversation.export", "files.preview"]);
+/**
+ * Whether a device's entry is kept apart from its ordinary ones (#1088): a done request that widened reach, answered for
+ * the person, or copied data out. Its device's ordinary entries never push one out: only newer ones of its kind, once
+ * what was done fills its side of the device's share (1,000, more while refusals leave room), its 90 days and the log's
+ * cap of 10,000.
+ */
+export const ofRecord = (entry: DeviceLogEntry): boolean => entry.outcome === "done" && (entry.widens === true || OF_RECORD.has(entry.method));
 /** Refusals or failures alike (`mergedBy`), from the same device and path, within this of the first, are one entry. */
 const COALESCE_MS = 60_000;
 
@@ -926,7 +1019,10 @@ async function writePending(alongside?: (doc: DevicesState) => void): Promise<vo
 			let over = mine.length - MAX_PER_DEVICE;
 			const dropped = new Set<DeviceLogEntry>();
 			for (const done of [false, true]) {
-				const side = mine.filter((one) => (one.outcome === "done") === done);
+				let side = mine.filter((one) => (one.outcome === "done") === done);
+				// What was done gives up its ordinary entries first, the oldest first, and what the log keeps apart (`ofRecord`)
+				// only once none is left: no number of ordinary requests pushes one of those out (#1088).
+				if (done) side = [...side.filter((one) => !ofRecord(one)), ...side.filter(ofRecord)];
 				const given = Math.min(over, Math.max(0, side.length - MAX_PER_DEVICE / 2));
 				for (const one of side.slice(0, given)) dropped.add(one);
 				over -= given;
@@ -1542,6 +1638,8 @@ function forget(device: Device, now: number): void {
 	device.channelKey = "";
 	device.recordKey = "";
 	device.suspendedAt = null;
+	// Until pi² Remote says the relay removed it (`relayRemoved`): told in every `start` until then (#1088).
+	device.relayOwed = true;
 }
 
 /** Told of each device revoked, once its record says so: what is kept for it elsewhere goes with it (pushes.ts). */
@@ -1660,6 +1758,8 @@ async function forgetAll(reason: string, pairing: string, address: string, word:
 		// the pairing that changed while the word was awaited refuses, revoking and forgetting nothing.
 		if (startAgainMoved(doc, pairing, address, word)) throw new Error(START_AGAIN_CHANGED);
 		for (const one of doc.devices) if (revoked.includes(one.id)) forget(one, now);
+		// The old relay is not contacted (above): nothing of the forgotten pairing is owed to a relay any more.
+		for (const one of doc.devices) delete one.relayOwed;
 		doc.pairing = null;
 	});
 	forgottenPairings.add(pairing);

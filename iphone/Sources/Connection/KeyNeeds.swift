@@ -43,24 +43,9 @@ enum PresenceError: Error, Equatable, Sendable {
     case faceIDNotPassed
 }
 
-/// What the phone keeps of its Mac (3.2, "What the phone keeps of the Mac"), written once `paired` came, in texts as
-/// the payload and the lines write them.
-struct PairingRecord: Codable, Equatable, Sendable {
-    var pairing: String
-    /// This device's id at the engine and the relay, from `paired`.
-    var device: String
-    var macName: String
-    var macChannelKey: String
-    var macIdentityKey: String
-    var macRecordKey: String
-    /// The home tag's key (remotekit.md, "The home key"): from `paired`, and in place of it the last a `homeKey` line
-    /// gave. A secret: kept only here, with the keys.
-    var homeKey: String
-    var relay: String
-    /// The Mac's last addresses, `a.b.c.d:port` or `[v6]:port`.
-    var addresses: [String]
-    var pairedAt: Date
-
+/// What the phone keeps of its Mac (3.2): the record itself is defined once, in `Push/PairingRecord.swift`, which the
+/// service extension builds too; making it from the pairing and reading it into keys is the app's.
+extension PairingRecord {
     init(payload: PairingPayload, paired: Paired, at date: Date) {
         pairing = payload.pairing.text
         device = paired.device.text

@@ -7,8 +7,11 @@ name: Relay
 # approves it in the environment's review. No push, pull request or other workflow starts it, so nothing a branch or a
 # pull request holds can reach the environments' secrets. The guard is the environments themselves, which the owner
 # makes (docs/relay.md, step 3): each allows only main, and waits for the owner's approval before its job sees a secret.
+# The owner makes both before anyone runs this workflow: GitHub creates an environment a job names when it does not
+# exist, with no protection rules at all, so that the secrets later put in it would reach any branch's run unapproved.
 # Everything here is a second fence behind them: a run started from another branch, or by anyone but the owner, skips
-# the deploying jobs before they ask for an environment.
+# the deploying jobs before they ask for an environment, and so does one whose environment is missing or does not hold
+# the deploy back for the owner (the job `environment`, #1092).
 #
 # The relay's tests on pull requests are ci.yml's job Relay (tests), which runs on every one; this runs the same checks
 # again before each deploy, on the commit it deploys.
@@ -59,10 +62,44 @@ jobs:
           RELAY: ${{ inputs.relay }}
         run: npm run deploy -- "$RELAY" --dry-run
 
+  # Reads the chosen relay's environment from GitHub before either deploying job names it, and refuses one that does not
+  # exist, does not have the owner as its one required reviewer, lets administrators bypass it, or allows anything but
+  # the branch main (scripts/check-environment.mjs, tested by test-environment.mjs). No secret, no environment: its token reads only.
+  # Not a lock, as a branch's own relay.yml can leave it out (docs/relay.md, "What only the environment stops"); it keeps
+  # this workflow from deploying into an environment that would not have held it back.
+  environment:
+    name: Check the relay's environment
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # the environment and its branch rules
+      contents: read
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      # What GitHub answers, a 404 for a missing environment included, goes to the script, which alone decides.
+      - name: Refuse an environment that would not hold the deploy back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENVIRONMENT: relay-${{ inputs.relay }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/$ENVIRONMENT" >"$RUNNER_TEMP/environment.json" || true
+          gh api "repos/$GITHUB_REPOSITORY/environments/$ENVIRONMENT/deployment-branch-policies" >"$RUNNER_TEMP/branches.json" || true
+          node scripts/check-environment.mjs "$ENVIRONMENT" "$OWNER" "$RUNNER_TEMP/environment.json" "$RUNNER_TEMP/branches.json"
+
   # Two jobs, each naming its environment outright, rather than one naming it from the input.
   development:
     name: Deploy the development relay
-    needs: test
+    needs: [test, environment]
     if: inputs.relay == 'development' && github.ref == 'refs/heads/main' && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -89,7 +126,7 @@ jobs:
 
   production:
     name: Deploy the production relay
-    needs: test
+    needs: [test, environment]
     if: inputs.relay == 'production' && github.ref == 'refs/heads/main' && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -42,9 +42,14 @@ public final class BrowserPage {
     @ObservationIgnored fileprivate var pendingUpload: [URL]?
     @ObservationIgnored fileprivate var uploadTaken = false
     @ObservationIgnored private var lastView: (address: String, start: Int, text: String)?
+    /// Whether a text answer is being fetched to be shown as plain text (`TextAnswer`), until that page has loaded.
+    @ObservationIgnored private var awaitingText = false
+    @ObservationIgnored private var textAnswer: TextAnswer?
 
     /// How much of a page's text one view holds.
     static let textLimit = 8000
+    /// The largest text answer shown as a page. The page script reads no more than 400,000 characters of any page.
+    nonisolated static let textAnswerLimit: Int64 = 2_000_000
 
     static let noPasswords = "That is a password field. pi² does not type passwords. Ask the person to sign in themselves in the pi² browser window (Window › Browser), then read the page again."
     static let noCards = "That looks like a payment card field. pi² does not enter payment details. Ask the person to fill it in themselves in the pi² browser window (Window › Browser), then read the page again."
@@ -180,8 +185,8 @@ public final class BrowserPage {
         while true {
             let now = clock.now
             // Whatever the action was, if it led to another page, that page is given a new page's time.
-            if webView.isLoading || documents != documentsBefore { looks = max(looks, Patience.newPage.steadyLooks) }
-            if webView.isLoading {
+            if webView.isLoading || awaitingText || documents != documentsBefore { looks = max(looks, Patience.newPage.steadyLooks) }
+            if webView.isLoading || awaitingText {
                 quietSince = nil
                 steady = 0
                 last = ""
@@ -215,8 +220,15 @@ public final class BrowserPage {
         var unlisted: Int
         var elsewhere: Int
         var truncated: Bool
+        var leftOut: Int
+        var stale: Bool
         var password: Bool
         var human: Bool
+    }
+
+    /// What the page's own scripts listen to clicks on, found in the page's world (`PageScript.handlers`), for `view`.
+    private func clickHandlers() async -> String {
+        (try? await webView.callAsyncJavaScript(PageScript.handlers, arguments: [:], in: nil, contentWorld: .page)) as? String ?? ""
     }
 
     /// Which stretch of the page's text a view shows.
@@ -248,7 +260,14 @@ public final class BrowserPage {
         var lines: [String] = []
         if let did { lines.append(did) }
         lines.append(contentsOf: notes)
-        guard let view: PageView = await call("view", arguments) else {
+        arguments["handled"] = await clickHandlers()
+        var read: PageView? = await call("view", arguments)
+        if read?.stale == true {
+            // The page changed between the two looks: look again, once.
+            arguments["handled"] = await clickHandlers()
+            read = await call("view", arguments)
+        }
+        guard let view = read else {
             lines.append("The page could not be read just now; it may still be loading. Read it again in a moment.")
             return BrowserReply(ok: did != nil, text: lines.joined(separator: "\n"), summary: summary)
         }
@@ -271,6 +290,9 @@ public final class BrowserPage {
             if view.unlisted > 0 { lines.append("(\(view.unlisted) more in this part are marked in the text below.)") }
         }
         if view.elsewhere > 0 { lines.append("(\(view.elsewhere) more in other parts of the page.)") }
+        if view.leftOut > 0 {
+            lines.append("(\(view.leftOut) more rows or boxes that open on a click are not numbered: the page has too many to list. Use the page's own search or filter to narrow it.)")
+        }
         lines.append("")
         let partial = view.start > 0 || view.end < view.total
         var heading = "Text"
@@ -604,6 +626,8 @@ public final class BrowserPage {
 
     fileprivate func failedToLoad(_ error: Error) {
         let problem = error as NSError
+        // A text answer turned into a fetch of its own ends the navigation that brought it; its own load comes next.
+        if textAnswer == nil, problem.domain != "WebKitErrorDomain" || problem.code != 102 { awaitingText = false }
         // Cancelled, or interrupted by a refusal of our own: neither is news.
         if problem.code == NSURLErrorCancelled || (problem.domain == "WebKitErrorDomain" && problem.code == 102) { return }
         loadError = problem.localizedDescription
@@ -613,6 +637,57 @@ public final class BrowserPage {
     fileprivate func loaded() {
         notice = nil
         documents += 1
+        awaitingText = false
+    }
+
+    // MARK: - Text answers
+
+    /// Whether an answer of this type is text a browser would show as it is: JSON, XML, plain text and their like.
+    nonisolated static func isText(_ mimeType: String) -> Bool {
+        let type = mimeType.lowercased()
+        if type.hasPrefix("text/") || type.contains("json") || isXML(type) { return true }
+        let others: Set = [
+            "application/javascript", "application/x-javascript", "application/ecmascript", "application/yaml", "application/x-yaml",
+            "application/toml", "application/csv", "application/sql", "application/graphql", "application/x-www-form-urlencoded",
+        ]
+        return others.contains(type)
+    }
+
+    /// XML that is data rather than a page or a picture. WebKit draws it as a tree, which reads as nothing at all.
+    nonisolated static func isXML(_ mimeType: String) -> Bool {
+        let type = mimeType.lowercased()
+        if type == "application/xhtml+xml" || type == "image/svg+xml" { return false }
+        return type == "application/xml" || type == "text/xml" || type.hasSuffix("+xml")
+    }
+
+    /// A text answer WebKit would not show, or that the site marks to be saved, is about to be fetched as WebKit fetches
+    /// it and shown as plain text. Until that page has loaded, the page is not at rest.
+    fileprivate func expectText() {
+        awaitingText = true
+    }
+
+    fileprivate func readText(_ download: WKDownload, answer: URLResponse) {
+        let reader = TextAnswer(page: self, answer: answer)
+        textAnswer = reader
+        download.delegate = reader
+        reader.watch(download)
+    }
+
+    fileprivate func showText(_ data: Data, answer: URLResponse) {
+        textAnswer = nil
+        guard let url = answer.url else {
+            awaitingText = false
+            return
+        }
+        // Shown as plain text whatever its type was, so nothing in it runs: no script, no style sheet for XML.
+        let plain = URLResponse(url: url, mimeType: "text/plain", expectedContentLength: data.count, textEncodingName: answer.textEncodingName ?? "utf-8")
+        webView.loadSimulatedRequest(URLRequest(url: url), response: plain, responseData: data)
+    }
+
+    fileprivate func textFailed(_ message: String) {
+        textAnswer = nil
+        awaitingText = false
+        turnedAway(message, main: true)
     }
 
     fileprivate func remark(_ note: String) {
@@ -667,13 +742,42 @@ private final class PageDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
         let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
-        guard response.canShowMIMEType, !disposition.hasPrefix("attachment") else {
+        let attachment = disposition.hasPrefix("attachment")
+        let type = response.response.mimeType ?? ""
+        // Text a browser would show, but that WebKit would not (YAML, JSON lines), that it would draw as a tree (XML),
+        // or that the site asks to be saved (an API's JSON often is): fetched as WebKit fetches it, kept in memory, and
+        // shown as plain text. Nothing is saved, and anything that is not text is still refused below.
+        if response.isForMainFrame, BrowserPage.isText(type), attachment || !response.canShowMIMEType || BrowserPage.isXML(type) {
+            let name = response.response.suggestedFilename ?? response.response.url?.lastPathComponent ?? "That"
+            if response.response.expectedContentLength > BrowserPage.textAnswerLimit {
+                page?.turnedAway(TextAnswer.tooLarge(name), main: true)
+                decisionHandler(.cancel)
+                return
+            }
+            page?.expectText()
+            decisionHandler(.download)
+            return
+        }
+        guard response.canShowMIMEType, !attachment else {
             let name = response.response.suggestedFilename ?? response.response.url?.lastPathComponent ?? "That"
             page?.turnedAway("“\(name.clipped(120))” is a file to download, not a page. \(BrowserPage.noDownloads)", main: response.isForMainFrame)
             decisionHandler(.cancel)
             return
         }
         decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        guard let page else {
+            download.cancel(nil)
+            return
+        }
+        page.readText(download, answer: navigationResponse.response)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        // Downloads are refused before they start; this is only in case one ever is not.
+        download.cancel(nil)
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -766,5 +870,72 @@ private final class PageDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
         // No page in pi²'s browser gets the camera or the microphone.
         decisionHandler(.deny)
+    }
+}
+
+// MARK: - A text answer
+
+/// Fetches a text answer through WebKit's own download of it, so nothing is asked for twice, and hands it to the page to
+/// show as plain text. It lives in a folder of its own in the temporary folder only until it has been read.
+@MainActor
+private final class TextAnswer: NSObject, WKDownloadDelegate {
+    private weak var page: BrowserPage?
+    private let answer: URLResponse
+    private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pi2-browser-text-\(UUID().uuidString)", isDirectory: true)
+    private var watching: NSKeyValueObservation?
+    private var tooBig = false
+
+    init(page: BrowserPage, answer: URLResponse) {
+        self.page = page
+        self.answer = answer
+    }
+
+    private var name: String { answer.suggestedFilename ?? answer.url?.lastPathComponent ?? "That" }
+
+    static func tooLarge(_ name: String) -> String {
+        "“\(name.clipped(120))” is text, but more than \(BrowserPage.textAnswerLimit / 1_000_000) MB of it, too much to show as a page. \(BrowserPage.noDownloads)"
+    }
+
+    /// An answer that did not say how long it is is stopped once it passes the limit.
+    func watch(_ download: WKDownload) {
+        watching = download.progress.observe(\.completedUnitCount, options: [.new]) { [weak self, weak download] progress, _ in
+            guard progress.completedUnitCount > BrowserPage.textAnswerLimit else { return }
+            MainActor.assumeIsolated {
+                guard let self, !self.tooBig else { return }
+                self.tooBig = true
+                download?.cancel(nil)
+            }
+        }
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            completionHandler(folder.appendingPathComponent("answer"))
+        } catch {
+            completionHandler(nil)
+        }
+    }
+
+    func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, decisionHandler: @escaping @MainActor @Sendable (WKDownload.RedirectPolicy) -> Void) {
+        // The answer has already arrived; a redirect now would be to somewhere nobody judged.
+        decisionHandler(.cancel)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        watching = nil
+        let data = try? Data(contentsOf: folder.appendingPathComponent("answer"))
+        try? FileManager.default.removeItem(at: folder)
+        guard let data, Int64(data.count) <= BrowserPage.textAnswerLimit else {
+            page?.textFailed(data == nil ? "“\(name.clipped(120))” could not be read." : Self.tooLarge(name))
+            return
+        }
+        page?.showText(data, answer: answer)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        watching = nil
+        try? FileManager.default.removeItem(at: folder)
+        page?.textFailed(tooBig ? Self.tooLarge(name) : "“\(name.clipped(120))” could not be read: \(error.localizedDescription)")
     }
 }
