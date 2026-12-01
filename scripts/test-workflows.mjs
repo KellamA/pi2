@@ -151,6 +151,26 @@ test('release.yml: only the job that drafts can write, and it holds no key and r
 	assert.deepEqual(handed.trim().split(/\s+/).map(path => path.replace('app/build/release/', '')).sort(), ['appcast.xml', 'notes.md', 'pi2-*.dmg', 'pi2-*.zip']);
 });
 
+/** A job's steps, each as its own text. */
+const steps = j => j.text.split(/\n(?= {6}- )/).slice(1);
+
+test('release.yml: the draft is made from the very upload the signing job reported, not from whatever has its name', () => {
+	const [build] = [...release].filter(([, j]) => steps(j).some(step => /uses:\s*actions\/upload-artifact@/.test(step))).map(([name]) => name);
+	assert.ok(build, 'no job uploads the build');
+	const upload = steps(release.get(build)).find(step => /uses:\s*actions\/upload-artifact@/.test(step));
+	const id = /^\s+-?\s*id:\s*([\w-]+)/m.exec(upload)?.[1];
+	assert.ok(id, 'the upload step has no id, so its artifact-id cannot be handed on');
+	const outputs = /^ {4}outputs:\n((?: {6}.+\n?)+)/m.exec(release.get(build).text)?.[1] ?? '';
+	const output = new RegExp(`^ {6}([\\w-]+):\\s*\\$\\{\\{\\s*steps\\.${id}\\.outputs\\.artifact-id\\s*\\}\\}`, 'm').exec(outputs)?.[1];
+	assert.ok(output, `${build} does not hand on its upload's artifact-id as an output`);
+	const [draft] = [...release].filter(([, j]) => /gh release create/.test(j.code)).map(([name]) => name);
+	const downloads = steps(release.get(draft)).filter(step => /uses:\s*actions\/download-artifact@/.test(step));
+	assert.equal(downloads.length, 1);
+	assert.match(downloads[0], new RegExp(`^\\s+artifact-ids:\\s*\\$\\{\\{\\s*needs\\.${build}\\.outputs\\.${output}\\s*\\}\\}\\s*$`, 'm'));
+	assert.doesNotMatch(downloads[0], /^\s+(name|pattern|merge-multiple|run-id|repository|github-token|digest-mismatch):/m, 'the download is chosen or checked by something besides the ID');
+	assert.ok(release.get(draft).needs.includes(build));
+});
+
 test('release.yml: no checkout leaves the token in .git/config', () => {
 	for (const [name, j] of release) {
 		for (const step of j.text.split(/\n(?= {6}- )/)) {

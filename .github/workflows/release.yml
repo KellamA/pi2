@@ -180,11 +180,14 @@ jobs:
       contents: write # the draft release and its files
       actions: write # deleting the artifact once the draft holds its files
     steps:
-      # Into a folder of its own: the four files at its top, as release.sh left them in app/build/release. The action
-      # fails if what it downloads does not match the digest GitHub recorded at the upload.
+      # Into a folder of its own: the four files at its top, as release.sh left them in app/build/release. By the ID the
+      # signing job's upload reported, not by the name: any job of the run can upload an artifact, the test job's install
+      # scripts included, and one under the same name must not stand in for the build. An artifact uploaded in its place
+      # has another ID, so the download fails, as it does with no ID at all; and it fails if what it downloads does not
+      # match the digest GitHub recorded for that upload. One ID, so the files land at the top of `path`.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release
+          artifact-ids: ${{ needs.release.outputs.artifact }}
           path: release
 
       - name: Draft the GitHub release
