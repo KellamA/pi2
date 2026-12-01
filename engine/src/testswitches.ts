@@ -120,8 +120,8 @@ export const testSwitch = (name: TestSwitch, env: NodeJS.ProcessEnv = process.en
 /**
  * The suffix of the throwaway copy scripts/test-copy started this engine for, or undefined: `PI2_TEST_COPY`, checked
  * against what only test-copy makes for that copy (not `dev`; its own data folder as `PI2_HOME`, its own Keychain
- * service, its bundle in this checkout's app/build/test-copies). main.ts's fixtures and answer key and devices.ts's
- * claim with no attestation (#681) both ask this. Never in a release engine, which reads no test switch.
+ * service, its bundle in this checkout's app/build/test-copies). main.ts's fixtures, mayanswer.ts's answer key and
+ * devices.ts's claim with no attestation (#681) all ask this. Never in a release engine, which reads no test switch.
  */
 export const testCopySuffix = (env: NodeJS.ProcessEnv = process.env): string | undefined => {
 	const suffix = testSwitch("PI2_TEST_COPY", env);

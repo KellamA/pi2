@@ -9,10 +9,11 @@ export type Wire = { write(line: string): unknown; readonly destroyed: boolean; 
 export type Subscription = { push: () => void; stop: () => Promise<unknown>; follow: () => Promise<void>; older: () => Promise<{ more: boolean }> };
 /**
  * `shown`: the conversations this app has on screen, in its panes or as chat mode's chat (`conversations.shown`).
- * `testCopy`: this connection gave the key of the test copy this engine runs (`test-copy.answerer`), so it may act for the person.
  * `device`: a paired device's session (remote.ts), never the app's, whatever it sends (docs/iphone.md 4.1).
+ * Whether a client may act for the person is mayanswer.ts's alone, which keeps the connections that gave a test copy's
+ * key itself (#1091).
  */
-export type Client = { socket: Wire; subscriptions: Map<number, Subscription>; shown: Set<number>; testCopy?: true; device?: { id: string; session: string } };
+export type Client = { socket: Wire; subscriptions: Map<number, Subscription>; shown: Set<number>; device?: { id: string; session: string } };
 export const clients = new Set<Client>();
 
 export function send(client: Client, message: unknown): void {
