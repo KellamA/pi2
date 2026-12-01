@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { entitlementFaults, helperEntitlements, parsePlist, type PlistDict, profileFaults, profilePayload } from "./remote-helper-signing.mts";
+import { checkedLine, entitlementFaults, helperEntitlements, parsePlist, type PlistDict, profileFaults, profilePayload } from "./remote-helper-signing.mts";
 
 const app = resolve(process.argv[2]!);
 const scratch = mkdtempSync("/tmp/pi2-negative-");
@@ -154,13 +154,17 @@ try {
 	}
 	assert.ok(profilePayload(madeUpProfile(certificate))?.startsWith("<?xml"));
 	// By hand, as the owner reads a profile before it goes into the release environment.
-	writeFileSync(join(scratch, "made-up.provisionprofile"), madeUpProfile(certificate));
+	const madeUp = madeUpProfile(certificate);
+	const madeUpExpires = profileFaults(madeUp, TEAM, { now, certificate }).expires!;
+	writeFileSync(join(scratch, "made-up.provisionprofile"), madeUp);
 	writeFileSync(join(scratch, "made-up.cer"), certificate);
 	writeFileSync(join(scratch, "other.cer"), Buffer.from("not it"));
 	const signing = join(import.meta.dirname, "remote-helper-signing.mts");
 	const byHand = (...extra: string[]) => spawnSync(process.execPath, [signing, "profile", join(scratch, "made-up.provisionprofile"), ...extra], { encoding: "utf8" });
 	assert.equal(byHand().status, 0, byHand().stderr);
-	assert.match(byHand("--certificate", join(scratch, "made-up.cer")).stdout, /A Developer ID profile for dev\.pi2\.app\.remote.*the one given among them/);
+	assert.equal(byHand("--certificate", join(scratch, "made-up.cer")).stdout, `${checkedLine(madeUpExpires, 2, { team: false, certificate: true })}\n`);
+	assert.match(byHand().stdout, /^Checked: a Developer ID profile for dev\.pi2\.app\.remote, for macOS alone, of the one team it names, that authorises its Keychain group, until \d{4}-\d{2}-\d{2}; it names 2 certificates\.\n$/);
+	assert.equal(byHand("--certificate", join(scratch, "other.cer")).stdout, "", "a refused profile prints a line on standard output");
 	assert.equal(byHand("--certificate", join(scratch, "other.cer")).status, 1);
 	assert.ok(!`${byHand().stdout}${byHand().stderr}`.includes(TEAM), "reading a profile by hand prints its team");
 	// With the team it must be of, as remote-helper.sh reads it before signing (#1127).
@@ -248,13 +252,14 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 		const copy = join(scratch, "stand-in-signed.app");
 		const embedded = join(copy, "Contents/Helpers/pi² Remote.app/Contents/embedded.provisionprofile");
 		const env = { ...process.env, PATH: `${standIn}:${join(process.execPath, "..")}:${process.env.PATH}` };
-		const signWith = (profile: Buffer) => {
+		const original = join(scratch, "to-sign.provisionprofile");
+		const signWith = (profile: Buffer, environment: NodeJS.ProcessEnv = env) => {
 			rmSync(copy, { recursive: true, force: true });
 			rmSync(join(standIn, "calls"), { force: true });
 			execFileSync("/usr/bin/ditto", [app, copy]);
-			writeFileSync(join(scratch, "to-sign.provisionprofile"), profile);
-			const result = spawnSync(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, join(scratch, "to-sign.provisionprofile")], { encoding: "utf8", env });
-			const calls = readFileSync(join(standIn, "calls"), "utf8");
+			writeFileSync(original, profile);
+			const result = spawnSync(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { encoding: "utf8", env: environment });
+			const calls = existsSync(join(standIn, "calls")) ? readFileSync(join(standIn, "calls"), "utf8") : "";
 			return { ...result, calls, signedWithEntitlements: calls.includes("--entitlements"), embedded: existsSync(embedded) };
 		};
 		const goodProfile = madeUpProfile(certificate);
@@ -263,6 +268,8 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 		assert.ok(good.signedWithEntitlements && good.embedded, "a good profile goes on to be embedded and signed with");
 		assert.ok(readFileSync(embedded).equals(goodProfile), "the profile embedded is the one checked");
 		assert.ok(!`${good.stdout}${good.stderr}`.includes(TEAM), "signing prints the team");
+		// The real check's line, with the profile's expiry, is what let it go on (#1134).
+		assert.ok(good.stdout.includes(`${checkedLine(profileFaults(goodProfile, TEAM, { now, certificate }).expires!, 2, { team: true, certificate: true })}\n`), good.stdout);
 		for (const [what, bytes, says] of profileCases) {
 			const refused = signWith(bytes);
 			assert.equal(refused.status, 1, `${what}: ${refused.stdout}${refused.stderr}`);
@@ -272,12 +279,85 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 			const said = `${refused.stdout}${refused.stderr}`;
 			assert.ok(!said.includes(TEAM) && !said.includes(OTHER) && !/<plist|<dict|<key>/.test(said), `${what}: the refusal prints the team or the profile: ${said}`);
 		}
+		console.log(`ok  remote-helper.sh, signing with an identity through a stand-in codesign, checks the profile whole first: a good one is embedded and signed with; each of the ${profileCases.length} refusals stops it before either, naming neither the team nor the profile`);
+
+		// #1134: a stand-in for node, first on PATH, as the check of the profile. A Node that runs remote-helper-signing.mts
+		// without its main part (23.6 to 24.1) prints nothing and exits 0; remote-helper.sh must take that, or any line
+		// but the check's own, as a refusal. It also records where the profile it is given lies, and can rewrite the
+		// original once the real check has read what it was given: what is embedded must be the bytes that were checked.
+		const nodeStandIn = join(scratch, "stand-in-node");
+		mkdirSync(nodeStandIn);
+		const rightLine = checkedLine(new Date("2044-11-26T00:00:00Z"), 2, { team: true, certificate: true });
+		writeFileSync(
+			join(nodeStandIn, "node"),
+			`#!/bin/sh
+real='${process.execPath}'
+mode="$(cat '${nodeStandIn}/mode')"
+if [ "$1 $2" = "-p process.version" ] && [ "$mode" = old ]; then echo v24.1.0; exit 0; fi
+case "$1" in
+  */remote-helper-signing.mts) ;;
+  *) exec "$real" "$@" ;;
+esac
+folder="$(dirname "$3")"
+printf '%s %s\\n' "$(stat -f %Lp "$folder")" "$folder" > '${nodeStandIn}/given'
+case "$mode" in
+  silent) exit 0 ;;
+  old-line) echo 'A Developer ID profile for dev.pi2.app.remote, under the one team it names, that authorises its Keychain group, until 2044-11-26; it names 2 certificates, the one given among them.'; exit 0 ;;
+  hand-line) echo '${checkedLine(new Date("2044-11-26T00:00:00Z"), 2, { team: false, certificate: true })}'; exit 0 ;;
+  twice) echo '${rightLine}'; echo '${rightLine}'; exit 0 ;;
+  trailing) echo '${rightLine} and more'; exit 0 ;;
+  failing) echo '${rightLine}'; exit 1 ;;
+  rewrite) "$real" "$@"; status=$?; printf 'not the profile that was checked' > '${original}'; exit $status ;;
+  *) exec "$real" "$@" ;;
+esac
+`,
+			{ mode: 0o755 },
+		);
+		const withNode = { ...env, PATH: `${nodeStandIn}:${env.PATH}` };
+		const signThrough = (mode: string, profile: Buffer = goodProfile) => {
+			writeFileSync(join(nodeStandIn, "mode"), mode);
+			rmSync(join(nodeStandIn, "given"), { force: true });
+			const result = signWith(profile, withNode);
+			const given = existsSync(join(nodeStandIn, "given")) ? readFileSync(join(nodeStandIn, "given"), "utf8").trim() : null;
+			return { ...result, given };
+		};
+		for (const [mode, says] of [
+			["silent", /did not say that it checked the provisioning profile/],
+			["old-line", /did not say that it checked the provisioning profile/],
+			["hand-line", /did not say that it checked the provisioning profile/],
+			["twice", /did not say that it checked the provisioning profile/],
+			["trailing", /did not say that it checked the provisioning profile/],
+			["failing", /is not one it may be signed with/],
+			["old", /Node 26 or later/],
+		] as const) {
+			const refused = signThrough(mode);
+			assert.equal(refused.status, 1, `${mode}: ${refused.stdout}${refused.stderr}`);
+			assert.match(refused.stderr, says, mode);
+			assert.ok(!refused.signedWithEntitlements && !refused.embedded, `${mode}: remote-helper.sh embedded the profile or signed with it though its check did not say it passed`);
+			const said = `${refused.stdout}${refused.stderr}`;
+			assert.ok(!said.includes(TEAM) && !/<plist|<dict|<key>/.test(said) && !said.includes("2044-11-26"), `${mode}: the refusal prints the team, the profile or what the tool said: ${said}`);
+			if (mode === "old") assert.equal(refused.calls, "", "a Node older than the repository's is refused before anything is signed");
+			else {
+				assert.ok(refused.given !== null, `${mode}: the stand-in check was not run`);
+				assert.ok(!existsSync(refused.given.slice(4)), `${mode}: remote-helper.sh left its temporary folder behind`);
+			}
+		}
+		// The original rewritten once it is checked: the bytes embedded are the ones checked, from a copy in a folder of
+		// the script's own (mode 700, gone once it has finished), not the original read again.
+		const rewritten = signThrough("rewrite");
+		assert.equal(rewritten.status, 0, rewritten.stderr);
+		assert.equal(readFileSync(original, "utf8"), "not the profile that was checked", "the stand-in did not rewrite the original");
+		assert.ok(rewritten.embedded && readFileSync(embedded).equals(goodProfile), "the profile embedded is not the one checked");
+		assert.match(rewritten.given ?? "", /^700 \//, "the profile checked is not in a folder of mode 700");
+		assert.ok(!rewritten.given!.slice(4).startsWith(scratch) && !existsSync(rewritten.given!.slice(4)), "the profile checked is the original's folder, or its folder is left behind");
+		console.log("ok  remote-helper.sh goes on only on the check's own line and exit 0: a check that prints nothing and exits 0 (a Node that runs no module's main part), another line, the line twice or with more, and a Node older than 26 are refusals before anything is embedded or signed; the profile checked is a copy of its own, which is what is embedded, the original rewritten after the check notwithstanding");
+
 		rmSync(join(standIn, "certificate"));
 		const noCertificate = signWith(madeUpProfile(certificate));
 		assert.equal(noCertificate.status, 1);
 		assert.match(noCertificate.stderr, /the certificate the signing identity signs with could not be read/);
 		assert.ok(!noCertificate.signedWithEntitlements && !noCertificate.embedded);
-		console.log(`ok  remote-helper.sh, signing with an identity through a stand-in codesign, checks the profile whole first: a good one is embedded and signed with; each of the ${profileCases.length} refusals, and a certificate it cannot read, stop it before either, naming neither the team nor the profile`);
+		console.log("ok  remote-helper.sh refuses a certificate it cannot read before it embeds the profile or signs with it");
 	}
 
 	// ---- Through the whole check, on copies of the build
