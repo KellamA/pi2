@@ -318,10 +318,11 @@ package final class Remote: @unchecked Sendable {
 
 	// ---- The home path
 
-	/// Starts or stops the listener as the switches say: while remote access and **Find on this network** are both on
-	/// (5.4). Remote access turned off closes it at once, not when the engine stops pi² Remote a moment later (#1089).
+	/// Starts or stops the listener as the switches say: while remote access, the preview switch (decision
+	/// 19) and **Find on this network** are all on (5.4). Either of the first two turned off, on which the engine
+	/// stops pi² Remote a moment later (`helperWanted`), closes it at once (#1089).
 	private func applySwitches() {
-		let listening = switches.on && switches.home
+		let listening = switches.on && switches.preview && switches.home
 		if listening, listener == nil {
 			do {
 				let made = try Listener(loopbackOnly: kind == .development, queue: queue)
@@ -337,7 +338,7 @@ package final class Remote: @unchecked Sendable {
 			listener = nil
 			// The home path's connections alone: the relay's are not this switch's.
 			for connection in connections.values where connection.peer != nil { connection.windowClosed() }
-			log(switches.on ? "stopped listening: Find on this network is off" : "stopped listening: remote access is off")
+			log(!switches.on || !switches.preview ? "stopped listening: remote access is off" : "stopped listening: Find on this network is off")
 		}
 		advertise()
 		if kind == .release, addressTimer == nil {
