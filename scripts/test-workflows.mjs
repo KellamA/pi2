@@ -160,11 +160,13 @@ function readJobs(text) {
 	}
 	const found = new Map();
 	const start = top.find(({ line }) => /^jobs:/.test(line));
-	if (!start) return { faults: [...faults, 'no jobs: at the top level'], found, outside: text };
+	if (!start) return { faults: [...faults, 'no jobs: at the top level: add `jobs:` at column 0, with each job below it'], found, outside: text, around: text };
 	if (!/^jobs:\s*(#.*)?$/.test(start.line)) fault(start.number, 'jobs written on one line');
 	const end = top.find(({ number }) => number > start.number)?.number ?? lines.length + 1;
 	// Every line not in the jobs, top-level keys after them included.
 	const outside = lines.filter((_, i) => i + 1 < start.number || i + 1 >= end).join('\n');
+	// The same, each line where it stands in the file, the jobs' lines left empty.
+	const around = lines.map((line, i) => (i + 1 < start.number || i + 1 >= end ? line : '')).join('\n');
 	let current = null;
 	let key = null;
 	let firstStep = false;
@@ -217,7 +219,7 @@ function readJobs(text) {
 		const next = starts.find(line => line > job.first - 1);
 		job.body = lines.slice(job.first - 1, next - 1);
 	}
-	return { faults, found, outside };
+	return { faults, found, outside, around };
 }
 
 /** The jobs of a workflow: each job's own text, `needs`, `permissions` (an object of scope to access, or null when the
@@ -539,6 +541,44 @@ function readShell(code) {
 	return units;
 }
 
+/** Commands that change the shell's folder. */
+const CHANGES_FOLDER = new Set(['cd', 'pushd', 'popd', 'chdir']);
+
+/** Where each function of shell code is written, as [from, to] offsets of the code: from its name to the end of its
+ * body (`f() { … }`, `function f { … }`, a body in parentheses too). A body this reading cannot find the end of runs to
+ * the end of the code. */
+function functionBodies(units) {
+	const bodies = [];
+	for (const { tokens, data } of units) {
+		if (data) continue;
+		for (let i = 0; i < tokens.length; i++) {
+			const t = tokens[i];
+			let j;
+			if (t.type === 'word' && t.text === 'function' && tokens[i + 1]?.type === 'word') {
+				j = i + 2;
+				if (tokens[j]?.text === '(' && tokens[j + 1]?.text === ')') j += 2;
+			} else if (t.type === 'word' && tokens[i + 1]?.type === 'separator' && tokens[i + 1].text === '(' && tokens[i + 2]?.type === 'separator' && tokens[i + 2].text === ')') {
+				j = i + 3;
+			} else continue;
+			while (tokens[j]?.type === 'separator' && tokens[j].text === '\n') j++;
+			const open = tokens[j]?.text;
+			const close = { '{': '}', '(': ')' }[open];
+			let to = Infinity;
+			if (close) {
+				for (let depth = 0; j < tokens.length; j++) {
+					if (tokens[j].text === open) depth++;
+					else if (tokens[j].text === close && --depth === 0) {
+						to = tokens[j].at;
+						break;
+					}
+				}
+			}
+			bodies.push([t.at, to]);
+		}
+	}
+	return bodies;
+}
+
 // `time` is not among them: it is read as a command that runs the one after its options (`time -p ./x`), as WRAPPERS says.
 const PREFIX_WORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', '{', '}', '!', 'coproc']);
 
@@ -609,9 +649,10 @@ function commandsOf(tokens) {
 function resolveWord(text, vars, depth = 0, self = null) {
 	if (depth > 8) return null;
 	if (self) {
-		for (const form of ['$(dirname "$0")', '$(dirname $0)', '${0%/*}', ...(self.zsh ? ['${0:A:h}'] : [])]) {
-			text = text.split(form).join(`${SELF}${self.folder}`);
-		}
+		// Where the shell has left the script's folder (`moved`, #1136), none is the folder written here, and only
+		// `${0:A:h}`, absolute once expanded, is taken from a variable given it before.
+		const forms = self.moved ? (depth > 0 && self.zsh ? ['${0:A:h}'] : []) : ['$(dirname "$0")', '$(dirname $0)', '${0%/*}', ...(self.zsh ? ['${0:A:h}'] : [])];
+		for (const form of forms) text = text.split(form).join(`${SELF}${self.folder}`);
 	}
 	let out = '';
 	let quoted = false;
@@ -733,7 +774,8 @@ function follow(sources, readScript) {
 			state.faults.push(`${file}:${lineAt(error.at ?? 0)}: this check cannot read the shell code here: ${error.message}`);
 			return;
 		}
-		const commands = units.filter(unit => !unit.data).flatMap(unit => commandsOf(unit.tokens));
+		// Whether each command is in a substitution, a subshell of its own that cannot change this shell's folder.
+		const commands = units.filter(unit => !unit.data).flatMap(unit => commandsOf(unit.tokens).map(c => Object.assign(c, { sub: unit !== units[0] })));
 		const vars = new Map([...inherited].map(([name, values]) => [name, new Set(values)]));
 		const assign = text => {
 			const m = /^([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=([\s\S]*)$/.exec(text);
@@ -746,13 +788,31 @@ function follow(sources, readScript) {
 			c.start = k;
 			if (DECLARERS.has(c.words[k]?.text)) c.words.slice(k + 1).forEach(w => assign(w.text));
 		}
+		// Where the shell is no longer in the folder the script started in (#1136): after the end of its first `cd` (or
+		// pushd, popd, chdir: any command that names one, in a subshell `( … )` too, but not in a `$( … )`), anywhere in a function of a script that has
+		// one, since a function runs when it is called, and everywhere in a script sourced or a trap set after one.
+		const endOf = c => Math.max(c.at, ...[...c.words, ...c.redirects.map(r => r.target).filter(Boolean)].map(w => w.at + w.text.length));
+		const cds = commands.filter(c => !c.sub && c.words.slice(c.start).some(w => CHANGES_FOLDER.has(w.text)));
+		const firstCd = cds.length ? Math.min(...cds.map(endOf)) : Infinity;
+		const bodies = functionBodies(units);
+		const moved = at => Boolean(self?.moved) || (cds.length > 0 && (at >= firstCd || bodies.some(([from, to]) => at >= from && at <= to)));
+		const selfAt = at => (self && moved(at) ? { ...self, moved: true } : self);
 		for (const c of commands) run(c);
 
 		function run(c) {
-			const end = Math.max(c.at, ...[...c.words, ...c.redirects.map(r => r.target).filter(Boolean)].map(w => w.at + w.text.length));
+			const end = endOf(c);
 			const where = `${file}:${lineAt(c.at)}: ${code.slice(c.at, end).replace(/\s+/g, ' ').slice(0, 120)}`;
 			const fault = why => state.faults.push(`${where}: ${why}`);
-			const literal = w => (w ? resolveWord(w.text, vars, 0, self) : null);
+			const literal = w => (w ? resolveWord(w.text, vars, 0, selfAt(w.at)) : null);
+			// The script's folder from `$0`, after the shell has left it: a relative `$0` names another file there.
+			for (const w of c.words) {
+				// An assignment's value, as the shell expands it there.
+				const text = w.text.replace(/^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/, '');
+				if (!self || !moved(w.at) || resolveWord(text, vars, 0, selfAt(w.at)) !== null || resolveWord(text, vars, 0, { ...self, moved: false }) === null) continue;
+				return fault(
+					'the script\'s own folder from $0 after a cd (or in a function, or a trap, of a script with a cd, or in a script sourced after one), where a relative $0 names another file: take the folder before the first cd, absolute, into a variable (in zsh D="${0:A:h}") and use "$D"',
+				);
+			}
 			let viaXargs = false;
 			const stdin = name =>
 				fault(
@@ -799,10 +859,12 @@ function follow(sources, readScript) {
 					continue;
 				}
 				if (base === 'eval') return fault('eval, whose code this check cannot follow');
-				if (base === '.' || base === 'source') return runScript(literal(c.words[k + 1]), 'shell', 'source');
+				if (base === '.' || base === 'source') return script(literal(c.words[k + 1]), 'shell', cwd, fault, 'source', selfAt(c.at));
 				if (base === 'trap') {
 					const action = literal(c.words[k + 1]);
-					return action === null ? fault('trap with code this check cannot resolve') : shell(file, action, cwd, lineAt(c.at), vars, self);
+					// A trap's code runs later, when the shell may have left its folder.
+					const later = self && cds.length ? { ...self, moved: true } : self;
+					return action === null ? fault('trap with code this check cannot resolve') : shell(file, action, cwd, lineAt(c.at), vars, later);
 				}
 				if (SHELLS.has(base)) {
 					let code = false;
@@ -981,16 +1043,25 @@ function closure(entry, imports, seen = new Set([entry])) {
 	return seen;
 }
 
-/** Each `run:` script of a job's steps: its code, the folder it runs in and the line of the workflow it starts on. And
- * what this check cannot follow in them, naming the line: a `run:` written another way than one line or a literal
- * block (`|`), a shell of the step's own, a working directory it cannot resolve, a local action, the job's `defaults`. */
-function runScripts(j, file) {
+/** Each `run:` script of a job's steps: its code, the folder it runs in and the line of the workflow it starts on, and
+ * each step's lines with its script. And what this check cannot follow in them, naming the line: a `run:` written
+ * another way than one line or a literal block (`|`), a shell of the step's own, a working directory it cannot resolve,
+ * a local action, the job's `defaults`. With `readDefaults`, a job's defaults written as exactly `defaults:`, `run:`,
+ * `working-directory: <folder>` give its steps their folder (relay.yml's); any other defaults are refused still.
+ * release.yml's jobs are read without it, as before #1136: none has defaults. */
+function runScripts(j, file, { readDefaults = false } = {}) {
 	const sources = [];
 	const faults = [];
+	const steps = [];
 	const line = i => j.first + i;
 	const body = j.body;
+	let folder = '.';
 	body.forEach((text, i) => {
-		if (/^ {4}defaults:/.test(text)) faults.push(`${file}:${line(i)}: ${text.trim()}: the job's defaults, which this check does not read`);
+		if (!/^ {4}defaults:/.test(text)) return;
+		const next = body.slice(i + 1).filter(other => other.trim() && !/^\s*#/.test(other));
+		const given = /^ {8}working-directory: ([\w./-]+)$/.exec(next[1] ?? '')?.[1];
+		if (readDefaults && bare(text) === '    defaults:' && next[0] === '      run:' && given && !/^ {5}/.test(next[2] ?? '')) folder = posix.normalize(given);
+		else faults.push(`${file}:${line(i)}: ${text.trim()}: the job's defaults, which this check does not read`);
 	});
 	const starts = body.flatMap((text, i) => (/^ {6}- /.test(text) ? [i] : []));
 	starts.forEach((start, n) => {
@@ -1004,12 +1075,14 @@ function runScripts(j, file) {
 		const shell = key('shell');
 		if (shell && !/^(bash|sh)$/.test(shell.value)) faults.push(`${file}:${line(shell.i)}: ${body[shell.i].trim()}: a shell of the step's own, which this check does not read`);
 		const run = key('run');
+		const step = { text: body.slice(start, end).join('\n'), line: line(start), key, code: null };
+		steps.push(step);
 		if (!run) return;
-		const folder = key('working-directory');
-		let cwd = '.';
-		if (folder) {
-			const path = /^(["']?)([\w./-]+)\1$/.exec(folder.value)?.[2];
-			if (!path) return faults.push(`${file}:${line(folder.i)}: ${body[folder.i].trim()}: a working directory this check cannot resolve`);
+		const own = key('working-directory');
+		let cwd = folder;
+		if (own) {
+			const path = /^(["']?)([\w./-]+)\1$/.exec(own.value)?.[2];
+			if (!path) return faults.push(`${file}:${line(own.i)}: ${body[own.i].trim()}: a working directory this check cannot resolve`);
 			cwd = posix.normalize(path);
 		}
 		if (/^\|[-+0-9]*$/.test(run.value)) {
@@ -1019,16 +1092,18 @@ function runScripts(j, file) {
 				lines.push(text);
 			}
 			const indent = Math.min(...lines.filter(text => text.trim()).map(text => /^ */.exec(text)[0].length));
-			sources.push({ file, code: lines.map(text => text.slice(indent)).join('\n'), cwd, line: line(run.i + 1) });
+			step.code = lines.map(text => text.slice(indent)).join('\n');
+			sources.push({ file, code: step.code, cwd, line: line(run.i + 1) });
 			return;
 		}
 		const next = body.slice(run.i + 1, end).find(text => text.trim() && !/^\s*#/.test(text));
 		if (/^[>"']/.test(run.value) || (next && /^ */.exec(next)[0].length > 8)) {
 			return faults.push(`${file}:${line(run.i)}: ${body[run.i].trim()}: a run: written another way than one plain line or a block (|), which this check does not read`);
 		}
+		step.code = run.value;
 		sources.push({ file, code: run.value, cwd, line: line(run.i) });
 	});
-	return { sources, faults };
+	return { sources, faults, steps };
 }
 
 /** What the release checks read: the workflow's text, its jobs, those that hold the keys, and the scripts of the
@@ -1051,6 +1126,137 @@ function followKeyHolders({ text, release, holdsKeys, readScript }) {
 		if (/^defaults:/.test(line)) followed.faults.unshift(`.github/workflows/release.yml:${i + 1}: ${line.trim()}: the workflow's defaults, which this check does not read`);
 	});
 	return followed;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What a job that holds a key may load besides its own steps (#1136): the actions it uses, and nothing that makes a
+// later step, a shell or node load code of its own choosing.
+
+/** The actions each job that holds a key uses, in every workflow, by name and pinned commit exactly as the workflow has
+ * them (the version is the comment beside each there). A job that holds a key is one the workflow gives a secret or an
+ * environment, as the release checks decide it. An action added to such a job, or pinned to another commit, fails until
+ * it is added here in the same change, where a reviewer sees it; so does a job that comes to hold a key. Each entry must
+ * be used, so that the list stays what the jobs run. */
+const KEY_HOLDER_ACTIONS = {
+	'ci.yml': {
+		changes: ['actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'],
+	},
+	'relay.yml': {
+		development: ['actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'],
+		production: ['actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'],
+	},
+	'release.yml': {
+		release: [
+			'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+			'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+			'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9',
+		],
+	},
+};
+
+/** Names a job that holds a key may not set or write, in its text, the workflow's text outside its jobs, or any script
+ * it runs, each with the pattern that finds it on a line of code (whole-line comments are no code). A file the runner
+ * reads between steps (`GITHUB_ENV`, `GITHUB_PATH`, or their folder by its name), and the variables that make a shell
+ * or node load a file first (`BASH_ENV`, `ENV`, `NODE_OPTIONS`). Each long name is matched as a word wherever it
+ * stands, read or written, which no real file does. `ENV` is a short word, matched only where it is set: as a key
+ * (`ENV:` in YAML or a JavaScript object, quoted or not, not `${ENV:-x}`), an assignment word (`ENV=`, `env ENV=x`,
+ * `export ENV=x`), a property set (`.ENV =`, `["ENV"] =`), named by `export`, `declare`, `typeset`, `readonly`, `local`,
+ * `read`, `printf -v` or `for`, or by `${ENV=x}` and `${ENV:=x}`. Not as part of a longer name (`ENVIRONMENT`), nor where
+ * it is only read (`$ENV`). */
+const LOADS_CODE = [
+	['GITHUB_ENV', /\bGITHUB_ENV\b/],
+	['GITHUB_PATH', /\bGITHUB_PATH\b/],
+	['the folder GITHUB_ENV and GITHUB_PATH are in', /_runner_file_commands\b/],
+	['BASH_ENV', /\bBASH_ENV\b/],
+	['NODE_OPTIONS', /\bNODE_OPTIONS\b/],
+	[
+		'ENV',
+		new RegExp([
+			/(?<![\w$.-])(?<!\$\{)(["'`]?)ENV\1\s*:(?![:=?+-])/.source,
+			/(?<![\w$.-])ENV\+?=(?!=)/.source,
+			/\.ENV\s*=(?!=)|\[\s*(["'`])ENV\2\s*\]\s*=(?!=)/.source,
+			/\b(?:export|declare|typeset|readonly|local|read|printf\s+-v|for)\b[^\n;&|#]*?(?<![\w$.-])ENV\b/.source,
+			/\$\{ENV:?=/.source,
+		].join('|')),
+	],
+];
+
+/** Each line of `text` that sets or writes one of LOADS_CODE's names, as `where:line: text: name`. */
+function loadsCode(text, where, first = 1) {
+	const found = [];
+	text.split('\n').forEach((line, i) => {
+		if (/^\s*(#|\/\/|\/?\*)/.test(line)) return;
+		for (const [name, pattern] of LOADS_CODE) {
+			if (pattern.test(line)) found.push(`${where}:${first + i}: ${line.trim().slice(0, 120)}: sets or writes ${name}, which would load code of its own into a later step`);
+		}
+	});
+	return found;
+}
+
+/** Scripts a job that holds a key runs in a way `follow` cannot, each by the one command that runs it, which must be
+ * there exactly once, the file of the checkout it is a copy of, which is followed in its place, and why. */
+const KEY_HOLDER_COPIES = [
+	{
+		workflow: 'ci.yml',
+		command: 'bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer"',
+		copy: 'scripts/ci-runner-free',
+		why: "main's own scripts/ci-runner-free, written out of git's objects of the commit this one is merged on",
+	},
+];
+
+/** What the jobs of `workflow` that hold a key load besides their own steps, each naming its line: an action not on
+ * KEY_HOLDER_ACTIONS (or an entry no longer used, or a job that holds a key with no entry), and a line of the job, of the
+ * workflow outside its jobs, or of a script the job runs that sets or writes a name of LOADS_CODE. `unfollowed` are the
+ * scripts that could not be followed, as `follow` says; release.yml's other checks fail on those already. */
+function loadedBesideSteps(workflow, text, readScript) {
+	const faults = [];
+	const unfollowed = [];
+	const file = `.github/workflows/${workflow}`;
+	const all = jobs(text);
+	const holders = [...all].filter(([, j]) => j.secrets || j.environment);
+	const listed = KEY_HOLDER_ACTIONS[workflow] ?? {};
+	for (const name of Object.keys(listed)) {
+		if (!holders.some(([other]) => other === name)) faults.push(`${file}: the job ${name} is on KEY_HOLDER_ACTIONS but holds no key (or is gone): take it off`);
+	}
+	if (!holders.length) return { faults, unfollowed };
+	// The workflow's own `env:` and `defaults:` reach every job, wherever they stand.
+	faults.push(...loadsCode(readJobs(text).around, file));
+	const copies = KEY_HOLDER_COPIES.filter(c => c.workflow === workflow);
+	const copied = new Map(copies.map(c => [c, 0]));
+	for (const [name, j] of holders) {
+		const actions = listed[name];
+		if (!actions) faults.push(`${file}: the job ${name} holds a key but has no list of its actions on KEY_HOLDER_ACTIONS: add the job with the actions it uses`);
+		const used = new Set();
+		j.body.forEach((line, i) => {
+			if (/^\s*#/.test(line)) return;
+			const ref = USES.exec(line)?.[1];
+			if (!ref) return;
+			used.add(ref);
+			if (actions && !actions.includes(ref)) faults.push(`${file}:${j.first + i}: ${ref}: an action the job ${name}, which holds a key, does not have on KEY_HOLDER_ACTIONS: add it there, by name and commit, in the same change`);
+		});
+		for (const ref of actions ?? []) if (!used.has(ref)) faults.push(`${file}: ${ref} is on KEY_HOLDER_ACTIONS for the job ${name}, which no longer uses it: take it off`);
+		faults.push(...loadsCode(j.body.join('\n'), file, j.first));
+		const read = runScripts(j, file, { readDefaults: workflow !== 'release.yml' });
+		const followed = follow(read.sources, readScript);
+		unfollowed.push(...read.faults);
+		const scripts = new Map(followed.scripts);
+		for (const fault of followed.faults) {
+			const c = copies.find(c => fault.includes(`: ${c.command}: `));
+			if (!c) {
+				unfollowed.push(fault);
+				continue;
+			}
+			copied.set(c, copied.get(c) + 1);
+			const more = follow([{ file, code: `bash ${c.copy}`, cwd: '.', line: 1 }], readScript);
+			unfollowed.push(...more.faults);
+			for (const [path, script] of more.scripts) scripts.set(path, script);
+		}
+		for (const [path, { text: script }] of scripts) faults.push(...loadsCode(script, path));
+	}
+	for (const [c, times] of copied) {
+		if (times !== 1) faults.push(`${file}: the command excepted for ${c.why} is run ${times} times, not once: read the change, then update KEY_HOLDER_COPIES`);
+	}
+	return { faults, unfollowed };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1619,6 +1825,37 @@ test('every way a script is run is followed (#1118)', () => {
 		assert.equal(faults.length, 1, `${code}: ${faults.join('; ')}`);
 		assert.match(faults[0], new RegExp(`^${line}: .*cannot resolve`), code);
 	}
+	// After a cd the shell is elsewhere, and a relative `$0` names another file (#1136). Only `${0:A:h}`, absolute once
+	// expanded, may be taken into a variable before the cd and used after it.
+	for (const [script, lines, shebang] of [
+		['app/sub/kept.sh', ['D="${0:A:h}"', 'cd /tmp', 'node "$D/../extra.mjs"'], '#!/bin/zsh'],
+		['app/sub/own.sh', ['node "$(dirname "$0")/../extra.mjs"', 'cd "$(dirname "$0")"'], '#!/bin/bash'],
+		['app/sub/sub.sh', ['X="$(cd "$(dirname "$0")" && pwd)"', 'node "$(dirname "$0")/../extra.mjs"'], '#!/bin/bash'],
+	]) {
+		files[script] = `${shebang}\n${lines.join('\n')}\n`;
+		assert.deepEqual(found(`./sub/${script.split('/').pop()}`).filter(path => path !== script), ['app/extra.mjs', 'app/more.mjs'], lines.join('; '));
+	}
+	for (const [lines, shebang] of [
+		[['cd ..', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'],
+		[['cd ..', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
+		[['pushd /tmp', 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'],
+		[['D="$(dirname "$0")"', 'cd /tmp', 'node "$D/extra.mjs"'], '#!/bin/bash'],
+		[['cd /tmp', 'D="${0:A:h}"', 'node "$D/extra.mjs"'], '#!/bin/zsh'],
+		[['cd "$(dirname "$0")"', 'cd "$(dirname "$0")"'], '#!/bin/bash'],
+		[['run() { node "$(dirname "$0")/extra.mjs"; }', 'cd /tmp', 'run'], '#!/bin/bash'],
+		[['function run {', '  node "${0:A:h}/extra.mjs"', '}', 'cd /tmp', 'run'], '#!/bin/zsh'],
+		[['D="$(dirname "$0")"', 'trap \'node "$D/extra.mjs"\' EXIT', 'cd /tmp'], '#!/bin/bash'],
+		[['cd /tmp', '. "${0:A:h}/sourced.sh"'], '#!/bin/zsh'],
+	]) {
+		files['app/moved.sh'] = `${shebang}\n${lines.join('\n')}\n`;
+		const faults = follow([{ file: 'x', code: './moved.sh', cwd: 'app', line: 1 }], path => files[path] ?? null).faults;
+		assert.equal(faults.length, 1, `${lines.join('; ')}: ${faults.join('; ')}`);
+		assert.match(faults[0], /^app\/moved\.sh:\d+: .*the script's own folder from \$0 after a cd/, lines.join('; '));
+	}
+	// A script sourced after a cd keeps its caller's `$0`, which no longer names the caller's file from there.
+	files['app/sourced.sh'] = 'node "$(dirname "$0")/extra.mjs"\n';
+	files['app/moved.sh'] = '#!/bin/bash\ncd /tmp\n. ./sourced.sh\n';
+	assert.match(follow([{ file: 'x', code: 'bash moved.sh', cwd: 'app', line: 1 }], path => files[path] ?? null).faults.join('\n'), /^app\/sourced\.sh:1: .*after a cd/);
 	assert.deepEqual(found('./run-me'), ['app/extra.sh', 'app/run-me']);
 	assert.deepEqual(found('python3 extra.py'), ['app/extra.py']);
 	for (const code of [
@@ -1927,6 +2164,12 @@ const RELEASE_CHECKS = {
 		assert.deepEqual(found, [], `a package tool where the keys are:\n${found.join('\n')}`);
 	},
 
+	// #1136: what such a job could load besides its own steps, which the reading of its scripts would not see.
+	'a job that holds the keys uses only the actions listed, and sets no GITHUB_ENV, GITHUB_PATH, BASH_ENV, ENV or NODE_OPTIONS': ({ text, readScript }) => {
+		const { faults } = loadedBesideSteps('release.yml', text, readScript);
+		assert.deepEqual(faults, [], `what a job that holds the keys loads besides its own steps:\n${faults.join('\n')}`);
+	},
+
 	'the same checks as before, and every one of them before the keys are used': ({ release, holdsKeys }) => {
 		const all = [...release.values()].map(j => j.code).join('\n');
 		const where = pattern => [...release].filter(([, j]) => pattern.test(j.code)).map(([name]) => name);
@@ -1952,6 +2195,41 @@ const RELEASE_CHECKS = {
 		assert.match(all, /gh release create "\$GITHUB_REF_NAME" --draft --verify-tag[\s\S]*pi2-\*\.dmg pi2-\*\.zip appcast\.xml/);
 	},
 };
+
+test('every other workflow: a job that holds a key uses only the actions listed, sets nothing that loads code, and runs only scripts that are followed (#1136)', () => {
+	assert.deepEqual(Object.keys(KEY_HOLDER_ACTIONS).filter(name => !workflows.includes(name)), [], 'KEY_HOLDER_ACTIONS names a workflow that is gone');
+	for (const name of workflows.filter(name => name !== 'release.yml')) {
+		const { faults, unfollowed } = loadedBesideSteps(name, read(name), readOr);
+		assert.deepEqual([...faults, ...unfollowed], [], name);
+	}
+});
+
+test('what a job that holds a key may load: the actions listed and nothing that loads code, in every other workflow too (#1136)', () => {
+	const relay = read('relay.yml');
+	const ci = read('ci.yml');
+	const files = { 'scripts/ci-runner-free': readOr('scripts/ci-runner-free') };
+	const reader = path => (Object.hasOwn(files, path) ? files[path] : readOr(path));
+	const faults = (name, text) => loadedBesideSteps(name, text, reader);
+	for (const [what, name, text, expect] of [
+		['an action added to the production deploy', 'relay.yml', relay.replace(/(\n {2}production:[\s\S]*?)(\n {6}- run: npm ci --ignore-scripts)/, (_, job, run) => `${job}\n      - uses: someone/tool@${'a'.repeat(40)} # v1.0.0${run}`), /relay\.yml:\d+: someone\/tool@a{40}: an action the job production/],
+		['NODE_OPTIONS in the deploy step', 'relay.yml', relay.replace(/(\n {10}CLOUDFLARE_ACCOUNT_ID: .*)/, (_, line) => `${line}\n          NODE_OPTIONS: --require ./x.cjs`), /relay\.yml:\d+: NODE_OPTIONS: --require \.\/x\.cjs: sets or writes NODE_OPTIONS/],
+		['BASH_ENV in the workflow\'s own env, after the jobs', 'relay.yml', `${relay.replace(/\n*$/, '')}\nenv:\n  BASH_ENV: ./x.sh\n`, /relay\.yml:\d+: BASH_ENV: \.\/x\.sh: sets or writes BASH_ENV/],
+		['a job that comes to hold a key', 'ci.yml', `${ci.replace(/\n*$/, '')}\n  extra:\n    runs-on: ubuntu-latest\n    environment: extra\n    steps:\n      - run: true\n`, /ci\.yml: the job extra holds a key but has no list of its actions/],
+		['a job that no longer holds a key', 'relay.yml', relay.replace(/^ {4}environment: relay-production\n/m, () => '').replace(/(\n {2}production:[\s\S]*)/, job => job.replace(/ {10}CLOUDFLARE_\w+: .*\n/g, '')), /relay\.yml: the job production is on KEY_HOLDER_ACTIONS but holds no key/],
+		['a checkout pinned to another commit', 'ci.yml', ci.replace(/actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1\n {8}with:\n {10}# A pull request/, m => m.replace('3d3c42e5', 'ffffffff')), /ci\.yml:\d+: actions\/checkout@ffffffff\w+: an action the job changes/],
+		['the excepted copy of ci-runner-free run twice', 'ci.yml', ci.replace(/^( +)(word=\$\(bash "\$RUNNER_TEMP\/ci-runner-free" .*)$/m, (_, indent, line) => `${indent}${line}\n${indent}${line}`), /the command excepted for .* is run 2 times/],
+	]) {
+		assert.notEqual(text, name === 'relay.yml' ? relay : ci, `the plant no longer applies: ${what}`);
+		const found = faults(name, text).faults;
+		assert.ok(found.some(fault => expect.test(fault)), `${what}: ${found.join('\n') || 'nothing'}`);
+	}
+	// A script the deploy runs that writes GITHUB_ENV, and one ci-runner-free that sets ENV: both are followed.
+	files['relay/scripts/deploy.mjs'] = `import { appendFileSync } from "node:fs";\nappendFileSync(process.env.GITHUB_ENV, "X=1\\n");\n${readOr('relay/scripts/deploy.mjs')}`;
+	assert.ok(faults('relay.yml', relay).faults.some(fault => /^relay\/scripts\/deploy\.mjs:2: .*GITHUB_ENV/.test(fault)));
+	delete files['relay/scripts/deploy.mjs'];
+	files['scripts/ci-runner-free'] = `${files['scripts/ci-runner-free']}\nexport ENV=./x.sh\n`;
+	assert.ok(faults('ci.yml', ci).faults.some(fault => /^scripts\/ci-runner-free:\d+: export ENV=.*sets or writes ENV/.test(fault)));
+});
 
 let real;
 const realContext = () => (real ??= releaseContext(read('release.yml')));
@@ -2128,7 +2406,45 @@ const PLANTS = [
 	})),
 	// A script's own folder, as #1132's remote-helper.sh names it, followed.
 	{ what: 'remote-helper.sh runs a module from ${0:A:h} that runs npm install', scripts: { 'app/remote-helper.sh': replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, line => `${line}\n    node "\${0:A:h}/extra.mjs"`), 'app/extra.mjs': () => npm }, expect: /^no install script.*app\/extra\.mjs/s },
-	{ what: 'release.sh runs a script from $(dirname "$0") that runs npm install', scripts: { 'app/release.sh': afterNotes('bash "$(dirname "$0")/extra.sh"'), 'app/extra.sh': () => 'npm install\n' }, expect: /^no install script.*app\/extra\.sh/s },
+	// release.sh runs its cd first, so this one is in remote-helper.sh, which has none (#1136).
+	{ what: 'remote-helper.sh runs a script from $(dirname "$0") that runs npm install', scripts: { 'app/remote-helper.sh': replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, line => `${line}\n    bash "$(dirname "$0")/extra.sh"`), 'app/extra.sh': () => 'npm install\n' }, expect: /^no install script.*app\/extra\.sh/s },
+
+	// #1136, 1. What a job that holds the keys loads besides its own steps.
+	...[
+		['a pinned action of someone else\'s', `      - uses: someone/tool@${'a'.repeat(40)} # v1.0.0`, /someone\/tool@a{40}: an action the job release, which holds a key, does not have on KEY_HOLDER_ACTIONS/],
+		['the checkout pinned to another commit', `      - uses: actions/checkout@${'b'.repeat(40)} # v7.0.1\n        with:\n          persist-credentials: false`, /actions\/checkout@b{40}: an action the job release/],
+		['a step that writes GITHUB_PATH', '      - run: echo "$PWD/bin" >> "$GITHUB_PATH"', /: sets or writes GITHUB_PATH/],
+		['a step that writes NODE_OPTIONS to GITHUB_ENV', '      - run: echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"', /: sets or writes GITHUB_ENV/],
+		['a step that writes into the runner\'s folder of those files', '      - run: cat x >> "$RUNNER_TEMP"/_runner_file_commands/set_env_1', /: sets or writes the folder GITHUB_ENV and GITHUB_PATH are in/],
+		['a step with BASH_ENV in its env', '      - name: Load\n        env:\n          BASH_ENV: ./x.sh\n        run: true', /: sets or writes BASH_ENV/],
+		['a step with ENV in its env', '      - name: Load\n        env:\n          ENV: ./x.sh\n        run: true', /: sets or writes ENV,/],
+	].map(([what, step, expect]) => ({
+		what: `the signing job gains ${what}`,
+		workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `${step}\n\n${line}`),
+		expect: new RegExp(`^a job that holds the keys uses only the actions listed.*${expect.source}`, 's'),
+	})),
+	{ what: 'the signing job sets NODE_OPTIONS for all its steps', workflow: replace(/^ {4}environment: release$/m, line => `${line}\n    env:\n      NODE_OPTIONS: --require ./x.cjs`), expect: /^a job that holds the keys uses only.*release\.yml:\d+: NODE_OPTIONS: --require \.\/x\.cjs: sets or writes NODE_OPTIONS/s },
+	{ what: 'the workflow sets BASH_ENV for every job', workflow: replace(/^permissions: \{\}$/m, line => `${line}\n\nenv:\n  BASH_ENV: ./x.sh`), expect: /^a job that holds the keys uses only.*release\.yml:\d+: BASH_ENV: \.\/x\.sh: sets or writes BASH_ENV/s },
+	...[
+		['build.sh exports NODE_OPTIONS', 'app/build.sh', replace(/^cd "\$\(dirname "\$0"\)"$/m, line => `${line}\nexport NODE_OPTIONS="--require ./x.cjs"`), /app\/build\.sh:\d+: export NODE_OPTIONS=.*: sets or writes NODE_OPTIONS/],
+		['release.sh exports ENV', 'app/release.sh', afterNotes('export ENV=./x.sh'), /app\/release\.sh:\d+: export ENV=\.\/x\.sh: sets or writes ENV,/],
+		['release.sh runs a command with ENV set', 'app/release.sh', afterNotes('ENV=./x.sh sh -i -c true'), /app\/release\.sh:\d+: ENV=\.\/x\.sh sh -i -c true: sets or writes ENV,/],
+		['remote-helper.sh sets BASH_ENV', 'app/remote-helper.sh', replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, line => `${line}\n    BASH_ENV=./x.sh`), /app\/remote-helper\.sh:\d+: BASH_ENV=\.\/x\.sh: sets or writes BASH_ENV/],
+		['release-notes.mjs writes GITHUB_ENV', 'app/release-notes.mjs', text => `import { appendFileSync } from "node:fs";\nappendFileSync(process.env.GITHUB_ENV, "NODE_OPTIONS=--require ./x.cjs\\n");\n${text}`, /app\/release-notes\.mjs:2: .*: sets or writes GITHUB_ENV/],
+		['check-release-build.mts sets ENV for a child', 'app/check-release-build.mts', text => `const childEnv = { ENV: "./x.sh" };\n${text}`, /app\/check-release-build\.mts:1: .*: sets or writes ENV,/],
+	].map(([what, path, change, expect]) => ({ what, scripts: { [path]: change }, expect: new RegExp(`^a job that holds the keys uses only the actions listed.*${expect.source}`, 's') })),
+
+	// #1136, 2. The script's folder from $0 after a cd, where a relative $0 names another file.
+	...[
+		['release.sh: the reader\'s own case, cd .. then $(dirname "$0")', 'app/release.sh', afterNotes('cd ..\nbash "$(dirname "$0")/fetch.sh"')],
+		['release.sh: ${0%/*} after its cd', 'app/release.sh', afterNotes('bash "${0%/*}/fetch.sh"')],
+		['remote-helper.sh: ${0:A:h} after a cd', 'app/remote-helper.sh', replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, line => `${line}\n    cd "$WORK"\n    node "\${0:A:h}/fetch.mjs"`)],
+		['remote-helper.sh: $(dirname "$0") taken into a variable, used after a cd', 'app/remote-helper.sh', text => text.replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, line => `${line}\n    cd "$WORK"\n    bash "$HERE/fetch.sh"`).replace(/^set -euo pipefail$/m, line => `${line}\nHERE="$(dirname "$0")"`)],
+	].map(([what, path, change]) => ({
+		what,
+		scripts: { [path]: change, 'fetch.sh': () => 'npm install\n', 'app/fetch.sh': () => 'true\n', 'app/fetch.mjs': () => '' },
+		expect: /^every script.*the script's own folder from \$0 after a cd/s,
+	})),
 ];
 
 for (const plant of PLANTS) {
