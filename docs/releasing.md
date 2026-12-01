@@ -12,7 +12,13 @@ Pushing a tag such as `v0.7.0` runs [.github/workflows/release.yml](../.github/w
 | `pi2-<version>.zip` | Copies already installed. Sparkle downloads this to update them. |
 | `appcast.xml` | The update feed: the newest version, its notes from the changelog, and a signature over the zip. The feed itself is signed too. |
 
-Nothing reaches anyone until you publish the draft. Installed copies read the feed at `https://github.com/KellamA/pi2/releases/latest/download/appcast.xml`, which GitHub serves from the newest **published** release, so drafts and pre-releases are never offered as updates.
+The workflow has three jobs, so that each holds only what it needs:
+
+1. **Check the tag and test the engine**: the checks under [Making a release](#making-a-release), and the engine's `npm ci`, type-check and tests. It holds no secret, so no package's install script runs where the keys are.
+2. **Build, sign and notarize the release**, in the `release` environment, with its secrets: `app/build.sh release` (which installs the engine it bundles without install scripts), `app/release.sh`, Gatekeeper's and the stapler's checks, then, with the signing keychain and the notary key already removed, `app/check-release-build.mts` on the zip and the disk image, which starts the packaged app and its engine. Its token can only read. It hands the four files `release.sh` made to the next job as an artifact.
+3. **Draft the GitHub release**: the only job whose token can write, with no secret; it checks out nothing and runs only GitHub's `download-artifact` and `gh`. It makes the draft, then deletes the artifact. Until then, for a few minutes, anyone signed in to GitHub could download the build from the run's page; if the deletion fails, the run says so in a warning and the artifact expires a day after the build.
+
+Nothing reaches installed copies until you publish the draft. Installed copies read the feed at `https://github.com/KellamA/pi2/releases/latest/download/appcast.xml`, which GitHub serves from the newest **published** release, so drafts and pre-releases are never offered as updates.
 
 Builds are for Apple silicon only: the Node copied into the app is the runner's arm64 build.
 
@@ -102,9 +108,9 @@ In the repository's Settings › Environments, make an environment called `relea
 4. When the workflow finishes, open the draft release, download the disk image, and try it.
 5. Publish the draft. Installed copies see the update the next time they check.
 
-The workflow refuses a tag that does not match `app/VERSION`, a commit that is not on `main`, and a version with no changelog section. The build number is the number of commits on `main`, which is what Sparkle compares, so it only goes up as long as releases come from `main`.
+The workflow refuses a tag that does not match `app/VERSION`, a commit that is not on `main`, and a version with no changelog section. The build number is the number of commits on `main`, which is what Sparkle compares, so it only goes up as long as releases come from `main`. These checks and the engine's tests run first, in a job of their own; the `release` environment's approval, if you ask for one, is asked for only once they pass, before anything is built or signed.
 
-If no macOS runner takes the job in time, GitHub cancels it before it starts, and it is run again by itself, as CI's jobs are ([CI](development.md#ci)). Nothing has been built, signed or drafted by then, so running it again is safe.
+If no runner takes a job in time, GitHub cancels it before it starts, and it is run again by itself, as CI's jobs are ([CI](development.md#ci)). Nothing of that job has been built, signed or drafted by then, so running it again is safe. If only the draft fails, **Re-run failed jobs** drafts again from the same build, as long as it is within a day of it; after that the artifact has expired, and **Re-run all jobs** builds it again from the same commit.
 
 ## The iPhone app and TestFlight
 
