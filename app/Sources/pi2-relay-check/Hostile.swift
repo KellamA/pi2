@@ -76,13 +76,19 @@ enum Hostile {
 		await client.stop()
 		Check.holds(await client.stopReason == .stopped, "why it stopped can be read when its events could not hold it")
 		var held = 0
-		var sawStopped = false
+		var stoppedAt: Int?
 		for await event in client.events {
+			if case .stopped = event { stoppedAt = held }
 			held += 1
-			if case .stopped = event { sawStopped = true }
 		}
 		Check.that(held <= 8, "a caller that did not read finds no more than the bound (\(held))")
-		Check.that(!sawStopped || held <= 8, "and stopped only if there was room")
+		// The bound keeps the oldest: `stopped`, the last event of all, is there exactly when the bound had room for it, and
+		// then last; missing only when the bound was full before it.
+		if let stoppedAt {
+			Check.that(stoppedAt == held - 1 && held <= 8, "and stopped, there since the bound had room, comes last (at \(stoppedAt) of \(held))")
+		} else {
+			Check.that(held == 8, "and stopped is missing only because the bound was full (\(held))")
+		}
 	}
 
 	/// The time the run loop sleeps until, once it sleeps: the latest of the sleepers' times.

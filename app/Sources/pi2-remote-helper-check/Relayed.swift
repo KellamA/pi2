@@ -768,8 +768,9 @@ enum Relayed {
 	}
 
 	/// A relay that floods (#921's security read, M2 and S2): `LyingRelay` on 127.0.0.1 registers pi² Remote, takes it as
-	/// the pairing's Mac, lists 14 devices pi² Remote does not have beside its two (16, the most a `ready` lists) and refuses
-	/// each `removeDevice`, then sends 3,000 each
+	/// the pairing's Mac, lists 14 devices pi² Remote does not have beside its two (16, the most a `ready` lists), says in
+	/// `ready` that a device not on the list left and that Robin's did (#1085), and refuses each `removeDevice`, then sends
+	/// 3,000 each
 	/// of `anotherMac`, `left`, `joined` and `held` notices and hands over 3,000 items that are not genuine, a `mail` after
 	/// every `took`, and 3,000 more `left` naming the two devices on pi² Remote's own list with notices no key signed. What
 	/// that may cost: one `remote.state` (and so one `devices` event to the app) for the `anotherMac` notices in a minute,
@@ -797,6 +798,14 @@ enum Relayed {
 		      (try? PrivateFile.write(home.appendingPathComponent("remote-devices.json"), KeptDevices(devices: listed, homeKey: HomeKey.random()).data)) != nil
 		else { return Check.expect(false, "two devices kept on pi² Remote's own list") }
 		relay.alsoListed = [kitID, robinID]
+		let gone = DeviceID.random()
+		relay.leftInReady = [gone, robinID]
+		// The `left` lines are counted from pi² Remote's start, and their minutes from then: what `ready` says left is logged
+		// at its connection, under the same kinds as the flood's `left`, each at most once a minute.
+		let logFile = home.appendingPathComponent("remote.log")
+		func logLines() -> [Substring] { ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "").split(separator: "\n") }
+		let linesAtStart = logLines().count
+		let began = Date()
 		let (child, engine) = Starts.start(helper: helper, home: home)
 		defer { child.stop() }
 		engine.answersStates = true
@@ -809,14 +818,17 @@ enum Relayed {
 		guard engine.state(where: { $0["pairing"]?.stringValue == relay.pairing.text }) != nil, engine.relayState("ready") != nil else {
 			return Check.expect(false, "pi² Remote registered at the lying relay and is ready there", JSON.text(.array(engine.states)))
 		}
-		let logFile = home.appendingPathComponent("remote.log")
-		func logLines() -> [Substring] { ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "").split(separator: "\n") }
+		// The removals `ready` asks for are answered before the flood: one still waiting behind the flood's 15,000 notices on
+		// a busy machine would go unanswered past the client's 30 seconds, and its socket be opened again, the flood lost on
+		// the old one.
 		let statesBefore = engine.states.count
 		let linesBefore = logLines().count
-		let began = Date()
+		let asked = Date()
+		while relay.refused < 15, Date().timeIntervalSince(asked) < 30 { usleep(20_000) }
+		let flooded = Date()
 		relay.flood(notices: 3_000, items: 3_000, leftFor: [kitID, robinID])
 		// Read the engine's end while the relay floods: pi² Remote waits for no answer it is not given.
-		while relay.acknowledged < 3_000, Date().timeIntervalSince(began) < 150 { _ = engine.state(from: Int.max, within: 1) { _ in false } }
+		while relay.acknowledged < 3_000, Date().timeIntervalSince(flooded) < 150 { _ = engine.state(from: Int.max, within: 1) { _ in false } }
 		_ = engine.state(from: Int.max, within: 2) { _ in false }
 		let minutes = Int(Date().timeIntervalSince(began) / 60) + 1
 		let states = engine.states.dropFirst(statesBefore)
@@ -828,12 +840,15 @@ enum Relayed {
 		// relay anotherMac, relay left, relay left not verified, relay items not genuine, relay ready, relay take, relay joined,
 		// relay held, relay listed, relay request removeDevice
 		let kinds = 10
-		let leftLines = lines.filter { $0.contains("left it") }.count
+		let leftLines = logLines().dropFirst(linesAtStart).filter { $0.contains("left it") }.count
 		Check.expect(leftLines >= 2 && leftLines <= 2 * minutes, "6,000 left, 3,000 naming a device on the list: each kind in the log at most once a minute, the notice never", "\(leftLines) lines in \(minutes) minute(s) begun")
 		let joinedLines = lines.filter { $0.contains("a phone joined the pairing window") }.count, heldLines = lines.filter { $0.contains("it held device") }.count
 		Check.expect(joinedLines >= 1 && joinedLines <= minutes && heldLines >= 1 && heldLines <= minutes, "3,000 joined and 3,000 held notices: each in the log at most once a minute", "\(joinedLines) and \(heldLines) lines in \(minutes) minute(s) begun")
 		let refusedLines = logLines().filter { $0.contains("the relay's removeDevice") }.count
-		Check.expect(relay.refused == 14 && refusedLines == 1, "14 removeDevice requests the relay refused, all within the minute: one line in the log", "\(relay.refused) refused, \(refusedLines) lines")
+		Check.expect(relay.refused == 15 && refusedLines == 1, "15 removeDevice requests the relay refused, all within the minute: one line in the log", "\(relay.refused) refused, \(refusedLines) lines")
+		let removals = relay.removesAsked.map(\.device)
+		Check.expect(removals.contains(gone.text) && !removals.contains(robinID.text) && !removals.contains(kitID.text),
+		             "a leave in ready for a device not on the list is answered with its removal at the relay, which forgets the notice then (#1085); one naming a device on the list, unsigned, is not", removals.joined(separator: " "))
 		Check.expect(lines.count <= kinds * minutes, "3,000 notices and 3,000 items: \(lines.count) lines in pi² Remote's log, at most one for each of the relay's \(kinds) kinds a minute", lines.joined(separator: "\n"))
 		let gaps = zip(relay.takes.dropFirst(), relay.takes).map { $0.timeIntervalSince($1) }
 		Check.expect(relay.takes.count >= 15 && gaps.allSatisfy { $0 >= 4.5 }, "a take at most every five seconds, a mail after every took notwithstanding", gaps.map { String(format: "%.1f", $0) }.joined(separator: " "))
@@ -916,6 +931,9 @@ final class LyingRelay: @unchecked Sendable {
 	/// Devices it lists in `ready` besides its own making, 16 in all: the ones on pi² Remote's own list, set before it
 	/// connects.
 	var alsoListed: [DeviceID] = []
+	/// Devices its `ready` says left, each with a notice no key signed, as a relay keeps them until the Mac removes the
+	/// device (#1085); set before it connects.
+	var leftInReady: [DeviceID] = []
 	/// Whether `ready` lists devices of its own making beside `alsoListed`, up to 16 (the flood's), or `alsoListed` alone.
 	var fillsList = true
 	/// Each `removeDevice` asked, in order, and whether it was answered `ok`: refused unless this says yes (#1088).
@@ -1021,7 +1039,9 @@ final class LyingRelay: @unchecked Sendable {
 				// 16 devices in all, the most a `ready` lists; those pi² Remote's list does not have it asks to remove, and is refused.
 				let listed: [JSONValue] = (0 ..< (fillsList ? 16 - alsoListed.count : 0)).map { _ in .object([("device", .string(DeviceID.random().text)), ("online", .bool(false))]) }
 					+ alsoListed.map { .object([("device", .string($0.text)), ("online", .bool(false))]) }
-				send(connection, "ready", [("devices", .array(listed)), ("left", .array([])), ("pending", .bool(false)), ("mail", .integer(0))])
+				let at = Int64(Date().timeIntervalSince1970 * 1000)
+				let left: [JSONValue] = leftInReady.map { .object([("device", .string($0.text)), ("at", .integer(at)), ("notice", .string(Base64URL.encode(Bytes.random(64))))]) }
+				send(connection, "ready", [("devices", .array(listed)), ("left", .array(left)), ("pending", .bool(false)), ("mail", .integer(0))])
 			case "removeDevice":
 				let device = message["removeDevice"]?["device"]?.stringValue ?? ""
 				let ok = DeviceID(device).map { answersRemove?($0) ?? false } ?? false

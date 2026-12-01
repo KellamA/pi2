@@ -7,7 +7,11 @@
 // Before anything is built it checks what the deployment would be, as Wrangler reads wrangler.jsonc, against what it
 // may be: logs, traces, Issues, Logpush and tail consumers off; no preview or version addresses; no build command;
 // the three Durable Objects and the settings' variables as its only bindings, and no secret among them; the
-// migrations and the compatibility date and flags exactly as listed below; for production, a custom domain and no workers.dev address. Anything else refuses, a dry run included (so CI fails a pull
+// migrations and the compatibility date and flags exactly as listed below; no source maps uploaded; every other key
+// Wrangler knows absent, or as Wrangler leaves it when it is not written (nothing, an empty list or an empty object); for
+// production, one custom domain and no other route, no workers.dev address, and App Attest's production environment
+// with the categories of TestFlight and App Store builds alone (PRODUCTION_ATTEST). Anything else refuses, a dry run
+// included (so CI fails a pull
 // request that changes one), but for production's missing domain, which a dry run only reports.
 //
 // Then it runs `wrangler deploy` as scripts/isolated.mjs runs a tool: a throwaway home folder, Wrangler's usage events
@@ -47,6 +51,10 @@ const OBJECTS = [
 const MIGRATIONS = [{ tag: "v1", new_sqlite_classes: ["Pairing", "AttestKey", "Address"] }];
 // The runtime: Node's modules off, and the date wrangler.jsonc names. A later date or another flag is changed here too.
 const COMPATIBILITY = { date: "2026-11-01", flags: ["no_nodejs_compat", "no_nodejs_compat_v2"] };
+// What the production relay takes of App Attest (README.md, "Settings"): its production environment alone, never the
+// development one, which any development-signed build attests in; and Apple's categories of TestFlight and App Store
+// builds (2 and 4), and `none` for an iOS that gives none. Changed here in the same pull request as wrangler.jsonc.
+const PRODUCTION_ATTEST = { APP_ATTEST_ENVIRONMENTS: "production", APP_ATTEST_CATEGORIES: "2,4,none" };
 // What Wrangler's resolved configuration may hold that is not empty. Anything else (a binding of any other kind,
 // assets, `unsafe`, a key a later Wrangler adds) refuses, so that nothing reaches a deployment unchecked.
 const ALLOWED = new Set([
@@ -138,11 +146,15 @@ function readConfig() {
 	return JSON.parse(run.stdout);
 }
 
-/** Whether a resolved value is empty: nothing, false, an empty list, or an object of nothing but empty values. */
+/**
+ * Whether a resolved value is as Wrangler leaves a key wrangler.jsonc does not write: nothing, an empty list, or an
+ * object of nothing but such values (`queues` is `{ producers: [], consumers: [] }`). Not `false` or `null`, which only
+ * wrangler.jsonc can write, and which may mean something to Cloudflare in a block such as `unsafe`.
+ */
 function empty(value) {
-	if (value === undefined || value === null || value === false) return true;
+	if (value === undefined) return true;
 	if (Array.isArray(value)) return value.length === 0;
-	if (typeof value === "object") return Object.values(value).every(empty);
+	if (value !== null && typeof value === "object") return Object.values(value).every(empty);
 	return false;
 }
 
@@ -161,6 +173,7 @@ function check(config) {
 		refuse.push("logs, invocation logs, traces and Issues are not all off, exactly as wrangler.jsonc writes them");
 	}
 	if (config.logpush !== false) refuse.push("Logpush is not off");
+	if (config.upload_source_maps !== false) refuse.push("source maps would be uploaded: `upload_source_maps` is not false");
 	if (config.preview_urls !== false) refuse.push("preview and version addresses are not off");
 	if (config.send_metrics !== false) refuse.push("Wrangler's usage events are not off");
 	if (config.dependencies_instrumentation?.enabled !== false) refuse.push("Wrangler's report of the packages used is not off");
@@ -179,6 +192,12 @@ function check(config) {
 	let noDomain = false;
 	if (deployment === "production") {
 		if (config.workers_dev !== false) refuse.push("production has a workers.dev address, which no rate limit of the domain's covers");
+		// One domain: the zone's rate limit and its Pseudo IPv4 setting are made for it (docs/relay.md), and a second, in
+		// another zone or the same, would reach the relay round them.
+		if (routes.length > 1) refuse.push("production has more than one route: it has one custom domain, which the zone's rate limit covers");
+		for (const [name, value] of Object.entries(PRODUCTION_ATTEST)) {
+			if (config.vars?.[name] !== value) refuse.push(`production's ${name} is not "${value}": change PRODUCTION_ATTEST in deploy.mjs in the same pull request`);
+		}
 		noDomain = routes.length === 0;
 	} else if (routes.length > 0) {
 		refuse.push("the development relay has a route: it lives at its workers.dev address");

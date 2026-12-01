@@ -649,8 +649,19 @@ final class RelayEnd: RelayLinkOwner, @unchecked Sendable {
 		let theirs = Set(info.devices.map(\.device))
 		let missing = remote.devices.filter { !theirs.contains($0.id) && pendingAdds[$0.id] == nil }.count
 		if missing > 0 { Seldom.shared.say("relay unlisted", "\(missing) device(s) on pi² Remote's own list are not listed at the relay, it says: they reach this Mac by home and direct until they pair again") }
-		// The relay's client reads at most a few of these (relay/README.md: the record holds five), each checked as one `left`.
-		for left in info.left { heardLeft(left) }
+		// The relay's client reads at most 64 of these (relay/README.md: the relay keeps 16), each checked as one `left`. The
+		// relay keeps a notice until this Mac removes its device (#1085), which `revoke` does once the engine has acted on
+		// it, and asks again at each `ready` until the relay answers (owed, #1088); one for a device neither on the list nor
+		// owed (never this Mac's, or forgotten with its data) is removed there now, as a device listed there and not here is:
+		// nothing here to revoke.
+		var answered = 0
+		for left in info.left {
+			if remote.listed(left.device) == nil, !owed.contains(left.device), removed + answered < 64 {
+				answered += 1
+				request("removeDevice", { try await $0.removeDevice(left.device) })
+			}
+			heardLeft(left)
+		}
 	}
 
 	// ---- A phone's leave (3.6; #813, #929)

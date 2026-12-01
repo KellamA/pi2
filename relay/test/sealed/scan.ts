@@ -350,6 +350,8 @@ const leftAt: Kind = (value) => time(value) && (value as number) <= 9_999_999_99
  * text for the Mac, which names the Mac's identity key and so tells the relay nothing it can check (#813).
  */
 const leftDevice: Kind = (value) => shape({ device, at: leftAt, notice: signature })(value);
+/** The same as the relay keeps it until the Mac removes the device (#1085), with the time the relay took it. */
+const leftKept: Kind = (value) => shape({ device, at: leftAt, notice: signature, "since?": time })(value);
 
 /** The fixed words of a refusal (relay/README.md, "Refusals"): never what a client sent. */
 const WHY = [
@@ -564,7 +566,7 @@ const META: Fields = {
 	lastSeen: time,
 	blocked: (value) => typeof value === "object" && value !== null && Object.entries(value).every(([end, until]) => (end === "mac" || device(end)) && time(until)),
 	window: (value) => value === null || shape({ id: isBytes(16), tokenHash: bytes32, expires: time, tries: count, joins: count })(value),
-	left: list(leftDevice),
+	left: list(leftKept),
 	/** When the join windows of the last minute were opened, for their limit. */
 	"opened?": list(time),
 };
