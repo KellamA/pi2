@@ -19,6 +19,18 @@ public enum Noise {
 	public static let hashLength = 32
 	/// The longest plaintext of a transport message.
 	public static let maxPlaintextLength = maxMessageLength - tagLength
+
+	/// Section 4.3: HKDF with HMAC-SHA256, the chaining key as its salt, cut into two or three 32-byte outputs. It is
+	/// CryptoKit's HKDF (RFC 5869) with empty info: its extract is HMAC(chaining key, input), and its expand with empty
+	/// info is section 4.3's chain of HMACs, so the bytes are the specification's. pi2-remote-check holds the published
+	/// vectors and a comparison with the construction as section 4.3 writes it (#1120).
+	@_spi(Vectors)
+	public static func hkdf(_ chainingKey: Data, _ input: Data, outputs: Int) -> [Data] {
+		precondition(outputs == 2 || outputs == 3, "Noise's HKDF gives two or three outputs")
+		let key = HKDF<SHA256>.extract(inputKeyMaterial: SymmetricKey(data: input), salt: chainingKey)
+		let output = HKDF<SHA256>.expand(pseudoRandomKey: key, info: Data(), outputByteCount: hashLength * outputs).withUnsafeBytes { Data($0) }
+		return (0..<outputs).map { output.subdata(in: $0 * hashLength..<($0 + 1) * hashLength) }
+	}
 }
 
 /// A handshake pattern of the two pi² uses.
@@ -124,7 +136,7 @@ struct NoiseSymmetricState: Sendable {
 	}
 
 	mutating func mixKey(_ input: Data) {
-		let output = Self.hkdf(chainingKey, input, outputs: 2)
+		let output = Noise.hkdf(chainingKey, input, outputs: 2)
 		chainingKey = output[0]
 		cipher.initializeKey(output[1])
 	}
@@ -137,7 +149,7 @@ struct NoiseSymmetricState: Sendable {
 	}
 
 	mutating func mixKeyAndHash(_ input: Data) {
-		let output = Self.hkdf(chainingKey, input, outputs: 3)
+		let output = Noise.hkdf(chainingKey, input, outputs: 3)
 		chainingKey = output[0]
 		mixHash(output[1])
 		cipher.initializeKey(output[2])
@@ -156,22 +168,8 @@ struct NoiseSymmetricState: Sendable {
 	}
 
 	func split() -> (NoiseCipherState, NoiseCipherState) {
-		let output = Self.hkdf(chainingKey, Data(), outputs: 2)
+		let output = Noise.hkdf(chainingKey, Data(), outputs: 2)
 		return (NoiseCipherState(key: output[0]), NoiseCipherState(key: output[1]))
-	}
-
-	/// Section 4.3: HKDF with HMAC-SHA256, the chaining key as its salt.
-	static func hkdf(_ chainingKey: Data, _ input: Data, outputs: Int) -> [Data] {
-		let temporary = SymmetricKey(data: Data(HMAC<SHA256>.authenticationCode(for: input, using: SymmetricKey(data: chainingKey))))
-		var result: [Data] = []
-		var previous = Data()
-		for index in 1...outputs {
-			var message = previous
-			message.append(UInt8(index))
-			previous = Data(HMAC<SHA256>.authenticationCode(for: message, using: temporary))
-			result.append(previous)
-		}
-		return result
 	}
 }
 
