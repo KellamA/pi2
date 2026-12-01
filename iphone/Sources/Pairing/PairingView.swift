@@ -47,7 +47,7 @@ struct PairingView: View {
         case let .digits(digits, mac, path):
             PairingDigitsScreen(digits: digits, mac: mac, path: path)
         case let .paired(mac):
-            PairingDoneScreen(mac: mac) { done(flow.record) }
+            PairingDoneScreen(mac: mac, notTold: flow.notTold) { done(flow.record) }
         case let .failed(failure):
             PairingFailedScreen(failure: failure, again: { flow.scanAgain() })
         }
@@ -229,10 +229,25 @@ struct PairingDigitsScreen: View {
 
 struct PairingDoneScreen: View {
     let mac: String
+    /// The pairing this one replaced, if its Mac and relay could not be told (#1087).
+    var notTold: PairingFlow.NotTold?
     let next: () -> Void
+
+    /// What the paired screen says of a replaced pairing whose relay was not told.
+    static func notToldWords(_ notTold: PairingFlow.NotTold) -> String {
+        let old = notTold.mac ?? "the Mac this iPhone was paired with before"
+        return "pi² couldn't tell \(old) or pi²'s relay that this iPhone left, so \(old) still lists this iPhone. On \(old), revoke it in pi² › Settings › Devices."
+    }
 
     var body: some View {
         PairingPage(symbol: "checkmark.circle.fill", tint: .green, title: "Paired with \(mac)", words: "This iPhone can now reach \(mac) from any network. Next, pi² asks to send you notifications and to use Face ID, which opens pi² so that only you can answer for your Mac.") {
+            if let notTold {
+                Label(Self.notToldWords(notTold), systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             Button(action: next) {
                 Text("Continue").frame(maxWidth: .infinity)
             }

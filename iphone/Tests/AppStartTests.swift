@@ -1,4 +1,5 @@
 
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import RemoteKit
@@ -86,14 +87,16 @@ struct AppStartTests {
 
     /// A phone paired with the test Mac through the link's own pairing flow, its session not opened yet. (IntentsTests
     /// uses it too.)
-    static func pairedPhone() async throws -> Phone {
+    static func pairedPhone(relay: (any RelayConnector)? = nil) async throws -> Phone {
         let mac = TestMac()
         let address = try await mac.listen()
         // Keys/'s keys in memory, with a Face ID that passes in a context of its own: the cache key reads only under one.
         let keyring = PhoneKeyring(keys: PhoneKeys(keychain: MemoryKeychain(), secureEnclave: false), faceID: ContextFaceID(), attester: NoAttester())
         let store = PhoneStore(folder: folder())
         let session = AppSession()
-        let link = PhoneLink(session: session, keyring: keyring, store: store, routes: PairingTests.routes(), phone: { .test })
+        var routes = PairingTests.routes()
+        if let relay { routes.relayConnector = relay }
+        let link = PhoneLink(session: session, keyring: keyring, store: store, routes: routes, phone: { .test })
         #expect(!link.paired && link.record == nil)
         let flow = link.pairingFlow()
         // Pairing is this setup's, not the subject: a try a stalled runner broke is made again (#910).
@@ -171,8 +174,8 @@ struct AppStartTests {
     }
 
     /// A phone paired with the test Mac, its first session on the channel and its Outbox sent.
-    private static func livePhone() async throws -> Phone {
-        let phone = try await pairedPhone()
+    private static func livePhone(relay: (any RelayConnector)? = nil) async throws -> Phone {
+        let phone = try await pairedPhone(relay: relay)
         phone.link.didPair(phone.record)
         #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && phone.session.engine.projects.count == 2 })
         #expect(phone.link.carrier == .live)
@@ -278,15 +281,111 @@ struct AppStartTests {
     }
 
     @Test func unpairingWithTheMacAttachedSaysItWasTold() async throws {
-        // The Mac answers `devices.forgetSelf`, and revokes the phone itself, which removes it at the relay too (3.6):
-        // the relay out of reach here leaves nothing to tell the person.
-        let phone = try await Self.livePhone()
+        // The Mac answers `devices.forgetSelf` as the engine does: it revokes the phone, whose signed `revoked` line ends
+        // the session before any answer, and removes it at the relay itself (3.6). The Mac was told; the pairing ends
+        // once; and nothing reaches for the relay with the keys the revocation deleted.
+        let relay = LyingRelay(.readyThenLeave)
+        let phone = try await Self.livePhone(relay: relay)
         defer { phone.stop() }
-        phone.mac.rules.withLock { $0.answersForgetSelf = true }
+        phone.mac.rules.withLock { $0.forgetSelf = .revokes }
+        let before = phone.link.steps.count
+        let connections = relay.connections.withLock { $0 }
+        var endings: [PhoneLink.Ending] = []
+        phone.link.onEnded = { endings.append($0) }
+
         await phone.link.unpairThisIPhone()
         #expect(phone.mac.state.withLock { $0.requests.contains("devices.forgetSelf") })
+        #expect(phone.link.ended == .unpaired, "the Mac revoked it: told")
+        await Self.settle()
+        try await Task.sleep(for: .seconds(1))
+        #expect(endings == [.unpaired], "forgotten once: \(endings)")
+        let steps = Array(phone.link.steps.dropFirst(before))
+        #expect(steps.filter { if case .wiped = $0 { true } else { false } } == [.wiped(.unpaired)], "the store wiped once: \(steps)")
+        #expect(relay.connections.withLock { $0 } == connections && relay.leaves.withLock { $0.isEmpty }, "no relay connection and no leave after the revocation")
+        #expect(try phone.keyring.keys.deviceKey() == nil && (try phone.link.pairingStore.load()) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aMacThatNeverAnswersHoldsUnpairingNoLongerThanItsBound() async throws {
+        // The Mac takes `devices.forgetSelf` and never answers: unpairing goes on after `forgetSelfWithin`, tells the
+        // relay, and wipes, all within the two bounds.
+        let relay = LyingRelay(.readyThenLeave)
+        let phone = try await Self.livePhone(relay: relay)
+        defer { phone.stop() }
+        phone.mac.rules.withLock { $0.forgetSelf = .silent }
+        let started = ContinuousClock.now
+        await phone.link.unpairThisIPhone()
+        let took = ContinuousClock.now - started
+        let bound = phone.link.routes.forgetSelfWithin + phone.link.routes.leaveWithin
+        #expect(took < bound + .seconds(2), "within the bound: \(took)")
+        #expect(phone.mac.state.withLock { $0.requests.contains("devices.forgetSelf") })
+        #expect(relay.leaves.withLock { $0.count } == 1, "the relay was told")
         #expect(phone.link.ended == .unpaired)
         #expect(try phone.keyring.keys.deviceKey() == nil && (try phone.link.pairingStore.load()) == nil)
+    }
+
+    /// A paired phone on the first screen of a launch that has not opened its pairing, as when the record did not read at
+    /// launch (before the first unlock) and reads at the scan: a link with no connection, its relay `relay`.
+    private static func firstScreenLink(_ phone: Phone, relay: any RelayConnector) throws -> PhoneLink {
+        var routes = PairingTests.routes()
+        routes.relayConnector = relay
+        let link = PhoneLink(session: phone.session, keyring: phone.keyring, store: phone.store, pairingStore: phone.link.pairingStore, routes: routes, phone: { .test })
+        #expect(link.connection == nil && !link.paired)
+        return link
+    }
+
+    @Test func replacingAPairingTellsTheOldPairingsRelay() async throws {
+        let phone = try await Self.pairedPhone()
+        defer { phone.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let link = try Self.firstScreenLink(phone, relay: relay)
+        let old = try phone.record.mac()
+        let oldKeys = try #require(try phone.keyring.keys.publicKeys())
+        let oldDeviceKey = try P256.Signing.PublicKey(derRepresentation: oldKeys.device)
+        let second = TestMac()
+        defer { second.stop() }
+        let address = try await second.listen()
+        let flow = link.pairingFlow()
+        flow.scanned(try second.payload(relay: PairingTests.noRelay, addresses: [address]).text)
+        #expect(flow.step == .replace(current: phone.mac.name, new: second.name), "\(flow.step)")
+
+        flow.replace()
+        #expect(await Wait.until { if case .digits = flow.step { true } else { false } }, "\(flow.step)")
+        let leaves = relay.leaves.withLock { $0 }
+        #expect(leaves.count == 1, "one leave, for the old pairing: \(leaves.count)")
+        let leave = try #require(leaves.first)
+        let fields = try #require(try JSONSerialization.jsonObject(with: Data(leave.utf8)) as? [String: Any])
+        let body = try #require(fields["leave"] as? [String: Any])
+        let at = try #require((body["at"] as? NSNumber)?.int64Value)
+        let noticeText = try #require(body["notice"] as? String)
+        let notice = try #require(Base64URL.decode(noticeText))
+        #expect(
+            RelayLeft(device: old.device, at: at, notice: notice).verified(pairing: old.pairing, identityKey: old.identityKey, deviceKey: oldDeviceKey, now: at) != nil,
+            "signed by the old device key, for the old Mac")
+        guard case let .digits(digits, _, _) = flow.step else { return }
+        second.typed.push(digits)
+        #expect(await Wait.until { flow.step == .paired(mac: second.name) })
+        #expect(flow.notTold == nil, "told: nothing to say on the paired screen")
+    }
+
+    @Test func aReplacementWhoseOldRelayWasNotToldSaysSoOncePaired() async throws {
+        let phone = try await Self.pairedPhone()
+        defer { phone.stop() }
+        let link = try Self.firstScreenLink(phone, relay: UnreachableRelay())
+        let second = TestMac()
+        defer { second.stop() }
+        let address = try await second.listen()
+        let flow = link.pairingFlow()
+        flow.scanned(try second.payload(relay: PairingTests.noRelay, addresses: [address]).text)
+        flow.replace()
+        #expect(await Wait.until(20) { if case .digits = flow.step { true } else { false } }, "\(flow.step)")
+        guard case let .digits(digits, _, _) = flow.step else { return }
+        second.typed.push(digits)
+        #expect(await Wait.until { flow.step == .paired(mac: second.name) })
+        let notTold = try #require(flow.notTold, "the paired screen says the old Mac was not told")
+        #expect(notTold.mac == phone.mac.name)
+        let words = PairingDoneScreen.notToldWords(notTold)
+        #expect(words.contains(phone.mac.name) && words.contains("revoke it in pi² › Settings › Devices"), "\(words)")
     }
 
     @Test func unpairingWithNoConnectionYetStillTellsTheRelay() async throws {

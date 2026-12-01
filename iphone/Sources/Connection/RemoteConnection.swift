@@ -135,9 +135,12 @@ final class RemoteConnection {
     /// relay), waiting up to `Routes.leaveWithin` for it to be ready and for the relay's answer. Answers whether the relay
     /// answered the leave: false means the relay may still keep this phone's slot, push token and mailbox, and the Mac
     /// hears nothing from it, which the caller says (#1087). `devices.forgetSelf`, which revokes the phone on the Mac, is
-    /// a request of the engine's the app sends through its client before this.
+    /// a request of the engine's the app sends through its client before this. Once the Mac's signed revocation has
+    /// unpaired the phone, the Mac was told and removes the phone at the relay itself: true, with nothing opened and
+    /// nothing signed, the keys being gone already.
     @discardableResult
     func unpairHere() async -> Bool {
+        guard !unpaired else { return true }
         unpairing = true
         // The session's relay client, if the relay has not stopped it: `stop` below must not close its socket under the
         // leave. One the relay stopped takes no leave, and a new one is opened in its place.

@@ -59,9 +59,18 @@ final class TestMac: @unchecked Sendable {
         /// Answers the engine's answer requests (`needs.answer`, `inbox.decide`, `inbox.answer`) as the engine takes
         /// them: `{ "id": id, "result": {} }`, once for each request id. The recording alone refuses them.
         var answersNeeds = false
-        /// Answers `devices.forgetSelf` as the engine does once it revoked the device: `{ "id": id, "result": {} }`. The
-        /// recording alone answers nothing to it.
-        var answersForgetSelf = false
+        /// What it does with `devices.forgetSelf`. The recording alone answers it with an error.
+        var forgetSelf = ForgetSelf.recording
+    }
+
+    enum ForgetSelf: Sendable {
+        /// As the recorded session answers what it does not know: an error.
+        case recording
+        /// As the engine does (`engine/src/devices.ts`, `revoke`): the device revoked, pi² Remote sends the phone its
+        /// signed `revoked` line and ends the channel, and the session closes, so the request's `{}` reaches no one.
+        case revokes
+        /// Taken and never answered, the channel left open: a Mac whose answer never comes (#1087).
+        case silent
     }
 
     enum OfferAnswer: Sendable {
@@ -479,6 +488,16 @@ final class TestMac: @unchecked Sendable {
                 state.withLock { $0.sessionEnds += 1 }
                 break
             }
+            if self.rules.withLock({ $0.forgetSelf }) == .revokes,
+               (try? JSONSerialization.jsonObject(with: line) as? [String: Any])?["method"] as? String == "devices.forgetSelf" {
+                // As `revoke` in the engine and pi² Remote: the device revoked, the signed line, the channel ended, and the
+                // session gone before the request's answer, which no one gets.
+                requested("devices.forgetSelf")
+                revoke(id)
+                try channel.send(.revoked(try Revocation.make(pairing: pairing, device: id, identity: identity)))
+                engines.withLock { _ = $0.removeValue(forKey: session) }
+                return channel.close()
+            }
             let schedule = counter.state.withLock { counter in
                 counter.received += 1
                 defer { counter.scheduled = true }
@@ -618,10 +637,7 @@ final class EngineEnd: @unchecked Sendable {
             if let data = try? JSONSerialization.data(withJSONObject: ["id": id, "result": [String: Any]()]) { send(data) }
             return
         }
-        if mac?.rules.withLock({ $0.answersForgetSelf }) == true, let request, let id = request["id"] as? Int, request["method"] as? String == "devices.forgetSelf" {
-            if let data = try? JSONSerialization.data(withJSONObject: ["id": id, "result": [String: Any]()]) { send(data) }
-            return
-        }
+        if request?["method"] as? String == "devices.forgetSelf", mac?.rules.withLock({ $0.forgetSelf }) == .silent { return }
         // The recording answers no `submit`: answered here when the rules say, as the engine does, once for each request id.
         if request?["method"] as? String == "submit", mac?.rules.withLock({ $0.takesMessages }) == true, let id = request?["id"] as? Int,
            let requestId = (request?["params"] as? [String: Any])?["requestId"] as? String, let mac {

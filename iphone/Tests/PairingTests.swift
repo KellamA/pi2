@@ -210,7 +210,10 @@ struct PairingTests {
         _ keys: MemoryKeyStore, _ store: MemoryPairingStore, store reading: (any PairingStore)? = nil, unpaired: @escaping @MainActor @Sendable () async -> Void = {}
     ) -> PairingFlow.Needs {
         var needs = PairingFlow.Needs(keyStore: keys, attester: NoAttester(), store: reading ?? store, phone: .test, routes: routes())
-        needs.unpair = unpaired
+        needs.unpair = {
+            await unpaired()
+            return true
+        }
         return needs
     }
 

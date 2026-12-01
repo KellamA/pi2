@@ -23,20 +23,28 @@ final class PairingFlow {
     /// What pairing needs from outside: the keyring (`PhoneKeyring` is a `PairingKeySource`) and its App Attest
     /// (`keyring.attester`), where the Mac's record is kept (`KeychainPairingStore(keys: keyring.keys)`), what the phone says of
     /// itself, and the paths. `unpair` ends the current pairing before a new one: the app's, since it holds the
-    /// connection (`RemoteConnection.unpairHere`).
+    /// connection (`RemoteConnection.unpairHere`); it answers whether the old Mac's relay was told.
     struct Needs: Sendable {
         var keyStore: any PairingKeySource
         var attester: any AppAttesting
         var store: any PairingStore
         var phone: PhoneDescription
         var routes = Routes()
-        var unpair: @MainActor @Sendable () async -> Void = {}
+        var unpair: @MainActor @Sendable () async -> Bool = { true }
         var now: @Sendable () -> Date = { Date() }
     }
 
     private(set) var step: Step = .scanning
     /// The record kept, once paired.
     private(set) var record: PairingRecord?
+    /// The pairing this one replaced, when its relay could not be told that this iPhone left it (#1087): kept until the
+    /// flow ends, so that the person is told on the paired screen, the old Mac still listing this iPhone.
+    private(set) var notTold: NotTold?
+
+    struct NotTold: Equatable, Sendable {
+        /// The old Mac's name, or nil when the pairing kept here did not read.
+        var mac: String?
+    }
 
     private let needs: Needs
     private var pending: PairingPayload?
@@ -78,12 +86,12 @@ final class PairingFlow {
 
     /// Yes to "Replace your pairing with ‹Mac›?": unpairs first, then pairs (3.3).
     func replace() {
-        guard case .replace = step, let payload = pending else { return }
+        guard case let .replace(current, _) = step, let payload = pending else { return }
         pending = nil
         step = .reaching(mac: payload.macName)
         let needs = needs
         task = Task {
-            await needs.unpair()
+            if !(await needs.unpair()) { self.notTold = NotTold(mac: current) }
             try? await needs.keyStore.wipe()
             try? needs.store.delete()
             self.pair(payload)
