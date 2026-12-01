@@ -474,10 +474,69 @@ expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -alltargets -sdk ip
 nothing_left || fail "the temporary folder was left behind after a dry run"
 
 reset_repo
-perl -0pi -e 's|\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n||' "$T/repo/iphone/Info.plist"
+perl -0pi -e 's|\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>\n||' "$T/repo/iphone/Info.plist"
 run "no answer about encryption" --dry-run
 expect_status 1
 expect_err "has no ITSAppUsesNonExemptEncryption"
+
+# The export declaration (#1106): the app's own answer is exempt, which needs no code; a build that declares non-exempt
+# encryption is refused before anything is signed unless it names the code App Store Connect gave for its documentation,
+# because App Store Connect refuses such an upload once the archive is made.
+reset_repo
+run "exempt encryption, as the app declares it" --dry-run
+expect_status 0
+[[ $(plutil -extract ITSAppUsesNonExemptEncryption raw "$T/repo/iphone/Info.plist") == false ]] ||
+	fail "this checkout's Info.plist does not declare its encryption exempt"
+
+given() { plutil -replace ITSAppUsesNonExemptEncryption -bool "$1" "$T/repo/iphone/Info.plist"; }
+reset_repo
+given true
+run "non-exempt encryption with no compliance code" --dry-run
+expect_status 1
+expect_err "declares non-exempt encryption but names no ITSEncryptionExportComplianceCode"
+expect_err "Invalid Export Compliance Code"
+expect_err "App Information › App Encryption Documentation"
+expect_err "set ITSAppUsesNonExemptEncryption to false"
+expect_err "docs/releasing.md"
+
+given true
+plutil -insert ITSEncryptionExportComplianceCode -string "" "$T/repo/iphone/Info.plist"
+run "non-exempt encryption with an empty compliance code" --dry-run
+expect_status 1
+expect_err "declares non-exempt encryption but names no ITSEncryptionExportComplianceCode"
+
+reset_repo
+given true
+plutil -insert ITSEncryptionExportComplianceCode -string "   " "$T/repo/iphone/Info.plist"
+run "non-exempt encryption with a compliance code of spaces" --dry-run
+expect_status 1
+expect_err "declares non-exempt encryption but names no ITSEncryptionExportComplianceCode"
+
+# The answer itself has to be a boolean: a string or a number is not one App Store Connect reads as yes or no, so it
+# would upload with an answer nobody declared.
+reset_repo
+plutil -replace ITSAppUsesNonExemptEncryption -string YES "$T/repo/iphone/Info.plist"
+run "the encryption answer as the string YES" --dry-run
+expect_status 1
+expect_err "ITSAppUsesNonExemptEncryption is string, not a boolean"
+expect_err "docs/releasing.md"
+
+reset_repo
+plutil -replace ITSAppUsesNonExemptEncryption -integer 1 "$T/repo/iphone/Info.plist"
+run "the encryption answer as the number 1" --dry-run
+expect_status 1
+expect_err "ITSAppUsesNonExemptEncryption is integer, not a boolean"
+
+reset_repo
+given true
+plutil -insert ITSEncryptionExportComplianceCode -string ABC123 "$T/repo/iphone/Info.plist"
+run "non-exempt encryption with its compliance code" --dry-run
+expect_status 0
+expect_out "dry run: nothing is signed or uploaded"
+
+given false
+run "exempt encryption with a compliance code left over" --dry-run
+expect_status 0
 
 reset_repo
 perl -0pi -e 's|\t<key>PI2KeychainAccessGroup</key>\n\t<string>[^<]*</string>\n||' \
