@@ -90,6 +90,7 @@ const SWITCHES: Record<string, string> = {
 	PI2_DEVICE_FAULT: "",
 	PI2_DEVICE_FAULT_AFTER: "",
 	PI2_DEVICE_SESSION_MS: "86400000",
+	PI2_DEVICE_LOGGED_PER_MINUTE: "60",
 	PI2_APPROVAL_DEPTH_THROWS: "1",
 	// The tunings, at their usual values.
 	PI2_AWAKE_GRACE_MS: "60000",
