@@ -249,14 +249,19 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 `,
 			{ mode: 0o755 },
 		);
+		// One copy of the app, whose helper alone is put back as built before each try: remote-helper.sh signs and embeds
+		// into the helper and reads nothing else of the app, and the stand-in signs nothing. A whole copy for each of these
+		// tries (28 then) was three to four minutes of the App job on GitHub's runners (#1146).
 		const copy = join(scratch, "stand-in-signed.app");
-		const embedded = join(copy, "Contents/Helpers/pi² Remote.app/Contents/embedded.provisionprofile");
+		const copyHelper = join(copy, "Contents/Helpers/pi² Remote.app");
+		const embedded = join(copyHelper, "Contents/embedded.provisionprofile");
 		const env = { ...process.env, PATH: `${standIn}:${join(process.execPath, "..")}:${process.env.PATH}` };
 		const original = join(scratch, "to-sign.provisionprofile");
+		execFileSync("/usr/bin/ditto", [app, copy]);
 		const signWith = (profile: Buffer, environment: NodeJS.ProcessEnv = env) => {
-			rmSync(copy, { recursive: true, force: true });
+			rmSync(copyHelper, { recursive: true, force: true });
 			rmSync(join(standIn, "calls"), { force: true });
-			execFileSync("/usr/bin/ditto", [app, copy]);
+			execFileSync("/usr/bin/ditto", [join(app, "Contents/Helpers/pi² Remote.app"), copyHelper]);
 			writeFileSync(original, profile);
 			const result = spawnSync(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { encoding: "utf8", env: environment });
 			const calls = existsSync(join(standIn, "calls")) ? readFileSync(join(standIn, "calls"), "utf8") : "";

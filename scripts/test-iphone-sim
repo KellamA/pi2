@@ -66,7 +66,9 @@ create)
 	echo "$udid"
 	;;
 bootstatus)
-	[[ ! -f $(dirname "$LOG")/boot-hangs ]] || { echo $$ >"$(dirname "$LOG")/boot-pid"; exec /bin/sleep 600; }
+	[[ ! -f $(dirname "$LOG")/boot-hangs ]] ||
+		{ echo $$ >"$(dirname "$LOG")/boot-pid"; touch "$(dirname "$LOG")/boot-started"; exec /bin/sleep 600; }
+	touch "$(dirname "$LOG")/boot-started"
 	set_state "$2" Booted
 	;;
 shutdown) set_state "$2" Shutdown ;;
@@ -99,12 +101,21 @@ io) for last in "$@"; do :; done; echo png >"$last" ;;
 *) echo "stand-in xcrun: no simctl $1" >&2; exit 1 ;;
 esac
 EOF
-# xcodebuild says what $T/xcodebuild-says holds, if there is one, as a test run's output, and ends with the status in
-# $T/xcodebuild-status, if there is one.
+# xcodebuild: a run of tests (test-without-building) says what $T/xcodebuild-says holds, if there is one, and ends
+# with the status in $T/xcodebuild-status, if there is one; a build ends with the status in $T/build-status. With
+# $T/build-waits-for-boot, build-for-testing waits up to ten seconds for a boot to have started, and writes down that
+# it saw one: the boot was going while it built.
 cat >"$T/bin/xcodebuild" <<'EOF'
 #!/bin/bash
 { printf 'xcodebuild'; printf ' %q' "$@"; echo; } >>"$LOG"
 here=$(dirname "$LOG")
+if [[ $1 == build-for-testing && -f $here/build-waits-for-boot ]]; then
+	for _ in $(seq 100); do
+		[[ -f $here/boot-started ]] && { echo "build-for-testing while booting" >>"$LOG"; break; }
+		/bin/sleep 0.1
+	done
+fi
+if [[ $1 == build || $1 == build-for-testing ]]; then exit "$(cat "$here/build-status" 2>/dev/null || echo 0)"; fi
 [[ ! -f $here/xcodebuild-says ]] || cat "$here/xcodebuild-says"
 exit "$(cat "$here/xcodebuild-status" 2>/dev/null || echo 0)"
 EOF
@@ -253,33 +264,63 @@ expect_status 0
 expect_log "nice -n 15 xcodebuild build"
 expect_log "id=$U1 -derivedDataPath"
 expect_log "-destination platform=iOS\\ Simulator"
-expect_log "CODE_SIGNING_ALLOWED=NO"
+expect_log "ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO"
 expect_log "-configuration Debug"
 expect_log "-derivedDataPath $T/scratch/iphone-build -packageCachePath $T/scratch/iphone-build/PackageCache"
 expect_log "-project $T/repo/iphone/pi2.xcodeproj -scheme pi2"
+# One architecture, the simulator's own, in Release too (#1146): the project's Release configuration would build two.
 run "build a release build" build pi2-1 --release
 expect_status 0
 expect_log "-configuration Release"
+expect_log "ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO"
 run "build boots nothing" build pi2-1
 expect_no_log "simctl bootstatus"
 expect_no_log "launchctl"
-# A test run on a simulator that is shut down boots it first and waits for SpringBoard to last 20 seconds on the clock,
-# starting again when it crashes (#1122, #1128); one already booted is tested at once.
+# A test run on a simulator that is shut down builds the tests while the simulator boots (#1146), then waits for the
+# boot and for SpringBoard to last 20 seconds on the clock, starting again when it crashes (#1122, #1128), and only then
+# runs them; one already booted is built and tested at once.
 printf '%s\n' 7 7 7 8 >"$T/springboard"
+touch "$T/build-waits-for-boot"
 run "test" test pi2-1 -- -only-testing:pi2Tests/PiModelsOnIOSTests -quiet -resultBundlePath "$T/results"
 expect_status 0
+rm -f "$T/build-waits-for-boot" "$T/boot-started"
 expect_log "xcrun simctl bootstatus $U1 -b"
+expect_log "build-for-testing while booting"
 expect_log "xcrun simctl spawn $U1 launchctl list"
 [[ $(grep -c 'launchctl list' "$LOG") == 24 ]] || fail "SpringBoard was asked for $(grep -c 'launchctl list' "$LOG") times, not 24: 3 before its crash, then 21, a second apart"
-grep -A1000 -F "bootstatus" "$LOG" | grep -qF "xcodebuild test" || fail "xcodebuild ran before the boot"
-[[ $(grep -c 'launchctl list' <(grep -B1000 -F 'xcodebuild test' "$LOG")) == 24 ]] || fail "xcodebuild ran before SpringBoard settled"
-expect_log "nice -n 15 xcodebuild test"
-expect_log "-parallel-testing-enabled NO -only-testing:pi2Tests/PiModelsOnIOSTests -quiet -resultBundlePath $T/results CODE_SIGNING_ALLOWED=NO"
+[[ $(grep -c 'launchctl list' <(grep -B1000 -F 'xcodebuild build-for-testing' "$LOG")) == 0 ]] || fail "SpringBoard was asked about before the build"
+[[ $(grep -c 'launchctl list' <(grep -B1000 -F 'xcodebuild test-without-building' "$LOG")) == 24 ]] || fail "the tests ran before SpringBoard settled"
+grep -B1000 -F 'xcodebuild test-without-building' "$LOG" | grep -qF "simctl bootstatus" || fail "the tests ran before the boot"
+[[ $(grep -c '^xcodebuild ' "$LOG") == 2 ]] || fail "xcodebuild ran $(grep -c '^xcodebuild ' "$LOG") times, not twice: to build, then to test"
+# Which tests and where their results go are the run's; -quiet is both's.
+expect_log "nice -n 15 xcodebuild build-for-testing -project $T/repo/iphone/pi2.xcodeproj -scheme pi2 -configuration Debug"
+expect_log "-parallel-testing-enabled NO -quiet ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO"
+expect_log "nice -n 15 xcodebuild test-without-building -project $T/repo/iphone/pi2.xcodeproj -scheme pi2 -configuration Debug"
+expect_log "-parallel-testing-enabled NO -only-testing:pi2Tests/PiModelsOnIOSTests -quiet -resultBundlePath $T/results ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO"
+[[ $(grep '^xcodebuild ' "$LOG" | grep -c "id=$U1 -derivedDataPath $T/scratch/iphone-build -packageCachePath") == 2 ]] ||
+	fail "the build and the run were not given the same simulator and derived data"
 run "test on a booted simulator" test pi2-1
 expect_status 0
 expect_no_log "simctl bootstatus"
 expect_no_log "launchctl"
-expect_log "nice -n 15 xcodebuild test"
+expect_log "nice -n 15 xcodebuild build-for-testing"
+expect_log "nice -n 15 xcodebuild test-without-building"
+# A build that fails: nothing is run, and the boot started for it is stopped, the simulator left to finish booting.
+run "shut it down before a failing build" shutdown pi2-1
+expect_status 0
+touch "$T/boot-hangs" "$T/build-waits-for-boot"
+echo 65 >"$T/build-status"
+run "test when the build fails" test pi2-1
+expect_status 65
+expect_log "build-for-testing while booting"
+expect_no_log "test-without-building"
+expect_no_log "launchctl"
+[[ -f $T/boot-pid ]] || fail "no boot was started"
+! kill -0 "$(cat "$T/boot-pid" 2>/dev/null)" 2>/dev/null || fail "the boot was left running after the build failed"
+rm -f "$T/boot-hangs" "$T/boot-pid" "$T/build-waits-for-boot" "$T/boot-started" "$T/build-status"
+run "test once the build passes" test pi2-1
+expect_status 0
+expect_log "nice -n 15 xcodebuild test-without-building"
 run "shut it down again" shutdown pi2-1
 expect_status 0
 # A SpringBoard that never lasts: two minutes on the clock, then the run goes on, and says so.
@@ -288,7 +329,7 @@ run "test when SpringBoard never settles" test pi2-1
 expect_status 0
 expect_err "SpringBoard did not last 20s"
 [[ $(grep -c 'launchctl list' "$LOG") == 121 ]] || fail "SpringBoard was asked for $(grep -c 'launchctl list' "$LOG") times, not 121: at 0 to 120 seconds"
-expect_log "nice -n 15 xcodebuild test"
+expect_log "nice -n 15 xcodebuild test-without-building"
 run "shut it down once more" shutdown pi2-1
 expect_status 0
 # Two minutes on the clock however slow each look at SpringBoard is: five seconds each, so 21 looks, not 120 turns.
@@ -305,18 +346,19 @@ rm -f "$T/springboard"
 run "test when each look at SpringBoard is slow" test pi2-1
 expect_status 0
 [[ $(grep -c 'launchctl list' "$LOG") == 5 ]] || fail "SpringBoard was asked for $(grep -c 'launchctl list' "$LOG") times, not 5"
-expect_log "nice -n 15 xcodebuild test"
+expect_log "nice -n 15 xcodebuild test-without-building"
 rm -f "$T/spawn-seconds"
 run "shut it down, then a boot that never ends" shutdown pi2-1
 expect_status 0
-# A boot that never ends: given up after five minutes on the clock, the boot's processes stopped, nothing tested. Each
-# look at the boot counts ten seconds here, so the case takes 30 turns, not 1,500.
+# A boot that never ends: given up five minutes on the clock after the build, the boot's processes stopped, nothing
+# tested. Each look at the boot counts ten seconds here, so the case takes 30 turns, not 1,500.
 touch "$T/boot-hangs"
 echo 10 >"$T/sleep-seconds"
 run "test when the boot never ends" test pi2-1
 expect_status 1
 expect_err "did not finish booting within 300s"
-expect_no_log "xcodebuild"
+expect_log "xcodebuild build-for-testing"
+expect_no_log "test-without-building"
 expect_no_log "launchctl"
 [[ $(grep -c '^sleep 0.2$' "$LOG") == 30 ]] || fail "waited $(grep -c '^sleep 0.2$' "$LOG") turns of ten seconds for the boot, not 30"
 ! kill -0 "$(cat "$T/boot-pid")" 2>/dev/null || fail "the boot was left running"
@@ -421,7 +463,8 @@ EOF
 echo 65 >"$T/xcodebuild-status"
 run "test --repeat 3" test pi2-1 --repeat 3 -- -only-testing:pi2Tests/Flaky909Tests
 expect_status 65
-expect_log "-only-testing:pi2Tests/Flaky909Tests -test-iterations 3 CODE_SIGNING_ALLOWED=NO"
+expect_log "xcodebuild test-without-building"
+expect_log "-only-testing:pi2Tests/Flaky909Tests -test-iterations 3 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO"
 expect_no_log "-run-tests-until-failure"
 summary="iphone-sim: 3 iterations of 3 tests: 1 passed, 2 failed; failed: Flaky909Tests.coinToss() 1 of 3, Flaky909Tests.\"one in three\" 2 of 3"
 [[ $(tail -n 1 "$T/out") == "$summary" ]] || fail "the last line is not: $summary"
@@ -454,7 +497,7 @@ Failing tests:
 EOF
 run "test --repeat 4 --until-failure" test pi2-1 --until-failure --repeat 4
 expect_status 65
-expect_log "-test-iterations 4 -run-tests-until-failure CODE_SIGNING_ALLOWED=NO"
+expect_log "-test-iterations 4 -run-tests-until-failure ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO"
 summary="iphone-sim: 4 iterations of 3 tests: 2 passed, 2 failed; failed: Flaky909Tests.coinToss() 1 of 1, oneInThree() 1 of 2"
 [[ $(tail -n 1 "$T/out") == "$summary" ]] || fail "the last line is not: $summary"
 

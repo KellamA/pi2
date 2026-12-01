@@ -344,7 +344,10 @@ async function checkHelperStarts(executable: string): Promise<void> {
 			child.once("exit", (code, signal) => resolve({ code, signal }));
 			child.once("error", (error) => resolve(error.message));
 		}),
-		sleep(STOP_MS).then(() => "timeout" as const),
+		// Unreferenced: a timer that is not would hold the check's process open for the whole two minutes after a helper
+		// that refused at once, as it did after every passing run until #1146. A helper still running keeps the process
+		// open by itself, so the limit still ends a hung one.
+		sleep(STOP_MS, undefined, { ref: false }).then(() => "timeout" as const),
 	]);
 	if (ended === "timeout") {
 		child.kill("SIGKILL");
