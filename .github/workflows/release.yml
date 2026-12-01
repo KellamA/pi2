@@ -167,9 +167,9 @@ jobs:
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/pi2-remote.provisionprofile"
-          if [ -e "$RUNNER_TEMP/signing.keychain-db" ] || [ -e "$RUNNER_TEMP/notary.p8" ]; then
-            echo "::error::The signing keychain or the notary key is still in RUNNER_TEMP: stopping before the packaged app starts."
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/pi2-remote.provisionprofile" "$RUNNER_TEMP/developer-id.p12"
+          if [ -e "$RUNNER_TEMP/signing.keychain-db" ] || [ -e "$RUNNER_TEMP/notary.p8" ] || [ -e "$RUNNER_TEMP/developer-id.p12" ]; then
+            echo "::error::The signing keychain, the notary key or the certificate is still in RUNNER_TEMP: stopping before the packaged app starts."
             exit 1
           fi
 
