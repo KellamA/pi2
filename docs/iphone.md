@@ -781,7 +781,7 @@ A reviewer has no Mac running pi², and a person who has just installed the app 
 
 ### 9.5 If it goes to the App Store
 
-**Built in already** (9.2 to 9.4): pairing by keys, not accounts; a relay for many pairings with limits for each and nothing of the owner's in it; App Attest at the relay; sealing end to end, so the relay holds no content to disclose or lose; public APIs only; the page in the bundle; IPv6; a native app; unpairing that deletes what the relay keeps; a privacy link and contact in the app; the demo mode.
+**Built in already** (9.2 to 9.4): pairing by keys, not accounts; a relay for many pairings with limits for each and nothing of the owner's in it; App Attest at the relay; sealing end to end, so the relay holds no content to disclose or lose; public APIs only; the page in the bundle; IPv6; a native app; unpairing that deletes what the relay keeps, but for the leave notice it holds for the Mac (row 4); a privacy link and contact in the app; the demo mode.
 
 **Still to do and decide then**, each marked **design** if leaving it until then would force a redesign (and so is in the design now, above) or **work** if it is only work:
 
@@ -1003,7 +1003,7 @@ An agent writes `CODEOWNERS`, the change to `scripts/auto-merge` and the list in
 19. **Behind a preview switch on the Mac**, as projects were, until the owner says otherwise.
 20. **Built for the App Store, given out by TestFlight**: pairings are keys, not accounts; the relay serves many pairings with nothing of the owner's in it; public APIs only, the page in the bundle, IPv6; [9.2](#92-nothing-assumes-one-person) and [9.3](#93-nothing-app-review-refuses-on-sight).
 21. **A demo mode through its own transport**, so a reviewer, and a person before pairing, see every real screen against canned data with no Mac ([9.4](#94-the-demo-mode)).
-22. **The phone can unpair itself**, which deletes what the relay keeps of it, with or without the Mac ([3.6](#36-revoking-and-a-lost-phone)).
+22. **The phone can unpair itself**, which deletes what the relay keeps of it, with or without the Mac, but for its leave notice for the Mac, kept until the Mac confirms it and 60 days at most ([3.6](#36-revoking-and-a-lost-phone), [5.3](#53-the-relay)).
 23. **The relay's `hello` has room for a proof of purchase** (`ext`), unused, so that charging for the relay later needs no new protocol.
 
 **After the security reading (#635, answered in #651):**

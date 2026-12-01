@@ -126,7 +126,10 @@ export type Token = { type: "token"; apns: string; environment: "development" | 
  * notice"), which names the Mac's identity key, so the relay cannot check it and passes it on in `left` as it came.
  */
 export type Leave = { type: "leave"; signature: string; at: number; notice: string };
-/** A device that left, as the Mac is told it, now or at its next `ready`: what the phone gave for the Mac to check. */
+/**
+ * A device that left, as the Mac is told it, now and in each `ready` until it removes the device (#1085): what the phone
+ * gave for the Mac to check.
+ */
 export type Left = { device: string; at: number; notice: string };
 /** The Mac's request for a push to one of its devices (apns.ts): `sealed` is the sealed bytes' base64url, as sent. */
 export type Push = { type: "push"; device: string; kind: PushKind; sealed: string; collapse: string | null };
