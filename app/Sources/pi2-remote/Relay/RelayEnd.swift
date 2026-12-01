@@ -640,11 +640,15 @@ final class RelayEnd: RelayLinkOwner, @unchecked Sendable {
 		let ours = Set(remote.devices.map(\.id))
 		// What is owed is asked by `removeOwed`, whose answer the engine is told: not asked twice.
 		let owed = Set(remote.owedAtRelay)
-		var removed = 0
-		for listed in info.devices where !ours.contains(listed.device) && !owed.contains(listed.device) && removed < 64 {
-			removed += 1
-			request("removeDevice", { try await $0.removeDevice(listed.device) })
+		// Each device asked once in a `ready`, however often the relay names it, in its list or its `left` (#1140), and 64
+		// at most.
+		var asked: Set<DeviceID> = []
+		func ask(_ device: DeviceID) {
+			guard asked.count < 64, asked.insert(device).inserted else { return }
+			request("removeDevice", { try await $0.removeDevice(device) })
 		}
+		for listed in info.devices where !ours.contains(listed.device) && !owed.contains(listed.device) { ask(listed.device) }
+		let removed = asked.count
 		if removed > 0 { Seldom.shared.say("relay listed", "the relay listed \(removed) device(s) pi² Remote's own list does not have: removed there") }
 		let theirs = Set(info.devices.map(\.device))
 		let missing = remote.devices.filter { !theirs.contains($0.id) && pendingAdds[$0.id] == nil }.count
@@ -654,12 +658,8 @@ final class RelayEnd: RelayLinkOwner, @unchecked Sendable {
 		// it, and asks again at each `ready` until the relay answers (owed, #1088); one for a device neither on the list nor
 		// owed (never this Mac's, or forgotten with its data) is removed there now, as a device listed there and not here is:
 		// nothing here to revoke.
-		var answered = 0
 		for left in info.left {
-			if remote.listed(left.device) == nil, !owed.contains(left.device), removed + answered < 64 {
-				answered += 1
-				request("removeDevice", { try await $0.removeDevice(left.device) })
-			}
+			if remote.listed(left.device) == nil, !owed.contains(left.device) { ask(left.device) }
 			heardLeft(left)
 		}
 	}
@@ -684,7 +684,7 @@ final class RelayEnd: RelayLinkOwner, @unchecked Sendable {
 	private func heardLeft(_ left: RelayLeft) {
 		guard let listed = remote.listed(left.device), let pairing = remote.pairing else {
 			// The device's id alone: never the notice, which only a check against its key may read.
-			return Seldom.shared.say("relay left", "the relay says device \(left.device) left it, a device not on pi² Remote's own list: its word alone, so nothing is revoked or forgotten")
+			return Seldom.shared.say("relay left", "the relay says device \(left.device) left it, a device not on pi² Remote's own list: its word alone, so nothing is revoked on this Mac")
 		}
 		guard !leaving.contains(listed.id) else { return }
 		guard let leave = left.verified(pairing: pairing, identityKey: remote.keys.identity.publicKey, deviceKey: listed.deviceKey, now: now) else {
