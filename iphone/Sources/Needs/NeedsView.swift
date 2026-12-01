@@ -58,9 +58,9 @@ struct NeedsView: View {
                         .foregroundStyle(.secondary)
                 }
                 NeedsConnectionLine(status: session.engine.status, connection: session.connection)
-                if let surfaces, surfaces.notificationNotChecked {
-                    // A notification's button did nothing (#1084): said here, where the real cards are.
-                    Label(PhoneSurfaces.notCheckedWords, systemImage: "exclamationmark.shield")
+                if let notSent = surfaces?.notificationNotSent {
+                    // A notification's button did nothing (#1084, #1077): said here, where the real cards are.
+                    Label(notSent.words, systemImage: "exclamationmark.shield")
                         .font(.subheadline)
                         .foregroundStyle(.orange)
                 }
@@ -72,7 +72,7 @@ struct NeedsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .onDisappear { surfaces?.notificationNotChecked = false }
+        .onDisappear { surfaces?.notificationNotSent = nil }
         .background(Color(.systemGroupedBackground))
         #if DEBUG
         .defaultScrollAnchor(NeedsSamples.bottom ? .bottom : .top)

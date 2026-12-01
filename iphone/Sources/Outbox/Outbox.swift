@@ -76,6 +76,12 @@ final class Outbox {
         }
     }
 
+    /// Marks an item as one that widens reach, which the Mac takes for an hour, not a day (4.3), when its sender knows
+    /// what the request alone does not say: Allow once on an approval a project's switch asked for (#1077).
+    func widen(_ id: String) throws {
+        guard update(id, { $0.widens = true }) else { throw StoreError("The Outbox could not be saved.") }
+    }
+
     /// Takes an item out of the Outbox, as the person asked. One already handed to the Mac may have reached it.
     func remove(_ id: String) throws {
         try store.setOutbox(items.filter { $0.id != id })

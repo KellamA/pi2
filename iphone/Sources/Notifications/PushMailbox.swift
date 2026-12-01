@@ -38,9 +38,16 @@ struct PushMailbox: OutboxCourier {
 
     /// Why nothing went, in words the Outbox's stopped round keeps; the item stays, to go again.
     static let unreachable = "pi²'s relay can't be reached, so your answer waits on this iPhone for now."
+    /// Why nothing went while a new Face ID key waits to be accepted on the Mac.
+    static let keyWaits = "Your new Face ID key waits to be accepted on your Mac, so your answer waits on this iPhone until then."
 
     func deliver(_ item: OutboxItem) async -> OutboxDelivery {
         guard let ends = await ends() else { return .unreachable(Self.unreachable) }
+        // A presence key made after Face ID was enrolled again signs nothing the Mac takes until the person accepts it
+        // there (3.2, #891). Put in the mailbox, the item would be marked as there and its notification taken away, and
+        // the Mac would refuse it unseen: it stays here instead, to go once the key is accepted (#1077). A key that
+        // cannot be read counts as waiting, as for an attach.
+        if (try? ends.presence.presenceKeyWaits()) != false { return .unreachable(Self.keyWaits) }
         do {
             // The item's id is its nonce (OutboxItem.make made it once, 16 bytes base64url): the engine takes the
             // request once, however many times the item is put or handed over.

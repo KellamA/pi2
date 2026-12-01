@@ -29,16 +29,19 @@ enum PushDelivery {
     /// that one handed back is not shown again (none in a build without the app group: nothing is remembered then).
     /// `records` keeps what was verified of a notice shown, under a token of its own written into the notification
     /// (#1084), under the pairing whose keys opened it (#1122): only a notice kept there has buttons that answer. None,
-    /// or a record that could not be kept, and the notice is shown, but its buttons only open pi² on Needs you.
+    /// or a record that could not be kept, and the notice is shown, but its buttons only open pi² on Needs you. `inbox`
+    /// is the extension's own file, which keeps the notice for the app under that pairing too (#1128); `notKept` is
+    /// called if it could not.
     static func deliver(
         _ userInfo: [AnyHashable: Any], opener: (any PushOpening)?, keys: () throws -> PushKeys?, seen: PushSeen? = nil,
-        records: (any PushNoticeRecords)? = nil, now: Date = Date()
+        records: (any PushNoticeRecords)? = nil, inbox: PushInbox? = nil, notKept: () -> Void = {}, now: Date = Date()
     ) -> (content: UNNotificationContent, outcome: Outcome) {
         do {
             var opened: PushKeys?
             let notice = try open(userInfo, opener: opener, keys: { opened = try keys(); return opened }, seen: seen, now: now)
-            let token = opened.flatMap { record(notice, openedWith: $0, in: records, keys: keys, now: now) }
-            return (content(for: notice, token: token), .shown(notice))
+            guard let opened else { throw PushRefusal.noKeys }
+            let token = try keep(notice, openedWith: opened, records: records, inbox: inbox, notKept: notKept, keys: keys, now: now)
+            return (content(for: notice, token: token, pairing: PushNoticePairing.of(opened)), .shown(notice))
         } catch let refusal as PushRefusal {
             return (placeholder(), .placeholder(refusal))
         } catch {
@@ -70,34 +73,45 @@ enum PushDelivery {
         return item
     }
 
-    /// Keeps what was verified of `notice` under a new token, named by the pairing of the keys it was opened with, and
-    /// gives the token; nil if it could not be kept.
+    /// Keeps what was verified of `notice` under a new token, and the notice in the extension's file, both named by the
+    /// pairing of the keys it was opened with, and gives the token; nil if no record could be kept. Throws
+    /// `PushRefusal.pairingEnded` if the pairing ended meanwhile, having kept nothing: the notice is then not shown.
     ///
-    /// The pairing may have ended since its keys were read (#1122): the app deletes the keys first, then the records.
-    /// So once the record is kept, the keys are read again, and a record whose pairing's keys are gone, or are another
-    /// pairing's, is forgotten here and the notice shown without a token: its buttons answer nothing. If the keys were
-    /// still there, the wipe of the records comes after this record was kept, and takes it. Either way none outlives its
-    /// pairing; and one that did would still answer nothing under another (`PushNoticeCheck.record`).
-    static func record(
-        _ notice: PushNotice, openedWith opened: PushKeys, in records: (any PushNoticeRecords)?, keys: () throws -> PushKeys?, now: Date
-    ) -> String? {
-        guard let records, let token = PushNoticeToken.make() else { return nil }
+    /// The pairing may have ended since its keys were read (#1122, #1128): the app deletes the keys first, then the
+    /// records and the file, then the notifications. So once both are kept, the keys are read again: gone, or another
+    /// pairing's, and the record and the file's notice are forgotten here, and the notice shows the placeholder, not the
+    /// ended pairing's words. If the keys were still there, the end's wipes come after both were kept, and take them.
+    /// Either way neither outlives its pairing; a record that did would still answer nothing under another
+    /// (`PushNoticeCheck.record`), and a notice in the file is taken only under its own pairing (`PushInbox.take`).
+    static func keep(
+        _ notice: PushNotice, openedWith opened: PushKeys, records: (any PushNoticeRecords)?, inbox: PushInbox? = nil,
+        notKept: () -> Void = {}, keys: () throws -> PushKeys?, now: Date
+    ) throws -> String? {
         let pairing = PushNoticePairing.of(opened)
-        do {
-            try records.keep(PushNoticeRecord(notice, pairing: pairing, kept: now), as: token)
-        } catch {
-            return nil
+        var token: String?
+        if let records, let made = PushNoticeToken.make(),
+           (try? records.keep(PushNoticeRecord(notice, pairing: pairing, kept: now), as: made)) != nil {
+            token = made
+        }
+        if let inbox {
+            do {
+                try inbox.keep(notice, pairing: pairing)
+            } catch {
+                notKept()
+            }
         }
         guard let still = try? keys(), PushNoticePairing.of(still) == pairing else {
-            records.forget(token)
-            return nil
+            if let token { records?.forget(token) }
+            inbox?.forget(item: notice.id)
+            throw PushRefusal.pairingEnded
         }
         return token
     }
 
     /// A notice as iOS shows it. Made afresh, so nothing of the push's own alert, sound or payload is kept. `token` is
-    /// the one its record was kept under, if it was.
-    static func content(for notice: PushNotice, token: String? = nil) -> UNMutableNotificationContent {
+    /// the one its record was kept under, if it was; `pairing` the pairing it was opened under, which takes it away once
+    /// that pairing has ended (`PushRemoval.sweep`, #1128).
+    static func content(for notice: PushNotice, token: String? = nil, pairing: String? = nil) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = notice.title
         content.subtitle = notice.subtitle ?? ""
@@ -111,6 +125,7 @@ enum PushDelivery {
         if let kind = notice.kind { info[PushUserInfo.kind] = kind.rawValue }
         if let project = notice.projectId { info[PushUserInfo.projectId] = project }
         if let conversation = notice.conversationId { info[PushUserInfo.conversationId] = conversation }
+        if let pairing { info[PushUserInfo.pairing] = pairing }
         content.userInfo = info
         return content
     }
