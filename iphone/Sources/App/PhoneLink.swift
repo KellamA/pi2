@@ -68,6 +68,9 @@ final class PhoneLink {
         case revoked
         /// The person unpaired it, here.
         case unpaired
+        /// The person unpaired it here, and neither the Mac (`devices.forgetSelf`) nor the relay (`leave`) could be told:
+        /// the Mac still lists it, and the relay keeps its slot and push token, until it is revoked on the Mac (3.6).
+        case unpairedUntold
         /// The keys were gone (the passcode was turned off): the pairing could not be used.
         case keysGone
     }
@@ -144,7 +147,7 @@ final class PhoneLink {
     func pairingFlow() -> PairingFlow {
         PairingFlow(needs: PairingFlow.Needs(
             keyStore: keyring, attester: keyring.attester, store: pairingStore, phone: phone(), routes: routes,
-            unpair: { [weak self] in await self?.unpairBeforeReplacing() }))
+            unpair: { [weak self] in await self?.unpairBeforeReplacing() ?? false }))
     }
 
     /// Pairing finished (`PairingView`'s `done`): the session opens with Face ID, and the projects list comes on the
@@ -158,28 +161,64 @@ final class PhoneLink {
         Task { await keyring.session.open() }
     }
 
-    /// Before a pairing replaces this one (3.3, "Pairing again"): the relay told `leave`, the keys and record wiped (by
-    /// the connection, or by the flow next), the store wiped.
-    private func unpairBeforeReplacing() async {
+    /// Before a pairing replaces this one (3.3, "Pairing again"): the relay told `leave` with the old device key, on a
+    /// connection made from the record (the pairing screens are the first screen's, where this launch holds none), the
+    /// keys and record wiped (by the connection, or by the flow next), the store wiped. Answers whether the relay was
+    /// told, for the flow to say once the new pairing is made (#1087).
+    private func unpairBeforeReplacing() async -> Bool {
         // Not the Mac's revocation: the connection's `unpaired` is not to be taken for one.
         watchGeneration += 1
-        await connection?.unpairHere()
-        forget(.unpaired)
+        let told = await tellTheRelay()
+        forget(told ? .unpaired : .unpairedUntold)
+        return told
     }
 
     /// **Unpair this iPhone** (3.6), for Settings to offer: `devices.forgetSelf` through the client if the Mac is
-    /// attached, the relay told `leave`, the keys and the record wiped, the store wiped, and the first screen.
+    /// attached, the relay told `leave` (on a connection made for it if no session made one) unless the Mac revoked the
+    /// phone in answer, the keys and the record wiped, the store wiped, and the first screen, which says so if neither
+    /// the Mac nor the relay could be told. The whole is bounded: at most `Routes.forgetSelfWithin` for the Mac, then
+    /// `Routes.leaveWithin` for the relay, twenty seconds in all, after which the keys are wiped whatever came back.
     func unpairThisIPhone() async {
-        if carrier == .live, session.engine.status == .connected {
-            _ = try? await session.engine.call("devices.forgetSelf", [:])
-        }
+        // From here this call ends the pairing, once: the Mac's revocation in answer is not forgotten again by the watch.
         watchGeneration += 1
-        if let connection {
-            await connection.unpairHere()
-        } else {
-            try? keyring.wipe()
+        let macTold = await askTheMacToForget()
+        let relayTold = await tellTheRelay()
+        forget(macTold || relayTold ? .unpaired : .unpairedUntold)
+    }
+
+    /// `devices.forgetSelf` through the client, if attached (3.6), waiting up to `Routes.forgetSelfWithin`. The Mac
+    /// answers it by revoking the phone: its signed `revoked` line, which the connection verifies and unpairs on, ends
+    /// the session before any answer (`engine/src/devices.ts`, `revoke`). So the Mac was told once the connection is
+    /// unpaired, or if an answer did come; not if the request failed, or nothing came in time.
+    private func askTheMacToForget() async -> Bool {
+        let connection = connection
+        guard carrier == .live, session.engine.status == .connected else { return connection?.unpaired == true }
+        let engine = session.engine
+        let answer = ForgetSelfAnswer()
+        Task { answer.value = (try? await engine.call("devices.forgetSelf", [:])) != nil }
+        let deadline = ContinuousClock.now + routes.forgetSelfWithin
+        while ContinuousClock.now < deadline {
+            // Unpaired is set before the session ends, and so before the request fails with it.
+            if connection?.unpaired == true { return true }
+            if let answered = answer.value { return answered || connection?.unpaired == true }
+            try? await Task.sleep(for: .milliseconds(50))
         }
-        forget(.unpaired)
+        log.notice("unpairing: no answer from the Mac in time")
+        return connection?.unpaired == true
+    }
+
+    /// The relay told `leave` (3.6), whether or not a session reached the Mac: on this launch's connection, or on one
+    /// made from the record for the leave alone. True once the relay answered it, or once the Mac's signed revocation
+    /// unpaired the connection (the Mac then removes the phone at the relay itself, and nothing is signed with the keys
+    /// it deleted). With no record or keys that read, nothing can sign a leave: the keys are wiped, and false.
+    private func tellTheRelay() async -> Bool {
+        var connection = self.connection
+        if connection == nil { connection = await RemoteConnection.paired(keyStore: keyring, store: pairingStore, routes: routes) }
+        guard let connection else {
+            try? keyring.wipe()
+            return false
+        }
+        return await connection.unpairHere()
     }
 
     // MARK: - The Face ID session
@@ -385,6 +424,12 @@ final class PhoneLink {
         steps.append(step)
         log.debug("\(String(describing: step), privacy: .public)")
     }
+}
+
+/// What came of `devices.forgetSelf` while unpairing waits on it: nil until it ends, then whether it was answered.
+@MainActor
+private final class ForgetSelfAnswer {
+    var value: Bool?
 }
 
 /// What the client is connected to while no session is open: nothing. It closes at once, so the client knows it reaches

@@ -36,6 +36,8 @@ final class RemoteConnection {
     let macName: String
     /// The Mac revoked this phone: its keys and record are deleted, and the first screen comes back.
     private(set) var unpaired = false
+    /// The person is unpairing it here (`unpairHere`): nothing starts again while the relay is told.
+    @ObservationIgnored private var unpairing = false
 
     @ObservationIgnored private var mac: PairedMac
     @ObservationIgnored private let keys: PairedKeys
@@ -65,6 +67,10 @@ final class RemoteConnection {
     /// that is not at home yet, or whose addresses a `device` event changes, is tried again this often. A check gives it
     /// less.
     @ObservationIgnored var moveAgain: Duration = .seconds(30)
+    /// How long a channel may last (5.2): then the phone, which opens every channel, ends it with `bye` and resumes the
+    /// session on a new one, made with fresh keys, as after any drop (5.8). A channel is never rekeyed. A test gives it
+    /// less.
+    @ObservationIgnored var channelLife: Duration = .seconds(24 * 60 * 60)
 
     /// A connection for the pairing kept in `store` with the keys kept in `keyStore`, or nil when none is paired (or
     /// what is kept does not read, which counts as none: nothing half kept is used).
@@ -95,12 +101,10 @@ final class RemoteConnection {
 
     /// Starts reaching the Mac, and keeps at it until `stop`. Called as a session opens (after Face ID, 4.5).
     func start() {
-        guard runner == nil, !unpaired else { return }
+        guard runner == nil, !unpaired, !unpairing else { return }
         problem = nil
         if relay == nil {
-            relay = try? RelayPath(
-                mac: mac, keys: keys, build: RelayBuild(build) ?? RelayBuild("1")!, connector: routes.relayConnector, options: routes.relayOptions,
-                changed: { [weak self] status in Task { @MainActor in self?.relayChanged(status) } })
+            relay = relayPath(changed: { [weak self] status in Task { @MainActor in self?.relayChanged(status) } })
             relay?.start()
         }
         connection = lastSeen.map { .outOfReach(lastSeen: $0) } ?? .connecting
@@ -124,25 +128,45 @@ final class RemoteConnection {
         if !unpaired { connection = .outOfReach(lastSeen: lastSeen) }
     }
 
-    /// "Unpair this iPhone" from the phone's side, and the first step of pairing again (3.3, 3.6): the relay is told
-    /// `leave`, signed with the device key, if it is connected; the session ends and the keys and the record are
-    /// deleted at once, without waiting for the relay's answer (`leave` has a deadline of its own and may end `lost`).
-    /// The relay's client is handed to the leave, which stops it once answered or not. `devices.forgetSelf`, which
-    /// revokes the phone on the Mac, is a request of the engine's the app sends through its client before this.
-    func unpairHere() async {
-        if let relay, relay.status.ready {
-            // The leave keeps the client; `stop` below must not close its socket under it.
-            self.relay = nil
-            let client = relay.client
-            // The notice the Mac believes names its identity key, which the relay never sees (#813).
-            let identityKey = mac.identityKey
-            Task {
-                try? await client.leave(mac: identityKey)
-                await client.stop()
-            }
-        }
+    /// "Unpair this iPhone" from the phone's side, and the first step of pairing again (3.3, 3.6): the session ends, the
+    /// relay is told `leave`, signed with the device key, and only then are the keys and the record deleted. The leave
+    /// goes whether the Mac is reachable or not: on the session's relay connection if it has one that the relay has not
+    /// stopped, else on one opened for the leave alone (the phone offline until now, or the session never reached the
+    /// relay), waiting up to `Routes.leaveWithin` for it to be ready and for the relay's answer. Answers whether the relay
+    /// answered the leave: false means the relay may still keep this phone's slot, push token and mailbox, and the Mac
+    /// hears nothing from it, which the caller says (#1087). `devices.forgetSelf`, which revokes the phone on the Mac, is
+    /// a request of the engine's the app sends through its client before this. Once the Mac's signed revocation has
+    /// unpaired the phone, the Mac was told and removes the phone at the relay itself: true, with nothing opened and
+    /// nothing signed, the keys being gone already.
+    @discardableResult
+    func unpairHere() async -> Bool {
+        guard !unpaired else { return true }
+        unpairing = true
+        // The session's relay client, if the relay has not stopped it: `stop` below must not close its socket under the
+        // leave. One the relay stopped takes no leave, and a new one is opened in its place.
+        let held = relay
+        relay = nil
         stop()
+        let path: RelayPath?
+        if let held, held.status.stopped == nil {
+            path = held
+        } else {
+            held?.stop()
+            path = relayPath(changed: { _ in })
+            path?.start()
+        }
+        // The notice the Mac believes names its identity key, which the relay never sees (#813).
+        let told = await path?.leave(mac: mac.identityKey, within: routes.leaveWithin) ?? false
+        if !told { log.notice("unpairing: the relay did not answer the leave") }
         await unpair()
+        return told
+    }
+
+    /// The phone's own connection to the relay, as this device, not started.
+    private func relayPath(changed: @escaping @Sendable (RelayPath.Status) -> Void) -> RelayPath? {
+        try? RelayPath(
+            mac: mac, keys: keys, build: RelayBuild(build) ?? RelayBuild("1")!, connector: routes.relayConnector, options: routes.relayOptions,
+            changed: changed)
     }
 
     /// The person's word after a problem: try again now.
@@ -346,6 +370,16 @@ final class RemoteConnection {
             }
         }
         defer { acks.cancel() }
+        // The channel's life, from when it was attached (5.2): at its end the channel is closed with `bye`, which the Mac
+        // takes for a channel that dropped, keeping the session; the loop below then ends, and the next attempt resumes
+        // the session on a new channel. A session moved to a channel of its own starts that channel's life afresh.
+        let life = channelLife
+        let ageing = Task { [weak self] in
+            guard (try? await Task.sleep(for: life)) != nil, let self, self.channel === channel else { return }
+            self.log.notice("the channel reached its life's end; the session resumes on a new one")
+            channel.close()
+        }
+        defer { ageing.cancel() }
         // Over the relay, the Mac's addresses are tried in the background: a channel that proves there resumes the
         // session, and it moves (5.8). Cancelled with this channel, so that a move on the direct path tries none.
         let mover = channel.path == .relay ? Task { [weak self] in await self?.moveOff(channel) } : nil

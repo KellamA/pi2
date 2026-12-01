@@ -80,6 +80,48 @@
 /iphone/ShareExtension/ShareExtension.entitlements @KellamA
 /scripts/iphone-release @KellamA
 /scripts/test-iphone-release @KellamA
+# The iPhone app's signing configuration (#1090): the project decides, configuration by configuration, which
+# entitlements file signs each target, the App Attest environment and whether a build is compiled with DEBUG, and its
+# scheme decides what is archived; the whole folder, so that a scheme's build script is the owner's too. The app's
+# Info.plist holds the Keychain group a locked phone opens pushes with, and its URL schemes and background modes.
+/iphone/pi2.xcodeproj/ @KellamA
+/iphone/Info.plist @KellamA
+
+# What decides who the person is on the phone, or holds or moves its keys (#1090, from #712's security reads): where
+# every key is made and kept and Face ID gates it, what the phone checks of the scanned code and the Mac at pairing,
+# which Mac keys each path pins, opening sealed pushes and answering from a notification, the extension that opens
+# them while the phone is locked, and the Keychain and App Groups each key lives in. With the tests that hold them: a
+# weakened test would let a weakened implementation through.
+/iphone/Sources/Keys/ @KellamA
+/iphone/Sources/Pairing/ @KellamA
+/iphone/Sources/Connection/ @KellamA
+/iphone/Sources/Push/ @KellamA
+/iphone/Sources/Notifications/ @KellamA
+/iphone/NotificationService/ @KellamA
+/iphone/Common/KeychainGroup.swift @KellamA
+/iphone/Common/AppGroup.swift @KellamA
+/iphone/Tests/KeysTests.swift @KellamA
+/iphone/Tests/KeysAdapterTests.swift @KellamA
+/iphone/Tests/KeychainGroupTests.swift @KellamA
+/iphone/Tests/PairingTests.swift @KellamA
+/iphone/Tests/ConnectionTests.swift @KellamA
+/iphone/Tests/PushTests.swift @KellamA
+/iphone/Tests/NotificationsTests.swift @KellamA
+/iphone/Tests/TestMac.swift @KellamA
+/iphone/Tests/RemoteStandIns.swift @KellamA
+
+# What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
+# and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.
+/app/Sources/PeerKit/ @KellamA
+/app/Sources/pi2-peer/ @KellamA
+/app/Sources/pi2-peer-check/ @KellamA
+# The Mac's page where the person pairs a phone, accepts a new Face ID key and revokes one: the app's connection is
+# trusted to send those only on the person's click.
+/app/Sources/pi2/DevicesSettings.swift @KellamA
+# How a release is built and signed: they build and sign pi² Remote and pi2-peer, write the BUILD file that turns the
+# engine's test switches off, and run with the signing, notary and update keys.
+/app/build.sh @KellamA
+/app/release.sh @KellamA
 /engine/src/devices.ts @KellamA
 /engine/src/remote.ts @KellamA
 /engine/src/pushes.ts @KellamA
@@ -101,3 +143,10 @@
 # The values of the secrets the engine knows, which every line a phone is sent and every push is masked of (#894): a
 # value taken out of the set, or a search that misses one, would reach the phone's card and its Lock Screen.
 /engine/src/secrets.ts @KellamA
+# Whether an engine honours the switches only tests set (App Attest's stand-in, an unattested pairing, a stand-in for pi²
+# Remote), with the test that holds a release engine to ignoring them (#720).
+/engine/src/testswitches.ts @KellamA
+/engine/test/testswitches.ts @KellamA
+# What a phone may see of a presented page (#946): the device's refusals, with the test that holds them.
+/engine/src/presented.ts @KellamA
+/engine/test/presented.ts @KellamA

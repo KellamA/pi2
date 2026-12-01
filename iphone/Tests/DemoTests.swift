@@ -486,6 +486,27 @@ struct DemoTests {
         #expect(DemoNotifications.route(kind: "approval", projectID: "p-1", conversationID: 3) == .needs(project: "p-1"))
         #expect(DemoNotifications.route(kind: "notice", projectID: "p-1", conversationID: 9) == .conversation(9))
     }
+
+    /// The demo's notifications are recorded as the service extension records a notice (#1084), so that their buttons
+    /// answer through the same check as a real push's, and a push that skipped the extension answers nothing in the
+    /// demo either.
+    @Test func theDemosNotificationsAreRecordedAsTheExtensionsAre() async throws {
+        let (session, _) = try await demo()
+        let records = PushNoticeMemory()
+        let requests = DemoNotifications.requests(needs: session.engine.needs, projects: session.engine.projects, records: records)
+        #expect(records.count == requests.count)
+        for request in requests {
+            let response = PushResponse(action: UNNotificationDefaultActionIdentifier, userInfo: request.content.userInfo, reply: nil)
+            let record = try #require(PushNoticeCheck.record(for: response, in: records, now: Date()), "\(request.identifier)")
+            #expect(record.need == response.need && record.kind == response.kind?.rawValue)
+            #expect(record.whole == !request.content.categoryIdentifier.hasSuffix(".cut"))
+        }
+        // The same notification's keys with no token of the demo's: no record.
+        let approval = try #require(requests.first { $0.content.userInfo["kind"] as? String == "approval" })
+        var forged = approval.content.userInfo
+        forged[PushUserInfo.notice] = nil
+        #expect(PushNoticeCheck.record(for: PushResponse(action: "allowOnce", userInfo: forged, reply: nil), in: records, now: Date()) == nil)
+    }
 }
 
 // MARK: - The screens' requests, answered (#684, second part)
