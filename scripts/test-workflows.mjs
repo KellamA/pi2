@@ -6,11 +6,39 @@
 // and no dependency is added for it (#1118). So the reader follows the shape these files are written in, and refuses a
 // workflow it cannot follow, naming the line, rather than read less of it than GitHub would.
 //
-// The rule: this test is never weaker than it was. main's test before #1118 is kept whole below as the floor (FLOOR),
-// its regular expressions over a job's whole text and over the whole text of every script it finds included, changed
-// only so that a comment at column 0 no longer ends a job. It runs on the real files and on every planted fault beside
-// the structured reading, and a change that either refuses fails. Each planted fault below must be caught for the fault
-// it names, not by an unrelated refusal. Never weaken the floor to make the two agree.
+// So every workflow is written in the shapes the reader reads, and each refusal names the line and ends with the shape
+// to write instead (#1136; docs/development.md, CI).
+//
+// The rule: this test is never weaker than it was. main's test before #1118 is kept below as the floor (FLOOR): every
+// check it made of the files, its regular expressions over a job's whole text and over the whole text of every script
+// it finds included, changed only so that a comment at column 0 no longer ends a job. Left out are its four unit tests
+// on fixed strings (of readPermissions, jobs, namesSecrets and withScripts), which hold no file to anything; the same
+// functions here have unit tests of their own that ask more, so nothing is lost. The floor runs on the real files and on
+// every planted fault beside the structured reading, and a change that either refuses fails. Each planted fault below
+// must be caught for the fault it names, not by an unrelated refusal. Never weaken the floor to make the two agree.
+//
+// What the jobs that hold a key (any job given a secret or an environment, in any workflow) are held to, beyond
+// release.yml's own checks: only the actions on KEY_HOLDER_ACTIONS, by name and commit; nothing in the job, its
+// workflow or a script it runs that sets or writes GITHUB_ENV, GITHUB_PATH, BASH_ENV, ENV or NODE_OPTIONS (LOADS_CODE
+// says how each is matched); and every script they run followed, as `follow` does, or the test fails.
+//
+// Still not caught, by this reading or the floor:
+// - A module that works out a program's name or its arguments as it runs (`execFileSync(tool, args)` with `tool` built
+//   from strings), or a program at an absolute path given to child_process: neither reading sees the name. A module's
+//   text is searched for package tools and for the names above, and refused if it loads a module by a name it does not
+//   spell; check-release-build.mts starts its programs this way, after the keys are gone.
+// - A program the job made, run from one of the system's folders (SYSTEM_FOLDERS), which a job with sudo could write;
+//   or reached by `find -exec`, an alias or another program this reader does not know and the floor's search of the
+//   text does not find.
+// - A name of LOADS_CODE put together as the script runs (`process.env["BASH_" + "ENV"]`, `${!name}`), other
+//   variables that make a program load code (DYLD_INSERT_LIBRARIES, LD_PRELOAD, ZDOTDIR, PERL5OPT, PYTHONSTARTUP), and a
+//   file a shell reads by itself (~/.zshenv, ~/.bashrc) written by an earlier step.
+// - A `cd` before a relative path: a script's paths are read from the folder its step runs in, not from where an
+//   earlier `cd` of the same script left it. The script's own folder from `$0` after a `cd` is refused.
+// - Shell this reader does not know and reads as something else, though it refuses what it can tell it cannot read (a
+//   `case` inside `$( … )`, a `(` right after a word: zsh's glob qualifiers, extended globs, `=( … )`): zsh's other
+//   expansions, an alias, a command that runs only on some branch of an `if`.
+// - GitHub's own handling of the shapes refused here is inferred from YAML and the runner's parser, not tried.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
@@ -96,6 +124,9 @@ function structuralLines(text) {
 // hold no key.
 const FLAT_FLOW = /^\[\s*(?:(?:[\w.*/-]+|"[^"\\]*"|'[^']*')\s*(?:,\s*(?:[\w.*/-]+|"[^"\\]*"|'[^']*')\s*)*)?\]$/;
 
+/** The shape to write a long value in, which every refusal of one names. */
+const BLOCK = 'a block: `key: >-` (or `|` for a script), with its text on the lines below, indented deeper than the key';
+
 /** Why a line outside a block scalar's text is not one of the shapes this reader knows, or null when it is: a plain key
  * (`key:` or `- key:`, one space after the dash) with no value, a block (`|`, `>`), `{}`, a flat flow sequence, a quoted
  * value closed on its line, or a plain value; or a plain list item. Refused: a quoted or explicit key, a space before a
@@ -105,16 +136,21 @@ function shapeFault(line) {
 	const text = bare(line);
 	const key = /^ *(?:- )?[A-Za-z_][\w.-]*:(?: +(.*))?$/.exec(text);
 	const item = key ? null : /^ *- ([^\s-].*)$/.exec(text);
-	if (!key && !item) return 'a line this reader does not follow: a key quoted, explicit or with a space before its colon, a list item spaced another way, or a value carried on from the line above';
+	if (!key && !item) {
+		return 'a line this reader does not follow: a key quoted, explicit or with a space before its colon, a list item spaced another way, or a value carried on from the line above; '
+			+ `write \`key: value\` with a plain key and one space after its colon, a list item as \`- value\`, and a value too long for one line (an \`if:\` among them) as ${BLOCK}`;
+	}
 	const value = (key ? key[1] : item[1]) ?? '';
-	if (item && /^[?:]|: |:$/.test(value)) return 'a list item this reader does not follow: a key quoted, explicit or with a space before its colon';
+	// A flow mapping first: `- { os: x }` is one, not a key quoted or spaced another way (#1136).
+	if (item && value.startsWith('{')) return `a list item written as a flow mapping (- { … }), which this reader does not follow; write it as \`- key: value\` with its other keys on the lines below, lined up with the first`;
+	if (item && /^[?:]|: |:$/.test(value)) return 'a list item this reader does not follow: a key quoted, explicit or with a space before its colon; write it as `- key: value`, with a plain key and one space after its colon, and its other keys on the lines below, lined up with the first';
 	if (value === '' || value === '{}' || /^[|>][-+0-9]*$/.test(value)) return null;
-	if (value.startsWith('[')) return FLAT_FLOW.test(value) ? null : 'a flow sequence this reader does not follow: nested, holding a mapping, or over several lines';
-	if (value.startsWith('{')) return 'a flow mapping, which this reader does not follow';
-	if (/^[&*!?%@`|>]/.test(value)) return 'an anchor, an alias, a tag or an indicator this reader does not follow';
-	if (value.startsWith('"')) return /^"(?:[^"\\]|\\.)*"$/.test(value) ? null : 'a quoted value over several lines or with more after it';
-	if (value.startsWith("'")) return /^'(?:[^']|'')*'$/.test(value) ? null : 'a quoted value over several lines or with more after it';
-	if (/: |:$/.test(value)) return 'a plain value holding ": ", which YAML does not take';
+	if (value.startsWith('[')) return FLAT_FLOW.test(value) ? null : 'a flow sequence this reader does not follow: nested, holding a mapping, or over several lines; write the list as a block, one `- item` per line below its key';
+	if (value.startsWith('{')) return 'a flow mapping ({ … }), which this reader does not follow; write it as a block, one `key: value` per line below its key, indented two spaces deeper (`with:`, then `  node-version: 26` below it)';
+	if (/^[&*!?%@`|>]/.test(value)) return 'an anchor, an alias, a tag or an indicator this reader does not follow; write the value out in full where it is used, and quote a value that starts with one of & * ! ? % @ ` | >';
+	if (value.startsWith('"')) return /^"(?:[^"\\]|\\.)*"$/.test(value) ? null : `a quoted value over several lines or with more after it; close the quote on the same line, or write the value as ${BLOCK}`;
+	if (value.startsWith("'")) return /^'(?:[^']|'')*'$/.test(value) ? null : `a quoted value over several lines or with more after it; close the quote on the same line, or write the value as ${BLOCK}`;
+	if (/: |:$/.test(value)) return `a plain value holding ": ", which YAML does not take; quote the value, or write it as ${BLOCK}`;
 	return null;
 }
 
@@ -135,33 +171,34 @@ const anchors = text =>
 function readJobs(text) {
 	const lines = text.split('\n');
 	const faults = [];
-	const fault = (number, why) => faults.push(`line ${number}: ${why}: ${lines[number - 1].trim()}`);
+	// The line, then why it is refused, ending with the shape to write instead (#1136).
+	const fault = (number, why) => faults.push(`line ${number}: ${lines[number - 1].trim()}: ${why}`);
 	// YAML also breaks lines at a lone CR, U+0085, U+2028 and U+2029, where this reader would see none (#1118).
 	lines.forEach((line, i) => {
-		if (/[\r\u0085\u2028\u2029]/.test(line)) fault(i + 1, 'a line break other than LF (CR, U+0085, U+2028 or U+2029), which this reader does not follow');
+		if (/[\r\u0085\u2028\u2029]/.test(line)) fault(i + 1, 'a line break other than LF (CR, U+0085, U+2028 or U+2029), which this reader does not follow; save the file with LF line ends only');
 	});
 	const structural = structuralLines(text).filter(({ line }) => line.trim() !== '');
 	for (const { line, number } of structural) {
-		if (/^\s*/.exec(line)[0].includes('\t')) fault(number, 'indented with a tab, which YAML does not take and this reader cannot measure');
+		if (/^\s*/.exec(line)[0].includes('\t')) fault(number, 'indented with a tab, which YAML does not take and this reader cannot measure; indent with spaces');
 		else if (!line.trimStart().startsWith('#')) {
 			const why = shapeFault(line);
 			if (why) fault(number, why);
 		}
 	}
-	for (const anchor of anchors(text)) faults.push(`line ${anchor}: a YAML anchor or alias`);
+	for (const anchor of anchors(text)) faults.push(`line ${anchor}: a YAML anchor or alias; write the value out in full where it is used`);
 	// The top level: plain keys, each once. Not a second document, a directive, a quoted or explicit key.
 	const top = structural.filter(({ line }) => /^\S/.test(line) && !line.startsWith('#'));
 	const keys = new Set();
 	for (const { line, number } of top) {
 		const key = /^([\w-]+):(?:\s|$)/.exec(line)?.[1];
-		if (!key) fault(number, 'a line at the top level this reader does not follow (a second document, a directive, a quoted or explicit key)');
-		else if (keys.has(key)) fault(number, `${key} given twice`);
+		if (!key) fault(number, 'a line at the top level this reader does not follow (a second document, a directive, a quoted or explicit key); write each top-level key once, plain, at column 0, as `key:`, all in one document');
+		else if (keys.has(key)) fault(number, `${key} given twice; give each top-level key once, with all it holds below it`);
 		else keys.add(key);
 	}
 	const found = new Map();
 	const start = top.find(({ line }) => /^jobs:/.test(line));
 	if (!start) return { faults: [...faults, 'no jobs: at the top level: add `jobs:` at column 0, with each job below it'], found, outside: text, around: text };
-	if (!/^jobs:\s*(#.*)?$/.test(start.line)) fault(start.number, 'jobs written on one line');
+	if (!/^jobs:\s*(#.*)?$/.test(start.line)) fault(start.number, 'jobs written on one line; write `jobs:` alone on its line, with each job below it as `  name:`');
 	const end = top.find(({ number }) => number > start.number)?.number ?? lines.length + 1;
 	// Every line not in the jobs, top-level keys after them included.
 	const outside = lines.filter((_, i) => i + 1 < start.number || i + 1 >= end).join('\n');
@@ -178,38 +215,38 @@ function readJobs(text) {
 			const name = /^ {2}([\w-]+):\s*(#.*)?$/.exec(line)?.[1];
 			key = null;
 			if (!name) {
-				fault(number, 'a job written in a form this reader does not follow (on one line, quoted, explicit)');
+				fault(number, 'a job written in a form this reader does not follow (on one line, quoted, explicit); write it as `  name:`, two spaces in, a plain name with nothing after its colon, and its keys on the lines below, four spaces in');
 				current = null;
 				continue;
 			}
-			if (found.has(name)) fault(number, `the job ${name} given twice`);
+			if (found.has(name)) fault(number, `the job ${name} given twice; give each job a name of its own`);
 			found.set(name, (current = { first: number + 1, keys: new Set() }));
 			continue;
 		}
 		const first = firstStep;
 		firstStep = false;
-		if (!current) fault(number, 'a line of jobs that belongs to no job this reader can name');
-		else if (indent < 4) fault(number, "indented less than a job's keys");
+		if (!current) fault(number, 'a line of jobs that belongs to no job this reader can name; put it under a job, `  name:`, four spaces in');
+		else if (indent < 4) fault(number, "indented less than a job's keys; indent a job's keys four spaces");
 		else if (indent === 4) {
 			key = /^ {4}([a-z][\w-]*):(?:\s|$)/.exec(line)?.[1] ?? null;
-			if (!key) fault(number, "a job's key written in a form this reader does not follow (quoted, explicit, a list item)");
-			else if (!JOB_KEYS.has(key)) fault(number, `${key}, which is no key of a job`);
-			else if (current.keys.has(key)) fault(number, `${key} given twice in one job`);
+			if (!key) fault(number, "a job's key written in a form this reader does not follow (quoted, explicit, a list item); write it as `    key:`, four spaces in, a plain key, not a list item");
+			else if (!JOB_KEYS.has(key)) fault(number, `${key}, which is no key of a job; use one of the keys GitHub takes on a job: ${[...JOB_KEYS].join(', ')}`);
+			else if (current.keys.has(key)) fault(number, `${key} given twice in one job; give each key of a job once, with all it holds below it`);
 			else current.keys.add(key);
 			if (key === 'uses' && !REUSABLE_WORKFLOWS.includes(value(line.replace(/^ {4}uses:/, '')))) {
-				fault(number, 'a job that runs a reusable workflow, which this reader does not follow');
+				fault(number, 'a job that runs a reusable workflow, which this reader does not follow; write its steps in this workflow, or add the called workflow to REUSABLE_WORKFLOWS together with a reading of it');
 			}
 			firstStep = key === 'steps';
-		} else if (!key) fault(number, "deeper than a job's keys, which are four spaces in, with no key of the job above it");
+		} else if (!key) fault(number, "deeper than a job's keys, which are four spaces in, with no key of the job above it; put it below the key it belongs to, `    key:`");
 		else if (key === 'steps' && indent <= 8) {
 			// A step is `      - key:`, its other keys `        key:`, each a key a step has, each once.
 			const item = /^ {6}- ([a-z][\w-]*):(?: |$)/.exec(line);
 			const own = /^ {8}([a-z][\w-]*):(?: |$)/.exec(line);
 			if (item) stepKeys = new Set();
 			const name = (item ?? own)?.[1];
-			if (!name || (first && !item) || !stepKeys) fault(number, 'a step this reader does not follow: not `      - key:` with its other keys at eight spaces');
-			else if (!STEP_KEYS.has(name)) fault(number, `${name}, which is no key of a step`);
-			else if (stepKeys.has(name)) fault(number, `${name} given twice in one step`);
+			if (!name || (first && !item) || !stepKeys) fault(number, 'a step this reader does not follow: not `      - key:` with its other keys at eight spaces; write a step as `      - name: …` (six spaces, a dash, one space, a plain key) with its other keys on the lines below, eight spaces in, each `key: value`');
+			else if (!STEP_KEYS.has(name)) fault(number, `${name}, which is no key of a step; use one of the keys GitHub takes on a step: ${[...STEP_KEYS].join(', ')}`);
+			else if (stepKeys.has(name)) fault(number, `${name} given twice in one step; give each key of a step once`);
 			else stepKeys.add(name);
 		}
 	}
@@ -1279,11 +1316,13 @@ function loadedBesideSteps(workflow, text, readScript) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The floor: main's test as it was before #1118 (origin/main at 26950dc7), kept whole so that this test is never weaker
-// than it. Its regular expressions over a job's whole text and over the whole text of the scripts it finds still run, on
-// the real files and on every planted fault, beside the structured reading above: a change either refuses fails. The
-// only changes: a comment at column 0 no longer ends a job (#1118), and release.yml and the scripts are read from the
-// context, so that planted faults reach it. Never weaken it to make it agree with the reading above.
+// The floor: main's test as it was before #1118 (origin/main at 26950dc7), every check it made of the files kept, so
+// that this test is never weaker than it. Its regular expressions over a job's whole text and over the whole text of the
+// scripts it finds still run, on the real files and on every planted fault, beside the structured reading above: a
+// change either refuses fails. The only changes: a comment at column 0 no longer ends a job (#1118), and release.yml and
+// the scripts are read from the context, so that planted faults reach it. Left out: its four unit tests on fixed strings
+// (readPermissions, jobs, namesSecrets, withScripts), which read no file, and whose cases the unit tests above of the
+// same functions here hold too. Never weaken it to make it agree with the reading above.
 
 const FLOOR = (() => {
 	let releaseText;
@@ -1743,7 +1782,7 @@ test('a job runs to the next job\'s key, whatever the indentation of the comment
 
 test('a workflow whose shape the reader cannot follow is refused, naming the line', () => {
 	const base = ['on: push', 'jobs:', '  a:', '    runs-on: x', '    steps:', '      - run: true'];
-	for (const [what, lines, line] of [
+	const shapes = [
 		['a tab', [...base, '\t    environment: release'], 7],
 		['a tab after spaces', [...base.slice(0, 4), '  \t  environment: release', ...base.slice(4)], 5],
 		['a second document', [...base, '---', 'jobs:'], 7],
@@ -1785,10 +1824,23 @@ test('a workflow whose shape the reader cannot follow is refused, naming the lin
 		['U+2028', ['on: push', 'jobs:', '  a:', '    runs-on: x\u2028    environment: release', '    steps:', '      - run: true'], 4],
 		['U+0085', ['on: push', 'jobs:', '  a:', '    runs-on: x\u0085    environment: release', '    steps:', '      - run: true'], 4],
 		['a reusable workflow', [...base, '  b:', '    uses: ./.github/workflows/x.yml'], 8],
-	]) {
+		// #1136: ordinary YAML the reader refuses, each with the shape to write instead.
+		['with: as a flow mapping', [...base, '        with: { node-version: 26 }'], 7, /a flow mapping .*; write it as a block, one `key: value` per line/],
+		['concurrency as a flow mapping', ['on: push', 'concurrency: { group: x }', ...base.slice(1)], 2, /a flow mapping .*; write it as a block/],
+		['a matrix item as a flow mapping', [...base.slice(0, 4), '    strategy:', '      matrix:', '        include:', '          - { os: macos-26 }', ...base.slice(4)], 8, /a list item written as a flow mapping \(- \{ … \}\), which this reader does not follow; write it as `- key: value`/],
+		['an if: carried onto a second line', [...base.slice(0, 4), "    if: github.ref == 'refs/heads/main' &&", '      github.actor == github.repository_owner', ...base.slice(4)], 6, /a value carried on from the line above; .*as a block: `key: >-`/],
+	];
+	for (const [what, lines, line, why] of shapes) {
 		assert.throws(() => jobs(lines.join('\n')), new RegExp(`line ${line}:`), what);
+		if (why) assert.match(readJobs(lines.join('\n')).faults.find(fault => fault.startsWith(`line ${line}:`)), why, what);
 	}
+	// And what to write instead is read (#1136).
+	assert.doesNotThrow(() => jobs([...base.slice(0, 4), '    if: >-', "      github.ref == 'refs/heads/main' &&", '      github.actor == github.repository_owner', '    strategy:', '      matrix:', '        include:', '          - os: macos-26', '            xcode: x', ...base.slice(4), '        with:', '          node-version: 26'].join('\n')));
 	assert.throws(() => jobs('on: push\n'), /no jobs/);
+	// Each refusal ends with the shape to write instead (#1136).
+	for (const [, lines] of shapes) {
+		for (const fault of readJobs(lines.join('\n')).faults) assert.match(fault, /; (?:write|give|use|put|indent|save|add|quote|close) [^;]+$/, fault);
+	}
 	// What is not structure: a comment, however it ends, and a `#` inside a quoted value or not after a space.
 	const commented = jobs([
 		...base.slice(0, 4), '# note: |', '    name: "a # b: |"', '    environment: release # why: |', '    timeout-minutes: 5#x', ...base.slice(4),
