@@ -63,6 +63,9 @@ enum PushRefusal: Error, Equatable, Sendable {
     case tooNew
     /// The same push was opened before: handed back by the relay or anyone else, it is not shown again as the Mac wrote it.
     case replayed
+    /// It opened, but the pairing whose keys opened it ended before it was shown (#1128): the keys were gone, or another
+    /// pairing's, when read again. The ended pairing's words are not shown.
+    case pairingEnded
 
     var words: String {
         switch self {
@@ -76,6 +79,7 @@ enum PushRefusal: Error, Equatable, Sendable {
         case .tooOld: "more than a day old"
         case .tooNew: "dated more than an hour ahead"
         case .replayed: "opened before"
+        case .pairingEnded: "the pairing ended as it opened"
         }
     }
 }

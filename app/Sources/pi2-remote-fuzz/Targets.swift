@@ -3,7 +3,7 @@ import Foundation
 @_spi(Vectors) import RemoteKit
 
 /// Every parser in RemoteKit that reads bytes from the network (iphone.md 5.2: framing, handshake, frames, items, the
-/// pairing payload), each with what must hold of what it takes.
+/// pairing payload), each with what must hold of what it takes; and pi² Remote's own (RemoteTargets.swift, #1089).
 enum Targets {
 	static func all(seed: UInt64) throws -> [Target] {
 		var rng = SplitMix64(state: seed)
@@ -30,7 +30,7 @@ enum Targets {
 			macItem(world),
 			relayMessages(world),
 			relayLeave(world),
-		]
+		] + remote(world)
 	}
 
 	/// The keys and ids every target shares, made from the seed, so that the same seed makes the same handshakes.

@@ -10,6 +10,7 @@ import Foundation
 package final class Log: @unchecked Sendable {
 	private let lock = NSLock()
 	private var file: URL?
+	private var discarding = false
 	private static let limit = 1_000_000
 
 	package static let shared = Log()
@@ -17,6 +18,12 @@ package final class Log: @unchecked Sendable {
 	/// From now on, lines go to `remote.log` in `folder`.
 	package func open(folder: URL) {
 		lock.withLock { file = folder.appendingPathComponent("remote.log") }
+	}
+
+	/// From now on, lines go nowhere: for pi2-remote-fuzz, whose inputs make pi² Remote say the same thing thousands of
+	/// times a second (#1089). pi² Remote itself never calls it.
+	package func discard() {
+		lock.withLock { discarding = true }
 	}
 
 	/// `text` as one line: line breaks, control characters and the direction-changing ones replaced by a space, and cut
@@ -38,6 +45,7 @@ package final class Log: @unchecked Sendable {
 		let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .gmt, formatOptions: [.withInternetDateTime, .withFractionalSeconds])
 		let line = "\(stamp) \(text)\n"
 		lock.withLock {
+			guard !discarding else { return }
 			guard let file else {
 				FileHandle.standardError.write(Data("pi² Remote: \(text)\n".utf8))
 				return

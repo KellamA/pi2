@@ -22,6 +22,12 @@
 # TestFlight shows the build once Apple has processed it; the owner then gives it to the internal group
 # (docs/releasing.md, "The iPhone app and TestFlight").
 #
+# Before anything is signed it reads, with `xcodebuild -showBuildSettings`, the settings Xcode resolves for the very
+# archive it is about to make (the pi2 scheme, the Release configuration, a phone, the same version, build and team),
+# and refuses unless each of the four targets is signed for its own App ID, with its own entitlements file and its own
+# Info.plist, by the team's automatic signing and nothing else, as a Release build (#1090). The Debug configuration
+# says nothing of what is uploaded, so it is not what is checked.
+#
 # --dry-run checks everything that can be checked without signing or uploading, says what it would run, and stops
 # there: nothing is archived, signed or uploaded. Run it first, every time.
 #
@@ -91,16 +97,21 @@ project="$root/iphone/pi2.xcodeproj"
 plist="$root/iphone/Info.plist"
 release="$root/iphone/build/release"
 
-# The app and its three extensions, with the file that gives each its capabilities. The App IDs must be these in Apple's
-# developer site: a build signed for another one would make a record nobody meant to make (docs/releasing.md, "The
-# iPhone app and TestFlight"). This list and that section's table are where they are written down, and the build fails
-# rather than sign for a fourth.
-BUNDLES=(
-	"dev.pi2.ios|pi2.entitlements"
-	"dev.pi2.ios.notifications|NotificationService/NotificationService.entitlements"
-	"dev.pi2.ios.widgets|Widgets/Widgets.entitlements"
-	"dev.pi2.ios.share|ShareExtension/ShareExtension.entitlements"
+# The app and its three extensions: each target's name, its product type, the App ID it is signed for, the file that
+# gives it its capabilities, and its Info.plist, as the Release configuration must have them. The App IDs must be these
+# in Apple's developer site: a build signed for another one would make a record nobody meant to make (docs/releasing.md,
+# "The iPhone app and TestFlight"). This list and that section's table are where they are written down, and the build
+# fails rather than sign for a fifth.
+TARGETS=(
+	"pi2|com.apple.product-type.application|dev.pi2.ios|pi2.entitlements|Info.plist"
+	"NotificationService|com.apple.product-type.app-extension|dev.pi2.ios.notifications|NotificationService/NotificationService.entitlements|NotificationService/Info.plist"
+	"Widgets|com.apple.product-type.app-extension|dev.pi2.ios.widgets|Widgets/Widgets.entitlements|Widgets/Info.plist"
+	"ShareExtension|com.apple.product-type.app-extension|dev.pi2.ios.share|ShareExtension/ShareExtension.entitlements|ShareExtension/Info.plist"
 )
+# The one other target the project may have, which the archive does not build: the unit tests, a test bundle.
+UNSIGNED=("pi2Tests|com.apple.product-type.bundle.unit-test")
+# The signing identity automatic signing gives an archive, as Xcode names it (and as older Xcodes did).
+IDENTITIES='["Apple Development", "iPhone Developer"]'
 
 say() { echo "iphone-release: $1"; }
 
@@ -110,24 +121,37 @@ say() { echo "iphone-release: $1"; }
 for tool in xcodebuild xcrun plutil; do
 	command -v "$tool" >/dev/null || die "$tool is not on the PATH: install Xcode and its command line tools."
 done
+command -v jq >/dev/null || die "jq is not on the PATH: macOS 15 and later have it as /usr/bin/jq, so put /usr/bin back on the PATH."
 
 [[ -f $project/project.pbxproj ]] || die "there is no iPhone project at $project"
 [[ -f $plist ]] || die "there is no $plist"
 
-for entry in "${BUNDLES[@]}"; do
-	id=${entry%%|*}
-	entitlements=${entry#*|}
+# Each entitlements file is there and readable. Which one each target is signed with is read from Xcode below.
+for entry in "${TARGETS[@]}"; do
+	IFS='|' read -r _ _ _ entitlements _ <<<"$entry"
 	file="$root/iphone/$entitlements"
 	[[ -f $file ]] || die "there is no entitlements file at $file"
 	plutil -lint "$file" >/dev/null || die "$file is not a well-formed property list"
-	grep -q "PRODUCT_BUNDLE_IDENTIFIER = $id;" "$project/project.pbxproj" ||
-		die "the project no longer builds $id, which is the one of the four the instructions name"
-	grep -q "CODE_SIGN_ENTITLEMENTS = $entitlements;" "$project/project.pbxproj" ||
-		die "the project does not sign $id with $entitlements, so its capabilities would be missing"
 done
 # So that TestFlight and App Store Connect do not ask the export-compliance question of every build (9.1, 9.5 item 6).
 plutil -extract ITSAppUsesNonExemptEncryption raw "$plist" >/dev/null 2>&1 ||
 	die "$plist has no ITSAppUsesNonExemptEncryption, so every build would be asked about encryption"
+# The answer has to be a boolean: a string such as YES or a number is not the yes or no the key asks for, so this script
+# refuses it rather than upload an answer nobody declared.
+declared=$(plutil -type ITSAppUsesNonExemptEncryption "$plist" 2>/dev/null || true)
+[[ $declared == bool ]] ||
+	die "$plist's ITSAppUsesNonExemptEncryption is $declared, not a boolean, and this script refuses an answer that is not true or false (docs/releasing.md, \"The iPhone app and TestFlight\")"
+# A build that declares non-exempt encryption must name the code App Store Connect gives once the app's encryption
+# documentation has been uploaded and reviewed, or App Store Connect refuses the upload after the archive is signed:
+# "Invalid Export Compliance Code. The export compliance key value [] in the app's Info.plist doesn't match the key value
+# of the app's export compliance documentation" (#1106). A code that is blank or not a string names nothing either, and
+# this script refuses it before anything is signed. The two ways out are a code, and the declaration that the encryption
+# is exempt (docs/releasing.md, "The iPhone app and TestFlight").
+if [[ $(plutil -extract ITSAppUsesNonExemptEncryption raw "$plist" 2>/dev/null) == true ]]; then
+	code=$(plutil -extract ITSEncryptionExportComplianceCode raw "$plist" 2>/dev/null || true)
+	[[ $(plutil -type ITSEncryptionExportComplianceCode "$plist" 2>/dev/null) == string && -n ${code//[[:space:]]/} ]] ||
+		die "$plist declares non-exempt encryption but names no ITSEncryptionExportComplianceCode, and App Store Connect refuses such an upload (Invalid Export Compliance Code). Upload the app's encryption documentation in App Store Connect (App Information › App Encryption Documentation) and set ITSEncryptionExportComplianceCode to the code it gives, or set ITSAppUsesNonExemptEncryption to false if the encryption is exempt (docs/releasing.md, \"The iPhone app and TestFlight\")."
+fi
 # The Keychain groups (3.2, #1086). The app's own group, which only the app is in, and the group it shares with the
 # notification service extension, for the record key and what the phone keeps of the Mac alone. The app's file lists
 # its own first, so that even an item written with no group would land there; the extension's lists only the shared
@@ -231,11 +255,140 @@ trap cleanup EXIT
 
 say "version $version ($build), team $team, App Store Connect key $key_id"
 
+temporary=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pi2-iphone-release.XXXXXX") ||
+	die "could not make a temporary folder for the build settings and the export options"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# What the archive would be signed with, as Xcode resolves it (#1090). A check of the project file's text would be
+# satisfied by the Debug configuration alone, and would miss a setting inherited from the project, a base configuration
+# file or a conditional setting; Xcode's own answer has all of them, for the configuration archived.
+#
+# Two reads: the scheme's, with the archive's own arguments, which lists what the archive builds of its own (the app);
+# and every target's, in the same configuration, for the extensions the app embeds, which the first leaves out. A
+# target this script does not know is refused: it could be embedded and signed with capabilities nobody reviewed.
+
+settings() {
+	local name=$1
+	shift
+	if ! xcodebuild -project "$project" "$@" -configuration Release \
+		MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$build" DEVELOPMENT_TEAM="$team" \
+		-showBuildSettings -json >"$temporary/$name.json" 2>"$temporary/$name.err" </dev/null; then
+		tail -n 5 "$temporary/$name.err" | sed 's/^/  /' >&2
+		die "Xcode could not say what the Release configuration signs with (above), so nothing is archived."
+	fi
+	jq -e 'type == "array"' "$temporary/$name.json" >/dev/null 2>&1 ||
+		die "Xcode's answer about the Release configuration is not the list of targets it gives, so nothing is archived."
+}
+say "reading the Release configuration's settings from Xcode…"
+settings scheme -scheme pi2 -destination generic/platform=iOS archive
+settings targets -alltargets -sdk iphoneos
+
+expected=$(printf '%s\n' "${TARGETS[@]}" | jq -R 'split("|") | {target: .[0], type: .[1], id: .[2], entitlements: .[3], plist: .[4]}' | jq -s .)
+unsigned=$(printf '%s\n' "${UNSIGNED[@]}" | jq -R 'split("|") | {target: .[0], type: .[1]}' | jq -s .)
+# One line for each thing that differs from what was reviewed.
+# shellcheck disable=SC2016 # jq's variables, not the shell's
+problems=$(jq -nr --slurpfile scheme "$temporary/scheme.json" --slurpfile all "$temporary/targets.json" \
+	--argjson expected "$expected" --argjson unsigned "$unsigned" --argjson identities "$IDENTITIES" \
+	--arg team "$team" '
+	($scheme[0]) as $scheme | ($all[0]) as $all
+	| ($expected | map({key: .target, value: .}) | from_entries) as $want
+	| ($unsigned | map({key: .target, value: .}) | from_entries) as $other
+	| def value($s; $k): ($s[$k] // "") | tostring;
+	  def differs($e; $s; $k; $v): if value($s; $k) == $v then empty
+		elif $v == "" then "\($e.target) (\($e.id)): \($k) is \"\(value($s; $k))\", where it must not be set"
+		else "\($e.target) (\($e.id)): \($k) is \(value($s; $k) | if . == "" then "not set" else "\"\(.)\"" end), not \"\($v)\"" end;
+	  def check($e; $s):
+		differs($e; $s; "CONFIGURATION"; "Release"),
+		differs($e; $s; "PRODUCT_TYPE"; $e.type),
+		differs($e; $s; "PRODUCT_BUNDLE_IDENTIFIER"; $e.id),
+		differs($e; $s; "CODE_SIGN_ENTITLEMENTS"; $e.entitlements),
+		differs($e; $s; "INFOPLIST_FILE"; $e.plist),
+		differs($e; $s; "CODE_SIGN_STYLE"; "Automatic"),
+		differs($e; $s; "DEVELOPMENT_TEAM"; $team),
+		differs($e; $s; "CODE_SIGNING_ALLOWED"; "YES"),
+		differs($e; $s; "PROVISIONING_PROFILE_SPECIFIER"; ""),
+		differs($e; $s; "PROVISIONING_PROFILE"; ""),
+		differs($e; $s; "OTHER_CODE_SIGN_FLAGS"; ""),
+		differs($e; $s; "PI2_APP_ATTEST_ENVIRONMENT"; "production"),
+		(if value($s; "CODE_SIGN_IDENTITY") as $i | $identities | index($i) then empty
+			else "\($e.target) (\($e.id)): CODE_SIGN_IDENTITY is \"\(value($s; "CODE_SIGN_IDENTITY"))\", not what automatic signing gives (\($identities | join(" or ")))" end),
+		# What changes what is signed without changing the path of the entitlements file (#1090; read in swift-build, the
+		# build system Xcode uses): CODE_SIGN_ENTITLEMENTS_CONTENTS is merged over the file, its keys winning
+		# (PlanningOperation.swift); CODE_SIGN_INJECT_BASE_ENTITLEMENTS NO leaves out the application identifier and
+		# team Xcode adds; ENTITLEMENTS_DESTINATION other than Signature puts them in a section of the program instead
+		# of the signature, as for a simulator; ENTITLEMENTS_DONT_REMOVE_GET_TASK_ALLOW keeps the entitlement a debugger needs
+		# in an archive (ProductPackaging.swift); CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION lets the build change the
+		# file after it was read; AppIdentifierPrefix and TeamIdentifierPrefix, which the entitlements and Info.plist
+		# name, come from the provisioning profile unless the project sets them; INFOPLIST_PREPROCESS runs the C
+		# preprocessor over Info.plist, whose Keychain groups the content checks above read as written.
+		# ENTITLEMENTS_REQUIRED only chooses a file of the SDK when CODE_SIGN_ENTITLEMENTS is empty
+		# (Provisioning.swift), which the check above already refuses, so it is left to Xcode.
+		differs($e; $s; "CODE_SIGN_ENTITLEMENTS_CONTENTS"; ""),
+		(if value($s; "CODE_SIGN_INJECT_BASE_ENTITLEMENTS") | . == "" or . == "YES" then empty
+			else "\($e.target) (\($e.id)): CODE_SIGN_INJECT_BASE_ENTITLEMENTS is \"\(value($s; "CODE_SIGN_INJECT_BASE_ENTITLEMENTS"))\", not YES" end),
+		(if value($s; "ENTITLEMENTS_DESTINATION") | . == "" or . == "Signature" then empty
+			else "\($e.target) (\($e.id)): ENTITLEMENTS_DESTINATION is \"\(value($s; "ENTITLEMENTS_DESTINATION"))\", not Signature" end),
+		(["ENTITLEMENTS_DONT_REMOVE_GET_TASK_ALLOW", "CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION", "INFOPLIST_PREPROCESS"][] as $k
+			| if value($s; $k) | . == "" or . == "NO" then empty
+			  else "\($e.target) (\($e.id)): \($k) is \"\(value($s; $k))\", not NO" end),
+		differs($e; $s; "AppIdentifierPrefix"; ""),
+		differs($e; $s; "TeamIdentifierPrefix"; ""),
+		(if (value($s; "SWIFT_ACTIVE_COMPILATION_CONDITIONS") | split(" ") | index("DEBUG"))
+				or (value($s; "OTHER_SWIFT_FLAGS") | test("-D *DEBUG([^A-Za-z0-9_]|$)"))
+			then "\($e.target) (\($e.id)): it is compiled with DEBUG, which only a development build may be" else empty end);
+	(if ($scheme | length) == 0 then "the pi2 scheme archives no target Xcode lists" else empty end),
+	($scheme[] | select(.target != "pi2") | "the pi2 scheme archives \(.target), which is not the app"),
+	($all | map(.target) | unique[] | select(($want[.] // $other[.]) == null)
+		| "the project has a target this script does not know, \(.): one the app embeds would be signed unreviewed"),
+	($all[] | select($other[.target] != null) | select(.buildSettings.PRODUCT_TYPE != $other[.target].type)
+		| "\(.target) is not a test bundle (\(.buildSettings.PRODUCT_TYPE // "no product type"))"),
+	($expected[] | select(.target as $t | $all | map(.target) | index($t) | not) | "the project has no target \(.target) (\(.id))"),
+	(($scheme + $all)[] | select($want[.target] != null) | check($want[.target]; .buildSettings))
+' | awk '!seen[$0]++') || die "could not read Xcode's answer about the Release configuration, so nothing is archived."
+# The folders and files, as the file system resolves them (Xcode writes /tmp for /private/tmp). Xcode reads the
+# entitlements file and Info.plist from the project's own folder, PROJECT_DIR (swift-build's Provisioning.swift), which
+# SRCROOT need not be: each of PROJECT_DIR, SRCROOT and SOURCE_ROOT must be this checkout's iphone/, and
+# PROJECT_FILE_PATH its pi2.xcodeproj (#1090). Then the entitlements file and the Info.plist Xcode would read must be
+# the very files the checks above read, with no link on the way: a link would put the signed file outside what they
+# and CODEOWNERS see.
+resolved() { # <path>: the path with every folder resolved; fails if there is none, or if the last name is a link
+	local folder
+	folder=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) || return 1
+	[[ ! -L $1 ]] || return 1
+	echo "$folder/$(basename -- "$1")"
+}
+add_problem() { problems+="${problems:+$'\n'}$1"; }
+while IFS=$'\t' read -r target project_dir project_file srcroot source_root entitlements info_plist want_entitlements want_plist; do
+	[[ -n $target ]] || continue
+	for pair in "PROJECT_DIR|$project_dir" "SRCROOT|$srcroot" "SOURCE_ROOT|$source_root"; do
+		name=${pair%%|*} folder=${pair#*|}
+		[[ -n $folder && $(cd -P -- "$folder" 2>/dev/null && pwd -P) == "$root/iphone" ]] ||
+			add_problem "$target: $name is \"$folder\", not this checkout's iphone folder"
+	done
+	[[ -n $project_file && $(resolved "$project_file") == "$root/iphone/pi2.xcodeproj" ]] ||
+		add_problem "$target: PROJECT_FILE_PATH is \"$project_file\", not this checkout's iphone/pi2.xcodeproj"
+	for pair in "CODE_SIGN_ENTITLEMENTS|$entitlements|$want_entitlements" "INFOPLIST_FILE|$info_plist|$want_plist"; do
+		IFS='|' read -r name file want <<<"$pair"
+		[[ $file == /* ]] || file="$project_dir/$file"
+		[[ -n $project_dir && $(resolved "$file") == "$root/iphone/$want" ]] ||
+			add_problem "$target: its $name would be read from \"$file\", which is not the file checked, iphone/$want, or is reached through a link"
+	done
+done < <(jq -r --argjson expected "$expected" -s '
+	($expected | map({key: .target, value: .}) | from_entries) as $want
+	| (.[0] + .[1])[] | select($want[.target] != null) | .buildSettings as $s
+	| [.target, ($s.PROJECT_DIR // ""), ($s.PROJECT_FILE_PATH // ""), ($s.SRCROOT // ""), ($s.SOURCE_ROOT // ""),
+		($s.CODE_SIGN_ENTITLEMENTS // ""), ($s.INFOPLIST_FILE // ""), $want[.target].entitlements, $want[.target].plist] | @tsv' \
+	"$temporary/scheme.json" "$temporary/targets.json" | sort -u)
+if [[ -n $problems ]]; then
+	echo "iphone-release: the Release configuration Xcode would archive is not the one reviewed:" >&2
+	sed 's/^/  - /' <<<"$problems" >&2
+	die "nothing is archived. The project's signing is the owner's to change (.github/CODEOWNERS); put it back, or review the change and update this script's list."
+fi
+say "the Release configuration signs each of the four targets for its own App ID, with its own entitlements, automatically."
+
 # The export's options, written for this run alone: the team, the method, and straight up to App Store Connect. It holds
 # no secret, and it is removed with its temporary folder even when the export fails.
 make_options() {
-	temporary=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pi2-iphone-release.XXXXXX") ||
-		die "could not make a temporary folder for the export options"
 	options="$temporary/ExportOptions.plist"
 	cat >"$options" <<PLIST || die "could not write the export options"
 <?xml version="1.0" encoding="UTF-8"?>

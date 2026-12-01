@@ -20,8 +20,12 @@ enum PushRemoval {
         return true
     }
 
-    /// Takes away every notification shown or waiting for these needs.
-    @MainActor static func takeAway(needs: Set<String>, center: UNUserNotificationCenter = .current()) async {
+    /// Takes away every notification shown or waiting for these needs, and forgets what the extension recorded of them
+    /// (`PushNoticeRecords`), so that nothing answers them from a notification any more.
+    @MainActor static func takeAway(
+        needs: Set<String>, center: UNUserNotificationCenter = .current(), records: (any PushNoticeRecords)? = PushNoticeKeychain.shared
+    ) async {
+        records?.forget(needs: needs)
         let shown = await center.deliveredNotifications().map { ($0.request.identifier, $0.request.content.userInfo) }
         let waiting = await center.pendingNotificationRequests().map { ($0.identifier, $0.content.userInfo) }
         center.removeDeliveredNotifications(withIdentifiers: identifiers(of: needs, in: shown))
@@ -34,5 +38,56 @@ enum PushRemoval {
             guard let need = info[PushUserInfo.need] as? String, needs.contains(need) else { return nil }
             return identifier
         }
+    }
+
+    // MARK: - The end of a pairing (#1128)
+
+    /// The pairing ended (unpaired, revoked, the keys gone; docs/iphone.md 3.6): every notification pi² has delivered
+    /// or has waiting goes, whenever it came, the app running or not. Each is the ended pairing's, or the placeholder,
+    /// which says nothing of a Mac, or a push that skipped the extension: none is another pairing's, since a pairing
+    /// ends before the next is made, and the demo's run only while none is paired.
+    @MainActor static func pairingEnded(in centre: any NotificationCentre) {
+        centre.removeAll()
+    }
+
+    /// As pi² comes to the foreground: the delivered notifications that name a pairing other than `pairing`, the one of
+    /// now (any, with none now), go. They are notices the extension handed iOS just after the end of their pairing had
+    /// taken the rest away, having read its keys before they went. One that names no pairing (the placeholder, the app's
+    /// own, the demo's, one a build before this one delivered) stays.
+    @MainActor static func sweep(keeping pairing: String?, in centre: any NotificationCentre) async {
+        let ended = await centre.delivered().compactMap { identifier, info -> String? in
+            guard let named = info[PushUserInfo.pairing] else { return nil }
+            return pairing != nil && named as? String == pairing ? nil : identifier
+        }
+        if !ended.isEmpty { centre.removeDelivered(ended) }
+    }
+}
+
+/// What taking notifications away asks of iOS's notification centre (#1128): the system's, or a stand-in in the tests,
+/// where an unsigned test host can neither be sent a push nor see one.
+@MainActor
+protocol NotificationCentre {
+    /// Every notification shown, by its identifier, with its `userInfo`.
+    func delivered() async -> [(String, [AnyHashable: Any])]
+    func removeDelivered(_ identifiers: [String])
+    /// Every notification shown and every one waiting.
+    func removeAll()
+}
+
+/// The system's notification centre.
+@MainActor
+struct SystemNotificationCentre: NotificationCentre {
+    func delivered() async -> [(String, [AnyHashable: Any])] {
+        await UNUserNotificationCenter.current().deliveredNotifications().map { ($0.request.identifier, $0.request.content.userInfo) }
+    }
+
+    func removeDelivered(_ identifiers: [String]) {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    func removeAll() {
+        let centre = UNUserNotificationCenter.current()
+        centre.removeAllDeliveredNotifications()
+        centre.removeAllPendingNotificationRequests()
     }
 }

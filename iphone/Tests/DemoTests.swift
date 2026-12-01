@@ -209,8 +209,13 @@ struct DemoTests {
 
     /// Draws `view` in a window of a phone's size, and says whether it drew anything: more than one colour.
     private func draws(_ view: some View, session: AppSession) async throws -> Bool {
-        // The host app's scene connects as it launches: run first, this test can be there before it.
-        let scene = try #require(try await eventuallyValue { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first })
+        // The host app's scene connects as it launches: run first, this test can be there before it. A host left in the
+        // background gets none for the whole run, which no wait here mends: as the simulator boots, its SpringBoard can
+        // crash just after the host was launched (#1122), so `scripts/iphone-sim test` boots it and lets SpringBoard
+        // settle first.
+        let scene = try #require(
+            try await eventuallyValue { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first },
+            "no window scene, the host app \(UIApplication.shared.applicationState == .background ? "in the background: did SpringBoard crash as the simulator booted?" : "not in the background")")
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
         window.rootViewController = UIHostingController(rootView: view.environment(session))
@@ -485,6 +490,44 @@ struct DemoTests {
         // A button opens the card's project's Needs you, or the orchestrator's conversation for a notice.
         #expect(DemoNotifications.route(kind: "approval", projectID: "p-1", conversationID: 3) == .needs(project: "p-1"))
         #expect(DemoNotifications.route(kind: "notice", projectID: "p-1", conversationID: 9) == .conversation(9))
+    }
+
+    /// The demo's notifications are recorded as the service extension records a notice (#1084), so that their buttons
+    /// answer through the same check as a real push's, and a push that skipped the extension answers nothing in the
+    /// demo either.
+    @Test func theDemosNotificationsAreRecordedAsTheExtensionsAre() async throws {
+        let (session, _) = try await demo()
+        let records = PushNoticeMemory()
+        let requests = DemoNotifications.requests(needs: session.engine.needs, projects: session.engine.projects, records: records)
+        #expect(records.count == requests.count)
+        for request in requests {
+            let response = PushResponse(action: UNNotificationDefaultActionIdentifier, userInfo: request.content.userInfo, reply: nil)
+            let record = try #require(
+                PushNoticeCheck.record(for: response, in: records, pairing: PushNoticePairing.demo, now: Date()), "\(request.identifier)")
+            #expect(record.need == response.need && record.kind == response.kind?.rawValue)
+            #expect(record.whole == !request.content.categoryIdentifier.hasSuffix(".cut"))
+        }
+        // The same notification's keys with no token of the demo's: no record.
+        let approval = try #require(requests.first { $0.content.userInfo["kind"] as? String == "approval" })
+        var forged = approval.content.userInfo
+        forged[PushUserInfo.notice] = nil
+        #expect(PushNoticeCheck.record(
+            for: PushResponse(action: "allowOnce", userInfo: forged, reply: nil), in: records, pairing: PushNoticePairing.demo, now: Date()) == nil)
+    }
+
+    /// Taking the demo's notifications of a need away takes that need's alone, by the need each names, never by a part
+    /// of its identifier (#1077): `n1`'s, not `n12`'s; and nothing that is not the demo's.
+    @Test func theDemoTakesAwayOnlyTheNeedsOwnNotifications() {
+        let shown: [(String, [AnyHashable: Any])] = [
+            ("demo.question.n1", [PushUserInfo.need: "n1"]),
+            ("demo.question.n12", [PushUserInfo.need: "n12"]),
+            ("demo.approval.xn1", [PushUserInfo.need: "xn1"]),
+            ("demo.notice.p-n1", [PushUserInfo.kind: "notice", PushUserInfo.projectId: "p-n1"]),
+            ("n1", [PushUserInfo.need: "n1"]),
+        ]
+        #expect(DemoNotifications.identifiers(of: ["n1"], in: shown) == ["demo.question.n1"])
+        #expect(DemoNotifications.identifiers(of: ["n12", "xn1"], in: shown) == ["demo.question.n12", "demo.approval.xn1"])
+        #expect(DemoNotifications.identifiers(of: [], in: shown).isEmpty)
     }
 }
 

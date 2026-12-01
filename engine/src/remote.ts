@@ -467,7 +467,9 @@ async function helperRequest(current: Helper, request: { id?: unknown; method?: 
 		return;
 	}
 	try {
-		respond({ result: await helperRequests[method]!(current, params as Params) });
+		// Called unbound, as takeRequest calls one (#1131): its `this` is not the table of pi² Remote's requests.
+		const handler = helperRequests[method]!;
+		respond({ result: await handler(current, params as Params) });
 	} catch (error) {
 		respond(refusal(error));
 	}
@@ -1298,7 +1300,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
 	if (tellMe) pushes?.answerWanted(device.id, conversation);
 	try {
-		const result = await handlers[method]!(params as Params, client);
+		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
+		const handler = handlers[method]!;
+		const result = await handler(params as Params, client);
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;

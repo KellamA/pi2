@@ -48,11 +48,14 @@ jobs:
       # both (#1041).
       runner: ${{ steps.runner.outputs.runner }}
     steps:
-      # Asked before anything of the change is checked out, so that the token this step holds reaches no step that runs
-      # the change's own files, and no other step of this job at all (docs/ci-runner.md, "The free check"). The
-      # conditions are exactly the Engine and App jobs' routing: a pull request from a branch of this repository, opened
-      # and pushed by the owner, on attempt 1, with the variable set — and then the shell asks only when the secret is
-      # not empty. The variable and the secret are checked in the shell rather than here so that the log says why the
+      # Asked before anything of the change is checked out, and the token is in this step's environment alone: no other
+      # step is given it, and none runs before it (docs/ci-runner.md, "The token"). That is not a wall between steps. On
+      # GitHub's runners a later step of the same job runs with sudo and could read the token out of the runner's own
+      # memory, and scripts/ci-changes, the change's own copy, runs later in this job. A change that wanted the token that
+      # way could as well edit this file to print it, which no step can prevent, and what it would get is a read-only look
+      # at the repository's administration. The conditions are exactly the Engine and App jobs' routing: a pull request
+      # from a branch of this repository, opened and pushed by the owner, on attempt 1, with the variable set — and then
+      # the shell asks only when the secret is not empty. The variable and the secret are checked in the shell rather than here so that the log says why the
       # owner's runner was not asked for, which a skipped step does not. A pull request from a fork gets no secrets at
       # all, and the conditions leave one out too, so one never reaches this step.
       - id: runners
@@ -83,7 +86,7 @@ jobs:
             rm -f "$RUNNER_TEMP/ci-runners.json"
             echo "The request about the owner's runner failed or took more than five seconds: every macOS job on GitHub's runners."
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request: the merge commit CI tests, and main's commit it was made on. A push: the pushed commit and
           # its first parent, which for a merge is main before it.
@@ -199,13 +202,16 @@ jobs:
       run:
         working-directory: engine
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
           cache: npm
           cache-dependency-path: engine/package-lock.json
       - run: npm ci
+      # Every engine test CODEOWNERS gives the owner is on the list the tests are run from (#1117): run by name, so that
+      # the list, which is no owner's path, cannot take this check out with the test it would leave out.
+      - run: node test/protectedtests.ts
       - run: npm run test:linux
 
   transcript:
@@ -217,8 +223,8 @@ jobs:
       run:
         working-directory: app/Web
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
       # Markdown, escaping, tool summaries, diffs, what a selection copies as and what Return does in an answer. No dependencies to install.
@@ -239,7 +245,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: scripts/test-issue
@@ -256,6 +262,9 @@ jobs:
       - run: node --test scripts/test-rerun-if-no-runner.mjs
       # What scripts/ci-runner-clean removes and keeps on the owner's runner, in a stand-in of it with stand-in tools (#990).
       - run: scripts/test-ci-runner-clean
+      # The workflows themselves, read as text: every action pinned to a commit, and what the jobs that hold secrets may
+      # run and hold (#1092).
+      - run: node --test scripts/test-workflows.mjs
 
   relay:
     name: Relay (tests)
@@ -269,10 +278,10 @@ jobs:
       run:
         working-directory: relay
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
           cache: npm
@@ -359,7 +368,7 @@ jobs:
     runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'app' && vars.CI_MAC_RUNNER != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER || 'macos-26' }}"
     # Five more than before pi² Remote's check (#675), which runs an engine and waits out a session's resume window, and
     # five again for pi2-presented-check (#979), about four minutes, which with it once had the job cancelled at 25.
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       # Pinned by commit (v7), as the engine's job is, and for the same reason: a moved tag cannot change what a job on
       # the owner's runner runs. No later step of this job fetches or pushes with git or asks gh, so the checkout keeps
@@ -454,10 +463,15 @@ jobs:
       - name: Check RemoteKit's channel and sealing
         working-directory: app
         run: .build/debug/pi2-remote-check
-      # Every RemoteKit parser that reads bytes from the network, against mutated and random input: a fixed seed, a minute.
-      - name: Fuzz RemoteKit's parsers
+      # Every RemoteKit and pi² Remote parser that reads bytes from the network (#1089), against mutated and random input:
+      # two minutes, about 4.8 seconds for each of its 25 targets, and a seed of the run's own (its id, which a re-run
+      # keeps), which the fuzzer prints first, so that each run reaches other inputs and a failure runs again with
+      # `--seed <it> --replay`. Two minutes, not the five a reader asked: the job takes 20 to 26 minutes of its 30.
+      - name: Fuzz RemoteKit's and pi² Remote's parsers
         working-directory: app
-        run: .build/debug/pi2-remote-fuzz --seed 674 --seconds 60
+        env:
+          FUZZ_SEED: ${{ github.run_id }}
+        run: .build/debug/pi2-remote-fuzz --seed "$FUZZ_SEED" --seconds 120
       # pi² Remote (#675): its exits when the engine did not start it, a release build's Keychain and Secure Enclave logic
       # with stand-ins, the listener's ranges and limits, that a development build names no Keychain, Secure Enclave or
       # Bonjour call, then pairing and attaching over loopback with the check as its engine, and through a real engine on
@@ -514,7 +528,7 @@ jobs:
     # Or the owner's runner, by CI_MAC_RUNNER_MORE, as the relay's protocol test (docs/ci-runner.md): it has Xcode 27.2
     # at the same path.
     runs-on: "${{ vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'xcode-27' }}"
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Named, not the image's default (27.1 when this was written), so that the image moving on changes nothing here.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
@@ -526,6 +540,13 @@ jobs:
       - name: Clean the owner's runner
         if: runner.environment == 'self-hosted'
         run: scripts/ci-runner-clean start
+      # scripts/test-iphone-release checks scripts/iphone-release in a stand-in checkout, with a stand-in xcodebuild
+      # first on the PATH: nothing is built, signed or uploaded, and no Apple account, team, key or profile is needed
+      # (#1079). Here and not on Linux, which Scripts (tests) runs on: it makes its cases by editing Info.plist and the
+      # entitlements with plutil's -extract, -replace and -json, and the script reads the key's mode with stat -f, both
+      # of which only macOS has. Before the simulator so that it fails in seconds rather than after the build.
+      - name: Check scripts/iphone-release (stand-in xcodebuild)
+        run: scripts/test-iphone-release
       - name: Xcode and its iOS simulators
         run: |
           xcodebuild -version

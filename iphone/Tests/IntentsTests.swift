@@ -54,6 +54,76 @@ struct IntentsTests {
         #expect(PiShortcuts.appShortcuts.count == 3)
     }
 
+    /// Words App Store Connect refuses in what Siri reads of an intent (#1149). It accepts the upload, then refuses the
+    /// build in processing with 90626 "Invalid Siri Support … cannot contain "mac"", and the build never reaches TestFlight.
+    /// Its check is case-insensitive and reads a word anywhere in the text, so "machine" fails as "Mac" does: so does this.
+    /// "mac" refused this app's first build (three descriptions said "your Mac"); "siri" refused another app's sample
+    /// phrase under the same error; "iphone", "ipad" and "apple" are Apple's names of the same kind, not yet seen refused.
+    /// What an intent says when it runs (dialogs, snippets) is not checked by Apple, and may say "Mac".
+    static let wordsAppleRefuses = ["mac", "siri", "iphone", "ipad", "apple"]
+
+    @Test func noIntentTextHoldsAWordAppleRefuses() throws {
+        var texts: [(place: String, text: String)] = []
+        func add(_ place: String, _ resource: LocalizedStringResource?) {
+            if let resource { texts.append((place, String(localized: resource))) }
+        }
+        func add(_ place: String, _ description: IntentDescription) {
+            add("\(place).description", description.descriptionText)
+            add("\(place).description category", description.categoryName)
+            for keyword in description.searchKeywords { add("\(place).description keyword", keyword) }
+        }
+
+        // Read from the types at run time: each intent's title and description, and each parameter's title.
+        add("AskOrchestratorIntent.title", AskOrchestratorIntent.title)
+        add("AskOrchestratorIntent", AskOrchestratorIntent.description)
+        add("AskOrchestratorIntent.message title", AskOrchestratorIntent().$message.title)
+        add("AskOrchestratorIntent.project title", AskOrchestratorIntent().$project.title)
+        add("WhatNeedsMeIntent.title", WhatNeedsMeIntent.title)
+        add("WhatNeedsMeIntent", WhatNeedsMeIntent.description)
+        add("WhatNeedsMeIntent.project title", WhatNeedsMeIntent().$project.title)
+        add("StopProjectIntent.title", StopProjectIntent.title)
+        add("StopProjectIntent", StopProjectIntent.description)
+        add("StopProjectIntent.project title", StopProjectIntent().$project.title)
+        add("IntentProject type", IntentProject.typeDisplayRepresentation.name)
+        #expect(texts.count >= 14)
+
+        // Read from the source files as text, since AppIntents keeps them private: a parameter's description, and each
+        // App Shortcut's phrases and short title (every literal in PiShortcuts.swift but its symbols' names), with the
+        // tokens (`\(.applicationName)`, `\(\.$project)`) taken out, as Siri reads the phrase with the app's or the
+        // project's name there.
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../Sources/Intents")
+        let literal = try Regex(#""((?:[^"\\]|\\.)*)""#)
+        let described = try Regex(#"description: "((?:[^"\\]|\\.)*)""#)
+        let token = try Regex(#"\\\([^)]*\)"#)
+        var fromSource = 0
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) where name.hasSuffix(".swift") {
+            let source = try String(contentsOf: folder.appending(path: name), encoding: .utf8)
+            for line in source.split(separator: "\n") {
+                let found: [Substring]
+                if name == "PiShortcuts.swift" {
+                    guard !line.contains("systemImageName:") else { continue }
+                    found = line.matches(of: literal).compactMap { $0[1].substring }
+                } else if line.contains("@Parameter(") {
+                    found = line.matches(of: described).compactMap { $0[1].substring }
+                } else {
+                    continue
+                }
+                for text in found {
+                    texts.append(("\(name): \(text)", String(text.replacing(token, with: ""))))
+                    fromSource += 1
+                }
+            }
+        }
+        // 11 phrases, 3 short titles, 2 parameter descriptions: fewer means the files moved and nothing was read.
+        #expect(fromSource >= 16)
+
+        for (place, text) in texts {
+            for word in Self.wordsAppleRefuses where text.lowercased().contains(word) {
+                Issue.record("\(place) holds “\(word)”, which App Store Connect refuses there: “\(text)”")
+            }
+        }
+    }
+
     @Test func theProjectQueryReadsTheSessionsProjects() async throws {
         let session = try await session(try #require(ReplayTransport.recording()), as: .connected(.home))
         let query = IntentProjectQuery()

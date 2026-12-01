@@ -43,10 +43,19 @@ final class PhoneSurfaces {
     @ObservationIgnored private let takeAway: @MainActor (Set<String>) async -> Void
     /// Makes the app's notification delegate and categories current again, when the demo (which sets its own) is left.
     @ObservationIgnored private let notificationsBack: @MainActor () -> Void
-    /// Answers a notification's button, once its card is open (`PushActions`); a tap answers nothing.
-    @ObservationIgnored private let answer: @MainActor (PushResponse) async -> Void
+    /// Answers a notification's button, once its card is open (`PushActions`); a tap answers nothing. Says why it did not
+    /// when the person should hear of it.
+    @ObservationIgnored private let answer: @MainActor (PushResponse) async -> PushActions.NotSent?
+    /// iOS's notification centre: what the end of a pairing takes away (#1128). Nil in the tests that do not look.
+    @ObservationIgnored private let notifications: (any NotificationCentre)?
     /// The service extension's file, wiped when the pairing ends: nil without the app group (#682).
     @ObservationIgnored private let pushInbox: PushInbox?
+    /// What the service extension recorded of the notices it verified (#1084): a tap opens what its record names, and
+    /// nothing else; wiped when the pairing ends. Nil without the shared Keychain group, where no push opens.
+    @ObservationIgnored private let noticeRecords: (any PushNoticeRecords)?
+    /// The pairing of now as the notice records name theirs (`PushNoticePairing`, #1122), nil with none: a record kept
+    /// under another is never acted on.
+    @ObservationIgnored private let pairing: @MainActor () -> String?
     /// The needs the Mac listed when last connected, to tell which went.
     @ObservationIgnored private var lastNeeds: Set<String>?
     /// Whether a Mac is paired (`PhoneLink.paired`): nothing of the Mac is written for an extension before pairing.
@@ -58,6 +67,11 @@ final class PhoneSurfaces {
     /// A screen asked for from outside the app's own screens (a widget, a notification, a Live Activity), which the root
     /// opens once Face ID has opened the session, then sets back to nil.
     var pendingRoute: Route?
+
+    /// Why the last notification button pressed sent nothing, when the person would otherwise think it answered: the
+    /// notification could not be checked, with no record of it from the service extension (#1084), or Face ID did not
+    /// open pi² within `PushActions.faceIDLimit` (#1077). Needs you says so, and sets it back once it is left.
+    var notificationNotSent: PushActions.NotSent?
 
     /// The last connection seen, so that what happens on a change (the demo starting) happens once.
     @ObservationIgnored private var lastConnection: AppSession.Connection?
@@ -71,16 +85,22 @@ final class PhoneSurfaces {
         shareWay: @escaping @MainActor () -> AppShareSender.Way = { .none },
         keep: @escaping @MainActor (_ method: String, _ params: [String: Any]) throws -> Void = { _, _ in throw StoreError("Open pi² with Face ID first.") },
         pushInbox: PushInbox? = nil,
+        noticeRecords: (any PushNoticeRecords)? = nil,
+        pairing: @escaping @MainActor () -> String? = { nil },
         takeAway: @escaping @MainActor (Set<String>) async -> Void = { _ in },
         notificationsBack: @escaping @MainActor () -> Void = {},
-        answer: @escaping @MainActor (PushResponse) async -> Void = { _ in },
+        answer: @escaping @MainActor (PushResponse) async -> PushActions.NotSent? = { _ in nil },
+        notifications: (any NotificationCentre)? = nil,
         activityControl: any ProjectActivityControl = SystemProjectActivities(),
         activitiesFile: URL? = ProjectActivityFollowing.standardFile
     ) {
         self.pushInbox = pushInbox
+        self.noticeRecords = noticeRecords
+        self.pairing = pairing
         self.takeAway = takeAway
         self.notificationsBack = notificationsBack
         self.answer = answer
+        self.notifications = notifications
         self.session = session
         self.widgets = widgets
         self.share = share
@@ -105,6 +125,12 @@ final class PhoneSurfaces {
 
     /// The app's own: made with the link's pairing, store and Outbox.
     convenience init(link: PhoneLink) {
+        let records = PushNoticeKeychain.shared
+        // The pairing kept on the phone, as the extension reads it for each push (the same item, `KeyItem.macRecord`).
+        let pairing: @MainActor () -> String? = { [weak link] in
+            guard let link, link.paired, let record = link.record else { return nil }
+            return PushNoticePairing.of(pairing: record.pairing, device: record.device)
+        }
         self.init(
             session: link.session,
             paired: { [weak link] in link?.paired ?? false },
@@ -115,11 +141,13 @@ final class PhoneSurfaces {
                 _ = try link.outbox.add(method, params)
             },
             pushInbox: PushInbox.shared,
-            takeAway: { needs in await PushRemoval.takeAway(needs: needs) },
+            noticeRecords: records,
+            pairing: pairing,
+            takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) },
             notificationsBack: { AppNotifications.shared.install() },
             answer: { [weak link] response in
-                guard let link else { return }
-                await PushActions.run(
+                guard let link else { return nil }
+                return await PushActions.run(
                     response, session: link.session,
                     isOpen: { [weak link] in
                         // A tap is answered only under the session Face ID opened (4.5); with no Mac paired there
@@ -127,9 +155,10 @@ final class PhoneSurfaces {
                         guard let link else { return false }
                         return !link.paired || link.keyring.session.state == .open
                     },
-                    outbox: link.outbox, mailbox: PushMailbox.forLink(link),
-                    takeAway: { needs in await PushRemoval.takeAway(needs: needs) })
-            }
+                    outbox: link.outbox, mailbox: PushMailbox.forLink(link), records: records, pairing: pairing,
+                    takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) })
+            },
+            notifications: SystemNotificationCentre()
         )
     }
 
@@ -240,10 +269,22 @@ final class PhoneSurfaces {
     // MARK: - Notifications (#690)
 
     /// A notification's tap or button: its card's screen, once Face ID has opened the session; a button then answers
-    /// once the card is shown (P22, `PushActions`), with no further tap.
+    /// once the card is shown (P22, `PushActions`), with no further tap. The screen is the one the extension's record of
+    /// the notification names; with none, all of Needs you, and nothing is answered (#1084).
     func pushTapped(_ response: PushResponse) {
-        pendingRoute = response.route
-        Task { await answer(response) }
+        let record = PushNoticeCheck.record(for: response, in: noticeRecords, pairing: pairing(), now: Date())
+        pendingRoute = response.route(record)
+        // A button that would answer, on a notification with no record that offers it: nothing is sent, and the person
+        // is told so on Needs you, rather than left to think they answered (what they typed stays on the phone).
+        if let action = response.action, action != .open, record.map({ PushNoticeCheck.offers(action, $0) }) != true {
+            notificationNotSent = .notChecked
+        } else {
+            notificationNotSent = nil
+        }
+        Task {
+            // Face ID that did not open pi² in time: the choice was not sent, and Needs you says so (#1077).
+            if let notSent = await answer(response) { notificationNotSent = notSent }
+        }
     }
 
     /// A need the Mac listed and lists no more (answered here, on the Mac, or withdrawn) takes its notifications away.
@@ -269,6 +310,22 @@ final class PhoneSurfaces {
         activities.refreshAllowed()
         Task { await pickUpShares() }
         if paired() { Task { await activities.reconcile() } }
+        Task { await sweepEndedPairings() }
+    }
+
+    /// What is left of an ended pairing, as pi² comes to the foreground (#1128): a notification the service extension
+    /// handed iOS just after the end took the rest away (having read the keys before they went), and its notice in the
+    /// extension's file, both named by their pairing. Nothing while a Mac is paired whose pairing does not read: nothing
+    /// is known to have ended.
+    func sweepEndedPairings() async {
+        let now = pairing()
+        guard now != nil || !paired() else { return }
+        if let notifications { await PushRemoval.sweep(keeping: now, in: notifications) }
+        do {
+            try pushInbox?.forgetOthers(than: now)
+        } catch {
+            log.error("The notices of an ended pairing could not be removed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// The app left the foreground: the widgets show the phone's last state.
@@ -285,17 +342,27 @@ final class PhoneSurfaces {
         sharedList = nil
     }
 
+    /// The pairing of now, as the notice records name theirs: for `willPresent` (`AppNotifications`).
+    var noticePairing: String? { pairing() }
+
     /// The pairing ended (unpaired, revoked, the keys gone): beside what `forgetTheMac` takes away, the service
-    /// extension's notices go (3.6).
+    /// extension's records and notices go, and every notification pi² delivered or has waiting (3.6, #1128). The keys
+    /// went first, so a record or a notice the extension keeps from here on is forgotten by the extension itself, and
+    /// one it kept just before is taken by these wipes; one that outlived them anyway names the ended pairing, answers
+    /// nothing under another (`PushNoticePairing`, #1122) and is never taken into the store under another. A notification
+    /// the extension hands iOS after this names the ended pairing too, and goes as pi² next comes to the foreground
+    /// (`sweepEndedPairings`).
     func pairingEnded() {
         forgetTheMac()
         lastNeeds = nil
         Task { await activities.endAll() }
+        noticeRecords?.wipe()
         do {
             try pushInbox?.wipe()
         } catch {
             log.error("The notices the service extension kept could not be wiped: \(error.localizedDescription, privacy: .public)")
         }
+        if let notifications { PushRemoval.pairingEnded(in: notifications) }
     }
 
     /// The store's sweep at launch and at each return to the foreground: when it wiped the Mac's last state, so does this.

@@ -11,8 +11,9 @@ import Security
 
 /// The data-protection Keychain, service `dev.pi2.remote`, this device only, after the first unlock (pi² Remote runs
 /// at login, before the person may have unlocked anything). Its access group is the one the signed helper's
-/// entitlements give it (P14, #686, adds `keychain-access-groups`): without that entitlement every call fails, and
-/// pi² Remote stops rather than keep its keys anywhere else.
+/// entitlements give it (`keychain-access-groups`, its own group, authorised by the Developer ID provisioning profile
+/// app/remote-helper.sh embeds, #1105): without that entitlement every call fails, and pi² Remote stops rather than
+/// keep its keys anywhere else.
 struct KeychainItems: SecretItems {
 	static let service = "dev.pi2.remote"
 

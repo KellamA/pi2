@@ -1,6 +1,8 @@
-// Runs every parser in RemoteKit that reads bytes from the network (#674, iphone.md 5.2) against mutated and random
-// input: base64url, ids and keys, JSON, frames, lines, the TCP framing, the pairing payload, the channel's own lines,
-// both handshakes from both sides, transport messages, sealed items and what they hold. Each target starts from good
+// Runs every parser in RemoteKit and pi² Remote that reads bytes from the network (#674, #1089, iphone.md 5.2) against
+// mutated and random input: base64url, ids and keys, JSON, frames, lines, the TCP framing, the pairing payload, the
+// channel's own lines, both handshakes from both sides, transport messages, sealed items and what they hold; and pi²
+// Remote's own, through its code (RemoteTargets.swift): JSONScan, a session's lines and the engine's line made of them,
+// the TCP path's first message and the messages after it, and the relay path's link. Each target starts from good
 // input, mutates it, and keeps what its parser took as a place to start from again. A parser that traps ends the run
 // with the input that made it (Crash.swift); a parser that takes what it must not, or reads back as something else,
 // ends it with the input and what was wrong (Fuzz.violation).
