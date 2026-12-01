@@ -8,15 +8,19 @@
      UIBackgroundModes: remote-notification, the Mac's background push that takes a notification away once its card is
      answered (docs/iphone.md section 7, PushRemoval); it needs no entitlement of its own, and now arrives because #682
      gives the App ID its Push Notifications capability (pi2.entitlements).
-     ITSAppUsesNonExemptEncryption: false, because every algorithm the app uses is CryptoKit's, which is the operating
-     system's: Curve25519, ChaCha20-Poly1305, SHA-256, HPKE, ECDSA over P-256 and HKDF. The app implements none of them
-     itself and links no library that does; Noise is a published way of putting those together, not an algorithm of its
-     own. App Store Connect asks for encryption documentation only for proprietary algorithms, or for standard ones used
-     instead of or in addition to the encryption within Apple's operating system, so neither applies and the answer is
-     no (9.5 item 6). A build that says true and names no ITSEncryptionExportComplianceCode is refused at the upload,
-     which is what the third TestFlight upload met (#1106). The declaration is the owner's to make, and a yearly
-     self-classification report to the US government may still be due for exempt encryption, as Apple's page says
-     (docs/releasing.md, "The iPhone app and TestFlight").
+     ITSAppUsesNonExemptEncryption: false. Every cipher, hash, curve, signature and MAC the app uses is CryptoKit's,
+     which is the operating system's: Curve25519 key agreement, P-256 ECDSA signatures, P-256 key agreement,
+     ChaCha20-Poly1305, AES-256-GCM (the phone's store on disk, and HPKE's cipher), SHA-256, HMAC-SHA256 and
+     HKDF-SHA256, with HPKE as RFC 9180's authenticated mode, ciphersuite P256_SHA256_AES_GCM_256. The app links no
+     other cryptography library, and it implements no cipher, hash, curve, signature or MAC itself. The one piece of
+     key derivation written in this repository is Noise's: HKDF (RFC 5869), as calls of CryptoKit's HMAC-SHA256
+     (RemoteKit/Noise.swift), which #1120 changes to CryptoKit's own HKDF for the same bytes. App Store Connect asks for
+     encryption documentation only for proprietary algorithms, or for standard ones used instead of or in addition to
+     the encryption within Apple's operating system, so neither applies and the answer is no (9.5 item 6). A build that
+     says true and names no ITSEncryptionExportComplianceCode is refused at the upload, which is what the third
+     TestFlight upload met (#1106). The declaration is the owner's to make, and a yearly self-classification report to
+     the US government may still be due for exempt encryption, as Apple's page says (docs/releasing.md, "The iPhone app
+     and TestFlight").
      PI2KeychainAccessGroup: the app's group for the Keychain items the notification service extension reads, as only a
      signed build knows it (docs/iphone.md 3.2; `KeychainGroup`).
      PI2KeychainOwnGroup: the app's own Keychain group, its application identifier, which the extension cannot read and
