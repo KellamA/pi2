@@ -147,12 +147,17 @@ jobs:
       # and the Gatekeeper check above has run with the keychain still there, as before. So the keys go before the
       # packaged app and its engine, which run their dependencies' code, are started: that check verifies signatures
       # with codesign and keeps its test items under a Keychain service of its own in the default keychain, as CI's App
-      # job runs it with no signing keychain at all. `security delete-keychain` also takes it off the search list.
+      # job runs it with no signing keychain at all. `security delete-keychain` also takes it off the search list. A
+      # delete that did not happen fails this step, so the app is never started, nor anything handed on, beside a key.
       - name: Remove the signing keychain
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/notary.p8"
+          if [ -e "$RUNNER_TEMP/signing.keychain-db" ] || [ -e "$RUNNER_TEMP/notary.p8" ]; then
+            echo "::error::The signing keychain or the notary key is still in RUNNER_TEMP: stopping before the packaged app starts."
+            exit 1
+          fi
 
       - name: Start the packaged app and engine before drafting
         run: |

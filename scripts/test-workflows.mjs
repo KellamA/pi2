@@ -250,6 +250,12 @@ test('release.yml: the keys are gone before the packaged app and its engine star
 		assert.ok(removal >= 0, `${name} never removes the signing keychain`);
 		assert.match(found[removal], /rm -f "\$RUNNER_TEMP\/notary\.p8"/);
 		assert.match(found[removal], /^\s+if:\s*always\(\)\s*$/m, 'the keys must go whatever failed before');
+		// And the step fails if either is still there, rather than swallow a delete that did not happen.
+		for (const file of ['signing\\.keychain-db', 'notary\\.p8']) {
+			assert.match(found[removal], new RegExp(`\\[\\s+-e\\s+"\\$RUNNER_TEMP/${file}"\\s+\\]`), `the removal does not check that ${file.replace('\\', '')} is gone`);
+		}
+		assert.match(found[removal], /\bexit 1\b/);
+		assert.doesNotMatch(found[removal], /^\s+continue-on-error:/m);
 		for (const needs of [/\.\/build\.sh release/, /\.\/release\.sh/, /spctl --assess/, /stapler validate/]) {
 			const step = at(needs);
 			assert.ok(step >= 0 && step < removal, `${needs} runs after the keys are gone`);
