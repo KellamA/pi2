@@ -5,6 +5,12 @@
 // Read as text, not with a YAML parser: none is among what this test can reach (CI's Scripts job installs nothing),
 // and no dependency is added for it (#1118). So the reader follows the shape these files are written in, and refuses a
 // workflow it cannot follow, naming the line, rather than read less of it than GitHub would.
+//
+// The rule: this test is never weaker than it was. main's test before #1118 is kept whole below as the floor (FLOOR),
+// its regular expressions over a job's whole text and over the whole text of every script it finds included, changed
+// only so that a comment at column 0 no longer ends a job. It runs on the real files and on every planted fault beside
+// the structured reading, and a change that either refuses fails. Each planted fault below must be caught for the fault
+// it names, not by an unrelated refusal. Never weaken the floor to make the two agree.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
@@ -15,6 +21,7 @@ const root = process.env.WORKFLOWS_ROOT || fileURLToPath(new URL('..', import.me
 const folder = join(root, '.github', 'workflows');
 const workflows = readdirSync(folder).filter(name => /\.ya?ml$/.test(name)).sort();
 const read = name => readFileSync(join(folder, name), 'utf8');
+const readWorkflow = read;
 /** A file of the checkout by its path from the top, or null when there is none. */
 const readOr = path => {
 	try {
@@ -27,13 +34,46 @@ const readOr = path => {
 // A step's `uses:`, as the first key of a step or a later one; never a comment that happens to hold the word.
 const USES = /^\s*(?:-\s+)?uses:\s*(\S+)(.*)$/;
 
+/** The keys GitHub takes on a step. */
+const STEP_KEYS = new Set(['name', 'id', 'if', 'uses', 'run', 'shell', 'with', 'env', 'working-directory', 'continue-on-error', 'timeout-minutes']);
+/** The reusable workflows a job may call (`uses:` at a job's level). None is used, and this reader does not follow
+ * one: a called workflow's own jobs could name the release environment. */
+const REUSABLE_WORKFLOWS = [];
+
 /** The keys GitHub takes on a job. */
 const JOB_KEYS = new Set([
 	'name', 'permissions', 'needs', 'if', 'runs-on', 'snapshot', 'environment', 'concurrency', 'outputs', 'env', 'defaults',
 	'steps', 'timeout-minutes', 'strategy', 'continue-on-error', 'container', 'services', 'uses', 'with', 'secrets',
 ]);
 
-/** The lines YAML reads as structure: those of a block scalar (`run: |`, `>`) are left out, being a script's text. */
+// The start of a line as YAML reads it: its indentation, the dashes of list items, and a plain key with its colon.
+const LINE_START = /^( *(?:-[ \t]+)*)(?:([A-Za-z_][\w.-]*|"[^"]*"|'[^']*')[ \t]*:(?=[ \t]|$)[ \t]*)?/;
+
+/** Where a line's comment starts: a `#` at the start of the line or after white space, outside a quoted value; the
+ * line's length when it has none. A quote counts only where a value starts with it: in a plain value it is a character
+ * like any other, and ` #` there starts a comment. */
+function commentAt(line) {
+	let i = LINE_START.exec(line)[0].length;
+	const quote = line[i];
+	if (quote === '"' || quote === "'") {
+		for (i++; i < line.length; i++) {
+			if (quote === '"' && line[i] === '\\') i++;
+			else if (line[i] === quote && quote === "'" && line[i + 1] === "'") i++;
+			else if (line[i] === quote) break;
+		}
+		// A quoted value that goes on to the next line has no comment on this one.
+		if (i >= line.length) return line.length;
+	}
+	for (; i < line.length; i++) if (line[i] === '#' && (i === 0 || /\s/.test(line[i - 1]))) return i;
+	return line.length;
+}
+
+/** A line without its comment or the white space at its end. */
+const bare = line => line.slice(0, commentAt(line)).trimEnd();
+
+/** The lines YAML reads as structure: those of a block scalar (`run: |`, `>`) are left out, being a script's text. A
+ * block starts only where `|` or `>` is a key's or a list item's whole value, its comment taken off, never on a comment
+ * (#1118); it holds the lines indented deeper than the key (or the dash) it belongs to. */
 function structuralLines(text) {
 	const out = [];
 	let block = null;
@@ -44,9 +84,38 @@ function structuralLines(text) {
 			block = null;
 		}
 		out.push({ line, number: i + 1 });
-		if (/:\s*[|>][-+0-9]*\s*(#.*)?$/.test(line)) block = indent;
+		const start = LINE_START.exec(bare(line));
+		if (!/^[|>][-+0-9]*$/.test(bare(line).slice(start[0].length))) return;
+		if (start[2] !== undefined) block = start[1].length;
+		else if (start[1].includes('-')) block = start[1].lastIndexOf('-');
 	});
 	return out;
+}
+
+// A one-line flow sequence of plain or quoted scalars, such as `[main]` or `["v*"]`: what the workflows use, which can
+// hold no key.
+const FLAT_FLOW = /^\[\s*(?:(?:[\w.*/-]+|"[^"\\]*"|'[^']*')\s*(?:,\s*(?:[\w.*/-]+|"[^"\\]*"|'[^']*')\s*)*)?\]$/;
+
+/** Why a line outside a block scalar's text is not one of the shapes this reader knows, or null when it is: a plain key
+ * (`key:` or `- key:`, one space after the dash) with no value, a block (`|`, `>`), `{}`, a flat flow sequence, a quoted
+ * value closed on its line, or a plain value; or a plain list item. Refused: a quoted or explicit key, a space before a
+ * colon, a list item spaced another way, any other flow mapping or sequence, an anchor, alias or tag, and a value that
+ * goes on to the next line. YAML reads each of those as structure this reader would not see. */
+function shapeFault(line) {
+	const text = bare(line);
+	const key = /^ *(?:- )?[A-Za-z_][\w.-]*:(?: +(.*))?$/.exec(text);
+	const item = key ? null : /^ *- ([^\s-].*)$/.exec(text);
+	if (!key && !item) return 'a line this reader does not follow: a key quoted, explicit or with a space before its colon, a list item spaced another way, or a value carried on from the line above';
+	const value = (key ? key[1] : item[1]) ?? '';
+	if (item && /^[?:]|: |:$/.test(value)) return 'a list item this reader does not follow: a key quoted, explicit or with a space before its colon';
+	if (value === '' || value === '{}' || /^[|>][-+0-9]*$/.test(value)) return null;
+	if (value.startsWith('[')) return FLAT_FLOW.test(value) ? null : 'a flow sequence this reader does not follow: nested, holding a mapping, or over several lines';
+	if (value.startsWith('{')) return 'a flow mapping, which this reader does not follow';
+	if (/^[&*!?%@`|>]/.test(value)) return 'an anchor, an alias, a tag or an indicator this reader does not follow';
+	if (value.startsWith('"')) return /^"(?:[^"\\]|\\.)*"$/.test(value) ? null : 'a quoted value over several lines or with more after it';
+	if (value.startsWith("'")) return /^'(?:[^']|'')*'$/.test(value) ? null : 'a quoted value over several lines or with more after it';
+	if (/: |:$/.test(value)) return 'a plain value holding ": ", which YAML does not take';
+	return null;
 }
 
 /** A YAML anchor (`&name`) or alias (`*name`) where YAML would read one: at the start of a value or an item, or after
@@ -67,9 +136,17 @@ function readJobs(text) {
 	const lines = text.split('\n');
 	const faults = [];
 	const fault = (number, why) => faults.push(`line ${number}: ${why}: ${lines[number - 1].trim()}`);
+	// YAML also breaks lines at a lone CR, U+0085, U+2028 and U+2029, where this reader would see none (#1118).
+	lines.forEach((line, i) => {
+		if (/[\r\u0085\u2028\u2029]/.test(line)) fault(i + 1, 'a line break other than LF (CR, U+0085, U+2028 or U+2029), which this reader does not follow');
+	});
 	const structural = structuralLines(text).filter(({ line }) => line.trim() !== '');
 	for (const { line, number } of structural) {
 		if (/^\s*/.exec(line)[0].includes('\t')) fault(number, 'indented with a tab, which YAML does not take and this reader cannot measure');
+		else if (!line.trimStart().startsWith('#')) {
+			const why = shapeFault(line);
+			if (why) fault(number, why);
+		}
 	}
 	for (const anchor of anchors(text)) faults.push(`line ${anchor}: a YAML anchor or alias`);
 	// The top level: plain keys, each once. Not a second document, a directive, a quoted or explicit key.
@@ -83,12 +160,15 @@ function readJobs(text) {
 	}
 	const found = new Map();
 	const start = top.find(({ line }) => /^jobs:/.test(line));
-	if (!start) return { faults: [...faults, 'no jobs: at the top level'], found };
+	if (!start) return { faults: [...faults, 'no jobs: at the top level'], found, outside: text };
 	if (!/^jobs:\s*(#.*)?$/.test(start.line)) fault(start.number, 'jobs written on one line');
 	const end = top.find(({ number }) => number > start.number)?.number ?? lines.length + 1;
+	// Every line not in the jobs, top-level keys after them included.
+	const outside = lines.filter((_, i) => i + 1 < start.number || i + 1 >= end).join('\n');
 	let current = null;
 	let key = null;
 	let firstStep = false;
+	let stepKeys = null;
 	for (const { line, number } of structural) {
 		if (number <= start.number || number >= end || /^\s*#/.test(line)) continue;
 		const indent = /^ */.exec(line)[0].length;
@@ -104,7 +184,7 @@ function readJobs(text) {
 			found.set(name, (current = { first: number + 1, keys: new Set() }));
 			continue;
 		}
-		const step = key === 'steps' && (indent < 6 || (indent === 6 && !/^ {6}- /.test(line)) || (firstStep && !/^ {6}- /.test(line)));
+		const first = firstStep;
 		firstStep = false;
 		if (!current) fault(number, 'a line of jobs that belongs to no job this reader can name');
 		else if (indent < 4) fault(number, "indented less than a job's keys");
@@ -114,9 +194,22 @@ function readJobs(text) {
 			else if (!JOB_KEYS.has(key)) fault(number, `${key}, which is no key of a job`);
 			else if (current.keys.has(key)) fault(number, `${key} given twice in one job`);
 			else current.keys.add(key);
+			if (key === 'uses' && !REUSABLE_WORKFLOWS.includes(value(line.replace(/^ {4}uses:/, '')))) {
+				fault(number, 'a job that runs a reusable workflow, which this reader does not follow');
+			}
 			firstStep = key === 'steps';
 		} else if (!key) fault(number, "deeper than a job's keys, which are four spaces in, with no key of the job above it");
-		else if (step) fault(number, 'a step that is not a list item six spaces in');
+		else if (key === 'steps' && indent <= 8) {
+			// A step is `      - key:`, its other keys `        key:`, each a key a step has, each once.
+			const item = /^ {6}- ([a-z][\w-]*):(?: |$)/.exec(line);
+			const own = /^ {8}([a-z][\w-]*):(?: |$)/.exec(line);
+			if (item) stepKeys = new Set();
+			const name = (item ?? own)?.[1];
+			if (!name || (first && !item) || !stepKeys) fault(number, 'a step this reader does not follow: not `      - key:` with its other keys at eight spaces');
+			else if (!STEP_KEYS.has(name)) fault(number, `${name}, which is no key of a step`);
+			else if (stepKeys.has(name)) fault(number, `${name} given twice in one step`);
+			else stepKeys.add(name);
+		}
 	}
 	// Each job's lines: everything up to the next job's key, comments and blank lines at any indentation included.
 	const starts = [...found.values()].map(job => job.first - 1).concat(end).sort((a, b) => a - b);
@@ -124,7 +217,7 @@ function readJobs(text) {
 		const next = starts.find(line => line > job.first - 1);
 		job.body = lines.slice(job.first - 1, next - 1);
 	}
-	return { faults, found };
+	return { faults, found, outside };
 }
 
 /** The jobs of a workflow: each job's own text, `needs`, `permissions` (an object of scope to access, or null when the
@@ -223,7 +316,8 @@ function readPermissions(body) {
  * comments included: GitHub expands an expression on any line of a `run:` block, a shell comment's too, and a YAML
  * comment that holds one only makes this answer yes, never no. */
 function namesSecrets(text) {
-	return /\$\{\{(?:(?!\}\})[\s\S])*?\bsecrets\b/.test(text) || /^\s*secrets:\s*inherit\b/m.test(text);
+	// GitHub reads the names in an expression whatever their case (`${{ SECRETS.X }}`).
+	return /\$\{\{(?:(?!\}\})[\s\S])*?\bsecrets\b/i.test(text) || /^\s*secrets:\s*inherit\b/im.test(text);
 }
 
 /** Every job `name` waits for, directly or through others. */
@@ -445,7 +539,8 @@ function readShell(code) {
 	return units;
 }
 
-const PREFIX_WORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', '{', '}', '!', 'time', 'coproc']);
+// `time` is not among them: it is read as a command that runs the one after its options (`time -p ./x`), as WRAPPERS says.
+const PREFIX_WORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', '{', '}', '!', 'coproc']);
 
 /** The simple commands of a unit's tokens: each with its words and its redirections. Keywords, tests (`[[ … ]]`), the
  * patterns of a `case`, the list of a `for` and the name of a `function` are no command. */
@@ -508,9 +603,16 @@ function commandsOf(tokens) {
 /** A shell word as the shell would pass it, with each `$NAME` or `${NAME}` put in that the check can resolve: a
  * variable the code gives exactly one value, which resolves in turn, or `$(command -v X)` (or `which`), which is X.
  * Null for anything else the shell works out only as it runs: a parameter, a variable given elsewhere or given two
- * values, any other expansion or substitution, a glob, `~`. */
-function resolveWord(text, vars, depth = 0) {
+ * values, any other expansion or substitution, a glob, `~`. In a script, `$self` gives its own folder, which
+ * `$(dirname "$0")` and `${0%/*}` name, and in zsh `${0:A:h}` too; it comes back after SELF, as a path from the top of
+ * the checkout. */
+function resolveWord(text, vars, depth = 0, self = null) {
 	if (depth > 8) return null;
+	if (self) {
+		for (const form of ['$(dirname "$0")', '$(dirname $0)', '${0%/*}', ...(self.zsh ? ['${0:A:h}'] : [])]) {
+			text = text.split(form).join(`${SELF}${self.folder}`);
+		}
+	}
 	let out = '';
 	let quoted = false;
 	for (let i = 0; i < text.length; ) {
@@ -530,7 +632,7 @@ function resolveWord(text, vars, depth = 0) {
 			i++;
 		} else if (c === '$') {
 			const m = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(text.slice(i));
-			const found = m && lookup(m[1] ?? m[2], vars, depth);
+			const found = m && lookup(m[1] ?? m[2], vars, depth, self);
 			if (found == null) return null;
 			out += found;
 			i += m[0].length;
@@ -542,15 +644,19 @@ function resolveWord(text, vars, depth = 0) {
 			i++;
 		}
 	}
-	return quoted ? null : out;
+	// Only at the start: the folder stands for a path, never for part of a name.
+	return quoted || out.indexOf(SELF) > 0 ? null : out;
 }
 
-function lookup(name, vars, depth) {
+// Marks a path that starts at the top of the checkout, not at the folder the command runs in.
+const SELF = '\u0000';
+
+function lookup(name, vars, depth, self) {
 	const values = vars.get(name);
 	if (!values || values.size !== 1) return null;
 	const [given] = values;
 	const which = /^"?\$\(\s*(?:command\s+-v|which)\s+([\w.+-]+)\s*\)"?$/.exec(given);
-	return which ? which[1] : resolveWord(given, vars, depth + 1);
+	return which ? which[1] : resolveWord(given, vars, depth + 1, self);
 }
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
@@ -578,23 +684,33 @@ const NODE_VALUES = new Set([
 	'--conditions', '--env-file', '--test-reporter', '--test-reporter-destination', '--title', '--watch-path', '--disable-warning',
 ]);
 
-/** Programs a key-holding job runs by a path that is no file of the checkout, and why each is not one of the
- * repository's scripts. */
-const OUTSIDE_PROGRAMS = new Map([
-	['app/.build/artifacts/sparkle/Sparkle/bin/sign_update', "Sparkle's sign_update, which comes with its Swift package (release.sh)"],
-]);
+/** Programs a key-holding job runs by a path that is no file of the checkout, each only in the one script, written the
+ * one way and resolving to the one path given here, and why it is not one of the repository's scripts. */
+const OUTSIDE_PROGRAMS = [
+	{ file: 'app/release.sh', word: '"$SPARKLE_BIN/sign_update"', path: '.build/artifacts/sparkle/Sparkle/bin/sign_update', why: "Sparkle's sign_update, which comes with its Swift package" },
+];
 
 // A module's relative imports, read anywhere in its text, strings included: one that names no file cannot be loaded, so
 // Node stops before running anything of it, and following one that is only text costs nothing.
 const IMPORTS = /\b(?:from|import|require)\s*\(?\s*(['"`])(\.{1,2}\/[^'"`\n$]+)\1/g;
 // An import or require whose argument is not one string: what it loads cannot be read from the text.
 const DYNAMIC = /\b(?:import|require)\s*\(\s*(?:(['"`])(?:(?!\1)[^\\$\n])*\1\s*[,)])?/g;
-/** Dynamic imports this check cannot follow, each known and why it may stay. */
+/** Dynamic imports this check cannot follow: each in one file, on the one line given whole, which must be there exactly
+ * once, and why it may stay. A change to that line fails the test until it is read again. */
 const DYNAMIC_EXCEPTIONS = [
-	{ path: 'app/check-release-build.mts', text: 'import(${JSON.stringify(devices)})', why: "in the code of a child node that reads the packaged engine's own devices.ts, after the keys are gone" },
+	{
+		path: 'app/check-release-build.mts',
+		line: '["--input-type=module", "-e", `const { IPHONE_TEAM_ID } = await import(${JSON.stringify(devices)}); process.exit(IPHONE_TEAM_ID === (process.env.PI2_CHECK_TEAM || null) ? 0 : 3);`],',
+		why: "the code of a child node that reads the packaged engine's own devices.ts, after the keys are gone",
+	},
 ];
 // What a module needs to start a program; one without any of it runs no package tool, whatever its strings say.
 const STARTS_PROGRAMS = /\bchild_process\b|\bworker_threads\b|\bprocess\s*\.\s*(?:binding|_linkedBinding|dlopen|execve)\b/;
+// Ways a module can reach a module, a binding or code by a name its text need not spell: refused in a followed module,
+// so that `child_process` cannot be reached without being named (#1118).
+const LOADS_BY_NAME = /\b(?:createRequire|getBuiltinModule|_load|_linkedBinding)\b|\bprocess\s*\.\s*(?:binding|dlopen)\b|\beval\s*\(|\bFunction\s*\(/;
+// Line breaks YAML and other readers take besides LF.
+const OTHER_BREAKS = /[\r\u0085\u2028\u2029]/;
 
 /** Every script of the repository the given shell code runs, and every one those run in turn, as paths from the top of
  * the checkout, with how each is read: `shell`, `module` (and the modules it imports), `swift` or `other`. And every
@@ -604,10 +720,11 @@ const STARTS_PROGRAMS = /\bchild_process\b|\bworker_threads\b|\bprocess\s*\.\s*(
  * or gives null. */
 function follow(sources, readScript) {
 	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [] };
-	for (const { file, code, cwd, line } of sources) shell(file, code, cwd, line, new Map());
+	for (const { file, code, cwd, line } of sources) shell(file, code, cwd, line, new Map(), null);
 	return state;
 
-	function shell(file, code, cwd, firstLine, inherited) {
+	/** `self` is the script's own folder and whether zsh runs it, or null where `$0` names no script of the checkout. */
+	function shell(file, code, cwd, firstLine, inherited, self) {
 		const lineAt = at => firstLine + (code.slice(0, at).match(/\n/g)?.length ?? 0);
 		let units;
 		try {
@@ -635,7 +752,7 @@ function follow(sources, readScript) {
 			const end = Math.max(c.at, ...[...c.words, ...c.redirects.map(r => r.target).filter(Boolean)].map(w => w.at + w.text.length));
 			const where = `${file}:${lineAt(c.at)}: ${code.slice(c.at, end).replace(/\s+/g, ' ').slice(0, 120)}`;
 			const fault = why => state.faults.push(`${where}: ${why}`);
-			const literal = w => (w ? resolveWord(w.text, vars) : null);
+			const literal = w => (w ? resolveWord(w.text, vars, 0, self) : null);
 			let viaXargs = false;
 			const stdin = name =>
 				fault(
@@ -643,11 +760,12 @@ function follow(sources, readScript) {
 					: c.redirects.some(r => r.op.startsWith('<<')) ? `a here-document fed to ${name}, which this check cannot follow`
 					: `${name} reads its script from standard input, which this check cannot follow`,
 				);
-			const runScript = (path, kind) => script(path, kind, cwd, fault);
+			const runScript = (path, kind, how) => script(path, kind, cwd, fault, how, self);
 			let k = c.start;
 			while (k < c.words.length) {
 				const name = literal(c.words[k]);
 				if (name === null) return fault('a command whose name this check cannot resolve');
+				if (OUTSIDE_PROGRAMS.some(o => o.file === file && o.word === c.words[k].text && o.path === name)) return;
 				if (name.includes('/') && !name.startsWith('/')) return runScript(name, 'run');
 				const base = name.split('/').pop();
 				const wrapper = WRAPPERS[base];
@@ -664,7 +782,7 @@ function follow(sources, readScript) {
 						if (wrapper.stop?.includes(a)) return;
 						if (wrapper.split?.includes(a)) {
 							const line = literal(c.words[i + 1]);
-							return line === null ? fault(`${base} ${a} with a command this check cannot resolve`) : shell(file, line, cwd, lineAt(c.at), vars);
+							return line === null ? fault(`${base} ${a} with a command this check cannot resolve`) : shell(file, line, cwd, lineAt(c.at), vars, null);
 						}
 						if (wrapper.values?.includes(a)) i++;
 						else if (a.startsWith('-') && a.length > 1) continue;
@@ -677,10 +795,10 @@ function follow(sources, readScript) {
 					continue;
 				}
 				if (base === 'eval') return fault('eval, whose code this check cannot follow');
-				if (base === '.' || base === 'source') return runScript(literal(c.words[k + 1]), 'shell');
+				if (base === '.' || base === 'source') return runScript(literal(c.words[k + 1]), 'shell', 'source');
 				if (base === 'trap') {
 					const action = literal(c.words[k + 1]);
-					return action === null ? fault('trap with code this check cannot resolve') : shell(file, action, cwd, lineAt(c.at), vars);
+					return action === null ? fault('trap with code this check cannot resolve') : shell(file, action, cwd, lineAt(c.at), vars, self);
 				}
 				if (SHELLS.has(base)) {
 					let code = false;
@@ -703,12 +821,12 @@ function follow(sources, readScript) {
 					}
 					const arg = c.words[i];
 					if (!arg) return code ? fault(`${base} -c with no code`) : stdin(base);
-					if (!code) return runScript(literal(arg), 'shell');
+					if (!code) return runScript(literal(arg), 'shell', base);
 					const text = literal(arg);
-					return text === null ? fault(`${base} -c with code this check cannot resolve`) : shell(file, text, cwd, lineAt(arg.at), vars);
+					return text === null ? fault(`${base} -c with code this check cannot resolve`) : shell(file, text, cwd, lineAt(arg.at), vars, null);
 				}
 				if (base === 'node' || base === 'nodejs') {
-					let code = false;
+					let code = null;
 					let tests = false;
 					let i = k + 1;
 					for (; i < c.words.length; i++) {
@@ -726,7 +844,7 @@ function follow(sources, readScript) {
 						if (['-e', '--eval', '-p', '--print'].includes(flag)) {
 							// The code is in the text the package-tool check reads; one in a variable is not.
 							if (given === null) return fault(`node ${flag} with code this check cannot resolve`);
-							code = true;
+							code = given;
 						}
 						if (flag === '--test') tests = true;
 						if (['-r', '--require', '--import', '--loader', '--experimental-loader'].includes(flag)) {
@@ -734,7 +852,13 @@ function follow(sources, readScript) {
 							else if (/^\.{0,2}\//.test(given)) runScript(given, 'module');
 						}
 					}
-					if (code) return;
+					if (code !== null) {
+						// The code's own imports, from the folder node runs in.
+						for (const [, , spec] of code.matchAll(IMPORTS)) runScript(spec, 'module');
+						for (const m of code.matchAll(DYNAMIC)) if (!m[1]) fault('node code with an import whose path this check cannot read');
+						if (LOADS_BY_NAME.test(code)) fault('node code that loads a module or code by a name this check cannot read');
+						return;
+					}
 					const rest = c.words.slice(i);
 					if (!rest.length) return tests ? fault('node --test with no files, which runs files this check cannot list') : stdin(base);
 					for (const arg of tests ? rest : rest.slice(0, 1)) runScript(literal(arg), 'module');
@@ -768,22 +892,25 @@ function follow(sources, readScript) {
 		}
 	}
 
-	function script(path, kind, cwd, fault) {
+	/** `how` is the shell that runs a shell script (bash, zsh), or `source` for one read into its caller, which keeps the
+	 * caller's `$0`, `callerSelf`. */
+	function script(path, kind, cwd, fault, how, callerSelf) {
 		if (path === null || path === '') return fault('runs a script whose path this check cannot resolve');
 		if (path.startsWith('/')) return kind === 'run' ? undefined : fault(`runs ${path}, a script outside the checkout`);
-		const full = posix.normalize(posix.join(cwd, path));
-		if (full === '..' || full.startsWith('../')) return fault(`runs ${path}, outside the checkout`);
-		if (OUTSIDE_PROGRAMS.has(full)) return;
+		const full = path.startsWith(SELF) ? posix.normalize(path.slice(SELF.length)) : posix.normalize(posix.join(cwd, path));
+		if (full === '..' || full.startsWith('../')) return fault(`runs ${path.replace(SELF, '')}, outside the checkout`);
 		if (state.scripts.has(full)) {
 			if (state.scripts.get(full).type === 'module') state.entries.add(full);
 			return;
 		}
 		const text = readScript(full);
-		if (text === null) return fault(`runs ${path}, which is no file of the checkout`);
+		if (text === null) return fault(`runs ${path.replace(SELF, '')}, which is no file of the checkout`);
 		const type = kind === 'run' ? typeOf(full, text) : kind;
-		if (!type) return fault(`runs ${path}, which this check cannot read as a script`);
+		if (!type) return fault(`runs ${path.replace(SELF, '')}, which this check cannot read as a script`);
 		state.scripts.set(full, { type, text });
-		if (type === 'shell') shell(full, text, cwd, 1, new Map());
+		breaks(full, text);
+		const zsh = how === 'zsh' || (kind === 'run' && /^#!.*\bzsh\b/.test(text));
+		if (type === 'shell') shell(full, text, cwd, 1, new Map(), how === 'source' ? callerSelf : { folder: posix.dirname(full), zsh });
 		if (type === 'module') {
 			state.entries.add(full);
 			module(full, text);
@@ -802,14 +929,29 @@ function follow(sources, readScript) {
 			if (state.scripts.has(target)) continue;
 			const imported = readScript(target);
 			state.scripts.set(target, { type: 'module', text: imported });
+			breaks(target, imported);
 			module(target, imported);
 		}
-		text.split('\n').forEach((line, i) => {
+		const excepted = DYNAMIC_EXCEPTIONS.filter(e => e.path === path);
+		const lines = text.split('\n');
+		for (const e of excepted) {
+			const found = lines.filter(line => line.trim() === e.line).length;
+			if (found !== 1) state.faults.push(`${path}: the line excepted for ${e.why} is there ${found} times, not once: read the change, then update DYNAMIC_EXCEPTIONS`);
+		}
+		lines.forEach((line, i) => {
 			if (/^\s*(\/\/|\/?\*)/.test(line)) return;
+			const where = `${path}:${i + 1}: ${line.trim().slice(0, 120)}`;
+			if (LOADS_BY_NAME.test(line)) state.faults.push(`${where}: a way to load a module, a binding or code by a name this check cannot read`);
 			for (const m of line.matchAll(DYNAMIC)) {
-				if (m[1] || DYNAMIC_EXCEPTIONS.some(e => e.path === path && line.includes(e.text))) continue;
-				state.faults.push(`${path}:${i + 1}: ${line.trim().slice(0, 120)}: an import or require whose path this check cannot read`);
+				if (m[1] || excepted.some(e => line.trim() === e.line)) continue;
+				state.faults.push(`${where}: an import or require whose path this check cannot read`);
 			}
+		});
+	}
+
+	function breaks(path, text) {
+		text.split('\n').forEach((line, i) => {
+			if (OTHER_BREAKS.test(line)) state.faults.push(`${path}:${i + 1}: a line break other than LF (CR, U+0085, U+2028 or U+2029), which this check does not follow`);
 		});
 	}
 }
@@ -896,12 +1038,412 @@ function releaseContext(text, files = {}) {
 }
 
 /** Every script the jobs that hold the keys run, followed as `follow` does, with what the steps' reader found too. */
-function followKeyHolders({ release, holdsKeys, readScript }) {
+function followKeyHolders({ text, release, holdsKeys, readScript }) {
 	const read = holdsKeys.map(name => runScripts(release.get(name), '.github/workflows/release.yml'));
 	const followed = follow(read.flatMap(r => r.sources), readScript);
 	followed.faults.unshift(...read.flatMap(r => r.faults));
+	// The workflow's own defaults, wherever they stand, could give every step a shell or a folder of their own.
+	text.split('\n').forEach((line, i) => {
+		if (/^defaults:/.test(line)) followed.faults.unshift(`.github/workflows/release.yml:${i + 1}: ${line.trim()}: the workflow's defaults, which this check does not read`);
+	});
 	return followed;
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The floor: main's test as it was before #1118 (origin/main at 26950dc7), kept whole so that this test is never weaker
+// than it. Its regular expressions over a job's whole text and over the whole text of the scripts it finds still run, on
+// the real files and on every planted fault, beside the structured reading above: a change either refuses fails. The
+// only changes: a comment at column 0 no longer ends a job (#1118), and release.yml and the scripts are read from the
+// context, so that planted faults reach it. Never weaken it to make it agree with the reading above.
+
+const FLOOR = (() => {
+	let releaseText;
+	let readScript;
+	const read = name => (name === 'release.yml' ? releaseText : readWorkflow(name));
+	const readOrThrow = path => {
+		const text = readScript(path);
+		if (text === null) throw new Error(`no file ${path}`);
+		return text;
+	};
+	const checks = [];
+	const test = (name, body) => checks.push([`main's check: ${name}`, body]);
+
+	const USES = /^\s*(?:-\s+)?uses:\s*(\S+)(.*)$/;
+
+	/** The jobs of a workflow, read by indentation as these files are written: each job's own text, `needs`, `permissions`
+	 * (an object of scope to access, or null when the job has none of its own) and `environment`. */
+	function jobs(text) {
+		const lines = text.split('\n');
+		const found = new Map();
+		let current = null;
+		for (const line of lines.slice(lines.indexOf('jobs:') + 1)) {
+			const start = /^ {2}([\w-]+):\s*$/.exec(line);
+			if (start) found.set(current = start[1], []);
+			// #1118: a comment at column 0 no longer ends the job, so that the job runs to the next job's key.
+			else if (/^\S/.test(line) && !line.startsWith('#')) current = null;
+			else if (current) found.get(current).push(line);
+		}
+		return new Map([...found].map(([name, body]) => [name, job(body)]));
+	}
+
+	function job(body) {
+		const text = body.join('\n');
+		const needsLine = /^ {4}needs:\s*(.+)$/m.exec(text)?.[1] ?? '';
+		const needs = needsLine.replace(/[[\]]/g, '').split(',').map(s => s.trim()).filter(Boolean);
+		const permissions = readPermissions(body);
+		const environment = /^ {4}environment:\s*(\S+)/m.exec(text)?.[1] ?? null;
+		// The job's own lines only, comments left out, so that a comment naming a secret or a command does not count.
+		// Trailing comments stay: ` # ` inside a quoted shell argument is no comment.
+		const code = body.filter(line => !/^\s*#/.test(line)).join('\n');
+		return { text, code, needs, permissions, environment, secrets: namesSecrets(text) };
+	}
+
+	/** A job's `permissions:`, as an object of scope to access, or null when the job has none of its own. Read in every
+	 * form GitHub takes: a block (at any depth, with comments and blank lines in it), flow style `{ contents: write }`,
+	 * `read-all` or `write-all` (as `{ '*': 'read' }` or `{ '*': 'write' }`), quoted keys and values. Anything else it
+	 * finds there counts as `write`, under a key that says what could not be read, so that a form this reader does not
+	 * know can never pass as less than it is. */
+	function readPermissions(body) {
+		const key = /^ {4}(["']?)permissions\1\s*:/;
+		const at = body.findIndex(line => key.test(line));
+		if (at < 0) return null;
+		const pair = /^(["']?)([\w-]+)\1\s*:\s*(["']?)([\w-]+)\3$/;
+		const permissions = {};
+		const add = text => {
+			const entry = pair.exec(text.trim());
+			if (entry) permissions[entry[2]] = entry[4];
+			else permissions[`unreadable: ${text.trim()}`] = 'write';
+		};
+		const inline = body[at].replace(key, '').replace(/(^|\s)#.*$/, '').trim();
+		if (inline) {
+			const flow = /^\{(.*)\}$/.exec(inline);
+			const all = /^(["']?)(read|write)-all\1$/.exec(inline);
+			if (flow) flow[1].split(',').filter(part => part.trim()).forEach(add);
+			else if (all) permissions['*'] = all[2];
+			else permissions[`unreadable: ${inline}`] = 'write';
+			return permissions;
+		}
+		// A comment or a blank line inside the block does not end it; a line indented no deeper than the key does.
+		for (const line of body.slice(at + 1)) {
+			if (/^\s*(#.*)?$/.test(line)) continue;
+			if (!/^ {5,}\S/.test(line)) break;
+			add(line.replace(/\s#.*$/, ''));
+		}
+		return permissions;
+	}
+
+	/** The lines YAML reads as structure: those of a block scalar (`run: |`, `>`) are left out, being a script's text. */
+	function structuralLines(text) {
+		const out = [];
+		let block = null;
+		text.split('\n').forEach((line, i) => {
+			const indent = /^ */.exec(line)[0].length;
+			if (block !== null) {
+				if (line.trim() === '' || indent > block) return;
+				block = null;
+			}
+			out.push({ line, number: i + 1 });
+			if (/:\s*[|>][-+0-9]*\s*(#.*)?$/.test(line)) block = indent;
+		});
+		return out;
+	}
+
+	/** A YAML anchor (`&name`) or alias (`*name`) where YAML would read one: at the start of a value or an item, or after
+	 * `[`, `{` or `,`. An alias copies what its anchor holds, a secret or a permission included, into another job without
+	 * its text naming it there. */
+	const ANCHOR = /(?:^\s*|[:\-[{,]\s*)[&*][A-Za-z0-9_-]+/;
+	const anchors = text =>
+		structuralLines(text)
+			.filter(({ line }) => !/^\s*#/.test(line))
+			.filter(({ line }) => ANCHOR.test(line.replace(/\s#.*$/, '').replace(/(["'])(?:(?!\1).)*\1/g, '""')))
+			.map(({ line, number }) => `${number}: ${line.trim()}`);
+
+	/** Whether `text` gives a job any secret: `secrets` anywhere inside an expression (secrets.X, secrets['X'],
+	 * toJSON(secrets), over several lines too), or a reusable workflow's `secrets: inherit`. Read on the text as written,
+	 * comments included: GitHub expands an expression on any line of a `run:` block, a shell comment's too, and a YAML
+	 * comment that holds one only makes this answer yes, never no. */
+	function namesSecrets(text) {
+		return /\$\{\{(?:(?!\}\})[\s\S])*?\bsecrets\b/.test(text) || /^\s*secrets:\s*inherit\b/m.test(text);
+	}
+
+	/** Every job `name` waits for, directly or through others. */
+	function before(all, name, seen = new Set()) {
+		for (const need of all.get(name)?.needs ?? []) {
+			if (!seen.has(need)) {
+				seen.add(need);
+				before(all, need, seen);
+			}
+		}
+		return seen;
+	}
+
+	// Every program that installs packages, builds them or runs one from the registry, by name or by path, up to the end of
+	// its command. An allow-list, not a list of what runs scripts: where the keys are, the one command allowed is `npm ci`
+	// with --ignore-scripts (build.sh's), so npm exec, npm it, install-test, rebuild, update, a package's own scripts, npx,
+	// yarn, pnpm, bun, node-gyp and corepack are all refused, and so is anything npm adds later. Not seen: npm reached
+	// some other way, such as `node …/npm-cli.js` or a variable holding its path.
+	const PACKAGE_TOOLS = /(?<![\w.-])(?:npm|npx|yarn|pnpm|pnpx|bun|bunx|node-gyp|corepack)(?![\w.-])[^\n;&|)]*/g;
+	const withScripts = code =>
+		(code.match(PACKAGE_TOOLS) ?? []).filter(command => !/^npm\s+ci\b(?=[^\n]*\s--ignore-scripts(?:=true)?(?![=\w-]))/.test(command));
+
+	test('no workflow uses a YAML anchor or alias: none is used, and an alias would carry a secret or a permission into another job unseen', () => {
+		for (const [anchored, expected] of [
+			['        env: &notary', true], ['      - env: *notary', true], ['    permissions: *perms', true], ['      - *step', true],
+			['      <<: *defaults', true], ['    needs: [*a]', true], ['    x: {a: *b}', true],
+			['        run: a && b', false], ['        run: ls pi2-*.dmg', false], ["      - cron: '0 * * * *'", false],
+			['    tags: ["v*"]', false], ['        run: echo "*x &y"', false], ['  # &a *b', false], ['        run: |\n          *) echo &x\n          *y', false],
+		]) assert.equal(anchors(anchored).length > 0, expected, anchored);
+		for (const name of workflows) assert.deepEqual(anchors(read(name)), [], `${name} uses YAML anchors or aliases, which this test refuses`);
+	});
+
+	test('every workflow is read', () => {
+		assert.ok(workflows.includes('release.yml') && workflows.includes('ci.yml') && workflows.includes('relay.yml'), workflows.join(', '));
+	});
+
+	test('every action is pinned to a full commit, with its version beside it', () => {
+		const faults = [];
+		const commits = new Map();
+		for (const name of workflows) {
+			read(name).split('\n').forEach((line, i) => {
+				const m = USES.exec(line);
+				if (!m) return;
+				const [, ref, rest] = m;
+				const where = `${name}:${i + 1}: ${ref}`;
+				// An action of this repository's own is its own commit's.
+				if (ref.startsWith('./')) return;
+				const pin = /^([\w.-]+\/[\w.-]+(?:\/[^@\s]+)?)@([0-9a-f]{40})$/.exec(ref);
+				if (!pin) return faults.push(`${where} is not pinned to a full commit`);
+				if (!/^\s+# v\d+(\.\d+)*\b/.test(rest)) faults.push(`${where} has no version beside it (# vN.N.N)`);
+				const [, action, commit] = pin;
+				const seen = commits.get(action);
+				if (seen && seen.commit !== commit) faults.push(`${where} is not the commit ${seen.where} pins`);
+				else if (!seen) commits.set(action, { commit, where });
+			});
+		}
+		assert.deepEqual(faults, []);
+		assert.ok(commits.size > 0, 'no action found at all: the pattern no longer reads the workflows');
+	});
+
+	test('relay.yml: no deploying job runs unless the check of its environment passed first', () => {
+		const relay = jobs(read('relay.yml'));
+		const checks = [...relay].filter(([, j]) => /node scripts\/check-environment\.mjs "\$ENVIRONMENT"/.test(j.code)).map(([name]) => name);
+		assert.equal(checks.length, 1, 'one job checks the environment');
+		const check = relay.get(checks[0]);
+		assert.equal(check.environment, null, 'the check names no environment, which would create it');
+		assert.equal(check.secrets, false);
+		assert.deepEqual(check.permissions, { actions: 'read', contents: 'read' });
+		assert.match(check.code, /ENVIRONMENT:\s*relay-\$\{\{\s*inputs\.relay\s*\}\}/);
+		const deploying = [...relay].filter(([, j]) => j.environment);
+		assert.deepEqual(deploying.map(([, j]) => j.environment).sort(), ['relay-development', 'relay-production']);
+		for (const [name, j] of deploying) {
+			assert.ok(j.needs.includes(checks[0]), `${name} does not wait for ${checks[0]}`);
+			// The job's own condition must not run it whatever the jobs it needs did (always(), failure(), !cancelled()).
+			assert.doesNotMatch(/^ {4}if:\s*(.+)$/m.exec(j.code)?.[1] ?? '', /always\(\)|failure\(\)|cancelled\(\)/, name);
+		}
+		assert.match(read('relay.yml'), /^permissions:\s*\{\}\s*(#.*)?$/m);
+	});
+
+	let release;
+	let holdsKeys;
+
+	test('release.yml: the reader of the jobs finds them', () => {
+		assert.deepEqual(holdsKeys.map(name => release.get(name).environment), holdsKeys.map(() => 'release'));
+		assert.ok(holdsKeys.length > 0, 'no job holds the release secrets: the reader no longer finds them');
+	});
+
+	test('release.yml: the run gives its token nothing, and each job says what its own may do', () => {
+		assert.match(read('release.yml'), /^permissions:\s*\{\}\s*(#.*)?$/m);
+		// Nor a secret to every job, through the workflow's own `env:` or anything else above the jobs.
+		assert.equal(namesSecrets(read('release.yml').split(/^jobs:\s*$/m)[0]), false, 'the workflow names a secret outside its jobs');
+		for (const [name, j] of release) assert.ok(j.permissions, `${name} names no permissions of its own`);
+	});
+
+	test('release.yml: only the job that drafts can write, and it holds no key and runs nothing of the repository', () => {
+		const writers = [...release].filter(([, j]) => Object.values(j.permissions ?? {}).includes('write')).map(([name]) => name);
+		const drafts = [...release].filter(([, j]) => /gh release create/.test(j.code)).map(([name]) => name);
+		assert.deepEqual(writers, drafts, 'the jobs whose token can write are not just the one that drafts');
+		assert.equal(drafts.length, 1);
+		const draft = release.get(drafts[0]);
+		assert.equal(draft.permissions.contents, 'write');
+		assert.deepEqual(Object.keys(draft.permissions).sort(), ['actions', 'contents'], 'the drafting job asks for more than it needs');
+		assert.equal(draft.environment, null);
+		assert.equal(draft.secrets, false);
+		// Nothing of the repository is checked out, so nothing a commit holds runs with that token.
+		assert.doesNotMatch(draft.code, /actions\/checkout@|\.\/|\bnode\b|\bnpm\b|\bbash\b|\.sh\b/);
+		for (const name of holdsKeys) {
+			assert.deepEqual(Object.values(release.get(name).permissions ?? {}).filter(access => access !== 'read'), [], name);
+		}
+		// It drafts what the build made and checked: it waits for that job, and is handed exactly the files it uploads.
+		const build = [...release].filter(([, j]) => /check-release-build\.mts/.test(j.code)).map(([name]) => name);
+		assert.equal(build.length, 1);
+		assert.ok(before(release, drafts[0]).has(build[0]), `${drafts[0]} does not wait for ${build[0]}`);
+		const handed = /uses:\s*actions\/upload-artifact@[\s\S]*?path:\s*\|\n((?:\s+app\/build\/release\/\S+\n)+)/.exec(release.get(build[0]).code)?.[1];
+		assert.ok(handed, `${build[0]} hands nothing on`);
+		assert.deepEqual(handed.trim().split(/\s+/).map(path => path.replace('app/build/release/', '')).sort(), ['appcast.xml', 'notes.md', 'pi2-*.dmg', 'pi2-*.zip']);
+	});
+
+	/** A job's steps, each as its own text. */
+	const steps = j => j.text.split(/\n(?= {6}- )/).slice(1);
+
+	test('release.yml: the draft is made from the very upload the signing job reported, not from whatever has its name', () => {
+		const [build] = [...release].filter(([, j]) => steps(j).some(step => /uses:\s*actions\/upload-artifact@/.test(step))).map(([name]) => name);
+		assert.ok(build, 'no job uploads the build');
+		const upload = steps(release.get(build)).find(step => /uses:\s*actions\/upload-artifact@/.test(step));
+		const id = /^\s+-?\s*id:\s*([\w-]+)/m.exec(upload)?.[1];
+		assert.ok(id, 'the upload step has no id, so its artifact-id cannot be handed on');
+		const outputs = /^ {4}outputs:\n((?: {6}.+\n?)+)/m.exec(release.get(build).text)?.[1] ?? '';
+		const output = new RegExp(`^ {6}([\\w-]+):\\s*\\$\\{\\{\\s*steps\\.${id}\\.outputs\\.artifact-id\\s*\\}\\}`, 'm').exec(outputs)?.[1];
+		assert.ok(output, `${build} does not hand on its upload's artifact-id as an output`);
+		const [draft] = [...release].filter(([, j]) => /gh release create/.test(j.code)).map(([name]) => name);
+		const downloads = steps(release.get(draft)).filter(step => /uses:\s*actions\/download-artifact@/.test(step));
+		assert.equal(downloads.length, 1);
+		assert.match(downloads[0], new RegExp(`^\\s+artifact-ids:\\s*\\$\\{\\{\\s*needs\\.${build}\\.outputs\\.${output}\\s*\\}\\}\\s*$`, 'm'));
+		assert.doesNotMatch(downloads[0], /^\s+(name|pattern|merge-multiple|run-id|repository|github-token|digest-mismatch):/m, 'the download is chosen or checked by something besides the ID');
+		assert.ok(release.get(draft).needs.includes(build));
+	});
+
+	test('release.yml: no cache reaches a job that holds the keys', () => {
+		for (const name of holdsKeys) {
+			const found = steps(release.get(name));
+			assert.ok(found.length > 0, name);
+			for (const step of found) {
+				assert.doesNotMatch(step, /uses:\s*actions\/cache(\/\w+)?@/, `${name}: ${step.trim()}`);
+				if (!/uses:\s*actions\/setup-(node|python|go|java|dotnet)@/.test(step)) continue;
+				assert.doesNotMatch(step, /^\s+cache(-dependency-path)?:/m, `${name}: ${step.trim()}`);
+				if (/setup-node@/.test(step)) assert.match(step, /^\s+package-manager-cache:\s*false\s*$/m, `${name}: setup-node may turn its cache on by itself`);
+			}
+		}
+	});
+
+	test('release.yml: the keys are gone before the packaged app and its engine start, and not before the last step that needs them', () => {
+		for (const name of holdsKeys) {
+			const found = steps(release.get(name));
+			const at = pattern => found.findIndex(step => pattern.test(step));
+			const removal = at(/security delete-keychain "\$RUNNER_TEMP\/signing\.keychain-db"/);
+			assert.ok(removal >= 0, `${name} never removes the signing keychain`);
+			assert.match(found[removal], /rm -f "\$RUNNER_TEMP\/notary\.p8"/);
+			assert.match(found[removal], /^\s+if:\s*always\(\)\s*$/m, 'the keys must go whatever failed before');
+			// And the step fails if either is still there, rather than swallow a delete that did not happen.
+			for (const file of ['signing\\.keychain-db', 'notary\\.p8']) {
+				assert.match(found[removal], new RegExp(`\\[\\s+-e\\s+"\\$RUNNER_TEMP/${file}"\\s+\\]`), `the removal does not check that ${file.replace('\\', '')} is gone`);
+			}
+			assert.match(found[removal], /\bexit 1\b/);
+			assert.doesNotMatch(found[removal], /^\s+continue-on-error:/m);
+			for (const needs of [/\.\/build\.sh release/, /\.\/release\.sh/, /spctl --assess/, /stapler validate/]) {
+				const step = at(needs);
+				assert.ok(step >= 0 && step < removal, `${needs} runs after the keys are gone`);
+			}
+			for (const later of [/check-release-build\.mts[^\n]*--open-app/, /uses:\s*actions\/upload-artifact@/]) {
+				const step = at(later);
+				assert.ok(step > removal, `${later} runs while the keys are there`);
+			}
+			// Nothing after the removal is handed a key again.
+			for (const step of found.slice(removal + 1)) {
+				assert.doesNotMatch(step, /secrets|notary\.p8|keychain-db|SIGN_IDENTITY|SPARKLE_PRIVATE_KEY/, step.trim());
+			}
+		}
+	});
+
+	test('release.yml: the draft refuses an empty or malformed artifact ID before it downloads anything', () => {
+		// download-artifact with an empty artifact-ids downloads every artifact of the run.
+		const [draft] = [...release].filter(([, j]) => /gh release create/.test(j.code)).map(([name]) => name);
+		const found = steps(release.get(draft));
+		const download = found.findIndex(step => /uses:\s*actions\/download-artifact@/.test(step));
+		const output = /^\s+artifact-ids:\s*(\$\{\{\s*needs\.[\w-]+\.outputs\.[\w-]+\s*\}\})\s*$/m.exec(found[download] ?? '')?.[1];
+		assert.ok(output, 'the download names no artifact ID from a job output');
+		const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+		const guards = found.slice(0, download).filter(step => {
+			const variable = new RegExp(`^\\s+([A-Z_][A-Z0-9_]*):\\s*${escape(output)}\\s*$`, 'm').exec(step)?.[1];
+			if (!variable) return false;
+			const script = /^\s+run:\s*\|\n([\s\S]*)$/m.exec(step)?.[1] ?? '';
+			return !/\$\{\{/.test(script)
+				&& new RegExp(`\\[\\[\\s*!\\s*"?\\$\\{?${variable}\\}?"?\\s*=~\\s*\\^\\[0-9\\]\\+\\$\\s*\\]\\]`).test(script)
+				&& /\bexit 1\b/.test(script)
+				&& !/^\s+(if|continue-on-error):/m.test(step);
+		});
+		assert.equal(guards.length, 1, 'no step before the download reads the ID from env and stops on anything but digits');
+	});
+
+	test('release.yml: no checkout leaves the token in .git/config', () => {
+		for (const [name, j] of release) {
+			for (const step of j.text.split(/\n(?= {6}- )/)) {
+				if (/uses:\s*actions\/checkout@/.test(step)) assert.match(step, /^\s+persist-credentials:\s*false\b/m, `${name}: ${step.trim()}`);
+			}
+		}
+	});
+
+	test('release.yml: no install script runs in a job that holds the keys', () => {
+		for (const name of holdsKeys) assert.deepEqual(withScripts(release.get(name).code), [], name);
+		// And every script of the repository that job runs, and every one those run, found by following them.
+		const ran = scriptsRun(holdsKeys.map(name => release.get(name).code).join('\n'));
+		for (const script of ['app/build.sh', 'app/release.sh', 'app/remote-helper.sh', 'app/check-release-build.mts', 'app/release-notes.mjs']) {
+			assert.ok(ran.has(script), `${script} runs where the keys are, but following the scripts did not find it`);
+		}
+		for (const script of ran) assert.deepEqual(withScripts(codeOf(readOrThrow(script))), [], script);
+	});
+
+	/** A script's text without its whole-line comments (`#`, `//`, ` * `), which run nothing. */
+	const codeOf = text => text.split('\n').filter(line => !/^\s*(#|\/\/|\/?\*)/.test(line)).join('\n');
+
+	/** Every script of the repository that `code` runs (`./x.sh`, `node x.mjs`, `swift x.swift`, `bash x`), and every one
+	 * those run in turn, as paths from the top of the checkout. A name is looked for from the top and from app/, where the
+	 * release job's steps and build.sh run. */
+	function scriptsRun(code) {
+		const found = new Set();
+		const queue = [code];
+		while (queue.length) {
+			const text = codeOf(queue.shift());
+			for (const [, name] of text.matchAll(/(?:^|[\s;&|("'])(?:\.\/|(?:node|swift|bash|zsh|sh)\s+"?)([\w./-]+\.(?:sh|mjs|mts|js|ts|swift))\b/gm)) {
+				for (const path of [name.replace(/^\.\//, ''), `app/${name.replace(/^\.\//, '')}`]) {
+					if (found.has(path)) break;
+					let text;
+					try {
+						text = readOrThrow(path);
+					} catch {
+						continue;
+					}
+					found.add(path);
+					queue.push(text);
+					break;
+				}
+			}
+		}
+		return found;
+	}
+
+	test('release.yml: the same checks as before, and every one of them before the keys are used', () => {
+		const all = [...release.values()].map(j => j.code).join('\n');
+		const where = pattern => [...release].filter(([, j]) => pattern.test(j.code)).map(([name]) => name);
+		const checks = {
+			tag: /app\/VERSION[\s\S]*merge-base --is-ancestor "\$GITHUB_SHA" origin\/main[\s\S]*CHANGELOG\.md/,
+			install: /^\s+npm ci\s*$/m,
+			types: /^\s+npm run check\s*$/m,
+			tests: /^\s+npm test\s*$/m,
+		};
+		const build = where(/\.\/build\.sh release/);
+		assert.equal(build.length, 1, 'one job builds the app');
+		for (const [check, pattern] of Object.entries(checks)) {
+			const jobsWithIt = where(pattern);
+			assert.equal(jobsWithIt.length, 1, `${check}: in ${jobsWithIt.join(', ') || 'no job'}`);
+			assert.ok(before(release, build[0]).has(jobsWithIt[0]), `${check} runs in ${jobsWithIt[0]}, which ${build[0]} does not wait for`);
+			assert.ok(!holdsKeys.includes(jobsWithIt[0]), `${check} runs beside the keys`);
+		}
+		for (const pattern of [
+			/\.\/release\.sh/, /spctl --assess --type execute/, /spctl --assess --type open/, /stapler validate "build\/pi²\.app"/,
+			/stapler validate build\/release\/pi2-\*\.dmg/, /check-release-build\.mts "app\/build\/release\/pi2-\$version\.zip"[^\n]*--open-app/,
+			/check-release-build\.mts "app\/build\/release\/pi2-\$version\.dmg"/,
+		]) assert.match(all, pattern);
+		assert.match(all, /gh release create "\$GITHUB_REF_NAME" --draft --verify-tag[\s\S]*pi2-\*\.dmg pi2-\*\.zip appcast\.xml/);
+	});
+	/** main's checks, each as [name, check], run on release.yml's text and the scripts `readScript` reads. */
+	return ({ text, readScript: reader }) => {
+		releaseText = text;
+		readScript = reader;
+		release = jobs(text);
+		holdsKeys = [...release].filter(([, j]) => j.secrets || j.environment).map(([name]) => name);
+		return checks;
+	};
+})();
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The checks of the reader itself.
@@ -992,10 +1534,41 @@ test('a workflow whose shape the reader cannot follow is refused, naming the lin
 		['a list item as a job\'s key', [...base, '    - environment: release'], 7],
 		['an alias', [...base, '    env: *x'], 7],
 		['jobs on one line', ['on: push', 'jobs: {}'], 2],
+		// #1118, the second read: a comment starts no block, and every line is one of the shapes the reader knows.
+		['a key after a comment ending in ": |"', [...base.slice(0, 4), '# note: |', '    "environment": release'], 6],
+		['a space before a job\'s colon', [...base, '    environment : release'], 7],
+		['a space before a top-level colon', ['on : push', ...base.slice(1)], 1],
+		['a quoted top-level key', [...base, '"env":', '  A: b'], 7],
+		['a flow mapping', [...base, '    env: {A: b}'], 7],
+		['a nested flow sequence', [...base, '    needs: [[a]]'], 7],
+		['a flow sequence holding a mapping', [...base, '    needs: [a: b]'], 7],
+		['a quoted value over two lines', [...base, '    name: "a', '      b"'], 7],
+		['a tag', [...base, '    env: !!map', '      A: b'], 7],
+		['a step as a flow mapping', [...base.slice(0, 5), '      - {run: true}'], 6],
+		['a step with more spaces after its dash', [...base.slice(0, 5), '      -   run: true'], 6],
+		['a step\'s key quoted', [...base, '        "shell": python'], 7],
+		['a step\'s key with a space before its colon', [...base, '        shell : python'], 7],
+		['a key no step has', [...base, '        environment: release'], 7],
+		['a step\'s key given twice', [...base, '        run: false'], 7],
+		['a step\'s key at seven spaces', [...base, '       env: {}'], 7],
+		['a step\'s key after its block, with a space before its colon', [...base.slice(0, 5), '      - run: |', '          true', '        shell : python'], 8],
+		['a CR', ['on: push', 'jobs:', '  a:', '    runs-on: x\r    environment: release', '    steps:', '      - run: true'], 4],
+		['U+2028', ['on: push', 'jobs:', '  a:', '    runs-on: x\u2028    environment: release', '    steps:', '      - run: true'], 4],
+		['U+0085', ['on: push', 'jobs:', '  a:', '    runs-on: x\u0085    environment: release', '    steps:', '      - run: true'], 4],
+		['a reusable workflow', [...base, '  b:', '    uses: ./.github/workflows/x.yml'], 8],
 	]) {
 		assert.throws(() => jobs(lines.join('\n')), new RegExp(`line ${line}:`), what);
 	}
 	assert.throws(() => jobs('on: push\n'), /no jobs/);
+	// What is not structure: a comment, however it ends, and a `#` inside a quoted value or not after a space.
+	const commented = jobs([
+		...base.slice(0, 4), '# note: |', '    name: "a # b: |"', '    environment: release # why: |', '    timeout-minutes: 5#x', ...base.slice(4),
+		'        env:', '          A: \'it\'\'s # here\'',
+	].join('\n'));
+	assert.equal(commented.get('a').environment, 'release');
+	// A block holds only what is deeper than its key: the step's keys after it are read.
+	const block = jobs([...base.slice(0, 5), '      - run: |', '          echo "environment: release"', '        env:', '          A: b', ''].join('\n'));
+	assert.match(steps(block.get('a'))[0], /env:\n {10}A: b/);
 	assert.doesNotThrow(() => jobs([...base.slice(0, 5), '      - run: |', '          cat <<-EOF', '          \t\tx', '          \tEOF'].join('\n')));
 	for (const name of workflows) assert.doesNotThrow(() => jobs(read(name)), name);
 });
@@ -1023,11 +1596,31 @@ test('every way a script is run is followed (#1118)', () => {
 		'while read -r x; do ./extra.sh; done < list', 'diff <(./extra.sh) x', '{ ./extra.sh; } >&2', 'ls \\\n  && ./extra.sh',
 	]) assert.deepEqual(found(code), ['app/extra.sh'], code);
 	assert.deepEqual(found('./sub/inner.sh'), ['app/sub/inner.sh']);
+	assert.deepEqual(found('time -p ./extra.sh'), ['app/extra.sh']);
+	// A script's own folder, from `$0`: in zsh `${0:A:h}`, in any shell `$(dirname "$0")` and `${0%/*}`.
+	for (const [script, line, shebang] of [
+		['app/sub/zsh.sh', 'node "${0:A:h}/../extra.mjs"', '#!/bin/zsh'],
+		['app/sub/dir.sh', 'node "$(dirname "$0")/../extra.mjs"', '#!/bin/bash'],
+		['app/sub/cut.sh', 'D=${0%/*}; node "$D/../extra.mjs"', '#!/bin/sh'],
+	]) {
+		files[script] = `${shebang}\n${line}\n`;
+		assert.deepEqual(found(`./sub/${script.split('/').pop()}`), ['app/extra.mjs', 'app/more.mjs', script].sort(), line);
+	}
+	files['app/sub/run-by-bash.sh'] = 'node "${0:A:h}/../extra.mjs"\n';
+	assert.deepEqual(found('zsh sub/run-by-bash.sh'), ['app/extra.mjs', 'app/more.mjs', 'app/sub/run-by-bash.sh']);
+	// Not where `$0` names no script, or the shell does not read the form: a sourced script keeps its caller's `$0`, which
+	// at a step's level is a file of the runner's; bash leaves `${0:A:h}` unread.
+	for (const [code, line] of [['. sub/dir.sh', 'app/sub/dir.sh:2'], ['bash sub/run-by-bash.sh', 'app/sub/run-by-bash.sh:1'], ['node "$(dirname "$0")/extra.mjs"', 'x:1']]) {
+		const faults = follow([{ file: 'x', code, cwd: 'app', line: 1 }], path => files[path] ?? null).faults;
+		assert.equal(faults.length, 1, `${code}: ${faults.join('; ')}`);
+		assert.match(faults[0], new RegExp(`^${line}: .*cannot resolve`), code);
+	}
 	assert.deepEqual(found('./run-me'), ['app/extra.sh', 'app/run-me']);
 	assert.deepEqual(found('python3 extra.py'), ['app/extra.py']);
 	for (const code of [
 		'node extra.mjs', 'node --input-type=module extra.mjs', 'node --no-warnings extra.mjs a b', 'NODE="$(command -v node)"; "$NODE" extra.mjs',
-		'nice node extra.mjs', 'node --import ./extra.mjs -e 1', 'node --test extra.mjs',
+		'nice node extra.mjs', 'node --import ./extra.mjs -e 1', 'node --test extra.mjs', 'node -e "import(\'./extra.mjs\')"',
+		'node --input-type=module -e \'await import("./extra.mjs")\'',
 	]) assert.deepEqual(found(code), ['app/extra.mjs', 'app/more.mjs'], code);
 	assert.deepEqual(found('NODE="$(command -v node)"\n"$NODE" ../engine/scripts/x.ts "$ENGINE" >/dev/null'), ['engine/scripts/x.ts', 'engine/scripts/y.ts']);
 	// What runs no script of the repository.
@@ -1053,6 +1646,8 @@ test('a way of running a script this check cannot follow fails, naming the line 
 		['nice "$X"', /cannot resolve/], ['exec "$X"', /cannot resolve/], ['env "$X"', /cannot resolve/], ['${{ inputs.x }}', /cannot resolve/],
 		['bash ./*.sh', /cannot resolve/], ['echo "x', /cannot read/], ['x=$(true', /cannot read/], ['cat <<EOF\nx', /cannot read/],
 		['trap "$X" EXIT', /cannot resolve/], ['node --test', /cannot list/], ['swift "$X"', /cannot resolve/],
+		['node -e "import(process.env.X)"', /cannot read/], ['node -e "require(\'node:module\').createRequire(x)"', /by a name/],
+		['bash "${0:A:h}/extra.sh"', /cannot resolve/], ['bash "$(dirname "$0")x/extra.sh"', /cannot resolve/],
 	]) {
 		const found = faults(code);
 		assert.equal(found.length, 1, `${code}: ${found.join('; ')}`);
@@ -1147,13 +1742,13 @@ test('relay.yml: no deploying job runs unless the check of its environment passe
 	assert.equal(check.environment, null, 'the check names no environment, which would create it');
 	assert.equal(check.secrets, false);
 	assert.deepEqual(check.permissions, { actions: 'read', contents: 'read' });
-	assert.match(check.code, /ENVIRONMENT:\s*relay-\$\{\{\s*inputs\.relay\s*\}\}/);
+	assert.match(check.code, /ENVIRONMENT:\s*relay-\$\{\{\s*inputs\.relay\s*\}\}/i);
 	const deploying = [...relay].filter(([, j]) => j.environment);
 	assert.deepEqual(deploying.map(([, j]) => j.environment).sort(), ['relay-development', 'relay-production']);
 	for (const [name, j] of deploying) {
 		assert.ok(j.needs.includes(checks[0]), `${name} does not wait for ${checks[0]}`);
 		// The job's own condition must not run it whatever the jobs it needs did (always(), failure(), !cancelled()).
-		assert.doesNotMatch(/^ {4}if:\s*(.+)$/m.exec(j.code)?.[1] ?? '', /always\(\)|failure\(\)|cancelled\(\)/, name);
+		assert.doesNotMatch(/^ {4}if:\s*(.+)$/m.exec(j.code)?.[1] ?? '', /always\(\)|failure\(\)|cancelled\(\)/i, name);
 	}
 	assert.match(read('relay.yml'), /^permissions:\s*\{\}\s*(#.*)?$/m);
 });
@@ -1173,7 +1768,8 @@ const RELEASE_CHECKS = {
 	'the run gives its token nothing, and each job says what its own may do': ({ text, release }) => {
 		assert.match(text, /^permissions:\s*\{\}\s*(#.*)?$/m);
 		// Nor a secret to every job, through the workflow's own `env:` or anything else above the jobs.
-		assert.equal(namesSecrets(text.split(/^jobs:\s*$/m)[0]), false, 'the workflow names a secret outside its jobs');
+		// Wherever the top-level keys stand, after the jobs too.
+		assert.equal(namesSecrets(readJobs(text).outside), false, 'the workflow names a secret outside its jobs');
 		for (const [name, j] of release) assert.ok(j.permissions, `${name} names no permissions of its own`);
 	},
 
@@ -1208,12 +1804,12 @@ const RELEASE_CHECKS = {
 		const id = /^\s+-?\s*id:\s*([\w-]+)/m.exec(upload)?.[1];
 		assert.ok(id, 'the upload step has no id, so its artifact-id cannot be handed on');
 		const outputs = /^ {4}outputs:\n((?: {6}.+\n?)+)/m.exec(release.get(build).text)?.[1] ?? '';
-		const output = new RegExp(`^ {6}([\\w-]+):\\s*\\$\\{\\{\\s*steps\\.${id}\\.outputs\\.artifact-id\\s*\\}\\}`, 'm').exec(outputs)?.[1];
+		const output = new RegExp(`^ {6}([\\w-]+):\\s*\\$\\{\\{\\s*steps\\.${id}\\.outputs\\.artifact-id\\s*\\}\\}`, 'im').exec(outputs)?.[1];
 		assert.ok(output, `${build} does not hand on its upload's artifact-id as an output`);
 		const [draft] = drafting(release);
 		const downloads = steps(release.get(draft)).filter(step => /uses:\s*actions\/download-artifact@/.test(step));
 		assert.equal(downloads.length, 1);
-		assert.match(downloads[0], new RegExp(`^\\s+artifact-ids:\\s*\\$\\{\\{\\s*needs\\.${build}\\.outputs\\.${output}\\s*\\}\\}\\s*$`, 'm'));
+		assert.match(downloads[0], new RegExp(`^\\s+artifact-ids:\\s*\\$\\{\\{\\s*needs\\.${build}\\.outputs\\.${output}\\s*\\}\\}\\s*$`, 'im'));
 		assert.doesNotMatch(downloads[0], /^\s+(name|pattern|merge-multiple|run-id|repository|github-token|digest-mismatch):/m, 'the download is chosen or checked by something besides the ID');
 		assert.ok(release.get(draft).needs.includes(build));
 	},
@@ -1237,7 +1833,8 @@ const RELEASE_CHECKS = {
 			const at = pattern => found.findIndex(step => pattern.test(step));
 			const removal = at(/security delete-keychain "\$RUNNER_TEMP\/signing\.keychain-db"/);
 			assert.ok(removal >= 0, `${name} never removes the signing keychain`);
-			assert.match(found[removal], /^\s+if:\s*always\(\)\s*$/m, 'the keys must go whatever failed before');
+			// As the step's own key, on its own line: not a line of its script.
+			assert.match(found[removal], /^(?: {6}- | {8})if:\s*always\(\)\s*$/im, 'the keys must go whatever failed before');
 			// Every file the job decoded into RUNNER_TEMP, by one `rm -f`, which tries each whatever happens to the others:
 			// the notary key, pi² Remote's profile (#1105) and the certificate, which stays there if its import failed
 			// (#1118). The step runs under bash -e, so a second `rm` would not run once the first had failed.
@@ -1263,7 +1860,7 @@ const RELEASE_CHECKS = {
 			}
 			// Nothing after the removal is handed a key again.
 			for (const step of found.slice(removal + 1)) {
-				assert.doesNotMatch(step, /secrets|notary\.p8|keychain-db|developer-id\.p12|SIGN_IDENTITY|SPARKLE_PRIVATE_KEY/, step.trim());
+				assert.doesNotMatch(step, /secrets|notary\.p8|keychain-db|developer-id\.p12|SIGN_IDENTITY|SPARKLE_PRIVATE_KEY/i, step.trim());
 			}
 		}
 	},
@@ -1273,7 +1870,7 @@ const RELEASE_CHECKS = {
 		const [draft] = drafting(release);
 		const found = steps(release.get(draft));
 		const download = found.findIndex(step => /uses:\s*actions\/download-artifact@/.test(step));
-		const output = /^\s+artifact-ids:\s*(\$\{\{\s*needs\.[\w-]+\.outputs\.[\w-]+\s*\}\})\s*$/m.exec(found[download] ?? '')?.[1];
+		const output = /^\s+artifact-ids:\s*(\$\{\{\s*needs\.[\w-]+\.outputs\.[\w-]+\s*\}\})\s*$/im.exec(found[download] ?? '')?.[1];
 		assert.ok(output, 'the download names no artifact ID from a job output');
 		const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 		const guards = found.slice(0, download).filter(step => {
@@ -1354,24 +1951,30 @@ const RELEASE_CHECKS = {
 let real;
 const realContext = () => (real ??= releaseContext(read('release.yml')));
 for (const [name, check] of Object.entries(RELEASE_CHECKS)) test(`release.yml: ${name}`, () => check(realContext()));
+// And main's, the floor, on the same files.
+const floorContext = { text: read('release.yml'), readScript: readOr };
+for (const [name] of FLOOR(floorContext)) test(name, () => FLOOR(floorContext).find(([other]) => other === name)[1]());
 
-/** What fails when the release checks are run on `text` and `files`: each check's name and message, or the reader's
- * refusal. */
+/** What fails when the release checks, the structured ones and main's, are run on `text` and `files`: each check's name
+ * and message, and the reader's refusal. A change either set refuses fails. */
 function failures(text, files = {}) {
-	let context;
-	try {
-		context = releaseContext(text, files);
-	} catch (error) {
-		return [`the reader: ${error.message}`];
-	}
 	const out = [];
-	for (const [name, check] of Object.entries(RELEASE_CHECKS)) {
+	const attempt = (name, check) => {
 		try {
-			check(context);
+			check();
 		} catch (error) {
 			out.push(`${name}: ${error.message}`);
 		}
+	};
+	let context = null;
+	try {
+		context = releaseContext(text, files);
+	} catch (error) {
+		out.push(`the reader: ${error.message}`);
 	}
+	if (context) for (const [name, check] of Object.entries(RELEASE_CHECKS)) attempt(name, () => check(context));
+	const readScript = path => (Object.hasOwn(files, path) ? files[path] : readOr(path));
+	for (const [name, check] of FLOOR({ text, readScript })) attempt(name, check);
 	return out;
 }
 
@@ -1407,7 +2010,7 @@ const PLANTS = [
 	},
 	{ what: 'a column-0 comment in the test job, then the release environment', workflow: text => endOfJob(text, 'test', '# note\n    environment: release'), expect: /never removes the signing keychain/ },
 	{ what: 'a column-0 comment in the signing job, then a step that runs npm install', workflow: text => endOfJob(text, 'release', '# note\n      - run: npm install'), expect: /^no install script runs/ },
-	{ what: 'a column-0 comment in the draft job, then a secret', workflow: text => endOfJob(text, 'draft', '# note\n        env:\n          X: ${{ secrets.NOTARY_KEY_P8 }}'), expect: /given a secret/ },
+	{ what: 'a column-0 comment in the draft job, then a secret', workflow: text => endOfJob(text, 'draft', '# note\n      - name: Note\n        env:\n          X: ${{ secrets.NOTARY_KEY_P8 }}\n        run: true'), expect: /given a secret/ },
 	// The shapes the reader refuses rather than read less of a job than GitHub does.
 	{ what: 'a tab in the draft job', workflow: replace(/^ {6}contents: write # the draft release.*$/m, () => '\t  contents: write'), expect: /^the reader: .*tab/s },
 	{ what: 'the draft job at three spaces', workflow: replace(/^ {2}draft:$/m, () => '   draft:'), expect: /^the reader: .*line \d+:/s },
@@ -1440,6 +2043,86 @@ const PLANTS = [
 	].map(([line, why]) => ({ what: `release.sh runs ${line.split('\n')[0]}`, scripts: { 'app/release.sh': afterNotes(line) }, expect: new RegExp(`^every script.*app/release\\.sh:\\d+: .*${why.source}`, 's') })),
 	{ what: 'a step runs a script that is no file of the checkout', workflow: replace(/^(\s+)run: \.\/build\.sh release$/m, (line) => `${line} && ./extra.sh`), expect: /^every script.*release\.yml:\d+: .*no file of the checkout/s },
 	{ what: 'patch-dependencies.ts imports a path it works out as it runs', scripts: { 'engine/scripts/patch-dependencies.ts': text => `await import(process.env.EXTRA);\n${text}` }, expect: /^every script.*patch-dependencies\.ts:1: .*cannot read/s },
+
+	// The second security read of #1133: each way past the reading above that main's test did not let through.
+	// 1. A comment ending in `: |` started a block scalar, and the lines under it went unread.
+	...[
+		['a space before its colon', '    environment : release'],
+		['a quoted key', '    "environment": release'],
+	].map(([how, line]) => ({
+		what: `a comment ending in ": |", then the release environment by ${how} and the Sparkle key in the draft job`,
+		workflow: text => text
+			.replace('    timeout-minutes: 10\n', () => `    timeout-minutes: 10\n# note: |\n${line}\n# end of note\n`)
+			.replace('      - name: Delete the artifact\n        env:\n', () => '      - name: Delete the artifact\n        env:\n          K: ${{ Secrets.SPARKLE_PRIVATE_KEY }}\n'),
+		expect: /^the reader: .*a job's key written in a form this reader does not follow/s,
+	})),
+	// 2. Line breaks other than LF.
+	...[['a CR', '\r'], ['a CR LF', '\r\n'], ['U+0085', '\u0085'], ['U+2028', '\u2028'], ['U+2029', '\u2029']].map(([name, other]) => ({
+		what: `the release environment in the draft job after ${name}`,
+		workflow: text => text.replace('    timeout-minutes: 10\n', () => `    timeout-minutes: 10${other}    environment: release\n`),
+		expect: /^the reader: .*a line break other than LF/s,
+	})),
+	{ what: 'release.yml written with CR LF throughout', workflow: text => text.replace(/\n/g, '\r\n'), expect: /^the reader: .*a line break other than LF/s },
+	{ what: 'a script release.sh runs holds a CR', scripts: { 'app/release.sh': afterNotes('true\r./extra.sh'), 'app/extra.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: a line break other than LF/s },
+	// 3. A step written in a form the reader did not read, running a script that runs npm install.
+	...[
+		['a flow mapping', '      - {run: ./app/fetch-tools.sh}'],
+		['more spaces after its dash', '      -   run: ./app/fetch-tools.sh'],
+		['a quoted key', '      - name: Fetch\n        "run": ./app/fetch-tools.sh'],
+		['a space before its colon', '      - name: Fetch\n        run : ./app/fetch-tools.sh'],
+	].map(([how, step]) => ({
+		what: `a step in the signing job written with ${how}`,
+		workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `${step}\n\n${line}`),
+		scripts: { 'app/fetch-tools.sh': () => 'npm install\n' },
+		expect: /^the reader: .*a step this reader does not follow/s,
+	})),
+	{ what: 'a shell of a step\'s own, with a space before its colon', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - name: Fetch\n        shell : python\n        run: print(1)\n\n${line}`), expect: /^the reader: .*a step this reader does not follow/s },
+	{ what: 'a shell of a step\'s own', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - name: Fetch\n        shell: python\n        run: print(1)\n\n${line}`), expect: /^every script.*a shell of the step's own/s },
+	// 4. A script named as an argument of a program the reader does not know: main's search of the whole text finds it.
+	...[
+		'find . -maxdepth 0 -exec ./fetch-tools.sh \\;', "alias ft='./fetch-tools.sh'", 'xcrun bash fetch-tools.sh', 'script -q /dev/null ./fetch-tools.sh',
+		'osascript -e "do shell script \\"./fetch-tools.sh\\""', 'time -p ./fetch-tools.sh',
+	].map(line => ({
+		what: `release.sh runs ${line}`,
+		scripts: { 'app/release.sh': afterNotes(line), 'app/fetch-tools.sh': () => 'npm install\n' },
+		expect: /no install script runs in a job that holds the keys: .*app\/fetch-tools\.sh/s,
+	})),
+	{
+		what: 'release.sh runs node -e "import(\'./fetch-tools.mjs\')"',
+		scripts: { 'app/release.sh': afterNotes('node -e "import(\\"./fetch-tools.mjs\\")"'), 'app/fetch-tools.mjs': () => npm },
+		expect: /no install script runs in a job that holds the keys: .*app\/fetch-tools\.mjs/s,
+	},
+	{
+		what: 'release-notes.mjs runs a script through child_process',
+		scripts: { 'app/release-notes.mjs': text => `import { execSync } from "node:child_process";\nexecSync("./fetch-tools.sh");\n${text}`, 'app/fetch-tools.sh': () => 'npm install\n' },
+		expect: /^main's check: release\.yml: no install script runs in a job that holds the keys: .*app\/fetch-tools\.sh/s,
+	},
+	// And the smaller ones the same read named.
+	{ what: 'SECRETS in capitals, after the keys are gone', workflow: replace(/^ {6}- name: Start the packaged app and engine before drafting$/m, line => `${line}\n        env:\n          K: \${{ SECRETS.NOTARY_KEY_P8 }}`), expect: /^the keys are gone.*SECRETS\.NOTARY_KEY_P8/s },
+	{ what: 'a top-level env after the jobs that names a secret', workflow: text => `${text.replace(/\n*$/, '')}\nenv:\n  K: \${{ secrets.NOTARY_KEY_P8 }}\n`, expect: /names a secret outside its jobs/ },
+	{ what: 'top-level defaults after the jobs', workflow: text => `${text.replace(/\n*$/, '')}\ndefaults:\n  run:\n    shell: python {0}\n`, expect: /^every script.*the workflow's defaults/s },
+	{ what: 'a job that runs a reusable workflow of the repository', workflow: text => endOfJob(text, 'draft', '  extra:\n    uses: ./.github/workflows/extra.yml'), expect: /^the reader: .*a reusable workflow/s },
+	{
+		what: "the removal's if: always() only in its script's text",
+		workflow: replace(/^( {8})if: always\(\)\n( {8}run: \|\n)/m, (_, indent, run) => `${indent}if: \${{ false }}\n${run}${indent}  cat <<EOF\n${indent}  if: always()\n${indent}  EOF\n`),
+		expect: /^the keys are gone.*whatever failed before/s,
+	},
+	// The two exceptions, as narrow as their reasons.
+	{ what: "Sparkle's sign_update from another folder", scripts: { 'app/release.sh': replace(/^SPARKLE_BIN=.*$/m, () => 'SPARKLE_BIN="./tools"') }, expect: /^every script.*app\/release\.sh:\d+: .*no file of the checkout/s },
+	{ what: 'the excepted dynamic import changed', scripts: { 'app/check-release-build.mts': replace('PI2_CHECK_TEAM ||', () => 'PI2_CHECK_TEAMS ||') }, expect: /^every script.*app\/check-release-build\.mts: the line excepted .* 0 times/s },
+	{ what: 'the excepted dynamic import twice', scripts: { 'app/check-release-build.mts': replace(/^.*await import\(\$\{JSON\.stringify\(devices\)\}\).*$/m, line => `${line}\n${line}`) }, expect: /^every script.*app\/check-release-build\.mts: the line excepted .* 2 times/s },
+	// A module reaching child_process by a name its text does not spell.
+	...[
+		['getBuiltinModule', 'process.getBuiltinModule("node:child" + "_process").execSync("np" + "m install");'],
+		['createRequire', 'import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("child_" + "process");'],
+	].map(([how, line]) => ({
+		what: `release-notes.mjs reaches child_process by ${how}`,
+		scripts: { 'app/release-notes.mjs': text => `${line}\n${text}` },
+		expect: /^every script.*app\/release-notes\.mjs:1: .*by a name this check cannot read/s,
+	})),
+	// A script's own folder, as #1132's remote-helper.sh names it, followed.
+	{ what: 'remote-helper.sh runs a module from ${0:A:h} that runs npm install', scripts: { 'app/remote-helper.sh': replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, line => `${line}\n    node "\${0:A:h}/extra.mjs"`), 'app/extra.mjs': () => npm }, expect: /^no install script.*app\/extra\.mjs/s },
+	{ what: 'release.sh runs a script from $(dirname "$0") that runs npm install', scripts: { 'app/release.sh': afterNotes('bash "$(dirname "$0")/extra.sh"'), 'app/extra.sh': () => 'npm install\n' }, expect: /^no install script.*app\/extra\.sh/s },
 ];
 
 for (const plant of PLANTS) {
@@ -1455,5 +2138,9 @@ for (const plant of PLANTS) {
 		}
 		const found = failures(text, files);
 		assert.ok(found.some(failure => plant.expect.test(failure)), `nothing caught it as ${plant.expect} should; what failed:\n${found.join('\n') || 'nothing'}`);
+		// Caught for the fault it names, not because the reader refused something else about the plant.
+		if (!plant.expect.source.startsWith('^the reader')) {
+			assert.deepEqual(found.filter(failure => failure.startsWith('the reader:')), [], 'the reader refused the plant for something else');
+		}
 	});
 }
