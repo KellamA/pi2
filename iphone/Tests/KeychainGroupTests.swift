@@ -43,6 +43,31 @@ import Testing
         })
     }
 
+    /// The notice records (#1084) are the one other kind of item allowed in the shared group, and every query of them
+    /// names it: the add, the read, the take, the forgetting by need, the listing for the bound and the wipe. Never the
+    /// app's own group, never synchronised, and readable after the first unlock on this phone only.
+    @Test func everyQueryOfTheNoticeRecordsNamesTheSharedGroup() throws {
+        let token = try #require(PushNoticeToken.make())
+        let record = PushNoticeRecord(item: "i", need: "n-1", kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: Date())
+        let addition = try PushNoticeKeychain.addition(record, as: token, group: Self.shared)
+        let queries = [
+            PushNoticeKeychain.base(group: Self.shared), PushNoticeKeychain.one(token, group: Self.shared), addition,
+            PushNoticeKeychain.reading(token, group: Self.shared), PushNoticeKeychain.ofNeed("n-1", group: Self.shared),
+            PushNoticeKeychain.listing(group: Self.shared),
+        ]
+        for query in queries {
+            #expect(query[kSecAttrAccessGroup as String] as? String == Self.shared)
+            #expect(query[kSecAttrService as String] as? String == PushNoticeKeychain.service)
+            #expect(query[kSecAttrSynchronizable as String] as? Bool == false)
+            #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == true)
+        }
+        #expect(addition[kSecAttrAccessible as String] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+        #expect(addition[kSecAttrLabel as String] as? String == "n-1")
+        #expect(PushNoticeKeychain.service != SystemKeychain.service, "apart from the keys, so that no key's query reaches a record")
+        // The store is made with the shared group the extension and the app both name, and none without it.
+        #expect(PushNoticeKeychain.shared == nil && KeychainGroup.id == nil, "an unsigned build has no group, and no store")
+    }
+
     @Test func noItemIsWrittenOrReadWithoutBothGroups() throws {
         // A build that cannot work out its groups keeps nothing in the Keychain, rather than leave the group to iOS.
         let keychain = SystemKeychain(groups: nil)

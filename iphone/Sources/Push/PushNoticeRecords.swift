@@ -139,14 +139,58 @@ struct PushNoticeKeychain: PushNoticeRecords {
 
     static var shared: PushNoticeKeychain? { KeychainGroup.id.map { PushNoticeKeychain(group: $0) } }
 
-    private func base() -> [String: Any] {
+    // Every query is made by one of the static functions below, each from `base(group:)`, so that every add, read,
+    // delete and list names the shared group (`KeychainGroupTests` checks each).
+
+    /// What every query of the records holds: their class and service, the shared group, the data-protection Keychain,
+    /// and never synchronised.
+    static func base(group: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
+            kSecAttrService as String: service,
             kSecAttrAccessGroup as String: group,
             kSecUseDataProtectionKeychain as String: true,
             kSecAttrSynchronizable as String: false,
         ]
+    }
+
+    /// One record, by its token.
+    static func one(_ token: String, group: String) -> [String: Any] {
+        var query = base(group: group)
+        query[kSecAttrAccount as String] = token
+        return query
+    }
+
+    /// Adding a record: labelled with its need, readable after the first unlock, on this phone only.
+    static func addition(_ record: PushNoticeRecord, as token: String, group: String) throws -> [String: Any] {
+        var attributes = one(token, group: group)
+        attributes[kSecAttrLabel as String] = record.need ?? ""
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        attributes[kSecValueData as String] = try JSONEncoder().encode(record)
+        return attributes
+    }
+
+    /// Reading a record's data.
+    static func reading(_ token: String, group: String) -> [String: Any] {
+        var query = one(token, group: group)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        return query
+    }
+
+    /// Every record of a need.
+    static func ofNeed(_ need: String, group: String) -> [String: Any] {
+        var query = base(group: group)
+        query[kSecAttrLabel as String] = need
+        return query
+    }
+
+    /// Listing every record's attributes (its account and when it was made), for the bound.
+    static func listing(group: String) -> [String: Any] {
+        var query = base(group: group)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        return query
     }
 
     func keep(_ record: PushNoticeRecord, as token: String) throws {
@@ -154,23 +198,14 @@ struct PushNoticeKeychain: PushNoticeRecords {
         // The bound rests on the listing: a store that cannot be listed takes no record (and the notice's buttons
         // then answer nothing), rather than grow past it.
         try makeRoom(now: record.kept)
-        var attributes = base()
-        attributes[kSecAttrAccount as String] = token
-        attributes[kSecAttrLabel as String] = record.need ?? ""
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        attributes[kSecValueData as String] = try JSONEncoder().encode(record)
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+        let status = SecItemAdd(try Self.addition(record, as: token, group: group) as CFDictionary, nil)
         guard status == errSecSuccess else { throw PushNoticeKeychainError(status: status) }
     }
 
     func read(_ token: String) throws -> PushNoticeRecord? {
         guard PushNoticeToken.isWellFormed(token) else { return nil }
-        var query = base()
-        query[kSecAttrAccount as String] = token
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemCopyMatching(Self.reading(token, group: group) as CFDictionary, &result)
         switch status {
         case errSecSuccess:
             guard let data = result as? Data else { return nil }
@@ -189,31 +224,24 @@ struct PushNoticeKeychain: PushNoticeRecords {
     /// The Keychain deletes an item once: only the call that deleted it hears `errSecSuccess`.
     func take(_ token: String) -> Bool {
         guard PushNoticeToken.isWellFormed(token) else { return false }
-        var query = base()
-        query[kSecAttrAccount as String] = token
-        return SecItemDelete(query as CFDictionary) == errSecSuccess
+        return SecItemDelete(Self.one(token, group: group) as CFDictionary) == errSecSuccess
     }
 
     func forget(needs: Set<String>) {
         for need in needs where !need.isEmpty {
-            var query = base()
-            query[kSecAttrLabel as String] = need
-            SecItemDelete(query as CFDictionary)
+            SecItemDelete(Self.ofNeed(need, group: group) as CFDictionary)
         }
     }
 
     func wipe() {
-        SecItemDelete(base() as CFDictionary)
+        SecItemDelete(Self.base(group: group) as CFDictionary)
     }
 
     /// Forgets what is old, then the oldest, until one more fits under `PushNoticeCheck.most` (`toForget`), by the
     /// date the Keychain made each item; throws if the records cannot be listed.
     private func makeRoom(now: Date) throws {
-        var query = base()
-        query[kSecReturnAttributes as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitAll
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemCopyMatching(Self.listing(group: group) as CFDictionary, &result)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw PushNoticeKeychainError(status: status) }
         let kept = (result as? [[String: Any]] ?? []).compactMap { attributes -> (token: String, kept: Date)? in
             guard let token = attributes[kSecAttrAccount as String] as? String else { return nil }
