@@ -6,12 +6,13 @@
 // production taking App Attest's development environment or other categories, source maps uploaded, an `unsafe` block
 // of `false` or `null` values, a deploy with no token. That a `.env` file planted in relay/ is not read by Wrangler (it
 // could send the token elsewhere). And what a real deploy shows of Wrangler's output (deploy-output.mjs), on Wrangler's
-// own lines: the version, its errors, never the account's subdomain, e-mail address or accounts (#1162).
+// own lines and through deploy.mjs with a stand-in Wrangler: the version, its errors, its status, never the account's
+// subdomain, e-mail address or accounts (#1162).
 //
 //   npm run test-deploy
 
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
@@ -233,4 +234,88 @@ test("a failed deploy shows Wrangler's error lines and codes alone, the subdomai
 	]);
 	const shown = lines.join("\n");
 	for (const secret of ["owners-subdomain", "owner@example.com", "Owner's Account"]) assert.equal(shown.includes(secret), false, secret);
+});
+
+test("the rarer forms of the subdomain on an error line are hidden too", () => {
+	const lines = failureLines(
+		[
+			"✘ [ERROR] Could not register 'owners-subdomain' as your workers.dev subdomain.",
+			"✘ [ERROR] Could not register `owners-subdomain` as your `workers.dev` subdomain.",
+			"✘ [ERROR] https://pi2-relay-production.owners_subdomain.workers.dev did not answer.",
+			"✘ [ERROR] https://pi2-relay-production.owners-subdomain\u3002workers\u3002dev did not answer.",
+			"✘ [ERROR] The token of someone@example.invalid cannot do this [code: 10000]",
+		].join("\n"),
+	);
+	assert.deepEqual(lines, [
+		"✘ [ERROR] Could not register '<subdomain>' as your workers.dev subdomain.",
+		"✘ [ERROR] Could not register `<subdomain>` as your `workers.dev` subdomain.",
+		"✘ [ERROR] https://pi2-relay-production.<subdomain>.workers.dev did not answer.",
+		"✘ [ERROR] https://pi2-relay-production.<subdomain>\u3002workers\u3002dev did not answer.",
+		"✘ [ERROR] The token of <e-mail> cannot do this [code: 10000]",
+	]);
+});
+
+// deploy.mjs itself, end to end, with a stand-in for Wrangler in a copy of relay/ whose node_modules is the real one's
+// entries linked one by one but for `.bin/wrangler`: so that a deploy.mjs that echoed Wrangler's output again, as
+// before #1162, fails here. The stand-in reads what to do from CLOUDFLARE_ACCOUNT_ID, the one value of the test's own
+// that deploy.mjs passes on; the token is a made-up one, and nothing reaches Cloudflare.
+const STAND_IN = `#!/usr/bin/env node
+const mode = process.env.CLOUDFLARE_ACCOUNT_ID;
+const address = "  https://pi2-relay-production.zq-madeup-sub.workers.dev";
+if (mode === "succeed") {
+	console.log("Uploaded pi2-relay-production (1.00 sec)\\nDeployed pi2-relay-production triggers (0.50 sec)\\n" + address);
+	console.log("Current Version ID: 0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b");
+	process.exit(0);
+}
+if (mode === "signal") process.kill(process.pid, "SIGKILL");
+console.log(address);
+console.error("✘ [ERROR] A request to the Cloudflare API (/accounts/x/workers/scripts/pi2-relay-production) failed.\\n\\n  Authentication error [code: 10000]\\n");
+console.log("Getting User settings...\\n👋 You are logged in with an User API Token, associated with the email someone@example.invalid.");
+console.log("│ Account Name     │ Account ID │\\n│ Zq Madeup Account │ x          │");
+process.exit(1);
+`;
+
+function standInDeploy(mode) {
+	const stand = join(root, "stand-in");
+	if (!existsSync(stand)) {
+		cpSync(copy, stand, { recursive: true, filter: (path) => !path.slice(copy.length).startsWith("/node_modules") });
+		writeFileSync(join(stand, "wrangler.jsonc"), original);
+		const modules = join(relay, "node_modules");
+		mkdirSync(join(stand, "node_modules/.bin"), { recursive: true });
+		for (const entry of readdirSync(modules)) if (entry !== ".bin") symlinkSync(join(modules, entry), join(stand, "node_modules", entry));
+		for (const entry of readdirSync(join(modules, ".bin"))) {
+			if (entry !== "wrangler") symlinkSync(join(modules, ".bin", entry), join(stand, "node_modules/.bin", entry));
+		}
+		writeFileSync(join(stand, "node_modules/.bin/wrangler"), STAND_IN, { mode: 0o755 });
+	}
+	const run = spawnSync(process.execPath, [join(stand, "scripts/deploy.mjs"), "production"], {
+		cwd: stand,
+		env: { PATH: process.env.PATH ?? "", HOME: join(root, "home"), CLOUDFLARE_API_TOKEN: "made-up", CLOUDFLARE_ACCOUNT_ID: mode },
+		encoding: "utf8",
+	});
+	return { status: run.status, output: `${run.stdout}${run.stderr}` };
+}
+
+function showsNothingOfTheAccount(output) {
+	for (const secret of ["zq-madeup-sub", "someone@example.invalid", "Zq Madeup Account", "Account Name"]) {
+		assert.equal(output.includes(secret), false, `a deploy showed ${secret}:\n${output}`);
+	}
+}
+
+test("a real deploy that succeeds shows its version, and nothing of Wrangler's that names the account", () => {
+	const run = standInDeploy("succeed");
+	assert.equal(run.status, 0, run.output);
+	assert.match(run.output, /deploy: deployed: production, version 0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b/);
+	showsNothingOfTheAccount(run.output);
+});
+
+test("a real deploy that fails keeps Wrangler's status and shows its error lines alone", () => {
+	const run = standInDeploy("fail");
+	assert.equal(run.status, 1, run.output);
+	assert.match(run.output, /deploy: wrangler: Authentication error \[code: 10000\]/);
+	assert.match(run.output, /Wrangler failed \(exit 1\)/);
+	showsNothingOfTheAccount(run.output);
+	const killed = standInDeploy("signal");
+	assert.equal(killed.status, 1, killed.output);
+	showsNothingOfTheAccount(killed.output);
 });
