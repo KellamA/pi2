@@ -33,7 +33,7 @@ import { arrive, unwatch, watch, watched } from "./wakes.ts";
 import { agentVariables } from "./variables.ts";
 import { unlessMessaged } from "./heed.ts";
 import { testSwitch } from "./testswitches.ts";
-import { forgetRun, killLater, killRemaining, type Listed, type LeftOver, leftOverLog, type NewRun, newRun, noteProcess, processes, RUN_VARIABLE, type RunProcess, signallable, stopLeftOver, stopOutside } from "./processes.ts";
+import { forgetRun, killLater, killRemaining, type Listed, type LeftOver, leftOverLog, type NewRun, newRun, noteProcess, type Outside, processes, RUN_VARIABLE, type RunProcess, signallable, stopLeftOver, stopOutside } from "./processes.ts";
 
 /** How much of a command's output is kept: its end. The buffer is cut back to this once it holds twice as much. */
 export const KEEP_CHARS = 128 * 1024;
@@ -47,6 +47,17 @@ export const READ_LINES = 1_500;
 const READ_BYTES = 40_000;
 /** After SIGTERM, how long a command gets before SIGKILL; after it exits, how long the rest of its output may take. */
 const GRACE_MS = 3_000;
+/**
+ * How long a stop may look for what the command started outside its process group (processes.ts `stopOutside`), all of
+ * its `ps` and `lsof` together. On a Mac with a load average of ten they took a fifth of a second; the stop's answer and
+ * what is said of its end wait for the look, so it gives up long before the two minutes a proof after a crash may take,
+ * and the stop is then of the group alone. `PI2_STOP_LOOK_MS` sets another, for a test of a look that runs out of time;
+ * a release engine ignores it (testswitches.ts).
+ */
+const LOOK_MS = (() => {
+	const given = Number(testSwitch("PI2_STOP_LOOK_MS"));
+	return Number.isFinite(given) && given > 0 ? given : 5_000;
+})();
 /** How long the call that starts a command waits to see whether it fails at once, such as a program that is not there. */
 const SETTLE_MS = 1_000;
 /** On a clean stop of the engine, how long commands get between SIGTERM and SIGKILL. The app waits five seconds for the engine. */
@@ -100,7 +111,7 @@ type Command = {
 	 */
 	marker?: string;
 	/** Once a stop has looked: what it found the command had started outside its process group, and signalled. */
-	outside?: Promise<[number, Listed][]>;
+	outside?: Promise<Outside>;
 	/** The end of what it has printed, standard output and errors together as they arrived. */
 	output: string;
 	/** How many characters it has printed in all, and how many of them the agent has been given. */
@@ -291,14 +302,17 @@ function stop(command: Command, how: string, graceMs = GRACE_MS): Promise<void> 
 		setTimeout(() => signalGroup(child, "SIGKILL"), graceMs).unref();
 		// And what it started that left its group, which the group's signal does not reach: only what is proved its own, by
 		// its run's file or marker (processes.ts), and in the same way, SIGTERM and then SIGKILL after the grace.
-		command.outside = stopOutside(command.marker, child.pid, graceMs).then(
+		command.outside = stopOutside(command.marker, child.pid, graceMs, LOOK_MS).then(
 			(found) => {
-				if (found.length > 0) engine?.log(logName(command.id, command.conversationId), `stopped ${found.length} process${found.length === 1 ? "" : "es"} it had started outside its process group:`, found.map(([pid]) => pid).join(" "));
+				const name = logName(command.id, command.conversationId);
+				if (found.unfinished) engine?.log("the look for what", name, `started outside its process group did not finish within ${LOOK_MS} ms, so nothing outside the group was signalled`);
+				const { stopped } = found;
+				if (stopped.length > 0) engine?.log(name, `stopped ${stopped.length} process${stopped.length === 1 ? "" : "es"} it had started outside its process group:`, stopped.map(([pid]) => pid).join(" "));
 				return found;
 			},
 			(error) => {
 				engine?.log("could not look for what", logName(command.id, command.conversationId), "started outside its process group:", error instanceof Error ? error.message : error);
-				return [];
+				return { stopped: [], unfinished: false };
 			},
 		);
 	}
@@ -721,7 +735,7 @@ function backgroundDeclaration(subChat: boolean) {
 			"Work with the commands you started in the background in this conversation, with bash and `background: true`. Actions:\n" +
 			"- list: each one's id, its command, whether it is running or how it ended, and how much of its output you have not read.\n" +
 			`- read: what \`id\` has printed since you last read it, standard output and errors together, and whether it is still running. With \`wait\`, when there is nothing new it waits up to that many seconds (${MAX_WAIT_SECONDS} at most) for more output or for the command to end; a longer pause costs more than reading again. With \`tail\`, it gives the last \`tail\` lines instead, read or not, and what counts as read stays as it was.\n` +
-			"- stop: stop `id` and everything it started, and give what it printed since you last read it. What it started that left its process group (`setsid`, `detached: true`) is stopped only where pi² can tell it is the command's own, by `PI2_RUN` in its environment or the run's file still open; anything else outside the group keeps running.\n" +
+			"- stop: stop `id` and everything it started, and give what it printed since you last read it. What it started that left its process group (`setsid`, `detached: true`) is stopped only where pi² can tell it came from the command, by `PI2_RUN` in its environment or the run's file still open, which includes a helper it started that is still running (a tmux server, an ssh master, an app it launched); anything else outside the group keeps running.\n" +
 			(subChat ? "" : "- wake: wake you when running `id` ends, with how it ended and the end of its output.\n") +
 			`Only the last ${KEEP_CHARS / 1024} KB a command printed is kept, and one read gives at most ${READ_CHARS.toLocaleString("en-US")} characters or ${READ_LINES.toLocaleString("en-US")} lines: read again for the rest.`,
 		parameters: obj({
@@ -790,10 +804,11 @@ export const background: Feature = (_host, running) => {
 			if (action === "stop") {
 				const was = isRunning(command);
 				if (was) await awaitWithContext(stop(command, STOPPED_BY_AGENT), context);
-				const outside = was ? (await awaitWithContext(command.outside ?? Promise.resolve([]), context)).length : 0;
+				const looked = was ? await awaitWithContext(command.outside ?? Promise.resolve<Outside>({ stopped: [], unfinished: false }), context) : undefined;
+				const outside = looked?.stopped.length ?? 0;
 				const rest = unread(command);
 				const lead = was
-					? `Stopped ${command.id} (\`${commandLine(command.command)}\`) and everything it started, after ${elapsed((command.ended?.at ?? Date.now()) - command.startedAt)}.${outside === 0 ? "" : ` That included ${outside === 1 ? "1 process" : `${outside} processes`} it had started outside its process group.`}`
+					? `Stopped ${command.id} (\`${commandLine(command.command)}\`) and everything it started, after ${elapsed((command.ended?.at ?? Date.now()) - command.startedAt)}.${outside === 0 ? "" : ` That included ${outside === 1 ? "1 process" : `${outside} processes`} it had started outside its process group.`}${looked?.unfinished === true ? " The look for what it had started outside its process group did not finish in time, so nothing outside the group was stopped." : ""}`
 					: `${command.id} (\`${commandLine(command.command)}\`) was already over: it ${standing(command)}.`;
 				return { output: text(`${lead}${rest.text === "" ? "" : `\nWhat it printed since you last read it:\n${rest.text}`}${rest.waiting > 0 ? `\n[${count(rest.waiting)} more: read again for them.]` : ""}`), details: details() };
 			}
@@ -930,11 +945,10 @@ export const background: Feature = (_host, running) => {
 			for (const command of live) if (command.child !== undefined) signalGroup(command.child, "SIGKILL");
 			// What each stop proved it had started outside its group, and found by now: the SIGKILL the stop arranged for after
 			// the grace would come after the engine is gone, so whatever of it is still there, and still the same, is ended here.
-			const outside = await Promise.race([Promise.all(live.map((command) => command.outside ?? [])), pause(0).then(() => [])]);
-			await killRemaining(outside.flat());
-			// Only groups whose first process is gone: the others were just ended whole through it.
+			const outside = await Promise.race([Promise.all(live.map((command) => command.outside?.then((found) => found.stopped) ?? [])), pause(0).then(() => [])]);
+			// Only groups whose first process is gone: the others were just ended whole through it. One look at `ps` for both.
 			const leaderless = new Set(live.filter((command) => command.child !== undefined && reaped(command.child)).map((command) => command.child!.pid));
-			await killRemaining((await listing).filter(([, each]) => leaderless.has(each.group)));
+			await killRemaining([...outside.flat(), ...(await listing).filter(([, each]) => leaderless.has(each.group))]);
 			// A moment for their ends to come in, so engine.log has them.
 			await Promise.race([ended, pause(500)]);
 		},

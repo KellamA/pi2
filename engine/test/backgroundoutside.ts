@@ -105,10 +105,10 @@ const setsidSleep = (file: string) =>
 /** The process group and session leader `pid` is in, as `ps` says. */
 const groupOf = (pid: number) => Number(execFileSync("/bin/ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).trim());
 
-const boot = () => {
+const boot = (switches: Record<string, string> = {}) => {
 	const log = openSync(engineLog, "a");
 	try {
-		return spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", log] });
+		return spawn(process.execPath, [main], { env: { ...env, ...switches }, stdio: ["ignore", "ignore", log] });
 	} finally {
 		closeSync(log);
 	}
@@ -118,7 +118,7 @@ let engine: ChildProcess = boot();
 /** Processes the test itself started, outside any command. */
 const own: ChildProcess[] = [];
 try {
-	const client = await Client.attach(engine);
+	let client = await Client.attach(engine);
 	const work = join(scratch, "work");
 	mkdirSync(work);
 	const { id: projectId } = await aProject(client, work, []);
@@ -196,6 +196,35 @@ try {
 		await until("the person's stop ended it and what it started outside its group", () => !alive(leader) && !alive(outside), { patience: AFTER_GRACE_MS });
 		assert.ok(readFileSync(engineLog, "utf8").includes(`background command ${bg} of conversation ${z} stopped 1 process it had started outside its process group: ${outside}`), "engine.log names it");
 		step("the person's Stop ends what the command started outside its group too, and engine.log says so");
+	}
+
+	// ---- A look that runs out of time signals nothing outside the group: the stop is of the group alone, and says so
+	{
+		await stop(engine);
+		// A limit of a millisecond, which no `ps` meets: the look always runs out of time (PI2_STOP_LOOK_MS, a test switch).
+		engine = boot({ PI2_STOP_LOOK_MS: "1" });
+		client = await Client.attach(engine);
+		await client.call("conversation.open", { id: z });
+		const child = pidFile("late");
+		const leaderFile = pidFile("late-leader");
+		const { details } = await client.tool(z, `/background ${detachedNode(child)}; echo $$ > ${q(leaderFile)}; sleep ${LONG_SECONDS}`);
+		const bg = details.background.id as string;
+		const [leader, outside] = [await pidIn(leaderFile), await pidIn(child)];
+		const answer = await client.background(z, { action: "stop", id: bg });
+		assert.match(
+			answer.text,
+			new RegExp(`^Stopped ${bg} \\(.*\\) and everything it started, after \\d+ seconds?\\. The look for what it had started outside its process group did not finish in time, so nothing outside the group was stopped\\.$`),
+			answer.text,
+		);
+		await until("the command's group stopped", () => !alive(leader), { patience: AFTER_GRACE_MS });
+		await sleep(AFTER_GRACE_MS);
+		assert.ok(alive(outside), "what it started outside its group was not signalled");
+		assert.ok(
+			readFileSync(engineLog, "utf8").includes(`the look for what background command ${bg} of conversation ${z} started outside its process group did not finish within 1 ms, so nothing outside the group was signalled`),
+			"engine.log says the look ran out of time",
+		);
+		process.kill(outside, "SIGKILL");
+		step("a look outside the group that runs out of time signals nothing outside it; the stop is of the group alone, and the answer and engine.log say so");
 	}
 	console.log("PASS");
 	passed = true;
