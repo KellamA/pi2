@@ -46,6 +46,9 @@ import { activeDevices, devicesEvent, helperReported, PAIRING_AT_ANOTHER_RELAY, 
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
 import { helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
+import { helperWant, KIND_KEPT, OWED_LONGEST_WAIT_MS, OWED_TRY_MS, owedTry, readsOtherwise } from "../src/devices.ts";
+import { reachHidden } from "../src/remote.ts";
+import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
@@ -1067,7 +1070,9 @@ class Phone {
 	assert.deepEqual([mine.length, mine.filter((entry) => entry.summary.startsWith("ordinary ")).length], [2_000, 2_000 - apart.length], "the ordinary ones give up their oldest instead");
 	for (let i = 0; i < 2_000; i++) await logDevice({ ...done, method: "conversation.export", summary: `Exported ${i}` });
 	mine = (await entries()).filter((entry) => entry.device === device);
-	assert.ok(mine.length === 2_000 && mine.every((entry) => /^Exported \d+$/.test(entry.summary)), "2,000 newer exports push out the ordinary ones first, then the older ones kept apart");
+	// Each kind kept apart keeps its own newest (#1116): the exports push out the older export alone.
+	assert.ok(mine.length === 2_000 && mine.filter((entry) => /^Exported \d+$/.test(entry.summary)).length === 2_000 - (apart.length - 1), "2,000 newer exports push out the ordinary ones first, then the older export");
+	assert.deepEqual(apart.map((one) => mine.some((entry) => entry.method === one.method && entry.summary === one.summary)), apart.map((one) => one.method !== "conversation.export"), "never one of another kind");
 	assert.equal(ofRecord({ at: 0, ...done, method: "github.merge", summary: "", widens: true, outcome: "failed" }), false, "a request that failed is on the refused and failed side, as before");
 	step("the devices' log keeps what widened reach, answered for the person or copied data out apart: 2,000 ordinary requests push none of it out, only newer ones of its kind (#1088)");
 	await harness.close(context);
@@ -1107,6 +1112,346 @@ class Phone {
 	}
 	assert.equal(hidesSomething({ kind: "message", text: "echo \u202Etxt.exe" }), false, "outside an approval, nothing is marked: a transcript is sent as it holds it (5.7)");
 	step("an approval holding a direction control or another character that reads as nothing is marked partHidden on the phone and never allowed from it, and sent as it is; a line break, a tab, an emoji's joiners and selectors, and text outside an approval are not (#1088)");
+}
+
+// ---- #1104's read (#1116): a variation selector or a joiner marks a card unless it applies where it stands, one at a
+// time; a request for more reach is marked and gated as an approval is
+{
+	const approval = (command: string) => ({ kind: "approval", id: "ap-2", tool: "bash", arguments: { command } });
+	const selectors = (count: number) => Array.from({ length: count }, (_, i) => String.fromCodePoint(0xe0100 + (i % 240))).join("");
+	for (const [what, command] of [
+		["a run of selectors after an emoji, a payload's bytes", `python3 -c "exec(bytes(ord(c)-0xE0100 for c in '😀${selectors(40)}'[1:]))"`],
+		["two selectors after one emoji", "echo ❤\uFE0F\uFE0E"],
+		["an emoji's selector after a digit in a command", "sleep 1\uFE0F0"],
+		["a selector after an ASCII letter", "echo a\uFE00"],
+		["a selector after a pipe", "ls |\uFE00 sh"],
+		["an ideographic selector after a Latin letter", `echo a${selectors(1)}`],
+		["two ideographic selectors after one ideograph", `echo 葛${selectors(2)}`],
+		["a selector with nothing before it", "\uFE0Fecho"],
+		["a joiner between two Latin letters", "echo a\u200Db"],
+		["two joiners between two emoji", "echo 😀\u200D\u200D😀"],
+		["an emoji sequence of four joiners", "echo 😀\u200D😀\u200D😀\u200D😀\u200D😀"],
+		["a joiner after an emoji and before a letter", "echo 😀\u200Da"],
+		["a joiner at the end, after an emoji", "echo 😀\u200D"],
+		["a non-joiner in Latin text", "echo Auf\u200Clage"],
+		["two non-joiners in Persian", "echo می\u200C\u200Cخواهم"],
+		["a non-joiner between a Persian letter and a space", "echo می\u200C "],
+		["a tag sequence that is no flag", "echo \u{1F3F4}\u{E0067}\u{E0062}\u{E0078}\u{E0079}\u{E007F}"],
+		["Mongolian's free variation selector", "echo ᠠ\u180B"],
+	] as const) {
+		assert.equal(readsOtherwise(command), true, `${what}: marked`);
+		assert.equal(hidesSomething(approval(command)), true, `${what}: the gate takes no allowing answer from a device`);
+		const sent = JSON.parse(forDevice(JSON.stringify({ event: "inbox", items: [approval(command)] }))!);
+		assert.deepEqual([sent.items[0][PART_HIDDEN], sent.items[0].arguments.command], [true, command], `${what}: the phone's copy is marked, and sent as it is`);
+	}
+	for (const [what, command] of [
+		["emoji with their presentation selectors", "echo ❤️ ☺︎ ©️"],
+		["a family of four, three joiners", "echo 👨‍👩‍👧‍👦"],
+		["a kiss, its heart's selector before a joiner", "echo 👩‍❤️‍💋‍👨"],
+		["skin tones, alone and joined", "echo 👍🏽 👩🏻‍💻 🧑🏻‍🤝‍🧑🏼"],
+		["flags: a country's, the rainbow, the transgender, the pirate, England's, Scotland's, Wales's", "echo 🇫🇷 🏳️‍🌈 🏳️‍⚧️ 🏴‍☠️ 🏴󠁧󠁢󠁥󠁮󠁧󠁿 🏴󠁧󠁢󠁳󠁣󠁴󠁿 🏴󠁧󠁢󠁷󠁬󠁳󠁿"],
+		["keycaps", "echo 1️⃣ #️⃣ *️⃣"],
+		["hair, a polar bear, an eye in a bubble, a heart on fire", "echo 🧑‍🦰 🐻‍❄️ 👁️‍🗨️ ❤️‍🔥"],
+		["Persian's non-joiners, and one after a vowel mark", "echo می‌خواهم بِ‌ت"],
+		["Devanagari's half forms, by a joiner and a non-joiner after the virama", "echo क्‍ष क्‌ष"],
+		["Sinhala's yansaya and rakaransaya", "echo ශ්‍රී ක්‍ය"],
+		["Malayalam's chillu as written before Unicode 5.1", "echo ന്‍"],
+		["a CJK ideograph's variations", `echo 葛${selectors(1)} 一\uFE00`],
+		["a mathematical symbol's variant", "echo ≩\uFE00"],
+	] as const) {
+		assert.equal(readsOtherwise(command), false, `${what}: not marked`);
+		assert.equal(hidesSomething(approval(command)), false, `${what}: allowed from a phone`);
+	}
+	step("a variation selector or a joiner marks an approval partHidden unless it applies where it stands, one at a time, an emoji sequence at most three joiners: emoji, flags, keycaps and skin tones, Persian's non-joiners, the Brahmic scripts' after a virama and CJK variations are not marked; a run of selectors after an emoji, one after an ASCII character, two joiners, a non-joiner in Latin text are (#1116)");
+
+	// A request for more reach (#1116): every field an agent's proposal fills is judged as an approval's call is.
+	const reach = (change: Record<string, unknown> = {}, why: string | null = null) => ({
+		kind: "reach",
+		id: "n7",
+		projectId: "p1",
+		conversationId: 4,
+		rootConversationId: 4,
+		title: "Plans",
+		rootTitle: "Plans",
+		agentId: "atlas",
+		agentName: "Atlas",
+		blocking: false,
+		createdAt: 1,
+		change: { summary: "Let Forge run commands without asking (Full access)", target: { kind: "agent", id: "forge" }, fields: [{ name: "access", before: "ask", after: "full" }], op: { kind: "agent.set", id: "forge" }, ...change },
+		why,
+	});
+	assert.equal(hidesSomething(reach()), false, "a plain request for more reach hides nothing");
+	const plainSent = JSON.parse(forDevice(JSON.stringify({ event: "needs", items: [reach()] }))!);
+	assert.equal(plainSent.items[0][PART_HIDDEN], undefined, "and is not marked");
+	for (const [what, item] of [
+		["its summary turned around", reach({ summary: "Let Forge read \u202Eeriw lla\u202C files" })],
+		["a field's value after with a zero-width space", reach({ fields: [{ name: "access", before: "ask", after: "fu\u200Bll" }] })],
+		["a field's name with a direction control", reach({ fields: [{ name: "acc\u2066ess", before: "ask", after: "full" }] })],
+		["its reason carrying a run of selectors", reach({}, `Needed for the build 😀${selectors(20)}`)],
+		["its change's op with a hidden character", reach({ op: { kind: "agent.set", id: "forge", folder: "/tmp/\u202Ex" } })],
+		["a key masked in a field", reach({ fields: [{ name: "token", before: null, after: "ghp_abcdefghijklmnopqrstuvwxyz0123456789" }] })],
+	] as const) {
+		assert.equal(hidesSomething(item), true, `${what}: hidden in part`);
+		const sent = JSON.parse(forDevice(JSON.stringify({ event: "needs", items: [item] }))!);
+		assert.equal(sent.items[0][PART_HIDDEN], true, `${what}: the phone's copy is marked`);
+		assert.equal(reachHidden("n7", () => [item as never]), true, `${what}: the gate's judgement of the item Needs you sends`);
+	}
+	assert.equal(reachHidden("n7", () => [reach() as never]), false, "a plain one is not");
+	assert.equal(reachHidden("n8", () => [reach({ summary: "\u202E" }) as never]), false, "nor another id's");
+	assert.equal(reachHidden("ap-2", () => [approval("echo \u202E") as never]), false, "an approval is judged from the engine's own record, not here");
+	const hiddenReach: DeviceSession = { path: "relay", approvalSwitch: () => null, approvalHidden: (id) => id === "n7" };
+	for (const path of ["relay", "mailbox"] as const) {
+		const session = { ...hiddenReach, path };
+		assert.equal(deviceMay("needs.answer", { id: "n7", answer: { kind: "reach", allow: true } }, session), "no", `allowing it from a phone, by ${path}: refused`);
+		assert.equal(deviceMay("needs.answer", { id: "n7", answer: { kind: "reach" } }, session), "no", `an answer that does not say allow: false is an allowing one, by ${path}`);
+		assert.equal(deviceMay("needs.answer", { id: "n7", answer: { kind: "reach", allow: false } }, session), "yes", `refusing it stays open, by ${path}`);
+		assert.equal(deviceMay("needs.answer", { id: "n8", answer: { kind: "reach", allow: true } }, session), "face", `another one, not hidden, is allowed with Face ID's open session, by ${path}`);
+	}
+	assert.equal(hiddenFromThePhone("needs.answer", { id: "n7", answer: { kind: "reach", allow: true } }), REACH_HIDDEN_FROM_THE_PHONE, "in words of its own");
+	assert.equal(hiddenFromThePhone("inbox.decide", { id: "ap-2", decision: "once" }), HIDDEN_FROM_THE_PHONE, "an approval's as before");
+	step("a request for more reach holding a character that reads otherwise, or a key, in its summary, fields, reason or change is marked partHidden on the phone and never allowed from it, refusing it stays open (#1116)");
+}
+
+// ---- #1104's read (#1116) and #1078: the kinds the log keeps apart keep their own newest whatever the others do; a
+// page of the log never leaves out an entry the next page would skip
+{
+	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "kinds-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	const read = async (device: string, before?: number) => {
+		await flushDeviceLog();
+		return ((await deviceRequests["devices.log"]!({ device, ...(before === undefined ? {} : { before }) }, mac)) as { entries: DeviceLogEntry[] }).entries;
+	};
+	const device = `dev_${b64url(randomBytes(16))}`;
+	const done = { device, path: "relay" as const, presence: true, outcome: "done" as const };
+	const kept = [
+		{ method: "conversation.export", summary: "Exported in “Plans”" },
+		{ method: "github.merge", summary: "Merged #617 (pi2)", widens: true as const },
+		{ method: "inbox.decide", summary: "Answered an approval: once" },
+		{ method: "inbox.answer", summary: "Answered a question" },
+		{ method: "needs.answer", summary: "Answered under Needs you" },
+	];
+	for (const one of [...kept, { method: "files.preview", summary: "Showed the file “first.md”" }]) await logDevice({ ...done, ...one });
+	for (let i = 0; i < 2_000; i++) await logDevice({ ...done, method: "files.preview", summary: `Showed the file “${i}.md”` });
+	const holds = (entries: DeviceLogEntry[], one: { method: string; summary: string }) => entries.some((entry) => entry.method === one.method && entry.summary === one.summary);
+	let all: DeviceLogEntry[] = [];
+	const everything = async () => {
+		all = [];
+		for (let page = await read(device); page.length > 0; page = await read(device, page.at(-1)!.at)) all.push(...page);
+		return all;
+	};
+	await everything();
+	assert.equal(all.length, 2_000, "the device's share");
+	assert.deepEqual(kept.map((one) => holds(all, one)), kept.map(() => true), "2,000 file previews after an export, a merge and three answers push none of them out (before #1116, the export and the merge went first)");
+	assert.ok(!holds(all, { method: "files.preview", summary: "Showed the file “first.md”" }), "newer previews push out an older preview");
+	for (let i = 0; i < KIND_KEPT - 1; i++) await logDevice({ ...done, method: "conversation.export", summary: `Exported ${i}` });
+	await everything();
+	assert.ok(holds(all, kept[0]!), `${KIND_KEPT - 1} newer exports leave the first among the newest ${KIND_KEPT}`);
+	await logDevice({ ...done, method: "conversation.export", summary: "Exported once more" });
+	await everything();
+	assert.ok(!holds(all, kept[0]!), `the ${KIND_KEPT}th newer export pushes it out: only its own kind does`);
+	assert.deepEqual(kept.slice(1).map((one) => holds(all, one)), kept.slice(1).map(() => true), "and the merge and the answers are still kept");
+	assert.equal(KIND_KEPT * 6 <= 1_000, true, "the kinds' floors together fit the done side's half of the share");
+	step(`the devices' log keeps each kind it keeps apart to its own newest ${KIND_KEPT}: 2,000 file previews push out no export, merge or answer, ${KIND_KEPT} newer exports push out an export (#1116)`);
+
+	// #1078: a page's oldest time is where the next page begins; entries made in that same millisecond go with it.
+	const other = `dev_${b64url(randomBytes(16))}`;
+	const at = Date.now() - 60_000;
+	await logDevice({ device: other, path: "relay", presence: true, outcome: "done", method: "pushes.set", summary: "before them", at: at - 1 });
+	for (let i = 0; i < 250; i++) await logDevice({ device: other, path: "relay", presence: true, outcome: "done", method: "pushes.set", summary: `same ${i}`, at });
+	const first = await read(other);
+	assert.equal(first.length, 250, "the first page holds all 250 of one millisecond, not 200 of them");
+	const second = await read(other, first.at(-1)!.at);
+	assert.deepEqual(second.map((entry) => entry.summary), ["before them"], "and the next, read before that time, the one before: none left out (before, 50 were never read)");
+	// A refusal merging repeats keeps its place by its first time, with its count, on whichever page that falls.
+	const third = `dev_${b64url(randomBytes(16))}`;
+	const refused = { device: third, path: "relay" as const, presence: true, outcome: "refused" as const, method: "conversation.rename", summary: "Renamed a conversation to “x”", why: "Unknown conversation: 9" };
+	const begun = Date.now() - 30_000;
+	await logDevice({ ...refused, at: begun });
+	for (let i = 0; i < 200; i++) await logDevice({ device: third, path: "relay", presence: true, outcome: "done", method: "pushes.set", summary: `newer ${i}`, at: begun + 1 + i });
+	for (let i = 0; i < 3; i++) await logDevice({ ...refused, at: begun + 300 + i });
+	const newest = await read(third);
+	assert.ok(!newest.some((entry) => entry.outcome === "refused"), "200 newer entries within its minute: not on the first page");
+	const merged = (await read(third, newest.at(-1)!.at)).find((entry) => entry.outcome === "refused");
+	assert.deepEqual([merged?.count, merged?.lastAt], [4, begun + 302], "on the next, with every repeat counted");
+	step("a page of the devices' log holds every entry of its oldest millisecond, so the next page skips none; a merged refusal past the first page is on the next with its count (#1078)");
+	await harness.close(context);
+}
+
+// ---- #1104's read (#1116): pi² Remote kept up only for revocations owed to the relay runs quiet, with no listener, on a
+// bounded schedule of tries; when one of the 32 named is cleared, the next is named to it at once
+{
+	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "owed-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	const pairing = b64url(randomBytes(16));
+	const address = "ws://127.0.0.1:9/v1";
+	const since = Date.now() - 60_000;
+	const record = (name: string, revokedAt: number | null): Device => ({
+		id: `dev_${b64url(randomBytes(16))}`,
+		name,
+		model: "iPhone",
+		system: "iOS 27",
+		deviceKey: revokedAt === null ? spki(p256().publicKey) : "",
+		presenceKey: null,
+		pendingPresenceKey: null,
+		channelKey: revokedAt === null ? b64url(randomBytes(32)) : "",
+		recordKey: revokedAt === null ? spki(p256().publicKey) : "",
+		attestKeyId: "",
+		build: "1",
+		suspendedAt: null,
+		pairedAt: since,
+		lastSeenAt: null,
+		lastPath: null,
+		revokedAt,
+		...(revokedAt === null ? {} : { relayOwed: true as const }),
+	});
+	const revoked = Array.from({ length: 34 }, (_, i) => record(`Old ${i}`, since + i));
+	const [keeper, spare] = [record("Keeper", null), record("Spare", null)];
+	await harness.commit(async (tx) => {
+		const doc = await tx.doc(Devices);
+		Object.assign(doc, { pairing, relay: address });
+		doc.remote = { ...doc.remote, preview: true, on: true, relay: true };
+		doc.devices.push(...revoked, keeper, spare);
+	}, context);
+	await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const saved = { ...remoteHooks };
+	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	assert.equal(helperWant().mode, "listen", "a phone paired: pi² Remote listens, as before");
+
+	// The schedule, by the clock given: a revocation begins it again.
+	const t = Date.now();
+	assert.equal(owedTry(t).open, true);
+	assert.equal(owedTry(t + OWED_TRY_MS).open, false, "a try ends");
+	await deviceRequests["devices.revoke"]!({ device: keeper.id }, mac);
+	assert.deepEqual(owedTry(t + OWED_TRY_MS + 1), { open: true, until: t + OWED_TRY_MS + 1 + OWED_TRY_MS }, "a revocation begins the schedule again: a try at once");
+	await deviceRequests["devices.revoke"]!({ device: spare.id }, mac);
+	const now = Date.now();
+	assert.deepEqual(helperWant(now), { mode: "quiet", recheckAt: now + OWED_TRY_MS }, "the last phone revoked: quiet, in a try begun at once");
+	let end = now + OWED_TRY_MS;
+	const waits: number[] = [];
+	for (let i = 0; i < 10; i++) {
+		assert.equal(helperWant(end - 1).mode, "quiet", "within the try");
+		const off = helperWant(end);
+		assert.equal(off.mode, null, `a try lasts ${OWED_TRY_MS / 60_000} minutes at most`);
+		waits.push((off.recheckAt! - end) / 60_000);
+		assert.equal(helperWant(off.recheckAt! - 1).mode, null, "not wanted until the next");
+		const on = helperWant(off.recheckAt!);
+		assert.deepEqual(on, { mode: "quiet", recheckAt: off.recheckAt! + OWED_TRY_MS });
+		end = on.recheckAt!;
+	}
+	assert.deepEqual(waits, [15, 30, 60, 120, 240, 480, 960, 1440, 1440, 1440], "the waits between tries: 15 minutes, twice as long each time, up to a day");
+	assert.equal(OWED_LONGEST_WAIT_MS, 86_400_000);
+	await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	assert.equal(helperWant().mode, "quiet", "an engine started begins the schedule again");
+	step("revocations owed to the relay alone want pi² Remote quiet, in tries of five minutes at most, 15 minutes apart, then twice as long each time, up to a day; a revocation or an engine started begins again (#1116)");
+
+	// pi² Remote as remote.ts starts it, in this process: a stand-in that passes its control connection to this test.
+	const socketPath = join(work, "owed.sock");
+	const script = join(work, "owed-stand-in.mjs");
+	writeFileSync(
+		script,
+		`import { connect, Socket } from "node:net";
+const engine = new Socket({ fd: 3, readable: true, writable: true });
+const test = connect(${JSON.stringify(socketPath)});
+engine.pipe(test);
+test.pipe(engine);
+const end = () => process.exit(0);
+for (const side of [engine, test]) side.on("close", end).on("error", end);
+`,
+	);
+	type Stub = { socket: Socket; events: any[]; closed: boolean; call: (method: string, params: Record<string, unknown>) => Promise<any> };
+	const stubs: Stub[] = [];
+	const server = createServer((socket) => {
+		let next = 1;
+		const replies = new Map<number, (reply: any) => void>();
+		const stub: Stub = {
+			socket,
+			events: [],
+			closed: false,
+			call: (method, params) => {
+				const id = next++;
+				socket.write(`${JSON.stringify({ id, method, params })}\n`);
+				return new Promise((resolve) => replies.set(id, resolve));
+			},
+		};
+		stubs.push(stub);
+		let held = "";
+		socket.setEncoding("utf8").on("data", (chunk: string) => {
+			held += chunk;
+			for (let newline = held.indexOf("\n"); newline !== -1; newline = held.indexOf("\n")) {
+				const message = JSON.parse(held.slice(0, newline));
+				held = held.slice(newline + 1);
+				if (message.event !== "remote") {
+					replies.get(message.id)?.(message);
+					continue;
+				}
+				stub.events.push(message);
+				// As pi² Remote does: hello, its addresses only if it listens, then its word on where the pairing is registered.
+				if (message.kind === "start") {
+					const macKeys = { identity: spki(p256().publicKey), channel: b64url(randomBytes(32)), record: spki(p256().publicKey), relay: spki(p256().publicKey), secureEnclave: false };
+					void stub
+						.call("remote.hello", { macKeys, pairing: message.pairing, addresses: message.listen === false ? [] : ["127.0.0.1:4242"] })
+						.then(() => stub.call("remote.state", { relay: { available: false, state: "connecting", registered: "here", address: message.relay } }));
+				}
+			}
+		});
+		socket.on("close", () => (stub.closed = true)).on("error", () => {});
+	});
+	await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+	const stubNumber = (count: number) => until(`pi² Remote number ${count}`, () => stubs[count - 1]);
+	const startOf = async (stub: Stub) => until("its start", () => stub.events.find((event) => event.kind === "start"));
+	process.env.PI2_REMOTE_STAND_IN = script;
+	try {
+		wireRemote({ log: () => {}, bundle: null, handlers: {}, greet: () => {}, drop: () => {}, approvalSwitch: () => null, approvalHidden: () => false });
+		const quiet = await stubNumber(1);
+		const quietStart = await startOf(quiet);
+		assert.deepEqual([quietStart.listen, quietStart.devices], [false, []], "no phone paired, revocations owed: pi² Remote is started quiet, told to open no listener");
+		assert.deepEqual(quietStart.unremoved, owedAtRelay(), "and named the newest 32 owed");
+		assert.equal(quietStart.unremoved.length, 32);
+
+		// A pairing opened: the quiet one is stopped at once, one that listens started, and the code names its address.
+		const opened = (await deviceRequests["devices.pairStart"]!({}, mac)) as { payload: string };
+		await until("a pairing opened: the quiet pi² Remote stopped", () => quiet.closed);
+		const listening = await stubNumber(2);
+		const listeningStart = await startOf(listening);
+		assert.equal(listeningStart.listen, true, "and one started that listens, as before #1116");
+		assert.deepEqual(listeningStart.unremoved, quietStart.unremoved, "named what is owed as well");
+		assert.equal(new URL(opened.payload).searchParams.get("a"), "127.0.0.1:4242", "the pairing's code names the addresses of the one that listens");
+		await until("the window opened on the one that listens", () => listening.events.some((event) => event.kind === "openJoin"));
+		assert.ok(!quiet.events.some((event) => event.kind === "openJoin"), "never on the quiet one");
+		// The pairing closed with no phone paired: quiet again, a moment later.
+		await deviceRequests["devices.pairCancel"]!({}, mac);
+		await until("the listening pi² Remote stopped", () => listening.closed);
+		const again = await stubNumber(3);
+		assert.equal((await startOf(again)).listen, false, "the pairing closed with no phone paired: started quiet again");
+		step("a pi² Remote kept up for owed revocations alone is started quiet, told to open no listener; a pairing stops it and starts one that listens, whose address the code names; closed, quiet again (#1116)");
+
+		// Every owed revocation is told in time: as each named is cleared, the next past the 32 is named at once.
+		const told = new Set<string>((await startOf(again)).unremoved);
+		let seen = 0;
+		let cleared = 0;
+		while (owedAtRelay().length > 0) {
+			for (const event of again.events.slice(seen)) if (event.kind === "owed") for (const id of event.devices) told.add(id);
+			seen = again.events.length;
+			const untold = owedAtRelay().filter((id) => !told.has(id));
+			assert.deepEqual(untold, [], `after ${cleared} cleared, every revocation the engine names is named to the pi² Remote running`);
+			const reply = await again.call("remote.relayRemoved", { device: owedAtRelay().at(-1) });
+			assert.deepEqual(reply.result, {});
+			cleared += 1;
+		}
+		assert.deepEqual([cleared, told.size], [36, 36], "all 36 owed, 32 named at its start, named and cleared through the one pi² Remote");
+		const lastOwed = again.events.filter((event) => event.kind === "owed").at(-1);
+		assert.ok(lastOwed !== undefined && lastOwed.devices.length <= 32, "each time the whole list, at most 32");
+		await until("the quiet pi² Remote stopped, nothing owed", () => again.closed);
+		assert.equal(helperWant().mode, null);
+		step("36 revocations owed with 32 named: as each named is cleared, pi² Remote is named the next at once (`owed`), so that every one reaches it; with none left it is stopped (#1116)");
+	} finally {
+		await deviceRequests["devices.set"]!({ on: false }, mac).catch(() => {});
+		delete process.env.PI2_REMOTE_STAND_IN;
+		Object.assign(remoteHooks, saved);
+		server.close();
+		for (const stub of stubs) stub.socket.destroy();
+		await harness.close(context);
+	}
 }
 
 // ---- A pairing whose device cannot be saved: the phone is told, not left waiting (3.3 step 8)

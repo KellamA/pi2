@@ -295,20 +295,34 @@ export type DeviceSession = {
 	/** The project switch an approval waiting under `id` asked for, or null for none (or no such approval). */
 	approvalSwitch: (id: string) => SwitchName | null;
 	/**
-	 * Whether the device's copy of the approval waiting under `id` hides part of the call (masked, or too deep), judged
-	 * from the engine's own record of it: then the phone did not see the whole call, and may not allow it.
+	 * Whether the device's copy of the approval waiting under `id` hides part of the call (masked, too deep, or reading
+	 * otherwise than it runs), judged from the engine's own record of it: then the phone did not see the whole call, and
+	 * may not allow it. The same of a request for more reach waiting under `id` (#1116), as remote.ts gives it.
 	 */
 	approvalHidden: (id: string) => boolean;
 };
 
 /** What a device is told when it would allow an approval it was not shown whole. */
 export const HIDDEN_FROM_THE_PHONE = "Answer this on the Mac: part of this call is hidden from the phone.";
+/** What a device is told when it would allow a request for more reach it was not shown whole (#1116). */
+export const REACH_HIDDEN_FROM_THE_PHONE = "Answer this on the Mac: part of this request is hidden from the phone.";
 
-/** Whether `method` with `params` allows an approval part of which the device was not shown. Denying stays open. */
+/**
+ * Whether `method` with `params` allows an approval, or a request for more reach (#1116), part of which the device was
+ * not shown. Denying or refusing stays open.
+ */
 export function allowsHiddenApproval(method: string, params: Params, session: DeviceSession): boolean {
 	const answer = params.answer as Params | null | undefined;
-	const decision = method === "inbox.decide" ? params.decision : method === "needs.answer" && typeof answer === "object" && answer?.kind === "approval" ? answer.decision : "deny";
+	const kind = typeof answer === "object" && answer !== null ? answer.kind : undefined;
+	const decision =
+		method === "inbox.decide" ? params.decision : method !== "needs.answer" ? "deny" : kind === "approval" ? answer!.decision : kind === "reach" ? (answer!.allow === false ? "deny" : "allow") : "deny";
 	return decision !== "deny" && typeof params.id === "string" && session.approvalHidden(params.id);
+}
+
+/** The words for a device's refused allowing answer to a card it was not shown whole (`allowsHiddenApproval`). */
+export function hiddenFromThePhone(method: string, params: Params): string {
+	const answer = params.answer as Params | null | undefined;
+	return method === "needs.answer" && typeof answer === "object" && answer?.kind === "reach" ? REACH_HIDDEN_FROM_THE_PHONE : HIDDEN_FROM_THE_PHONE;
 }
 
 type Params = Record<string, unknown>;
