@@ -140,16 +140,23 @@ package final class EngineLink: @unchecked Sendable {
 	/// A device's line in its session. `message` must be one JSON object, read strictly by the caller, with no line break:
 	/// it is put in the line as it is.
 	package func send(session: SessionID, message: Data) {
-		var line = Data(#"{"session":"#.utf8)
-		line.append(JSON.write(.string(session.text)))
-		line.append(contentsOf: #","message":"#.utf8)
-		line.append(message)
-		line.append(contentsOf: "}\n".utf8)
+		let line = Self.sessionLine(session: session, message: message)
 		guard line.count <= Self.maxLineToEngine else {
 			log("a device's line in session \(session) would be longer than the engine takes; it is not passed on")
 			return
 		}
 		io.send(line)
+	}
+
+	/// A device's line as the engine is sent it, in its session, with its line break: the line put in as it came, which
+	/// `PhoneLine.read` took as one JSON object (pi2-remote-fuzz holds the two together, #1089).
+	package static func sessionLine(session: SessionID, message: Data) -> Data {
+		var line = Data(#"{"session":"#.utf8)
+		line.append(JSON.write(.string(session.text)))
+		line.append(contentsOf: #","message":"#.utf8)
+		line.append(message)
+		line.append(contentsOf: "}\n".utf8)
+		return line
 	}
 }
 

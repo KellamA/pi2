@@ -57,10 +57,12 @@ const DEVICES_PAGE = ["devices.watch", "devices.pairStart", "devices.pairConfirm
 /** The exit code with which pi² Remote refuses at once to run without the engine that starts it (RemoteHelper.swift). */
 const HELPER_REFUSED_AT_START = 78;
 /**
- * What only a development build of pi² Remote has, compiled under PI2_DEVELOPMENT: its key files and the pairing id it
- * makes itself. A release helper that names one was built with the development paths in it.
+ * What only a development build of pi² Remote has, compiled under PI2_DEVELOPMENT: its key files and the name of where
+ * it keeps its keys. A release helper that names one was built with the development paths in it. pi2-remote-helper-check
+ * reads this list and holds each to being in a development helper and in pi² Remote's sources only under
+ * `#if PI2_DEVELOPMENT`, so that none can name what is no longer there (#1089).
  */
-const HELPER_DEVELOPMENT_ONLY = ["remote-keys.json", "remote-devices.json", "a development build made its own pairing's id"];
+const HELPER_DEVELOPMENT_ONLY = ["remote-keys.json", "remote-devices.json", "files in the data folder (a development build)"];
 
 class CheckFailed extends Error {}
 function fail(message: string): never {

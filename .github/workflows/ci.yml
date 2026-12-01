@@ -452,10 +452,15 @@ jobs:
       - name: Check RemoteKit's channel and sealing
         working-directory: app
         run: .build/debug/pi2-remote-check
-      # Every RemoteKit parser that reads bytes from the network, against mutated and random input: a fixed seed, a minute.
-      - name: Fuzz RemoteKit's parsers
+      # Every RemoteKit and pi² Remote parser that reads bytes from the network (#1089), against mutated and random input:
+      # two minutes, about 4.8 seconds for each of its 25 targets, and a seed of the run's own (its id, which a re-run
+      # keeps), which the fuzzer prints first, so that each run reaches other inputs and a failure runs again with
+      # `--seed <it> --replay`. Two minutes, not the five a reader asked: the job takes 20 to 26 minutes of its 30.
+      - name: Fuzz RemoteKit's and pi² Remote's parsers
         working-directory: app
-        run: .build/debug/pi2-remote-fuzz --seed 674 --seconds 60
+        env:
+          FUZZ_SEED: ${{ github.run_id }}
+        run: .build/debug/pi2-remote-fuzz --seed "$FUZZ_SEED" --seconds 120
       # pi² Remote (#675): its exits when the engine did not start it, a release build's Keychain and Secure Enclave logic
       # with stand-ins, the listener's ranges and limits, that a development build names no Keychain, Secure Enclave or
       # Bonjour call, then pairing and attaching over loopback with the check as its engine, and through a real engine on

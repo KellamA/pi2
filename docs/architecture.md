@@ -61,7 +61,7 @@ app/      SwiftUI app: the window (projects and chat mode), the menu bar, Quick 
           Sources/pi2-peer-check checks PeerKit and pi2-peer on real connections; not part of the app
           Sources/RemoteKit     the channel between a phone and pi² Remote (Noise, framing, pair and attach) and sealed items; Relay/, the relay's client; builds for iOS too
           Sources/pi2-remote-check checks RemoteKit against the published Noise and HPKE vectors and between two ends of its own; not part of the app
-          Sources/pi2-remote-fuzz runs every RemoteKit parser that reads the network against mutated input; not part of the app
+          Sources/pi2-remote-fuzz runs every RemoteKit and pi² Remote parser that reads the network against mutated input; not part of the app
           Sources/pi2-remote    pi² Remote, the helper the engine starts for a paired phone: its keys, the home path, the channels (docs/pi2-remote.md)
           Sources/pi2-remote-helper pi² Remote's program; in the app's bundle as Contents/Helpers/pi² Remote.app
           Sources/pi2-remote-helper-check checks pi² Remote, as a process and over loopback, with a real engine under --engine; not part of the app

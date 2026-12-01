@@ -84,7 +84,12 @@ package final class Remote: @unchecked Sendable {
 	var minimumBuild = "1"
 	var window: JoinWindow?
 	package private(set) var listener: Listener?
-	let admission = Admission()
+	package let admission = Admission()
+	#if PI2_DEVELOPMENT
+	/// The address a TCP peer is taken to be: itself, but in pi2-remote-helper-check, whose phones over loopback play
+	/// callers from many addresses (#1089). Compiled only into a development build; nothing in pi² Remote sets it.
+	package var countedPeer: (IPAddress) -> IPAddress = { $0 }
+	#endif
 	var connections: [ObjectIdentifier: PhoneConnection] = [:]
 	/// Pairing channels whose claim waits for the person's digits, by the claim's id.
 	var claims: [String: PhoneConnection] = [:]
@@ -330,9 +335,12 @@ package final class Remote: @unchecked Sendable {
 
 	// ---- The home path
 
-	/// Starts or stops the listener as the switches say: while **Find on this network** is on (5.4).
+	/// Starts or stops the listener as the switches say: while remote access, the preview switch (decision
+	/// 19) and **Find on this network** are all on (5.4). Either of the first two turned off, on which the engine
+	/// stops pi² Remote a moment later (`helperWanted`), closes it at once (#1089).
 	private func applySwitches() {
-		if switches.home, listener == nil {
+		let listening = switches.on && switches.preview && switches.home
+		if listening, listener == nil {
 			do {
 				let made = try Listener(loopbackOnly: kind == .development, queue: queue)
 				made.onAccept = { [unowned self] in self.accepted($0, from: $1) }
@@ -342,12 +350,12 @@ package final class Remote: @unchecked Sendable {
 			} catch {
 				log("the home listener could not start: \(error)")
 			}
-		} else if !switches.home, let current = listener {
+		} else if !listening, let current = listener {
 			current.stop()
 			listener = nil
 			// The home path's connections alone: the relay's are not this switch's.
 			for connection in connections.values where connection.peer != nil { connection.windowClosed() }
-			log("stopped listening: Find on this network is off")
+			log(!switches.on || !switches.preview ? "stopped listening: remote access is off" : "stopped listening: Find on this network is off")
 		}
 		advertise()
 		if kind == .release, addressTimer == nil {
@@ -393,6 +401,9 @@ package final class Remote: @unchecked Sendable {
 	}
 
 	private func accepted(_ descriptor: Int32, from peer: IPAddress) {
+		#if PI2_DEVELOPMENT
+		let peer = countedPeer(peer)
+		#endif
 		// Which interface it came by matters only for the shared address space (D2), so it is looked up for that alone.
 		let arrivedOn = peer.isSharedAddressSpace ? MacAddresses.routeInterface(to: peer) : nil
 		guard admits(peer: peer, arrivedOn: arrivedOn, kind: kind, direct: switches.direct) else {

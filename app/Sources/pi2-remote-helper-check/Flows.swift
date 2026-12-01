@@ -306,6 +306,37 @@ enum Flows {
 			Check.expect(false, "on again: the engine is told the new port", again.map { JSON.text($0.params) } ?? "nothing")
 		}
 
+		Check.section("remote access off, or the preview switch, closes the home listener at once (#1089)")
+		/// The remote.state requests pi² Remote sends within two seconds, answered: the last addresses among them.
+		func addressesTold() -> [String]? {
+			var told: [String]?
+			while let state = engine.request("remote.state", within: 2) {
+				engine.answer(state.id)
+				if case let .array(items)? = state.params["addresses"] { told = items.compactMap(\.stringValue) }
+			}
+			return told
+		}
+		let accessOff = JSONValue.object([("on", .bool(false)), ("relay", .bool(true)), ("home", .bool(true)), ("direct", .bool(false)), ("preview", .bool(true))])
+		let previewOff = JSONValue.object([("on", .bool(true)), ("relay", .bool(true)), ("home", .bool(true)), ("direct", .bool(false)), ("preview", .bool(false))])
+		// The engine stops pi² Remote when either goes off (`helperWanted` in devices.ts): each closes the listener at once.
+		for (what, off) in [("remote access off", accessOff), ("the preview switch (decision 19) off", previewOff)] {
+			engine.event("settings", [("relay", .string("ws://127.0.0.1:9/v1")), ("switches", off)])
+			let toldOff = addressesTold()
+			Check.expect(toldOff == [], "\(what), Find on this network still on: the engine is told the Mac has no address to reach", toldOff.map { $0.joined(separator: " ") } ?? "nothing")
+			var shut = false
+			for _ in 0 ..< 20 where !shut {
+				if Phone(port: mac.port) == nil { shut = true } else { usleep(100_000) }
+			}
+			Check.expect(shut, "and its port answers no more, without waiting for the engine to stop pi² Remote (before #1089, about two seconds later)")
+			engine.event("settings", [("relay", .string("ws://127.0.0.1:9/v1")), ("switches", switches)])
+			if let told = addressesTold(), let text = told.first, text.hasPrefix("127.0.0.1:"), let port = UInt16(text.dropFirst("127.0.0.1:".count)) {
+				Check.expect(Phone(port: port) != nil, "on again: it listens again, on the port the engine is told")
+				mac = Mac(pairing: mac.pairing, port: port, identity: mac.identity, channel: mac.channel, record: mac.record)
+			} else {
+				Check.expect(false, "on again: the engine is told the new port")
+			}
+		}
+
 		Check.section("attaching, a session's lines, resuming (3.4, 5.6, 5.8)")
 		guard let (first, attached) = attach(engine, mac: mac, device: device, keys: keys, session: "s_one") else { Check.stop("the phone attached") }
 		Check.expect(attached.session.text == "s_one" && !attached.resume, "the phone is told its session")
