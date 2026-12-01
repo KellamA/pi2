@@ -1,5 +1,6 @@
 import Foundation
 import RemoteKit
+import Synchronization
 
 /// The Mac's addresses, and moving a session to one of them (docs/iphone.md 5.1, 5.4, 5.8; #693).
 ///
@@ -40,6 +41,13 @@ struct Paths: Sendable {
     ///
     /// A channel the Mac answers with a new session instead of the one to resume is dropped: that session is not the one
     /// over the relay, and the phone would hold two at the engine.
+    ///
+    /// **A round cancelled** (the person stopped the session, or the channel it was for ended; #1139) sends no attach it
+    /// has not sent yet: the channel is dropped with nothing on it for the Mac to resume. One already sent is answered
+    /// whatever happens to the round meanwhile, and the outcome given as for any round, `.moved` included, so that the
+    /// caller can end there a session the Mac resumed on it. Cutting that wait would drop the channel with the session on
+    /// it, which the Mac would keep for its resume window (5.8); and a `sessionEnd` sent before the answer would not end
+    /// it, since pi² Remote closes a channel that sends any line while its attach waits (`PhoneConnection.heard`).
     func move(session: SessionID, received: @MainActor @Sendable () -> UInt64) async -> Outcome {
         let attempts = attempts()
         guard !attempts.isEmpty else { return .unavailable }
@@ -48,7 +56,25 @@ struct Paths: Sendable {
             // Read at the attach, never before: a line that comes while the channel is made is one the phone has, and
             // the Mac must not send it again.
             let named = await received()
-            switch try await Attach.attach(proved, mac: mac, keys: keys, resume: Attach.Resume(session: session, received: named), build: build, now: now) {
+            guard !Task.isCancelled else {
+                proved.channel.drop()
+                return .unavailable
+            }
+            // The attach is made in a task of its own, which the round's cancellation does not reach, and told of it: it
+            // goes only if the round was not cancelled by the moment it is signed, and once sent its answer is awaited.
+            let stopped = MoveStopped()
+            let mac = mac, keys = keys, build = build, now = now
+            let attaching = Task {
+                try await Attach.attach(
+                    proved, mac: mac, keys: keys, resume: Attach.Resume(session: session, received: named), build: build, now: now,
+                    going: { !stopped.isSet })
+            }
+            let outcome = try await withTaskCancellationHandler {
+                try await attaching.value
+            } onCancel: {
+                stopped.set()
+            }
+            switch outcome {
             case let .attached(attached, channel):
                 guard attached.resume, attached.session == session else {
                     channel.drop()
@@ -80,6 +106,14 @@ struct Paths: Sendable {
             }
         }
     }
+}
+
+/// Whether a move's round was cancelled, as its attach asks just before it goes (#1139).
+private final class MoveStopped: Sendable {
+    private let value = Mutex(false)
+
+    var isSet: Bool { value.withLock { $0 } }
+    func set() { value.withLock { $0 = true } }
 }
 
 /// What the phone reads of the Mac's `device` event (docs/iphone.md 5.6): the addresses it tries.

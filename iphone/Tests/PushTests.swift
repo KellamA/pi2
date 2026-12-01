@@ -431,6 +431,31 @@ struct PushTests {
         #expect(deliver(Recorded.approval, opener: GivenOpener(kind: "push", body: whole)).content.categoryIdentifier == "pi2.approval.cut")
     }
 
+    /// A request for more reach the Mac marked `partHidden` (5.7, #1116) is filed with no **Allow…**, and its record
+    /// offers none, as an approval's gets no Allow once (#1139): the engine refuses an allowing answer to it from a
+    /// phone. One merely not whole (its reason not in the body) keeps Allow…, which opens the whole card first.
+    @Test func aReachRequestPartlyHiddenIsNotOfferedAllow() throws {
+        let base: [String: Any & Sendable] = [
+            "v": 1, "type": "need", "category": "pi2.reach", "title": "The orchestrator asks for more reach",
+            "body": "Let Forge merge its own pull requests", "need": "n5", "whole": false, "at": 1,
+        ]
+        func record(_ body: [String: Any & Sendable]) throws -> (category: String, record: PushNoticeRecord) {
+            let (content, outcome) = deliver(Recorded.approval, opener: GivenOpener(kind: "push", body: body))
+            guard case let .shown(notice) = outcome else { throw PushRefusal.notANotice }
+            return (content.categoryIdentifier, PushNoticeRecord(notice, pairing: "pairing", kept: Date()))
+        }
+        let plain = try record(base)
+        #expect(plain.category == "pi2.reach")
+        #expect(PushNoticeCheck.offers(.allow, plain.record) && PushNoticeCheck.offers(.refuse, plain.record))
+
+        var marked = base
+        marked["partHidden"] = true
+        let hidden = try record(marked)
+        #expect(hidden.category == "pi2.reach.cut")
+        #expect(!PushNoticeCheck.offers(.allow, hidden.record), "no Allow… on a request partly hidden")
+        #expect(PushNoticeCheck.offers(.refuse, hidden.record) && PushNoticeCheck.offers(.open, hidden.record))
+    }
+
     @Test func everyKindHasItsCategoryAndAnUnknownOneNone() {
         for kind in PushKind.allCases {
             let content = deliver(Recorded.approval, opener: GivenOpener(kind: "push", body: [
@@ -462,11 +487,12 @@ struct PushTests {
         let ids = Set(PushCategories.all.map(\.identifier))
         #expect(ids == [
             "pi2.approval", "pi2.approval.cut", "pi2.question", "pi2.question.cut", "pi2.decision", "pi2.reach",
-            "pi2.rule", "pi2.rule.cut", "pi2.limit", "pi2.notice",
+            "pi2.reach.cut", "pi2.rule", "pi2.rule.cut", "pi2.limit", "pi2.notice",
         ])
         #expect(try buttons("pi2.question.cut") == ["Open"])
         #expect(try buttons("pi2.decision") == ["Open"])
         #expect(try buttons("pi2.reach") == ["Allow…", "Refuse"])
+        #expect(try buttons("pi2.reach.cut") == ["Open", "Refuse"])
         #expect(try buttons("pi2.rule") == ["Accept", "Refuse", "Open"])
         #expect(try buttons("pi2.rule.cut") == ["Refuse", "Open"])
         #expect(try buttons("pi2.limit") == ["Start anyway…", "Wait"])

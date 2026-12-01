@@ -35,13 +35,14 @@ enum PushCategories {
     }
 
     /// The buttons of a kind, in order (section 7's table). `whole` is false when the body does not show the whole call,
-    /// question or rule: the button that would act on it is left out.
+    /// question or rule, or part of a request for more reach was hidden from the phone (`PushNotice.offersWhole`): the
+    /// button that would act on it is left out.
     static func actions(_ kind: PushKind, whole: Bool) -> [Action] {
         switch kind {
         case .approval: whole ? [.allowOnce, .deny, .open] : [.open, .deny]
         case .question: whole ? [.reply, .open] : [.open]
         case .decision: [.open]
-        case .reach: [.allow, .refuse]
+        case .reach: whole ? [.allow, .refuse] : [.open, .refuse]
         case .rule: whole ? [.accept, .refuse, .open] : [.refuse, .open]
         case .limit: [.startAnyway, .wait]
         case .notice: []

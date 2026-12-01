@@ -109,7 +109,7 @@ struct NeedCard: View {
         case "approval": hidden ? denyReply : onceReply
         case "question": need.blocking && item != nil ? .answerInbox("Mention it") : .question("Everyone on the team")
         case "decision": need.choices?.first.map { .choice($0.id) }
-        case "reach": .reach(allow: true)
+        case "reach": Self.reachAnswers(for: need).first
         case "rule": .acceptRule()
         case "limit": .limit(start: true)
         default: nil
@@ -191,7 +191,7 @@ struct NeedCard: View {
             footnote("One of the project's switches is off, so it asks each time: \(switchWords). Only Allow once or Deny answer it.")
         }
         if hidden {
-            hiddenNotice
+            hiddenNotice("Part of this call is hidden from your iPhone, so you cannot see all of it here. Allow it on your Mac, where it shows whole; from here you can only deny it.")
             buttons {
                 Button(role: .destructive) { send(denyReply) } label: { Text("Deny").frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered)
@@ -212,14 +212,15 @@ struct NeedCard: View {
     private var onceReply: NeedReply { need.projectSwitch != nil ? .switchApproval(.once) : .decide(.once) }
     private var denyReply: NeedReply { need.projectSwitch != nil ? .switchApproval(.deny) : .decide(.deny) }
 
-    /// Part of the call was kept from the phone: say so plainly, and where it can be allowed.
-    private var hiddenNotice: some View {
+    /// Part of the call, or of the request for more reach, was kept from the phone: say so plainly, and where it can be
+    /// allowed.
+    private func hiddenNotice(_ words: String) -> some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
         return layout {
             Image(systemName: "eye.slash")
                 .foregroundStyle(Color(.systemOrange))
                 .accessibilityHidden(true)
-            Text("Part of this call is hidden from your iPhone, so you cannot see all of it here. Allow it on your Mac, where it shows whole; from here you can only deny it.")
+            Text(words)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .font(.footnote)
@@ -331,13 +332,30 @@ struct NeedCard: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        buttons {
-            Button { send(.reach(allow: true)) } label: { Text("Allow").frame(maxWidth: .infinity) }
-                .buttonStyle(.borderedProminent)
-                .accessibilityHint("Gives the agents the reach it asks for")
-            Button(role: .destructive) { send(.reach(allow: false)) } label: { Text("Refuse").frame(maxWidth: .infinity) }
-                .buttonStyle(.bordered)
+        let answers = Self.reachAnswers(for: need)
+        if !answers.contains(.reach(allow: true)) {
+            hiddenNotice("Part of this request is hidden from your iPhone, so you cannot see all of it here. Allow it on your Mac, where it shows whole; from here you can only refuse it.")
         }
+        buttons {
+            if answers.contains(.reach(allow: true)) {
+                Button { send(.reach(allow: true)) } label: { Text("Allow").frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityHint("Gives the agents the reach it asks for")
+                Button(role: .destructive) { send(.reach(allow: false)) } label: { Text("Refuse").frame(maxWidth: .infinity) }
+                    .buttonStyle(.bordered)
+            } else {
+                Button(role: .destructive) { send(.reach(allow: false)) } label: { Text("Refuse").frame(maxWidth: .infinity) }
+                    .buttonStyle(.bordered)
+                    .accessibilityHint("Refuses the request. Allowing it is possible only on your Mac")
+            }
+        }
+    }
+
+    /// What a card for a request for more reach offers, in order (#1139; docs/iphone.md 5.7): Allow and Refuse, or Refuse
+    /// alone when part of the request was hidden from the phone, as an approval's card then offers Deny alone. The engine
+    /// refuses an allowing answer to such a request from a phone, so the card does not offer one.
+    static func reachAnswers(for need: NeedItem) -> [NeedReply] {
+        NeedHiddenCall.isPartlyHidden(reach: need) ? [.reach(allow: false)] : [.reach(allow: true), .reach(allow: false)]
     }
 
     @ViewBuilder
