@@ -34,26 +34,73 @@ function job(body) {
 	const text = body.join('\n');
 	const needsLine = /^ {4}needs:\s*(.+)$/m.exec(text)?.[1] ?? '';
 	const needs = needsLine.replace(/[[\]]/g, '').split(',').map(s => s.trim()).filter(Boolean);
-	let permissions = null;
-	const at = body.findIndex(line => /^ {4}permissions:/.test(line));
-	if (at >= 0) {
-		permissions = {};
-		if (!/^ {4}permissions:\s*\{\}\s*(#.*)?$/.test(body[at])) {
-			// A comment or a blank line inside the block does not end it; anything indented less does.
-			for (const line of body.slice(at + 1)) {
-				if (/^\s*(#.*)?$/.test(line)) continue;
-				const entry = /^ {6}([\w-]+):\s*([\w-]+)/.exec(line);
-				if (!entry) break;
-				permissions[entry[1]] = entry[2];
-			}
-		}
-	}
+	const permissions = readPermissions(body);
 	const environment = /^ {4}environment:\s*(\S+)/m.exec(text)?.[1] ?? null;
 	// The job's own lines only, comments left out, so that a comment naming a secret or a command does not count.
 	// Trailing comments stay: ` # ` inside a quoted shell argument is no comment.
 	const code = body.filter(line => !/^\s*#/.test(line)).join('\n');
 	return { text, code, needs, permissions, environment, secrets: namesSecrets(text) };
 }
+
+/** A job's `permissions:`, as an object of scope to access, or null when the job has none of its own. Read in every
+ * form GitHub takes: a block (at any depth, with comments and blank lines in it), flow style `{ contents: write }`,
+ * `read-all` or `write-all` (as `{ '*': 'read' }` or `{ '*': 'write' }`), quoted keys and values. Anything else it
+ * finds there counts as `write`, under a key that says what could not be read, so that a form this reader does not
+ * know can never pass as less than it is. */
+function readPermissions(body) {
+	const key = /^ {4}(["']?)permissions\1\s*:/;
+	const at = body.findIndex(line => key.test(line));
+	if (at < 0) return null;
+	const pair = /^(["']?)([\w-]+)\1\s*:\s*(["']?)([\w-]+)\3$/;
+	const permissions = {};
+	const add = text => {
+		const entry = pair.exec(text.trim());
+		if (entry) permissions[entry[2]] = entry[4];
+		else permissions[`unreadable: ${text.trim()}`] = 'write';
+	};
+	const inline = body[at].replace(key, '').replace(/(^|\s)#.*$/, '').trim();
+	if (inline) {
+		const flow = /^\{(.*)\}$/.exec(inline);
+		const all = /^(["']?)(read|write)-all\1$/.exec(inline);
+		if (flow) flow[1].split(',').filter(part => part.trim()).forEach(add);
+		else if (all) permissions['*'] = all[2];
+		else permissions[`unreadable: ${inline}`] = 'write';
+		return permissions;
+	}
+	// A comment or a blank line inside the block does not end it; a line indented no deeper than the key does.
+	for (const line of body.slice(at + 1)) {
+		if (/^\s*(#.*)?$/.test(line)) continue;
+		if (!/^ {5,}\S/.test(line)) break;
+		add(line.replace(/\s#.*$/, ''));
+	}
+	return permissions;
+}
+
+/** The lines YAML reads as structure: those of a block scalar (`run: |`, `>`) are left out, being a script's text. */
+function structuralLines(text) {
+	const out = [];
+	let block = null;
+	text.split('\n').forEach((line, i) => {
+		const indent = /^ */.exec(line)[0].length;
+		if (block !== null) {
+			if (line.trim() === '' || indent > block) return;
+			block = null;
+		}
+		out.push({ line, number: i + 1 });
+		if (/:\s*[|>][-+0-9]*\s*(#.*)?$/.test(line)) block = indent;
+	});
+	return out;
+}
+
+/** A YAML anchor (`&name`) or alias (`*name`) where YAML would read one: at the start of a value or an item, or after
+ * `[`, `{` or `,`. An alias copies what its anchor holds, a secret or a permission included, into another job without
+ * its text naming it there. */
+const ANCHOR = /(?:^\s*|[:\-[{,]\s*)[&*][A-Za-z0-9_-]+/;
+const anchors = text =>
+	structuralLines(text)
+		.filter(({ line }) => !/^\s*#/.test(line))
+		.filter(({ line }) => ANCHOR.test(line.replace(/\s#.*$/, '').replace(/(["'])(?:(?!\1).)*\1/g, '""')))
+		.map(({ line, number }) => `${number}: ${line.trim()}`);
 
 /** Whether `text` gives a job any secret: `secrets` anywhere inside an expression (secrets.X, secrets['X'],
  * toJSON(secrets), over several lines too), or a reusable workflow's `secrets: inherit`. Read on the text as written,
@@ -82,6 +129,36 @@ function before(all, name, seen = new Set()) {
 const PACKAGE_TOOLS = /(?<![\w.-])(?:npm|npx|yarn|pnpm|pnpx|bun|bunx|node-gyp|corepack)(?![\w.-])[^\n;&|)]*/g;
 const withScripts = code =>
 	(code.match(PACKAGE_TOOLS) ?? []).filter(command => !/^npm\s+ci\b(?=[^\n]*\s--ignore-scripts(?:=true)?(?![=\w-]))/.test(command));
+
+test('a job\'s permissions are read in every form, and a form not understood counts as write', () => {
+	const read = lines => readPermissions(['    permissions:' + lines[0], ...lines.slice(1), '    steps: []']);
+	assert.deepEqual(read([' write-all']), { '*': 'write' });
+	assert.deepEqual(read([' read-all']), { '*': 'read' });
+	assert.deepEqual(read([' "write-all" # all']), { '*': 'write' });
+	assert.deepEqual(read([' { contents: write }']), { contents: 'write' });
+	assert.deepEqual(read([' {contents: read, "actions": \'write\'}']), { contents: 'read', actions: 'write' });
+	assert.deepEqual(read([' {}']), {});
+	assert.deepEqual(read([' {} # none']), {});
+	assert.deepEqual(read(['', '      contents: "write"']), { contents: 'write' });
+	assert.deepEqual(read(['', '      "actions": write']), { actions: 'write' });
+	assert.deepEqual(read(['', "      'id-token': 'write' # why"]), { 'id-token': 'write' });
+	assert.deepEqual(read(['', '        contents: write', '        actions: read']), { contents: 'write', actions: 'read' });
+	assert.deepEqual(read([' ${{ fromJSON(x) }}']), { 'unreadable: ${{ fromJSON(x) }}': 'write' });
+	assert.deepEqual(read(['', '      contents: *perm']), { 'unreadable: contents: *perm': 'write' });
+	assert.deepEqual(read([' { contents: read, nested: { a: b } }']), { contents: 'read', 'unreadable: nested: { a: b }': 'write' });
+	assert.equal(readPermissions(['    steps: []']), null);
+	assert.deepEqual(readPermissions(['    "permissions":', '      contents: write']), { contents: 'write' });
+});
+
+test('no workflow uses a YAML anchor or alias: none is used, and an alias would carry a secret or a permission into another job unseen', () => {
+	for (const [anchored, expected] of [
+		['        env: &notary', true], ['      - env: *notary', true], ['    permissions: *perms', true], ['      - *step', true],
+		['      <<: *defaults', true], ['    needs: [*a]', true], ['    x: {a: *b}', true],
+		['        run: a && b', false], ['        run: ls pi2-*.dmg', false], ["      - cron: '0 * * * *'", false],
+		['    tags: ["v*"]', false], ['        run: echo "*x &y"', false], ['  # &a *b', false], ['        run: |\n          *) echo &x\n          *y', false],
+	]) assert.equal(anchors(anchored).length > 0, expected, anchored);
+	for (const name of workflows) assert.deepEqual(anchors(read(name)), [], `${name} uses YAML anchors or aliases, which this test refuses`);
+});
 
 test('a job\'s permissions are read whole, comments between them included', () => {
 	const found = jobs(['jobs:', '  sign:', '    permissions:', '      # why', '      contents: read', '', '      # and why', '      actions: write', '    steps:', '      - run: true', ''].join('\n'));
