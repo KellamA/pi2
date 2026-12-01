@@ -49,8 +49,18 @@ enum KeyItem: String, CaseIterable, Sendable {
     }
 
     /// Whether the item goes in the access group the notification service extension shares (3.2: the record key and
-    /// what the phone keeps of the Mac).
+    /// what the phone keeps of the Mac). Every other item goes in the app's own group, which the extension cannot read.
     var shared: Bool { protection == .afterFirstUnlock }
+}
+
+/// An item a store holds, with the access group the Keychain says it is in: for the wipe's check, and for a debug
+/// build's look at where each item landed (#1086), which only a signed phone can show.
+struct KeyPlacement: Equatable, Sendable {
+    /// The item's name (its account), or its label for an item that has none.
+    let name: String
+    /// The access group the Keychain reports it in; nil in a store that has no groups (the simulator's file, a test's
+    /// stand-in).
+    let group: String?
 }
 
 /// Where the items are kept: the Keychain on a phone, a stand-in in tests and, where the Keychain refuses an unsigned
@@ -64,51 +74,82 @@ protocol KeychainStore: Sendable {
     func delete(_ item: KeyItem) throws
     /// The name of every item this app can reach, whoever wrote it: for the wipe's check and the first launch.
     func names() throws -> [String]
+    /// Every item this app can reach, with the group it is in: for a debug build's look at the groups.
+    func placements() throws -> [KeyPlacement]
     /// Removes every item this app can reach, ours or left by an earlier installation.
     func deleteEverything() throws
 }
 
+extension KeychainStore {
+    /// A store with no access groups (the simulator's file, a test's stand-in) lists its names with none.
+    func placements() throws -> [KeyPlacement] {
+        try names().map { KeyPlacement(name: $0, group: nil) }
+    }
+}
+
 /// The data-protection Keychain, as a signed phone build has it.
+///
+/// Every item is written and read with its access group named (3.2, #1086): the shared group for the items marked
+/// `shared`, the app's own for every other. iOS puts an item added with no group in the first group the entitlements
+/// list, so nothing here leaves the choice to that order; and a build that does not know both groups (`KeychainGroups`)
+/// writes and reads nothing.
 struct SystemKeychain: KeychainStore {
     static let service = "dev.pi2.ios.keys"
     /// The access group shared with the notification service extension, for the items marked `shared` (3.2): the group
-    /// the app's entitlements give it, as the build expanded it (`KeychainGroup`). Nil in a build with no such group (an
-    /// unsigned one), where an item marked `shared` goes in the app's own group, which the extension cannot read.
+    /// the app's entitlements give it, as the build expanded it (`KeychainGroup`). `PushKeychain` reads the same one.
     static let sharedAccessGroup: String? = KeychainGroup.id
 
-    /// The access groups a search must reach: the app's own, named by no group at all (which is how Security means "the
-    /// group the app itself is in"), and the one the extension shares, when the build has one. The first launch's wipe
-    /// and Unpair this iPhone must reach the items in either (3.2, 3.6), since the shared group is not the app's own.
-    static func accessGroups(shared: String?) -> [String?] { shared.map { [nil, $0] } ?? [nil] }
+    /// The groups this keychain names; nil in a build that has none (an unsigned one), where every write and read is
+    /// refused with `KeysError.noKeychainGroup`.
+    let groups: KeychainGroups?
+
+    init(groups: KeychainGroups? = KeychainGroups.app) {
+        self.groups = groups
+    }
+
+    /// The group `item` belongs in (3.2): the shared one for the record key and what the phone keeps of the Mac, the
+    /// app's own for every key of its own and the Face ID marks.
+    static func group(of item: KeyItem, in groups: KeychainGroups) -> String {
+        item.shared ? groups.shared : groups.own
+    }
+
+    /// The access groups a search must reach. No group at all, which Apple's Keychain reads as any group the app is in
+    /// ("Sharing access to keychain items among a collection of apps"), then each of the app's two groups by name, when
+    /// the build knows them. The first launch's wipe and Unpair this iPhone must reach the items in both (3.2, 3.6);
+    /// naming each as well keeps that from resting on the first search alone.
+    static func accessGroups(_ groups: KeychainGroups?) -> [String?] {
+        guard let groups else { return [nil] }
+        return [nil, groups.own, groups.shared]
+    }
 
     /// Every search a list or a wipe makes: each item class in each access group (`accessGroups`). One list for both, so
     /// that neither can reach one group and leave the other's items behind; `KeychainGroupTests` checks that both groups
     /// are in it, which the simulator cannot show by emptying one, a build there having no group at all.
-    static func searches(shared: String?) -> [(itemClass: CFString, group: String?)] {
-        classes.flatMap { itemClass in accessGroups(shared: shared).map { (itemClass, $0) } }
+    static func searches(_ groups: KeychainGroups?) -> [(itemClass: CFString, group: String?)] {
+        classes.flatMap { itemClass in accessGroups(groups).map { (itemClass, $0) } }
     }
 
     private static var classes: [CFString] { [
         kSecClassGenericPassword, kSecClassInternetPassword, kSecClassKey, kSecClassCertificate, kSecClassIdentity,
     ] }
 
-    private func query(_ item: KeyItem) -> [String: Any] {
-        var query: [String: Any] = [
+    /// What names one item: its class, service, account and access group (`group(of:in:)`). Every write and read is made
+    /// from this, so none can leave the group to iOS; without both groups it throws, and nothing is written or read.
+    static func query(_ item: KeyItem, groups: KeychainGroups?) throws -> [String: Any] {
+        guard let groups else { throw KeysError.noKeychainGroup }
+        return [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: item.rawValue,
+            kSecAttrAccessGroup as String: group(of: item, in: groups),
             kSecUseDataProtectionKeychain as String: true,
             kSecAttrSynchronizable as String: false,
         ]
-        if item.shared, let group = Self.sharedAccessGroup {
-            query[kSecAttrAccessGroup as String] = group
-        }
-        return query
     }
 
-    func write(_ data: Data, as item: KeyItem) throws {
-        try delete(item)
-        var attributes = query(item)
+    /// What `write` adds: the item's query (its group named), its bytes and its protection.
+    static func addition(_ data: Data, as item: KeyItem, groups: KeychainGroups?) throws -> [String: Any] {
+        var attributes = try query(item, groups: groups)
         attributes[kSecValueData as String] = data
         switch item.protection {
         case .whenPasscodeSet:
@@ -118,18 +159,45 @@ struct SystemKeychain: KeychainStore {
         case .whenPasscodeSetUnderFaceID:
             attributes[kSecAttrAccessControl as String] = try KeyAccess.underFaceID(privateKey: false)
         }
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else { throw KeysError.keychain(status, "keep the \(item.what)") }
+        return attributes
     }
 
-    func read(_ item: KeyItem, context: LAContext?) throws -> Data? {
-        var query = query(item)
+    /// What `read` asks for: the item's query (its group named), its bytes, and the session's context for an item under
+    /// Face ID.
+    static func reading(_ item: KeyItem, context: LAContext?, groups: KeychainGroups?) throws -> [String: Any] {
+        var query = try query(item, groups: groups)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         if item.protection == .whenPasscodeSetUnderFaceID {
             guard let context else { throw KeysError.sessionNotOpen }
             query[kSecUseAuthenticationContext as String] = context
         }
+        return query
+    }
+
+    /// What `delete` removes: the item's name in every group the app is in, as the wipe does, not only in the group it
+    /// belongs in. So writing an item again, which deletes it first, also takes away a copy of it left in another group,
+    /// such as one written by a build from before #1086 into the group the extension reads.
+    static func removal(_ item: KeyItem) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: item.rawValue,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+        ]
+    }
+
+    func write(_ data: Data, as item: KeyItem) throws {
+        // Made before anything is deleted, so that a build with no groups changes nothing.
+        let attributes = try Self.addition(data, as: item, groups: groups)
+        try delete(item)
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard status == errSecSuccess else { throw KeysError.keychain(status, "keep the \(item.what)") }
+    }
+
+    func read(_ item: KeyItem, context: LAContext?) throws -> Data? {
+        let query = try Self.reading(item, context: context, groups: groups)
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         switch status {
@@ -145,21 +213,30 @@ struct SystemKeychain: KeychainStore {
     }
 
     func delete(_ item: KeyItem) throws {
-        let status = SecItemDelete(query(item) as CFDictionary)
+        let status = SecItemDelete(Self.removal(item) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeysError.keychain(status, "delete the \(item.what)")
         }
     }
 
     func names() throws -> [String] {
+        try placements().map(\.name).sorted()
+    }
+
+    /// Every item the app can reach, in either group or any other it is in, with the group the Keychain reports. The
+    /// searches overlap (no group reaches both named ones), so an item found twice, by its persistent reference, is
+    /// listed once.
+    func placements() throws -> [KeyPlacement] {
         // Listing reads attributes only; a context that may show nothing keeps an item under Face ID from asking.
         let quiet = LAContext()
         quiet.interactionNotAllowed = true
-        var names: [String] = []
-        for search in Self.searches(shared: Self.sharedAccessGroup) {
+        var placements: [KeyPlacement] = []
+        var seen: Set<Data> = []
+        for search in Self.searches(groups) {
             var query: [String: Any] = [
                 kSecClass as String: search.itemClass,
                 kSecReturnAttributes as String: true,
+                kSecReturnPersistentRef as String: true,
                 kSecMatchLimit as String: kSecMatchLimitAll,
                 kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
                 kSecUseDataProtectionKeychain as String: true,
@@ -172,17 +249,20 @@ struct SystemKeychain: KeychainStore {
                 throw KeysError.keychain(status, "list the Keychain")
             }
             for attributes in result as? [[String: Any]] ?? [] {
+                if let reference = attributes[kSecValuePersistentRef as String] as? Data {
+                    guard seen.insert(reference).inserted else { continue }
+                }
                 let name = attributes[kSecAttrAccount as String] as? String
                     ?? attributes[kSecAttrLabel as String] as? String
                     ?? "an item with no name"
-                names.append(name)
+                placements.append(KeyPlacement(name: name, group: attributes[kSecAttrAccessGroup as String] as? String))
             }
         }
-        return names.sorted()
+        return placements.sorted { ($0.name, $0.group ?? "") < ($1.name, $1.group ?? "") }
     }
 
     func deleteEverything() throws {
-        for search in Self.searches(shared: Self.sharedAccessGroup) {
+        for search in Self.searches(groups) {
             var query: [String: Any] = [
                 kSecClass as String: search.itemClass,
                 kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
