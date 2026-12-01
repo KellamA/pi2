@@ -128,8 +128,8 @@ package enum MacAddresses {
 ///
 /// A flood of first messages that find no device cannot keep a paired device out (#1089): the limit for all applies to
 /// each kind of source apart (`SourceKind`), so that addresses that cost nothing (IPv6 on the Mac's own link) cannot use
-/// up IPv4's; and a source whose first message found a paired device is known for 30 days (`knownSourcesKept` of
-/// them), and its first messages are tried whatever the others sent, within its own limit. What a flood can cost is
+/// up IPv4's; and a source a paired phone attached from is known for 30 days (`knownSourcesKept` of them), and its
+/// first messages are tried whatever the others sent, within its own limit. What a flood can cost is
 /// bounded all the same: at most `unknownFirstMessagesPerMinute` first messages a minute from each kind of unknown
 /// source, and `firstMessagesPerSourcePerMinute` from each known one, `maxTriedPerMinute` in all, eight trials each.
 package final class Admission: @unchecked Sendable {
@@ -139,8 +139,9 @@ package final class Admission: @unchecked Sendable {
 	/// First messages that found no paired device, from each kind of source: eight trials cost under a millisecond, so
 	/// this many a minute is cheap, and a real phone's, which find their device, are not counted in it (D1).
 	package static let unknownFirstMessagesPerMinute = 600
-	/// The sources whose first message found a paired device, remembered by when it last did: tried past the limit for
-	/// all (#1089). The least recent goes first when more found one; a real Mac's phones use a few.
+	/// The sources a paired phone attached from, remembered by when it last did: tried past the limit for all (#1089).
+	/// Only an attach makes one known, never a first message that finds its device by trial, which a replay does too
+	/// (#1089's security read). The least recent goes first when more are; a real Mac's phones use a few.
 	package static let knownSourcesKept = 64
 	package static let knownFor: TimeInterval = 30 * 24 * 3600
 	/// The most first messages tried in a minute, whatever is sent: each kind's unknown ones, and each known source's.
@@ -249,7 +250,8 @@ package final class Admission: @unchecked Sendable {
 		unknown[kind, default: []].append(now)
 	}
 
-	/// A first message from `source` found its paired device: the source is known from now on, for `knownFor`.
+	/// A paired phone attached from `source` (`PhoneConnection`, once the attach and its presence signature are taken):
+	/// the source is known from now on, for `knownFor`.
 	package func found(from source: IPAddress, now: TimeInterval) {
 		let key = counted(source).key
 		known = known.filter { now - $0.value < Self.knownFor }
@@ -257,7 +259,7 @@ package final class Admission: @unchecked Sendable {
 		while known.count > Self.knownSourcesKept, let oldest = known.min(by: { $0.value < $1.value }) { known.removeValue(forKey: oldest.key) }
 	}
 
-	/// Whether a first message from `source` found a paired device within `knownFor`.
+	/// Whether a paired phone attached from `source` within `knownFor`.
 	package func isKnown(_ source: IPAddress, now: TimeInterval) -> Bool {
 		guard let at = known[counted(source).key] else { return false }
 		return now - at < Self.knownFor

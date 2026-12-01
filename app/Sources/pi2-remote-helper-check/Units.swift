@@ -19,6 +19,7 @@ enum Units {
 		keyFiles()
 		Advertising.run()
 		Unfinished.run()
+		Replays.run()
 		sessionLines()
 		parentCode(helper: helper)
 		nothingFromOutside(sources: sources)

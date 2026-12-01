@@ -304,8 +304,8 @@ final class PhoneConnection: @unchecked Sendable {
 			return end()
 		}
 		admission.remember(message, now: remote.now)
-		// Its source is known from now on: a flood of first messages that find no device does not keep it out (#1089).
-		admission.found(from: source, now: remote.now)
+		// Finding the device by trial proves nothing of the sender: a recorded first message, replayed, finds it too. Its
+		// source becomes known only once the phone has attached (`attach`, #1089's security read).
 		let (device, handshake) = found
 		guard admission.handshake(for: device.text, now: remote.now) else {
 			Seldom.shared.say("\(path) handshakes", "more than \(Admission.handshakesPerDevicePerMinute) handshakes this minute for device \(device); closed")
@@ -549,6 +549,12 @@ final class PhoneConnection: @unchecked Sendable {
 				return self.refuse(.presence)
 			}
 			self.passedFirstLines()
+			// The phone has proved itself: its attach, on this channel's binding, signed by the device key on pi² Remote's own
+			// list, taken by the engine, and its presence signature by the key on the list. Its source is known from now on, so
+			// that a flood of first messages that find no device does not keep it out (#1089). Not before: a replayed first
+			// message finds its device by trial and is answered, but the replayer lacks the phone's ephemeral and static keys,
+			// so it can open nothing on the channel and sign no attach for its binding.
+			self.admission.found(from: self.source, now: self.remote.now)
 			channel.maxLineLength = Remote.phoneLineLimit
 			guard self.remote.attached(self, device: device, session: session, resumed: resumed, received: claim.received) else { return self.end() }
 		}

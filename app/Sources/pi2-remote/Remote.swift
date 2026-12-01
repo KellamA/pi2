@@ -77,7 +77,12 @@ package final class Remote: @unchecked Sendable {
 	var minimumBuild = "1"
 	var window: JoinWindow?
 	package private(set) var listener: Listener?
-	let admission = Admission()
+	package let admission = Admission()
+	#if PI2_DEVELOPMENT
+	/// The address a TCP peer is taken to be: itself, but in pi2-remote-helper-check, whose phones over loopback play
+	/// callers from many addresses (#1089). Compiled only into a development build; nothing in pi² Remote sets it.
+	package var countedPeer: (IPAddress) -> IPAddress = { $0 }
+	#endif
 	var connections: [ObjectIdentifier: PhoneConnection] = [:]
 	/// Pairing channels whose claim waits for the person's digits, by the claim's id.
 	var claims: [String: PhoneConnection] = [:]
@@ -378,6 +383,9 @@ package final class Remote: @unchecked Sendable {
 	}
 
 	private func accepted(_ descriptor: Int32, from peer: IPAddress) {
+		#if PI2_DEVELOPMENT
+		let peer = countedPeer(peer)
+		#endif
 		// Which interface it came by matters only for the shared address space (D2), so it is looked up for that alone.
 		let arrivedOn = peer.isSharedAddressSpace ? MacAddresses.routeInterface(to: peer) : nil
 		guard admits(peer: peer, arrivedOn: arrivedOn, kind: kind, direct: switches.direct) else {
