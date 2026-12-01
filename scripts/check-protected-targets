@@ -15,6 +15,11 @@
 # put the protected targets in Swift 5 mode and turn off its data-race checks (a target's own mode is a setting, which
 # the list below already refuses).
 #
+# And (#1123): no other target may be built from a protected folder through a link, nor a protected folder be a link;
+# app/ may hold no version-specific manifest (Package@swift-X.swift), which SwiftPM would read in place of
+# app/Package.swift on a toolchain of that version, so that a build could read a manifest this check never saw; and
+# nothing may depend on pi2-peer or its check, nor on PeerKit but those two.
+#
 #   scripts/check-protected-targets                  reads `swift package dump-package` of app/
 #   scripts/check-protected-targets --dump FILE      reads FILE instead (scripts/test-check-protected-targets)
 #   scripts/check-protected-targets --root DIR       looks for @_spi(Vectors) under DIR instead of the checkout
@@ -34,6 +39,7 @@ while [[ $# -gt 0 ]]; do
 done
 command -v jq >/dev/null || { echo "check-protected-targets: needs jq" >&2; exit 2; }
 command -v perl >/dev/null || { echo "check-protected-targets: needs perl" >&2; exit 2; }
+command -v realpath >/dev/null || { echo "check-protected-targets: needs realpath" >&2; exit 2; }
 
 # Each protected target: its name, its type, what it may exclude (a JSON list), the targets it may depend on (a JSON
 # list of names, in order) and the build settings it has (a JSON list, as dump-package writes them; none for most).
@@ -68,7 +74,10 @@ TARGETS=(
 NO_PRODUCT='["pi2-remote-check","pi2-remote-fuzz","pi2-relay-check","pi2-remote","pi2-remote-helper","pi2-remote-helper-check","pi2-peer","pi2-peer-check"]'
 # The targets that may depend on pi² Remote's code: its program, its check and the fuzzer; and nothing on any of those
 # three, which carry its code with them (a target depending on the fuzzer could import pi² Remote's code through it).
-REMOTE_USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check","pi2-remote-fuzz"],"pi2-remote-helper":[],"pi2-remote-helper-check":[],"pi2-remote-fuzz":[]}'
+# The same for what tells the engine whether a connection is the app's (#1123): PeerKit only for the helper and its
+# check, which are its users today, and nothing on either of them.
+USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check","pi2-remote-fuzz"],"pi2-remote-helper":[],"pi2-remote-helper-check":[],"pi2-remote-fuzz":[],
+	"PeerKit":["pi2-peer","pi2-peer-check"],"pi2-peer":[],"pi2-peer-check":[]}'
 # The Swift tools version the owner reviewed: a new one can change what a description means, and is the owner's.
 TOOLS_VERSION='6.0.0'
 # The packages app/Package.swift may depend on, by address. A new one is the owner's to allow.
@@ -147,6 +156,63 @@ done < <(jq -r --argjson names "$protected_names" '
 		| [$name, "it has \(.name)'\''s name in other letters, which on a Mac'\''s disk is the same program"])
 	| @tsv' "$dump" | awk '!seen[$0]++')
 
+# The same, through links (#1123): the check above reads paths as text, and SwiftPM follows a link, so another target
+# whose path or source goes through a link that leads into a protected folder, or to a folder that holds one, would be
+# built from the protected sources. Each protected folder must itself be no link, and every path of another target
+# that goes through one is read where the link leads, letter case ignored.
+lower() { tr '[:upper:]' '[:lower:]'; }
+if app_dir=$(cd -P -- "$root/app" 2>/dev/null && pwd -P); then
+	protected_folders=()
+	while IFS= read -r name; do
+		folder="$root/app/Sources/$name"
+		[[ -e $folder || -L $folder ]] || continue
+		if ! resolved=$(realpath "$folder" 2>/dev/null) || [[ $resolved != "$app_dir/Sources/$name" ]]; then
+			fail "$name: its folder, app/Sources/$name, is reached through a link"
+			continue
+		fi
+		protected_folders+=("$name|$(lower <<<"$resolved")")
+	done < <(jq -r '.[]' <<<"$protected_names")
+	while IFS=$'\t' read -r name part; do
+		# `.` and `..` first, as SwiftPM reads them, by the text; then each name on the way, as the disk does. Only a
+		# path with a link on the way is read here: one with none reads as the text above does.
+		IFS='/' read -r -a parts <<<"$part"
+		names=()
+		for component in ${parts[@]+"${parts[@]}"}; do
+			case $component in
+				"" | .) ;;
+				..) if [[ ${#names[@]} -gt 0 && ${names[${#names[@]}-1]} != .. ]]; then names=("${names[@]:0:${#names[@]}-1}"); else names+=(..); fi ;;
+				*) names+=("$component") ;;
+			esac
+		done
+		path="$root/app" linked=""
+		for component in ${names[@]+"${names[@]}"}; do
+			path="$path/$component"
+			[[ ! -L $path ]] || linked=yes
+		done
+		[[ -n $linked && -e $path ]] || continue
+		resolved=$(realpath "$path" 2>/dev/null) || continue
+		entry=$(lower <<<"$resolved")
+		for protected in ${protected_folders[@]+"${protected_folders[@]}"}; do
+			owner=${protected%%|*} folder=${protected#*|}
+			if [[ $entry == "$folder" || $entry == "$folder"/* ]]; then
+				fail "$name: it is built from $part, which leads through a link to $owner's folder"
+			elif [[ $folder == "$entry"/* ]]; then
+				fail "$name: it is built from $part, which leads through a link to the folder that holds $owner's"
+			fi
+		done
+	done < <(jq -r --argjson names "$protected_names" '
+		.targets[] | select(.name as $n | $names | index($n) | not)
+		| .name as $name | (.path // ("Sources/" + .name)) as $path
+		| (if (.sources // []) | length > 0 then [.sources[] | $path + "/" + .] else [$path] end)[] | [$name, .] | @tsv' "$dump")
+fi
+
+# A version-specific manifest (#1123): SwiftPM reads app/Package@swift-6.1.swift, say, in place of app/Package.swift on
+# a 6.1 toolchain, and the release is built on another runner than the one this check may run on, so a build could read
+# a manifest this check never saw. None may be there.
+while IFS= read -r manifest; do
+	fail "app/${manifest##*/} is a version-specific manifest, which SwiftPM would build from in place of app/Package.swift on that toolchain; none may be there"
+done < <(find "$root/app" -maxdepth 1 -iname 'Package@swift*.swift' 2>/dev/null)
+
 # A product with a protected target's name, in any letter case, is built from that target alone and is the only product
 # of that name (#1090). SwiftPM names a product's program after the product, not its target, and app/build.sh builds
 # the app's helpers by product name (`swift build --product pi2-peer`, `--product pi2-remote-helper`), as CI does the
@@ -169,10 +235,10 @@ while IFS= read -r product; do
 done < <(jq -r --argjson checks "$NO_PRODUCT" '
 	(.products // [])[] | select([.targets[]?] | any(. as $t | $checks | index($t))) | .name' "$dump")
 
-# pi² Remote's code: only its program and its check depend on it, and nothing on either of them, in any way.
+# pi² Remote's code and PeerKit: only their users depend on them, and nothing on those users, in any way.
 while IFS=$'\t' read -r name used; do
-	fail "$name: it depends on $used, $(jq -r --arg used "$used" '.[$used] | if length == 0 then "which no target may depend on" else "which only " + join(" and ") + " may" end' <<<"$REMOTE_USERS")"
-done < <(jq -r --argjson users "$REMOTE_USERS" '
+	fail "$name: it depends on $used, $(jq -r --arg used "$used" '.[$used] | if length == 0 then "which no target may depend on" else "which only " + join(" and ") + " may" end' <<<"$USERS")"
+done < <(jq -r --argjson users "$USERS" '
 	.targets[] | .name as $n | [(.dependencies // [])[] | (.byName // .target // .product // [])[0]] as $deps
 	| $users | to_entries[] | select(.key as $k | $deps | index($k)) | select(.value | index($n) | not) | [$n, .key] | @tsv' "$dump")
 
@@ -224,4 +290,4 @@ if [[ $failures -gt 0 ]]; then
 	echo "check-protected-targets: $failures thing(s) wrong. The owner's targets must be built from the owner's folders as they are (.github/CODEOWNERS)." >&2
 	exit 1
 fi
-echo "check-protected-targets: ${#TARGETS[@]} protected targets as they should be, Swift tools $TOOLS_VERSION with no package language mode, no product naming a check, pi² Remote or pi2-peer, nothing else using pi² Remote's code, no other package, @_spi(Vectors) only in RemoteKit's checks, and no @testable import of either."
+echo "check-protected-targets: ${#TARGETS[@]} protected targets as they should be, no other target built from their folders, through a link or not, Swift tools $TOOLS_VERSION with no package language mode and no version-specific manifest, no product naming a check, pi² Remote or pi2-peer, nothing else using pi² Remote's code or PeerKit, no other package, @_spi(Vectors) only in RemoteKit's checks, and no @testable import of either."

@@ -5,12 +5,10 @@ import PiModels
 import SwiftUI
 import UserNotifications
 
-// The owner's decision of 22 November 2026: until a real phone is paired (#712), a release build has none of this, not
-// the tab, not the device line in the menu bar item and the sidebar, nor the `devices` event. Everything in this file,
-// and every place that uses it, is inside `PI2_DEVELOPMENT`, the compile-time condition of development builds (their
-// ordinary, optimised and test-copy forms) that a release build never defines; `app/check-release-build.mts` fails a
-// release executable that names it.
-#if PI2_DEVELOPMENT
+// Every build has this, a release build too (#1158): from 22 November 2026 until the first real phone was to be paired
+// (#712, #679) it was a development build's alone. What only a development build has here is still inside
+// `PI2_DEVELOPMENT`: the stand-ins a picture of a copy uses (`RelaySample`, `PushClockSample`) and the sheets
+// `scripts/test-copy show` opens. `app/check-release-build.mts` fails a release executable that lacks the page.
 
 // Settings › Devices (docs/iphone.md 3.1 to 3.6, 4.4, 6.5; docs/design/iphone.md, The Devices page on the Mac; #679):
 // pairing an iPhone, the paired devices and what each did, and the switches of remote access. Everything here is the
@@ -317,9 +315,10 @@ enum RelayPathWords {
     }
 }
 
+#if PI2_DEVELOPMENT
 /// A stand-in for what pi² Remote says of the relay path, so that a picture can show each state: a copy's pi² Remote
 /// has no relay to connect to. The copy's own preference names it, set before launch (or before `reopen`), so nothing of
-/// the person's sets it, and only a development build has this file at all:
+/// the person's sets it, and only a development build reads it (a release build's is nil, below):
 ///
 ///     defaults write dev.pi2.app.test-7 relay-sample -string 'down'
 ///
@@ -356,13 +355,25 @@ enum RelaySample {
 /// A stand-in for the engine's memory of a `clock` refusal (#915), so that a picture can show what the Devices page says
 /// when the relay refuses this Mac's Live Activity numbers for its clock: a copy's pi² Remote has no relay, so no refusal
 /// reaches its engine. The copy's own preference names it, set before launch (or before `reopen`), so nothing of the
-/// person's sets it, and only a development build has this file at all:
+/// person's sets it, and only a development build reads it:
 ///
 ///     defaults write dev.pi2.app.test-7 push-clock -string on
 @MainActor
 enum PushClockSample {
     static let asked: Bool? = UserDefaults.standard.string(forKey: "push-clock") == "on" ? true : nil
 }
+#else
+// A release build has no stand-ins: a preference anyone could set must not make the page say what pi² Remote did not.
+@MainActor
+enum RelaySample {
+    static let asked: DevicesEvent.RelayPath? = nil
+}
+
+@MainActor
+enum PushClockSample {
+    static let asked: Bool? = nil
+}
+#endif
 
 // MARK: - The store
 
@@ -1450,4 +1461,3 @@ struct DeviceLogSheet: View {
         loaded = true
     }
 }
-#endif

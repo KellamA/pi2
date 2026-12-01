@@ -12,10 +12,12 @@ enum PushKind: String, CaseIterable, Sendable {
         self = kind
     }
     /// The category of a notification whose body does not show the whole call, question or rule: without the button
-    /// that would act on what was cut (section 7).
+    /// that would act on what was cut (section 7). For a request for more reach, one part of which was hidden from the
+    /// phone: without **Allow…**, which the engine would refuse (5.7, #1139).
     var cutCategory: String { "pi2.\(rawValue).cut" }
-    /// Whether a button of this kind acts on what the body shows, and so is offered only when it shows it whole.
-    var hasCutCategory: Bool { [.approval, .question, .rule].contains(self) }
+    /// Whether a button of this kind acts on what the body shows, and so is offered only when it shows it whole; or, for
+    /// a request for more reach, only when nothing of it was hidden from the phone.
+    var hasCutCategory: Bool { [.approval, .question, .reach, .rule].contains(self) }
 }
 
 /// What a push holds once opened and verified (section 7): the engine's own body, as pi² Remote sealed it inside the Mac
@@ -67,6 +69,8 @@ enum PushItem: Equatable, Sendable {
                 // A button that acts on what is shown is offered only when the Mac says it is shown whole, nothing of it
                 // was hidden, and nothing was cut or changed here (section 7, 7.1). Missing means not whole.
                 whole: titleWhole && subtitleWhole && textWhole && Self.isTrue(body["whole"]) && body["partHidden"] == nil,
+                // Present in any form, it counts: the safe side is hidden.
+                partHidden: body["partHidden"] != nil,
                 need: Self.id(body["need"]), projectId: Self.id(body["projectId"]),
                 conversationId: (body["conversationId"] as? NSNumber).flatMap { Int(exactly: $0.doubleValue) }))
         case ("pushGone", "gone"):
@@ -118,15 +122,23 @@ struct PushNotice: Equatable, Sendable {
     let body: String
     /// Whether the body shows the whole call, question or rule.
     let whole: Bool
+    /// Whether the Mac marked part of what it is about as hidden from the phone (5.7): then it is not whole either.
+    var partHidden = false
     /// The need it is about, its project and its conversation, for the buttons, the thread and taking it away.
     let need: String?
     let projectId: String?
     let conversationId: Int?
 
+    /// Whether it is filed under its kind's whole category, with the button that acts (section 7): for an approval, a
+    /// question and a rule, when the body shows it whole; for a request for more reach, whose **Allow…** acts only once
+    /// the card has shown the whole request, when nothing of it was hidden from the phone (5.7, #1139), however much of
+    /// it the body shows. What its record keeps as `whole`, which decides what its buttons may do.
+    var offersWhole: Bool { kind == .reach ? !partHidden : whole }
+
     /// The category iOS files it under, which decides its buttons; nil for a kind this build does not know.
     var category: String? {
         guard let kind else { return nil }
-        return whole || !kind.hasCutCategory ? kind.category : kind.cutCategory
+        return offersWhole || !kind.hasCutCategory ? kind.category : kind.cutCategory
     }
 
     /// Its thread: the project's, so a project's notifications are grouped together.

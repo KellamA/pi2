@@ -10,7 +10,7 @@ import SwiftUI
 struct StopProjectIntent: AppIntent {
     static let title: LocalizedStringResource = "Stop a Project"
     static let description = IntentDescription(
-        "Stops every agent at work in a project on your Mac, and the commands they are running. Each conversation stays as it is and can be continued.",
+        "Stops every agent at work in a project on your computer, and the commands they are running. Each conversation stays as it is and can be continued.",
         categoryName: "Projects"
     )
     /// Nothing runs on a locked phone (docs/iphone.md 4.5).

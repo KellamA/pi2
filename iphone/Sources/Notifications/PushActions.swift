@@ -88,6 +88,9 @@ enum PushActions {
         // Allow once acts only after the card has shown the whole call (4.5): the notification offered it only when
         // the Mac said the call is shown whole, and the card agrees here.
         if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return nil }
+        // And Allow… on a request for more reach only when nothing of it was hidden from the phone (5.7, #1139): the
+        // card then offers Refuse alone, and the engine would refuse an allowing answer.
+        if action == .allow, !PushReply.showsWholeRequest(need) { return nil }
         // One answer for one notification: the record is taken at the moment of answering, and only the run that took
         // it answers. A record forgotten during the wait (its notification taken away, the pairing ended) answers
         // nothing, and nor does a second press, or a second run, on the same notification. A pairing that ended during

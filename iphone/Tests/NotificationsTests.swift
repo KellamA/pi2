@@ -315,6 +315,28 @@ struct NotificationsTests {
         #expect(sent.method == "inbox.decide" && sent.params.contains(#""decision":"deny""#))
     }
 
+    /// **Allow… on a request for more reach acts only when nothing of it was hidden from the phone** (5.7, #1139): the
+    /// card offers Refuse alone then, and the engine would refuse the allowing answer. Even a record that offered the
+    /// button (one kept before the Mac marked it, or by a build before this one) sends nothing; Refuse still does.
+    @Test func allowOnAReachRequestActsOnlyOnOneTheCardShowsWhole() async throws {
+        let fields: [String: Any] = ["change": ["summary": "Let Forge merge its own pull requests"], "partHidden": true]
+        let hidden = try decode(needJSON("n1", kind: "reach", fields: fields), as: NeedItem.self)
+        #expect(!PushReply.showsWholeRequest(hidden))
+        #expect(PushReply.showsWholeRequest(try decode(needJSON("n1", kind: "reach", fields: ["change": ["summary": "Merge"]]), as: NeedItem.self)))
+
+        let transport = CardTransport(needs: [needJSON("n1", kind: "reach", fields: fields)])
+        let engine = session(on: transport)
+        await PushActions.run(
+            response(.allow, kind: "reach"), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(answers(transport).isEmpty, "Allow… on a request partly hidden sends nothing")
+        await PushActions.run(
+            response(.refuse, kind: "reach"), session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        let sent = try #require(try params(transport))
+        #expect(sent.method == "needs.answer" && sent.params.contains(#""allow":false"#))
+    }
+
     // MARK: - The mailbox when the Mac is away
 
     /// A session on the store's last state, the Mac out of reach: the answer is kept in the Outbox, and what the

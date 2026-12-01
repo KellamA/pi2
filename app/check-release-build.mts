@@ -41,12 +41,13 @@ const inCI = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
  */
 const DEVELOPMENT_ONLY = ["PI2_SHOW", "PI2_HUB", "PI2_MENU", "PI2_TEST_COPY", "PI2_WINDOW_BEHIND", "PI2_WINDOW_ORIGIN", "PI2_DRAW_WHEN_HIDDEN"];
 /**
- * What only a development build has until a real phone is paired (the owner's decision of 22 November 2026, #712,
- * #679): Settings › Devices, the device line in the menu bar item and the sidebar, and the app's asking for the
- * `devices` event. A release build leaves all of it out at compile time, so its executable names none of the engine's
- * `devices.*` requests that the page makes, nor the page's own types.
+ * Settings › Devices, which a release build has as a development build does (#1158), behind the iPhone preview: from
+ * #679 until then it was inside PI2_DEVELOPMENT, out of every release build. A release executable must name the
+ * engine's requests the page makes and the page's own types, so that the page put back inside that condition, or left
+ * out of the app some other way, fails here. The requests are written whole: a Swift string of 15 bytes or fewer is kept
+ * inside the code, not as text, so only longer ones can be looked for.
  */
-const DEVICES_PAGE = ["devices.watch", "devices.pairStart", "devices.pairConfirm", "DevicesSettings", "PairingSheet", "DevicesAttachedLine"];
+const DEVICES_PAGE = ["devices.pairStart", "devices.pairConfirm", "devices.startAgain", "DevicesSettings", "PairingSheet", "DevicesAttachedLine"];
 
 /**
  * pi² Remote's bundle id is HELPER_ID whatever the app's (a copy given its own keeps the helper's). The entitlements its
@@ -237,11 +238,11 @@ function checkBundle(app: string): Build {
 	if (named.length > 0) {
 		fail(`The app's executable names ${named.join(", ")}, which only a development build may read. Keep the code that reads ${named.length === 1 ? "it" : "them"} inside #if PI2_DEVELOPMENT.`);
 	}
-	const devices = DEVICES_PAGE.filter((name) => executable.includes(name));
-	if (devices.length > 0) {
-		fail(`The app's executable names ${devices.join(", ")}: a release build has no Devices tab until a real phone is paired (#712). Keep it inside #if PI2_DEVELOPMENT.`);
+	const missing = DEVICES_PAGE.filter((name) => !executable.includes(name));
+	if (missing.length > 0) {
+		fail(`The app's executable does not name ${missing.join(", ")}: a release build has Settings › Devices, behind the iPhone preview (#1158). Keep it outside #if PI2_DEVELOPMENT.`);
 	}
-	step(`${basename(app)} is ${bundleId} ${version} (build ${buildNumber}), build id ${build}, with no Devices tab`);
+	step(`${basename(app)} is ${bundleId} ${version} (build ${buildNumber}), build id ${build}, with Settings › Devices`);
 	return { app, node, main, build, bundleId };
 }
 

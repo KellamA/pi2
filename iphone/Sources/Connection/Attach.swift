@@ -72,12 +72,16 @@ enum Attach {
 
     /// Attaches on the channel that came first: `attach` signed by the device key and by the presence key, once, and the
     /// Mac's answer. `now` is this phone's clock, which `at` is signed with: the Mac takes it within two minutes of its
-    /// own (3.4), and says `clock` otherwise.
+    /// own (3.4), and says `clock` otherwise. `going`, asked once the attach is signed and just before it is sent, keeps
+    /// it from going when it says false: the channel is then dropped with nothing sent, `.closed` (a move the person
+    /// stopped, #1139).
     static func attach(
-        _ proved: Proved, mac: PairedMac, keys: PairedKeys, resume: Resume?, build: String, now: @Sendable () -> Date = { Date() }
+        _ proved: Proved, mac: PairedMac, keys: PairedKeys, resume: Resume?, build: String, now: @Sendable () -> Date = { Date() },
+        going: @Sendable () -> Bool = { true }
     ) async throws -> Outcome {
         do {
-            let outcome = try await attach(on: proved.channel, proof: proved.proof, mac: mac, keys: keys, resume: resume, build: build, now: now)
+            let outcome = try await attach(
+                on: proved.channel, proof: proved.proof, mac: mac, keys: keys, resume: resume, build: build, now: now, going: going)
             if case .attached = outcome {} else { proved.channel.drop() }
             return outcome
         } catch {
@@ -87,7 +91,8 @@ enum Attach {
     }
 
     private static func attach(
-        on channel: OpenChannel, proof: MacProof, mac: PairedMac, keys: PairedKeys, resume: Resume?, build: String, now: @Sendable () -> Date
+        on channel: OpenChannel, proof: MacProof, mac: PairedMac, keys: PairedKeys, resume: Resume?, build: String, now: @Sendable () -> Date,
+        going: @Sendable () -> Bool
     ) async throws -> Outcome {
         let claim: AttachClaim
         do {
@@ -99,6 +104,7 @@ enum Attach {
             if let presence = PresenceError(error) { throw Failure.presence(presence) }
             throw Failure.deviceKey
         }
+        guard going() else { return .closed }
         try channel.send(.attach(claim))
 
         guard let answer = try await channel.nextLine(within: answerWithin) else { return .closed }
