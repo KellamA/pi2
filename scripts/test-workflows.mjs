@@ -184,6 +184,29 @@ test('release.yml: no cache reaches a job that holds the keys', () => {
 	}
 });
 
+test('release.yml: the keys are gone before the packaged app and its engine start, and not before the last step that needs them', () => {
+	for (const name of holdsKeys) {
+		const found = steps(release.get(name));
+		const at = pattern => found.findIndex(step => pattern.test(step));
+		const removal = at(/security delete-keychain "\$RUNNER_TEMP\/signing\.keychain-db"/);
+		assert.ok(removal >= 0, `${name} never removes the signing keychain`);
+		assert.match(found[removal], /rm -f "\$RUNNER_TEMP\/notary\.p8"/);
+		assert.match(found[removal], /^\s+if:\s*always\(\)\s*$/m, 'the keys must go whatever failed before');
+		for (const needs of [/\.\/build\.sh release/, /\.\/release\.sh/, /spctl --assess/, /stapler validate/]) {
+			const step = at(needs);
+			assert.ok(step >= 0 && step < removal, `${needs} runs after the keys are gone`);
+		}
+		for (const later of [/check-release-build\.mts[^\n]*--open-app/, /uses:\s*actions\/upload-artifact@/]) {
+			const step = at(later);
+			assert.ok(step > removal, `${later} runs while the keys are there`);
+		}
+		// Nothing after the removal is handed a key again.
+		for (const step of found.slice(removal + 1)) {
+			assert.doesNotMatch(step, /secrets|notary\.p8|keychain-db|SIGN_IDENTITY|SPARKLE_PRIVATE_KEY/, step.trim());
+		}
+	}
+});
+
 test('release.yml: no checkout leaves the token in .git/config', () => {
 	for (const [name, j] of release) {
 		for (const step of j.text.split(/\n(?= {6}- )/)) {

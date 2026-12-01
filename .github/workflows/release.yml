@@ -143,18 +143,23 @@ jobs:
           xcrun stapler validate "build/pi².app"
           xcrun stapler validate build/release/pi2-*.dmg
 
+      # Everything that signs, notarizes or staples is done by now (build.sh and release.sh, with the Sparkle signature),
+      # and the Gatekeeper check above has run with the keychain still there, as before. So the keys go before the
+      # packaged app and its engine, which run their dependencies' code, are started: that check verifies signatures
+      # with codesign and keeps its test items under a Keychain service of its own in the default keychain, as CI's App
+      # job runs it with no signing keychain at all. `security delete-keychain` also takes it off the search list.
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/notary.p8"
+
       - name: Start the packaged app and engine before drafting
         run: |
           version="${GITHUB_REF_NAME#v}"
           build="$(git rev-list --count HEAD)"
           node app/check-release-build.mts "app/build/release/pi2-$version.zip" --version "$version" --build-number "$build" --commit "$GITHUB_SHA" --open-app
           node app/check-release-build.mts "app/build/release/pi2-$version.dmg" --version "$version" --build-number "$build" --commit "$GITHUB_SHA"
-
-      - name: Remove the signing keychain
-        if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/notary.p8"
 
       # The files the draft is made of, handed to the next job as they are (no compression on top of the disk image's
       # and the zip's own). Anyone signed in to GitHub can download a public repository's artifacts from the run's page,
