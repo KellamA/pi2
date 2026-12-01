@@ -48,7 +48,7 @@ import Testing
     /// app's own group, never synchronised, and readable after the first unlock on this phone only.
     @Test func everyQueryOfTheNoticeRecordsNamesTheSharedGroup() throws {
         let token = try #require(PushNoticeToken.make())
-        let record = PushNoticeRecord(item: "i", need: "n-1", kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: Date())
+        let record = PushNoticeRecord(pairing: "p", item: "i", need: "n-1", kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: Date())
         let addition = try PushNoticeKeychain.addition(record, as: token, group: Self.shared)
         let queries = [
             PushNoticeKeychain.base(group: Self.shared), PushNoticeKeychain.one(token, group: Self.shared), addition,
@@ -150,25 +150,62 @@ import Testing
         let placements = attributes.map(KeyPlacement.from)
         #expect(placements.map(\.name) == [KeyPlacement.noticeRecord, KeyPlacement.noticeRecord, KeyPlacement.noticeRecord, "mac"])
 
-        // A token that reached a placement's name by another way is counted with them, not shown.
-        let lines = KeychainGroupCheck.lines(placements + [KeyPlacement(name: tokens[0], group: Self.shared)], groups: Self.groups)
-        #expect(lines.map(\.name) == ["mac", "1 notice record", "3 notice records"])
-        #expect(lines.map(\.verdict) == [.right, .wrong(expected: Self.shared), .right])
+        // Counted by their service alone (#1122): an item of another service whose name has a token's shape, in the
+        // shared group, is not taken for a record. It is shown as what it is, not pi²'s, and still never by its name,
+        // whether the Keychain's search named it or it came by another way.
+        let stranger = try #require(PushNoticeToken.make())
+        let other = KeyPlacement.from([
+            kSecAttrService as String: "someone.else", kSecAttrAccount as String: stranger, kSecAttrAccessGroup as String: Self.shared,
+        ])
+        #expect(other.kind == .tokenShaped && other.name == KeyPlacement.tokenShaped && other.group == Self.shared)
+        let lines = KeychainGroupCheck.lines(
+            placements + [other, KeyPlacement(name: tokens[0], group: Self.shared)], groups: Self.groups)
+        #expect(lines.map(\.name) == ["mac", "1 notice record", "2 notice records", "2 items named like a token"])
+        #expect(lines.map(\.verdict) == [.right, .wrong(expected: Self.shared), .right, .notOurs])
         let summary = KeychainGroupCheck.summary(lines, groups: Self.groups)
         let shown = lines.flatMap { [$0.name, $0.group ?? "", $0.id, KeychainGroupCheck.role(of: $0.group, groups: Self.groups)] } + [summary]
-        for token in tokens {
+        for token in tokens + [stranger] {
             #expect(!shown.contains { $0.contains(token) }, "a token is shown")
         }
-        #expect(summary == "Keychain groups: WRONG for 1 notice record.")
+        #expect(summary == "Keychain groups: WRONG for 1 notice record. 2 other item(s) the app can reach.")
+        // With every record where it belongs, the count is of items, the records each one.
+        let right = KeychainGroupCheck.lines(placements.filter { $0.group == Self.shared } + [other], groups: Self.groups)
+        #expect(KeychainGroupCheck.summary(right, groups: Self.groups)
+            == "Keychain groups: all 3 of pi²'s items are where 3.2 puts them. 1 other item(s) the app can reach.")
 
         // Nor as text: a response and the records in memory say only whether there is one.
         let response = PushResponse(action: "allowOnce", userInfo: [PushUserInfo.notice: tokens[0], PushUserInfo.need: "n-1"], reply: "secret")
         let memory = PushNoticeMemory()
-        try memory.keep(PushNoticeRecord(item: "i", need: "n-1", kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: Date()), as: tokens[1])
+        try memory.keep(
+            PushNoticeRecord(pairing: "p", item: "i", need: "n-1", kind: "approval", whole: true, projectId: nil, conversationId: nil, kept: Date()),
+            as: tokens[1])
         for text in [String(describing: response), String(reflecting: response), "\(Mirror(reflecting: response).children.map(\.value))",
                      String(describing: memory), "\(Mirror(reflecting: memory).children.map(\.value))"] {
             #expect(!tokens.contains { text.contains($0) } && !text.contains("secret"), "\(text.count) characters hold a token or the reply")
         }
+    }
+
+    /// Each kind is told by what the item is, never by a name it was given (#1128): an item of another service whose
+    /// account is literally "notice record", or "an item named like a token", is one line of its own, not pi²'s, and is
+    /// counted as neither; a record is a record whatever its account says.
+    @Test func theDebugSectionTellsAKindByItsServiceNotItsName() throws {
+        let named = [KeyPlacement.noticeRecord, KeyPlacement.tokenShaped].map { name in
+            KeyPlacement.from([
+                kSecAttrService as String: "someone.else", kSecAttrAccount as String: name, kSecAttrAccessGroup as String: Self.shared,
+            ])
+        }
+        #expect(named.map(\.kind) == [.named, .named])
+        let record = KeyPlacement.from([
+            kSecAttrService as String: PushNoticeKeychain.service, kSecAttrAccount as String: "mac", kSecAttrAccessGroup as String: Self.shared,
+        ])
+        #expect(record.kind == .noticeRecord && record.name == KeyPlacement.noticeRecord)
+        // Given by name alone, as a store with no groups lists it, the same.
+        let listed = named + [KeyPlacement(name: KeyPlacement.noticeRecord, group: Self.shared), record]
+        let lines = KeychainGroupCheck.lines(listed, groups: Self.groups)
+        #expect(lines.map(\.name) == [KeyPlacement.noticeRecord, KeyPlacement.tokenShaped, KeyPlacement.noticeRecord, "1 notice record"])
+        #expect(lines.map(\.verdict) == [.notOurs, .notOurs, .notOurs, .right])
+        #expect(KeychainGroupCheck.summary(lines, groups: Self.groups)
+            == "Keychain groups: all 1 of pi²'s items are where 3.2 puts them. 3 other item(s) the app can reach.")
     }
 
     @Test func aSignedBuildsGroupIsTheOneTheEntitlementsGive() {

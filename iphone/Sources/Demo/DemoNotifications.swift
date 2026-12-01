@@ -133,7 +133,7 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard let content = content as? UNMutableNotificationContent, let token = PushNoticeToken.make() else { return }
         let info = content.userInfo
         let record = PushNoticeRecord(
-            item: identifier, need: info[PushUserInfo.need] as? String, kind: info[PushUserInfo.kind] as? String,
+            pairing: PushNoticePairing.demo, item: identifier, need: info[PushUserInfo.need] as? String, kind: info[PushUserInfo.kind] as? String,
             whole: !content.categoryIdentifier.hasSuffix(".cut"), projectId: info[PushUserInfo.projectId] as? String,
             conversationId: (info[PushUserInfo.conversationId] as? NSNumber)?.intValue, kept: now)
         guard (try? records.keep(record, as: token)) != nil else { return }
@@ -213,6 +213,7 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard let session else { return }
         await PushActions.run(
             PushResponse(response), session: session, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            pairing: { PushNoticePairing.demo },
             takeAway: { needs in await DemoNotifications.shared.takeAwayDemo(needs) },
             tell: { _ in })
     }
@@ -220,13 +221,17 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
     /// Takes away the demo's notifications of needs that are gone (answered here, or withdrawn).
     func takeAwayDemo(_ needs: Set<String>) async {
         records.forget(needs: needs)
-        let shown = await center.deliveredNotifications().map(\.request.identifier)
-        let waiting = await center.pendingNotificationRequests().map(\.identifier)
-        let identifiers = (shown + waiting).filter { identifier in
-            guard identifier.hasPrefix(Self.prefix) else { return false }
-            return needs.contains { String(identifier.dropFirst(Self.prefix.count)).contains($0) }
-        }
+        let shown = await center.deliveredNotifications().map { ($0.request.identifier, $0.request.content.userInfo) }
+        let waiting = await center.pendingNotificationRequests().map { ($0.identifier, $0.content.userInfo) }
+        let identifiers = Self.identifiers(of: needs, in: shown + waiting)
         center.removeDeliveredNotifications(withIdentifiers: identifiers)
         center.removePendingNotificationRequests(withIdentifiers: identifiers)
+    }
+
+    /// The demo's notifications, of those given, whose need is one of `needs`: by the need each names, exactly, as the
+    /// app's own are (`PushRemoval.identifiers`), never by a part of its identifier, so that taking away need `n1`
+    /// leaves `n12`'s (#1077).
+    static func identifiers(of needs: Set<String>, in notifications: [(String, [AnyHashable: Any])]) -> [String] {
+        PushRemoval.identifiers(of: needs, in: notifications.filter { $0.0.hasPrefix(prefix) })
     }
 }

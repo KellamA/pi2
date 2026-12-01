@@ -62,13 +62,20 @@ package final class Remote: @unchecked Sendable {
 	/// the engine, never logged. While it is not nil, the vault holds exactly it and `devices` (`keep`).
 	package private(set) var homeKey: HomeKey?
 	/// Revoked devices whose slot, push token and mailbox the relay has not yet answered removed (3.6 step 3, #1088): those
-	/// the engine names in `start`, and each it revokes while pi² Remote runs. Asked of the relay at every `ready`
-	/// (`RelayEnd.removeOwed`) until it answers, then told to the engine (`remote.relayRemoved`), which names them in every
-	/// `start` until then. Never a device on the list; at most `owedMost`; in memory alone, the engine keeping them.
+	/// the engine names in `start` or in `owed` (#1116), and each it revokes while pi² Remote runs. Asked of the relay at
+	/// every `ready` (`RelayEnd.removeOwed`) until it answers, then told to the engine (`remote.relayRemoved`), which names
+	/// them in every `start` until then. Never a device on the list; at most `owedMost`, the oldest first, so that the
+	/// oldest goes when a revocation passes the bound, as the engine's own list drops it; in memory alone, the engine
+	/// keeping them.
 	package private(set) var owedAtRelay: [DeviceID] = []
 	/// The engine's own bound on the revocations `start` names (`MAX_OWED` in devices.ts).
 	static let owedMost = 32
 	private var started = false
+	/// Whether the engine's `start` let pi² Remote listen on the home path (#1116): false when it runs only quiet, with no
+	/// phone paired and no pairing open, for what it owes the relay. Then no listener is opened, home or direct, whatever
+	/// the switches say, and nothing is advertised; the engine starts another, listening, once a pairing opens. Never
+	/// changed after `start`.
+	package private(set) var listens = true
 	var switches = Switches()
 	var relay = ""
 	/// The relay key of the relay in use (`relay`): one for each relay address, never shown to another relay.
@@ -84,7 +91,14 @@ package final class Remote: @unchecked Sendable {
 	var minimumBuild = "1"
 	var window: JoinWindow?
 	package private(set) var listener: Listener?
-	let admission = Admission()
+	package let admission = Admission()
+	/// The relay path's limits (`Admission.forRelay`), for the check.
+	package var relayAdmission: Admission { relayEnd.admission }
+	#if PI2_DEVELOPMENT
+	/// The address a TCP peer is taken to be: itself, but in pi2-remote-helper-check, whose phones over loopback play
+	/// callers from many addresses (#1089). Compiled only into a development build; nothing in pi² Remote sets it.
+	package var countedPeer: (IPAddress) -> IPAddress = { $0 }
+	#endif
 	var connections: [ObjectIdentifier: PhoneConnection] = [:]
 	/// Pairing channels whose claim waits for the person's digits, by the claim's id.
 	var claims: [String: PhoneConnection] = [:]
@@ -155,6 +169,10 @@ package final class Remote: @unchecked Sendable {
 			relayEnd.claimAnswered()
 		case "revoke":
 			if let text = event["device"]?.stringValue, let device = DeviceID(text) { revoke(device) }
+		case "owed":
+			// The revocations the engine names now, one it named before having cleared (#1116): asked of the relay at once.
+			owedAtRelay = Self.owed(event["devices"], listed: Set(devices.map(\.id.text)))
+			relayEnd.removeOwed()
 		case "presenceKey": presenceKeyAccepted(event)
 		case "push": pushes.take(event, pairing: pairing, devices: devices)
 		case "sessionClosed":
@@ -190,6 +208,8 @@ package final class Remote: @unchecked Sendable {
 		relay = event["relay"]?.stringValue ?? ""
 		switches = Switches(event["switches"])
 		pairing = event["pairing"]?.stringValue.flatMap(PairingID.init)
+		// Left out by an engine from before #1116: listening as before.
+		listens = event["listen"]?.boolValue ?? true
 		if let build = event["minimumBuild"]?.stringValue, Self.isBuild(build) { minimumBuild = build }
 		var listed = Set<String>()
 		var presence: [String: JSONValue] = [:]
@@ -202,12 +222,7 @@ package final class Remote: @unchecked Sendable {
 		}
 		// Revocations the relay has not been told of (#1088): removed there at the next `ready`. A device the engine also
 		// lists as paired is never one of them.
-		if case let .array(items)? = event["unremoved"] {
-			for item in items.prefix(Self.owedMost) {
-				guard let text = item.stringValue, !listed.contains(text), let id = DeviceID(text), !owedAtRelay.contains(id) else { continue }
-				owedAtRelay.append(id)
-			}
-		}
+		owedAtRelay = Self.owed(event["unremoved"], listed: listed)
 		let kept = devices.filter { listed.contains($0.id.text) }
 		if kept.count != devices.count {
 			log("\(devices.count - kept.count) device(s) the engine no longer lists were dropped from pi² Remote's own list")
@@ -228,8 +243,22 @@ package final class Remote: @unchecked Sendable {
 				: "start: device \(device.id)'s Face ID key on pi² Remote's own list is now the one the engine has, accepted on the Mac")
 		}
 		if !renewed.elementsEqual(devices, by: { Self.samePresenceKey($0.presenceKey, $1.presenceKey) }) { keepPresenceKeys(renewed) }
+		if !listens { log("started quiet, for what is owed to the relay: no listener, home or direct, and nothing advertised") }
 		applySwitches()
 		hello()
+	}
+
+	/// The revocations the engine names (`start`'s `unremoved`, `owed`), newest first, at most `owedMost`: in the order
+	/// `owedAtRelay` keeps, oldest first, with none twice and none that `listed`, the devices the engine lists as paired,
+	/// holds.
+	static func owed(_ value: JSONValue?, listed: Set<String>) -> [DeviceID] {
+		guard case let .array(items)? = value else { return [] }
+		var owed: [DeviceID] = []
+		for item in items.prefix(owedMost) {
+			guard let text = item.stringValue, !listed.contains(text), let id = DeviceID(text), !owed.contains(id) else { continue }
+			owed.append(id)
+		}
+		return owed.reversed()
 	}
 
 	/// `remote.hello`: the Mac's public keys, with the relay key of the relay in use, the pairing and the addresses. Said
@@ -330,9 +359,13 @@ package final class Remote: @unchecked Sendable {
 
 	// ---- The home path
 
-	/// Starts or stops the listener as the switches say: while **Find on this network** is on (5.4).
+	/// Starts or stops the listener as the switches say: while remote access, the preview switch (decision
+	/// 19) and **Find on this network** are all on (5.4), and only in a pi² Remote the engine started to listen (#1116).
+	/// Either of the first two turned off, on which the engine stops pi² Remote a moment later (`helperWanted`), closes it
+	/// at once (#1089).
 	private func applySwitches() {
-		if switches.home, listener == nil {
+		let listening = listens && switches.on && switches.preview && switches.home
+		if listening, listener == nil {
 			do {
 				let made = try Listener(loopbackOnly: kind == .development, queue: queue)
 				made.onAccept = { [unowned self] in self.accepted($0, from: $1) }
@@ -342,12 +375,12 @@ package final class Remote: @unchecked Sendable {
 			} catch {
 				log("the home listener could not start: \(error)")
 			}
-		} else if !switches.home, let current = listener {
+		} else if !listening, let current = listener {
 			current.stop()
 			listener = nil
 			// The home path's connections alone: the relay's are not this switch's.
 			for connection in connections.values where connection.peer != nil { connection.windowClosed() }
-			log("stopped listening: Find on this network is off")
+			log(!switches.on || !switches.preview ? "stopped listening: remote access is off" : "stopped listening: Find on this network is off")
 		}
 		advertise()
 		if kind == .release, addressTimer == nil {
@@ -393,6 +426,9 @@ package final class Remote: @unchecked Sendable {
 	}
 
 	private func accepted(_ descriptor: Int32, from peer: IPAddress) {
+		#if PI2_DEVELOPMENT
+		let peer = countedPeer(peer)
+		#endif
 		// Which interface it came by matters only for the shared address space (D2), so it is looked up for that alone.
 		let arrivedOn = peer.isSharedAddressSpace ? MacAddresses.routeInterface(to: peer) : nil
 		guard admits(peer: peer, arrivedOn: arrivedOn, kind: kind, direct: switches.direct) else {
@@ -650,6 +686,10 @@ package final class Remote: @unchecked Sendable {
 		// advertised, and the next `start`, which no longer names the device, drops it and makes the new key.
 		devices.removeAll { $0.id == device }
 		pushes.forget(device)
+		// The addresses it attached from are known no longer, on either path, nor its handshakes counted (#1103's second
+		// security read): a revoked phone's first messages find no device, and its addresses meet the limit for all again.
+		admission.forget(device: device.text)
+		relayEnd.admission.forget(device: device.text)
 		if keep(devices, homeKey: devices.isEmpty ? nil : HomeKey.random()), homeKey != nil { log("a new home key was made, after a revocation") }
 		// The phone is told first, signed by the identity key, which it acts on alone (3.6); then its channels end.
 		for connection in connections.values where connection.device == device {

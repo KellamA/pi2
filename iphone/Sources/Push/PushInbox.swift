@@ -24,8 +24,13 @@ struct PushInbox: Sendable {
         return PushInbox(folder: container.appending(path: "Push", directoryHint: .isDirectory))
     }
 
-    /// What is kept of a notice: what it showed, and what the store needs to find its card.
+    /// What is kept of a notice: what it showed, what the store needs to find its card, and the pairing it was opened
+    /// under.
     struct Entry: Codable, Equatable, Sendable {
+        /// The pairing whose keys opened it (`PushNoticePairing`, #1128): only the pairing of now's notices are taken
+        /// into the store, so that one the extension kept as a pairing ended is never shown under the next. Nil in an
+        /// entry a build before this one kept, which no pairing takes.
+        let pairing: String?
         let item: String
         let at: Int64
         let kind: String?
@@ -38,7 +43,8 @@ struct PushInbox: Sendable {
         let projectId: String?
         let conversationId: Int?
 
-        init(_ notice: PushNotice) {
+        init(_ notice: PushNotice, pairing: String) {
+            self.pairing = pairing
             item = notice.id
             at = notice.at
             kind = notice.kind?.rawValue
@@ -52,8 +58,9 @@ struct PushInbox: Sendable {
         }
     }
 
-    /// Keeps a notice, in a file of its own named after its item's id. The same item twice is kept once.
-    func keep(_ notice: PushNotice) throws {
+    /// Keeps a notice, opened under `pairing`, in a file of its own named after its item's id. The same item twice is
+    /// kept once.
+    func keep(_ notice: PushNotice, pairing: String) throws {
         // The id names the file, so it must be an item's id as RemoteKit writes it, and nothing that could name another.
         guard (1...64).contains(notice.id.count), PushBase64URL.decode(notice.id) != nil else { return }
         let manager = FileManager.default
@@ -67,23 +74,45 @@ struct PushInbox: Sendable {
         guard try manager.contentsOfDirectory(atPath: folder.path).count < Self.limit else { return }
         let file = folder.appending(path: "\(notice.id).json")
         do {
-            try JSONEncoder().encode(Entry(notice)).write(to: file, options: [.withoutOverwriting, .completeFileProtectionUnlessOpen])
+            try JSONEncoder().encode(Entry(notice, pairing: pairing)).write(to: file, options: [.withoutOverwriting, .completeFileProtectionUnlessOpen])
         } catch CocoaError.fileWriteFileExists {
             return
         }
     }
 
-    /// Every notice kept, oldest first, each removed once read: for the app to merge into its store, unlocked.
-    func take() throws -> [Entry] {
+    /// The notices kept under `pairing`, the pairing of now, oldest first, for the app to merge into its store,
+    /// unlocked. Every one read is removed, those of another pairing or of none too, unshown (#1128).
+    func take(pairing: String) throws -> [Entry] {
         let manager = FileManager.default
         guard manager.fileExists(atPath: folder.path) else { return [] }
         var entries: [Entry] = []
         for name in try manager.contentsOfDirectory(atPath: folder.path) where name.hasSuffix(".json") {
             let file = folder.appending(path: name)
-            if let entry = try? JSONDecoder().decode(Entry.self, from: Data(contentsOf: file)) { entries.append(entry) }
+            if let entry = try? JSONDecoder().decode(Entry.self, from: Data(contentsOf: file)), entry.pairing == pairing {
+                entries.append(entry)
+            }
             try manager.removeItem(at: file)
         }
         return entries.sorted { ($0.at, $0.item) < ($1.at, $1.item) }
+    }
+
+    /// Removes the notices of every pairing but `pairing` (any, with none now), and those that name none: as pi² comes
+    /// to the foreground (#1128), for one the extension kept as a pairing ended, after the end's `wipe`. A file that does
+    /// not read is left: it may be one the extension is writing now, and `take` removes it unshown.
+    func forgetOthers(than pairing: String?) throws {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: folder.path) else { return }
+        for name in try manager.contentsOfDirectory(atPath: folder.path) where name.hasSuffix(".json") {
+            let file = folder.appending(path: name)
+            guard let entry = try? JSONDecoder().decode(Entry.self, from: Data(contentsOf: file)) else { continue }
+            if pairing == nil || entry.pairing != pairing { try manager.removeItem(at: file) }
+        }
+    }
+
+    /// Removes one notice, by its item's id: the extension's own, kept as the pairing ended (`PushDelivery`).
+    func forget(item: String) {
+        guard (1...64).contains(item.count), PushBase64URL.decode(item) != nil else { return }
+        try? FileManager.default.removeItem(at: folder.appending(path: "\(item).json"))
     }
 
     /// Removes everything kept: on unpairing and on a revocation (3.6).

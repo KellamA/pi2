@@ -210,11 +210,17 @@ struct AppCallsTests {
 
     // MARK: - Notifications (#690)
 
-    /// A notification's `userInfo` as the service extension writes it, and its record kept in `records` (#1084).
-    private static func recorded(_ info: [String: Any], in records: any PushNoticeRecords) throws -> [AnyHashable: Any] {
+    /// The pairing the notices below are kept under (#1122).
+    private static let pairing = PushNoticePairing.of(pairing: "AQEBAQEBAQEBAQEBAQEBAQ", device: "dev_AgICAgICAgICAgICAgICAg")
+
+    /// A notification's `userInfo` as the service extension writes it, and its record kept in `records` (#1084), under
+    /// `pairing`.
+    private static func recorded(
+        _ info: [String: Any], in records: any PushNoticeRecords, pairing: String = AppCallsTests.pairing
+    ) throws -> [AnyHashable: Any] {
         let token = try #require(PushNoticeToken.make())
         try records.keep(PushNoticeRecord(
-            item: "item", need: info["need"] as? String, kind: info["kind"] as? String, whole: true,
+            pairing: pairing, item: "item", need: info["need"] as? String, kind: info["kind"] as? String, whole: true,
             projectId: info["projectId"] as? String, conversationId: info["conversationId"] as? Int, kept: Date()), as: token)
         return info.merging([PushUserInfo.notice: token]) { _, token in token }
     }
@@ -223,7 +229,7 @@ struct AppCallsTests {
         let records = PushNoticeMemory()
         func route(_ info: [AnyHashable: Any], action: String = "com.apple.UNNotificationDefaultActionIdentifier") -> Route {
             let response = PushResponse(action: action, userInfo: info, reply: nil)
-            return response.route(PushNoticeCheck.record(for: response, in: records, now: Date()))
+            return response.route(PushNoticeCheck.record(for: response, in: records, pairing: Self.pairing, now: Date()))
         }
         func shown(_ info: [String: Any]) throws -> [AnyHashable: Any] { try Self.recorded(info, in: records) }
         #expect(route(try shown(["need": "n-1", "kind": "approval", "projectId": "p-1", "conversationId": 9])) == .needs(project: "p-1"))
@@ -233,17 +239,20 @@ struct AppCallsTests {
         #expect(route([:]) == .needs(), "the placeholder names nothing: all of Needs you")
         // A push that skipped the extension names what it likes; with no record, it opens all of Needs you.
         #expect(route(["need": "n-1", "kind": "notice", "projectId": "p-1", "conversationId": 9]) == .needs())
+        // A record of another pairing names nothing either (#1122).
+        #expect(route(try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records, pairing: "another")) == .needs())
     }
 
     @Test func theCategoriesAreSetAtLaunchAndATapWaitsForFaceID() throws {
         let records = PushNoticeMemory()
         let surfaces = PhoneSurfaces(
-            session: AppSession(), widgets: try Widgets().publisher, paired: { false }, lastHeard: { nil }, noticeRecords: records)
+            session: AppSession(), widgets: try Widgets().publisher, paired: { false }, lastHeard: { nil }, noticeRecords: records,
+            pairing: { Self.pairing })
         surfaces.pushTapped(PushResponse(action: "open", userInfo: try Self.recorded(["need": "n-1", "kind": "rule", "projectId": "p-2"], in: records), reply: nil))
         #expect(surfaces.pendingRoute == .needs(project: "p-2"))
         surfaces.pushTapped(PushResponse(action: "open", userInfo: ["need": "n-1", "kind": "rule", "projectId": "p-3"], reply: nil))
         #expect(surfaces.pendingRoute == .needs(), "a notification the extension did not record opens all of Needs you")
-        #expect(!surfaces.notificationNotChecked, "Open sends nothing anyway: nothing to say")
+        #expect(surfaces.notificationNotSent == nil, "Open sends nothing anyway: nothing to say")
     }
 
     /// A button that would answer, pressed on a notification the extension did not record, sends nothing, and Needs you
@@ -251,21 +260,29 @@ struct AppCallsTests {
     @Test func aButtonThatDidNothingIsSaidOnNeedsYou() throws {
         let records = PushNoticeMemory()
         let surfaces = PhoneSurfaces(
-            session: AppSession(), widgets: try Widgets().publisher, paired: { true }, lastHeard: { nil }, noticeRecords: records)
+            session: AppSession(), widgets: try Widgets().publisher, paired: { true }, lastHeard: { nil }, noticeRecords: records,
+            pairing: { Self.pairing })
         let forged: [AnyHashable: Any] = ["aps": ["alert": "bash: npm test", "category": "pi2.approval"], "need": "n-1", "kind": "approval"]
         surfaces.pushTapped(PushResponse(action: "allowOnce", userInfo: forged, reply: nil))
-        #expect(surfaces.notificationNotChecked)
+        #expect(surfaces.notificationNotSent == .notChecked)
         #expect(surfaces.pendingRoute == .needs())
         surfaces.pushTapped(PushResponse(action: "reply", userInfo: forged, reply: "yes"))
-        #expect(surfaces.notificationNotChecked)
+        #expect(surfaces.notificationNotSent == .notChecked)
         // A tap on it says nothing: a tap never answers.
         surfaces.pushTapped(PushResponse(action: "com.apple.UNNotificationDefaultActionIdentifier", userInfo: forged, reply: nil))
-        #expect(!surfaces.notificationNotChecked)
+        #expect(surfaces.notificationNotSent == nil)
         // A recorded notice's button: nothing to say.
         let recorded = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records)
         surfaces.pushTapped(PushResponse(action: "deny", userInfo: recorded, reply: nil))
-        #expect(!surfaces.notificationNotChecked)
-        #expect(PhoneSurfaces.notCheckedWords.contains("nothing was sent"))
+        #expect(surfaces.notificationNotSent == nil)
+        // One recorded under another pairing (#1122) is said as one with no record.
+        let ended = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records, pairing: "ended")
+        surfaces.pushTapped(PushResponse(action: "deny", userInfo: ended, reply: nil))
+        #expect(surfaces.notificationNotSent == .notChecked)
+        #expect(surfaces.pendingRoute == .needs())
+        // The line sends the person to the card, to read it before answering, not to what the notification said.
+        #expect(PushActions.NotSent.notChecked.words
+            == "That notification could not be checked, so nothing was sent from it. Read the card here before answering it.")
         // Pi2App.init installs the app's delegate in the test host too.
         #expect(AppNotifications.shared.surfaces != nil)
         #expect(PushCategories.all.count == PushKind.allCases.count + PushKind.allCases.filter(\.hasCutCategory).count)
@@ -293,6 +310,75 @@ struct AppCallsTests {
         #expect(!FileManager.default.fileExists(atPath: inbox.folder.path))
         paired = false
         _ = surfaces
+    }
+
+    /// **The end of a pairing takes its notifications away** (3.6, #1128), whichever way it ends (every ending calls
+    /// `pairingEnded`, `PhoneLink.forget`): every notification shown or waiting, the extension's records and its file.
+    /// A notice the extension hands iOS just after, having read the keys before they went, names the ended pairing, and
+    /// goes as pi² next comes to the foreground, with its notice in the file; what names the pairing of now, or none,
+    /// stays. While a Mac is paired whose pairing does not read, nothing goes.
+    @Test func theEndOfAPairingTakesItsNotificationsAway() async throws {
+        let centre = StandInCentre()
+        let records = PushNoticeMemory()
+        let inbox = PushInbox(folder: try Self.folder("push"))
+        var paired = true
+        var pairing: String? = Self.pairing
+        let surfaces = PhoneSurfaces(
+            session: AppSession(), widgets: try Widgets().publisher, paired: { paired }, lastHeard: { nil }, pushInbox: inbox,
+            noticeRecords: records, pairing: { pairing }, notifications: centre, activityControl: StandInActivities(), activitiesFile: nil)
+        let shown = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records)
+        centre.shown = [("n-1", shown.merging([PushUserInfo.pairing: Self.pairing]) { $1 }), ("placeholder", [:])]
+        centre.waiting = 1
+        let notice = PushNotice(
+            id: "AAAAAAAAAAAAAAAAAAAAAA", at: 0, kind: .approval, title: "Forge needs approval", subtitle: nil, body: "bash: ls",
+            whole: true, need: "n-1", projectId: "p-1", conversationId: nil)
+        try inbox.keep(notice, pairing: Self.pairing)
+
+        // The pairing of now's stay as pi² comes to the foreground.
+        await surfaces.sweepEndedPairings()
+        #expect(centre.shown.count == 2)
+
+        paired = false
+        pairing = nil
+        surfaces.pairingEnded()
+        #expect(centre.shown.isEmpty && centre.waiting == 0, "every notification shown or waiting")
+        #expect(records.count == 0)
+        #expect(!FileManager.default.fileExists(atPath: inbox.folder.path))
+
+        // The extension, having read the keys before they went, hands iOS its notice after the end, and keeps it in its
+        // file: both go as pi² next comes to the foreground. The placeholder, which says nothing of a Mac, stays.
+        centre.shown = [("late", [PushUserInfo.need: "n-2", PushUserInfo.pairing: Self.pairing]), ("placeholder", [:])]
+        try inbox.keep(notice, pairing: Self.pairing)
+        surfaces.movedToForeground()
+        #expect(await Wait.until { centre.shown.map(\.0) == ["placeholder"] })
+        #expect(try FileManager.default.contentsOfDirectory(atPath: inbox.folder.path).isEmpty)
+        surfaces.movedToBackground()
+
+        // Paired again: the new pairing's stay, and the old one's go.
+        let new = PushNoticePairing.of(pairing: "AQEBAQEBAQEBAQEBAQEBAQ", device: "dev_AwMDAwMDAwMDAwMDAwMDAw")
+        paired = true
+        pairing = new
+        centre.shown = [("old", [PushUserInfo.pairing: Self.pairing]), ("new", [PushUserInfo.pairing: new])]
+        await surfaces.sweepEndedPairings()
+        #expect(centre.shown.map(\.0) == ["new"])
+
+        // Paired, but the pairing does not read: nothing is known to have ended, and nothing goes.
+        pairing = nil
+        centre.shown = [("old", [PushUserInfo.pairing: Self.pairing]), ("new", [PushUserInfo.pairing: new])]
+        await surfaces.sweepEndedPairings()
+        #expect(centre.shown.count == 2)
+    }
+
+    /// A button whose Face ID did not open pi² in time sent nothing (#1077): Needs you says so, as the card opens.
+    @Test func aButtonFaceIDDidNotOpenInTimeIsSaidOnNeedsYou() async throws {
+        let records = PushNoticeMemory()
+        let surfaces = PhoneSurfaces(
+            session: AppSession(), widgets: try Widgets().publisher, paired: { true }, lastHeard: { nil }, noticeRecords: records,
+            pairing: { Self.pairing }, answer: { _ in .faceIDTooLate })
+        let recorded = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records)
+        surfaces.pushTapped(PushResponse(action: "deny", userInfo: recorded, reply: nil))
+        #expect(surfaces.pendingRoute == .needs(project: "p-1"))
+        #expect(await Wait.until { surfaces.notificationNotSent == .faceIDTooLate })
     }
 
     // MARK: - The Live Activity (#700)

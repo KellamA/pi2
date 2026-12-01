@@ -209,6 +209,9 @@ jobs:
           cache: npm
           cache-dependency-path: engine/package-lock.json
       - run: npm ci
+      # Every engine test CODEOWNERS gives the owner is on the list the tests are run from (#1117): run by name, so that
+      # the list, which is no owner's path, cannot take this check out with the test it would leave out.
+      - run: node test/protectedtests.ts
       - run: npm run test:linux
 
   transcript:
@@ -365,7 +368,7 @@ jobs:
     runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'app' && vars.CI_MAC_RUNNER != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER || 'macos-26' }}"
     # Five more than before pi² Remote's check (#675), which runs an engine and waits out a session's resume window, and
     # five again for pi2-presented-check (#979), about four minutes, which with it once had the job cancelled at 25.
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       # Pinned by commit (v7), as the engine's job is, and for the same reason: a moved tag cannot change what a job on
       # the owner's runner runs. No later step of this job fetches or pushes with git or asks gh, so the checkout keeps
@@ -452,10 +455,15 @@ jobs:
       - name: Check RemoteKit's channel and sealing
         working-directory: app
         run: .build/debug/pi2-remote-check
-      # Every RemoteKit parser that reads bytes from the network, against mutated and random input: a fixed seed, a minute.
-      - name: Fuzz RemoteKit's parsers
+      # Every RemoteKit and pi² Remote parser that reads bytes from the network (#1089), against mutated and random input:
+      # two minutes, about 4.8 seconds for each of its 25 targets, and a seed of the run's own (its id, which a re-run
+      # keeps), which the fuzzer prints first, so that each run reaches other inputs and a failure runs again with
+      # `--seed <it> --replay`. Two minutes, not the five a reader asked: the job takes 20 to 26 minutes of its 30.
+      - name: Fuzz RemoteKit's and pi² Remote's parsers
         working-directory: app
-        run: .build/debug/pi2-remote-fuzz --seed 674 --seconds 60
+        env:
+          FUZZ_SEED: ${{ github.run_id }}
+        run: .build/debug/pi2-remote-fuzz --seed "$FUZZ_SEED" --seconds 120
       # pi² Remote (#675): its exits when the engine did not start it, a release build's Keychain and Secure Enclave logic
       # with stand-ins, the listener's ranges and limits, that a development build names no Keychain, Secure Enclave or
       # Bonjour call, then pairing and attaching over loopback with the check as its engine, and through a real engine on
@@ -504,7 +512,7 @@ jobs:
     # Or the owner's runner, by CI_MAC_RUNNER_MORE, as the relay's protocol test (docs/ci-runner.md): it has Xcode 27.2
     # at the same path.
     runs-on: "${{ vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'xcode-27' }}"
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Named, not the image's default (27.1 when this was written), so that the image moving on changes nothing here.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer

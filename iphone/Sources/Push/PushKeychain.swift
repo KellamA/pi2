@@ -56,13 +56,15 @@ struct PushKeychain: Sendable {
     }
 }
 
-/// What the phone keeps of its Mac (`KeyItem.macRecord`), as far as a push needs it: the pairing's own record
-/// (`PairingRecord`, which the pairing writes with `encoded()`), read by the same type, so that the two cannot name its
-/// fields differently (#1084). Of it, the pairing's id, this phone's id, and the Mac's identity key and record key (SPKI
-/// DER in base64url, as the pairing payload's `i` and `r`).
+/// What the phone keeps of its Mac (`KeyItem.macRecord`), as far as a push needs it: of the pairing's own record
+/// (`PairingRecord`, which the pairing writes with `encoded()`), only its `PushPart`, decoded by the record's own names
+/// so that the two cannot name its fields differently (#1084), and alone so that the rest of the record cannot stop a
+/// push from opening (#1122): the pairing's id, this phone's id, and the Mac's identity key and record key (SPKI DER in
+/// base64url, as the pairing payload's `i` and `r`). A record missing any of the four opens nothing (`noKeys`, which
+/// the extension logs as the placeholder's reason).
 enum PushMacRecord {
     static func keys(recordKey: Data, macRecord: Data) throws -> PushKeys {
-        guard let record = try? PairingRecord.decoded(from: macRecord),
+        guard let record = try? PairingRecord.PushPart.decoded(from: macRecord),
               !record.pairing.isEmpty, !record.device.isEmpty,
               let identity = PushBase64URL.decode(record.macIdentityKey),
               let macRecord = PushBase64URL.decode(record.macRecordKey)

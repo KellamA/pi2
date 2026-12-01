@@ -33,7 +33,7 @@ import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { USER_ENTRY_KIND, userContent, userEntryData, validateAttachments } from "./attachments.ts";
 import { backupStatus, createBackup, restoreBackup, tidyBackups } from "./backup.ts";
-import { mayAnswer, mayAnswerRequests, openDeviceSessions, serveHandlers, takeRequest, testCopyAnswerer } from "./mayanswer.ts";
+import { mayAnswer, mayAnswerRequests, openDeviceSessions, requestAs, serveHandlers, takeRequest, testCopyAnswerer } from "./mayanswer.ts";
 import { deviceRequests, devicesClientGone, flushDeviceLog, wireDevices } from "./devices.ts";
 import { stopRemote } from "./remote.ts";
 import { backgroundForSubChat, hasRunningCommands } from "./background.ts";
@@ -896,6 +896,11 @@ async function handOverToOrchestrator(projectId: string, agent: AgentProfile, ch
 // ---- Requests
 
 const handlers: Record<string, (params: Params, client: Client) => Promise<unknown>> = {
+	// No prototype (#1131): a `__proto__` key filled in below by a part, spelt however it is, is then an entry of its own,
+	// which no list places, and never a prototype that would be handed the table as it is filled. serveHandlers refuses
+	// a table with one, and test/mayanswer.ts allows this `__proto__` alone in this file. TypeScript takes the key for an
+	// entry, hence `as never`, which Node strips.
+	__proto__: null as never,
 	// `backup`: whether the last backup did not finish, for Settings › Storage (backup.ts, #792). A device is told no path of
 	// the Mac's, and nothing of its upkeep (docs/iphone.md 5.7).
 	"engine.info": async (_params, client) =>
@@ -1531,12 +1536,9 @@ if (testSuffix !== undefined && existsSync(fixtureSource)) {
 		if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 8) throw new Error("A count of demo projects is a whole number from 1 to 8");
 		fillingProject = true;
 		try {
-			// The fixture is itself app-only. These calls and all of their arguments come from the fixture, not the socket.
-			const call = async (method: string, callParams: Record<string, unknown>) => {
-				const handler = handlers[method];
-				if (handler === undefined) throw new Error(`Unknown method: ${method}`);
-				return handler(callParams, client);
-			};
+			// The fixture is itself app-only. These calls and all of their arguments come from the fixture, not the socket,
+			// and reach the table as the socket's do (mayanswer.ts): this file never reads it.
+			const call = (method: string, callParams: Record<string, unknown>) => requestAs(client, method, callParams);
 			const ready = async ({ projectId, working, waiting, finished }: { projectId: string; working: number[]; waiting: number; finished: number }) => {
 				const runs = activityEvent().runs;
 				const active = working.every((id) => runs.some((run) => run.conversationId === id && run.status === "working" && run.commands.length > 0));
@@ -1577,7 +1579,8 @@ const unplaced = testSwitch("PI2_UNPLACED_HANDLER");
 if (unplaced !== undefined && unplaced !== "") handlers[unplaced] = async () => ({});
 // Checked only once the features and any test-copy methods have registered, failing before the socket opens: every
 // request in one class of who may send it, and in one of the device lists, pi² Remote's in theirs alone (mayanswer.ts).
-// From here the table is frozen, and the socket's requests and the device sessions reach it only through that file.
+// From here the table is frozen, and the socket's requests and the device sessions reach it only through that file:
+// this one only declares it, fills it above and hands it over here, which test/mayanswer.ts checks (#1117).
 serveHandlers({ log, handlers });
 
 /** What an app is sent as it connects; a device session is sent the same, less what never goes to a device (remote.ts). */

@@ -14,7 +14,10 @@
 // goes only into the answer to `devices.pairStart`, on the app's own connection, and to pi² Remote, never into an event or a log (3.1).
 
 import { createHash, createHmac, createPublicKey, type KeyObject, randomBytes, timingSafeEqual, verify } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
 import { homedir, hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
 import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, ONLY_ON_THE_MAC } from "./answers.ts";
@@ -124,11 +127,53 @@ const SUSPEND_WITHIN = 10 * 60_000;
 export const MINIMUM_PHONE_BUILD = "1";
 /** pi² for iPhone's bundle id, which its App Attest key is made for. */
 export const IPHONE_BUNDLE_ID = "dev.pi2.ios";
+/** The file a release build writes beside the engine's `src` (app/build.sh, #1105): the team of the identity it signed the
+ * app with, ten capital letters or digits and a line's end. */
+export const TEAM_FILE = "TEAM";
+
+/** The most of a TEAM file `bundledTeam` reads, far more than a team and a line's end: a larger file is no team. */
+export const TEAM_FILE_MOST = 256;
+
 /**
- * pi²'s team id, the App ID prefix App Attest checks. Null until signing is set up (P14, #686): until then a release
- * engine takes no pairing claim at all, and a development engine only with the team its tests name.
+ * The team `engineFolder`'s TEAM file names, or null when there is none or it holds anything else: anything but a plain
+ * file (a link, a folder, a named pipe, a device), more than `TEAM_FILE_MOST` bytes, more than one line, or other
+ * characters. Read once, and never waiting (#1127): it is looked at before it is opened, so that a named pipe in its
+ * place, whose opening would wait for a writer, is not opened at all; then opened without following a link and without
+ * waiting, should something else have taken its place since, and read only if it is still that same plain file.
  */
-export const IPHONE_TEAM_ID: string | null = null;
+export function bundledTeam(engineFolder: string): string | null {
+	const path = join(engineFolder, TEAM_FILE);
+	let seen: Stats;
+	let file: number;
+	try {
+		seen = lstatSync(path);
+		if (!seen.isFile() || seen.size > TEAM_FILE_MOST) return null;
+		file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	} catch {
+		return null;
+	}
+	try {
+		const info = fstatSync(file);
+		if (!info.isFile() || info.dev !== seen.dev || info.ino !== seen.ino || info.size > TEAM_FILE_MOST) return null;
+		const bytes = Buffer.alloc(TEAM_FILE_MOST + 1);
+		const length = readSync(file, bytes, 0, bytes.length, 0);
+		const match = /^([A-Z0-9]{10})\n?$/.exec(bytes.toString("latin1", 0, length));
+		return match?.[1] ?? null;
+	} catch {
+		return null;
+	} finally {
+		closeSync(file);
+	}
+}
+
+/**
+ * pi²'s team id, the App ID prefix App Attest checks: in a release engine, the team the app it came in was signed by,
+ * which the release build wrote inside the signed bundle (`bundledTeam`); null in a development engine, and in a release
+ * engine whose file is missing or malformed. With null a release engine takes no pairing claim at all, and a development
+ * engine only with the team its tests name (`PI2_APP_ATTEST_TEAM`). Not from the environment, which any program could
+ * set, and read once, at start: nothing a running engine is sent changes it.
+ */
+export const IPHONE_TEAM_ID: string | null = releaseEngine ? bundledTeam(join(dirname(fileURLToPath(import.meta.url)), "..")) : null;
 
 // ---- Wiring
 
@@ -259,6 +304,7 @@ export async function wireDevices(parts: DeviceParts): Promise<void> {
 	const gone = (device: Device) => device.revokedAt !== null && now - device.revokedAt >= KEPT;
 	unreadable = null;
 	state = Devices.definition.initial();
+	triesAgain();
 	let problem: string | null;
 	try {
 		const stored = await harness.snapshot(Devices, context);
@@ -301,10 +347,73 @@ export function activeDevices(): Device[] {
 
 /**
  * Whether pi² Remote should run (5.5): the preview and remote access on, and a device paired, a pairing open, or a
- * revocation the relay has not been told of (`owedAtRelay`, #1088).
+ * revocation the relay has not been told of (`owedAtRelay`, #1088), within a try (`owedTry`, #1116).
  */
 export function helperWanted(): boolean {
-	return unreadable === null && state.remote.preview && state.remote.on && (activeDevices().length > 0 || window !== null || saving > 0 || askingAgain > 0 || owedAtRelay().length > 0);
+	return helperWant().mode !== null;
+}
+
+/**
+ * How pi² Remote should run (5.5, #1116), and when that may next change by the clock alone (`recheckAt`, on `owedClock`):
+ * - "listen": a device paired, a pairing open or a paired device being saved. It listens on the home path when the
+ *   switches say so (5.4), as it always has.
+ * - "quiet": with none of those, only for what it has to say to the relay: a revocation owed there (`owedAtRelay`),
+ *   within a try of the bounded schedule (`owedTry`), or `devices.startAgain` asking for its word. It then opens no
+ *   listener, home or direct, and advertises nothing: no phone is paired that could use one, and a pairing that opens
+ *   starts it again listening.
+ * - null: not at all.
+ */
+export function helperWant(now = owedClock.now()): { mode: "listen" | "quiet" | null; recheckAt: number | null } {
+	if (unreadable !== null || !state.remote.preview || !state.remote.on) return { mode: null, recheckAt: null };
+	if (activeDevices().length > 0 || window !== null || saving > 0) return { mode: "listen", recheckAt: null };
+	if (askingAgain > 0) return { mode: "quiet", recheckAt: null };
+	if (owedAtRelay().length === 0) return { mode: null, recheckAt: null };
+	const tried = owedTry(now);
+	return { mode: tried.open ? "quiet" : null, recheckAt: tried.until };
+}
+
+/** How long one try of the owed revocations alone keeps pi² Remote running, at most (#1116). */
+export const OWED_TRY_MS = 5 * 60_000;
+/** The wait after the first try, before the next; each wait after is twice the one before, up to OWED_LONGEST_WAIT_MS. */
+export const OWED_FIRST_WAIT_MS = 15 * 60_000;
+export const OWED_LONGEST_WAIT_MS = DAY;
+/** The tries' schedule, on `owedClock`: the current or last try's end, when the next may begin, the wait after the next. */
+let tries = { until: 0, next: 0, wait: OWED_FIRST_WAIT_MS };
+/**
+ * The clock the schedule of tries runs on (#1116's read): monotonic, in ms (`performance.now()`), so that the Mac's clock
+ * set back or forward neither stretches a try nor shortens or stretches a wait. The schedule lives in memory and begins
+ * again at every start of the engine (`wireDevices`), so nothing of it is stored across a restart, where a monotonic
+ * clock would mean nothing; the records' 90 days stay on the wall clock, as stored. It does not count time the Mac
+ * sleeps, as Node's timers do not: a laptop that sleeps a lot tries less often, never more. `now` is replaced by the
+ * tests alone.
+ */
+export const owedClock = { now: (): number => performance.now() };
+
+/**
+ * The bounded schedule on which revocations owed to the relay alone keep pi² Remote running, with no phone paired
+ * (#1116): tries of at most OWED_TRY_MS, the first at once, the next 15 minutes after it ends, then 30 minutes, an hour,
+ * and so on, twice as long each time, up to one a day. Whether one is open at `now`, and when that next changes (its
+ * end, or the next one's start). A revocation made, or the engine started, begins the schedule again (`forget`,
+ * `wireDevices`). What ends a try before its time is the relay's answer for every owed revocation (`relayRemoved`), or
+ * remote access or the relay path turned off; what ends the schedule is nothing owed any more, the pairing found to be
+ * at another relay or at none, starting again at the relay now set, or the revoked records' 90 days. Nothing owed is
+ * forgotten between tries: each try's `start` names them again, and a pi² Remote run for a phone names them too.
+ */
+export function owedTry(now = owedClock.now()): { open: boolean; until: number } {
+	if (now < tries.until) return { open: true, until: tries.until };
+	// The try just ended: the next is a wait away, and the wait after it twice as long.
+	if (tries.until !== 0 && tries.next <= tries.until) {
+		tries.next = tries.until + tries.wait;
+		tries.wait = Math.min(tries.wait * 2, OWED_LONGEST_WAIT_MS);
+	}
+	if (now < tries.next) return { open: false, until: tries.next };
+	tries.until = now + OWED_TRY_MS;
+	return { open: true, until: tries.until };
+}
+
+/** The schedule of tries begun again: the next try at once. */
+function triesAgain(): void {
+	tries = { until: 0, next: 0, wait: OWED_FIRST_WAIT_MS };
 }
 
 /** The most revoked devices `start` names for pi² Remote to remove at the relay: the newest first. */
@@ -314,10 +423,11 @@ export const MAX_OWED = 32;
  * The revoked devices whose slot, push token and mailbox the relay is not yet known to have removed (3.6 step 3,
  * #1088), newest first, at most MAX_OWED: a revocation made while pi² Remote was not running (Reach from an iPhone off,
  * a restart's wait, the last phone revoked), or one whose `removeDevice` the relay never answered. `start` names them,
- * and pi² Remote asks the relay to remove each at its next `ready` and says so (`remote.relayRemoved`); until then they
- * keep pi² Remote wanted, with no phone paired too. None while the relay path is off, or while pi² Remote's last word
- * says this pairing is registered at another relay or at none: no relay that holds its slots can be reached then, and a
- * new pairing (`devices.startAgain`) forgets them.
+ * and the `owed` event once one cleared makes room for another (`relayRemoved`, #1116); pi² Remote asks the relay to
+ * remove each at its next `ready` and says so (`remote.relayRemoved`); until then they keep pi² Remote wanted, with no
+ * phone paired too, quiet and on the bounded schedule of tries (`helperWant`, `owedTry`). None while the relay path is
+ * off, or while pi² Remote's last word says this pairing is registered at another relay or at none: no relay that holds
+ * its slots can be reached then, and a new pairing (`devices.startAgain`) forgets them.
  */
 export function owedAtRelay(): string[] {
 	if (state.pairing === null || !state.remote.relay || state.relay === "") return [];
@@ -341,9 +451,14 @@ export async function relayRemoved(params: Params): Promise<Record<string, never
 	const record = state.devices.find((one) => one.id === id);
 	if (record === undefined || record.revokedAt === null) throw new Error("That device is not one revoked on this Mac.");
 	if (record.relayOwed !== true) return {};
+	const named = new Set(owedAtRelay());
 	await change((doc) => {
 		for (const one of doc.devices) if (one.id === id) delete one.relayOwed;
 	});
+	// One cleared makes room among the MAX_OWED named: the next is named to the pi² Remote running now, which asks the
+	// relay at once, rather than only at its next start (#1116). The whole list, which it takes in place of its own.
+	const owed = owedAtRelay();
+	if (owed.some((one) => !named.has(one))) remoteHooks.toHelper({ kind: "owed", devices: owed });
 	return {};
 }
 
@@ -673,23 +788,28 @@ function deepApproval(depth: number): void {
 	log?.(`devices: ${said}`);
 }
 /**
- * Set beside an approval a device is sent when masking hid part of it, or part was too deep: the phone does not show
- * the whole call, and the engine takes no allowing answer to it from a device (`approvalHidden`, answers.ts).
+ * Set beside an approval a device is sent when masking hid part of it, or part was too deep, or part reads otherwise
+ * than it runs (`readsOtherwise`): the phone does not show the whole call, and the engine takes no allowing answer to it
+ * from a device (`approvalHidden`, answers.ts). The same beside a request for more reach (#1116), whose fields an
+ * agent's proposal fills.
  */
 export const PART_HIDDEN = "partHidden";
+
+/** Whether `record` is a card a device's allowing answer is judged by (#1116): an approval, or a request for more reach. */
+const judgedCard = (record: Record<string, unknown>): boolean => (record.kind === "approval" || record.kind === "reach") && typeof record.id === "string";
 
 /**
  * `value`, a decoded JSON value, with every string in it masked, the keys of its objects included, and what is nested
  * deeper than 256 levels replaced by TOO_DEEP, an approval's insides counted from APPROVAL_DEPTH. Masking the strings
  * rather than the JSON text is what makes it hold: in the text a key after a line break follows `\n`, and one after a
  * colour code follows `\u001b[32m`. `masking.hidden` is set when anything was hidden; an approval (an object of kind
- * "approval" with an id) also gets PART_HIDDEN. `inApproval`: walking an approval's insides, where another approval
- * is judged with it, by the gate as here.
+ * "approval" with an id), or a request for more reach (of kind "reach", #1116), also gets PART_HIDDEN. `inApproval`:
+ * walking such a card's insides, where another is judged with it, by the gate as here.
  */
-export function maskValue(value: unknown, masking: { hidden: boolean } = { hidden: false }, depth = 0, inApproval = false): unknown {
+export function maskValue(value: unknown, masking: { hidden: boolean; allowance?: Allowance } = { hidden: false }, depth = 0, inApproval = false): unknown {
 	if (typeof value === "string") {
 		const masked = maskKeys(value);
-		if (masked !== value || (inApproval && readsOtherwise(value))) masking.hidden = true;
+		if (masked !== value || (inApproval && readsOtherwise(value, masking.allowance))) masking.hidden = true;
 		return masked;
 	}
 	if (typeof value !== "object" || value === null) return value;
@@ -699,16 +819,17 @@ export function maskValue(value: unknown, masking: { hidden: boolean } = { hidde
 	}
 	if (Array.isArray(value)) return value.map((item) => maskValue(item, masking, depth + 1, inApproval));
 	const record = value as Record<string, unknown>;
-	const approval = record.kind === "approval" && typeof record.id === "string";
+	const approval = judgedCard(record);
 	if (approval && !inApproval && depth > APPROVAL_DEPTH) deepApproval(depth);
-	const own = approval ? { hidden: false } : masking;
+	// One allowance for the whole card, every string and key of it (#1116's read): a card inside another shares the outer's.
+	const own = approval ? { hidden: false, allowance: masking.allowance ?? newAllowance() } : masking;
 	// Only ever deeper, so a line is never walked past MAX_DEPTH.
 	const at = approval ? Math.max(depth, APPROVAL_DEPTH) : depth;
 	// No prototype: a key `__proto__` stays a key.
 	const out: Record<string, unknown> = Object.create(null);
 	for (const [key, item] of Object.entries(record)) {
 		const name = maskKeys(key);
-		if (name !== key || ((inApproval || approval) && readsOtherwise(key))) own.hidden = true;
+		if (name !== key || ((inApproval || approval) && readsOtherwise(key, own.allowance))) own.hidden = true;
 		out[name] = maskValue(item, own, at + 1, inApproval || approval);
 	}
 	if (approval && own.hidden) {
@@ -719,20 +840,144 @@ export function maskValue(value: unknown, masking: { hidden: boolean } = { hidde
 }
 
 /**
- * What makes an approval's text read on a card other than it runs (#1088): `unhidden`'s set (NOT_SHOWN_IN_TEXT, what a
- * push takes out), less what an ordinary command or text holds and shows as it is: a line break, a tab, a carriage
- * return, and the joiners and variation selectors an emoji or a script is made with (U+200C, U+200D, U+FE00 to U+FE0F,
- * U+E0100 to U+E01EF). So a direction control (U+202E …), a zero-width space, a word joiner, a soft hyphen, a tag
- * character, a Hangul filler, a line or paragraph separator, any other control character, half a character.
+ * What makes a card's text read other than it runs (#1088): `unhidden`'s set (NOT_SHOWN_IN_TEXT, what a push takes
+ * out), less a line break, a tab and a carriage return, which an ordinary command holds and shows as it is. So a
+ * direction control (U+202E …), a zero-width space, a word joiner, a soft hyphen, a tag character, a Hangul filler, a
+ * line or paragraph separator, any other control character, half a character; and a variation selector or a joiner,
+ * but where it applies to what is beside it (`appliesHere`, #1116).
  */
-const READS_OTHERWISE = /(?![\n\t\r\u200C\u200D\uFE00-\uFE0F\u{E0100}-\u{E01EF}])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
+const MAY_HIDE = /(?![\n\t\r])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
+const MAY_HIDE_ANY = new RegExp(MAY_HIDE.source, "u");
+
+// Where a variation selector or a joiner applies (#1116), each one at a time: none follows another but the emoji's
+// VS16 then ZWJ (❤️‍🔥), so no run of them can carry a payload beside one visible character.
 /**
- * Whether `text`, inside an approval, holds a character that makes it read otherwise than it runs: then the approval is
- * marked PART_HIDDEN in a device's copy, as a key masked is, and the gate takes no allowing answer to it from a device
- * (`hidesSomething`, `approvalHidden`), so that it is allowed on the Mac, where the person sees it with the Mac's card.
- * The text itself is sent as the transcript holds it (5.7): nothing is taken out of a device's copy.
+ * VS15 and VS16, text or emoji presentation: after an emoji character (Unicode's emoji-variation-sequences.txt); after
+ * a digit, # or * only as a keycap, before U+20E3.
  */
-export const readsOtherwise = (text: string): boolean => READS_OTHERWISE.test(text);
+const EMOJI_SELECTOR_BASE = /^\p{Emoji}$/u;
+/**
+ * VS1 to VS14: after a character StandardizedVariants.txt gives a sequence for, approximated by its scripts and kinds:
+ * CJK unified ideographs and strokes, Myanmar, Phags-pa, Egyptian hieroglyphs, Manichaean, and mathematical symbols
+ * outside ASCII. Its few others (a digit zero, quotation marks, CJK punctuation, a script capital) are marked, as is
+ * any ASCII character: a command's `|` or `0` carries no selector.
+ */
+const STANDARDIZED_BASE = /^(?:[\p{Unified_Ideograph}\p{sc=Myanmar}\p{sc=Phags_Pa}\p{sc=Egyptian_Hieroglyphs}\p{sc=Manichaean}\u31C0-\u31EF]|(?!\p{ASCII})\p{Sm})$/u;
+/** VS17 to VS256: ideographic variation sequences (the Ideographic Variation Database), after a CJK unified ideograph. */
+const IDEOGRAPHIC_BASE = /^\p{Unified_Ideograph}$/u;
+/** What an emoji ZWJ sequence joins (UTS #51): an emoji, its skin tone, or VS16 after an emoji. */
+const EMOJI_ELEMENT = /^[\p{Extended_Pictographic}\p{Emoji_Modifier}]$/u;
+const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
+/** The most joiners in one emoji ZWJ sequence: Unicode's recommended sequences have three at most (a family of four). */
+const EMOJI_JOINS = 3;
+/**
+ * A virama (Canonical_Combining_Class 9, UnicodeData.txt of Unicode 18.0): after it a ZWJ or ZWNJ chooses a conjunct's
+ * form in the Brahmic scripts (Devanagari, Bengali, Sinhala's yansaya, Malayalam's chillu and the like), as IDNA's
+ * CONTEXTJ rules allow them (RFC 5892, Appendix A.1 and A.2).
+ */
+const VIRAMA =
+	/^[\u094D\u09CD\u0A4D\u0ACD\u0B4D\u0BCD\u0C4D\u0CCD\u0D3B\u0D3C\u0D4D\u0DCA\u0E3A\u0EBA\u0F84\u1039\u103A\u1714\u1715\u1734\u17D2\u1A60\u1B44\u1BAA\u1BAB\u1BF2\u1BF3\u2D7F\uA806\uA82C\uA8C4\uA953\uA9C0\uAAF6\uABED\u{10A3F}\u{11046}\u{11070}\u{1107F}\u{110B9}\u{11133}\u{11134}\u{111C0}\u{11235}\u{112EA}\u{1134D}\u{113CE}-\u{113D0}\u{11442}\u{114C2}\u{115BF}\u{1163F}\u{116B6}\u{1172B}\u{11839}\u{1193D}\u{1193E}\u{119E0}\u{11A34}\u{11A47}\u{11A99}\u{11C3F}\u{11D44}\u{11D45}\u{11D97}\u{11F41}\u{11F42}\u{1612F}]$/u;
+/**
+ * A letter of a script whose letters join (DerivedJoiningType.txt of Unicode 18.0 gives joining types to these alone):
+ * between two, a ZWNJ keeps them apart, as Persian writes “می‌خواهم” (RFC 5892, Appendix A.1, approximated by script: a
+ * letter that joins on neither side passes too).
+ */
+const JOINING_LETTER = /^(?=\p{L})[\p{sc=Arabic}\p{sc=Syriac}\p{sc=Nko}\p{sc=Mongolian}\p{sc=Mandaic}\p{sc=Manichaean}\p{sc=Psalter_Pahlavi}\p{sc=Hanifi_Rohingya}\p{sc=Sogdian}\p{sc=Old_Uyghur}\p{sc=Chorasmian}\p{sc=Adlam}\p{sc=Phags_Pa}]$/u;
+const MARK = /^\p{Mn}$/u;
+/**
+ * What the approximations have let through so far, counted across one card (#1116's read): every string and key of one
+ * approval or one request for more reach shares it (`maskValue`), so splitting a payload across many of them gains
+ * nothing; a text checked alone has one of its own.
+ */
+export type Allowance = { selectors: number; nonJoiners: number };
+const newAllowance = (): Allowance => ({ selectors: 0, nonJoiners: 0 });
+/**
+ * The most selectors one card may hold, over all its texts, where they are taken by approximation (#1116's read): VS1 to VS14 after a base of
+ * STANDARDIZED_BASE's kinds, and VS17 to VS256 after a CJK ideograph. Each carries at most 8 bits unseen (VS17 to VS256
+ * are 240 choices, with VS1 to VS14 and none, 255 after an ideograph), so four carry at most 4 bytes; a name written with
+ * two or three ideographic variants passes, and so do a few names with one each in separate fields; a payload a byte
+ * per ideograph is marked at its fifth, in one string or across many.
+ */
+export const APPROXIMATED_SELECTORS = 4;
+/**
+ * The most ZWNJs one card may hold, over all its texts, between letters of a joining script, which are taken by script
+ * (#1116's read): each carries a bit unseen at most (there or not, beside a letter that does not join on that side), so
+ * 32 carry at most 4 bytes, and with the selectors' 4 a card carries at most 8 bytes through the two. Ordinary Persian
+ * writes one at a prefix, a plural or a suffix, three to six in a sentence, so a card's few sentences across its
+ * summary, reason and fields pass; the 33rd marks the card.
+ */
+export const SCRIPT_NON_JOINERS = 32;
+/** England's, Scotland's and Wales's flags: the black flag, the tag letters of their names, and the cancel tag. */
+const SUBDIVISION_FLAGS = /\u{1F3F4}\u{E0067}\u{E0062}(?:\u{E0065}\u{E006E}\u{E0067}|\u{E0073}\u{E0063}\u{E0074}|\u{E0077}\u{E006C}\u{E0073})\u{E007F}/gu;
+
+/** The code point that ends at `at` in `text` (exclusive), or "" at its start. */
+function pointBefore(text: string, at: number): string {
+	if (at <= 0) return "";
+	const low = text.charCodeAt(at - 1);
+	if (at >= 2 && low >= 0xdc00 && low <= 0xdfff) {
+		const high = text.charCodeAt(at - 2);
+		if (high >= 0xd800 && high <= 0xdbff) return text.slice(at - 2, at);
+	}
+	return text[at - 1]!;
+}
+
+/** The code point that starts at `at` in `text`, or "" at its end. */
+const pointAt = (text: string, at: number): string => (at >= text.length ? "" : String.fromCodePoint(text.codePointAt(at)!));
+
+/**
+ * Whether `text` holds a character that makes it read on a card other than it runs (#1088, #1116): one of MAY_HIDE,
+ * but for a variation selector or a joiner where it applies, each alone:
+ * - VS15 or VS16 right after an emoji character (❤️, ☺︎, a keycap's 1️⃣);
+ * - VS1 to VS14 right after a base STANDARDIZED_BASE allows; VS17 to VS256 right after a CJK unified ideograph; at most
+ *   APPROXIMATED_SELECTORS of the two in one card (`allowance`, or in this text alone);
+ * - a ZWJ between two emoji (👨‍👩‍👧, 🏳️‍🌈, 👩🏻‍💻), at most EMOJI_JOINS in one sequence, or right after a virama;
+ * - a ZWNJ right after a virama, or between two letters of a script whose letters join, marks between them skipped, at
+ *   most SCRIPT_NON_JOINERS of the latter in one card;
+ * - the tag characters of England's, Scotland's and Wales's flags, and no other: each draws as a flag of its own, so they
+ *   carry only the visible choice of one of three.
+ * Anything else of them, one after another or after a character it does not apply to, could carry a payload no card
+ * shows: marked. When in doubt it is marked: a false mark costs the person a glance at the Mac, a missed one hides a
+ * payload.
+ */
+export function readsOtherwise(given: string, allowance: Allowance = newAllowance()): boolean {
+	if (!MAY_HIDE_ANY.test(given)) return false;
+	const text = given.replace(SUBDIVISION_FLAGS, "\u{1F3F4}");
+	// The emoji ZWJ sequence the last joiner was in: where that joiner was, and how many the sequence has so far.
+	let joined = { at: -2, count: 0 };
+	for (const found of text.matchAll(MAY_HIDE)) {
+		const at = found.index;
+		const point = found[0];
+		const code = point.codePointAt(0)!;
+		const before = pointBefore(text, at);
+		if (code === 0xfe0e || code === 0xfe0f) {
+			// A digit, # or * is an emoji character only as a keycap's base: a command's digits carry no selector.
+			if (EMOJI_SELECTOR_BASE.test(before) && (before.charCodeAt(0) > 0x7f || pointAt(text, at + 1) === "\u20E3")) continue;
+		} else if (code >= 0xfe00 && code <= 0xfe0d) {
+			if (STANDARDIZED_BASE.test(before) && ++allowance.selectors <= APPROXIMATED_SELECTORS) continue;
+		} else if (code >= 0xe0100 && code <= 0xe01ef) {
+			if (IDEOGRAPHIC_BASE.test(before) && ++allowance.selectors <= APPROXIMATED_SELECTORS) continue;
+		} else if (code === 0x200d) {
+			if (VIRAMA.test(before)) continue;
+			const element = before === "\uFE0F" ? pointBefore(text, at - 1) : before;
+			if ((before === "\uFE0F" ? PICTOGRAPHIC : EMOJI_ELEMENT).test(element) && PICTOGRAPHIC.test(pointAt(text, at + 1))) {
+				// The same sequence as the last joiner when only that joiner's next element stands between them.
+				const between = text.slice(joined.at + 1, at);
+				const same = joined.at >= 0 && /^[\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F]+$/u.test(between) && between.length <= 6;
+				joined = { at, count: same ? joined.count + 1 : 1 };
+				if (joined.count <= EMOJI_JOINS) continue;
+			}
+		} else if (code === 0x200c) {
+			if (VIRAMA.test(before)) continue;
+			let left = at;
+			for (let marks = 0; marks < 4 && MARK.test(pointBefore(text, left)); marks++) left -= pointBefore(text, left).length;
+			let right = at + 1;
+			for (let marks = 0; marks < 4 && MARK.test(pointAt(text, right)); marks++) right += pointAt(text, right).length;
+			if (JOINING_LETTER.test(pointBefore(text, left)) && JOINING_LETTER.test(pointAt(text, right)) && ++allowance.nonJoiners <= SCRIPT_NON_JOINERS) continue;
+		}
+		return true;
+	}
+	return false;
+}
 
 /** Whether a device's copy of `value` would hide anything of it: then a device may not allow it (answers.ts). */
 export function hidesSomething(value: unknown): boolean {
@@ -911,6 +1156,17 @@ const OF_RECORD: ReadonlySet<string> = new Set(["inbox.decide", "inbox.answer", 
  * cap of 10,000.
  */
 export const ofRecord = (entry: DeviceLogEntry): boolean => entry.outcome === "done" && (entry.widens === true || OF_RECORD.has(entry.method));
+/**
+ * The kind an entry kept apart is counted under (#1116): what widened reach, whatever its method, or the method itself
+ * (an export, a file shown, each kind of answer): six kinds.
+ */
+const recordKind = (entry: DeviceLogEntry): string => (entry.widens === true ? "widens" : entry.method);
+/**
+ * The newest entries of each kind kept apart that a device's other entries never push out, whatever they are (#1116):
+ * its done side's floor (1,000) shared by the six kinds, 166 each, so that no flood of file previews pushes out an
+ * export, nor exports an answer. Only newer ones of its own kind, the age and the log's cap push one of those out.
+ */
+export const KIND_KEPT = Math.floor(MAX_PER_DEVICE / 2 / (OF_RECORD.size + 1));
 /** Refusals or failures alike (`mergedBy`), from the same device and path, within this of the first, are one entry. */
 const COALESCE_MS = 60_000;
 
@@ -988,8 +1244,22 @@ async function writePending(alongside?: (doc: DevicesState) => void): Promise<vo
 			for (const done of [false, true]) {
 				let side = mine.filter((one) => (one.outcome === "done") === done);
 				// What was done gives up its ordinary entries first, the oldest first, and what the log keeps apart (`ofRecord`)
-				// only once none is left: no number of ordinary requests pushes one of those out (#1088).
-				if (done) side = [...side.filter((one) => !ofRecord(one)), ...side.filter(ofRecord)];
+				// only once none is left: no number of ordinary requests pushes one of those out (#1088). Of those, each kind's
+				// newest KIND_KEPT go last: past them, the oldest of any kind first, so that no number of another kind pushes
+				// them out (#1116). The kinds' floors together are below the done side's half, which it keeps whatever happens.
+				if (done) {
+					const newest = new Set<DeviceLogEntry>();
+					const counted = new Map<string, number>();
+					for (const one of [...side].reverse()) {
+						if (!ofRecord(one)) continue;
+						const kind = recordKind(one);
+						const seen = counted.get(kind) ?? 0;
+						if (seen >= KIND_KEPT) continue;
+						counted.set(kind, seen + 1);
+						newest.add(one);
+					}
+					side = [...side.filter((one) => !ofRecord(one)), ...side.filter((one) => ofRecord(one) && !newest.has(one)), ...side.filter((one) => newest.has(one))];
+				}
 				const given = Math.min(over, Math.max(0, side.length - MAX_PER_DEVICE / 2));
 				for (const one of side.slice(0, given)) dropped.add(one);
 				over -= given;
@@ -1066,7 +1336,14 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
 	}
 }
 
-/** The log as the Devices page and a device read it: what is stored and what waits in memory, together. */
+/**
+ * The log as the Devices page and a device read it: what is stored and what waits in memory, together, newest first by
+ * when each began, a page of 200 at a time (the Devices page reads the next `before` the oldest time it was given). An
+ * entry that merges repeats (`mergedBy`) keeps its place by its first time and is given with its count and last time as
+ * they are at the read, on whichever page that place falls (#1078). It leaves the first page while it still counts only
+ * if 200 newer entries of its device come within its minute, which that device's limits keep from happening in all but
+ * a flood of refusals in different words (4.4); it is then on the next page, with its count, not lost.
+ */
 async function logEntries(device: string | null, before: number | undefined, count = 200): Promise<DeviceLogEntry[]> {
 	const stored = ((await harness.snapshot(DeviceLog, context))?.entries ?? []).map((entry) => ({ ...entry }));
 	for (const one of [...refusalsMade.values(), ...refusalsOwed]) {
@@ -1076,8 +1353,12 @@ async function logEntries(device: string | null, before: number | undefined, cou
 		entry.count = (entry.count ?? 1) + one.more;
 		entry.lastAt = one.lastAt;
 	}
-	const entries = [...stored, ...pendingLog.map((entry) => ({ ...entry }))];
-	return entries.filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before)).slice(-count).reverse();
+	const entries = [...stored, ...pendingLog.map((entry) => ({ ...entry }))].filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before));
+	// The newest `count`, and any made in the same millisecond as the oldest of them: the next page is read `before` that
+	// time, and would never hold them (#1078).
+	let from = Math.max(0, entries.length - count);
+	while (from > 0 && entries[from - 1]!.at === entries[from]!.at) from--;
+	return entries.slice(from).reverse();
 }
 
 // ---- What the person at the Mac is told (4.4)
@@ -1605,8 +1886,10 @@ function forget(device: Device, now: number): void {
 	device.channelKey = "";
 	device.recordKey = "";
 	device.suspendedAt = null;
-	// Until pi² Remote says the relay removed it (`relayRemoved`): told in every `start` until then (#1088).
+	// Until pi² Remote says the relay removed it (`relayRemoved`): told in every `start` until then (#1088), and tried
+	// at once, the schedule of tries begun again (#1116).
 	device.relayOwed = true;
+	triesAgain();
 }
 
 /** Told of each device revoked, once its record says so: what is kept for it elsewhere goes with it (pushes.ts). */
