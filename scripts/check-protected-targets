@@ -95,10 +95,8 @@ fail() {
 	failures=$((failures + 1))
 }
 
-protected_paths=()
 for entry in "${TARGETS[@]}"; do
 	IFS='|' read -r name type exclude dependencies settings <<<"$entry"
-	protected_paths+=("Sources/$name")
 	count=$(jq --arg name "$name" '[.targets[] | select(.name == $name)] | length' "$dump")
 	if [[ $count != 1 ]]; then
 		fail "$name: there are $count targets of that name, not one"
@@ -122,15 +120,46 @@ for entry in "${TARGETS[@]}"; do
 		fail "$name: it depends on other than $dependencies, or on a product, or on a condition"
 done
 
-# No other target may be built from a protected folder, or from inside one.
-while IFS=$'\t' read -r name path; do
-	for protected in "${protected_paths[@]}"; do
-		if [[ $path == "$protected" || $path == "$protected/"* ]]; then
-			fail "$name: it is built from $path, which is ${protected#Sources/}'s"
-		fi
-	done
-done < <(jq -r --argjson names "$(printf '%s\n' "${TARGETS[@]}" | cut -d'|' -f1 | jq -R . | jq -s .)" '
-	.targets[] | select(.name as $n | $names | index($n) | not) | [.name, (.path // ("Sources/" + .name))] | @tsv' "$dump")
+protected_names=$(printf '%s\n' "${TARGETS[@]}" | cut -d'|' -f1 | jq -R . | jq -s .)
+
+# No other target may be built from a protected folder, from inside one, or from a folder that holds one: its path, or
+# each of its sources, read as the file system would, `.`, `..` and repeated slashes resolved and letter case ignored,
+# since a Mac's disk does not tell Sources/peerkit from Sources/PeerKit (#1090). Nor may another target take a
+# protected target's name in other letters: its program would be the same file on that disk.
+while IFS=$'\t' read -r name problem; do
+	fail "$name: $problem"
+done < <(jq -r --argjson names "$protected_names" '
+	def norm: ascii_downcase | split("/") | reduce .[] as $p ([];
+		if $p == "" or $p == "." then . elif $p == ".." then (if length > 0 and .[-1] != ".." then .[:-1] else . + [".."] end)
+		else . + [$p] end);
+	def under($a; $b): ($a | length) >= ($b | length) and $a[:($b | length)] == $b;
+	($names | map({name: ., folder: ("Sources/" + . | norm)})) as $protected
+	| .targets[] | select(.name as $n | $names | index($n) | not)
+	| .name as $name | (.path // ("Sources/" + .name)) as $path
+	| ((if (.sources // []) | length > 0 then [.sources[] | $path + "/" + .] else [$path] end)[] as $part
+		| ($part | norm) as $entry
+		| $protected[]
+		| if under($entry; .folder) then [$name, "it is built from \($part), which is \(.name)'\''s"]
+		  elif under(.folder; $entry) then [$name, "it is built from \($part), which holds \(.name)'\''s folder"]
+		  else empty end),
+	  ($protected[] | select((.name | ascii_downcase) == ($name | ascii_downcase))
+		| [$name, "it has \(.name)'\''s name in other letters, which on a Mac'\''s disk is the same program"])
+	| @tsv' "$dump" | awk '!seen[$0]++')
+
+# A product with a protected target's name, in any letter case, is built from that target alone and is the only product
+# of that name (#1090). SwiftPM names a product's program after the product, not its target, and app/build.sh builds
+# the app's helpers by product name (`swift build --product pi2-peer`, `--product pi2-remote-helper`), as CI does the
+# checks (`--product pi2-relay-check`, `--product pi2-remote-helper-check`): a product named pi2-peer and built from
+# another target would be copied into the app as the helper the engine asks whether a connection is the app's.
+while IFS= read -r problem; do
+	fail "$problem"
+done < <(jq -r --argjson names "$protected_names" '
+	(.products // []) as $products
+	| $names[] as $n
+	| [$products[] | select((.name | ascii_downcase) == ($n | ascii_downcase))] as $named
+	| (if ($named | length) > 1 then "there are \($named | length) products named \($n) in some letter case, not one at most" else empty end),
+	  ($named[] | select(.name != $n or ([.targets[]?] != [$n]))
+		| "the product \(.name) has the name of the protected target \($n), but is built from \([.targets[]?] | join(", ") | if . == "" then "nothing" else . end), not \($n) alone")' "$dump")
 
 # Products: none may name a check, pi² Remote or pi2-peer. Products for other targets (PiModels, EngineKit, TranscriptKit for the
 # iPhone app) are not this script's to judge.
