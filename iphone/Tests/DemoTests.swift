@@ -209,8 +209,13 @@ struct DemoTests {
 
     /// Draws `view` in a window of a phone's size, and says whether it drew anything: more than one colour.
     private func draws(_ view: some View, session: AppSession) async throws -> Bool {
-        // The host app's scene connects as it launches: run first, this test can be there before it.
-        let scene = try #require(try await eventuallyValue { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first })
+        // The host app's scene connects as it launches: run first, this test can be there before it. A host left in the
+        // background gets none for the whole run, which no wait here mends: as the simulator boots, its SpringBoard can
+        // crash just after the host was launched (#1122), so `scripts/iphone-sim test` boots it and lets SpringBoard
+        // settle first.
+        let scene = try #require(
+            try await eventuallyValue { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first },
+            "no window scene, the host app \(UIApplication.shared.applicationState == .background ? "in the background: did SpringBoard crash as the simulator booted?" : "not in the background")")
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
         window.rootViewController = UIHostingController(rootView: view.environment(session))

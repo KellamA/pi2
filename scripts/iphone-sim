@@ -41,7 +41,9 @@ pi2-681); every command but create works only on a simulator this checkout's cre
                          test and run put and find the build; default $PI2_SCRATCH/iphone-build, or
                          iphone/build/DerivedData without one; never under ~/Library).
   build <name>           Build the app for it, unsigned, at nice 15. --release for a Release build.
-  test <name>            Run the app's unit tests on it, unsigned, at nice 15. --repeat N runs each test N times
+  test <name>            Run the app's unit tests on it, unsigned, at nice 15. A simulator that is shut down is
+                         booted first, and waited on until its SpringBoard has run 15 seconds, and stays booted
+                         after the run. --repeat N runs each test N times
                          (up to 1000) in one build, and ends with one line: how many iterations passed and
                          failed, and each test that failed, with how often. --until-failure stops each test at
                          its first failure. The whole output stays in <derived data>/Logs/iphone-sim-test-repeat.log.
@@ -169,6 +171,35 @@ boot() {
 	[[ $state == Booted ]] && return
 	xcrun simctl bootstatus "$udid" -b >/dev/null || die "could not boot $udid"
 	state=Booted
+}
+
+# The pid of the simulator's SpringBoard, or nothing while it is not running.
+springboard() {
+	xcrun simctl spawn "$udid" launchctl list 2>/dev/null | awk '$3 == "com.apple.SpringBoard" && $1 ~ /^[0-9]+$/ { print $1 }'
+}
+
+# Before a test run on a simulator that was shut down (#1122): xcodebuild would boot it itself, and launch the test host
+# a few seconds into the boot, when the iOS 27.2 simulator's SpringBoard sometimes crashes (an assertion as it takes the
+# wallpaper's snapshot). The host then runs in the background, with no window scene for the whole run, and a test that
+# draws cannot pass. So the simulator is booted here, and the run waits until one SpringBoard process has lasted
+# $settle_seconds, which a crash and its restart start again, two minutes at most. Booted here, it is also left booted
+# when xcodebuild ends, which shuts down a simulator it booted itself: the next run needs no boot at all.
+settle_seconds=15
+boot_and_settle() {
+	[[ $state == Booted ]] && return
+	boot
+	local last= pid lasted=0 waited=0
+	while ((lasted < settle_seconds)); do
+		if ((waited >= 120)); then
+			echo "iphone-sim: SpringBoard did not last ${settle_seconds}s in the simulator within two minutes of its boot; testing anyway" >&2
+			return
+		fi
+		pid=$(springboard)
+		if [[ -n $pid && $pid == "$last" ]]; then lasted=$((lasted + 1)); else lasted=0; fi
+		last=$pid
+		sleep 1
+		waited=$((waited + 1))
+	done
 }
 
 # What may follow -- for build and test: choosing tests, and where the results go. A destination, an SDK, signing and
@@ -393,6 +424,7 @@ build | test)
 	[[ -z $repeat || -z $quiet ]] ||
 		refuse "--repeat counts the runs from each test's lines in xcodebuild's output, which -quiet leaves out: drop -quiet"
 	derived_data=$(derived_data_folder "$derived_data") || exit
+	[[ $command != test ]] || boot_and_settle
 	if [[ -z $repeat ]]; then
 		xcodebuild_for "$command" "$configuration"
 		exit
