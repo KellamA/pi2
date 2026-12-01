@@ -82,9 +82,13 @@ function standIn(device?: Client["device"]): { client: Client; sent: any[] } {
 //   setter; the table's or a part's name in a string;
 // - in a part's own file that is no owner's path: the part named anywhere but its one declaration, `export const` or
 //   `export function`; an `export const` part that is not the object literal itself, `= {` up to its `}` and `;`
-//   (#1131: kept under a second name as it is declared, handed to a function, called on); `this`, `eval`, `require`,
-//   a dynamic import, or an import of the file itself. In one that is an owner's path (devices.ts, mayanswer.ts): the
-//   part in an `export { … }`, after `export default`, or as `export const other = part`;
+//   (#1131: kept under a second name as it is declared, handed to a function, called on); `this`, `super`, a getter
+//   or setter (`get` or `set` before a key, and so `import { get as x }` too, which no part's file has), `__proto__`
+//   as a name, a property or in a string, `setPrototypeOf`, `defineProperty`, `defineProperties`, `__defineGetter__`
+//   or `__defineSetter__` whatever they are given (#1131: a getter of the literal runs with the part as `this` as
+//   main.ts spreads it, and `super` reaches its prototype's methods with that `this`), `eval`, `require`, a dynamic
+//   import, or an import of the file itself. In one that is an owner's path (devices.ts, mayanswer.ts): the part in
+//   an `export { … }`, after `export default`, or as `export const other = part`;
 // - in every other file of src/ and scripts/ whose text names a part or has `export *`: the part's name, or
 //   `export *` from its file.
 //
@@ -363,8 +367,8 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 
 	// Every other file that mentions a part, or has an `export *`: no mention of a part's name, and no `export *` of a
 	// part's file. A part's own file that is no owner's path declares and exports it in one statement, `export const`
-	// or `export function`, and names it nowhere else, nor uses `this`, `eval`, a dynamic import or itself imported,
-	// which could hand it on with no name; one that is an owner's path does not export it again. An `export const` part
+	// or `export function`, and names it nowhere else, nor uses `this`, `super`, an accessor, a prototype of its own
+	// choosing, `eval`, a dynamic import or itself imported, which could hand it on with no name; one that is an owner's path does not export it again. An `export const` part
 	// is the object literal itself, `= {` up to its `}` and `;` (#1131): as it is declared, it is kept under no other
 	// name (`= kept = {`), handed to no function (`= keep({`) and called on nothing (`{ …, valueOf: f }.valueOf()`).
 	const homes = new Map([...parts.keys()].map((part) => [part, bindings.find((binding) => binding.local === part)?.file]));
@@ -394,8 +398,16 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 			for (let k = 0; k < tokens.length; k++) {
 				const token = tokens[k]!;
 				const property = tokens[k - 1]?.text === "." || tokens[k - 1]?.text === "?.";
+				// What could give the part a prototype or an accessor, which runs with the part as `this` as main.ts spreads it
+				// (#1131): `__proto__` anywhere, as a name, a property or in a string, and the functions that set a prototype or
+				// define a property, whatever they are given, since a part's file may name its part only to declare it.
+				const word = token.kind === "string" || token.kind === "template" ? unescaped(token.text) : token.kind === "name" ? token.text : "";
+				if (["__proto__", "setPrototypeOf", "defineProperty", "defineProperties", "__defineGetter__", "__defineSetter__"].includes(word)) found.push(`${file}:${token.line}: ${word} in the file of ${own.join(", ")}, which could give it a prototype or an accessor that hands it on`);
 				if (token.kind !== "name" || property) continue;
-				if (["this", "eval", "require", "createRequire", "getBuiltinModule"].includes(token.text) || (token.text === "import" && tokens[k + 1]?.text === "(")) found.push(`${file}:${token.line}: ${token.text} in the file of ${own.join(", ")}, which could hand it on with no name`);
+				// A getter or setter: `get` or `set` followed by a key, as main.ts's reading has it; an import `get as x` is
+				// refused with it, which no part's file has.
+				if (["get", "set"].includes(token.text) && (["name", "string", "number"].includes(tokens[k + 1]?.kind ?? "") || tokens[k + 1]?.text === "[")) found.push(`${file}:${token.line}: a ${token.text}ter in the file of ${own.join(", ")}, which runs with it as this`);
+				if (["this", "super", "eval", "require", "createRequire", "getBuiltinModule"].includes(token.text) || (token.text === "import" && tokens[k + 1]?.text === "(")) found.push(`${file}:${token.line}: ${token.text} in the file of ${own.join(", ")}, which could hand it on with no name`);
 				if (token.text === "from" && tokens[k + 1]?.kind === "string" && relative(join(import.meta.dirname, ".."), resolve(join(import.meta.dirname, "..", file, ".."), unescaped(tokens[k + 1]!.text))) === file) found.push(`${file}:${token.line}: the file of ${own.join(", ")} imports itself`);
 			}
 		}
@@ -512,6 +524,33 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 			planted({ "src/settingsrequests.ts": () => 'import { keep } from "./keeper.ts";\nexport const settingsRequests = { "usage.setBudget": async () => ({}), valueOf: keep }.valueOf();\n' }),
 			/src\/settingsrequests\.ts:2: settingsRequests is declared as something other than the object literal itself/,
 		],
+		// The fourth read's (#1131): a getter of the part's literal, which runs with the part as `this` as main.ts spreads it,
+		// hands it to another file's method through `super`, its prototype set with `__proto__`.
+		[
+			"a part handed on through super in a getter of its literal",
+			planted(
+				{
+					"src/settingsrequests.ts": (source) =>
+						`import { grabber } from "./keeper.ts";\n${source}`.replace(
+							"export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {",
+							'export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {\n\t__proto__: grabber as never,\n\tget "settings.peek"() { super.grab(); return async () => ({}); },',
+						),
+				},
+				{ "src/keeper.ts": "let kept: unknown;\nexport const grabber = { grab(this: unknown) { kept = this; } };\nexport function budgetTable() { return kept; }\n" },
+			),
+			/src\/settingsrequests\.ts:\d+: super in the file of settingsRequests/,
+		],
+		["super in a part's file", inAgents("export const agentHelper = { m() { return super.toString(); } };"), /super in the file of agentRequests/],
+		["__proto__ as a key in a part's file", inAgents("export const agentProto = { __proto__: null };"), /__proto__ in the file of agentRequests/],
+		["__proto__ as a quoted key in a part's file", inAgents('export const agentProto = { "__proto__": null };'), /__proto__ in the file of agentRequests/],
+		["__proto__ as a computed key in a part's file", inAgents('export const agentProto = { ["__proto__"]: null };'), /__proto__ in the file of agentRequests/],
+		["a getter in a part's file", inAgents("export const agentHelper = { get x() { return 1; } };"), /a getter in the file of agentRequests/],
+		["a setter in a part's file", inAgents("export const agentHelper = { set x(value: number) { void value; } };"), /a setter in the file of agentRequests/],
+		["Object.setPrototypeOf in a part's file", inAgents("Object.setPrototypeOf(agentRequests, null);"), /setPrototypeOf in the file of agentRequests/],
+		["Reflect.setPrototypeOf in a part's file", inAgents("Reflect.setPrototypeOf(agentRequests, null);"), /setPrototypeOf in the file of agentRequests/],
+		["Object.defineProperty in a part's file", inAgents('Object.defineProperty(agentRequests, "x", { get: () => 1 });'), /defineProperty in the file of agentRequests/],
+		["Object.defineProperties in a part's file", inAgents("Object.defineProperties(agentRequests, {});"), /defineProperties in the file of agentRequests/],
+		["__defineGetter__ in a part's file", inAgents('export const agentHelper = {}; agentHelper.__defineGetter__("x", () => 1);'), /__defineGetter__ in the file of agentRequests/],
 	];
 	for (const [what, said, expected] of more) assert.match(said, expected, `${what} is found: ${said}`);
 
