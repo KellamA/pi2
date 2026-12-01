@@ -714,7 +714,7 @@ export function pi2Extension(host: Host): Extension {
 	const browserTool = defineTool({
 		name: "browser",
 		description:
-			"Browse the web in pi²'s own browser, which the person can watch and use too. Every action answers with the page as it is afterwards: its title and address, a numbered list of what can be acted on, and its text, where [n] marks where each of those sits. `element` is always a number from the latest view. Actions:\n" +
+			"Browse the web in pi²'s own browser, which the person can watch and use too. open, read, search and back give the whole page: its title and address, a numbered list of what can be acted on, and its text, where [n] marks where each of those sits. click, type, select and scroll answer with what changed on the same page since your last view — the elements and text that are new, gone or changed, and how many numbered elements are unchanged — and an element keeps its number while you stay on the page. An action that goes to another address, or changes most of the page, gives the whole view, and a page that never stops changing says so. `element` is always a number from the latest view. Actions:\n" +
 			"- open: go to `url`.\n" +
 			"- search: search the web for `query`; the results come back as a page.\n" +
 			"- read: the current page again, as it is now. A long page comes in parts; `offset` starts further in.\n" +

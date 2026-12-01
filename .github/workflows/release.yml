@@ -115,6 +115,19 @@ jobs:
           NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
         run: echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
 
+      # pi² Remote's Developer ID provisioning profile, which authorises its Keychain access group (#1105). Not a key,
+      # but it reaches this job only from the release environment, as the certificate does, and goes with the keys.
+      # build.sh refuses to sign a release without it.
+      - name: Write pi² Remote's provisioning profile
+        env:
+          REMOTE_PROVISIONPROFILE: ${{ secrets.REMOTE_PROVISIONPROFILE }}
+        run: |
+          if [ -z "$REMOTE_PROVISIONPROFILE" ]; then
+            echo "::error::The release environment has no REMOTE_PROVISIONPROFILE secret: pi² Remote cannot be signed without its profile (docs/releasing.md)."
+            exit 1
+          fi
+          echo "$REMOTE_PROVISIONPROFILE" | base64 --decode > "$RUNNER_TEMP/pi2-remote.provisionprofile"
+
       - name: Build, sign and notarize the app
         working-directory: app
         env:
@@ -122,6 +135,7 @@ jobs:
           NOTARY_KEY: ${{ runner.temp }}/notary.p8
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          REMOTE_PROFILE: ${{ runner.temp }}/pi2-remote.provisionprofile
           SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
         run: ./build.sh release
 
@@ -153,9 +167,9 @@ jobs:
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/notary.p8"
-          if [ -e "$RUNNER_TEMP/signing.keychain-db" ] || [ -e "$RUNNER_TEMP/notary.p8" ]; then
-            echo "::error::The signing keychain or the notary key is still in RUNNER_TEMP: stopping before the packaged app starts."
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/pi2-remote.provisionprofile" "$RUNNER_TEMP/developer-id.p12"
+          if [ -e "$RUNNER_TEMP/signing.keychain-db" ] || [ -e "$RUNNER_TEMP/notary.p8" ] || [ -e "$RUNNER_TEMP/developer-id.p12" ]; then
+            echo "::error::The signing keychain, the notary key or the certificate is still in RUNNER_TEMP: stopping before the packaged app starts."
             exit 1
           fi
 

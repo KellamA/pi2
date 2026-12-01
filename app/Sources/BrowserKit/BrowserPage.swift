@@ -5,7 +5,9 @@ import WebKit
 /// One conversation's page: a web view, what the Browser window shows about it, and the actions an agent takes in it.
 ///
 /// Every action answers with the page as it is afterwards, as text: its title and address, a numbered list of what can
-/// be acted on in the part shown, and that part's text with the numbers marking where each thing sits.
+/// be acted on in the part shown, and that part's text with the numbers marking where each thing sits. An action on the
+/// page it is already on answers with what changed since the last view instead of all of it again (`look`). An element
+/// keeps its number while it is on the page, so a number the agent was given still names it.
 @MainActor
 @Observable
 public final class BrowserPage {
@@ -35,13 +37,13 @@ public final class BrowserPage {
     @ObservationIgnored private var refusedNavigation: String?
     @ObservationIgnored private var loadError: String?
     @ObservationIgnored private var stillLoading = false
-    /// How many documents this web view has shown, to tell whether an action led to a new one.
-    @ObservationIgnored private var documents = 0
-    @ObservationIgnored private var documentsBefore = 0
     /// The file an agent's upload is about to hand to the page's file chooser.
     @ObservationIgnored fileprivate var pendingUpload: [URL]?
     @ObservationIgnored fileprivate var uploadTaken = false
-    @ObservationIgnored private var lastView: (address: String, start: Int, text: String)?
+    /// Whether the page was still changing when the bound on waiting for it ran out, so the agent is told to read again.
+    @ObservationIgnored private var stillChanging = false
+    /// What the last view gave the agent, to answer an action on the same page with what changed.
+    @ObservationIgnored private var lastView: Known?
     /// Whether a text answer is being fetched to be shown as plain text (`TextAnswer`), until that page has loaded.
     @ObservationIgnored private var awaitingText = false
     @ObservationIgnored private var textAnswer: TextAnswer?
@@ -146,64 +148,93 @@ public final class BrowserPage {
         return try? JSONDecoder().decode(T.self, from: Data(json.utf8))
     }
 
-    /// A cheap fingerprint of the page, to tell when it has stopped changing.
-    private func signature() async -> String {
-        let body = "const b = document.body; return document.readyState + '|' + location.href + '|' + (b ? b.getElementsByTagName('*').length + '/' + (b.innerText || '').length : 0);"
-        return (try? await webView.callAsyncJavaScript(body, arguments: [:], in: nil, contentWorld: world)) as? String ?? ""
+    /// How long the page has gone without changing, as the page script saw it.
+    private struct Rest: Decodable {
+        var ok: Bool
+        /// Whether the page had already been watched: false for a document that has just been loaded.
+        var watched: Bool?
+        var waited: Int
     }
 
-    /// How long a page is given to come to rest after an action.
+    /// How long a page is given to come to rest after an action, and how still it must be.
     private enum Patience {
         /// Typing and choosing: the page reacts at once or not at all.
         case brief
-        /// A click that may or may not lead somewhere.
+        /// A click, a scroll, or a new page: what it shows often arrives a moment after it has loaded.
         case usual
-        /// A new page: what it shows often arrives a moment after it has loaded.
-        case newPage
 
-        /// How many looks in a row must find the page unchanged.
-        var steadyLooks: Int {
+        /// How long the page must go without changing for it to count as at rest.
+        var quiet: Int {
             switch self {
-            case .brief: 1
-            case .usual: 2
-            case .newPage: 4
+            case .brief: 200
+            case .usual: 500
+            }
+        }
+
+        /// The longest the page is waited for while it keeps changing.
+        var bound: Int {
+            switch self {
+            case .brief: 2_000
+            case .usual: 4_000
+            }
+        }
+
+        /// How long a page that has just loaded is given to come to rest, if longer than `quiet`: what a page shows often
+        /// arrives a moment after it has loaded, as an app's page does, and nothing about the page says how long it will
+        /// take. A page reached by an action is a new document, which is how the page script tells (`Rest.watched`).
+        var newPage: Int? {
+            switch self {
+            case .brief: nil
+            case .usual: 1_600
             }
         }
     }
 
     /// Wait for the page to finish loading and then to stop changing, within limits: pages that never rest exist.
     private func settle(_ patience: Patience = .usual) async {
-        let quick = patience == .brief
         stillLoading = false
-        try? await Task.sleep(for: .milliseconds(quick ? 60 : 200))
+        stillChanging = false
         let clock = ContinuousClock()
         let began = clock.now
-        var quietSince: ContinuousClock.Instant?
-        var last = ""
-        var steady = 0
-        var looks = patience.steadyLooks
-        while true {
-            let now = clock.now
-            // Whatever the action was, if it led to another page, that page is given a new page's time.
-            if webView.isLoading || awaitingText || documents != documentsBefore { looks = max(looks, Patience.newPage.steadyLooks) }
-            if webView.isLoading || awaitingText {
-                quietSince = nil
-                steady = 0
-                last = ""
-                if now - began > .seconds(25) {
-                    stillLoading = true
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(100))
-                continue
+        // A page that is still loading has nothing to read yet. A text answer is fetched as WebKit fetches it, and is
+        // shown as a page once it has arrived.
+        while webView.isLoading || awaitingText {
+            if clock.now - began > .seconds(25) {
+                stillLoading = true
+                return
             }
-            let since = quietSince ?? now
-            quietSince = since
-            let seen = await signature()
-            if seen == last, !seen.isEmpty { steady += 1 } else { steady = 0 }
-            last = seen
-            if steady >= looks || now - since > .seconds(quick ? 2 : 6) { return }
-            try? await Task.sleep(for: .milliseconds(quick ? 80 : 160))
+            try? await Task.sleep(for: .milliseconds(60))
+        }
+        // Then for it to stop changing: no change to the document for a moment, and no more than the bound in all. A
+        // page that keeps changing (a clock, a live feed) is answered at the bound, and the agent is told it was still
+        // drawing. A call the page cannot answer, because it went to another page, is tried again until the bound.
+        var quiet = patience.quiet
+        var deadline = clock.now + .milliseconds(patience.bound)
+        var first = true
+        while true {
+            if webView.isLoading || awaitingText {
+                // The click went somewhere: the page it went to gets its own time to come to rest.
+                deadline = clock.now + .milliseconds(patience.bound)
+            } else if let rest: Rest = await call("quiet", ["reset": first, "quiet": quiet]) {
+                first = false
+                if rest.watched != true, let longer = patience.newPage, longer > quiet {
+                    quiet = longer
+                    deadline = clock.now + .milliseconds(patience.bound)
+                }
+                if rest.waited >= quiet { return }
+            } else {
+                // The page could not be asked just now: it is on its way to another one, which gets its own time too.
+                deadline = clock.now + .milliseconds(patience.bound)
+            }
+            if clock.now - began > .seconds(25) {
+                stillLoading = true
+                return
+            }
+            if clock.now >= deadline {
+                stillChanging = true
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(80))
         }
     }
 
@@ -217,13 +248,28 @@ public final class BrowserPage {
         var end: Int
         var text: String
         var lines: [String]
+        /// The numbers of the last view's elements that are still on the page, whether or not this view lists them.
+        var alive: [Int]
         var unlisted: Int
         var elsewhere: Int
         var truncated: Bool
         var leftOut: Int
+        /// Whether this document had never been read before: a page that has just been loaded, or reloaded.
+        var fresh: Bool
         var stale: Bool
         var password: Bool
         var human: Bool
+    }
+
+    /// What the last view gave the agent: the address, the elements it listed and the text it showed. An action on the
+    /// same page answers with what changed since, instead of the whole page again. The page script keeps an element's
+    /// number while it is on the page, so the numbers here are the ones the agent was given, and still name them.
+    private struct Known {
+        /// The address without the part after "#".
+        var address: String
+        var start: Int
+        var text: String
+        var elements: [(number: Int, line: String)]
     }
 
     /// What the page's own scripts listen to clicks on, found in the page's world (`PageScript.handlers`), for `view`.
@@ -242,10 +288,12 @@ public final class BrowserPage {
         case keep
     }
 
-    /// Read the page and answer with it. `did` is what just happened, said first. After an action, text that is the
-    /// same as in the last view is not repeated; `whole` is for when the agent asked to read.
+    /// Read the page and answer with it. `did` is what just happened, said first. An action that stays on the same page
+    /// answers with what changed since the last view; `whole` is for when the agent asked to read the page, and for the
+    /// cases the whole page is the only honest answer.
     private func look(did: String?, summary: String, _ stretch: Stretch, whole: Bool = false) async -> BrowserReply {
-        var arguments: [String: Any] = ["limit": Self.textLimit, "last": lastView?.start ?? 0]
+        let before = whole ? nil : lastView
+        var arguments: [String: Any] = ["limit": Self.textLimit, "last": before?.start ?? 0]
         switch stretch {
         case .start: arguments["mode"] = "start"
         case .offset(let offset):
@@ -257,6 +305,7 @@ public final class BrowserPage {
             arguments["element"] = number
         case .keep: arguments["mode"] = "keep"
         }
+        if let before, !before.elements.isEmpty { arguments["known"] = before.elements.map(\.number) }
         var lines: [String] = []
         if let did { lines.append(did) }
         lines.append(contentsOf: notes)
@@ -275,17 +324,30 @@ public final class BrowserPage {
         lines.append("Page: \(view.title.isEmpty ? "(no title)" : view.title)")
         lines.append("Address: \(view.url.clipped(500))")
         if stillLoading { lines.append("The page is still loading; read it again in a moment for the rest.") }
+        if stillChanging { lines.append("The page was still changing when it was read: read again for the rest.") }
         if view.password {
             lines.append("This page has a password field. If it is a sign-in, ask the person to sign in themselves in the pi² browser window (Window › Browser), then read the page again.")
         }
         if view.human {
             lines.append("This page may be checking that a person is there (a CAPTCHA). If so, ask the person to complete it in the pi² browser window (Window › Browser), then read the page again.")
         }
+        let address = Self.bare(view.url)
+        let numbered = Self.numbered(view.lines)
+        // A document this page had not read before, such as a page reloaded at the same address, numbers its elements
+        // from the start again: nothing in the last view is a number here.
+        if let before, before.address == address, !view.fresh {
+            if let changed = Self.changed(since: before, to: view, numbered: numbered) {
+                lines.append(contentsOf: changed)
+                lastView = Known(address: address, start: view.start, text: view.text, elements: numbered)
+                return BrowserReply(ok: true, text: lines.joined(separator: "\n"), summary: summary)
+            }
+            lines.append("The page changed a lot: the whole view follows.")
+        }
         lines.append("")
         if view.lines.isEmpty {
             lines.append(view.elsewhere > 0 ? "Nothing to act on in this part of the page." : "Nothing on this page can be acted on.")
         } else {
-            lines.append("What can be acted on here (the numbers are for this view only):")
+            lines.append("What can be acted on here (an element keeps its number while it is on the page):")
             lines.append(contentsOf: view.lines)
             if view.unlisted > 0 { lines.append("(\(view.unlisted) more in this part are marked in the text below.)") }
         }
@@ -300,18 +362,104 @@ public final class BrowserPage {
             heading += ", characters \(view.start + 1) to \(view.end) of \(view.total)"
             if view.end < view.total { heading += " (read with offset \(view.end) for the next part)" }
         }
-        let same = !whole && did != nil && lastView.map { $0.address == view.url && $0.start == view.start && $0.text == view.text } == true
         if view.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lines.append("This page has no text to read.")
-        } else if same {
-            lines.append("\(heading): the same as in your last view of this part of the page.")
         } else {
             lines.append("\(heading):")
             lines.append(view.text)
         }
         if view.truncated { lines.append("(The page is very long; only its first part can be read.)") }
-        lastView = (view.url, view.start, view.text)
+        lastView = Known(address: address, start: view.start, text: view.text, elements: numbered)
         return BrowserReply(ok: true, text: lines.joined(separator: "\n"), summary: summary)
+    }
+
+    // MARK: - What changed since the last view
+
+    /// The address without the part after "#", which is the same page for an agent's purposes.
+    private static func bare(_ address: String) -> String {
+        guard var parts = URLComponents(string: address) else { return address }
+        parts.fragment = nil
+        return parts.string ?? address
+    }
+
+    /// The elements a view listed, each with the number the page script gave it.
+    private static func numbered(_ lines: [String]) -> [(number: Int, line: String)] {
+        lines.compactMap { line in
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]"),
+                  let number = Int(line[line.index(after: line.startIndex)..<close]) else { return nil }
+            return (number, line)
+        }
+    }
+
+    /// What an action on the same page changed, in a few lines: the elements and text that are new, gone and changed,
+    /// and how many numbered elements are unchanged. Nil when so much has changed that the whole view is shorter, or
+    /// when this view is of another part of the page than the last one.
+    private static func changed(since before: Known, to view: PageView, numbered: [(number: Int, line: String)]) -> [String]? {
+        guard before.start == view.start else { return nil }
+        let was = Dictionary(before.elements, uniquingKeysWith: { first, _ in first })
+        let isNow = Dictionary(numbered, uniquingKeysWith: { first, _ in first })
+        var same = 0
+        var new: [String] = []
+        var altered: [String] = []
+        for (number, line) in numbered {
+            switch was[number] {
+            case let old? where old == line: same += 1
+            case .some: altered.append(line)
+            case .none: new.append(line)
+            }
+        }
+        // An element the last view listed that is still on the page, in another part of it or past what one view lists,
+        // has not gone; one that is on the page no longer, or is not shown any more, has.
+        let alive = Set(view.alive)
+        let gone = before.elements.filter { isNow[$0.number] == nil && !alive.contains($0.number) }.map(\.line)
+        let (addedText, goneText) = addedAndGone(before.text, view.text)
+        // More than half of either new or gone: the whole view says it in fewer words, and is what the agent needs.
+        let elementChurn = new.count + gone.count
+        if elementChurn * 2 > max(before.elements.count, numbered.count) { return nil }
+        let textChurn = addedText.count + goneText.count
+        if textChurn * 2 > max(before.text.split(separator: "\n", omittingEmptySubsequences: false).count,
+                               view.text.split(separator: "\n", omittingEmptySubsequences: false).count) { return nil }
+        let count = same == 1 ? "1 numbered element" : "\(same) numbered elements"
+        var lines = ["Same page; \(count) unchanged (their numbers still hold)."]
+        // Text lines are indented, so that a line of the page is never mistaken for a numbered element.
+        if !new.isEmpty || !addedText.isEmpty {
+            lines.append("New:")
+            lines.append(contentsOf: new)
+            lines.append(contentsOf: addedText.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { "  \($0)" })
+        }
+        if !gone.isEmpty || !goneText.isEmpty {
+            lines.append("Gone:")
+            lines.append(contentsOf: gone)
+            lines.append(contentsOf: goneText.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { "  \($0)" })
+        }
+        if !altered.isEmpty {
+            lines.append("Changed:")
+            lines.append(contentsOf: altered)
+        }
+        if new.isEmpty, gone.isEmpty, altered.isEmpty, addedText.isEmpty, goneText.isEmpty {
+            lines.append("Nothing on the page changed.")
+        }
+        return lines
+    }
+
+    /// The lines of text that are new, and those that have gone, each in the order its page shows them. A line that is
+    /// only moved is neither: a dialog opening above the page's text does not make all of it new.
+    private static func addedAndGone(_ before: String, _ now: String) -> (added: [String], gone: [String]) {
+        let was = before.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let isNow = now.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var pool: [String: Int] = [:]
+        for line in was { pool[line, default: 0] += 1 }
+        var added: [String] = []
+        for line in isNow {
+            if let left = pool[line], left > 0 { pool[line] = left - 1 } else { added.append(line) }
+        }
+        var others: [String: Int] = [:]
+        for line in isNow { others[line, default: 0] += 1 }
+        var gone: [String] = []
+        for line in was {
+            if let left = others[line], left > 0 { others[line] = left - 1 } else { gone.append(line) }
+        }
+        return (added, gone)
     }
 
     // MARK: - Describing, for approval
@@ -422,7 +570,9 @@ public final class BrowserPage {
         notes = []
         refusedNavigation = nil
         loadError = nil
-        documentsBefore = documents
+        // Each answer says only what this action's own wait found.
+        stillLoading = false
+        stillChanging = false
         defer {
             busy = false
             lastUsed = Date()
@@ -459,7 +609,7 @@ public final class BrowserPage {
         guard let text = request.url, let url = URL(string: text) else { return .failure("open needs `url`, the address of the page.") }
         if case .refused(let why) = policy.check(url) { return .failure(why) }
         webView.load(URLRequest(url: url))
-        await settle(.newPage)
+        await settle()
         if let refusedNavigation { return .failure(refusedNavigation) }
         if let loadError { return .failure("The page could not be loaded: \(loadError)") }
         let summary = request.action == "search" ? "Searched for “\((request.query ?? "").clipped(60))”" : "Opened \(siteName)"
@@ -468,12 +618,7 @@ public final class BrowserPage {
 
     /// Whether the page is at another address than `before`, not counting the part after "#".
     private func moved(from before: URL?) -> Bool {
-        let bare: (URL?) -> String = { url in
-            guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "" }
-            parts.fragment = nil
-            return parts.string ?? url.absoluteString
-        }
-        return bare(webView.url) != bare(before)
+        Self.bare(webView.url?.absoluteString ?? "") != Self.bare(before?.absoluteString ?? "")
     }
 
     private func click(_ number: Int, _ said: Described) async -> BrowserReply {
@@ -539,7 +684,7 @@ public final class BrowserPage {
     private func back() async -> BrowserReply {
         guard webView.canGoBack else { return .failure("There is no earlier page to go back to.") }
         webView.goBack()
-        await settle(.newPage)
+        await settle()
         return await look(did: "Went back.", summary: "Went back to \(siteName)", .start, whole: true)
     }
 
@@ -636,7 +781,6 @@ public final class BrowserPage {
 
     fileprivate func loaded() {
         notice = nil
-        documents += 1
         awaitingText = false
     }
 

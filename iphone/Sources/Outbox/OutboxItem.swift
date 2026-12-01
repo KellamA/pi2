@@ -33,8 +33,9 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     /// The engine's request, and its parameters as JSON text, exactly as they will be sent.
     let method: String
     let params: String
-    /// A request that widens reach (a `"face"` one, 4.2), which the Mac takes for an hour, not a day.
-    let widens: Bool
+    /// A request that widens reach (a `"face"` one, 4.2), which the Mac takes for an hour, not a day. Set after it is
+    /// written only to say so, never back (`Outbox.widen`).
+    var widens: Bool
     let writtenAt: Date
     /// What the list shows: the message, or the answer in words.
     let summary: String

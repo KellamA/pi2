@@ -30,7 +30,7 @@ jq -n '{
 			settings: [{kind: {unsafeFlags: {_0: ["-Xlinker", "-rpath"]}}, tool: "linker"}], packageAccess: true},
 		{name: "pi2-remote-check", path: "Sources/pi2-remote-check", type: "executable", dependencies: [{byName: ["RemoteKit", null]}],
 			exclude: ["vectors"], resources: [], settings: [], packageAccess: true},
-		{name: "pi2-remote-fuzz", path: "Sources/pi2-remote-fuzz", type: "executable", dependencies: [{byName: ["RemoteKit", null]}],
+		{name: "pi2-remote-fuzz", path: "Sources/pi2-remote-fuzz", type: "executable", dependencies: [{byName: ["RemoteKit", null]}, {byName: ["pi2-remote", null]}],
 			exclude: [], resources: [], settings: [], packageAccess: true},
 		{name: "pi2-remote", path: "Sources/pi2-remote", type: "regular", dependencies: [{byName: ["RemoteKit", null]}], exclude: [], resources: [],
 			settings: [{condition: {config: "debug", platformNames: []}, kind: {define: {_0: "PI2_DEVELOPMENT"}}, tool: "swift"}], packageAccess: true},
@@ -106,8 +106,11 @@ expect_refused "RemoteKit with a plugin" "it uses a plugin" "$(target RemoteKit)
 expect_refused "RemoteKit depending on a target" "it depends on other than []" "$(target RemoteKit).dependencies = [{byName: [\"PiModels\", null]}]"
 expect_refused "RemoteKit depending on a product" "it depends on other than []" "$(target RemoteKit).dependencies = [{product: [\"Sparkle\", \"Sparkle\", null, null]}]"
 expect_refused "the check depending on more" "it depends on other than [\"RemoteKit\"]" "$(target pi2-remote-check).dependencies += [{byName: [\"PiModels\", null]}]"
-expect_refused "the fuzzer depending on RemoteKit on one platform only" "it depends on other than [\"RemoteKit\"]" "$(target pi2-remote-fuzz).dependencies = [{byName: [\"RemoteKit\", {platformNames: [\"linux\"]}]}]"
-expect_refused "the fuzzer as a target dependency of another kind" "it depends on other than [\"RemoteKit\"]" "$(target pi2-remote-fuzz).dependencies = [{target: [\"RemoteKit\", null]}]"
+expect_refused "the fuzzer depending on RemoteKit on one platform only" "it depends on other than [\"RemoteKit\",\"pi2-remote\"]" "$(target pi2-remote-fuzz).dependencies = [{byName: [\"RemoteKit\", {platformNames: [\"linux\"]}]}, {byName: [\"pi2-remote\", null]}]"
+expect_refused "the fuzzer as a target dependency of another kind" "it depends on other than [\"RemoteKit\",\"pi2-remote\"]" "$(target pi2-remote-fuzz).dependencies = [{target: [\"RemoteKit\", null]}, {byName: [\"pi2-remote\", null]}]"
+# The fuzzer runs pi² Remote's own parsers through its code (#1089): that, and nothing more of it.
+expect_refused "the fuzzer on RemoteKit alone, so pi² Remote's own parsers go unfuzzed" "it depends on other than [\"RemoteKit\",\"pi2-remote\"]" "$(target pi2-remote-fuzz).dependencies = [{byName: [\"RemoteKit\", null]}]"
+expect_refused "the fuzzer depending on pi² Remote's program too" "pi2-remote-fuzz: it depends on pi2-remote-helper, which no target may depend on" "$(target pi2-remote-fuzz).dependencies += [{byName: [\"pi2-remote-helper\", null]}]"
 expect_refused "RemoteKit made an executable" "it is not a regular target" "$(target RemoteKit).type = \"executable\""
 expect_refused "a field the check does not know" "fields this check does not know: linkerHints" "$(target RemoteKit).linkerHints = []"
 expect_refused "RemoteKit gone" "there are 0 targets of that name" "del(.targets[] | select(.name == \"RemoteKit\"))"
@@ -132,11 +135,13 @@ expect_refused "pi² Remote's program with a define" "pi2-remote-helper: it has 
 expect_refused "pi² Remote depending on more" "pi2-remote: it depends on other than" "$(target pi2-remote).dependencies += [{byName: [\"PiModels\", null]}]"
 expect_refused "pi² Remote's program built from another target" "pi2-remote-helper: it depends on other than" "$(target pi2-remote-helper).dependencies = [{byName: [\"PiModels\", null]}]"
 expect_refused "pi² Remote's check gone" "pi2-remote-helper-check: there are 0 targets of that name" "del(.targets[] | select(.name == \"pi2-remote-helper-check\"))"
-expect_refused "another target depending on pi² Remote's code" "pi2: it depends on pi2-remote, which only pi2-remote-helper and pi2-remote-helper-check may" "$(target pi2).dependencies += [{byName: [\"pi2-remote\", null]}]"
+expect_refused "another target depending on pi² Remote's code" "pi2: it depends on pi2-remote, which only pi2-remote-helper and pi2-remote-helper-check and pi2-remote-fuzz may" "$(target pi2).dependencies += [{byName: [\"pi2-remote\", null]}]"
 expect_refused "another target depending on pi² Remote's code as a target" "Other: it depends on pi2-remote" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"executable\", dependencies: [{target: [\"pi2-remote\", null]}], exclude: [], resources: [], settings: []}]"
 expect_refused "a target built from inside pi² Remote's folder" "which is pi2-remote's" ".targets += [{name: \"Relay\", path: \"Sources/pi2-remote/Relay\", type: \"regular\", dependencies: [], exclude: [], resources: [], settings: []}]"
 expect_refused "another target depending on pi² Remote's program, which carries its code" "Other: it depends on pi2-remote-helper, which no target may depend on" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"regular\", dependencies: [{byName: [\"pi2-remote-helper\", null]}], exclude: [], resources: [], settings: []}]"
 expect_refused "a test target depending on pi² Remote's check" "Tests: it depends on pi2-remote-helper-check, which no target may depend on" ".targets += [{name: \"Tests\", path: \"Tests/Tests\", type: \"test\", dependencies: [{target: [\"pi2-remote-helper-check\", null]}], exclude: [], resources: [], settings: []}]"
+expect_refused "the app depending on the fuzzer, which carries pi² Remote's code (#1089)" "pi2: it depends on pi2-remote-fuzz, which no target may depend on" "$(target pi2).dependencies += [{byName: [\"pi2-remote-fuzz\", null]}]"
+expect_refused "a library depending on the fuzzer as a target" "Other: it depends on pi2-remote-fuzz, which no target may depend on" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"regular\", dependencies: [{target: [\"pi2-remote-fuzz\", null]}], exclude: [], resources: [], settings: []}]"
 expect_refused "pi² Remote's check depending on its program" "pi2-remote-helper-check: it depends on" "$(target pi2-remote-helper-check).dependencies += [{byName: [\"pi2-remote-helper\", null]}]"
 expect_refused "a product for pi² Remote's code" "the product Remote names one of RemoteKit's checks, pi² Remote" ".products += [{name: \"Remote\", settings: [], targets: [\"pi2-remote\"], type: {library: [\"automatic\"]}}]"
 expect_refused "a product for pi² Remote's program" "the product helper names one of RemoteKit's checks, pi² Remote" ".products += [{name: \"helper\", settings: [], targets: [\"pi2-remote-helper\"], type: {executable: null}}]"
@@ -170,6 +175,12 @@ expect_refused "a target built from PeerKit's folder in other letters" "it is bu
 expect_refused "a target built from pi² Remote's folder with doubled slashes" "it is built from ./Sources//pi2-remote/, which is pi2-remote's" ".targets += [$shadow | .path = \"./Sources//pi2-remote/\"]"
 expect_refused "a target built from the folder that holds them all" "it is built from Sources, which holds RemoteKit's folder" ".targets += [$shadow | .path = \"Sources\"]"
 expect_refused "a target whose sources reach into pi2-peer's folder" "it is built from Sources/Shadow/../pi2-peer/main.swift, which is pi2-peer's" ".targets += [$shadow | .sources = [\"main.swift\", \"../pi2-peer/main.swift\"]]"
+# Nothing depends on pi2-peer or its check, and only they on PeerKit (#1123), as for pi² Remote's code.
+expect_refused "the app depending on pi2-peer" "pi2: it depends on pi2-peer, which no target may depend on" "$(target pi2).dependencies += [{byName: [\"pi2-peer\", null]}]"
+expect_refused "a test target depending on pi2-peer's check" "Tests: it depends on pi2-peer-check, which no target may depend on" ".targets += [{name: \"Tests\", path: \"Tests/Tests\", type: \"test\", dependencies: [{target: [\"pi2-peer-check\", null]}], exclude: [], resources: [], settings: []}]"
+expect_refused "another target depending on PeerKit" "Other: it depends on PeerKit, which only pi2-peer and pi2-peer-check may" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"regular\", dependencies: [{byName: [\"PeerKit\", null]}], exclude: [], resources: [], settings: []}]"
+expect_refused "the app depending on PeerKit as a target" "pi2: it depends on PeerKit, which only pi2-peer and pi2-peer-check may" "$(target pi2).dependencies += [{target: [\"PeerKit\", null]}]"
+
 # The package as a whole.
 expect_refused "another Swift tools version" "the Swift tools version is 5.10.0, not 6.0.0" ".toolsVersion._version = \"5.10.0\""
 expect_refused "no tools version" "the Swift tools version is unknown, not 6.0.0" "del(.toolsVersion)"
@@ -177,6 +188,55 @@ expect_refused "the package in Swift 5 mode" "the package sets its Swift languag
 expect_refused "the package in Swift 5 mode, the older field" "the package sets its Swift language modes" ".swiftLanguageVersions = [\"5\"]"
 
 expect_refused "a package from a folder on disk" "a package dependency that is not allowed: fileSystem" ".dependencies += [{fileSystem: [{identity: \"local\", path: \"/tmp/local\"}]}]"
+
+# Folders reached through a link (#1123): the security read's case first, another target whose path is a link to
+# pi2-peer's folder.
+tree_case() { # <description> <what it must say> <jq program>: the tampering, against a copy of the tree in $T/linked
+	local why=$1 says=$2 program=$3
+	jq "$program" "$T/good.json" >"$T/case.json" || { echo "FAIL $why: the case's jq does not run"; failed=$((failed + 1)); return; }
+	if run "$T/case.json" "$T/linked"; then
+		failed=$((failed + 1)); echo "FAIL $why: was taken"
+	elif ! grep -qF -- "$says" "$T/out"; then
+		failed=$((failed + 1)); echo "FAIL $why: refused, but not saying \"$says\":"; cat "$T/out"
+	else passed=$((passed + 1)); fi
+}
+fresh_tree() {
+	rm -rf "$T/linked"; cp -R "$T/tree" "$T/linked"
+	mkdir -p "$T/linked/app/Sources/pi2-peer" "$T/linked/app/Sources/PeerKit" "$T/linked/app/Sources/Other"
+	printf 'print("pi2-peer")\n' >"$T/linked/app/Sources/pi2-peer/main.swift"
+}
+fresh_tree
+ln -s pi2-peer "$T/linked/app/Sources/Link"
+tree_case "a target whose path is a link to pi2-peer's folder" "Shadow: it is built from Sources/Link, which leads through a link to pi2-peer's folder" ".targets += [$shadow | .path = \"Sources/Link\"]"
+ln -s ../PeerKit "$T/linked/app/Sources/Other/Kit"
+printf 'let x = 1\n' >"$T/linked/app/Sources/PeerKit/x.swift"
+tree_case "a target whose sources reach through a link into PeerKit's folder" "Shadow: it is built from Sources/Shadow/../Other/Kit/x.swift, which leads through a link to PeerKit's folder" ".targets += [$shadow | .sources = [\"main.swift\", \"../Other/Kit/x.swift\"]]"
+fresh_tree
+ln -s . "$T/linked/app/Sources/All"
+tree_case "a target whose path is a link to the folder that holds them all" "Shadow: it is built from Sources/All, which leads through a link to the folder that holds PeerKit's" ".targets += [$shadow | .path = \"Sources/All\"]"
+fresh_tree
+ln -s ../PI2-PEER "$T/linked/app/Sources/Other/peer"
+if [[ -e $T/linked/app/Sources/Other/peer ]]; then
+	# A disk that ignores letter case, as a Mac's does: the link leads to pi2-peer's folder.
+	tree_case "a link to pi2-peer's folder in other letters" "Shadow: it is built from Sources/Other/peer, which leads through a link to pi2-peer's folder" ".targets += [$shadow | .path = \"Sources/Other/peer\"]"
+fi
+fresh_tree
+mv "$T/linked/app/Sources/PeerKit" "$T/linked/app/Sources/Other/Kit"
+ln -s Other/Kit "$T/linked/app/Sources/PeerKit"
+tree_case "PeerKit's folder itself a link" "PeerKit: its folder, app/Sources/PeerKit, is reached through a link" "."
+# A link that leads elsewhere is not refused.
+fresh_tree
+ln -s Other "$T/linked/app/Sources/Elsewhere"
+jq ".targets += [$shadow | .path = \"Sources/Elsewhere\"]" "$T/good.json" >"$T/case.json"
+if run "$T/case.json" "$T/linked"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL a link to an unprotected folder was refused"; cat "$T/out"; fi
+
+# A version-specific manifest in app/ (#1123), which SwiftPM would read in place of Package.swift on that toolchain.
+for manifest in Package@swift-6.1.swift Package@swift-6.swift package@SWIFT-5.10.0.swift; do
+	fresh_tree
+	printf '// swift-tools-version: 6.1\n' >"$T/linked/app/$manifest"
+	tree_case "a version-specific manifest, $manifest" "app/$manifest is a version-specific manifest" "."
+done
+rm -rf "$T/linked"
 
 # @_spi(Vectors) outside RemoteKit and its checks.
 cp -R "$T/tree" "$T/spi"

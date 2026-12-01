@@ -62,6 +62,7 @@
 # How pi² Remote is packaged and signed (#675): an entitlement given it there would let any program load a library into
 # the process that holds the Mac's keys.
 /app/remote-helper.sh @KellamA
+/app/remote-helper-signing.mts @KellamA
 # What catches build.sh undoing that signing (#675's security read A): a release build's helper checked, and that check's
 # own test. Weakening them with build.sh in one pull request would let either change through unreviewed.
 /app/check-release-build.mts @KellamA
@@ -86,6 +87,9 @@
 # Info.plist holds the Keychain group a locked phone opens pushes with, and its URL schemes and background modes.
 /iphone/pi2.xcodeproj/ @KellamA
 /iphone/Info.plist @KellamA
+# A configuration file under iphone/ (#1123): none is there, and scripts/iphone-release refuses a project based on one,
+# but if one is ever added its later edits would change what the project signs with from outside its folder.
+/iphone/**/*.xcconfig @KellamA
 
 # What decides who the person is on the phone, or holds or moves its keys (#1090, from #712's security reads): where
 # every key is made and kept and Face ID gates it, what the phone checks of the scanned code and the Mac at pairing,
@@ -109,6 +113,18 @@
 /iphone/Tests/NotificationsTests.swift @KellamA
 /iphone/Tests/TestMac.swift @KellamA
 /iphone/Tests/RemoteStandIns.swift @KellamA
+# The same through a relay (#1123): pairing and pushes over the relay's suites, and the two stand-in relays they and
+# ConnectionTests use, one that lies and one that passes everything on.
+/iphone/Tests/RelayPairingTests.swift @KellamA
+/iphone/Tests/RelayNotificationsTests.swift @KellamA
+/iphone/Tests/LyingRelay.swift @KellamA
+/iphone/Tests/PassingRelay.swift @KellamA
+# What Siri and Shortcuts may do (#1123): every intent asks for an unlocked phone and runs only in a session Face ID
+# opened, which is all that stops someone holding a locked phone from writing to the Mac through it; with its test.
+/iphone/Sources/Intents/ @KellamA
+/iphone/Tests/IntentsTests.swift @KellamA
+# The store's seal on disk (#1123): the cache and the Outbox, sealed with the cache key that only a Face ID session reads.
+/iphone/Sources/Store/StoreSeal.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
 # and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.
@@ -136,6 +152,12 @@
 # is no owner's path; and its test, which holds main.ts to calling it.
 /engine/src/mayanswer.ts @KellamA
 /engine/test/mayanswer.ts @KellamA
+# What a connection and a device session are, and how every answer and refusal is written to one (#1117): mayAnswer
+# reads a client's `device` first, and the device sessions' lines go through the same writer.
+/engine/src/clients.ts @KellamA
+# The test that holds scripts/test-files.ts, no owner's path, to running every engine test this file names: a test taken
+# off its list would leave CI in the same pull request that weakened what it checks (#1117). CI runs it by name too.
+/engine/test/protectedtests.ts @KellamA
 # What a phone may see of the Mac's folders and files (#698): which folders it is offered for a new project, and the
 # checks before a file is shown on it, with the test that holds each refusal.
 /engine/src/folders.ts @KellamA

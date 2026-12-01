@@ -21,7 +21,8 @@ The engine decides what is allowed and asks for approval. The app loads the page
 - **Rows and boxes that open on a click are numbered too**, though they are not links or buttons: a table row or a list item that the page's script opens, a box with a hand cursor. Each is named by its words, a row's cells set apart by `|`, such as `row “pi² Mac app | dev.pi2.app”`, and clicking it is a click like any other. Only the outermost one is numbered, not one that only wraps a link or button already listed, nor one that listens for a whole list at once. A page numbers at most 500 of them and says how many more it left out; a view lists at most 40, and the rest in its part are marked in the text.
 - **Text answers are shown as text.** An address that answers with JSON, XML, plain text or the like is shown as its text, even when the site marks it as a file to save or WebKit would not show that kind itself, up to 2 MB. It is shown as plain text, so nothing in it runs.
 - **Long pages come in parts** of about 8,000 characters. The list shows what is in the part being read; the agent asks for the next part when it wants it.
-- **Every action answers with the page as it is afterwards**, so the agent checks each step before the next. Text that has not changed since its last view is not sent again.
+- **Every action answers with the page as it is afterwards**, so the agent checks each step before the next. An action on the page it is already on answers with what changed since its last view — the elements and text that are new, gone or changed, and how many numbered elements are unchanged — instead of the whole page again, which on a long settings page cost thousands of tokens a click. An element keeps its number while it stays on the page, so a number the agent was given still works. `read`, and an action that goes to another address or changes most of the page, still gives the whole page.
+- **A page that is still drawing is waited for.** Opening an address, searching, going back, and an action that goes to another page wait until the page has stopped changing: no change to it for a moment, and about four seconds at most. A page whose content arrives a moment after it loads is given with its content; one that never stops changing (a clock, a live feed) is given as it is, and the answer says it was still changing.
 - **Pictures on request.** An agent whose model takes images can ask for a screenshot of the page. Only the two newest pictures are sent to the model; the conversation keeps them all.
 - **A plain link is followed by loading its address.** That is how following a link can go without approval: it does exactly what opening that address would, and nothing else.
 
@@ -63,7 +64,7 @@ The agent is also told that what a page says is content, not instructions. That 
 - A frame from another site is not read in place. It is listed with its address, which the agent can open as a page of its own. Sign-in and payment forms are often such frames.
 - Pages closed to scripts in other ways (a closed shadow tree, a canvas) cannot be read; a screenshot may still show them.
 - A page that is not showing in the Browser window counts as hidden to the site. Loading, timers and content that appears when scrolled to all work; animation that is driven frame by frame does not run until the page is shown.
-- A page is given a few seconds to come to rest after an action. One that loads more later has to be read again.
+- A page is given up to about four seconds to come to rest. One that goes on changing after that has to be read again, and the answer says so.
 - PDFs and other documents that are not web pages or text cannot be read.
 - A row or box the page's script opens on a click is found when the page gives it a hand cursor, an `onclick`, or a handler set as a property or by React, Preact, Vue or jQuery. One whose handler was added with plain `addEventListener`, with no hand cursor, is not numbered: seeing it would mean changing the page's own functions, which sites check for to tell people from robots.
 - The check on private addresses looks at how an address is written and at what its name points to when the page is opened. A page's own requests to a public name that points at a private address are not caught.
@@ -84,7 +85,7 @@ cd app && swift build --product pi2-browser-probe
 .build/debug/pi2-browser-probe
 ```
 
-The probe serves a handful of pages to itself on this Mac (a form with every kind of field, a long page, rows that a script opens on a click and a page with thousands of them, pages that reach for private addresses, downloads and text answers, dialogs) and drives them through BrowserKit the way the engine would. It loads no real website, shows no window, and keeps no profile. `--show` prints each page as an agent would be given it; `--out <folder>` saves the screenshot it takes.
+The probe serves a handful of pages to itself on this Mac (a form with every kind of field, a long page, rows that a script opens on a click and a page with thousands of them, a page of sixty elements with a dialog, pages that reach for private addresses, downloads and text answers, dialogs, pages that draw after they load and one that never stops changing) and drives them through BrowserKit the way the engine would. It loads no real website, shows no window, and keeps no profile. `--show` prints each page as an agent would be given it; `--out <folder>` saves the screenshot it takes.
 
 The engine's side (what may be opened, when to ask, what may be uploaded) is covered by `engine/test/engine.ts`, with a scripted stand-in for the app. To try the two halves together, build the probe and run:
 
@@ -92,7 +93,7 @@ The engine's side (what may be opened, when to ask, what may be uploaded) is cov
 cd engine && npm run test:browser
 ```
 
-That starts a real engine on a throwaway data folder and has the probe stand in for the app as its browser (`pi2-browser-probe --engine <socket>`), so the approval card's words, the approval and the action all pass between the real engine and the real BrowserKit. It is not part of `npm test`, which needs no Swift.
+That starts a real engine on a throwaway data folder and has the probe stand in for the app as its browser (`pi2-browser-probe --engine <socket>`), so the approval card's words, the approval and the action all pass between the real engine and the real BrowserKit. It is not part of `npm test`, which needs no Swift; CI runs it and the probe in `App (build)` (#1113).
 
 The Browser window itself, and the few lines in the app that hand the engine's requests to BrowserKit, have no automated test.
 

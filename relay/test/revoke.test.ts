@@ -5,7 +5,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { base64url, concat, fromBase64url } from "../src/bytes.ts";
 import type { Pairing } from "../src/pairing.ts";
-import { proofText } from "../src/protocol.ts";
+import { proofText, readMessage } from "../src/protocol.ts";
 import {
 	addPhone,
 	connect,
@@ -256,6 +256,46 @@ describe("leave", () => {
 		second.client.close();
 		const third = await macHello(mac);
 		expect(third.ready).toMatchObject({ left: [] });
+	});
+
+	it("keeps and sends no notice of a leave whose device was removed, or whose pairing was deleted, while its signature was checked (#1085)", async () => {
+		type Inside = {
+			fromDevice(ws: WebSocket, attachment: unknown, message: unknown, now: number): Promise<void>;
+			removeDevice(device: string, why: string): Promise<void>;
+			deletePairing(): Promise<void>;
+		};
+		for (const meanwhile of ["removeDevice", "deletePairing"] as const) {
+			const mac = await register();
+			const phone = await addPhone(mac);
+			await phoneHello(mac.pairing, phone);
+			expect(await mac.client.json()).toEqual({ online: { device: phone.device } });
+			const ready = (state: DurableObjectState) =>
+				state.getWebSockets().find((socket) => (socket.deserializeAttachment() as { kind?: string } | null)?.kind === "device")!;
+			const challenge = await runInDurableObject(pairingObject(mac.pairing), (_: Pairing, state) => (ready(state).deserializeAttachment() as { challenge: string }).challenge);
+			const message = readMessage(JSON.stringify(await leaveMessage(mac.pairing, phone, challenge)));
+			// The leave is taken in hand, and the device removed (or the pairing deleted) while its signature is checked,
+			// which waits on the runtime.
+			const outcome = await runInDurableObject(pairingObject(mac.pairing), async (instance: Pairing, state) => {
+				const inside = instance as unknown as Inside;
+				const ws = ready(state);
+				const leaving = inside.fromDevice(ws, ws.deserializeAttachment(), message, Date.now());
+				if (meanwhile === "removeDevice") await inside.removeDevice(phone.device, "removed");
+				else await inside.deletePairing();
+				return leaving.then(
+					() => "done",
+					(error: unknown) => `threw: ${error}`,
+				);
+			});
+			expect(outcome, meanwhile).toBe("done");
+			if (meanwhile === "removeDevice") {
+				// The Mac removed the device itself: it is told nothing of a leave, and nothing is kept for it.
+				expect(await mac.client.settle(), meanwhile).toEqual([]);
+				expect((await stored(mac.pairing)).get("meta"), meanwhile).toMatchObject({ left: [] });
+			} else {
+				await mac.client.refused("deleted");
+				expect([...(await stored(mac.pairing)).keys()], meanwhile).toEqual([]);
+			}
+		}
 	});
 
 	it("keeps a notice it sent into a Mac socket that looked open, for the Mac's next connection (#1085)", async () => {

@@ -71,6 +71,12 @@ final class RemoteConnection {
     /// session on a new one, made with fresh keys, as after any drop (5.8). A channel is never rekeyed. A test gives it
     /// less.
     @ObservationIgnored var channelLife: Duration = .seconds(24 * 60 * 60)
+    #if DEBUG
+    /// A check's hook, called the moment a move is made (5.8): the Mac has resumed the session on the new channel and
+    /// the relay channel is dropped, and `carry` has not yet gone on with the new one. Nil outside the phone's tests,
+    /// and not in a release build at all.
+    @ObservationIgnored var whenMoved: (@MainActor () -> Void)?
+    #endif
 
     /// A connection for the pairing kept in `store` with the keys kept in `keyStore`, or nil when none is paired (or
     /// what is kept does not read, which counts as none: nothing half kept is used).
@@ -121,6 +127,12 @@ final class RemoteConnection {
             channel.close()
         }
         channel = nil
+        // A move landing (5.8): the Mac has resumed the session on the channel it moved to, and the relay channel is
+        // dropped already, so the session is ended there; `run`, cancelled, carries that channel no further.
+        if let move {
+            try? move.to.send(.sessionEnd)
+            move.to.close()
+        }
         session = nil
         current?.end("The session ended.")
         relay?.stop()
@@ -286,7 +298,14 @@ final class RemoteConnection {
                     // Carried until it drops, or until the session moves to another path (5.8): then the channel it
                     // moved to, with the lines of it the phone had already.
                     var carried = (channel: channel, skip: 0)
-                    while let next = await carry(carried.channel, attached: attached, skip: carried.skip) { carried = next }
+                    while let next = await carry(carried.channel, attached: attached, skip: carried.skip) {
+                        // Stopped as the session moved: no round on the channel it moved to, which `stop` ended.
+                        guard !Task.isCancelled else {
+                            next.channel.drop()
+                            return
+                        }
+                        carried = next
+                    }
                     continue
                 case .refused(.resume?) where !resumeRefused:
                     // The session is gone: attach afresh at once, once (remotekit.md).
@@ -486,7 +505,18 @@ final class RemoteConnection {
             }
             guard !Task.isCancelled, self.channel === from else {
                 // The channel it was for ended while the address was tried: the session goes on from the next attempt.
-                if case let .moved(channel, _, _) = outcome { channel.drop() }
+                // Unless the person ended it (`stop`) or the phone let it go, as the round waited for the Mac's answer to
+                // an attach it had sent (#1139): the Mac has resumed it on this channel, and would keep it for its resume
+                // window if the channel were only dropped. It is ended there, as `stop` ends it on any channel.
+                if case let .moved(channel, _, _) = outcome {
+                    if self.session != session {
+                        log.notice("a move landed after the session ended here; it is ended at the Mac too")
+                        try? channel.send(.sessionEnd)
+                        channel.close()
+                    } else {
+                        channel.drop()
+                    }
+                }
                 return
             }
             switch outcome {
@@ -501,6 +531,9 @@ final class RemoteConnection {
                 log.notice("the session moves off the relay, to \(channel.path == .home ? "the home path" : "an address"), \(skip) line(s) sent twice")
                 move = (from: from, to: channel, skip: skip)
                 from.drop()
+                #if DEBUG
+                whenMoved?()
+                #endif
                 return
             case let .refused(reason):
                 // The Mac's word for the device, not for this channel: the session over the relay goes on, and an attach

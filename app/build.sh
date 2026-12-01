@@ -18,6 +18,8 @@
 #
 # Optional, for a release build you want to give to someone else (docs/releasing.md has the whole procedure):
 #   SIGN_IDENTITY="Developer ID Application: …"   sign with that identity and the hardened runtime
+#   REMOTE_PROFILE=path                           with SIGN_IDENTITY, required for a release build: pi² Remote's
+#                                                 Developer ID provisioning profile (remote-helper.sh, #1105)
 #   NOTARY_PROFILE="profile-name"                 then notarize with that `notarytool` keychain profile and staple,
 #   or NOTARY_KEY=path NOTARY_KEY_ID=… NOTARY_ISSUER=…   with an App Store Connect API key instead (what CI uses)
 #   SPARKLE_PUBLIC_KEY="…"                        the updates key; without it the build does not update itself
@@ -38,6 +40,28 @@ case "$MODE" in
   release) CONFIG=release; SWIFT_FLAGS=() ;;
   *) echo "Unknown kind of build: $MODE. Use no argument (a development build), optimised or release." >&2; exit 1 ;;
 esac
+
+# pi² Remote's provisioning profile goes with a signed release build and nothing else, and a signed release build never
+# goes without it: its helper could not open its Keychain (remote-helper.sh). Refused before anything is built.
+if [[ "$MODE" == release && -n "${SIGN_IDENTITY:-}" && -z "${REMOTE_PROFILE:-}" ]]; then
+  echo "A signed release build needs pi² Remote's Developer ID provisioning profile: set REMOTE_PROFILE to its file (docs/releasing.md)." >&2
+  exit 1
+fi
+if [[ -n "${REMOTE_PROFILE:-}" && ( "$MODE" != release || -z "${SIGN_IDENTITY:-}" ) ]]; then
+  echo "REMOTE_PROFILE is for a release build signed with SIGN_IDENTITY; this build would not use it." >&2
+  exit 1
+fi
+if [[ -n "${REMOTE_PROFILE:-}" && ! -f "$REMOTE_PROFILE" ]]; then
+  echo "REMOTE_PROFILE names $REMOTE_PROFILE, which is not a file." >&2
+  exit 1
+fi
+# A signed development build's pi² Remote is signed ad hoc, as a development helper runs only so, and the notary service
+# refuses an app with code inside that no Developer ID signed: notarizing one would fail only after the build and the
+# upload (#1127).
+if [[ "$MODE" != release && -n "${SIGN_IDENTITY:-}" && ( -n "${NOTARY_PROFILE:-}" || -n "${NOTARY_KEY:-}" ) ]]; then
+  echo "Only a release build can be notarized: a development build's pi² Remote is signed ad hoc, which the notary service refuses. Use ./build.sh release, or leave out NOTARY_PROFILE and NOTARY_KEY." >&2
+  exit 1
+fi
 
 if [[ "$MODE" == release ]]; then
   APP="build/pi².app"
@@ -217,7 +241,18 @@ ENT
   sign() { codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$@"; }
   [[ -f "$APP/Contents/Resources/node" ]] && sign --entitlements build/node.entitlements "$APP/Contents/Resources/node"
   sign "$APP/Contents/MacOS/pi2-peer"
-  ./remote-helper.sh sign "$APP" "$SIGN_IDENTITY"
+  if [[ "$MODE" == release ]]; then
+    # The team the identity signs with, read from the signature it has just made, for the engine inside: it checks a
+    # phone's App Attest against it (engine/src/devices.ts), and takes no pairing claim without it. In the bundle, so
+    # sealed by the app's signature, and never in the environment, which any program could set.
+    TEAM="$(codesign -d --verbose=2 "$APP/Contents/MacOS/pi2-peer" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    [[ "$TEAM" =~ '^[A-Z0-9]{10}$' ]] || { echo "SIGN_IDENTITY signs with no team; a release build needs a Developer ID's." >&2; exit 1; }
+    print -r -- "$TEAM" > "$ENGINE/TEAM"
+    ./remote-helper.sh sign "$APP" "$SIGN_IDENTITY" "$REMOTE_PROFILE"
+  else
+    # A development build's pi² Remote runs only signed ad hoc (BuildKind), with no Keychain and no profile.
+    ./remote-helper.sh sign "$APP"
+  fi
   # Sparkle from the inside out, as its documentation sets out, so all of it carries the same team as the app.
   sign "$SPARKLE/XPCServices/Installer.xpc"
   sign --preserve-metadata=entitlements "$SPARKLE/XPCServices/Downloader.xpc"

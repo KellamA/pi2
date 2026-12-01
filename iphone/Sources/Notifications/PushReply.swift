@@ -52,4 +52,11 @@ enum PushReply {
         return !NeedHiddenCall.isPartlyHidden(
             mark: (inbox?.isPartlyHidden ?? false) || need.isPartlyHidden, arguments: inbox?.arguments ?? need.arguments)
     }
+
+    /// Whether the card shows a request for more reach whole, so that **Allow…** may act on it: nothing of it was hidden
+    /// from the phone, as `NeedCard.reachAnswers` reads it (#1139). The notification offered the button only when the
+    /// Mac did not mark it so; this is the card's word, as for Allow once.
+    static func showsWholeRequest(_ need: NeedItem) -> Bool {
+        need.kind == "reach" && !NeedHiddenCall.isPartlyHidden(reach: need)
+    }
 }

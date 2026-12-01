@@ -5,7 +5,8 @@ import Foundation
 // A phone's leave, as the Mac can believe it (iphone.md 3.6; remotekit.md, "The leave notice"; #813). The relay is not
 // trusted, so its word that a device left is a hint. What the Mac believes is the phone's own notice, signed with its
 // device key over a text the relay cannot check and cannot make: the leave text for the Mac. The phone sends it in
-// `leave` beside the relay's own signature; the relay passes it on in `left`, now or at the Mac's next `ready`.
+// `leave` beside the relay's own signature; the relay passes it on in `left`, now and in each of the Mac's `ready`s until
+// the Mac removes the device (#1085).
 //
 // The leave text is the JSON text `{"v":2,"kind":"leave","pairing":…,"device":…,"mac":…,"at":…}`, written compactly as
 // every signed text of RemoteKit's, with `mac` the Mac's identity key (SPKI DER, base64url) and `at` the phone's time in
@@ -15,7 +16,7 @@ import Foundation
 //   only if no record holds it (3.3 step 5), so a leave from an earlier pairing verifies against no key the Mac holds;
 // - to the Mac: its identity key, which the relay never sees, so a notice cannot be moved to another Mac;
 // - to a time: `at`, taken at any time up to 10 minutes after the Mac's clock (a phone's clock that is fast). There is
-//   no oldest (#929): the relay keeps a `left` for a Mac that is away until its next `ready`, and a pairing lives while
+//   no oldest (#929): the relay keeps a `left` until the Mac removes the device, up to 60 days, and a pairing lives while
 //   any of its ends, a phone too, connects within 60 days, so nothing bounds how old a genuine leave is when the Mac
 //   hears it; and its age adds no safety, since the device key signs a notice only as the phone unpairs and deletes the
 //   key, and the engine takes a device key only once (3.3 step 5). A bound behind would only leave a phone that did

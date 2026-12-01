@@ -5,7 +5,9 @@
 // libuv makes for a `pipe` in `spawn`'s stdio, as `pi2-peer` is given a connection. It starts one at a time, while the
 // preview and remote access are on and a device is paired or a pairing is open, again if it dies (waiting twice as
 // long after each failure, up to a minute, and a second again only after a run that lasted, `restartWait`), and stops
-// it when they go off or the engine stops. It gives it nothing
+// it when they go off or the engine stops. With no phone paired and no pairing open, it runs only quiet, for what it
+// owes the relay, on a bounded schedule (`helperWant` in devices.ts, #1116): told in `start` (`listen: false`) to open
+// no listener; started again listening, the quiet one stopped first, once a pairing opens. It gives it nothing
 // through arguments or the environment: the relay, the switches and the paired devices' keys come over the connection.
 // The engine takes `remote.*` requests, and device sessions, only on that connection; on its listening socket a
 // `remote.*` request is refused whoever sends it (main.ts), whatever PeerKit says of the process.
@@ -17,7 +19,9 @@
 // - a device's lines in a session: `{"session","message"}`, the message being one of the engine's own requests, as
 //   the app sends them, and from the engine its answers and events, as the app is sent them (5.6);
 // - the `remote` event, `{"event":"remote","kind",…}`, to pi² Remote alone: `start` (the relay, the switches, the
-//   pairing, the paired devices' keys and the lowest build to attach, sent first), `settings`, `register`,
+//   pairing, the paired devices' keys, the revocations owed to the relay (`unremoved`), whether to listen on the home
+//   path (`listen`, #1116) and the lowest build to attach, sent first), `settings`, `register`, `owed` (the owed
+//   revocations named again once one cleared, #1116),
 //   `openJoin` (the pairing's secret and the relay's token hash) and `closeJoin`, `paired` and `pairRefused` (the
 //   answer to a claim), `revoke`, `presenceKey` (a device's new Face ID key, accepted on the Mac, #786), and
 //   `sessionClosed`; and `push` (#689, P20), what pushes.ts chose to push to a device, which pi² Remote seals (but a
@@ -46,7 +50,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
-import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, HIDDEN_FROM_THE_PHONE, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
+import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
@@ -65,11 +69,14 @@ import {
 	devicesState,
 	fromBase64url,
 	helperReported,
-	helperWanted,
+	helperWant,
+	owedClock,
+	OWED_LONGEST_WAIT_MS,
 	logDevice,
 	macNameNow,
 	MINIMUM_PHONE_BUILD,
 	maskValue,
+	hidesSomething,
 	shownName,
 	notify,
 	offerPresenceKey,
@@ -92,6 +99,7 @@ import {
 	DEVICE_FAULT_AFTER,
 } from "./devices.ts";
 import type { SwitchName } from "./projects.ts";
+import { type NeedItem, needItems } from "./needs.ts";
 import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
@@ -132,11 +140,15 @@ type Helper = {
 	overCap?: boolean;
 	/** The device of the last `paired` this helper was sent, and when: the one it may take back (`remote.pairUnkept`). */
 	paired?: { device: string; at: number };
+	/** Whether its `start` let it listen ("listen"), or kept it quiet (#1116): a helper is never told otherwise later. */
+	listens: boolean;
 };
 let helper: Helper | null = null;
 let stopping = false;
 let restartDelay = 1_000;
 let restartTimer: ReturnType<typeof setTimeout> | undefined;
+/** When the bounded schedule of owed revocations' tries next changes whether pi² Remote is wanted (#1116). */
+let owedTimer: ReturnType<typeof setTimeout> | undefined;
 /** When pi² Remote stopped by itself, this last hour: the Devices page says so after three (4.4). */
 let stops: number[] = [];
 const waiters = new Set<{ resolve: (hello: { addresses: string[] }) => void }>();
@@ -166,7 +178,10 @@ function bound(session: Session): void {
 }
 
 export function wireRemote(parts: RemoteParts): void {
-	({ log, bundle, handlers, greet, drop, approvalSwitch, approvalHidden } = parts);
+	({ log, bundle, handlers, greet, drop, approvalSwitch } = parts);
+	// The card a device's allowing answer is judged by (#1116): an approval, as the engine's own record has it, or a
+	// request for more reach, as a device is sent it under Needs you. Either hidden in part, no device may allow it.
+	approvalHidden = (id) => parts.approvalHidden(id) || reachHidden(id);
 	Object.assign(remoteHooks, {
 		changed: reconsider,
 		toHelper,
@@ -192,11 +207,22 @@ export function wireRemote(parts: RemoteParts): void {
 	reconsider();
 }
 
+/**
+ * Whether a device's copy of the request for more reach waiting under `id` hides part of it (#1116): masked, too deep,
+ * or holding a character that makes it read otherwise than it is (`hidesSomething`), judged from the item as Needs you
+ * sends it, its fields an agent's proposal fills (`change.summary`, `change.fields`, `why`) among them.
+ */
+export function reachHidden(id: string, items: () => readonly NeedItem[] = needItems): boolean {
+	const item = items().find((one) => one.id === id);
+	return item !== undefined && item.kind === "reach" && hidesSomething(item);
+}
+
 /** Stops pi² Remote with the engine. */
 export function stopRemote(): void {
 	stopping = true;
 	clearTimeout(restartTimer);
 	clearTimeout(stopTimer);
+	clearTimeout(owedTimer);
 	if (helper !== null) {
 		helper.stopping = true;
 		helper.child.kill("SIGTERM");
@@ -239,23 +265,38 @@ export const MAX_HELPER_LINE = MAX_PHONE_LINE + 64 * 1024;
 export const MAX_LINE_TO_HELPER = 64 * 1024 * 1024;
 
 /**
- * Starts or stops pi² Remote as `helperWanted` says. It is stopped a moment after it is no longer wanted, not at once:
- * what the engine has still to tell it (the answer to the claim that closed a window, `closeJoin`) goes first, and a
- * pairing started again at once finds it running. Its connection is ended first, which it exits on; then a signal.
+ * Starts or stops pi² Remote as `helperWant` says. It is stopped a moment after it is no longer wanted, not at once:
+ * what the engine has still to tell it (the answer to the claim that closed a window, `closeJoin`, a revoked phone's
+ * signed line) goes first, and a pairing started again at once finds it running. Its connection is ended first, which
+ * it exits on; then a signal. One running in the other mode (#1116) is stopped the same way and started again in this
+ * one once it is gone (`gone`): at once from quiet to listening, which a pairing waits on (`ready`); a moment later
+ * from listening to quiet, the last phone revoked or the pairing closed.
  */
 function reconsider(): void {
 	if (stopping) return;
-	if (!helperWanted()) {
+	const { mode, recheckAt } = helperWant();
+	// The schedule of owed revocations' tries changes by the clock alone: looked at again then.
+	clearTimeout(owedTimer);
+	owedTimer = undefined;
+	if (recheckAt !== null) {
+		owedTimer = setTimeout(reconsider, owedTimerDelay(recheckAt));
+		owedTimer.unref();
+	}
+	if (mode === null) {
 		clearTimeout(restartTimer);
 		restartTimer = undefined;
-		if (helper !== null && stopTimer === undefined) {
+	}
+	if (helper !== null && (mode === null || helper.listens !== (mode === "listen"))) {
+		if (mode === "listen") {
+			clearTimeout(stopTimer);
+			stopTimer = undefined;
+			stopHelper(helper);
+		} else if (stopTimer === undefined) {
 			stopTimer = setTimeout(() => {
 				stopTimer = undefined;
-				if (helperWanted() || helper === null) return;
-				const current = helper;
-				current.stopping = true;
-				current.wire.end();
-				setTimeout(() => current.child.kill("SIGTERM"), 5_000).unref();
+				const now = helperWant().mode;
+				if (helper === null || (now !== null && helper.listens === (now === "listen"))) return;
+				stopHelper(helper);
 			}, 2_000);
 			stopTimer.unref();
 		}
@@ -263,10 +304,31 @@ function reconsider(): void {
 	}
 	clearTimeout(stopTimer);
 	stopTimer = undefined;
-	if (helper === null && restartTimer === undefined) startHelper();
+	if (mode !== null && helper === null && restartTimer === undefined) startHelper(mode === "listen");
 }
 
-function startHelper(): void {
+/** The fewest ms the schedule of owed revocations' tries is looked at again after (#1116's read): never a busy loop. */
+export const OWED_TIMER_FLOOR_MS = 1_000;
+
+/**
+ * The delay the schedule's timer is set with, to look again at `recheckAt` (on `owedClock`, monotonic): at least
+ * OWED_TIMER_FLOOR_MS, and at most a day (OWED_LONGEST_WAIT_MS, the schedule's longest wait), well under the 2^31 − 1 ms
+ * past which Node fires a timer after 1 ms. A timer that fires early only looks again.
+ */
+export function owedTimerDelay(recheckAt: number, now = owedClock.now()): number {
+	const delay = Math.ceil(recheckAt - now) + 50;
+	return Math.min(OWED_LONGEST_WAIT_MS, Math.max(OWED_TIMER_FLOOR_MS, Number.isFinite(delay) ? delay : OWED_TIMER_FLOOR_MS));
+}
+
+/** Ends pi² Remote's connection, which it exits on, and signals it five seconds later; `gone` follows. */
+function stopHelper(current: Helper): void {
+	if (current.stopping) return;
+	current.stopping = true;
+	current.wire.end();
+	setTimeout(() => current.child.kill("SIGTERM"), 5_000).unref();
+}
+
+function startHelper(listens: boolean): void {
 	const program = helperProgram();
 	if (program === null) {
 		if (!saidMissing) log("remote: this build of pi² has no pi² Remote to start");
@@ -276,7 +338,7 @@ function startHelper(): void {
 	// One end of a socket pair as descriptor 3, and nothing else: no arguments, no environment (5.5).
 	const child = spawn(program.command, program.args, { stdio: ["ignore", "ignore", "ignore", "pipe"], env: {} });
 	const wire = child.stdio[3] as Socket;
-	const current: Helper = { child, wire, hello: null, stopping: false, relay: null };
+	const current: Helper = { child, wire, hello: null, stopping: false, relay: null, listens };
 	helper = current;
 	log("remote: started pi² Remote, process", child.pid);
 	const unfinished: string[] = [];
@@ -324,6 +386,8 @@ function startHelper(): void {
 		devices: activeDevices().map(({ id, deviceKey, channelKey, recordKey, presenceKey }) => ({ id, deviceKey, channelKey, recordKey, presenceKey })),
 		// Revoked devices the relay may still list (3.6 step 3, #1088): pi² Remote removes each there at its next `ready`.
 		unremoved: owedAtRelay(),
+		// With no phone paired and no pairing open, no listener at all (#1116).
+		listen: listens,
 		minimumBuild: MINIMUM_PHONE_BUILD,
 	});
 }
@@ -366,10 +430,13 @@ export function restartWait(delay: number, run: { helloAt?: number; overCap?: bo
 	return { wait, next: Math.min(wait * 2, 60_000) };
 }
 
-/** Waits for a pi² Remote that said hello, starting one. */
+/**
+ * Waits for a pi² Remote that said hello, starting one: never one being stopped, such as a quiet one a pairing replaces
+ * with one that listens (#1116), whose addresses the pairing's code must name.
+ */
 function ready(): Promise<{ addresses: string[] }> {
 	reconsider();
-	if (helper?.hello != null) return Promise.resolve(helper.hello);
+	if (helper?.hello != null && !helper.stopping) return Promise.resolve(helper.hello);
 	if (helperProgram() === null) return Promise.reject(new Error("This build of pi² has no pi² Remote."));
 	return new Promise((resolve, reject) => {
 		const waiter = {
@@ -467,7 +534,9 @@ async function helperRequest(current: Helper, request: { id?: unknown; method?: 
 		return;
 	}
 	try {
-		respond({ result: await helperRequests[method]!(current, params as Params) });
+		// Called unbound, as takeRequest calls one (#1131): its `this` is not the table of pi² Remote's requests.
+		const handler = helperRequests[method]!;
+		respond({ result: await handler(current, params as Params) });
 	} catch (error) {
 		respond(refusal(error));
 	}
@@ -492,7 +561,8 @@ export const helperRequests: Record<string, (current: Helper, params: Params) =>
 		current.hello = { addresses };
 		// Not the restart's wait: that goes back to a second only after a run that lasted (`restartWait`).
 		current.helloAt ??= Date.now();
-		for (const waiter of [...waiters]) {
+		// One being stopped answers no waiter: the one started after it does (`ready`).
+		if (!current.stopping) for (const waiter of [...waiters]) {
 			waiters.delete(waiter);
 			waiter.resolve(current.hello);
 		}
@@ -646,7 +716,8 @@ function relayWord(within: number): Promise<Record<string, unknown> | null> {
 	const deadline = Date.now() + within;
 	return new Promise((resolve) => {
 		const look = () => {
-			const relay = helper?.hello != null ? helper.relay : null;
+			// Never the word of one being stopped, such as a quiet one a pairing replaces (#1116).
+			const relay = helper?.hello != null && !helper.stopping ? helper.relay : null;
 			if (relay !== null && relay.address === devicesState().relay) return resolve(relay);
 			if (Date.now() >= deadline) return resolve(null);
 			setTimeout(look, 50).unref();
@@ -1262,7 +1333,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	}
 	if (DEVICE_FAULT !== undefined && method === DEVICE_FAULT) throw new Error("PI2_DEVICE_FAULT: the device's line");
 	if (answer === "no" || !Object.hasOwn(handlers, method)) {
-		const why = answer !== "no" ? `Unknown method: ${method}` : allowsHiddenApproval(method, params as Params, gate) ? HIDDEN_FROM_THE_PHONE : ONLY_ON_THE_MAC;
+		const why = answer !== "no" ? `Unknown method: ${method}` : allowsHiddenApproval(method, params as Params, gate) ? hiddenFromThePhone(method, params as Params) : ONLY_ON_THE_MAC;
 		answerOnce({ error: why });
 		record("refused", why);
 		return "refused";
@@ -1298,7 +1369,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
 	if (tellMe) pushes?.answerWanted(device.id, conversation);
 	try {
-		const result = await handlers[method]!(params as Params, client);
+		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
+		const handler = handlers[method]!;
+		const result = await handler(params as Params, client);
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;

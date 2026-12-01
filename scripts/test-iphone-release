@@ -15,6 +15,16 @@
 # Xcode lists it, and for `-alltargets`, every target. SETTINGS_EDIT, a jq filter, changes that answer (with $mode
 # "scheme" or "all"), for what a project file cannot easily be made to say.
 #
+# An archive call makes the archive's four bundles, each with the entitlements Xcode signs it with (#1123): its file's,
+# with the team's prefix and the Release configuration's App Attest environment written in, and the application
+# identifier, the team and get-task-allow that Xcode adds, as a real archive of this project was seen to be signed.
+# The stand-in codesign reads them back. SIGNED_EDIT, a jq filter (with $target), changes what a bundle is signed
+# with; ARCHIVE_EDIT adds a bundle (extra), takes one away (missing) or leaves one unsigned (unsigned).
+#
+# Every call to either stand-in notes the names of any of the upload's values in its environment, which must be none
+# (#1123); and every refusal of a dry run is made again as an upload, which must refuse the same way with no archive or
+# export call (#1123), as must every refusal of an upload before its archive.
+#
 #   scripts/test-iphone-release              hermetic: the stand-in reads the project file itself
 #   scripts/test-iphone-release --real-xcode the settings come from this Mac's own xcodebuild instead, so that the
 #                                            stand-in's reading is checked against Xcode's; nothing is built or signed
@@ -106,6 +116,8 @@ cat >"$T/bin/xcodebuild" <<'EOF'
 #!/bin/bash
 { printf 'xcodebuild'; printf ' %q' "$@"; echo; } >>"$LOG"
 here=$(dirname "$LOG")
+# The upload's values, and the other keys the owner's folder may set, must not reach Xcode (#1123): their names only.
+compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$)' >>"$here/leaked"
 
 # -showBuildSettings: what Xcode would build with, as JSON.
 if [[ " $* " == *" -showBuildSettings "* ]]; then
@@ -162,9 +174,56 @@ for argument in "$@"; do
 	[[ $argument == archive && ${FAIL_MODE:-} == archive ]] && { echo "stand-in xcodebuild: the archive failed" >&2; exit 7; }
 	[[ $argument == -exportArchive && ${FAIL_MODE:-} == export ]] && { echo "stand-in xcodebuild: the export failed" >&2; exit 7; }
 done
+
+# An archive: the four bundles, signed as Xcode signs them.
+if [[ " $* " == *" archive "* ]]; then
+	archive_path="" project="" team="" previous=""
+	for argument in "$@"; do
+		case $previous in
+			-archivePath) archive_path=$argument ;;
+			-project) project=$argument ;;
+		esac
+		[[ $argument == DEVELOPMENT_TEAM=* ]] && team=${argument#DEVELOPMENT_TEAM=}
+		previous=$argument
+	done
+	app="$archive_path/Products/Applications/pi2.app"
+	[[ $archive_path == */*.xcarchive ]] || { echo "stand-in xcodebuild: archive where?" >&2; exit 64; }
+	rm -rf "$archive_path"
+	for entry in "pi2|dev.pi2.ios|pi2.entitlements" \
+		"NotificationService|dev.pi2.ios.notifications|NotificationService/NotificationService.entitlements" \
+		"Widgets|dev.pi2.ios.widgets|Widgets/Widgets.entitlements" \
+		"ShareExtension|dev.pi2.ios.share|ShareExtension/ShareExtension.entitlements"; do
+		IFS='|' read -r target id file <<<"$entry"
+		if [[ $target == pi2 ]]; then bundle=$app; else bundle="$app/PlugIns/$target.appex"; fi
+		mkdir -p "$bundle"
+		plutil -convert json -o - "$(dirname "$project")/$file" | jq --arg team "$team" --arg id "$id" --arg target "$target" '
+			walk(if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; $team + ".")
+				| gsub("\\$\\(PI2_APP_ATTEST_ENVIRONMENT\\)"; "production") else . end)
+			+ {"application-identifier": "\($team).\($id)", "com.apple.developer.team-identifier": $team, "get-task-allow": true}
+			| '"${SIGNED_EDIT:-.}" >"$bundle/signed.json" || exit 70
+	done
+	case ${ARCHIVE_EDIT:-} in
+		extra) mkdir -p "$app/PlugIns/Extra.appex" ;;
+		missing) rm -rf "$app/PlugIns/Widgets.appex" ;;
+		unsigned) rm -f "$app/PlugIns/ShareExtension.appex/signed.json" ;;
+	esac
+fi
 exit 0
 EOF
 chmod +x "$T/bin/xcodebuild"
+
+# codesign -d --entitlements - --xml <bundle>: what the stand-in archive signed it with.
+cat >"$T/bin/codesign" <<'EOF'
+#!/bin/bash
+{ printf 'codesign'; printf ' %q' "$@"; echo; } >>"$LOG"
+compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$)' >>"$(dirname "$LOG")/leaked"
+bundle=${*: -1}
+[[ " $* " == *" -d --entitlements - --xml "* && -f $bundle/signed.json ]] ||
+	{ echo "$bundle: code object is not signed at all" >&2; exit 1; }
+echo "Executable=$bundle/stand-in" >&2
+plutil -convert xml1 -o - "$bundle/signed.json"
+EOF
+chmod +x "$T/bin/codesign"
 
 failures=0
 case_name=
@@ -179,20 +238,44 @@ fail() {
 	failures=$((failures + 1))
 }
 
-# run <description> <arguments...>: the copy in the stand-in checkout, with the credentials the owner's environment
-# gives it, the stand-ins first on the PATH, and a temporary folder of its own.
-run() {
-	case_name=$1
-	shift
-	: >"$LOG"
-	rm -f "$T/options.plist" "$T/options-path"
-	(cd "$T/repo" && env PATH="$T/bin:$PATH" TMPDIR="$T/tmp" \
+# invoke <log> <out> <err> <arguments...>: the copy in the stand-in checkout, with the credentials the owner's
+# environment gives it, made-up values of the other names the owner's keys folder may set (#1123), the stand-ins first
+# on the PATH, and a temporary folder of its own.
+invoke() {
+	local log=$1 out=$2 err=$3
+	shift 3
+	: >"$log"
+	(cd "$T/repo" && env LOG="$log" PATH="$T/bin:$PATH" TMPDIR="$T/tmp" \
 		PI2_TEAM_ID="${TEAM-ABCDE12345}" PI2_ASC_KEY_ID="${KEY_ID-ABC1234567}" \
 		PI2_ASC_ISSUER_ID="${ISSUER-11111111-2222-3333-4444-555555555555}" PI2_ASC_KEY_PATH="${KEY-$T/AuthKey_ABC1234567.p8}" \
-		"$T/repo/scripts/iphone-release" "$@") >"$T/out" 2>"$T/err"
+		PI2_ASC_MADE_UP=made-up CLOUDFLARE_MADE_UP=made-up APNS_MADE_UP=made-up \
+		"$T/repo/scripts/iphone-release" "$@") >"$out" 2>"$err"
+}
+# run <description> <arguments...>: one case. A dry run that refuses is run again as an upload, which must refuse with
+# the same status and no archive or export call (#1123); an upload that refuses must have made none either, unless
+# AFTER_ARCHIVE says the case refuses after the archive. Its own output is what the expectations that follow read.
+run() {
+	local argument upload=() upload_status calls
+	case_name=$1
+	shift
+	rm -f "$T/options.plist" "$T/options-path" "$T/leaked"
+	invoke "$LOG" "$T/out" "$T/err" "$@"
 	status=$?
 	grep -qF -- "$SECRET" "$T/out" "$T/err" && fail "the .p8 key's contents were printed"
-	[[ ! -f $LOG ]] || { grep -qF -- "$SECRET" "$LOG" && fail "the .p8 key's contents reached the command line"; }
+	grep -qF -- "$SECRET" "$LOG" && fail "the .p8 key's contents reached the command line"
+	if [[ $status != 0 && " $* " == *" --dry-run "* ]]; then
+		for argument in "$@"; do [[ $argument == --dry-run ]] || upload+=("$argument"); done
+		invoke "$T/upload-log" "$T/upload-out" "$T/upload-err" ${upload[@]+"${upload[@]}"}
+		upload_status=$?
+		[[ $upload_status == "$status" ]] || fail "as an upload it exited $upload_status, not $status as the dry run did"
+		calls=$(grep '^xcodebuild' "$T/upload-log" | grep -vc -- ' -showBuildSettings') || true
+		[[ $calls == 0 ]] || fail "as an upload it made $calls archive or export calls before refusing: $(cat "$T/upload-log")"
+		grep -qF -- "$SECRET" "$T/upload-out" "$T/upload-err" "$T/upload-log" && fail "the .p8 key's contents were printed, as an upload"
+	elif [[ $status != 0 && -z ${AFTER_ARCHIVE:-} ]]; then
+		calls=$(grep '^xcodebuild' "$LOG" | grep -vc -- ' -showBuildSettings') || true
+		[[ $calls == 0 ]] || fail "$calls archive or export calls before refusing"
+	fi
+	[[ ! -s $T/leaked ]] || fail "Xcode or codesign was given $(sort -u "$T/leaked" | tr '\n' ' ')in its environment"
 	return 0
 }
 expect_status() { [[ $status == "$1" ]] || fail "exit $status, expected $1"; }
@@ -315,6 +398,7 @@ release_setting ShareExtension '"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = ShareE
 run "a conditional setting for a phone's build" --dry-run
 expect_status 1
 expect_err "ShareExtension (dev.pi2.ios.share): CODE_SIGN_ENTITLEMENTS is \"ShareExtension/Other.entitlements\""
+expect_err "target ShareExtension (Release): CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*] is a conditional form of CODE_SIGN_ENTITLEMENTS, which this script checks"
 
 reset_repo
 release_setting pi2 'CODE_SIGN_IDENTITY = "Apple Distribution: Someone Else (ZZZZZ99999)";'
@@ -427,6 +511,124 @@ expect_status 1
 expect_err "pi2 (dev.pi2.ios): AppIdentifierPrefix is \"ZZZZZ99999.\", where it must not be set"
 expect_err "Widgets (dev.pi2.ios.widgets): TeamIdentifierPrefix is \"ZZZZZ99999.\", where it must not be set"
 
+# What Xcode's read does not show, read from the project file (#1123). A setting for one architecture: Xcode resolves
+# the settings with none, so this Mac's Xcode leaves each of these out of its answer, while an archive for arm64 would
+# use them. The security read's three: the extension given the app's own Keychain group, App Attest's development
+# environment and DEBUG, each for arm64 alone.
+reset_repo
+release_setting NotificationService '"CODE_SIGN_ENTITLEMENTS_CONTENTS[arch=arm64]" = "{\"keychain-access-groups\" = (\"$(AppIdentifierPrefix)dev.pi2.ios\");}";'
+release_setting project '"PI2_APP_ATTEST_ENVIRONMENT[arch=arm64]" = development;'
+release_setting project '"SWIFT_ACTIVE_COMPILATION_CONDITIONS[arch=arm64]" = "DEBUG $(inherited)";'
+run "settings for one architecture" --dry-run
+expect_status 1
+expect_err "the Release configuration Xcode would archive is not the one reviewed"
+expect_err "target NotificationService (Release): CODE_SIGN_ENTITLEMENTS_CONTENTS[arch=arm64] is set for one architecture, which Xcode's read of the settings does not show"
+expect_err "the project (Release): PI2_APP_ATTEST_ENVIRONMENT[arch=arm64] is set for one architecture"
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS[arch=arm64] is set for one architecture"
+expect_settings_calls 2
+# Whatever the setting, and in any configuration: a setting the checks read can name it by $(…).
+reset_repo
+LINE='"PI2_ENTITLEMENTS_FOR_ARM[arch=arm64]" = Other.entitlements;' perl -0pi -e 's/(\/\* Debug \*\/ = \{\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = \{\n)/$1\t\t\t\t$ENV{LINE}\n/' \
+	"$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
+grep -qF 'PI2_ENTITLEMENTS_FOR_ARM' "$T/repo/iphone/pi2.xcodeproj/project.pbxproj" || fail "the case added nothing to a Debug configuration"
+run "a setting this script does not check, for one architecture, in Debug" --dry-run
+expect_status 1
+expect_err "(Debug): PI2_ENTITLEMENTS_FOR_ARM[arch=arm64] is set for one architecture"
+# A conditional form of a setting the script checks, for a configuration: refused, so that what is checked is written once.
+reset_repo
+release_setting Widgets '"PI2_APP_ATTEST_ENVIRONMENT[config=Release]" = development;'
+run "a setting this script checks, for one configuration" --dry-run
+expect_status 1
+expect_err "target Widgets (Release): PI2_APP_ATTEST_ENVIRONMENT[config=Release] is a conditional form of PI2_APP_ATTEST_ENVIRONMENT, which this script checks"
+# A setting for one build variant, named by one the script checks (#1123's security read): Xcode's read leaves the
+# variant's value out, as it does an architecture's. DEBUG compiled in, and the export declaration given, through it.
+reset_repo
+release_setting project '"PI2_X[variant=normal]" = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_X)";'
+release_setting pi2 '"PI2_Y[variant=normal]" = YES;'
+release_setting pi2 'INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = "$(PI2_Y)";'
+run "settings for one build variant, named by settings the script checks" --dry-run
+expect_status 1
+expect_err "the project (Release): PI2_X[variant=normal] is set for one build variant, which Xcode's read of the settings does not show"
+expect_err "target pi2 (Release): PI2_Y[variant=normal] is set for one build variant"
+expect_settings_calls 2
+# The architecture named inside a value, with no bracket (#1123's security read): the read answers it with no
+# architecture, the archive with arm64. The reader's case first, then each other way of naming it.
+reset_repo
+release_setting project 'PI2_FLAG_arm64 = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_FLAG_$(CURRENT_ARCH))";'
+run "DEBUG chosen by the architecture inside a value" --dry-run
+expect_status 1
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names the architecture (\$(PI2_FLAG_\$(CURRENT_ARCH))), which Xcode's read of the settings does not resolve as the archive would"
+expect_settings_calls 2
+reset_repo
+release_setting Widgets 'PI2_A = "${CURRENT_ARCH}";'
+release_setting Widgets 'PI2_B = "$(arch)";'
+release_setting ShareExtension 'PI2_C = "-D ${PI2_FLAG_${arch}}";'
+release_setting ShareExtension 'PI2_D = "$(CURRENT_ARCH:lower)";'
+run "the architecture named in a value in each other way" --dry-run
+expect_status 1
+expect_err "target Widgets (Release): PI2_A names the architecture (\${CURRENT_ARCH})"
+expect_err "target Widgets (Release): PI2_B names the architecture (\$(arch))"
+expect_err "target ShareExtension (Release): PI2_C names the architecture (-D \${PI2_FLAG_\${arch}})"
+expect_err "target ShareExtension (Release): PI2_D names the architecture (\$(CURRENT_ARCH:lower))"
+# A setting whose name only contains the word is not one.
+reset_repo
+release_setting pi2 'PI2_ARCHIVE_NOTE = "$(ARCHS) $(CURRENT_ARCHIVE) $(archive)";'
+run "settings whose names only begin like the architecture's" --dry-run
+expect_status 0
+# A conditional form of a setting it does not check, for an SDK, is Xcode's to resolve, and taken.
+reset_repo
+release_setting pi2 '"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphoneos*]" = AppIcon;'
+run "a setting this script does not check, for a phone's SDK" --dry-run
+expect_status 0
+
+# A configuration file the project is based on (#1123): its later edits would not be in iphone/pi2.xcodeproj/.
+reset_repo
+printf '// A configuration file.\n' >"$T/repo/iphone/Release.xcconfig"
+perl -0pi -e 's|(/\* Begin PBXFileReference section \*/\n)|$1\t\t6800000000000000000009F1 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };\n|' \
+	"$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
+in_release pi2 's|(isa = XCBuildConfiguration;\n)|$1\t\t\tbaseConfigurationReference = 6800000000000000000009F1 /* Release.xcconfig */;\n|'
+run "a target based on a configuration file" --dry-run
+expect_status 1
+expect_err "target pi2 (Release): it is based on a configuration file (baseConfigurationReference)"
+expect_err "the project names a configuration file, Release.xcconfig"
+# Xcode 16's form, a file in one of the project's folders.
+reset_repo
+in_release project 's|(isa = XCBuildConfiguration;\n)|$1\t\t\tbaseConfigurationReferenceAnchor = 855000000000000000000201 /* Common */;\n\t\t\tbaseConfigurationReferenceRelativePath = Release.xcconfig;\n|'
+run "the project based on a configuration file in one of its folders" --dry-run
+expect_status 1
+expect_err "the project (Release): it is based on a configuration file (baseConfigurationReferenceAnchor)"
+expect_err "the project (Release): it is based on a configuration file (baseConfigurationReferenceRelativePath)"
+# One the project only names.
+reset_repo
+perl -0pi -e 's|(/\* Begin PBXFileReference section \*/\n)|$1\t\t6800000000000000000009F2 /* Shared.XCCONFIG */ = {isa = PBXFileReference; lastKnownFileType = text; path = Shared.XCCONFIG; sourceTree = "<group>"; };\n|' \
+	"$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
+run "a configuration file the project names" --dry-run
+expect_status 1
+expect_err "the project names a configuration file, Shared.XCCONFIG"
+# And one the environment names, which xcodebuild lays over every target.
+reset_repo
+printf 'CODE_SIGN_ENTITLEMENTS = Other.entitlements\n' >"$T/Other.xcconfig"
+XCODE_XCCONFIG_FILE=$T/Other.xcconfig run "a configuration file named in the environment" --dry-run
+expect_status 1
+expect_err "XCODE_XCCONFIG_FILE is set"
+expect_settings_calls 0
+
+# The export declaration given as a build setting, which would be written over iphone/Info.plist's (#1123).
+reset_repo
+release_setting pi2 'INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = YES;'
+release_setting Widgets 'INFOPLIST_KEY_ITSEncryptionExportComplianceCode = ABC123;'
+run "the export declaration as a build setting" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): INFOPLIST_KEY_ITSAppUsesNonExemptEncryption is \"YES\", where it must not be set"
+expect_err "Widgets (dev.pi2.ios.widgets): INFOPLIST_KEY_ITSEncryptionExportComplianceCode is \"ABC123\", where it must not be set"
+reset_repo
+release_setting project 'INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;'
+run "the export declaration as a project setting, even agreeing" --dry-run
+expect_status 1
+expect_err "ShareExtension (dev.pi2.ios.share): INFOPLIST_KEY_ITSAppUsesNonExemptEncryption is \"NO\", where it must not be set"
+
 # What the project's file cannot easily be made to say here: Xcode's answer changed instead.
 reset_repo
 SETTINGS_EDIT='if $mode == "all" then . + [.[0] | .target = "Extra" | .buildSettings.PRODUCT_TYPE = "com.apple.product-type.app-extension"] else . end' \
@@ -474,10 +676,69 @@ expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -alltargets -sdk ip
 nothing_left || fail "the temporary folder was left behind after a dry run"
 
 reset_repo
-perl -0pi -e 's|\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n||' "$T/repo/iphone/Info.plist"
+perl -0pi -e 's|\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>\n||' "$T/repo/iphone/Info.plist"
 run "no answer about encryption" --dry-run
 expect_status 1
 expect_err "has no ITSAppUsesNonExemptEncryption"
+
+# The export declaration (#1106): the app's own answer is exempt, which needs no code; a build that declares non-exempt
+# encryption is refused before anything is signed unless it names the code App Store Connect gave for its documentation,
+# because App Store Connect refuses such an upload once the archive is made.
+reset_repo
+run "exempt encryption, as the app declares it" --dry-run
+expect_status 0
+[[ $(plutil -extract ITSAppUsesNonExemptEncryption raw "$T/repo/iphone/Info.plist") == false ]] ||
+	fail "this checkout's Info.plist does not declare its encryption exempt"
+
+given() { plutil -replace ITSAppUsesNonExemptEncryption -bool "$1" "$T/repo/iphone/Info.plist"; }
+reset_repo
+given true
+run "non-exempt encryption with no compliance code" --dry-run
+expect_status 1
+expect_err "declares non-exempt encryption but names no ITSEncryptionExportComplianceCode"
+expect_err "Invalid Export Compliance Code"
+expect_err "App Information › App Encryption Documentation"
+expect_err "set ITSAppUsesNonExemptEncryption to false"
+expect_err "docs/releasing.md"
+
+given true
+plutil -insert ITSEncryptionExportComplianceCode -string "" "$T/repo/iphone/Info.plist"
+run "non-exempt encryption with an empty compliance code" --dry-run
+expect_status 1
+expect_err "declares non-exempt encryption but names no ITSEncryptionExportComplianceCode"
+
+reset_repo
+given true
+plutil -insert ITSEncryptionExportComplianceCode -string "   " "$T/repo/iphone/Info.plist"
+run "non-exempt encryption with a compliance code of spaces" --dry-run
+expect_status 1
+expect_err "declares non-exempt encryption but names no ITSEncryptionExportComplianceCode"
+
+# The answer itself has to be a boolean: a string or a number is not one App Store Connect reads as yes or no, so it
+# would upload with an answer nobody declared.
+reset_repo
+plutil -replace ITSAppUsesNonExemptEncryption -string YES "$T/repo/iphone/Info.plist"
+run "the encryption answer as the string YES" --dry-run
+expect_status 1
+expect_err "ITSAppUsesNonExemptEncryption is string, not a boolean"
+expect_err "docs/releasing.md"
+
+reset_repo
+plutil -replace ITSAppUsesNonExemptEncryption -integer 1 "$T/repo/iphone/Info.plist"
+run "the encryption answer as the number 1" --dry-run
+expect_status 1
+expect_err "ITSAppUsesNonExemptEncryption is integer, not a boolean"
+
+reset_repo
+given true
+plutil -insert ITSEncryptionExportComplianceCode -string ABC123 "$T/repo/iphone/Info.plist"
+run "non-exempt encryption with its compliance code" --dry-run
+expect_status 0
+expect_out "dry run: nothing is signed or uploaded"
+
+given false
+run "exempt encryption with a compliance code left over" --dry-run
+expect_status 0
 
 reset_repo
 perl -0pi -e 's|\t<key>PI2KeychainAccessGroup</key>\n\t<string>[^<]*</string>\n||' \
@@ -633,13 +894,77 @@ options_path=$(cat "$T/options-path" 2>/dev/null || true)
 [[ ! -e $options_path ]] || fail "the export options stayed at $options_path"
 nothing_left || fail "the temporary folder was left behind"
 [[ -d $T/repo/iphone/build/release ]] || fail "the release folder was not made"
+# What the archive was signed with is read before the export, bundle by bundle (#1123).
+app=$T/repo/iphone/build/release/pi2-0.1-42.xcarchive/Products/Applications/pi2.app
+expect_log "codesign -d --entitlements - --xml $app"
+for extension in NotificationService Widgets ShareExtension; do
+	expect_log "codesign -d --entitlements - --xml $app/PlugIns/$extension.appex"
+done
+[[ $(grep -n '' "$LOG" | grep -m1 -- '-exportArchive' | cut -d: -f1) -gt $(grep -n '^codesign' "$LOG" | tail -n 1 | cut -d: -f1) ]] ||
+	fail "the export was not after the check of what the archive was signed with"
+expect_out "the archive's four bundles are signed with their reviewed entitlements"
 
-FAIL_MODE=archive run "an archive that fails" --build 42
+# The archive signed otherwise than reviewed (#1123): refused after the archive, with no export. The extension given the
+# app's own Keychain group first, which #1086 keeps from it.
+reset_repo
+SIGNED_EDIT='if $target == "NotificationService" then .["keychain-access-groups"] += ["ABCDE12345.dev.pi2.ios"] else . end' \
+	AFTER_ARCHIVE=1 run "the extension signed with the app's own Keychain group" --build 42
+expect_status 1
+expect_err "the archive is not signed as reviewed"
+expect_err "NotificationService (dev.pi2.ios.notifications): keychain-access-groups is signed as [\"ABCDE12345.group.dev.pi2.ios\",\"ABCDE12345.dev.pi2.ios\"], not [\"ABCDE12345.group.dev.pi2.ios\"]"
+expect_err "nothing was uploaded"
+expect_calls 1
+expect_log "-archivePath $T/repo/iphone/build/release/pi2-0.1-42.xcarchive"
+nothing_left || fail "the temporary folder was left behind after a refused archive"
+SIGNED_EDIT='if $target == "pi2" then .["keychain-access-groups"] |= reverse else . end' \
+	AFTER_ARCHIVE=1 run "the app's Keychain groups signed in the other order" --build 42
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): keychain-access-groups is signed as [\"ABCDE12345.group.dev.pi2.ios\",\"ABCDE12345.dev.pi2.ios\"]"
+expect_calls 1
+SIGNED_EDIT='if $target == "Widgets" then .["com.apple.developer.associated-domains"] = ["applinks:example.com"] else . end' \
+	AFTER_ARCHIVE=1 run "an extension signed with a capability its file does not give" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): it is signed with com.apple.developer.associated-domains, which its entitlements file does not give"
+expect_calls 1
+SIGNED_EDIT='if $target == "pi2" then .["com.apple.developer.devicecheck.appattest-environment"] = "development" | .["application-identifier"] = "ZZZZZ99999.dev.pi2.ios" else . end' \
+	AFTER_ARCHIVE=1 run "the app signed for App Attest's development environment and another team's App ID" --build 42
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): com.apple.developer.devicecheck.appattest-environment is signed as \"development\", not \"production\""
+expect_err "pi2 (dev.pi2.ios): application-identifier is signed as \"ZZZZZ99999.dev.pi2.ios\", not \"ABCDE12345.dev.pi2.ios\""
+expect_calls 1
+SIGNED_EDIT='if $target == "ShareExtension" then del(.["com.apple.security.application-groups"]) | .["get-task-allow"] = "yes" else . end' \
+	AFTER_ARCHIVE=1 run "an extension signed without its App Group, and get-task-allow not a boolean" --build 42
+expect_status 1
+expect_err "ShareExtension (dev.pi2.ios.share): com.apple.security.application-groups is signed as nothing, not [\"group.dev.pi2.ios\"]"
+expect_err "ShareExtension (dev.pi2.ios.share): get-task-allow is signed as \"yes\", not true or false"
+SIGNED_EDIT='if $target == "pi2" then .["aps-environment"] = "sandbox" else . end' \
+	AFTER_ARCHIVE=1 run "the app signed for a push environment that is neither" --build 42
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): aps-environment is signed as \"sandbox\", not development or production"
+ARCHIVE_EDIT=extra AFTER_ARCHIVE=1 run "an archive with a fourth extension" --build 42
+expect_status 1
+expect_err "the app holds PlugIns/Extra.appex, which is not one of its three extensions"
+expect_calls 1
+ARCHIVE_EDIT=missing AFTER_ARCHIVE=1 run "an archive without the widgets" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): the archive has no Products/Applications/pi2.app/PlugIns/Widgets.appex"
+expect_calls 1
+ARCHIVE_EDIT=unsigned AFTER_ARCHIVE=1 run "an extension codesign cannot read" --build 42
+expect_status 1
+expect_err "ShareExtension (dev.pi2.ios.share): codesign could not read the entitlements it was signed with"
+expect_calls 1
+# As the export signs for distribution, and as a release archive could be: taken.
+SIGNED_EDIT='.["get-task-allow"] = false | if $target == "pi2" then .["aps-environment"] = "production" else . end' \
+	run "an archive signed with the distribution profile's push environment" --build 42
+expect_status 0
+expect_calls 2
+
+AFTER_ARCHIVE=1 FAIL_MODE=archive run "an archive that fails" --build 42
 expect_status 1
 expect_err "the archive failed"
 expect_err "Nothing was uploaded"
 expect_calls 1
-FAIL_MODE=export run "an upload that fails" --build 42
+AFTER_ARCHIVE=1 FAIL_MODE=export run "an upload that fails" --build 42
 expect_status 1
 expect_err "the export or the upload failed"
 expect_calls 2

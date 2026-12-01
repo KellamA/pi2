@@ -11,7 +11,7 @@ import SwiftUI
 struct AskOrchestratorIntent: AppIntent {
     static let title: LocalizedStringResource = "Ask an Orchestrator"
     static let description = IntentDescription(
-        "Sends a message to a project’s orchestrator on your Mac and gives its answer. If your Mac is asleep, the message waits for it and the answer comes later, in pi².",
+        "Sends a message to a project’s orchestrator on your computer and gives its answer. If your computer is asleep, the message waits for it and the answer comes later, in pi².",
         categoryName: "Projects"
     )
     /// Nothing runs on a locked phone (docs/iphone.md 4.5).
