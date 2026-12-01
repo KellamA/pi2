@@ -87,12 +87,14 @@ extension Admission {
 	/// itself (the relay path's `Admission` takes every address as on the Mac's own link). The relay names slots, so a
 	/// relay that names new ones meets the limits for all (eight waiting, 600 unknown first messages a minute), as a
 	/// stranger with many addresses does on the home path; a slot that is a phone's meets its own.
-	static func relaySource(_ slot: DeviceID) -> IPAddress {
+	package static func relaySource(_ slot: DeviceID) -> IPAddress {
 		.v6(Array(Base64URL.decode(String(slot.text.dropFirst(4)), count: 16) ?? Data(count: 16)))
 	}
 
-	/// The relay path's own limits: the home listener's numbers, with each slot counted by itself.
-	static func forRelay() -> Admission { Admission(localPrefixes: [(.v6([UInt8](repeating: 0, count: 16)), 0)]) }
+	/// The relay path's own limits: the home listener's numbers, with each slot counted by itself, and one share of
+	/// handshakes for each device (#1115's security read): only the relay sends under a slot, and only the slot's own
+	/// device is tried, so shares by source would keep no one out there and only give the device more.
+	package static func forRelay() -> Admission { Admission(localPrefixes: [(.v6([UInt8](repeating: 0, count: 16)), 0)], oneShare: true) }
 }
 
 /// The pairing pi² Remote registered at a relay, and that relay's address, kept with its list of devices

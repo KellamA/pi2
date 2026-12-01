@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -18,6 +19,10 @@ import Security
 
 /// What the extension kept of a notice it showed: what the notification's buttons may act on.
 struct PushNoticeRecord: Codable, Equatable, Sendable {
+    /// The pairing it was kept under (`PushNoticePairing`, #1122): a button answers only under that pairing, so that a
+    /// record that outlived its pairing's end can answer nothing under the next. Nil in a record a build before this
+    /// one kept, which answers nothing either.
+    let pairing: String?
     /// The push's item id, as the Mac sealed it.
     let item: String
     /// The need it is about, its kind (`PushKind`'s raw value), and whether its text was shown whole, which decides its
@@ -31,7 +36,8 @@ struct PushNoticeRecord: Codable, Equatable, Sendable {
     /// When it was kept, by the phone's clock.
     let kept: Date
 
-    init(item: String, need: String?, kind: String?, whole: Bool, projectId: String?, conversationId: Int?, kept: Date) {
+    init(pairing: String?, item: String, need: String?, kind: String?, whole: Bool, projectId: String?, conversationId: Int?, kept: Date) {
+        self.pairing = pairing
         self.item = item
         self.need = need
         self.kind = kind
@@ -41,9 +47,9 @@ struct PushNoticeRecord: Codable, Equatable, Sendable {
         self.kept = kept
     }
 
-    init(_ notice: PushNotice, kept: Date) {
+    init(_ notice: PushNotice, pairing: String, kept: Date) {
         self.init(
-            item: notice.id, need: notice.need, kind: notice.kind?.rawValue, whole: notice.whole,
+            pairing: pairing, item: notice.id, need: notice.need, kind: notice.kind?.rawValue, whole: notice.whole,
             projectId: notice.projectId, conversationId: notice.conversationId, kept: kept)
     }
 }
@@ -82,6 +88,36 @@ enum PushNoticeToken {
     }
 }
 
+/// Which pairing a notice record was kept under (#1122): a value made from the pairing's id and this phone's id there,
+/// which names one pairing of one phone and reveals neither. Both ids are needed: a phone that unpairs and pairs again
+/// with the same Mac is in the same pairing at the relay under a new device id, and the Mac's need ids are its own
+/// counter, so an old record could name a need of the new pairing.
+///
+/// The extension keeps each record under the pairing whose keys opened its push; the app answers a button only while
+/// the record's pairing is the one paired now (`PushNoticeCheck.record`, again just before `take` in `PushActions`).
+/// That closes the race the end of a pairing has with the extension: the keys go first, then the records, and a
+/// record the extension keeps in between, having read the keys before they went, would outlive the wipe. The extension
+/// also reads the keys again once a record is kept, and forgets it if they are gone or another pairing's
+/// (`PushDelivery.record`), so that such a record does not stay at all.
+enum PushNoticePairing {
+    /// What the demo's records are kept under, and its buttons answer under: it runs only with no Mac paired.
+    static let demo = "demo"
+
+    /// SHA-256 of a fixed label, the pairing's id and the device's id, each after a zero byte, in base64url.
+    static func of(pairing: String, device: String) -> String {
+        var bytes = Data("pi2-notice-pairing".utf8)
+        for part in [pairing, device] {
+            bytes.append(0)
+            bytes.append(contentsOf: part.utf8)
+        }
+        return PushBase64URL.encode(Data(SHA256.hash(data: bytes)))
+    }
+
+    static func of(_ keys: PushKeys) -> String {
+        of(pairing: keys.pairing, device: keys.device)
+    }
+}
+
 /// Whether a notification is one the extension (or the demo) recorded, and what may be done with it.
 enum PushNoticeCheck {
     /// How long a record is kept: a push is refused when more than a day old, so a notification older than that has
@@ -92,12 +128,20 @@ enum PushNoticeCheck {
     /// The most records kept: twice the alerts the Mac sends a device in an hour.
     static let most = 200
 
-    /// The record of the notification `response` came from, if its token names one that is not old and agrees with
-    /// the notification's need and kind; nil otherwise, and for any record that cannot be read.
-    static func record(for response: PushResponse, in records: (any PushNoticeRecords)?, now: Date) -> PushNoticeRecord? {
-        guard let records, let token = response.notice, PushNoticeToken.isWellFormed(token),
+    /// The record of the notification `response` came from, if its token names one that was kept under `pairing`, the
+    /// pairing of now (`PushNoticePairing`), is not old and agrees with the notification's need and kind; nil otherwise,
+    /// and for any record that cannot be read, or with no pairing now. A record of another pairing, or of none (kept by
+    /// a build before #1122), is forgotten as it is found, as an old one is: nothing can ever answer through it.
+    static func record(
+        for response: PushResponse, in records: (any PushNoticeRecords)?, pairing: String?, now: Date
+    ) -> PushNoticeRecord? {
+        guard let records, let pairing, !pairing.isEmpty, let token = response.notice, PushNoticeToken.isWellFormed(token),
               let record = try? records.read(token)
         else { return nil }
+        guard record.pairing == pairing else {
+            records.forget(token)
+            return nil
+        }
         let age = now.timeIntervalSince(record.kept)
         guard age <= keptFor, age >= -ahead else {
             records.forget(token)

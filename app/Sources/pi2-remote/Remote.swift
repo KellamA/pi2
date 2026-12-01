@@ -92,6 +92,8 @@ package final class Remote: @unchecked Sendable {
 	var window: JoinWindow?
 	package private(set) var listener: Listener?
 	package let admission = Admission()
+	/// The relay path's limits (`Admission.forRelay`), for the check.
+	package var relayAdmission: Admission { relayEnd.admission }
 	#if PI2_DEVELOPMENT
 	/// The address a TCP peer is taken to be: itself, but in pi2-remote-helper-check, whose phones over loopback play
 	/// callers from many addresses (#1089). Compiled only into a development build; nothing in pi² Remote sets it.
@@ -684,6 +686,10 @@ package final class Remote: @unchecked Sendable {
 		// advertised, and the next `start`, which no longer names the device, drops it and makes the new key.
 		devices.removeAll { $0.id == device }
 		pushes.forget(device)
+		// The addresses it attached from are known no longer, on either path, nor its handshakes counted (#1103's second
+		// security read): a revoked phone's first messages find no device, and its addresses meet the limit for all again.
+		admission.forget(device: device.text)
+		relayEnd.admission.forget(device: device.text)
 		if keep(devices, homeKey: devices.isEmpty ? nil : HomeKey.random()), homeKey != nil { log("a new home key was made, after a revocation") }
 		// The phone is told first, signed by the identity key, which it acts on alone (3.6); then its channels end.
 		for connection in connections.values where connection.device == device {

@@ -94,6 +94,11 @@ final class PhoneLink {
     /// those before it. The end of a session keeps it: it mirrors the stopped connection's state, and it takes a
     /// revocation, which ends the session (`keyring.wipe()`) before the watch hears of `unpaired`.
     @ObservationIgnored private var watchGeneration = 0
+    /// The person's Unpair is under way (`unpairThisIPhone`), which ends the pairing itself, once (#1117). A session
+    /// that opens meanwhile (pi² locked and opened again during the wait for the Mac) watches the connection again, and
+    /// its watch does not take the connection's `unpaired` (the Mac's revocation in answer, or the unpair's own) for a
+    /// revocation to end it a second time: that would wipe the store again, and lose what the first kept unsent.
+    @ObservationIgnored private var unpairing = false
     /// How many times the connection's state was followed: once a change, however many sessions came before (#907).
     @ObservationIgnored private(set) var followed = 0
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "link")
@@ -179,8 +184,13 @@ final class PhoneLink {
     /// the Mac nor the relay could be told. The whole is bounded: at most `Routes.forgetSelfWithin` for the Mac, then
     /// `Routes.leaveWithin` for the relay, twenty seconds in all, after which the keys are wiped whatever came back.
     func unpairThisIPhone() async {
-        // From here this call ends the pairing, once: the Mac's revocation in answer is not forgotten again by the watch.
+        // From here this call ends the pairing, once: the Mac's revocation in answer is not forgotten again by the watch,
+        // this one's or one a session opened during the wait starts. A second call while it runs does nothing: this one
+        // ends the pairing.
+        guard !unpairing else { return }
         watchGeneration += 1
+        unpairing = true
+        defer { unpairing = false }
         let macTold = await askTheMacToForget()
         let relayTold = await tellTheRelay()
         forget(macTold || relayTold ? .unpaired : .unpairedUntold)
@@ -306,7 +316,7 @@ final class PhoneLink {
             }
         }
         if unpaired {
-            revoked()
+            if !unpairing { revoked() }
             return
         }
         follow(state)

@@ -712,6 +712,14 @@ struct ConnectionTests {
         #expect(MacEvent.addresses(in: line("10.0.0.2:4000")) == nil, "nor anything but a list")
         #expect(MacEvent.addresses(in: line(nil)) == [], "no addresses: none to try")
         #expect(MacEvent.addresses(in: Data(#"{"event":"other","addresses":["10.0.0.2:4000"]}"#.utf8)) == nil)
+        // Only a line that could be a `device` event is parsed (#1081), and every one that is one still is: whatever the
+        // order of its keys, with its words escaped, or in another encoding the parse reads.
+        #expect(MacEvent.addresses(in: Data(#"{"addresses":["10.0.0.2:4000"],"event":"device"}"#.utf8)) == ["10.0.0.2:4000"], "the event named last")
+        #expect(MacEvent.addresses(in: Data(#"{"event":"d\u0065vice","addresses":["10.0.0.2:4000"]}"#.utf8)) == ["10.0.0.2:4000"], "its name escaped")
+        #expect(MacEvent.addresses(in: Data(#"{"\u0065vent":"device","addresses":["10.0.0.2:4000"]}"#.utf8)) == ["10.0.0.2:4000"], "its key escaped")
+        let utf16 = try! #require(#"{"event":"device","addresses":["10.0.0.2:4000"]}"#.data(using: .utf16LittleEndian))
+        #expect(MacEvent.addresses(in: utf16) == ["10.0.0.2:4000"], "in UTF-16")
+        #expect(MacEvent.addresses(in: Data(#"{"event":"stream","text":"a device"}"#.utf8)) == nil, "a line of the session that is not one")
     }
 
     @Test func tooManyAddressesFromTheMacAreNotKept() async throws {
@@ -889,7 +897,11 @@ struct ConnectionTests {
         sender.stop()
         #expect(
             await Wait.until(10) { Int(transport.received) == paired.mac.sentInSession },
-            "every line the Mac sent came, and none twice: \(transport.received) of \(paired.mac.sentInSession)")
+            """
+            every line the Mac sent came, and none twice, asserted by count: fewer lines than the Mac sent is the loss this \
+            test is for, lines in flight dropped by their count that the phone never had; more is a line that came twice: \
+            \(transport.received) of \(paired.mac.sentInSession)
+            """)
         let resume = try #require(paired.mac.state.withLock { $0.attaches.last })
         #expect(resume.session != nil, "the session to resume, not a new one")
         #expect((resume.received ?? 0) >= had, "from the lines the phone had, counted at the attach")
@@ -934,6 +946,45 @@ struct ConnectionTests {
         #expect(connection.connection == .connected(.relay, relayReachable: true), "no address to move to: it goes on over the relay")
         #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [1, 0])
         #expect(try Self.presenceSignedOncePerChannel(paired) == nil)
+    }
+
+    /// The session ends (`stop`, 4.5) the moment a move lands (5.8, #1081): the Mac has resumed it at its address, the
+    /// relay channel is dropped, and the phone has not yet gone on with the new channel. The session ends at the Mac
+    /// there and then, on the channel it moved to, rather than a minute later when that channel is found gone; the bar
+    /// does not say connected over a session the person just ended; and nothing more is opened.
+    @Test func aStopAsTheSessionMovesEndsItWhereItMoved() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let connection = try Self.connection(paired, relay: relay, dialer: LateDialer(by: .milliseconds(400)))
+        connection.moveAgain = .milliseconds(100)
+        // What the Mac had at the stop, to compare with after.
+        @MainActor final class AtStop { var counts: (links: Int, relayConnections: Int, acks: Int)? }
+        let atStop = AtStop()
+        connection.whenMoved = { [weak connection] in
+            atStop.counts = (paired.mac.state.withLock { $0.links.count }, relay.connections.withLock { $0 }, paired.mac.ackCount)
+            connection?.stop()
+        }
+        let app = AppSession()
+        app.start(connection.transport(), as: .connecting)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
+        #expect(await Wait.until(30) { atStop.counts != nil }, "the session moves to the Mac's address, and is stopped as it does")
+        let stopped = try #require(atStop.counts)
+
+        #expect(
+            await Wait.until(10) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
+            "the session ends at the Mac at once, on the channel it moved to: the relay channel it left takes nothing more")
+        // Longer than a pause between attempts, and between rounds of the mover: any of them would have come by now.
+        try await Task.sleep(for: .milliseconds(1_500))
+        if case .outOfReach = connection.connection {} else {
+            Issue.record("no round is carried once stopped: the bar says \(connection.connection) over the session the person ended")
+        }
+        #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [2, 1], "attached, resumed at the address, and ended once")
+        #expect(paired.mac.state.withLock { $0.links.count } == stopped.links, "no new connection to the Mac's address")
+        #expect(relay.connections.withLock { $0 } == stopped.relayConnections, "nor to the relay")
+        #expect(paired.mac.ackCount == stopped.acks, "and nothing acknowledged after the stop")
     }
 
     @Test func everyProblemHasWordsOfItsOwn() {

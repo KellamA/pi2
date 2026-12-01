@@ -37,10 +37,14 @@ final class LineReader {
 		}
 	}
 
+	/// One writer at a time: a thread of the check's own (`Streamer`) writes beside the check, and `writeAll` may take
+	/// several writes for one line, between which another writer's would land inside it.
+	private let writing = NSLock()
+
 	func write(_ data: Data) {
 		var line = data
 		line.append(0x0A)
-		writeAll(descriptor, line)
+		writing.withLock { _ = writeAll(descriptor, line) }
 	}
 }
 

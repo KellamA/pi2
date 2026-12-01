@@ -89,9 +89,17 @@ enum MacEvent {
     /// are not kept, and the ones held stay. An event with no addresses is an empty list: the Mac has none to give now,
     /// and the phone tries none.
     static func addresses(in line: Data) -> [String]? {
+        // Every line of the session comes here, and the engine's client parses it after: only a line that could be a
+        // `device` event is parsed here too. One is an object whose `event` is the text "device", which a line in UTF-8
+        // holds either as those bytes or with an escape (`\u`); a line in UTF-16 or UTF-32, which the parse below also
+        // reads, has a zero byte. A line with none of the three is not one, whatever the order of its keys.
+        guard line.firstRange(of: deviceBytes) != nil || line.firstRange(of: escapeBytes) != nil || line.contains(0) else { return nil }
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any], object["event"] as? String == "device" else { return nil }
         guard let given = object["addresses"] else { return [] }
         guard let addresses = given as? [String], addresses.count <= PairingPayload.maxAddresses, addresses.allSatisfy(PairingPayload.isHostAndPort) else { return nil }
         return addresses
     }
+
+    private static let deviceBytes = Data(#""device""#.utf8)
+    private static let escapeBytes = Data(#"\u"#.utf8)
 }
