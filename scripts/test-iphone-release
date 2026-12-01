@@ -540,6 +540,43 @@ release_setting Widgets '"PI2_APP_ATTEST_ENVIRONMENT[config=Release]" = developm
 run "a setting this script checks, for one configuration" --dry-run
 expect_status 1
 expect_err "target Widgets (Release): PI2_APP_ATTEST_ENVIRONMENT[config=Release] is a conditional form of PI2_APP_ATTEST_ENVIRONMENT, which this script checks"
+# A setting for one build variant, named by one the script checks (#1123's security read): Xcode's read leaves the
+# variant's value out, as it does an architecture's. DEBUG compiled in, and the export declaration given, through it.
+reset_repo
+release_setting project '"PI2_X[variant=normal]" = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_X)";'
+release_setting pi2 '"PI2_Y[variant=normal]" = YES;'
+release_setting pi2 'INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = "$(PI2_Y)";'
+run "settings for one build variant, named by settings the script checks" --dry-run
+expect_status 1
+expect_err "the project (Release): PI2_X[variant=normal] is set for one build variant, which Xcode's read of the settings does not show"
+expect_err "target pi2 (Release): PI2_Y[variant=normal] is set for one build variant"
+expect_settings_calls 2
+# The architecture named inside a value, with no bracket (#1123's security read): the read answers it with no
+# architecture, the archive with arm64. The reader's case first, then each other way of naming it.
+reset_repo
+release_setting project 'PI2_FLAG_arm64 = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_FLAG_$(CURRENT_ARCH))";'
+run "DEBUG chosen by the architecture inside a value" --dry-run
+expect_status 1
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names the architecture (\$(PI2_FLAG_\$(CURRENT_ARCH))), which Xcode's read of the settings does not resolve as the archive would"
+expect_settings_calls 2
+reset_repo
+release_setting Widgets 'PI2_A = "${CURRENT_ARCH}";'
+release_setting Widgets 'PI2_B = "$(arch)";'
+release_setting ShareExtension 'PI2_C = "-D ${PI2_FLAG_${arch}}";'
+release_setting ShareExtension 'PI2_D = "$(CURRENT_ARCH:lower)";'
+run "the architecture named in a value in each other way" --dry-run
+expect_status 1
+expect_err "target Widgets (Release): PI2_A names the architecture (\${CURRENT_ARCH})"
+expect_err "target Widgets (Release): PI2_B names the architecture (\$(arch))"
+expect_err "target ShareExtension (Release): PI2_C names the architecture (-D \${PI2_FLAG_\${arch}})"
+expect_err "target ShareExtension (Release): PI2_D names the architecture (\$(CURRENT_ARCH:lower))"
+# A setting whose name only contains the word is not one.
+reset_repo
+release_setting pi2 'PI2_ARCHIVE_NOTE = "$(ARCHS) $(CURRENT_ARCHIVE) $(archive)";'
+run "settings whose names only begin like the architecture's" --dry-run
+expect_status 0
 # A conditional form of a setting it does not check, for an SDK, is Xcode's to resolve, and taken.
 reset_repo
 release_setting pi2 '"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphoneos*]" = AppIcon;'

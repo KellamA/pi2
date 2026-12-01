@@ -307,7 +307,10 @@ settings() {
 # What Xcode's read does not show, read from the project file itself (#1123). -showBuildSettings resolves a setting
 # with no architecture, so a setting made for one (`CODE_SIGN_ENTITLEMENTS_CONTENTS[arch=arm64]`, or DEBUG for arm64
 # alone) is in no answer while the archive, built for arm64, would use it: any setting of the kind is refused, since a
-# setting the script checks can name another by `$(…)`. A conditional form of a setting the script checks, for an SDK or
+# setting the script checks can name another by `$(…)`. The same for a setting made for one build variant (`[variant=…]`),
+# which the read does not resolve either, and for any value that names the architecture as a setting
+# (`$(CURRENT_ARCH)`, `${arch}`, inside another reference too), which the read answers with no architecture while the
+# archive answers arm64 (#1123's security read). A conditional form of a setting the script checks, for an SDK or
 # a configuration, is one the read resolves for this archive only; refused too, so that what is checked is written once.
 # And a configuration file (.xcconfig) the project is based on: its later edits would sit outside
 # iphone/pi2.xcodeproj/, which the owner reviews. The project has none of these; each is the owner's to add, here too.
@@ -333,8 +336,13 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" '
 		  (($c.buildSettings // {}) | keys[] | select(test("\\[")) | . as $k
 			| (capture("^\\s*(?<name>[^\\[\\s]*)").name) as $name
 			| if test("\\[\\s*arch\\s*=") then "\($where): \($k) is set for one architecture, which Xcode'\''s read of the settings does not show"
+			  elif test("\\[\\s*variant\\s*=") then "\($where): \($k) is set for one build variant, which Xcode'\''s read of the settings does not show"
 			  elif ($checked | index($name)) then "\($where): \($k) is a conditional form of \($name), which this script checks: set it plainly"
-			  else empty end)),
+			  else empty end),
+		  (($c.buildSettings // {}) | to_entries[]
+			| select([.key, (.value | if type == "array" then (.[] | tostring) else tostring end)]
+				| any(test("\\$[({]\\s*(CURRENT_ARCH|arch)\\s*(:[^)}]*)?[)}]")))
+			| "\($where): \(.key) names the architecture (\(.value | if type == "array" then map(tostring) | join(" ") else tostring end)), which Xcode'\''s read of the settings does not resolve as the archive would")),
 	($o[] | select(.isa == "PBXFileReference")
 		| select(((((.path // "") + " " + (.name // "")) | ascii_downcase | test("\\.xcconfig( |$)"))
 			or ([.lastKnownFileType, .explicitFileType] | index("text.xcconfig") != null)))
