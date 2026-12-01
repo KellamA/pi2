@@ -95,6 +95,25 @@ test('every action is pinned to a full commit, with its version beside it', () =
 	assert.ok(commits.size > 0, 'no action found at all: the pattern no longer reads the workflows');
 });
 
+test('relay.yml: no deploying job runs unless the check of its environment passed first', () => {
+	const relay = jobs(read('relay.yml'));
+	const checks = [...relay].filter(([, j]) => /node scripts\/check-environment\.mjs "\$ENVIRONMENT"/.test(j.code)).map(([name]) => name);
+	assert.equal(checks.length, 1, 'one job checks the environment');
+	const check = relay.get(checks[0]);
+	assert.equal(check.environment, null, 'the check names no environment, which would create it');
+	assert.equal(check.secrets, false);
+	assert.deepEqual(check.permissions, { actions: 'read', contents: 'read' });
+	assert.match(check.code, /ENVIRONMENT:\s*relay-\$\{\{\s*inputs\.relay\s*\}\}/);
+	const deploying = [...relay].filter(([, j]) => j.environment);
+	assert.deepEqual(deploying.map(([, j]) => j.environment).sort(), ['relay-development', 'relay-production']);
+	for (const [name, j] of deploying) {
+		assert.ok(j.needs.includes(checks[0]), `${name} does not wait for ${checks[0]}`);
+		// The job's own condition must not run it whatever the jobs it needs did (always(), failure(), !cancelled()).
+		assert.doesNotMatch(/^ {4}if:\s*(.+)$/m.exec(j.code)?.[1] ?? '', /always\(\)|failure\(\)|cancelled\(\)/, name);
+	}
+	assert.match(read('relay.yml'), /^permissions:\s*\{\}\s*(#.*)?$/m);
+});
+
 const release = jobs(read('release.yml'));
 const holdsKeys = [...release].filter(([, j]) => j.secrets || j.environment).map(([name]) => name);
 
