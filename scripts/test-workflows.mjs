@@ -49,7 +49,15 @@ function job(body) {
 	const environment = /^ {4}environment:\s*(\S+)/m.exec(text)?.[1] ?? null;
 	// The job's own lines only, comments left out, so that a comment naming a secret or a command does not count.
 	const code = body.filter(line => !/^\s*#/.test(line)).map(line => line.replace(/\s+#\s.*$/, '')).join('\n');
-	return { text, code, needs, permissions, environment, secrets: /\$\{\{\s*secrets\./.test(code) };
+	return { text, code, needs, permissions, environment, secrets: namesSecrets(text) };
+}
+
+/** Whether `text` gives a job any secret: `secrets` anywhere inside an expression (secrets.X, secrets['X'],
+ * toJSON(secrets), over several lines too), or a reusable workflow's `secrets: inherit`. Read on the text as written,
+ * comments included: GitHub expands an expression on any line of a `run:` block, a shell comment's too, and a YAML
+ * comment that holds one only makes this answer yes, never no. */
+function namesSecrets(text) {
+	return /\$\{\{(?:(?!\}\})[\s\S])*?\bsecrets\b/.test(text) || /^\s*secrets:\s*inherit\b/m.test(text);
 }
 
 /** Every job `name` waits for, directly or through others. */
@@ -66,6 +74,23 @@ function before(all, name, seen = new Set()) {
 // A package manager's command that runs install scripts unless told not to.
 const INSTALLS = /\b(?:npm\s+(?:ci|install|i|add|rebuild)|npx|yarn|pnpm)\b[^\n]*/g;
 const withScripts = code => (code.match(INSTALLS) ?? []).filter(command => !/--ignore-scripts\b/.test(command));
+
+test('a secret is seen in every form a workflow can name it', () => {
+	for (const named of [
+		'X: ${{ secrets.SPARKLE_PRIVATE_KEY }}',
+		"X: ${{ secrets['SPARKLE_PRIVATE_KEY'] }}",
+		'X: ${{secrets [ "SPARKLE_PRIVATE_KEY" ]}}',
+		'X: ${{ toJSON(secrets) }}',
+		'X: ${{ format(\'{0}\', secrets.A) }}',
+		'X: ${{\n  secrets.A\n}}',
+		'run: echo hi # ${{ secrets.A }}',
+		'    secrets: inherit',
+		'secrets: inherit # all of them',
+	]) assert.equal(namesSecrets(named), true, named);
+	for (const plain of ['run: echo "no secrets here"', 'X: ${{ vars.SPARKLE_PUBLIC_KEY }}', 'X: ${{ github.token }} secrets', '# secrets.X', 'X: ${{ inputs.secretsfolder }}']) {
+		assert.equal(namesSecrets(plain), false, plain);
+	}
+});
 
 test('every workflow is read', () => {
 	assert.ok(workflows.includes('release.yml') && workflows.includes('ci.yml') && workflows.includes('relay.yml'), workflows.join(', '));
@@ -124,6 +149,8 @@ test('release.yml: the reader of the jobs finds them', () => {
 
 test('release.yml: the run gives its token nothing, and each job says what its own may do', () => {
 	assert.match(read('release.yml'), /^permissions:\s*\{\}\s*(#.*)?$/m);
+	// Nor a secret to every job, through the workflow's own `env:` or anything else above the jobs.
+	assert.equal(namesSecrets(read('release.yml').split(/^jobs:\s*$/m)[0]), false, 'the workflow names a secret outside its jobs');
 	for (const [name, j] of release) assert.ok(j.permissions, `${name} names no permissions of its own`);
 });
 
