@@ -360,6 +360,27 @@ struct AppStartTests {
         #expect(try phone.keyring.keys.deviceKey() == nil && (try phone.link.pairingStore.load()) == nil)
     }
 
+    @Test func aSecondUnpairWhileTheFirstWaitsDoesNothing() async throws {
+        // #1117: Unpair called again while the first waits for the Mac returns at once, and the pairing ends once.
+        let relay = LyingRelay(.readyThenLeave)
+        let phone = try await Self.livePhone(relay: relay)
+        defer { phone.stop() }
+        phone.mac.rules.withLock { $0.forgetSelf = .silent }
+        var endings: [PhoneLink.Ending] = []
+        phone.link.onEnded = { endings.append($0) }
+
+        let first = Task { await phone.link.unpairThisIPhone() }
+        #expect(await Wait.until { phone.mac.state.withLock { $0.requests.contains("devices.forgetSelf") } })
+        let started = ContinuousClock.now
+        await phone.link.unpairThisIPhone()
+        #expect(ContinuousClock.now - started < .seconds(2), "the second call did not wait for the Mac")
+        #expect(phone.link.paired && endings.isEmpty, "and ended nothing: the first is still waiting")
+        await first.value
+        await Self.settle()
+        #expect(endings == [.unpaired], "ended once: \(endings)")
+        #expect(relay.leaves.withLock { $0.count } == 1, "one leave")
+    }
+
     /// A paired phone on the first screen of a launch that has not opened its pairing, as when the record did not read at
     /// launch (before the first unlock) and reads at the scan: a link with no connection, its relay `relay`.
     private static func firstScreenLink(_ phone: Phone, relay: any RelayConnector) throws -> PhoneLink {

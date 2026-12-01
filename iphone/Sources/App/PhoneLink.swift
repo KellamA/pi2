@@ -185,7 +185,9 @@ final class PhoneLink {
     /// `Routes.leaveWithin` for the relay, twenty seconds in all, after which the keys are wiped whatever came back.
     func unpairThisIPhone() async {
         // From here this call ends the pairing, once: the Mac's revocation in answer is not forgotten again by the watch,
-        // this one's or one a session opened during the wait starts.
+        // this one's or one a session opened during the wait starts. A second call while it runs does nothing: this one
+        // ends the pairing.
+        guard !unpairing else { return }
         watchGeneration += 1
         unpairing = true
         defer { unpairing = false }
