@@ -9,6 +9,11 @@ import UserNotifications
 /// button sends (`PushReply`). Nothing is answered from the notification itself: a card whose need is gone, whose kind
 /// no longer matches, or whose call the card does not show whole opens and answers nothing.
 ///
+/// **Only a notification the service extension made answers** (#1084): one whose token names a record the extension
+/// kept when it opened and verified the push (`PushNoticeRecords`), for the need, kind and wholeness recorded there.
+/// A push that skipped the extension can show any words with pi²'s buttons and name any need in its `userInfo`, but
+/// it has no record, so its button opens pi² on Needs you and answers nothing. A record is used once.
+///
 /// **Delivering in the background** (section 7, steps 2 to 5): the send is wrapped in a background task, so the person
 /// can leave pi² at once. On the channel the engine's answer ends it. While the Mac is out of reach the Outbox keeps
 /// the answer, and `mailbox` — the phone's relay path, where there is one — seals it into the Mac's mailbox, where it
@@ -26,15 +31,24 @@ enum PushActions {
     /// How long the mailbox put waits for the relay to be ready (section 7: the connection is given four seconds).
     static let relayLimit: Duration = .seconds(4)
 
-    /// Answers `response` when it carries a button that acts; a tap and **Open** answer nothing.
+    /// Answers `response` when it carries a button that acts, on a notification `records` holds the record of; a tap
+    /// and **Open** answer nothing, and nor does anything without a record (`records` nil included).
     static func run(
         _ response: PushResponse, session: AppSession, isOpen: @MainActor () -> Bool,
         outbox: Outbox?, mailbox: (any OutboxCourier)?,
+        records: (any PushNoticeRecords)?,
         takeAway: @MainActor (Set<String>) async -> Void,
         tell: (@MainActor (String) async -> Void)? = nil,
-        faceIDWithin: Duration? = nil, cardWithin: Duration? = nil
+        faceIDWithin: Duration? = nil, cardWithin: Duration? = nil, now: Date? = nil
     ) async {
-        guard let action = response.action, action != .open, let needID = response.need, !needID.isEmpty else { return }
+        guard let action = response.action, action != .open else { return }
+        // The record the extension kept of this notification, not what its `userInfo` says, names the need, its kind
+        // and what its buttons may do: a push that skipped the extension has none.
+        guard let records, let token = response.notice,
+              let record = PushNoticeCheck.record(for: response, in: records, now: now ?? Date()),
+              PushNoticeCheck.offers(action, record),
+              let needID = record.need, !needID.isEmpty
+        else { return }
         let time = BackgroundTime()
         time.begin()
         defer { time.end() }
@@ -51,6 +65,10 @@ enum PushActions {
         // Allow once acts only after the card has shown the whole call (4.5): the notification offered it only when
         // the Mac said the call is shown whole, and the card agrees here.
         if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return }
+        // One answer for one notification: the record is taken at the moment of answering, and only the run that took
+        // it answers. A record forgotten during the wait (its notification taken away, the pairing ended) answers
+        // nothing, and nor does a second press, or a second run, on the same notification.
+        guard records.take(token) else { return }
         let agent = need.agentName
         let outcome = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)
         switch outcome {
