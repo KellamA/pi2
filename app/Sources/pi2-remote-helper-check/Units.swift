@@ -81,11 +81,17 @@ enum Units {
 		for n in 0 ..< Admission.unknownFirstMessagesPerMinute { gate.unknownFirstMessage(from: .v4([10, 1, UInt8(n >> 8), UInt8(n & 0xFF)]), now: now + 61) }
 		Check.expect(!gate.firstMessage(from: IPAddress("10.0.0.7")!, now: now + 62), "after \(Admission.unknownFirstMessagesPerMinute) first messages from IPv4 addresses that found no device in a minute, none more from a new IPv4 address")
 		Check.expect(gate.firstMessage(from: IPAddress("10.0.0.7")!, now: now + 122), "and more a minute later")
-		let shakes = (0 ..< 20).filter { _ in gate.handshake(for: "dev_x", now: now) }.count
-		Check.expect(shakes == Admission.handshakesPerDevicePerMinute, "at most \(Admission.handshakesPerDevicePerMinute) handshakes a minute for one device", "\(shakes)")
-		Check.expect(gate.handshake(for: "dev_y", now: now), "which does not hold back another device")
+		// A device's handshakes, counted apart by whether they came from an address it attached from (#1115).
+		let attachedFrom = IPAddress("10.0.0.20")!
+		gate.found(from: attachedFrom, device: "dev_x", now: now)
+		let shakes = (0 ..< 20).filter { gate.handshake(for: "dev_x", from: .v4([10, 0, 1, UInt8($0)]), now: now) }.count
+		Check.expect(shakes == Admission.handshakesPerDevicePerMinute, "at most \(Admission.handshakesPerDevicePerMinute) handshakes a minute for one device from addresses it did not attach from", "\(shakes)")
+		let own = (0 ..< 20).filter { _ in gate.handshake(for: "dev_x", from: attachedFrom, now: now) }.count
+		Check.expect(own == Admission.handshakesPerDevicePerMinute, "which spend none of its \(Admission.handshakesPerDevicePerMinute) from the address it attached from, held to as many (#1115)", "\(own)")
+		Check.expect(gate.handshake(for: "dev_y", from: .v4([10, 0, 1, 0]), now: now), "which does not hold back another device")
+		Check.expect(gate.handshake(for: "dev_y", from: attachedFrom, now: now) && !gate.isKnown(attachedFrom, for: "dev_y", now: now), "nor is another device's address its own: an address is known for the device that attached from it")
 		// What the relay run's minute's wait after a seventh handshake showed before #1016, on the check's own clock.
-		Check.expect(gate.handshake(for: "dev_x", now: now + 61), "and the device has more a minute later")
+		Check.expect(gate.handshake(for: "dev_x", from: .v4([10, 0, 1, 0]), now: now + 61) && gate.handshake(for: "dev_x", from: attachedFrom, now: now + 61), "and the device has more a minute later")
 		let recorded = Bytes.random(48)
 		gate.remember(recorded, now: now)
 		Check.expect(gate.replayed(recorded, now: now + 5) && !gate.replayed(Bytes.random(48), now: now + 5), "a first message that found its device, seen again, is a replay; another is not")
@@ -130,7 +136,7 @@ enum Units {
 		let phone4 = IPAddress("192.168.1.20")!, phone6 = IPAddress("fe80::1c:2")!
 		for phone in [phone4, phone6] {
 			_ = gate.firstMessage(from: phone, now: now)
-			gate.found(from: phone, now: now)
+			gate.found(from: phone, device: "dev_phone", now: now)
 		}
 		var tried = 0
 		for n in 0 ..< 100_000 where unknown(onLink(n), at: now + 1 + Double(n) / 10_000_000) { tried += 1 }
@@ -144,14 +150,15 @@ enum Units {
 		Check.expect(gate.firstMessage(from: phone6, now: now + 3), "and a known address's own that found no device do not count against the others'")
 		Check.expect(gate.firstMessage(from: onLink(300_000), now: now + 62), "a minute after the flood stops, a new address on the link is tried again")
 
-		// Every kind of source flooded at once, from new addresses, and from as many known ones as are kept and more: what
-		// is tried in a minute stays within the bound the contract states (5.4).
+		// Every kind of source flooded at once, from new addresses, and from as many known ones as are kept and more (13
+		// devices of eight addresses each, more than five can be paired): what is tried in a minute stays within the bound
+		// the contract states (5.4).
 		let all = Admission(localPrefixes: [(IPAddress("2001:db8:aa:1::5")!, 64)])
 		let start = 10_000.0
 		for n in 0 ..< 100 {
 			let source = IPAddress.v4([10, 9, 0, UInt8(n)])
 			_ = all.firstMessage(from: source, now: start)
-			all.found(from: source, now: start + Double(n) / 1000)
+			all.found(from: source, device: "dev_\(n / Admission.knownPerDevice)", now: start + Double(n) / 1000)
 		}
 		Check.expect(all.isKnown(.v4([10, 9, 0, 99]), now: start + 1) && !all.isKnown(.v4([10, 9, 0, 0]), now: start + 1), "at most \(Admission.knownSourcesKept) known addresses are kept, the least recent let go first")
 		var inMinute = 0
@@ -168,6 +175,28 @@ enum Units {
 		Check.expect(inMinute <= Admission.maxTriedPerMinute && inMinute == 3 * Admission.unknownFirstMessagesPerMinute + Admission.knownSourcesKept * Admission.firstMessagesPerSourcePerMinute, "a flood of every kind at once, and from every known address, has at most \(Admission.maxTriedPerMinute) first messages tried in a minute", "\(inMinute)")
 		Check.expect(Admission.maxTriedPerMinute == 3_080, "which is 600 from each of three kinds of address and 20 from each of 64 known ones, as iphone.md 5.4 says")
 		Check.expect(!all.isKnown(.v4([10, 9, 0, 99]), now: start + Admission.knownFor + 1), "an address is known for \(Int(Admission.knownFor / 86_400)) days after its last first message that found a device")
+
+		knownShares()
+	}
+
+	/// Each device's share of the known addresses (#1103's second security read): one paired device attaching from many
+	/// addresses pushes out no other device's; and a revoked device's are forgotten at once.
+	static func knownShares() {
+		Check.section("each device's share of the known addresses, and a revoked device's forgotten (#1103's second security read)")
+		let gate = Admission(localPrefixes: [])
+		let now = 20_000.0
+		let phone = IPAddress("192.168.1.20")!
+		gate.found(from: phone, device: "dev_a", now: now)
+		func many(_ n: Int) -> IPAddress { .v4([192, 168, 2, UInt8(n)]) }
+		for n in 0 ..< Admission.knownSourcesKept { gate.found(from: many(n), device: "dev_b", now: now + 1 + Double(n)) }
+		Check.expect(gate.isKnown(phone, for: "dev_a", now: now + 100), "another device attaching from \(Admission.knownSourcesKept) addresses pushes out no other device's (before, it emptied the table of them)")
+		let kept = (0 ..< Admission.knownSourcesKept).filter { gate.isKnown(many($0), now: now + 100) }
+		Check.expect(kept == Array(Admission.knownSourcesKept - Admission.knownPerDevice ..< Admission.knownSourcesKept), "it keeps its own \(Admission.knownPerDevice) most recent", "\(kept)")
+		gate.found(from: phone, device: "dev_b", now: now + 200)
+		Check.expect(gate.isKnown(phone, for: "dev_a", now: now + 201) && gate.isKnown(phone, for: "dev_b", now: now + 201), "an address two devices attached from is known for each")
+		gate.forget(device: "dev_a")
+		Check.expect(!gate.isKnown(phone, for: "dev_a", now: now + 202) && gate.isKnown(phone, for: "dev_b", now: now + 202), "a revoked device's addresses are forgotten at once, and another device's kept")
+		Check.expect(gate.isKnown(many(Admission.knownSourcesKept - 1), for: "dev_b", now: now + 202) && !gate.isKnown(many(Admission.knownSourcesKept - Admission.knownPerDevice), now: now + 202), "the other device's newest still known, and its own least recent let go for the address it added")
 	}
 
 	/// When a phone's unfinished line ends its connection (#908), on a clock of the check's own: 30 seconds with nothing

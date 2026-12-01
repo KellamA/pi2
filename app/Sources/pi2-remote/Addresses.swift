@@ -135,6 +135,13 @@ package enum MacAddresses {
 /// beside a first message from an unknown source that finds its device (a phone's, or a replay, which `seen` and a
 /// device's handshakes bound) and a pairing's that reads (each a try of the window's
 /// three, unless its sender holds the secret).
+///
+/// A recorded first message cannot use up a phone's handshakes where it attached from (#1115). A KK first message holds
+/// no time and nothing the Mac gave, so the Mac answers a replay of it for as long as the device stays paired, and
+/// cannot tell it from the phone's own before answering: no replay memory of bounded size refuses it for that long. So a
+/// device's handshakes are counted apart by where the first message came from (`Share`): from an address that device
+/// attached from, which only its phone can make known (an attach), or from any other. A replay from anywhere else, or one
+/// the relay carried arriving here, spends only the second share.
 package final class Admission: @unchecked Sendable {
 	package static let maxPending = 8
 	package static let maxPendingPerSource = 4
@@ -142,9 +149,13 @@ package final class Admission: @unchecked Sendable {
 	/// First messages that found no paired device, from each kind of source: eight trials cost under a millisecond, so
 	/// this many a minute is cheap, and a real phone's, which find their device, are not counted in it (D1).
 	package static let unknownFirstMessagesPerMinute = 600
-	/// The sources a paired phone attached from, remembered by when it last did: tried past the limit for all (#1089).
-	/// Only an attach makes one known, never a first message that finds its device by trial, which a replay does too
-	/// (#1089's security read). The least recent goes first when more are; a real Mac's phones use a few.
+	/// The sources a paired phone attached from, remembered by when it last did, for the device that did: tried past the
+	/// limit for all (#1089), and counted in that device's own share of handshakes (#1115). Only an attach makes one
+	/// known, never a first message that finds its device by trial, which a replay does too (#1089's security read). At
+	/// most `knownPerDevice` for each device, the least recent of that device's going first, so that one device attaching
+	/// from many addresses pushes out no other's (#1103's second security read); `knownSourcesKept` in all, which five
+	/// devices never reach, the least recent of all going first past it. A real Mac's phones use a few each.
+	package static let knownPerDevice = 8
 	package static let knownSourcesKept = 64
 	package static let knownFor: TimeInterval = 30 * 24 * 3600
 	/// The most first messages tried in a minute, whatever is sent: each kind's unknown ones, and each known source's.
@@ -153,12 +164,14 @@ package final class Admission: @unchecked Sendable {
 	/// What the limit for all is counted by: an IPv4 address, an IPv6 address on the Mac's own link (each a source of its
 	/// own, and so free to a host there, which can take as many as it likes), or any other IPv6 /64.
 	package enum SourceKind: CaseIterable, Sendable { case ipv4, ownLink, elsewhere }
+	/// A device's handshakes a minute in each of its two shares (#1115): from addresses it attached from, and from others.
 	package static let handshakesPerDevicePerMinute = 6
 	package static let window: TimeInterval = 60
 	/// How long a connection may take to send its first message (D1): a phone sends it at once.
 	package static let firstMessageWithin: TimeInterval = 3
 	/// How long a first message that found its device is remembered, so that the same one again (a replay) is closed
-	/// before it uses up the device's handshakes (D1); and the most remembered.
+	/// before its trials (D1); and the most remembered. A cheap filter only: a replay older than this, or one the relay
+	/// carried, is new to it, and is held off the phone's handshakes by their shares (#1115).
 	package static let replayKept: TimeInterval = 600
 	package static let replayMax = 1024
 
@@ -167,8 +180,20 @@ package final class Admission: @unchecked Sendable {
 	private var pending: [IPAddress: Int] = [:]
 	private var firstMessages: [IPAddress: [TimeInterval]] = [:]
 	private var unknown: [SourceKind: [TimeInterval]] = [:]
-	private var known: [IPAddress: TimeInterval] = [:]
-	private var handshakes: [String: [TimeInterval]] = [:]
+	private var known: [Known: TimeInterval] = [:]
+	private var handshakes: [Share: [TimeInterval]] = [:]
+
+	/// A source a device attached from.
+	private struct Known: Hashable {
+		let source: IPAddress
+		let device: String
+	}
+
+	/// A device's handshakes, counted apart by whether their first message came from a source that device attached from.
+	private struct Share: Hashable {
+		let device: String
+		let known: Bool
+	}
 	private var seen: [Data: TimeInterval] = [:]
 
 	/// The Mac's own IPv6 prefixes, on its interfaces (an address and its prefix length), read at most every ten
@@ -253,19 +278,28 @@ package final class Admission: @unchecked Sendable {
 		unknown[kind, default: []].append(now)
 	}
 
-	/// A paired phone attached from `source` (`PhoneConnection`, once the attach and its presence signature are taken):
-	/// the source is known from now on, for `knownFor`.
-	package func found(from source: IPAddress, now: TimeInterval) {
-		let key = counted(source).key
+	/// A paired phone, `device`, attached from `source` (`PhoneConnection`, once the attach and its presence signature are
+	/// taken): the source is known for it from now on, for `knownFor`.
+	package func found(from source: IPAddress, device: String, now: TimeInterval) {
+		let key = Known(source: counted(source).key, device: device)
 		known = known.filter { now - $0.value < Self.knownFor }
 		known[key] = now
+		let mine = known.filter { $0.key.device == device }
+		if mine.count > Self.knownPerDevice, let oldest = mine.min(by: { $0.value < $1.value }) { known.removeValue(forKey: oldest.key) }
 		while known.count > Self.knownSourcesKept, let oldest = known.min(by: { $0.value < $1.value }) { known.removeValue(forKey: oldest.key) }
 	}
 
-	/// Whether a paired phone attached from `source` within `knownFor`.
-	package func isKnown(_ source: IPAddress, now: TimeInterval) -> Bool {
-		guard let at = known[counted(source).key] else { return false }
-		return now - at < Self.knownFor
+	/// Whether a paired phone attached from `source` within `knownFor`: any device, or `device` alone.
+	package func isKnown(_ source: IPAddress, for device: String? = nil, now: TimeInterval) -> Bool {
+		let key = counted(source).key
+		return known.contains { $0.key.source == key && (device == nil || $0.key.device == device) && now - $0.value < Self.knownFor }
+	}
+
+	/// `device` was revoked: the sources it attached from are no longer known, and its handshakes are forgotten, at once
+	/// (#1103's second security read), not after `knownFor`.
+	package func forget(device: String) {
+		known = known.filter { $0.key.device != device }
+		handshakes = handshakes.filter { $0.key.device != device }
 	}
 
 	/// How many first messages of this kind found no device in the last minute, forgetting older ones.
@@ -288,15 +322,19 @@ package final class Admission: @unchecked Sendable {
 		seen[Data(message.prefix(32))] = now
 	}
 
-	/// A handshake for `device`: allowed, or more than a few this minute (3.4).
-	package func handshake(for device: String, now: TimeInterval) -> Bool {
-		var mine = (handshakes[device] ?? []).filter { now - $0 < Self.window }
+	/// A handshake for `device`, whose first message came from `source`: allowed, or more than a few this minute in its
+	/// share (3.4, #1115). From a source `device` attached from, its own share, which no replay from elsewhere spends;
+	/// from any other, the other share.
+	package func handshake(for device: String, from source: IPAddress, now: TimeInterval) -> Bool {
+		handshakes = handshakes.filter { $0.value.contains { now - $0 < Self.window } }
+		let share = Share(device: device, known: isKnown(source, for: device, now: now))
+		var mine = (handshakes[share] ?? []).filter { now - $0 < Self.window }
 		guard mine.count < Self.handshakesPerDevicePerMinute else {
-			handshakes[device] = mine
+			handshakes[share] = mine
 			return false
 		}
 		mine.append(now)
-		handshakes[device] = mine
+		handshakes[share] = mine
 		return true
 	}
 }

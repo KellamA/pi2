@@ -661,6 +661,10 @@ package final class Remote: @unchecked Sendable {
 		// advertised, and the next `start`, which no longer names the device, drops it and makes the new key.
 		devices.removeAll { $0.id == device }
 		pushes.forget(device)
+		// The addresses it attached from are known no longer, on either path, nor its handshakes counted (#1103's second
+		// security read): a revoked phone's first messages find no device, and its addresses meet the limit for all again.
+		admission.forget(device: device.text)
+		relayEnd.admission.forget(device: device.text)
 		if keep(devices, homeKey: devices.isEmpty ? nil : HomeKey.random()), homeKey != nil { log("a new home key was made, after a revocation") }
 		// The phone is told first, signed by the identity key, which it acts on alone (3.6); then its channels end.
 		for connection in connections.values where connection.device == device {

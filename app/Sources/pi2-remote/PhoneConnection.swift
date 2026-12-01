@@ -288,7 +288,9 @@ final class PhoneConnection: @unchecked Sendable {
 
 	private func startConnection(_ message: Data) {
 		guard let pairing = remote.pairing else { return end() }
-		// A first message seen before from a device is a replay: it would only use up that device's handshakes (D1).
+		// A first message seen before from a device is a replay, closed before its trials (D1). Only within the replay
+		// memory's ten minutes and on this path: what keeps an older one, or one the relay carried, from the phone's
+		// handshakes is their shares, below (#1115).
 		guard !admission.replayed(message, now: remote.now) else {
 			Seldom.shared.say("\(path) replay", "a connection's first message from \(from) was one seen before (a replay); closed")
 			return end()
@@ -306,10 +308,12 @@ final class PhoneConnection: @unchecked Sendable {
 		}
 		admission.remember(message, now: remote.now)
 		// Finding the device by trial proves nothing of the sender: a recorded first message, replayed, finds it too. Its
-		// source becomes known only once the phone has attached (`attach`, #1089's security read).
+		// source becomes known only once the phone has attached (`attach`, #1089's security read), and the device's
+		// handshakes are counted apart by whether it came from a source the device attached from, so that replays from
+		// anywhere else spend none of the phone's own there (#1115).
 		let (device, handshake) = found
-		guard admission.handshake(for: device.text, now: remote.now) else {
-			Seldom.shared.say("\(path) handshakes", "more than \(Admission.handshakesPerDevicePerMinute) handshakes this minute for device \(device); closed")
+		guard admission.handshake(for: device.text, from: source, now: remote.now) else {
+			Seldom.shared.say("\(path) handshakes", "more than \(Admission.handshakesPerDevicePerMinute) handshakes this minute for device \(device) from where its first message came; closed")
 			return end()
 		}
 		self.device = device
@@ -555,7 +559,7 @@ final class PhoneConnection: @unchecked Sendable {
 			// that a flood of first messages that find no device does not keep it out (#1089). Not before: a replayed first
 			// message finds its device by trial and is answered, but the replayer lacks the phone's ephemeral and static keys,
 			// so it can open nothing on the channel and sign no attach for its binding.
-			self.admission.found(from: self.source, now: self.remote.now)
+			self.admission.found(from: self.source, device: device.text, now: self.remote.now)
 			channel.maxLineLength = Remote.phoneLineLimit
 			guard self.remote.attached(self, device: device, session: session, resumed: resumed, received: claim.received) else { return self.end() }
 		}
@@ -572,9 +576,9 @@ final class PhoneConnection: @unchecked Sendable {
 	/// the Mac, puts it there, by its `presenceKey` event or at the next `start` (`Remote.presenceKeyAccepted`, `start`).
 	///
 	/// How many an offer costs the engine: one `remote.attachBegin` and one `remote.presenceKey` for each channel, since a
-	/// channel carries one first line and ends after the answer; and a device has at most six handshakes a minute on
-	/// each path's limits (`Admission.handshakesPerDevicePerMinute`: one for home and direct, one for the relay, so twelve
-	/// in all), a first message seen before none, as for attaches.
+	/// channel carries one first line and ends after the answer; and a device has at most six handshakes a minute in
+	/// each of its two shares on each path's limits (`Admission.handshakesPerDevicePerMinute`: from sources it attached
+	/// from and from others, #1115; one set for home and direct, one for the relay, so 24 in all), as for attaches.
 	private func offer(_ offer: PresenceKeyOffer, channel: Channel, challenge: Data, pairing: PairingID, device: DeviceID, listed: ListedDevice) {
 		do {
 			try offer.verifyDevice(deviceKey: listed.deviceKey, pairing: pairing, device: device, binding: channel.handshakeHash)
