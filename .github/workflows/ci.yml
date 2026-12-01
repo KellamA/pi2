@@ -48,11 +48,14 @@ jobs:
       # both (#1041).
       runner: ${{ steps.runner.outputs.runner }}
     steps:
-      # Asked before anything of the change is checked out, so that the token this step holds reaches no step that runs
-      # the change's own files, and no other step of this job at all (docs/ci-runner.md, "The free check"). The
-      # conditions are exactly the Engine and App jobs' routing: a pull request from a branch of this repository, opened
-      # and pushed by the owner, on attempt 1, with the variable set — and then the shell asks only when the secret is
-      # not empty. The variable and the secret are checked in the shell rather than here so that the log says why the
+      # Asked before anything of the change is checked out, and the token is in this step's environment alone: no other
+      # step is given it, and none runs before it (docs/ci-runner.md, "The token"). That is not a wall between steps. On
+      # GitHub's runners a later step of the same job runs with sudo and could read the token out of the runner's own
+      # memory, and scripts/ci-changes, the change's own copy, runs later in this job. A change that wanted the token that
+      # way could as well edit this file to print it, which no step can prevent, and what it would get is a read-only look
+      # at the repository's administration. The conditions are exactly the Engine and App jobs' routing: a pull request
+      # from a branch of this repository, opened and pushed by the owner, on attempt 1, with the variable set — and then
+      # the shell asks only when the secret is not empty. The variable and the secret are checked in the shell rather than here so that the log says why the
       # owner's runner was not asked for, which a skipped step does not. A pull request from a fork gets no secrets at
       # all, and the conditions leave one out too, so one never reaches this step.
       - id: runners
