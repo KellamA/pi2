@@ -60,6 +60,7 @@ import {
 	attachTaken,
 	checkAttach,
 	type Device,
+	deviceHolds,
 	deviceLeft,
 	devicesState,
 	fromBase64url,
@@ -81,6 +82,8 @@ import {
 	UNKEPT_WITHIN,
 	helperGone,
 	activeDevices,
+	owedAtRelay,
+	relayRemoved,
 	remoteHooks,
 	requestLogged,
 	sessionsChanged,
@@ -319,6 +322,8 @@ function startHelper(): void {
 		switches: state.remote,
 		pairing: state.pairing,
 		devices: activeDevices().map(({ id, deviceKey, channelKey, recordKey, presenceKey }) => ({ id, deviceKey, channelKey, recordKey, presenceKey })),
+		// Revoked devices the relay may still list (3.6 step 3, #1088): pi² Remote removes each there at its next `ready`.
+		unremoved: owedAtRelay(),
 		minimumBuild: MINIMUM_PHONE_BUILD,
 	});
 }
@@ -506,6 +511,8 @@ export const helperRequests: Record<string, (current: Helper, params: Params) =>
 			current.relay = relay;
 			lastWord = { relay, pairing: devicesState().pairing };
 			sessionsChanged();
+			// A word that this pairing is at another relay or at none ends what is owed to the relay (`owedAtRelay`, #1088).
+			reconsider();
 		}
 		if (params.addresses !== undefined) {
 			if (!addressList(params.addresses)) throw new Error("The addresses are not the Mac's addresses.");
@@ -583,6 +590,11 @@ export const helperRequests: Record<string, (current: Helper, params: Params) =>
 	 * checks the notice again against the device key in its own record: what pi² Remote says alone revokes nothing.
 	 */
 	"remote.left": async (_current, params) => deviceLeft(params),
+	/**
+	 * `{ device }`: the relay answered pi² Remote's `removeDevice` for a revoked device (3.6 step 3, #1088), so the
+	 * revocation is no longer owed to it (`owedAtRelay`), and pi² Remote is not kept running for it.
+	 */
+	"remote.relayRemoved": async (_current, params) => relayRemoved(params),
 };
 
 /** What pi² Remote may say of the relay path (6.5): none wanted, why it cannot run, or how it runs. */
@@ -665,6 +677,9 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 	if (!remoteOn()) throw new Error("Reach from an iPhone is off on this Mac.");
 	const record = pairedDevice(device);
 	if (record !== undefined && record.suspendedAt !== null) throw new Error("This device is suspended. Resume it on the Mac's Devices page.");
+	// Past its minute's share of logged requests, the item is left for a later take, before its nonce is stored: an Outbox
+	// that empties at once loses nothing (#1088).
+	if (record !== undefined && !loggedRoom(device)) throw new Error(TOO_MANY_LOGGED);
 	const item = params.item as { request?: { method?: unknown }; signed?: unknown } | undefined;
 	const named = typeof item?.request?.method === "string" ? item.request.method.slice(0, 128) : null;
 	let checked: Awaited<ReturnType<typeof checkRequestItem>>;
@@ -684,8 +699,9 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 	let why: string | undefined;
 	try {
 		// What a live session's request does, the same function: its table on the path, the log (on disk first when it
-		// widens), and the person notified of a widening request (4.4).
-		outcome = await deviceRequest(pairedDevice(device)!, "mailbox", client, method, given, (body) => {
+		// widens), and the person notified of a widening request (4.4). It checks the device again, with nothing awaited
+		// before the handler: one revoked or suspended, or remote access turned off, while the nonce was stored is refused (#1088).
+		outcome = await deviceRequest(device, "mailbox", client, method, given, (body) => {
 			why = typeof body.error === "string" ? body.error : undefined;
 		});
 	} catch (error) {
@@ -700,7 +716,8 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 	} finally {
 		drop(client);
 	}
-	receipt(device, id, method, outcome, why);
+	// A device revoked meanwhile is on pi² Remote's list no longer: nothing is left for it.
+	if (pairedDevice(device) !== undefined) receipt(device, id, method, outcome, why);
 	return { taken: true, outcome };
 }
 
@@ -1139,7 +1156,38 @@ async function deviceLine(id: string, message: unknown): Promise<void> {
 		reply({ error: "Request parameters must be an object" });
 		return;
 	}
-	await deviceRequest(device, session.path, session.client, method, params as Params, reply);
+	await deviceRequest(device.id, session.path, session.client, method, params as Params, reply);
+}
+
+/**
+ * The most requests the devices' log records that one device may have run in a minute, every path together (#1088).
+ * `PI2_DEVICE_LOGGED_PER_MINUTE`, a development engine's test switch, raises it for the tests that walk a device's table.
+ */
+export const LOGGED_PER_MINUTE = (() => {
+	const given = Number(testSwitch("PI2_DEVICE_LOGGED_PER_MINUTE"));
+	return Number.isSafeInteger(given) && given > 0 ? given : 60;
+})();
+/** What a device is answered past LOGGED_PER_MINUTE; a mailbox item is left for a later take instead. */
+export const TOO_MANY_LOGGED = `This phone sent more than ${LOGGED_PER_MINUTE} requests in a minute. Wait a minute, then try again.`;
+/** When each device's logged requests ran, this last minute: at most LOGGED_PER_MINUTE times a device. */
+const loggedRan = new Map<string, number[]>();
+
+/**
+ * Whether `device` may run one more request the log records now (#1088): fewer than LOGGED_PER_MINUTE in the last
+ * minute. So that one device's flood of harmless requests cannot quickly push its own earlier entries out of the log
+ * (4.4): the log keeps a device's newest 1,000 done entries, and at this rate a flood takes at least a quarter of an
+ * hour to turn them over, while what the log keeps apart (`ofRecord`) is never pushed out by ordinary ones at all.
+ */
+function loggedRoom(device: string, now = Date.now()): boolean {
+	for (const [id, times] of loggedRan) if (times.length === 0 || now - times.at(-1)! >= 60_000) loggedRan.delete(id);
+	const recent = (loggedRan.get(device) ?? []).filter((at) => now - at < 60_000);
+	if (recent.length > 0) loggedRan.set(device, recent);
+	return recent.length < LOGGED_PER_MINUTE;
+}
+
+/** One logged request of `device` about to run, counted (`loggedRoom`). */
+function loggedSpent(device: string, now = Date.now()): void {
+	loggedRan.set(device, [...(loggedRan.get(device) ?? []), now].slice(-LOGGED_PER_MINUTE));
 }
 
 /**
@@ -1187,7 +1235,7 @@ function withPicture(out: string, data: string): string {
  * the request as done. What throws here before the answer (a fault of the engine's) is the caller's to catch, with
  * `DEVICE_LINE_FAILED`'s words.
  */
-async function deviceRequest(device: Device, path: DevicePath, client: Client, method: string, params: Params, reply: (body: Record<string, unknown>, picture?: string) => void): Promise<"done" | "failed" | "refused"> {
+async function deviceRequest(deviceId: string, path: DevicePath, client: Client, method: string, params: Params, reply: (body: Record<string, unknown>, picture?: string) => void): Promise<"done" | "failed" | "refused"> {
 	// One answer per request id (#905): once the reply has gone out, a fault in a step after it sends nothing more.
 	let answered = false;
 	const answerOnce = (body: Record<string, unknown>, picture?: string) => {
@@ -1204,7 +1252,7 @@ async function deviceRequest(device: Device, path: DevicePath, client: Client, m
 	// names, which would clean and mask the whole of what was refused (#940's security read).
 	const summary = tooLong === null ? summarize(requestLogged(method), params as Params) : `${requestLogged(method)}: refused for the text it carries`;
 	const record = (outcome: "done" | "refused" | "failed", why?: string) =>
-		void logDevice({ device: device.id, path, method: requestLogged(method), summary, presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
+		void logDevice({ device: deviceId, path, method: requestLogged(method), summary, presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
 	if (tooLong !== null) {
@@ -1223,9 +1271,28 @@ async function deviceRequest(device: Device, path: DevicePath, client: Client, m
 	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
 	const widens = answer === "face";
 	const writeLog = (outcome: "done" | "failed", why?: string) =>
-		logDevice({ device: device.id, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }) }, widens).catch((error) =>
+		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
+	// The device again, at the last moment, with nothing awaited from here to the handler (#1088): a mailbox item waited
+	// on its nonce's read and write, and a revocation, a suspension or remote access turned off meanwhile stops it here.
+	const gone = deviceHolds(deviceId);
+	const device = pairedDevice(deviceId);
+	if (gone !== null || device === undefined) {
+		const why = gone ?? "No such device is paired with this Mac.";
+		answerOnce({ error: why });
+		record("refused", why);
+		return "refused";
+	}
+	// No more than LOGGED_PER_MINUTE requests the log records, a minute (#1088).
+	if (logged) {
+		if (!loggedRoom(deviceId)) {
+			answerOnce({ error: TOO_MANY_LOGGED });
+			record("refused", TOO_MANY_LOGGED);
+			return "refused";
+		}
+		loggedSpent(deviceId);
+	}
 	// Tell me when it answers (7): waited for from before the run the message starts, which may end before it is answered.
 	const conversation = (params as Params).id;
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
