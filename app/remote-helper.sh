@@ -15,9 +15,11 @@
 #       signs the helper ad hoc, with no entitlement and no profile: a development build's, whose helper runs only ad
 #       hoc and keeps its keys in files, and an unsigned release build's (CI's).
 #   remote-helper.sh sign <app> <signing identity> <provisioning profile>
-#       a release build's, before the app is signed: checks the Developer ID provisioning profile for dev.pi2.app.remote
-#       whole against the identity's team and certificate (remote-helper-signing.mts), refusing it before anything uses
-#       it, then embeds it as Contents/embedded.provisionprofile, where macOS looks for it, and signs the helper with the
+#       a release build's, before the app is signed: copies the Developer ID provisioning profile for dev.pi2.app.remote
+#       into a folder of its own, checks that copy whole against the identity's team and certificate
+#       (remote-helper-signing.mts, with Node 26 or later, which must exit 0 and print its one line saying so), refusing
+#       it before anything uses it, then embeds that same copy as Contents/embedded.provisionprofile, where macOS looks
+#       for it (#1134), and signs the helper with the
 #       hardened runtime, a timestamp and remote-helper.entitlements, its Keychain access group and its App ID under
 #       the identity's team (#1105), and nothing more. With an identity and no profile it refuses: a helper signed
 #       without one could not open its Keychain, and a release must never ship it.
@@ -39,6 +41,10 @@ refuse() {
 
 # pi² Remote's App ID, the one bundle id the entitlements and the profile are for.
 HELPER_ID=dev.pi2.app.remote
+# The oldest Node the repository builds with (README.md, docs/development.md; CI and the release job use 26). Node 23.6
+# to 24.1 run remote-helper-signing.mts without its main part, so its check of the profile would print nothing and
+# exit 0 there (#1134): the line it prints when a profile passes is required as well, whatever the Node.
+NODE_LEAST=26
 ENTITLEMENTS="${0:A:h}/remote-helper.entitlements"
 
 # remote-helper.entitlements for team $1, written to $2: normalised by plutil, which drops its comments, as Apple asks
@@ -99,24 +105,35 @@ PLIST
     [[ -f "$PROFILE" && ! -L "$PROFILE" && -s "$PROFILE" ]] || refuse "pi² Remote's provisioning profile, $PROFILE, is not a file"
     BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$REMOTE/Contents/Info.plist")"
     [[ "$BUNDLE_ID" == "$HELPER_ID" ]] || refuse "pi² Remote's bundle id is $BUNDLE_ID, not $HELPER_ID, the App ID its entitlements and profile are for: only a release build is signed with them"
+    command -v node >/dev/null || refuse "node is needed to check pi² Remote's provisioning profile (remote-helper-signing.mts)"
+    [[ "$(node --version)" =~ '^v([0-9]+)\.' ]] && (( match[1] >= NODE_LEAST )) \
+      || refuse "pi² Remote's provisioning profile is checked with Node $NODE_LEAST or later, and the node on PATH is older"
+    # A folder of the script's own (mktemp -d: mode 700), removed however it ends; the trap keeps the exit status.
+    WORK="$(mktemp -d)"
+    trap 'rm -rf "$WORK"' EXIT
+    # The profile is read once, into that folder: the copy is what is checked and what is embedded, so that the file
+    # given cannot change between the two (#1134).
+    cp "$PROFILE" "$WORK/profile"
     # The team is the one the identity signs with: read from a signature it makes, without a timestamp, which the
     # signing below replaces.
     codesign --force --timestamp=none --sign "$IDENTITY" "$REMOTE"
     TEAM="$(codesign -d --verbose=2 "$REMOTE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
     [[ "$TEAM" =~ '^[A-Z0-9]{10}$' ]] || refuse "the signing identity signs with no team, so pi² Remote's Keychain group cannot be named"
-    WORK="$(mktemp -d)"
-    trap 'rm -rf "$WORK"' EXIT
     # The profile, checked whole before it is embedded or signed with (#1127): by the rules
     # app/check-release-build.mts holds the finished build to (remote-helper-signing.mts), for the team and the
     # certificate of that same signature. It says what is wrong, not the profile or the team. macOS checks the profile's
     # signature at every launch of the helper, which the release check makes happen once.
     codesign -d --extract-certificates="$WORK/certificate" "$REMOTE" 2>/dev/null || true
     [[ -s "$WORK/certificate0" ]] || refuse "the certificate the signing identity signs with could not be read, so the provisioning profile cannot be checked against it"
-    command -v node >/dev/null || refuse "node is needed to check pi² Remote's provisioning profile (remote-helper-signing.mts)"
-    node "${0:A:h}/remote-helper-signing.mts" profile "$PROFILE" --team "$TEAM" --certificate "$WORK/certificate0" \
+    CHECKED="$(node "${0:A:h}/remote-helper-signing.mts" profile "$WORK/profile" --team "$TEAM" --certificate "$WORK/certificate0")" \
       || refuse "pi² Remote's provisioning profile is not one it may be signed with, for the reasons above: make it as docs/releasing.md says, for $HELPER_ID with the Developer ID Application certificate SIGN_IDENTITY names"
+    # Exit 0 alone is not enough: the check passes only by saying so, in exactly its line (checkedLine), so that one
+    # that never ran cannot pass (#1134). What it said otherwise is not printed.
+    [[ "$CHECKED" =~ '^Checked: a Developer ID profile for dev\.pi2\.app\.remote, for macOS alone, of the team given, that authorises its Keychain group, until [0-9]{4}-[0-9]{2}-[0-9]{2}; it names [1-9][0-9]* certificates?, the one given among them\.$' ]] \
+      || refuse "the check of pi² Remote's provisioning profile (remote-helper-signing.mts) did not say that it checked the provisioning profile, so it may not have run: nothing is signed with it"
+    print -r -- "$CHECKED"
     expand_entitlements "$TEAM" "$WORK/remote.entitlements"
-    cp "$PROFILE" "$EMBEDDED"
+    cp "$WORK/profile" "$EMBEDDED"
     chmod 644 "$EMBEDDED"
     codesign --force --options runtime --timestamp --entitlements "$WORK/remote.entitlements" --sign "$IDENTITY" "$REMOTE"
     # What the signature holds is exactly what was meant, and the hardened runtime.
