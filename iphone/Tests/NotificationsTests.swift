@@ -525,6 +525,37 @@ struct NotificationsTests {
         #expect(answers(transport).count == 1)
     }
 
+    /// One record answers once, taken at the moment of answering: two runs of the same notification at once send one
+    /// answer, and a record forgotten while the run waited for Face ID (its notification taken away) sends none.
+    @Test func aRecordIsTakenOnceAtTheMomentOfAnswering() async throws {
+        let transport = CardTransport(
+            needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])],
+            inbox: [["id": "n1", "kind": "approval", "conversationId": 9, "callId": "c1", "tool": "bash",
+                     "arguments": ["command": "npm test"], "title": "T", "agentName": "Forge", "rootConversationId": 9]])
+        let engine = session(on: transport)
+        let deny = response(.deny)
+        async let first: Void = PushActions.run(
+            deny, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .seconds(2), cardWithin: .seconds(5))
+        async let second: Void = PushActions.run(
+            deny, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .seconds(2), cardWithin: .seconds(5))
+        _ = await (first, second)
+        #expect(answers(transport).count == 1, "two runs of one notification answered \(answers(transport).count) times")
+
+        // Taken away while Face ID was still to open the session: nothing goes once it does.
+        let open = Mutex(false)
+        let later = response(.deny)
+        async let waiting: Void = PushActions.run(
+            later, session: engine, isOpen: { open.withLock { $0 } }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .seconds(5), cardWithin: .seconds(5))
+        try await Task.sleep(for: .milliseconds(300))
+        records.forget(needs: ["n1"])
+        open.withLock { $0 = true }
+        await waiting
+        #expect(answers(transport).count == 1)
+    }
+
     /// While pi² is in front, a push is presented only with the extension's record of it; the app's own local
     /// notifications always are.
     @Test func onlyAVerifiedPushIsPresentedWhilePiIsInFront() throws {

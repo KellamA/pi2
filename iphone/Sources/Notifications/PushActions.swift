@@ -65,8 +65,10 @@ enum PushActions {
         // Allow once acts only after the card has shown the whole call (4.5): the notification offered it only when
         // the Mac said the call is shown whole, and the card agrees here.
         if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return }
-        // One answer for one notification: its record goes as the answer does.
-        records.forget(token)
+        // One answer for one notification: the record is taken at the moment of answering, and only the run that took
+        // it answers. A record forgotten during the wait (its notification taken away, the pairing ended) answers
+        // nothing, and nor does a second press, or a second run, on the same notification.
+        guard records.take(token) else { return }
         let agent = need.agentName
         let outcome = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)
         switch outcome {

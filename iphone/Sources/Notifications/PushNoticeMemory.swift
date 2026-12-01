@@ -25,6 +25,10 @@ final class PushNoticeMemory: PushNoticeRecords, @unchecked Sendable {
         lock.withLock { records[token] = nil }
     }
 
+    func take(_ token: String) -> Bool {
+        lock.withLock { records.removeValue(forKey: token) != nil }
+    }
+
     func forget(needs: Set<String>) {
         lock.withLock { records = records.filter { $0.value.need.map { !needs.contains($0) } ?? true } }
     }

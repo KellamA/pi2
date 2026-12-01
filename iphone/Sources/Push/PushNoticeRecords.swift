@@ -55,8 +55,11 @@ protocol PushNoticeRecords: Sendable {
     func keep(_ record: PushNoticeRecord, as token: String) throws
     /// The record kept under `token`, or nil.
     func read(_ token: String) throws -> PushNoticeRecord?
-    /// Forgets one record: its button was used.
+    /// Forgets one record: it is old.
     func forget(_ token: String)
+    /// Forgets one record and says whether it was there: true for exactly one caller, however many try at once, so that
+    /// one notification answers once. A button answers only after this said true.
+    func take(_ token: String) -> Bool
     /// Forgets the records of these needs: their notifications were taken away.
     func forget(needs: Set<String>)
     /// Forgets every record: the pairing ended.
@@ -180,9 +183,15 @@ struct PushNoticeKeychain: PushNoticeRecords {
     }
 
     func forget(_ token: String) {
+        _ = take(token)
+    }
+
+    /// The Keychain deletes an item once: only the call that deleted it hears `errSecSuccess`.
+    func take(_ token: String) -> Bool {
+        guard PushNoticeToken.isWellFormed(token) else { return false }
         var query = base()
         query[kSecAttrAccount as String] = token
-        SecItemDelete(query as CFDictionary)
+        return SecItemDelete(query as CFDictionary) == errSecSuccess
     }
 
     func forget(needs: Set<String>) {
