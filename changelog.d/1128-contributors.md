@@ -1,3 +1,0 @@
-### For contributors
-- `scripts/iphone-sim test` now bounds its waits by the clock: the boot gives up after five minutes, and the wait for SpringBoard after two, however slow each look at it is. SpringBoard must now last 20 seconds, past the latest crash seen (18.5 seconds after its start), not 15. The help and `docs/agents.md` say that `test` leaves the simulator booted until `delete`.
-- The value an iPhone notice record names its pairing by now puts each id after its length rather than a zero byte, so it holds for any two ids. Records kept before this change name a value no pairing has: each answers nothing and is forgotten the first time it is found.

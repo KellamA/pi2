@@ -1,2 +1,0 @@
-### For contributors
-- A signed release build goes on to embed pi² Remote's provisioning profile only once `app/remote-helper-signing.mts` has exited 0 **and** printed its one `Checked: …` line, which now names the profile's expiry; a check that prints nothing and exits 0, as on Node 23.6 to 24.1, which run the module without its main part, is a refusal, and so is a Node older than 26. `app/remote-helper.sh` reads the profile once, into a temporary folder of its own, and checks and embeds that same copy.
