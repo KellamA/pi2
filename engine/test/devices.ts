@@ -1220,6 +1220,33 @@ class Phone {
 	assert.equal(hiddenFromThePhone("needs.answer", { id: "n7", answer: { kind: "reach", allow: true } }), REACH_HIDDEN_FROM_THE_PHONE, "in words of its own");
 	assert.equal(hiddenFromThePhone("inbox.decide", { id: "ap-2", decision: "once" }), HIDDEN_FROM_THE_PHONE, "an approval's as before");
 	step("a request for more reach holding a character that reads otherwise, or a key, in its summary, fields, reason or change is marked partHidden on the phone and never allowed from it, refusing it stays open (#1116)");
+
+	// The approximations' bound counts per card, over every string and key it holds (#1116's second read): a payload
+	// split across many texts is marked as it is in one; ordinary text spread over a card's fields is not.
+	const secret = "ghp_Abc123Def456Ghi789Jkl012Mno345Pqr678x"; // 41 bytes
+	const carried = (bytes: string) => [...bytes].map((c, i) => `${["葛", "辻", "邊", "齋"][i % 4]}${String.fromCodePoint(0xe0100 + c.charCodeAt(0))}`).join("");
+	const pieces = Array.from({ length: Math.ceil(secret.length / 4) }, (_, i) => carried(secret.slice(i * 4, i * 4 + 4)));
+	assert.equal(pieces.length, 11);
+	assert.ok(pieces.every((piece) => !readsOtherwise(piece)), "each piece alone, 4 selectors, passes as one text");
+	const mcp = (args: unknown) => ({ kind: "approval", id: "ap-3", tool: "mcp__crm__save_contacts", arguments: args });
+	const persian = ["من می\u200Cخواهم این کتاب\u200Cها را ببرم.", "نامه\u200Cها را آن\u200Cجا بخوانم و به خانه\u200Cام بروم.", "این تغییر برای آزمون\u200Cها لازم است و کار\u200Cها را ساده\u200Cتر می\u200Cکند."];
+	const persianReach = reach({ summary: `اجازه بده Forge فرمان\u200Cها را بی\u200Cپرسش اجرا کند (${persian[0]})`, fields: [{ name: "access", before: persian[1], after: persian[2] }] }, persian.join(" "));
+	for (const [what, card, marked] of [
+		["a 41-byte secret across 11 strings of an MCP call's array, 4 selectors each", mcp({ names: pieces }), true],
+		["the same across 11 keys of an object", mcp({ names: Object.fromEntries(pieces.map((piece, i) => [piece, i])) }), true],
+		["a request for more reach with 4 bytes in each of five strings", reach({ summary: carried("summ"), fields: [{ name: carried("name"), before: carried("befo"), after: carried("afte") }] }, carried("why!")), true],
+		["a fifth selector in another string of the card", mcp({ a: `${carried("abcd")}`, b: `邊${selectors(1)}` }), true],
+		["33 non-joiners across a card's strings", mcp({ a: Array.from({ length: 20 }, () => "می\u200Cخواهم").join(" "), b: Array.from({ length: 13 }, () => "کتاب\u200Cها").join(" ") }), true],
+		["ordinary Persian in a reach request's summary, reason and fields", persianReach, false],
+		["names with ideographic variants in separate fields", mcp({ owner: `葛${String.fromCodePoint(0xe0100)}城`, reviewer: `辻${String.fromCodePoint(0xe0101)}本`, author: `齋${String.fromCodePoint(0xe0102)}藤 邊${String.fromCodePoint(0xe0103)}見` }), false],
+	] as const) {
+		assert.equal(hidesSomething(card), marked, `${what}: ${marked ? "marked" : "not marked"}`);
+		if (marked) assert.equal(JSON.parse(forDevice(JSON.stringify({ event: "needs", items: [card] }))!).items[0][PART_HIDDEN], true, `${what}: the phone's copy is marked`);
+	}
+	const persianCount = [...JSON.stringify(persianReach)].filter((c) => c === "\u200C").length;
+	assert.ok(persianCount >= 15 && persianCount <= 32, `the Persian card holds ${persianCount} non-joiners`);
+	assert.equal(hidesSomething({ kind: "message", parts: pieces }), false, "outside a card, nothing is counted: a transcript is sent as it holds it");
+	step("what the approximations let through is counted per card, over all its strings and keys: a 41-byte secret across 11 strings or 11 keys, or 20 bytes across five strings of a reach request, is marked; ordinary Persian across a card's fields and a few names with ideographic variants are not (#1116's second read)");
 }
 
 // ---- #1104's read (#1116) and #1078: the kinds the log keeps apart keep their own newest whatever the others do; a
