@@ -13,7 +13,8 @@
 // production, one of its two shapes (#1162): on a domain, one custom domain and no other route with no workers.dev
 // address (a public app's, behind the zone's rate limit), or on workers.dev, its workers.dev address and no route (a
 // relay for the owner alone, with no rule at Cloudflare's edge; docs/relay.md, "A relay for yourself alone"); and App
-// Attest's production environment with the categories of TestFlight and App Store builds alone (PRODUCTION_ATTEST).
+// Attest's production environment, for pi² for iPhone's bundle id, with the categories of TestFlight and App Store
+// builds alone (PRODUCTION_ATTEST).
 // Anything else refuses, a dry run included, so CI fails a pull request that changes one.
 //
 // Then it runs `wrangler deploy` as scripts/isolated.mjs runs a tool: a throwaway home folder, Wrangler's usage events
@@ -57,10 +58,12 @@ const OBJECTS = [
 const MIGRATIONS = [{ tag: "v1", new_sqlite_classes: ["Pairing", "AttestKey", "Address"] }];
 // The runtime: Node's modules off, and the date wrangler.jsonc names. A later date or another flag is changed here too.
 const COMPATIBILITY = { date: "2026-11-01", flags: ["no_nodejs_compat", "no_nodejs_compat_v2"] };
-// What the production relay takes of App Attest (README.md, "Settings"): its production environment alone, never the
-// development one, which any development-signed build attests in; and Apple's categories of TestFlight and App Store
-// builds (2 and 4), and `none` for an iOS that gives none. Changed here in the same pull request as wrangler.jsonc.
-const PRODUCTION_ATTEST = { APP_ATTEST_ENVIRONMENTS: "production", APP_ATTEST_CATEGORIES: "2,4,none" };
+// What the production relay takes of App Attest (README.md, "Settings"): pi² for iPhone's bundle id alone (#1140), the
+// app target's in iphone/pi2.xcodeproj, which test-deploy.mjs holds it to, so that no other app of the team can join;
+// its production environment alone, never the development one, which any development-signed build attests in; and
+// Apple's categories of TestFlight and App Store builds (2 and 4), and `none` for an iOS that gives none. Changed here
+// in the same pull request as wrangler.jsonc.
+const PRODUCTION_ATTEST = { APP_ATTEST_BUNDLE_ID: "dev.pi2.ios", APP_ATTEST_ENVIRONMENTS: "production", APP_ATTEST_CATEGORIES: "2,4,none" };
 // What Wrangler's resolved configuration may hold that is not empty. Anything else (a binding of any other kind,
 // assets, `unsafe`, a key a later Wrangler adds) refuses, so that nothing reaches a deployment unchecked.
 const ALLOWED = new Set([
