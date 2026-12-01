@@ -187,7 +187,8 @@ boot() {
 			wait "$booting" 2>/dev/null
 			die "$udid did not finish booting within ${boot_seconds}s: scripts/iphone-sim shutdown $name, then try again"
 		fi
-		sleep 1
+		# A fifth of a second: the run goes on at most that long after the boot.
+		sleep 0.2
 	done
 	wait "$booting" || die "could not boot $udid"
 	state=Booted

@@ -107,12 +107,14 @@ here=$(dirname "$LOG")
 [[ ! -f $here/xcodebuild-says ]] || cat "$here/xcodebuild-says"
 exit "$(cat "$here/xcodebuild-status" 2>/dev/null || echo 0)"
 EOF
-# sleep: written down, and over at once, the clock moved on by as many whole seconds.
+# sleep: written down, and over at once, the clock moved on by as many whole seconds (none for less than one), or by
+# $T/sleep-seconds.
 cat >"$T/bin/sleep" <<'EOF'
 #!/bin/bash
 { printf 'sleep'; printf ' %q' "$@"; echo; } >>"$LOG"
 clock=$(dirname "$LOG")/clock
-echo $(($(cat "$clock") + ${1%%.*})) >"$clock.new" && mv "$clock.new" "$clock"
+step=$(cat "$(dirname "$LOG")/sleep-seconds" 2>/dev/null || echo "${1%%.*}")
+echo $(($(cat "$clock") + step)) >"$clock.new" && mv "$clock.new" "$clock"
 EOF
 cat >"$T/bin/nice" <<'EOF'
 #!/bin/bash
@@ -306,17 +308,18 @@ expect_log "nice -n 15 xcodebuild test"
 rm -f "$T/spawn-seconds"
 run "shut it down, then a boot that never ends" shutdown pi2-1
 expect_status 0
-# A boot that never ends: given up after five minutes on the clock, the boot's processes stopped, nothing tested.
+# A boot that never ends: given up after five minutes on the clock, the boot's processes stopped, nothing tested. Each
+# look at the boot counts ten seconds here, so the case takes 30 turns, not 1,500.
 touch "$T/boot-hangs"
+echo 10 >"$T/sleep-seconds"
 run "test when the boot never ends" test pi2-1
 expect_status 1
 expect_err "did not finish booting within 300s"
 expect_no_log "xcodebuild"
 expect_no_log "launchctl"
-[[ $(grep -c '^sleep 1$' "$LOG") -ge 300 && $(grep -c '^sleep 1$' "$LOG") -le 301 ]] ||
-	fail "waited $(grep -c '^sleep 1$' "$LOG") seconds for the boot, not 300"
+[[ $(grep -c '^sleep 0.2$' "$LOG") == 30 ]] || fail "waited $(grep -c '^sleep 0.2$' "$LOG") turns of ten seconds for the boot, not 30"
 ! kill -0 "$(cat "$T/boot-pid")" 2>/dev/null || fail "the boot was left running"
-rm -f "$T/boot-hangs" "$T/boot-pid"
+rm -f "$T/boot-hangs" "$T/boot-pid" "$T/sleep-seconds"
 run "test a release build" test pi2-1 --release
 expect_refused "test runs the Debug build's tests"
 run "build with other derived data" build pi2-1 --derived-data "$T/elsewhere"

@@ -43,6 +43,7 @@ enum PushActions {
             }
         }
     }
+
     /// How long it waits for the card's need once a session is open: the greeting on an attached channel, or the
     /// store's last state, is there within seconds; a Mac that cannot be reached takes the connection's own backoff
     /// first, which this does not wait past — the card is on screen either way.
