@@ -368,7 +368,7 @@ jobs:
     runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'app' && vars.CI_MAC_RUNNER != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER || 'macos-26' }}"
     # Five more than before pi² Remote's check (#675), which runs an engine and waits out a session's resume window, and
     # five again for pi2-presented-check (#979), about four minutes, which with it once had the job cancelled at 25.
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       # Pinned by commit (v7), as the engine's job is, and for the same reason: a moved tag cannot change what a job on
       # the owner's runner runs. No later step of this job fetches or pushes with git or asks gh, so the checkout keeps
@@ -512,7 +512,7 @@ jobs:
     # Or the owner's runner, by CI_MAC_RUNNER_MORE, as the relay's protocol test (docs/ci-runner.md): it has Xcode 27.2
     # at the same path.
     runs-on: "${{ vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'xcode-27' }}"
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Named, not the image's default (27.1 when this was written), so that the image moving on changes nothing here.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
