@@ -1,12 +1,113 @@
 import Foundation
+import LocalAuthentication
+import Security
 import Testing
 @testable import pi2
 
-// The Keychain group the app shares with its notification service extension (docs/iphone.md 3.2, #682): the value the
-// build expanded into `PI2KeychainAccessGroup`, which is a group only when a signed build put the team's prefix in it.
-// No Keychain call is made: what a signed build does with the group is the owner's phone's to show (docs/iphone-app.md
-// "The extensions": an unsigned build has no Keychain at all).
+// The Keychain groups of the phone's items (docs/iphone.md 3.2; #682, #1086): the app's own and the one it shares with
+// its notification service extension, the values the build expanded into `PI2KeychainOwnGroup` and
+// `PI2KeychainAccessGroup`, which are groups only when a signed build put the team's prefix in them. No Keychain call is
+// made: what a signed build does with the groups is the owner's phone's to show (Settings' debug section,
+// `KeychainGroupCheck`; docs/iphone-app.md "The extensions": an unsigned build has no Keychain at all). What is checked
+// here is every query the app makes of the Keychain, which is where a group named, or left out, decides where an item
+// lands.
 @Suite struct KeychainGroupTests {
+    static let own = "ABCDE12345.dev.pi2.ios"
+    static let shared = "ABCDE12345.group.dev.pi2.ios"
+    static let groups = KeychainGroups(own: own, shared: shared)!
+
+    /// The items 3.2 puts in the shared group, written out here rather than read from `KeyItem.shared`, so that a
+    /// change to the flag is caught too.
+    static let sharedItems: Set<KeyItem> = [.recordKey, .macRecord]
+
+    @Test func everyItemIsWrittenAndReadInTheGroup32Names() throws {
+        // iOS puts an item added with no group in the first group the entitlements list: every query names one, the
+        // app's own for every key of its own and the Face ID marks, the shared one for the record key and the Mac's
+        // record alone.
+        for item in KeyItem.allCases {
+            let expected = Self.sharedItems.contains(item) ? Self.shared : Self.own
+            #expect(SystemKeychain.group(of: item, in: Self.groups) == expected, "\(item)")
+            let queries = [
+                try SystemKeychain.query(item, groups: Self.groups),
+                try SystemKeychain.addition(Data([1, 2, 3]), as: item, groups: Self.groups),
+                try SystemKeychain.reading(item, context: LAContext(), groups: Self.groups),
+            ]
+            for query in queries {
+                #expect(query[kSecAttrAccessGroup as String] as? String == expected, "\(item) names no group or the wrong one")
+                #expect(query[kSecAttrAccount as String] as? String == item.rawValue)
+                #expect(query[kSecAttrService as String] as? String == SystemKeychain.service)
+            }
+        }
+        #expect(KeyItem.allCases.filter { !Self.sharedItems.contains($0) }.allSatisfy {
+            SystemKeychain.group(of: $0, in: Self.groups) != Self.shared
+        })
+    }
+
+    @Test func noItemIsWrittenOrReadWithoutBothGroups() throws {
+        // A build that cannot work out its groups keeps nothing in the Keychain, rather than leave the group to iOS.
+        let keychain = SystemKeychain(groups: nil)
+        for item in KeyItem.allCases {
+            #expect(throws: KeysError.noKeychainGroup) { try SystemKeychain.query(item, groups: nil) }
+            #expect(throws: KeysError.noKeychainGroup) { try keychain.write(Data([1]), as: item) }
+            #expect(throws: KeysError.noKeychainGroup) { try keychain.read(item, context: LAContext()) }
+        }
+    }
+
+    @Test func deletingAnItemReachesEveryGroup() {
+        // Writing deletes first: with no group named, a copy of the item left in another group by an earlier build
+        // goes too, as the wipe's searches do.
+        for item in KeyItem.allCases {
+            let removal = SystemKeychain.removal(item)
+            #expect(removal[kSecAttrAccessGroup as String] == nil)
+            #expect(removal[kSecAttrAccount as String] as? String == item.rawValue)
+            #expect(removal[kSecAttrService as String] as? String == SystemKeychain.service)
+        }
+    }
+
+    @Test func theTwoGroupsAreTwoOfOneTeam() {
+        #expect(KeychainGroups(own: Self.own, shared: Self.shared) == Self.groups)
+        // Either one missing, or with no team's prefix, as an unsigned build has them.
+        #expect(KeychainGroups(own: nil, shared: Self.shared) == nil)
+        #expect(KeychainGroups(own: Self.own, shared: nil) == nil)
+        #expect(KeychainGroups(own: "dev.pi2.ios", shared: "group.dev.pi2.ios") == nil)
+        #expect(KeychainGroups(own: "$(AppIdentifierPrefix)dev.pi2.ios", shared: Self.shared) == nil)
+        // The same group twice: the app's own keys would be where the extension reads.
+        #expect(KeychainGroups(own: Self.shared, shared: Self.shared) == nil)
+        // Two teams' prefixes: not one signing.
+        #expect(KeychainGroups(own: "ZZZZZ99999.dev.pi2.ios", shared: Self.shared) == nil)
+    }
+
+    @Test func theAppsOwnGroupIsItsApplicationIdentifier() {
+        // In the simulator `$(AppIdentifierPrefix)` expands to nothing, which leaves what follows it: the app's own group
+        // is its bundle identifier, so with a team's prefix it is the application identifier, the group only the app is
+        // in; the shared group is the one the entitlements name.
+        #expect(Bundle.main.object(forInfoDictionaryKey: "PI2KeychainOwnGroup") as? String == Bundle.main.bundleIdentifier)
+        #expect(Bundle.main.object(forInfoDictionaryKey: "PI2KeychainOwnGroup") as? String == "dev.pi2.ios")
+        #expect(Bundle.main.object(forInfoDictionaryKey: "PI2KeychainAccessGroup") as? String == "group.dev.pi2.ios")
+    }
+
+    @Test func theDebugSectionSaysWhereEachItemIs() {
+        let placements = [
+            KeyPlacement(name: "channel-key", group: Self.own),
+            KeyPlacement(name: "device-key", group: Self.shared),
+            KeyPlacement(name: "mac", group: Self.shared),
+            KeyPlacement(name: "someone-else", group: "ZZZZZ99999.other"),
+        ]
+        let lines = KeychainGroupCheck.lines(placements, groups: Self.groups)
+        #expect(lines.map(\.verdict) == [.right, .wrong(expected: Self.own), .right, .notOurs])
+        #expect(KeychainGroupCheck.summary(lines, groups: Self.groups) == "Keychain groups: WRONG for device-key. 1 other item(s) the app can reach.")
+
+        let right = KeychainGroupCheck.lines(Array(placements.prefix(1)) + [placements[2]], groups: Self.groups)
+        #expect(KeychainGroupCheck.summary(right, groups: Self.groups) == "Keychain groups: all 2 of pi²'s items are where 3.2 puts them.")
+        #expect(KeychainGroupCheck.role(of: Self.own, groups: Self.groups) == "the app's own")
+        #expect(KeychainGroupCheck.role(of: Self.shared, groups: Self.groups) == "shared with the notification extension")
+
+        // The simulator's file has no groups, and says so rather than pass.
+        let file = KeychainGroupCheck.lines([KeyPlacement(name: "device-key", group: nil)], groups: nil)
+        #expect(file.map(\.verdict) == [.noGroup])
+        #expect(KeychainGroupCheck.summary(file, groups: nil).contains("check on a signed phone"))
+        #expect(KeychainGroupCheck.summary([], groups: nil).contains("check on a signed phone"))
+    }
     @Test func aSignedBuildsGroupIsTheOneTheEntitlementsGive() {
         #expect(KeychainGroup.group(from: "ABCDE12345.group.dev.pi2.ios") == "ABCDE12345.group.dev.pi2.ios")
     }
@@ -27,20 +128,27 @@ import Testing
         // The test host is a simulator build, unsigned, and its Info.plist's value has no prefix: nothing may name a
         // group there, which is what the app and the extension did before #682.
         #expect(KeychainGroup.id == nil)
+        #expect(KeychainGroup.own == nil)
+        #expect(KeychainGroups.app == nil)
+        #expect(SystemKeychain().groups == nil)
     }
 
     @Test func aListAndAWipeGoThroughBothAccessGroups() {
         // The first launch's wipe and Unpair must empty the shared group as well as the app's own (3.2, 3.6), and the
         // list that checks the wipe must reach both. A simulator build has no shared group to leave items in, so the
         // searches themselves are what is checked here: reaching one group and not the other fails this test.
-        let shared = "ABCDE12345.group.dev.pi2.ios"
-        let own = SystemKeychain.searches(shared: nil)
-        #expect(!own.isEmpty)
-        #expect(own.allSatisfy { $0.group == nil })
+        // With no group named, a search matches every group the app is in (Apple's "Sharing access to keychain items
+        // among a collection of apps"); each named group is searched as well, so that the wipe does not rest on that
+        // alone. A build with no groups still searches with none, so its wipe works.
+        let none = SystemKeychain.searches(nil)
+        #expect(!none.isEmpty)
+        #expect(none.allSatisfy { $0.group == nil })
 
-        let both = SystemKeychain.searches(shared: shared)
-        #expect(both.count == own.count * 2)
-        #expect(both.filter { $0.group == nil }.map { $0.itemClass as String } == own.map { $0.itemClass as String })
-        #expect(both.filter { $0.group == shared }.map { $0.itemClass as String } == own.map { $0.itemClass as String })
+        let all = SystemKeychain.searches(Self.groups)
+        #expect(all.count == none.count * 3)
+        let classes = none.map { $0.itemClass as String }
+        for group in [nil, Self.own, Self.shared] as [String?] {
+            #expect(all.filter { $0.group == group }.map { $0.itemClass as String } == classes)
+        }
     }
 }

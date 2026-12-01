@@ -12,11 +12,18 @@
        `production` in a Release one, as PI2_APP_ATTEST_ENVIRONMENT says in the project.
      - com.apple.security.application-groups: the group the app and its three extensions read (`AppGroup.id`). Without
        it, `containerURL(forSecurityApplicationGroupIdentifier:)` is nil in each of them.
-     - keychain-access-groups: the group the record key and what the phone keeps of the Mac are in, which the
-       notification service extension reads to open a push that arrives while the phone is locked (3.2). Only the items
-       marked `shared` (`KeyItem.shared`) go there; the phone's other keys stay in the app's own group, which the
-       extension cannot read. `PI2KeychainAccessGroup` in Info.plist is the same group as the app names it at runtime,
-       since only the build knows the team's prefix. -->
+     - keychain-access-groups: two groups, in this order (3.2, #1086).
+       1. `$(AppIdentifierPrefix)dev.pi2.ios`, the app's own group: its application identifier, which only the app is
+          in. The device key's and the presence key's blobs, the channel key, the cache key and the Face ID marks are
+          kept there. It is first so that it is the app's default group as well, Apple's rule being that the first
+          group listed is where an item written with no group goes; but no item relies on that, since `SystemKeychain`
+          names the group of every item it writes and reads, and writes nothing if it cannot.
+       2. `$(AppIdentifierPrefix)group.dev.pi2.ios`, the group the notification service extension shares, for the
+          record key and what the phone keeps of the Mac alone (`KeyItem.shared`), so that a push which arrives while
+          the phone is locked can be opened. The extension's entitlements name this one and not the first.
+       `PI2KeychainOwnGroup` and `PI2KeychainAccessGroup` in Info.plist are these two as the app names them at
+       runtime, since only the build knows the team's prefix. scripts/iphone-release checks the order, and that the
+       extension's file names the shared group alone. -->
 <dict>
 	<key>aps-environment</key>
 	<string>development</string>
@@ -28,6 +35,7 @@
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
+		<string>$(AppIdentifierPrefix)dev.pi2.ios</string>
 		<string>$(AppIdentifierPrefix)group.dev.pi2.ios</string>
 	</array>
 </dict>

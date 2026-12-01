@@ -135,11 +135,42 @@ done
 # So that TestFlight and App Store Connect do not ask the export-compliance question of every build (9.1, 9.5 item 6).
 plutil -extract ITSAppUsesNonExemptEncryption raw "$plist" >/dev/null 2>&1 ||
 	die "$plist has no ITSAppUsesNonExemptEncryption, so every build would be asked about encryption"
-# The group the notification service extension reads the record key in (3.2): the app and the extension each carry it.
-plutil -extract PI2KeychainAccessGroup raw "$plist" >/dev/null 2>&1 ||
+# The Keychain groups (3.2, #1086). The app's own group, which only the app is in, and the group it shares with the
+# notification service extension, for the record key and what the phone keeps of the Mac alone. The app's file lists
+# its own first, so that even an item written with no group would land there; the extension's lists only the shared
+# one, so that it can never read the app's own keys; the widgets and the share sheet have none. Info.plist holds each
+# group as the app and the extension name it at runtime (`KeychainGroup`), and the app writes nothing without both.
+own_group='$(AppIdentifierPrefix)dev.pi2.ios'
+shared_group='$(AppIdentifierPrefix)group.dev.pi2.ios'
+# The keychain-access-groups of an entitlements file, one a line, in order; nothing if it has none.
+keychain_groups() {
+	local count i
+	plutil -extract keychain-access-groups raw "$1" >/dev/null 2>&1 || return 0
+	count=$(plutil -extract keychain-access-groups raw -expect array "$1" 2>/dev/null) || { echo "(not a list)"; return 0; }
+	for ((i = 0; i < count; i++)); do
+		plutil -extract "keychain-access-groups.$i" raw -expect string "$1" 2>/dev/null || echo "(not a name)"
+	done
+}
+[[ $(keychain_groups "$root/iphone/pi2.entitlements") == "$own_group"$'\n'"$shared_group" ]] ||
+	die "pi2.entitlements must list the Keychain groups $own_group then $shared_group, and no other, so that the app's own keys stay out of the group the notification extension reads (docs/iphone.md 3.2)"
+[[ $(keychain_groups "$root/iphone/NotificationService/NotificationService.entitlements") == "$shared_group" ]] ||
+	die "NotificationService.entitlements must list the Keychain group $shared_group alone, so that the extension cannot read the app's own keys (docs/iphone.md 3.2)"
+for entitlements in Widgets/Widgets.entitlements ShareExtension/ShareExtension.entitlements; do
+	[[ -z $(keychain_groups "$root/iphone/$entitlements") ]] ||
+		die "$entitlements lists Keychain groups, and only the app and the notification extension may (docs/iphone.md 3.2)"
+done
+value=$(plutil -extract PI2KeychainAccessGroup raw "$plist" 2>/dev/null) ||
 	die "$plist has no PI2KeychainAccessGroup, so a push that arrives while the phone is locked cannot be opened"
-plutil -extract PI2KeychainAccessGroup raw "$root/iphone/NotificationService/Info.plist" >/dev/null 2>&1 ||
+[[ $value == "$shared_group" ]] ||
+	die "$plist's PI2KeychainAccessGroup is $value, not $shared_group, the group the entitlements share"
+value=$(plutil -extract PI2KeychainOwnGroup raw "$plist" 2>/dev/null) ||
+	die "$plist has no PI2KeychainOwnGroup, so the app would keep no key"
+[[ $value == "$own_group" ]] ||
+	die "$plist's PI2KeychainOwnGroup is $value, not $own_group, the app's own group the entitlements list first"
+value=$(plutil -extract PI2KeychainAccessGroup raw "$root/iphone/NotificationService/Info.plist" 2>/dev/null) ||
 	die "NotificationService/Info.plist has no PI2KeychainAccessGroup, so the extension cannot read the record key"
+[[ $value == "$shared_group" ]] ||
+	die "NotificationService/Info.plist's PI2KeychainAccessGroup is $value, not $shared_group, the group the entitlements share"
 
 # A TestFlight build should be a commit, so that what is tested can be found again. A folder that is not a checkout (a
 # copy made for a test) is not a refusal: there is nothing to trace it to.

@@ -404,6 +404,77 @@ perl -0pi -e 's|\t<key>PI2KeychainAccessGroup</key>\n\t<string>[^<]*</string>\n|
 run "no keychain group in the extension" --dry-run
 expect_status 1
 expect_err "NotificationService/Info.plist has no PI2KeychainAccessGroup"
+
+# The Keychain groups (#1086): the app's own first, the shared one in the extension alone, and the Info.plist values.
+own='$(AppIdentifierPrefix)dev.pi2.ios'
+shared='$(AppIdentifierPrefix)group.dev.pi2.ios'
+reset_repo
+plutil -replace keychain-access-groups -json "[\"$shared\"]" "$T/repo/iphone/pi2.entitlements"
+run "the app with the shared keychain group alone, as before #1086" --dry-run
+expect_status 1
+expect_err "pi2.entitlements must list the Keychain groups $own then $shared, and no other"
+
+reset_repo
+plutil -replace keychain-access-groups -json "[\"$shared\", \"$own\"]" "$T/repo/iphone/pi2.entitlements"
+run "the app's own keychain group second" --dry-run
+expect_status 1
+expect_err "pi2.entitlements must list the Keychain groups $own then $shared"
+
+reset_repo
+plutil -replace keychain-access-groups -json "[\"$own\", \"$shared\", \"\$(AppIdentifierPrefix)dev.pi2.other\"]" \
+	"$T/repo/iphone/pi2.entitlements"
+run "the app with a third keychain group" --dry-run
+expect_status 1
+expect_err "pi2.entitlements must list the Keychain groups"
+
+reset_repo
+plutil -replace keychain-access-groups -string "$own" "$T/repo/iphone/pi2.entitlements"
+run "the app's keychain groups not a list" --dry-run
+expect_status 1
+expect_err "pi2.entitlements must list the Keychain groups"
+
+reset_repo
+plutil -replace keychain-access-groups -json "[\"$shared\", \"$own\"]" \
+	"$T/repo/iphone/NotificationService/NotificationService.entitlements"
+run "the extension given the app's own keychain group" --dry-run
+expect_status 1
+expect_err "NotificationService.entitlements must list the Keychain group $shared alone"
+
+reset_repo
+plutil -remove keychain-access-groups "$T/repo/iphone/NotificationService/NotificationService.entitlements"
+run "the extension with no keychain group" --dry-run
+expect_status 1
+expect_err "NotificationService.entitlements must list the Keychain group $shared alone"
+
+reset_repo
+plutil -insert keychain-access-groups -json "[\"$shared\"]" "$T/repo/iphone/Widgets/Widgets.entitlements"
+run "the widgets given a keychain group" --dry-run
+expect_status 1
+expect_err "Widgets/Widgets.entitlements lists Keychain groups"
+
+reset_repo
+plutil -remove PI2KeychainOwnGroup "$T/repo/iphone/Info.plist"
+run "no own keychain group in the app's Info.plist" --dry-run
+expect_status 1
+expect_err "has no PI2KeychainOwnGroup"
+
+reset_repo
+plutil -replace PI2KeychainOwnGroup -string "$shared" "$T/repo/iphone/Info.plist"
+run "the app's Info.plist naming the shared group as its own" --dry-run
+expect_status 1
+expect_err "PI2KeychainOwnGroup is $shared, not $own"
+
+reset_repo
+plutil -replace PI2KeychainAccessGroup -string "$own" "$T/repo/iphone/Info.plist"
+run "the app's Info.plist naming its own group as the shared one" --dry-run
+expect_status 1
+expect_err "PI2KeychainAccessGroup is $own, not $shared"
+
+reset_repo
+plutil -replace PI2KeychainAccessGroup -string "$own" "$T/repo/iphone/NotificationService/Info.plist"
+run "the extension's Info.plist naming the app's own group" --dry-run
+expect_status 1
+expect_err "NotificationService/Info.plist's PI2KeychainAccessGroup is $own, not $shared"
 reset_repo
 
 # --- a checkout with git -------------------------------------------------------------------------------------------
