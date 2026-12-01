@@ -766,6 +766,10 @@ function follow(sources, readScript) {
 				const name = literal(c.words[k]);
 				if (name === null) return fault('a command whose name this check cannot resolve');
 				if (OUTSIDE_PROGRAMS.some(o => o.file === file && o.word === c.words[k].text && o.path === name)) return;
+				// A package tool the text does not spell, which the search of the text for one would not see.
+				if (/^(?:npm|npx|yarn|pnpm|pnpx|bun|bunx|node-gyp|corepack)$/.test(name.split('/').pop()) && withScripts(c.words[k].text).length === 0) {
+					return fault(`runs ${name}, a package tool its text does not name`);
+				}
 				if (name.includes('/') && !name.startsWith('/')) return runScript(name, 'run');
 				const base = name.split('/').pop();
 				const wrapper = WRAPPERS[base];
@@ -1648,6 +1652,7 @@ test('a way of running a script this check cannot follow fails, naming the line 
 		['trap "$X" EXIT', /cannot resolve/], ['node --test', /cannot list/], ['swift "$X"', /cannot resolve/],
 		['node -e "import(process.env.X)"', /cannot read/], ['node -e "require(\'node:module\').createRequire(x)"', /by a name/],
 		['bash "${0:A:h}/extra.sh"', /cannot resolve/], ['bash "$(dirname "$0")x/extra.sh"', /cannot resolve/],
+		['N=np; "${N}m" install', /package tool its text does not name/], ['T=/usr/local/bin/yarn; "$T"', /package tool its text does not name/],
 	]) {
 		const found = faults(code);
 		assert.equal(found.length, 1, `${code}: ${found.join('; ')}`);
@@ -2107,6 +2112,7 @@ const PLANTS = [
 		workflow: replace(/^( {8})if: always\(\)\n( {8}run: \|\n)/m, (_, indent, run) => `${indent}if: \${{ false }}\n${run}${indent}  cat <<EOF\n${indent}  if: always()\n${indent}  EOF\n`),
 		expect: /^the keys are gone.*whatever failed before/s,
 	},
+	{ what: 'release.sh runs npm by a name it puts together', scripts: { 'app/release.sh': afterNotes('N=np\n"${N}m" install') }, expect: /^every script.*app\/release\.sh:\d+: .*a package tool its text does not name/s },
 	// The two exceptions, as narrow as their reasons.
 	{ what: "Sparkle's sign_update from another folder", scripts: { 'app/release.sh': replace(/^SPARKLE_BIN=.*$/m, () => 'SPARKLE_BIN="./tools"') }, expect: /^every script.*app\/release\.sh:\d+: .*no file of the checkout/s },
 	{ what: 'the excepted dynamic import changed', scripts: { 'app/check-release-build.mts': replace('PI2_CHECK_TEAM ||', () => 'PI2_CHECK_TEAMS ||') }, expect: /^every script.*app\/check-release-build\.mts: the line excepted .* 0 times/s },
