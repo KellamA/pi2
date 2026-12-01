@@ -92,7 +92,7 @@ The engine's side (what may be opened, when to ask, what may be uploaded) is cov
 cd engine && npm run test:browser
 ```
 
-That starts a real engine on a throwaway data folder and has the probe stand in for the app as its browser (`pi2-browser-probe --engine <socket>`), so the approval card's words, the approval and the action all pass between the real engine and the real BrowserKit. It is not part of `npm test`, which needs no Swift.
+That starts a real engine on a throwaway data folder and has the probe stand in for the app as its browser (`pi2-browser-probe --engine <socket>`), so the approval card's words, the approval and the action all pass between the real engine and the real BrowserKit. It is not part of `npm test`, which needs no Swift; CI runs it and the probe in `App (build)` (#1113).
 
 The Browser window itself, and the few lines in the app that hand the engine's requests to BrowserKit, have no automated test.
 
