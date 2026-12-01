@@ -22,11 +22,13 @@
 #
 # Which paths are the owner's is read from GitHub, not from this checkout: `.github/CODEOWNERS` as it is on main, which
 # a pull request cannot change, and as it is at the pull request's newest commit, which can only add to it, each from
-# git's own trees and blob at that commit. Main's copy missing, empty, with no rule, not a regular file or over GitHub's
-# 3 MB limit refuses; so does a head commit this repository cannot read (a fork's). A line of either copy this script
-# cannot read exactly as GitHub does refuses too, naming the line. The files are GitHub's list of what the pull request
-# changes, as JSON, both names of a moved file; one that differs from an owned path only in letter case, or whose name
-# is not plain ASCII, refuses. Anything that cannot be read (the list of files, or a list shorter than GitHub's count)
+# git's own trees and blob at that commit. Main is read by its full name, `refs/heads/main`, and then at the commit that
+# names, so that a tag called `main` cannot stand in for it (#1090). Main's copy missing, empty, with no rule, not a
+# regular file or over GitHub's 3 MB limit refuses; so does a head commit this repository cannot read (a fork's). A line
+# of either copy this script cannot read exactly as GitHub does refuses too, naming the line, and so does a line that
+# names anyone but the repository's owner, alone or beside them: another account named there could approve. The files
+# are GitHub's list of what the pull request changes, as JSON, both names of a moved file; one that differs from an owned
+# path only in letter case, or whose name is not plain ASCII, refuses. Anything that cannot be read (the list of files, or a list shorter than GitHub's count)
 # refuses. Every merge and every turning on of auto-merge is bound to the commit checked (`--match-head-commit`), and the
 # head is read again after the files are listed. This is a courtesy, not the guard: an agent can call gh itself, and
 # whether GitHub keeps or drops auto-merge armed at one commit when another is pushed its documentation does not say.
@@ -115,15 +117,40 @@ policy() {
 	return 0
 }
 
+# Main's newest commit, by the branch's full name (#1090): git and GitHub may read a bare `main` as a tag of that name,
+# which anyone who can push could make, at a commit whose CODEOWNERS names nothing. `git/ref/` answers only the exact
+# ref, never a prefix of others.
+if ! main_ref=$(gh api "repos/{owner}/{repo}/git/ref/heads/main" --jq '[.ref, .object.type, .object.sha] | @tsv' \
+	2>"$tmp/err"); then
+	echo "Could not read main's newest commit, whose .github/CODEOWNERS says which paths wait for the owner's review. gh"
+	echo "said: $(said) It is not merged until that can be checked. Run this again in a minute."
+	hold 1
+fi
+IFS=$'\t' read -r main_name main_type main <<<"$main_ref"
+if [[ $main_name != refs/heads/main || $main_type != commit || ! $main =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+	echo "GitHub did not give main as a branch at a commit (it gave: $(tr '\t\n' '  ' <<<"$main_ref")), so its .github/CODEOWNERS"
+	echo "cannot be read. It is not merged until it can."
+	hold 1
+fi
+
+# The repository's owner, whom every line of CODEOWNERS must name, and no one else (#1090): once the code owner's review
+# is required, any account a line names can give it.
+if ! repo_owner=$(gh api "repos/{owner}/{repo}" --jq .owner.login 2>"$tmp/err") ||
+	! [[ $repo_owner =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+	echo "Could not read whose repository this is, whom every line of .github/CODEOWNERS must name. gh said: $(said)"
+	echo "It is not merged until that can be checked. Run this again in a minute."
+	hold 1
+fi
+
 # The owner's paths (#668), from two copies of CODEOWNERS. Main's, which a pull request cannot change, must be there and
 # readable, with at least one rule: anything else is a refusal, not an absence. The head's can only add to it; plainly
 # absent at a commit this repository has, it adds nothing.
-for copy in main "$head"; do
-	if [[ $copy == main ]]; then label="main's"; else label="this pull request's"; fi
+for copy in main head; do
+	if [[ $copy == main ]]; then label="main's" ref=$main; else label="this pull request's" ref=$head; fi
 	status=0
-	policy "$copy" "${copy/$head/head}" || status=$?
+	policy "$ref" "$copy" || status=$?
 	case $status/$copy in
-	0/* | 4/"$head") ;;
+	0/* | 4/head) ;;
 	4/main)
 		echo "main has no .github/CODEOWNERS, which says which paths wait for the owner's review. Without it nothing can be"
 		echo "merged by an agent: the owner puts it back."
@@ -171,15 +198,19 @@ fi
 # only in letter case, or a name that is not plain ASCII, which cannot be compared as GitHub and a file system would.
 #
 # A line is read only if its pattern is plain: letters, digits, `.`, `_`, `-`, `/`, and `*` within a name or `**` as a
-# whole one, no `.` or `..` name; and it names at least one owner (`@user`, `@org/team` or an e-mail address), with
-# nothing after them but a comment. Escapes, `!`, `?`, `[ ]`, spaces in a name, other characters, and a line with no
+# whole one, no `.` or `..` name; and it names the repository's owner (`@<login>`, in any letter case), and no one else,
+# with nothing after them but a comment. Escapes, `!`, `?`, `[ ]`, spaces in a name, other characters, and a line with no
 # owner are refused, naming the line: a later line that took a file out, or matched more widely than this reading,
-# could otherwise lift a refusal. Since every line read names an owner, a file is the owner's if any line matches it,
+# could otherwise lift a refusal. So is a line naming a team, an e-mail address or another account, beside the owner or
+# instead (#1090): with the code owner's review required, GitHub takes the approval of any one of them, and an account
+# the agents use could approve its own change. Since every line read names the owner, a file is the owner's if any line
+# matches it,
 # whichever matches last. Patterns match as gitignore's do: anchored at the top by a leading `/` or a `/` inside it, a
 # folder and everything in it, `*` within one name, `**` across folders. Where that could be wider than GitHub's
 # reading (`docs/*`, which GitHub's documentation says covers no file deeper than docs/), it is wider, never narrower.
 # shellcheck disable=SC2016 # jq's variables, not the shell's
-findings=$(jq -cn --rawfile main "$tmp/main" --rawfile head "$tmp/head" --slurpfile files "$tmp/files" '
+findings=$(jq -cn --rawfile main "$tmp/main" --rawfile head "$tmp/head" --slurpfile files "$tmp/files" \
+	--arg owner "$repo_owner" '
 	def regex:
 		(startswith("/")) as $root
 		| (endswith("/")) as $folder
@@ -204,12 +235,13 @@ findings=$(jq -cn --rawfile main "$tmp/main" --rawfile head "$tmp/head" --slurpf
 			| (.text | [splits("[ \t]+")] | map(select(. != ""))) as $words
 			| (reduce $words[1:][] as $w ({stop: false, list: []};
 				if .stop or ($w | startswith("#")) then .stop = true else .list += [$w] end) | .list) as $owners
-			| . + {pattern: $words[0], owners: $owners,
-				ok: (($words[0] | plain) and ($owners | length) > 0 and ($owners | all(owner))
+			| ($owners | map(select(ascii_downcase != ("@" + $owner | ascii_downcase)))) as $others
+			| . + {pattern: $words[0], owners: $owners, others: $others,
+				ok: (($words[0] | plain) and ($owners | length) > 0 and ($owners | all(owner)) and ($others | length) == 0
 					and (.text | test("^[ -~\t]*$")))}];
 	(($main | lines("main'\''s")) + ($head | lines("this pull request'\''s"))) as $rules
 	| ($rules | map(select(.ok)) | map(. + {re: (.pattern | regex), fold: (.pattern | ascii_downcase | regex)})) as $read
-	| ($rules[] | select(.ok | not) | {kind: "line", copy, line, text}),
+	| ($rules[] | select(.ok | not) | {kind: "line", copy, line, text, others}),
 	(if ($main | lines("main") | length) == 0 then {kind: "empty"} else empty end),
 	([$files[] | .[] | select(type == "string")] | unique[]) as $file
 	| (if ($file | test("^[ -~]*$") | not) then {kind: "name", file: $file} else empty end),
@@ -218,9 +250,11 @@ findings=$(jq -cn --rawfile main "$tmp/main" --rawfile head "$tmp/head" --slurpf
 		| {kind: "case", file: $file, copy, pattern}) // empty
 ') || { echo "Could not read .github/CODEOWNERS's patterns: refusing until it can be."; hold 1; }
 if jq -e 'select(.kind == "line")' <<<"$findings" >/dev/null 2>&1 || jq -e 'select(.kind == "empty")' <<<"$findings" >/dev/null 2>&1; then
-	echo ".github/CODEOWNERS has lines this script cannot read exactly as GitHub does, so it cannot tell which paths are"
-	echo "the owner's:"
-	jq -r 'select(.kind == "line") | "- \(.copy) CODEOWNERS, line \(.line): \(.text)"' <<<"$findings"
+	echo ".github/CODEOWNERS has lines this script cannot read exactly as GitHub does, or that name someone besides the"
+	echo "repository's owner, @$repo_owner, so it cannot tell which paths are the owner's alone:"
+	jq -r 'select(.kind == "line") | "- \(.copy) CODEOWNERS, line \(.line): \(.text)"
+		+ (if (.others | length) > 0 then " (it names \(.others | join(", ")), who is not the repository'\''s owner)" else "" end)' \
+		<<<"$findings"
 	jq -r 'select(.kind == "empty") | "- main'\''s CODEOWNERS has no rule in it."' <<<"$findings"
 	echo "It waits for the owner, who puts the file right or reviews this pull request and merges it on GitHub."
 	hold 4

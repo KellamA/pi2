@@ -53,11 +53,18 @@ TARGETS=(
 	"pi2-remote|regular|[]|[\"RemoteKit\"]|$PI2_DEVELOPMENT_IN_DEBUG"
 	'pi2-remote-helper|executable|[]|["pi2-remote"]|[]'
 	'pi2-remote-helper-check|executable|[]|["pi2-remote","RemoteKit"]|[]'
+	# What tells the engine whether a connection is the app's (#504, #1090): the code-signature check, the helper the
+	# engine asks, and the check that holds both. A target built from their folders, or given a setting, would change
+	# the verdict the engine's device lists rely on.
+	'PeerKit|regular|[]|[]|[]'
+	'pi2-peer|executable|[]|["PeerKit"]|[]'
+	'pi2-peer-check|executable|[]|["PeerKit"]|[]'
 )
 # The protected targets no product of the package may name: the checks (a library or executable product would hand the
 # test-only entry points, or a stand-in for the checks, to whatever builds on the package) and pi² Remote, which runs
 # only as the engine's own child inside the app's bundle (a product would hand it to the iPhone app's project).
-NO_PRODUCT='["pi2-remote-check","pi2-remote-fuzz","pi2-relay-check","pi2-remote","pi2-remote-helper","pi2-remote-helper-check"]'
+# The engine's helper and its check (#1090) neither: the helper runs only as the app's Contents/MacOS/pi2-peer.
+NO_PRODUCT='["pi2-remote-check","pi2-remote-fuzz","pi2-relay-check","pi2-remote","pi2-remote-helper","pi2-remote-helper-check","pi2-peer","pi2-peer-check"]'
 # The targets that may depend on each of pi² Remote's three: its code on its program and its check, and nothing on
 # either of those, which carry its code with them.
 REMOTE_USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check"],"pi2-remote-helper":[],"pi2-remote-helper-check":[]}'
@@ -125,10 +132,10 @@ while IFS=$'\t' read -r name path; do
 done < <(jq -r --argjson names "$(printf '%s\n' "${TARGETS[@]}" | cut -d'|' -f1 | jq -R . | jq -s .)" '
 	.targets[] | select(.name as $n | $names | index($n) | not) | [.name, (.path // ("Sources/" + .name))] | @tsv' "$dump")
 
-# Products: none may name a check or pi² Remote. Products for other targets (PiModels, EngineKit, TranscriptKit for the
+# Products: none may name a check, pi² Remote or pi2-peer. Products for other targets (PiModels, EngineKit, TranscriptKit for the
 # iPhone app) are not this script's to judge.
 while IFS= read -r product; do
-	fail "the product $product names one of RemoteKit's checks or pi² Remote, which no product may"
+	fail "the product $product names one of RemoteKit's checks, pi² Remote, pi2-peer or its check, which no product may"
 done < <(jq -r --argjson checks "$NO_PRODUCT" '
 	(.products // [])[] | select([.targets[]?] | any(. as $t | $checks | index($t))) | .name' "$dump")
 
@@ -187,4 +194,4 @@ if [[ $failures -gt 0 ]]; then
 	echo "check-protected-targets: $failures thing(s) wrong. The owner's targets must be built from the owner's folders as they are (.github/CODEOWNERS)." >&2
 	exit 1
 fi
-echo "check-protected-targets: ${#TARGETS[@]} protected targets as they should be, Swift tools $TOOLS_VERSION with no package language mode, no product naming a check or pi² Remote, nothing else using pi² Remote's code, no other package, @_spi(Vectors) only in RemoteKit's checks, and no @testable import of either."
+echo "check-protected-targets: ${#TARGETS[@]} protected targets as they should be, Swift tools $TOOLS_VERSION with no package language mode, no product naming a check, pi² Remote or pi2-peer, nothing else using pi² Remote's code, no other package, @_spi(Vectors) only in RemoteKit's checks, and no @testable import of either."

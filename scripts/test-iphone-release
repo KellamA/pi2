@@ -5,11 +5,21 @@
 # The stand-in checkout holds copies of this checkout's iPhone project, Info.plist files and entitlements files, so that
 # the script's checks of them are checks of the real ones; each case that needs a broken one breaks a copy. The stand-in
 # xcodebuild writes down every call it is given, keeps the export options plist of an `-exportArchive` call, and can
-# fail on purpose (FAIL_MODE=archive or export), as Xcode would.
+# fail on purpose (FAIL_MODE=archive, export or settings), as Xcode would.
 #
-#   scripts/test-iphone-release
+# It answers `-showBuildSettings -json` (#1090) from the stand-in's project file, as Xcode resolves it for the Release
+# configuration: the project's settings, then the target's (a conditional `[sdk=iphoneos*]` one over its plain one),
+# then the command line's, with the defaults automatic signing gives; for `-scheme pi2`, the app's target alone, as
+# Xcode lists it, and for `-alltargets`, every target. SETTINGS_EDIT, a jq filter, changes that answer (with $mode
+# "scheme" or "all"), for what a project file cannot easily be made to say.
 #
-# Needs bash, plutil and git; it runs on macOS, where Xcode and plutil are. It builds nothing and touches no simulator.
+#   scripts/test-iphone-release              hermetic: the stand-in reads the project file itself
+#   scripts/test-iphone-release --real-xcode the settings come from this Mac's own xcodebuild instead, so that the
+#                                            stand-in's reading is checked against Xcode's; nothing is built or signed
+#
+# Needs bash, plutil, jq and git; it runs on macOS, where Xcode and plutil are. It builds nothing and touches no
+# simulator. With --real-xcode, Xcode reads the stand-in's project and resolves its package (this checkout's app/,
+# linked, read only) into its own DerivedData, as any build of the project does.
 
 set -uo pipefail
 export LC_ALL=C
@@ -18,6 +28,14 @@ here="$(cd -P -- "$(dirname -- "$0")" && pwd -P)"
 checkout="$(cd -P -- "$here/.." && pwd -P)"
 script="$here/iphone-release"
 [[ -f $script ]] || { echo "test-iphone-release: $script is not there" >&2; exit 1; }
+command -v jq >/dev/null || { echo "test-iphone-release: needs jq" >&2; exit 1; }
+REAL_XCODEBUILD=
+case ${1:-} in
+	"") ;;
+	--real-xcode) REAL_XCODEBUILD=$(command -v xcodebuild) || { echo "test-iphone-release: no xcodebuild" >&2; exit 1; } ;;
+	*) echo "usage: scripts/test-iphone-release [--real-xcode]" >&2; exit 2 ;;
+esac
+export REAL_XCODEBUILD
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -26,7 +44,8 @@ LOG=$T/log
 export LOG
 
 mkdir -p "$T/bin" "$T/tmp" "$T/real/NotificationService" "$T/real/Widgets" "$T/real/ShareExtension"
-cp "$checkout/iphone/pi2.xcodeproj/project.pbxproj" "$T/real/project.pbxproj"
+cp -R "$checkout/iphone/pi2.xcodeproj" "$T/real/pi2.xcodeproj"
+rm -rf "$T/real/pi2.xcodeproj/xcuserdata" "$T/real/pi2.xcodeproj/project.xcworkspace/xcuserdata"
 cp "$checkout/iphone/Info.plist" "$T/real/Info.plist"
 cp "$checkout/iphone/NotificationService/Info.plist" "$T/real/NotificationService/Info.plist"
 cp "$checkout/iphone/pi2.entitlements" "$T/real/pi2.entitlements"
@@ -39,10 +58,12 @@ SECRET='FAKE-P8-SECRET-BODY-0123456789abcdef'
 # A checkout as the script finds one: this checkout's iPhone files, and no .git unless a case asks for one.
 reset_repo() {
 	rm -rf "${T:?}/repo"
-	mkdir -p "$T/repo/scripts" "$T/repo/iphone/pi2.xcodeproj" "$T/repo/iphone/NotificationService" \
+	mkdir -p "$T/repo/scripts" "$T/repo/iphone/NotificationService" \
 		"$T/repo/iphone/Widgets" "$T/repo/iphone/ShareExtension"
 	cp "$script" "$T/repo/scripts/iphone-release"
-	cp "$T/real/project.pbxproj" "$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
+	cp -R "$T/real/pi2.xcodeproj" "$T/repo/iphone/pi2.xcodeproj"
+	# Xcode resolves the project's local package, ../app, before it answers; the stand-in does not need it.
+	[[ -z $REAL_XCODEBUILD ]] || ln -s "$checkout/app" "$T/repo/app"
 	cp "$T/real/Info.plist" "$T/repo/iphone/Info.plist"
 	cp "$T/real/NotificationService/Info.plist" "$T/repo/iphone/NotificationService/Info.plist"
 	cp "$T/real/pi2.entitlements" "$T/repo/iphone/pi2.entitlements"
@@ -62,10 +83,67 @@ write_key() {
 	KEY=$T/AuthKey_ABC1234567.p8
 }
 
+# in_release <target, or project> <perl code>: runs the code on the text of that target's (or the project's) Release
+# configuration in the stand-in's project file, and on nothing else of it; the Debug configuration stays as it was.
+in_release() {
+	local pbxproj=$T/repo/iphone/pi2.xcodeproj/project.pbxproj id before
+	id=$(plutil -convert json -o - "$pbxproj" | jq -r --arg t "$1" '.objects as $o | $o[.rootObject] as $r
+		| (if $t == "project" then $r else ($r.targets[] | $o[.] | select(.name == $t)) end).buildConfigurationList
+		| $o[.].buildConfigurations[] | select($o[.].name == "Release")')
+	[[ $id =~ ^[0-9A-F]{24}$ ]] || { echo "test-iphone-release: no Release configuration for $1" >&2; exit 1; }
+	before=$(cksum <"$pbxproj")
+	ID=$id CODE=$2 perl -0pi -e 's{(\t\t\Q$ENV{ID}\E /\* Release \*/ = \{.*?\n\t\t\};)}{local $_ = $1; eval $ENV{CODE}; die $@ if $@; $_}se' "$pbxproj"
+	[[ $(cksum <"$pbxproj") != "$before" ]] || { echo "test-iphone-release: in_release $1 changed nothing" >&2; exit 1; }
+}
+# release_setting <target, or project> <line>: adds a setting to that Release configuration.
+release_setting() {
+	LINE=$2 in_release "$1" 's/(buildSettings = \{\n)/$1\t\t\t\t$ENV{LINE}\n/'
+}
+
 cat >"$T/bin/xcodebuild" <<'EOF'
 #!/bin/bash
 { printf 'xcodebuild'; printf ' %q' "$@"; echo; } >>"$LOG"
 here=$(dirname "$LOG")
+
+# -showBuildSettings: what Xcode would build with, as JSON.
+if [[ " $* " == *" -showBuildSettings "* ]]; then
+	[[ ${FAIL_MODE:-} != settings ]] || { echo "xcodebuild: error: Unable to read project 'pi2.xcodeproj'." >&2; exit 74; }
+	[[ ${FAIL_MODE:-} != garbage ]] || { echo "Build settings for action build and target pi2:"; exit 0; }
+	project="" scheme="" mode="" previous="" overrides="{}"
+	for argument in "$@"; do
+		case $previous in
+			-project) project=$argument ;;
+			-scheme) scheme=$argument; mode=scheme ;;
+		esac
+		[[ $argument == -alltargets ]] && mode=all
+		if [[ $argument =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+			overrides=$(jq -c --arg k "${BASH_REMATCH[1]}" --arg v "${BASH_REMATCH[2]}" '. + {($k): $v}' <<<"$overrides")
+		fi
+		previous=$argument
+	done
+	if [[ -n $REAL_XCODEBUILD ]]; then
+		"$REAL_XCODEBUILD" "$@" 2>>"$here/real-xcodebuild.err"
+	else
+		[[ -n $mode && -f $project/project.pbxproj ]] || { echo "stand-in xcodebuild: what settings?" >&2; exit 64; }
+		plutil -convert json -o - "$project/project.pbxproj" | jq --arg mode "$mode" --arg scheme "$scheme" \
+			--argjson overrides "$overrides" --arg folder "$(dirname "$project")" '
+			.objects as $o | $o[.rootObject] as $root
+			| def release($list): [$o[$list].buildConfigurations[] | $o[.] | select(.name == "Release")] | first // {buildSettings: {}};
+			  def level: with_entries(.value |= (if type == "array" then join(" ") else tostring end
+					| gsub("\\$\\(inherited\\) ?"; "") | sub(" +$"; "")))
+				| . as $s | reduce (keys[] | select(test("\\[sdk=iphoneos\\*?\\]$"))) as $k
+					(with_entries(select(.key | test("\\[") | not)); .[$k | sub("\\[.*$"; "")] = $s[$k]);
+			  release($root.buildConfigurationList).buildSettings as $project
+			| [$root.targets[] | $o[.] | select($mode == "all" or .name == $scheme) | . as $t
+				| {action: (if $mode == "scheme" then "archive" else "build" end), target: .name,
+					buildSettings: ({CODE_SIGN_IDENTITY: "Apple Development", CODE_SIGNING_ALLOWED: "YES", SDKROOT: "iphoneos"}
+						+ ($project | level) + (release($t.buildConfigurationList).buildSettings | level) + $overrides
+						+ {CONFIGURATION: "Release", TARGET_NAME: .name, PRODUCT_TYPE: .productType,
+							SRCROOT: ($folder + (if ($root.projectDirPath // "") == "" then "" else "/" + $root.projectDirPath end))})}]'
+	fi | jq --arg mode "$mode" "${SETTINGS_EDIT:-.}"
+	exit "${PIPESTATUS[0]}"
+fi
+
 previous=""
 for argument in "$@"; do
 	if [[ $previous == -exportOptionsPlist ]]; then
@@ -116,7 +194,11 @@ expect_err() { grep -qF -- "$1" "$T/err" || fail "stderr lacks: $1"; }
 expect_out() { grep -qF -- "$1" "$T/out" || fail "stdout lacks: $1"; }
 expect_no_out() { ! grep -qF -- "$1" "$T/out" || fail "stdout holds: $1"; }
 expect_log() { grep -qF -- "$1" "$LOG" || fail "no call with: $1"; }
-expect_calls() { local n; n=$(grep -c '^xcodebuild' "$LOG" 2>/dev/null || echo 0); [[ $n == "$1" ]] || fail "$n xcodebuild calls, expected $1"; }
+# Whether the script's own temporary folder is gone (with --real-xcode, Xcode leaves files of its own in TMPDIR).
+nothing_left() { [[ -z $(find "$T/tmp" -maxdepth 1 -name 'pi2-iphone-release.*' 2>/dev/null) ]]; }
+# The calls that archive or export, leaving out the reads of the build settings; and those reads.
+expect_calls() { local n; n=$(grep '^xcodebuild' "$LOG" 2>/dev/null | grep -vc -- ' -showBuildSettings') || true; [[ $n == "$1" ]] || fail "$n xcodebuild calls that archive or export, expected $1"; }
+expect_settings_calls() { local n; n=$(grep -c -- '^xcodebuild.* -showBuildSettings' "$LOG" 2>/dev/null) || true; [[ $n == "$1" ]] || fail "$n reads of the build settings, expected $1"; }
 
 reset_repo
 write_key 600
@@ -174,14 +256,141 @@ reset_repo
 sed -i.bak 's/CODE_SIGN_ENTITLEMENTS = ShareExtension\/ShareExtension.entitlements;//' "$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
 run "an entitlement the project does not sign with" --dry-run
 expect_status 1
-expect_err "does not sign dev.pi2.ios.share with ShareExtension/ShareExtension.entitlements"
+expect_err "ShareExtension (dev.pi2.ios.share): CODE_SIGN_ENTITLEMENTS is not set, not \"ShareExtension/ShareExtension.entitlements\""
 
 reset_repo
 sed -i.bak 's/PRODUCT_BUNDLE_IDENTIFIER = dev.pi2.ios.widgets;/PRODUCT_BUNDLE_IDENTIFIER = dev.pi2.ios.widget;/' \
 	"$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
 run "an App ID not the one the instructions name" --dry-run
 expect_status 1
-expect_err "the project no longer builds dev.pi2.ios.widgets"
+expect_err "Widgets (dev.pi2.ios.widgets): PRODUCT_BUNDLE_IDENTIFIER is \"dev.pi2.ios.widget\", not \"dev.pi2.ios.widgets\""
+
+# --- the Release configuration, as Xcode resolves it (#1090) ---------------------------------------------------------
+# The security read's case: the Release configuration alone points the app at another entitlements file, and the Debug
+# line stays, so the project's text still names the reviewed file. Refused, and nothing archived or uploaded.
+reset_repo
+cp "$T/repo/iphone/pi2.entitlements" "$T/repo/iphone/pi2-unreviewed.entitlements"
+in_release pi2 's/CODE_SIGN_ENTITLEMENTS = pi2\.entitlements;/CODE_SIGN_ENTITLEMENTS = pi2-unreviewed.entitlements;/'
+grep -qF 'CODE_SIGN_ENTITLEMENTS = pi2.entitlements;' "$T/repo/iphone/pi2.xcodeproj/project.pbxproj" ||
+	fail "the case lost the Debug configuration's line, so it is not the reader's case"
+run "the Release configuration alone signs with another entitlements file" --dry-run
+expect_status 1
+expect_err "the Release configuration Xcode would archive is not the one reviewed"
+expect_err "pi2 (dev.pi2.ios): CODE_SIGN_ENTITLEMENTS is \"pi2-unreviewed.entitlements\", not \"pi2.entitlements\""
+expect_err "nothing is archived"
+run "the Release configuration alone signs with another entitlements file, uploading" --build 42
+expect_status 1
+expect_calls 0
+expect_settings_calls 2
+
+reset_repo
+in_release Widgets 's/PRODUCT_BUNDLE_IDENTIFIER = dev\.pi2\.ios\.widgets;/PRODUCT_BUNDLE_IDENTIFIER = dev.pi2.ios.other;/'
+run "the Release configuration alone signs for another App ID" --dry-run
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): PRODUCT_BUNDLE_IDENTIFIER is \"dev.pi2.ios.other\", not \"dev.pi2.ios.widgets\""
+
+reset_repo
+release_setting NotificationService 'CODE_SIGN_STYLE = Manual;'
+release_setting NotificationService 'PROVISIONING_PROFILE_SPECIFIER = "Someone Else";'
+run "manual signing with a profile named" --dry-run
+expect_status 1
+expect_err "NotificationService (dev.pi2.ios.notifications): CODE_SIGN_STYLE is \"Manual\", not \"Automatic\""
+expect_err "NotificationService (dev.pi2.ios.notifications): PROVISIONING_PROFILE_SPECIFIER is \"Someone Else\", where it must not be set"
+
+reset_repo
+release_setting ShareExtension 'OTHER_CODE_SIGN_FLAGS = "--entitlements Other.plist";'
+run "other signing flags" --dry-run
+expect_status 1
+expect_err "ShareExtension (dev.pi2.ios.share): OTHER_CODE_SIGN_FLAGS is \"--entitlements Other.plist\", where it must not be set"
+
+reset_repo
+release_setting ShareExtension '"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = ShareExtension/Other.entitlements;'
+run "a conditional setting for a phone's build" --dry-run
+expect_status 1
+expect_err "ShareExtension (dev.pi2.ios.share): CODE_SIGN_ENTITLEMENTS is \"ShareExtension/Other.entitlements\""
+
+reset_repo
+release_setting pi2 'CODE_SIGN_IDENTITY = "Apple Distribution: Someone Else (ZZZZZ99999)";'
+release_setting Widgets 'CODE_SIGNING_ALLOWED = NO;'
+release_setting Widgets 'CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION = YES;'
+in_release pi2 's/INFOPLIST_FILE = Info\.plist;/INFOPLIST_FILE = Other.plist;/'
+run "another identity, an unsigned extension, entitlements the build may change, another Info.plist" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): CODE_SIGN_IDENTITY is \"Apple Distribution: Someone Else (ZZZZZ99999)\""
+expect_err "Widgets (dev.pi2.ios.widgets): CODE_SIGNING_ALLOWED is \"NO\", not \"YES\""
+expect_err "Widgets (dev.pi2.ios.widgets): CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION is YES"
+expect_err "pi2 (dev.pi2.ios): INFOPLIST_FILE is \"Other.plist\", not \"Info.plist\""
+
+# The project's own Release settings, which every target inherits: App Attest's development environment, and DEBUG.
+reset_repo
+in_release project 's/PI2_APP_ATTEST_ENVIRONMENT = production;/PI2_APP_ATTEST_ENVIRONMENT = development;/'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";'
+run "a Release build for App Attest's development environment, compiled with DEBUG" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): PI2_APP_ATTEST_ENVIRONMENT is \"development\", not \"production\""
+expect_err "ShareExtension (dev.pi2.ios.share): PI2_APP_ATTEST_ENVIRONMENT is \"development\""
+expect_err "pi2 (dev.pi2.ios): it is compiled with DEBUG"
+reset_repo
+release_setting Widgets 'OTHER_SWIFT_FLAGS = "-D DEBUG";'
+run "DEBUG given as a compiler flag" --dry-run
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): it is compiled with DEBUG"
+
+# The project's folder moved, so that the same names are read from elsewhere.
+reset_repo
+mkdir -p "$T/repo/elsewhere"
+perl -0pi -e 's/projectDirPath = "";/projectDirPath = ..\/elsewhere;/' "$T/repo/iphone/pi2.xcodeproj/project.pbxproj"
+run "the project's folder moved" --dry-run
+expect_status 1
+expect_err "nothing is archived"
+# Xcode itself refuses this one sooner: its scheme's read fails ("not currently configured for the archive action").
+[[ -n $REAL_XCODEBUILD ]] || expect_err "pi2: SRCROOT is \"$T/repo/iphone/../elsewhere\", not this checkout's iphone folder"
+
+# What the project's file cannot easily be made to say here: Xcode's answer changed instead.
+reset_repo
+SETTINGS_EDIT='if $mode == "all" then . + [.[0] | .target = "Extra" | .buildSettings.PRODUCT_TYPE = "com.apple.product-type.app-extension"] else . end' \
+	run "a target the script does not know" --dry-run
+expect_status 1
+expect_err "the project has a target this script does not know, Extra"
+SETTINGS_EDIT='if $mode == "all" then map(select(.target != "Widgets")) else . end' run "a target missing" --dry-run
+expect_status 1
+expect_err "the project has no target Widgets (dev.pi2.ios.widgets)"
+SETTINGS_EDIT='if $mode == "scheme" then map(.target = "Widgets") else . end' run "the scheme archives another target" --dry-run
+expect_status 1
+expect_err "the pi2 scheme archives Widgets, which is not the app"
+SETTINGS_EDIT='if $mode == "scheme" then [] else . end' run "the scheme archives nothing" --dry-run
+expect_status 1
+expect_err "the pi2 scheme archives no target Xcode lists"
+SETTINGS_EDIT='map(if .target == "pi2Tests" then .buildSettings.PRODUCT_TYPE = "com.apple.product-type.app-extension" else . end)' \
+	run "the tests' target made an extension" --dry-run
+expect_status 1
+expect_err "pi2Tests is not a test bundle (com.apple.product-type.app-extension)"
+SETTINGS_EDIT='map(if .target == "NotificationService" then .buildSettings.DEVELOPMENT_TEAM = "ZZZZZ99999" else . end)' \
+	run "another team" --dry-run
+expect_status 1
+expect_err "NotificationService (dev.pi2.ios.notifications): DEVELOPMENT_TEAM is \"ZZZZZ99999\", not \"ABCDE12345\""
+SETTINGS_EDIT='map(if .target == "pi2" then .buildSettings.CONFIGURATION = "Debug" else . end)' run "Xcode reading Debug" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): CONFIGURATION is \"Debug\", not \"Release\""
+FAIL_MODE=settings run "Xcode cannot read the settings" --build 42
+expect_status 1
+expect_err "Unable to read project"
+expect_err "Xcode could not say what the Release configuration signs with"
+expect_calls 0
+FAIL_MODE=garbage run "Xcode answers something else" --dry-run
+expect_status 1
+expect_err "is not the list of targets it gives"
+
+# The reads are of the archive itself: the same scheme, configuration, phone, version, build and team; and the rest of
+# the targets in the same configuration.
+reset_repo
+run "the settings read" --dry-run --build 42
+expect_status 0
+expect_out "the Release configuration signs each of the four targets for its own App ID"
+expect_settings_calls 2
+expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -scheme pi2 -destination generic/platform=iOS archive -configuration Release MARKETING_VERSION=0.1 CURRENT_PROJECT_VERSION=42 DEVELOPMENT_TEAM=ABCDE12345 -showBuildSettings -json"
+expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -alltargets -sdk iphoneos -configuration Release MARKETING_VERSION=0.1 CURRENT_PROJECT_VERSION=42 DEVELOPMENT_TEAM=ABCDE12345 -showBuildSettings -json"
+nothing_left || fail "the temporary folder was left behind after a dry run"
 
 reset_repo
 perl -0pi -e 's|\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n||' "$T/repo/iphone/Info.plist"
@@ -221,7 +430,8 @@ git -C "$T/repo" checkout -q main
 reset_repo
 run "a dry run" --dry-run --build 42
 expect_status 0
-[[ ! -s $LOG ]] || fail "a dry run called xcodebuild"
+expect_calls 0
+expect_settings_calls 2
 expect_out "version 0.1 (42), team ABCDE12345, App Store Connect key ABC1234567"
 expect_out "archive $T/repo/iphone/build/release/pi2-0.1-42.xcarchive"
 expect_out "dry run: nothing is signed or uploaded"
@@ -269,7 +479,7 @@ grep -qF -- "$SECRET" "$T/options.plist" && fail "the .p8 key's contents reached
 options_path=$(cat "$T/options-path" 2>/dev/null || true)
 [[ -n $options_path ]] || fail "the export was given no options file"
 [[ ! -e $options_path ]] || fail "the export options stayed at $options_path"
-[[ -z $(ls -A "$T/tmp") ]] || fail "the temporary folder was left behind"
+nothing_left || fail "the temporary folder was left behind"
 [[ -d $T/repo/iphone/build/release ]] || fail "the release folder was not made"
 
 FAIL_MODE=archive run "an archive that fails" --build 42
@@ -281,7 +491,7 @@ FAIL_MODE=export run "an upload that fails" --build 42
 expect_status 1
 expect_err "the export or the upload failed"
 expect_calls 2
-[[ -z $(ls -A "$T/tmp") ]] || fail "the temporary folder was left behind after a failed upload"
+nothing_left || fail "the temporary folder was left behind after a failed upload"
 
 echo
 if [[ $failures == 0 ]]; then

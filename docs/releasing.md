@@ -112,7 +112,7 @@ pi² for iPhone is given out to the owner alone, through TestFlight's internal t
 
 ### The identifiers, and what each one is
 
-The five App IDs below are the ones the project builds; a build signs for the App ID its bundle identifier names, so they must be registered exactly ([iphone.md](iphone.md#91-given-out-testflights-internal-testing)). The four the app and its extensions need are in `iphone/pi2.xcodeproj`, and each one's capabilities are in the entitlements file beside its sources; `scripts/iphone-release` refuses to archive if any of them has been renamed or has lost its file.
+The five App IDs below are the ones the project builds; a build signs for the App ID its bundle identifier names, so they must be registered exactly ([iphone.md](iphone.md#91-given-out-testflights-internal-testing)). The four the app and its extensions need are in `iphone/pi2.xcodeproj`, and each one's capabilities are in the entitlements file beside its sources; `scripts/iphone-release` refuses to archive if any of them has been renamed or has lost its file. It asks Xcode what the Release configuration it archives would sign each target with (`xcodebuild -showBuildSettings`, with the archive's own scheme, version, build and team), and refuses unless each of the four is signed for its App ID with its own entitlements file and `Info.plist`, by the team's automatic signing alone (no profile named, no other identity or signing flags), for App Attest's production environment and without `DEBUG`; and unless the project has no target besides them and the unit tests (#1090). The Debug configuration is never what is checked: it is not what is uploaded. The project's folder, `iphone/pi2.xcodeproj/`, is an owner's path.
 
 | App ID | What it is | Capabilities to turn on | Given by |
 |---|---|---|---|
@@ -148,7 +148,7 @@ The phone's icon is no asset to draw again by hand: when the Mac app's artwork c
    ```
 
    A password manager that sets them for one command is better than exporting them into a shell's history: nothing in the repository, in a workflow or in a shell history should hold them.
-2. **Look before you upload.** `scripts/iphone-release --dry-run` checks the project, the entitlements, the identifiers, the key file and the credentials, says what it would archive and upload, and stops before signing and uploading anything. It archives nothing, and it cannot upload.
+2. **Look before you upload.** `scripts/iphone-release --dry-run` checks the project, the entitlements, the identifiers and what the Release configuration signs with (read from Xcode, which signs nothing to answer), the key file and the credentials, says what it would archive and upload, and stops before signing and uploading anything. It archives nothing, and it cannot upload.
 3. **Upload.** From `main` in the main checkout, with the working tree committed (it refuses a dirty checkout, since a build nobody can trace is no use in TestFlight; `--allow-dirty` overrides it for a try of your own):
 
    ```bash

@@ -14,7 +14,7 @@ command -v jq >/dev/null || { echo "test-check-protected-targets: needs jq" >&2;
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
-# A package description as `swift package dump-package` writes app/Package.swift's: the seven protected targets as they
+# A package description as `swift package dump-package` writes app/Package.swift's: the ten protected targets as they
 # are, and two others with what only other targets may have (a setting, unsafe flags, a product).
 jq -n '{
 	name: "pi2",
@@ -39,6 +39,11 @@ jq -n '{
 		{name: "pi2-remote-helper-check", path: "Sources/pi2-remote-helper-check", type: "executable",
 			dependencies: [{byName: ["pi2-remote", null]}, {byName: ["RemoteKit", null]}], exclude: [], resources: [], settings: [], packageAccess: true},
 		{name: "pi2-relay-check", path: "Sources/pi2-relay-check", type: "executable", dependencies: [{byName: ["RemoteKit", null]}],
+			exclude: [], resources: [], settings: [], packageAccess: true},
+		{name: "PeerKit", path: "Sources/PeerKit", type: "regular", dependencies: [], exclude: [], resources: [], settings: [], packageAccess: true},
+		{name: "pi2-peer", path: "Sources/pi2-peer", type: "executable", dependencies: [{byName: ["PeerKit", null]}],
+			exclude: [], resources: [], settings: [], packageAccess: true},
+		{name: "pi2-peer-check", path: "Sources/pi2-peer-check", type: "executable", dependencies: [{byName: ["PeerKit", null]}],
 			exclude: [], resources: [], settings: [], packageAccess: true}
 	],
 	products: [
@@ -132,8 +137,19 @@ expect_refused "a target built from inside pi² Remote's folder" "which is pi2-r
 expect_refused "another target depending on pi² Remote's program, which carries its code" "Other: it depends on pi2-remote-helper, which no target may depend on" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"regular\", dependencies: [{byName: [\"pi2-remote-helper\", null]}], exclude: [], resources: [], settings: []}]"
 expect_refused "a test target depending on pi² Remote's check" "Tests: it depends on pi2-remote-helper-check, which no target may depend on" ".targets += [{name: \"Tests\", path: \"Tests/Tests\", type: \"test\", dependencies: [{target: [\"pi2-remote-helper-check\", null]}], exclude: [], resources: [], settings: []}]"
 expect_refused "pi² Remote's check depending on its program" "pi2-remote-helper-check: it depends on" "$(target pi2-remote-helper-check).dependencies += [{byName: [\"pi2-remote-helper\", null]}]"
-expect_refused "a product for pi² Remote's code" "the product Remote names one of RemoteKit's checks or pi² Remote" ".products += [{name: \"Remote\", settings: [], targets: [\"pi2-remote\"], type: {library: [\"automatic\"]}}]"
-expect_refused "a product for pi² Remote's program" "the product helper names one of RemoteKit's checks or pi² Remote" ".products += [{name: \"helper\", settings: [], targets: [\"pi2-remote-helper\"], type: {executable: null}}]"
+expect_refused "a product for pi² Remote's code" "the product Remote names one of RemoteKit's checks, pi² Remote" ".products += [{name: \"Remote\", settings: [], targets: [\"pi2-remote\"], type: {library: [\"automatic\"]}}]"
+expect_refused "a product for pi² Remote's program" "the product helper names one of RemoteKit's checks, pi² Remote" ".products += [{name: \"helper\", settings: [], targets: [\"pi2-remote-helper\"], type: {executable: null}}]"
+# What tells the engine whether a connection is the app's: PeerKit, pi2-peer and its check (#1090).
+expect_refused "PeerKit built from another folder" "PeerKit: its path is not Sources/PeerKit" "$(target PeerKit).path = \"Sources/Other\""
+expect_refused "PeerKit with a define" "PeerKit: it has other build settings than []" "$(target PeerKit).settings = [{kind: {define: {_0: \"ANY_PEER\"}}, tool: \"swift\"}]"
+expect_refused "PeerKit excluding a file" "PeerKit: it excludes other files than []" "$(target PeerKit).exclude = [\"PeerCheck.swift\"]"
+expect_refused "pi2-peer depending on more" "pi2-peer: it depends on other than [\"PeerKit\"]" "$(target pi2-peer).dependencies += [{byName: [\"PiModels\", null]}]"
+expect_refused "pi2-peer with unsafe flags" "pi2-peer: it has other build settings than []" "$(target pi2-peer).settings = [{kind: {unsafeFlags: {_0: [\"-Onone\"]}}, tool: \"swift\"}]"
+expect_refused "pi2-peer gone" "pi2-peer: there are 0 targets of that name" "del(.targets[] | select(.name == \"pi2-peer\"))"
+expect_refused "pi2-peer's check gone" "pi2-peer-check: there are 0 targets of that name" "del(.targets[] | select(.name == \"pi2-peer-check\"))"
+expect_refused "another target built from PeerKit's folder" "it is built from Sources/PeerKit, which is PeerKit's" ".targets += [{name: \"Shadow\", path: \"Sources/PeerKit\", type: \"regular\", dependencies: [], exclude: [], resources: [], settings: []}]"
+expect_refused "a target built from inside pi2-peer's folder" "which is pi2-peer's" ".targets += [{name: \"Inside\", path: \"Sources/pi2-peer/Stand-in\", type: \"executable\", dependencies: [], exclude: [], resources: [], settings: []}]"
+expect_refused "an executable product for pi2-peer" "the product peer names one of RemoteKit's checks, pi² Remote, pi2-peer or its check" ".products += [{name: \"peer\", settings: [], targets: [\"pi2-peer\"], type: {executable: null}}]"
 # The package as a whole.
 expect_refused "another Swift tools version" "the Swift tools version is 5.10.0, not 6.0.0" ".toolsVersion._version = \"5.10.0\""
 expect_refused "no tools version" "the Swift tools version is unknown, not 6.0.0" "del(.toolsVersion)"
