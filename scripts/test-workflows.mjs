@@ -15,6 +15,58 @@ const read = name => readFileSync(join(folder, name), 'utf8');
 // A step's `uses:`, as the first key of a step or a later one; never a comment that happens to hold the word.
 const USES = /^\s*(?:-\s+)?uses:\s*(\S+)(.*)$/;
 
+/** The jobs of a workflow, read by indentation as these files are written: each job's own text, `needs`, `permissions`
+ * (an object of scope to access, or null when the job has none of its own) and `environment`. */
+function jobs(text) {
+	const lines = text.split('\n');
+	const found = new Map();
+	let current = null;
+	for (const line of lines.slice(lines.indexOf('jobs:') + 1)) {
+		const start = /^ {2}([\w-]+):\s*$/.exec(line);
+		if (start) found.set(current = start[1], []);
+		else if (/^\S/.test(line)) current = null;
+		else if (current) found.get(current).push(line);
+	}
+	return new Map([...found].map(([name, body]) => [name, job(body)]));
+}
+
+function job(body) {
+	const text = body.join('\n');
+	const needsLine = /^ {4}needs:\s*(.+)$/m.exec(text)?.[1] ?? '';
+	const needs = needsLine.replace(/[[\]]/g, '').split(',').map(s => s.trim()).filter(Boolean);
+	let permissions = null;
+	const at = body.findIndex(line => /^ {4}permissions:/.test(line));
+	if (at >= 0) {
+		permissions = {};
+		if (!/^ {4}permissions:\s*\{\}\s*(#.*)?$/.test(body[at])) {
+			for (const line of body.slice(at + 1)) {
+				const entry = /^ {6}([\w-]+):\s*([\w-]+)/.exec(line);
+				if (!entry) break;
+				permissions[entry[1]] = entry[2];
+			}
+		}
+	}
+	const environment = /^ {4}environment:\s*(\S+)/m.exec(text)?.[1] ?? null;
+	// The job's own lines only, comments left out, so that a comment naming a secret or a command does not count.
+	const code = body.filter(line => !/^\s*#/.test(line)).map(line => line.replace(/\s+#\s.*$/, '')).join('\n');
+	return { text, code, needs, permissions, environment, secrets: /\$\{\{\s*secrets\./.test(code) };
+}
+
+/** Every job `name` waits for, directly or through others. */
+function before(all, name, seen = new Set()) {
+	for (const need of all.get(name)?.needs ?? []) {
+		if (!seen.has(need)) {
+			seen.add(need);
+			before(all, need, seen);
+		}
+	}
+	return seen;
+}
+
+// A package manager's command that runs install scripts unless told not to.
+const INSTALLS = /\b(?:npm\s+(?:ci|install|i|add|rebuild)|npx|yarn|pnpm)\b[^\n]*/g;
+const withScripts = code => (code.match(INSTALLS) ?? []).filter(command => !/--ignore-scripts\b/.test(command));
+
 test('every workflow is read', () => {
 	assert.ok(workflows.includes('release.yml') && workflows.includes('ci.yml') && workflows.includes('relay.yml'), workflows.join(', '));
 });
@@ -41,4 +93,59 @@ test('every action is pinned to a full commit, with its version beside it', () =
 	}
 	assert.deepEqual(faults, []);
 	assert.ok(commits.size > 0, 'no action found at all: the pattern no longer reads the workflows');
+});
+
+const release = jobs(read('release.yml'));
+const holdsKeys = [...release].filter(([, j]) => j.secrets || j.environment).map(([name]) => name);
+
+test('release.yml: the reader of the jobs finds them', () => {
+	assert.deepEqual(holdsKeys.map(name => release.get(name).environment), holdsKeys.map(() => 'release'));
+	assert.ok(holdsKeys.length > 0, 'no job holds the release secrets: the reader no longer finds them');
+});
+
+test('release.yml: the run gives its token nothing, and each job says what its own may do', () => {
+	assert.match(read('release.yml'), /^permissions:\s*\{\}\s*(#.*)?$/m);
+	for (const [name, j] of release) assert.ok(j.permissions, `${name} names no permissions of its own`);
+});
+
+test('release.yml: no checkout leaves the token in .git/config', () => {
+	for (const [name, j] of release) {
+		for (const step of j.text.split(/\n(?= {6}- )/)) {
+			if (/uses:\s*actions\/checkout@/.test(step)) assert.match(step, /^\s+persist-credentials:\s*false\b/m, `${name}: ${step.trim()}`);
+		}
+	}
+});
+
+test('release.yml: no install script runs in a job that holds the keys', () => {
+	for (const name of holdsKeys) assert.deepEqual(withScripts(release.get(name).code), [], name);
+	// build.sh and release.sh run in that job too.
+	for (const script of ['app/build.sh', 'app/release.sh']) {
+		const code = readFileSync(join(root, script), 'utf8').split('\n').filter(line => !/^\s*#/.test(line)).join('\n');
+		assert.deepEqual(withScripts(code), [], script);
+	}
+});
+
+test('release.yml: the same checks as before, and every one of them before the keys are used', () => {
+	const all = [...release.values()].map(j => j.code).join('\n');
+	const where = pattern => [...release].filter(([, j]) => pattern.test(j.code)).map(([name]) => name);
+	const checks = {
+		tag: /app\/VERSION[\s\S]*merge-base --is-ancestor "\$GITHUB_SHA" origin\/main[\s\S]*CHANGELOG\.md/,
+		install: /^\s+npm ci\s*$/m,
+		types: /^\s+npm run check\s*$/m,
+		tests: /^\s+npm test\s*$/m,
+	};
+	const build = where(/\.\/build\.sh release/);
+	assert.equal(build.length, 1, 'one job builds the app');
+	for (const [check, pattern] of Object.entries(checks)) {
+		const jobsWithIt = where(pattern);
+		assert.equal(jobsWithIt.length, 1, `${check}: in ${jobsWithIt.join(', ') || 'no job'}`);
+		assert.ok(before(release, build[0]).has(jobsWithIt[0]), `${check} runs in ${jobsWithIt[0]}, which ${build[0]} does not wait for`);
+		assert.ok(!holdsKeys.includes(jobsWithIt[0]), `${check} runs beside the keys`);
+	}
+	for (const pattern of [
+		/\.\/release\.sh/, /spctl --assess --type execute/, /spctl --assess --type open/, /stapler validate "build\/pi²\.app"/,
+		/stapler validate build\/release\/pi2-\*\.dmg/, /check-release-build\.mts "app\/build\/release\/pi2-\$version\.zip"[^\n]*--open-app/,
+		/check-release-build\.mts "app\/build\/release\/pi2-\$version\.dmg"/,
+	]) assert.match(all, pattern);
+	assert.match(all, /gh release create "\$GITHUB_REF_NAME" --draft --verify-tag[\s\S]*pi2-\*\.dmg pi2-\*\.zip appcast\.xml/);
 });

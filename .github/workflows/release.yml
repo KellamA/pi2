@@ -8,24 +8,28 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+# Each job says what its token may do; nothing is given to the run as a whole.
+permissions: {}
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build, sign, notarize and draft the release
+  # Everything that runs a dependency's install script is here, in a job with no environment and no secret, so that no
+  # package's script runs beside the signing, notary and Sparkle keys (#1092). A process such a script left running
+  # ends with this job's runner; the next job has a runner of its own.
+  test:
+    name: Check the tag and test the engine
     runs-on: macos-26
-    timeout-minutes: 60
-    # Secrets live in this environment, so they can be limited to tags and need an approval if you want one.
-    environment: release
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the build number is the number of commits
+          fetch-depth: 0 # origin/main, for the check that the tag is on it
+          persist-credentials: false # nothing later fetches or pushes with git
 
       - name: Check the tag
         run: |
@@ -41,7 +45,7 @@ jobs:
           fi
           grep -q "^## $version\$" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version."; exit 1; }
 
-      # The official Node build, which only uses macOS's own libraries, so it can be copied into the app.
+      # The same Node as the build below, which copies it into the app.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
@@ -54,6 +58,31 @@ jobs:
           npm ci
           npm run check
           npm test
+
+  release:
+    name: Build, sign, notarize and draft the release
+    needs: test
+    runs-on: macos-26
+    timeout-minutes: 60
+    # Secrets live in this environment, so they can be limited to tags and need an approval if you want one.
+    environment: release
+    permissions:
+      contents: write # the draft release, made by the last step
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the build number is the number of commits
+          # Nothing later fetches or pushes with git: `gh release create` below is given the token in its own step.
+          persist-credentials: false
+
+      # The official Node build, which only uses macOS's own libraries, so it can be copied into the app. No `npm ci`
+      # here: build.sh installs the engine inside the app with no install scripts (--ignore-scripts), and applies the
+      # engine's own fixes to its dependencies itself (engine/scripts/patch-dependencies.ts).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
 
       - name: Import the signing certificate
         env:
