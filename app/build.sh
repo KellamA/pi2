@@ -55,6 +55,13 @@ if [[ -n "${REMOTE_PROFILE:-}" && ! -f "$REMOTE_PROFILE" ]]; then
   echo "REMOTE_PROFILE names $REMOTE_PROFILE, which is not a file." >&2
   exit 1
 fi
+# A signed development build's pi² Remote is signed ad hoc, as a development helper runs only so, and the notary service
+# refuses an app with code inside that no Developer ID signed: notarizing one would fail only after the build and the
+# upload (#1127).
+if [[ "$MODE" != release && -n "${SIGN_IDENTITY:-}" && ( -n "${NOTARY_PROFILE:-}" || -n "${NOTARY_KEY:-}" ) ]]; then
+  echo "Only a release build can be notarized: a development build's pi² Remote is signed ad hoc, which the notary service refuses. Use ./build.sh release, or leave out NOTARY_PROFILE and NOTARY_KEY." >&2
+  exit 1
+fi
 
 if [[ "$MODE" == release ]]; then
   APP="build/pi².app"

@@ -8,7 +8,7 @@
 // not carry (entitlements, a profile, a TEAM file for the engine) and a helper macOS kills as it starts.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { entitlementFaults, helperEntitlements, parsePlist, type PlistDict, profileFaults, profilePayload } from "./remote-helper-signing.mts";
 
@@ -132,6 +132,14 @@ try {
 		}), /not a Developer ID profile/],
 		["all devices and a list", madeUpProfile(certificate, (p) => (p.ProvisionedDevices = ["00000000-0000-0000-0000-000000000001"])), /not a Developer ID profile/],
 		["for iOS", madeUpProfile(certificate, (p) => (p.Platform = ["iOS"])), /not for macOS/],
+		// #1127: macOS alone, as Apple's form makes a Developer ID profile for the type Mac.
+		["for macOS and iOS", madeUpProfile(certificate, (p) => (p.Platform = ["OSX", "iOS"])), /not for macOS alone/],
+		["for iOS and macOS", madeUpProfile(certificate, (p) => (p.Platform = ["iOS", "OSX"])), /not for macOS alone/],
+		["for macOS twice", madeUpProfile(certificate, (p) => (p.Platform = ["OSX", "OSX"])), /not for macOS alone/],
+		["for no platform", madeUpProfile(certificate, (p) => (p.Platform = [])), /not for macOS alone/],
+		["naming no platform", madeUpProfile(certificate, (p) => delete p.Platform), /not for macOS alone/],
+		["the platform as text, not a list", madeUpProfile(certificate, (p) => (p.Platform = "OSX")), /not for macOS alone/],
+		["a Mac App Store profile, for no device", madeUpProfile(certificate, (p) => delete p.ProvisionsAllDevices), /not a Developer ID profile/],
 		["not naming the helper's certificate", madeUpProfile(Buffer.from("a third certificate")), /does not name the certificate pi² Remote is signed with/],
 		["naming no certificate", madeUpProfile(certificate, (p) => (p.DeveloperCertificates = [])), /names no certificate/],
 		["no entitlements", madeUpProfile(certificate, (p) => delete p.Entitlements), /authorises no entitlements/],
@@ -155,7 +163,14 @@ try {
 	assert.match(byHand("--certificate", join(scratch, "made-up.cer")).stdout, /A Developer ID profile for dev\.pi2\.app\.remote.*the one given among them/);
 	assert.equal(byHand("--certificate", join(scratch, "other.cer")).status, 1);
 	assert.ok(!`${byHand().stdout}${byHand().stderr}`.includes(TEAM), "reading a profile by hand prints its team");
-	console.log(`ok  pi² Remote's provisioning profile: a made-up Developer ID profile passes; ${profileCases.length} refusals, none naming a team; read by hand the same way`);
+	// With the team it must be of, as remote-helper.sh reads it before signing (#1127).
+	assert.equal(byHand("--team", TEAM).status, 0, byHand("--team", TEAM).stderr);
+	const otherTeam = byHand("--team", OTHER, "--certificate", join(scratch, "made-up.cer"));
+	assert.equal(otherTeam.status, 1);
+	assert.match(otherTeam.stderr, /not of the app's team alone/);
+	assert.ok(!`${otherTeam.stdout}${otherTeam.stderr}`.includes(TEAM) && !`${otherTeam.stdout}${otherTeam.stderr}`.includes(OTHER), "a refusal names a team");
+	assert.equal(byHand("--team", "abcde12345").status, 2, "a malformed --team is refused");
+	console.log(`ok  pi² Remote's provisioning profile: a made-up Developer ID profile passes; ${profileCases.length} refusals, none naming a team; read by hand the same way, and against a team given`);
 
 	// ---- What signs it: build.sh and remote-helper.sh refuse a signed release without the profile, before signing
 
@@ -164,7 +179,7 @@ try {
 		const lone = join(scratch, "build-sh");
 		cpSync(join(import.meta.dirname, "build.sh"), join(lone, "build.sh"));
 		const build = (args: string[], env: Record<string, string>) => {
-			const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "SIGN_IDENTITY" && name !== "REMOTE_PROFILE"));
+			const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !["SIGN_IDENTITY", "REMOTE_PROFILE", "NOTARY_PROFILE", "NOTARY_KEY"].includes(name)));
 			return spawnSync(join(lone, "build.sh"), args, { encoding: "utf8", env: { ...base, ...env }, timeout: 60_000 });
 		};
 		const identity = `Developer ID Application: Made Up (${TEAM})`;
@@ -173,6 +188,9 @@ try {
 			[["release"], { SIGN_IDENTITY: identity, REMOTE_PROFILE: join(scratch, "none") }, /which is not a file/],
 			[["release"], { REMOTE_PROFILE: join(scratch, "made-up.provisionprofile") }, /REMOTE_PROFILE is for a release build signed with SIGN_IDENTITY/],
 			[[], { SIGN_IDENTITY: identity, REMOTE_PROFILE: join(scratch, "made-up.provisionprofile") }, /REMOTE_PROFILE is for a release build signed with SIGN_IDENTITY/],
+			// #1127: a signed development build's pi² Remote is ad hoc, which the notary service refuses.
+			[[], { SIGN_IDENTITY: identity, NOTARY_PROFILE: "made-up" }, /Only a release build can be notarized: a development build's pi² Remote is signed ad hoc/],
+			[["optimised"], { SIGN_IDENTITY: identity, NOTARY_KEY: join(scratch, "none") }, /Only a release build can be notarized/],
 		];
 		for (const [args, env, says] of refusals) {
 			const result = build(args, env);
@@ -191,7 +209,75 @@ try {
 		assert.equal(after.replace(/^Executable=.*\n/m, ""), before.replace(/^Executable=.*\n/m, ""), "remote-helper.sh signed the helper before refusing");
 		// Ad hoc as the identity: a signature with no team, so no Keychain group can be named.
 		assert.match(helperSigned(["-", join(scratch, "made-up.provisionprofile")]).stderr, /signs with no team/);
-		console.log("ok  build.sh refuses a signed release with no profile, and a profile anywhere else, before building; remote-helper.sh refuses an identity with no profile before signing, and an identity with no team");
+		console.log("ok  build.sh refuses a signed release with no profile, a profile anywhere else, and notarizing a signed development build, before building; remote-helper.sh refuses an identity with no profile before signing, and an identity with no team");
+	}
+
+	// ---- remote-helper.sh checks the profile whole before it embeds it or signs with it (#1127)
+
+	{
+		// A stand-in for codesign, first on PATH, that signs nothing: it records each call, answers as a signature by a
+		// Developer ID of the made-up team would (the team, the certificate, the hardened runtime), and gives back the
+		// entitlements it was given. So every profile the rules refuse is tried through remote-helper.sh as a release signs.
+		const standIn = join(scratch, "stand-in");
+		mkdirSync(standIn);
+		cpSync(join(scratch, "made-up.cer"), join(standIn, "certificate"));
+		writeFileSync(
+			join(standIn, "codesign"),
+			`#!/bin/sh
+printf '%s\\n' "$*" >> "${standIn}/calls"
+entitlements= extract= display= previous=
+for argument in "$@"; do
+  case "$argument" in
+    --extract-certificates=*) extract="\${argument#--extract-certificates=}" ;;
+    -d) display=1 ;;
+  esac
+  [ "$previous" = --entitlements ] && entitlements="$argument"
+  previous="$argument"
+done
+if [ -n "$extract" ]; then cp "${standIn}/certificate" "\${extract}0"; exit 0; fi
+if [ -n "$display" ]; then
+  if [ "$entitlements" = - ]; then cat "${standIn}/entitlements"; exit 0; fi
+  echo "TeamIdentifier=${TEAM}" >&2
+  echo "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+1 location=embedded" >&2
+  exit 0
+fi
+if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
+`,
+			{ mode: 0o755 },
+		);
+		const copy = join(scratch, "stand-in-signed.app");
+		const embedded = join(copy, "Contents/Helpers/pi² Remote.app/Contents/embedded.provisionprofile");
+		const env = { ...process.env, PATH: `${standIn}:${join(process.execPath, "..")}:${process.env.PATH}` };
+		const signWith = (profile: Buffer) => {
+			rmSync(copy, { recursive: true, force: true });
+			rmSync(join(standIn, "calls"), { force: true });
+			execFileSync("/usr/bin/ditto", [app, copy]);
+			writeFileSync(join(scratch, "to-sign.provisionprofile"), profile);
+			const result = spawnSync(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, join(scratch, "to-sign.provisionprofile")], { encoding: "utf8", env });
+			const calls = readFileSync(join(standIn, "calls"), "utf8");
+			return { ...result, calls, signedWithEntitlements: calls.includes("--entitlements"), embedded: existsSync(embedded) };
+		};
+		const goodProfile = madeUpProfile(certificate);
+		const good = signWith(goodProfile);
+		assert.equal(good.status, 0, good.stderr);
+		assert.ok(good.signedWithEntitlements && good.embedded, "a good profile goes on to be embedded and signed with");
+		assert.ok(readFileSync(embedded).equals(goodProfile), "the profile embedded is the one checked");
+		assert.ok(!`${good.stdout}${good.stderr}`.includes(TEAM), "signing prints the team");
+		for (const [what, bytes, says] of profileCases) {
+			const refused = signWith(bytes);
+			assert.equal(refused.status, 1, `${what}: ${refused.stdout}${refused.stderr}`);
+			assert.match(refused.stderr, says, what);
+			assert.match(refused.stderr, /remote-helper\.sh: pi² Remote's provisioning profile is not one it may be signed with/, what);
+			assert.ok(!refused.signedWithEntitlements && !refused.embedded, `${what}: remote-helper.sh embedded the profile or signed with it before refusing it`);
+			const said = `${refused.stdout}${refused.stderr}`;
+			assert.ok(!said.includes(TEAM) && !said.includes(OTHER) && !/<plist|<dict|<key>/.test(said), `${what}: the refusal prints the team or the profile: ${said}`);
+		}
+		rmSync(join(standIn, "certificate"));
+		const noCertificate = signWith(madeUpProfile(certificate));
+		assert.equal(noCertificate.status, 1);
+		assert.match(noCertificate.stderr, /the certificate the signing identity signs with could not be read/);
+		assert.ok(!noCertificate.signedWithEntitlements && !noCertificate.embedded);
+		console.log(`ok  remote-helper.sh, signing with an identity through a stand-in codesign, checks the profile whole first: a good one is embedded and signed with; each of the ${profileCases.length} refusals, and a certificate it cannot read, stop it before either, naming neither the team nor the profile`);
 	}
 
 	// ---- Through the whole check, on copies of the build

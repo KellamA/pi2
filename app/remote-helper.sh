@@ -15,8 +15,9 @@
 #       signs the helper ad hoc, with no entitlement and no profile: a development build's, whose helper runs only ad
 #       hoc and keeps its keys in files, and an unsigned release build's (CI's).
 #   remote-helper.sh sign <app> <signing identity> <provisioning profile>
-#       a release build's, before the app is signed: embeds the Developer ID provisioning profile for
-#       dev.pi2.app.remote as Contents/embedded.provisionprofile, where macOS looks for it, and signs the helper with the
+#       a release build's, before the app is signed: checks the Developer ID provisioning profile for dev.pi2.app.remote
+#       whole against the identity's team and certificate (remote-helper-signing.mts), refusing it before anything uses
+#       it, then embeds it as Contents/embedded.provisionprofile, where macOS looks for it, and signs the helper with the
 #       hardened runtime, a timestamp and remote-helper.entitlements, its Keychain access group and its App ID under
 #       the identity's team (#1105), and nothing more. With an identity and no profile it refuses: a helper signed
 #       without one could not open its Keychain, and a release must never ship it.
@@ -103,12 +104,17 @@ PLIST
     codesign --force --timestamp=none --sign "$IDENTITY" "$REMOTE"
     TEAM="$(codesign -d --verbose=2 "$REMOTE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
     [[ "$TEAM" =~ '^[A-Z0-9]{10}$' ]] || refuse "the signing identity signs with no team, so pi² Remote's Keychain group cannot be named"
-    # A first look at the profile; app/check-release-build.mts reads it whole, and macOS checks its signature at every
-    # launch of the helper.
-    LC_ALL=C grep -qF "<string>$TEAM.$HELPER_ID</string>" "$PROFILE" \
-      || refuse "the provisioning profile is not for $HELPER_ID under the team of the signing identity: make it for that App ID, with that identity's certificate (docs/releasing.md)"
     WORK="$(mktemp -d)"
     trap 'rm -rf "$WORK"' EXIT
+    # The profile, checked whole before it is embedded or signed with (#1127): by the rules
+    # app/check-release-build.mts holds the finished build to (remote-helper-signing.mts), for the team and the
+    # certificate of that same signature. It says what is wrong, not the profile or the team. macOS checks the profile's
+    # signature at every launch of the helper, which the release check makes happen once.
+    codesign -d --extract-certificates="$WORK/certificate" "$REMOTE" 2>/dev/null || true
+    [[ -s "$WORK/certificate0" ]] || refuse "the certificate the signing identity signs with could not be read, so the provisioning profile cannot be checked against it"
+    command -v node >/dev/null || refuse "node is needed to check pi² Remote's provisioning profile (remote-helper-signing.mts)"
+    node "${0:A:h}/remote-helper-signing.mts" profile "$PROFILE" --team "$TEAM" --certificate "$WORK/certificate0" \
+      || refuse "pi² Remote's provisioning profile is not one it may be signed with, for the reasons above: make it as docs/releasing.md says, for $HELPER_ID with the Developer ID Application certificate SIGN_IDENTITY names"
     expand_entitlements "$TEAM" "$WORK/remote.entitlements"
     cp "$PROFILE" "$EMBEDDED"
     chmod 644 "$EMBEDDED"
