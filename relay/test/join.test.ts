@@ -343,6 +343,58 @@ describe("join", () => {
 		await joined(again);
 	});
 
+	it("gives no slot to a join whose socket stands closed with its close not yet heard (#1254)", async () => {
+		const mac = await register();
+		await standInVerifier(mac.pairing);
+		const token = await openWindow(mac);
+		// The socket closes as the key's object answers the tie, and the join goes on before its close event is delivered:
+		// its attachment is as it was, and only the socket's own state says it is no longer open.
+		const gate = { untied: false };
+		await runInDurableObject(pairingObject(mac.pairing), (instance: Pairing, state) => {
+			const keys = instance.keyObject.bind(instance);
+			instance.keyObject = (keyId: string) => {
+				const key = keys(keyId);
+				return {
+					tie: async (pairing: string, device: string) => {
+						const tied = await key.tie(pairing, device);
+						for (const ws of state.getWebSockets()) {
+							if ((ws.deserializeAttachment() as { kind?: string } | null)?.kind === "join?") ws.close(1000, "gone");
+						}
+						return tied;
+					},
+					retie: (pairing: string, from: string, to: string) => key.retie(pairing, from, to),
+					untie: async (pairing: string, device: string) => {
+						await key.untie(pairing, device);
+						gate.untied = true;
+					},
+				} as unknown as ReturnType<Pairing["keyObject"]>;
+			};
+		});
+		const joining = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, joining, token);
+		expect(await joining.client.next()).toMatchObject({ reason: "gone" });
+		const slots = () => runInDurableObject(pairingObject(mac.pairing), async (_: Pairing, state) => Object.keys((await state.storage.get<object>("devices")) ?? {}).length);
+		for (let tries = 0; tries < 500 && !gate.untied && (await slots()) === 0; tries++) await new Promise((wake) => setTimeout(wake, 10));
+
+		// The Mac is told of no phone, the pairing keeps no slot, the window counts no join, and the App Attest key is free.
+		expect(await mac.client.settle()).toEqual([]);
+		const kept = await runInDurableObject(pairingObject(mac.pairing), async (_: Pairing, state) => ({
+			devices: await state.storage.get<object>("devices"),
+			meta: await state.storage.get<{ window: { joins: number } | null }>("meta"),
+		}));
+		expect(kept.devices ?? {}).toEqual({});
+		expect(kept.meta?.window?.joins).toBe(0);
+		expect(gate.untied).toBe(true);
+		await runInDurableObject(pairingObject(mac.pairing), (instance: Pairing) => {
+			delete (instance as { keyObject?: unknown }).keyObject;
+		});
+		await standInVerifier(mac.pairing);
+		const again = await joinHello(mac.pairing);
+		again.keyId = joining.keyId;
+		sendJoin(mac.pairing, again, token);
+		await joined(again);
+	});
+
 	it("ends an alarm whose pairing was deleted while it closed the window, keeping and setting nothing (#1140)", async () => {
 		const mac = await register();
 		await standInVerifier(mac.pairing);

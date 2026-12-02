@@ -4,6 +4,7 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { base64url, random } from "../src/bytes.ts";
+import { verifySignature } from "../src/crypto.ts";
 import type { Pairing } from "../src/pairing.ts";
 import { readMessage, proofText } from "../src/protocol.ts";
 import {
@@ -388,6 +389,77 @@ describe("proving within ten seconds", () => {
 		});
 		expect(outcome).toBe("done");
 		await client.refused("deleted");
+	});
+
+	// #1253's read asked whether a socket can close, or anything else come in, while `prove` waits on a signature's check,
+	// as one could while a join waited on its attestation. Under workerd it cannot: Web Crypto answers without giving the
+	// runtime a turn, and an event (a message, a close, the alarm) is delivered only on a turn. Should that change, this fails,
+	// and `prove` wants the join's check of its socket after the wait.
+	it("lets nothing in while a proof's signature is checked: the check never gives the runtime a turn (#1254)", async () => {
+		const mac = await register();
+		mac.client.close();
+
+		// In the object: a timer due before the check has not run when the check answers, whatever it answers; a real wait
+		// lets it run, so the probe does see a turn.
+		const turns = await runInDurableObject(pairingObject(mac.pairing), async () => {
+			const key = await newKey();
+			const signature = await key.sign("a text");
+			let ran = 0;
+			setTimeout(() => (ran += 1), 0);
+			const seen: [boolean, number][] = [];
+			for (const [publicKey, signed, text] of [
+				[key.publicKey, signature, "a text"],
+				[key.publicKey, signature, "another text"],
+				["not a key", signature, "a text"],
+				[key.publicKey, "not a signature", "a text"],
+			]) {
+				seen.push([await verifySignature(publicKey, signed, text), ran]);
+			}
+			await new Promise((wake) => setTimeout(wake, 0));
+			return { seen, after: ran };
+		});
+		expect(turns).toEqual({
+			seen: [
+				[true, 0],
+				[false, 0],
+				[false, 0],
+				[false, 0],
+			],
+			after: 1,
+		});
+
+		// End to end: a message sent right behind the proof waits for it, and is answered as the ready Mac's.
+		const proving = async () => {
+			const client = await connect(mac.pairing);
+			client.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+			const { challenge } = await client.json();
+			client.send({ proof: { signature: await mac.key.sign(proofText("mac", mac.pairing, "", challenge)) } });
+			client.send({ take: {} });
+			return client;
+		};
+		const client = await proving();
+		expect(Object.keys(await client.json())).toEqual(["ready"]);
+		expect(await client.json()).toEqual({ taken: { count: 0 } });
+		client.close();
+
+		// What a check that gave the runtime a turn would let in: the same message, delivered during the wait to a socket
+		// still proving itself, which closes it under the proof.
+		const subtle = crypto.subtle as unknown as { verify: (...args: unknown[]) => Promise<boolean> };
+		const real = subtle.verify;
+		const gate = { heard: false };
+		subtle.verify = async (...args: unknown[]) => {
+			for (let tries = 0; tries < 500 && !gate.heard; tries++) await new Promise((wake) => setTimeout(wake, 10));
+			return real.apply(crypto.subtle, args);
+		};
+		try {
+			const yielding = await proving();
+			expect(await yielding.json()).toEqual({ refused: { why: "malformed" } });
+			gate.heard = true;
+			yielding.close();
+		} finally {
+			gate.heard = true;
+			subtle.verify = real;
+		}
 	});
 
 	it("keeps nothing for a pairing nobody registered", async () => {
