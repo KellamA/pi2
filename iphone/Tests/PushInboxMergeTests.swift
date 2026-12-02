@@ -436,9 +436,11 @@ struct PushInboxMergeTests {
     }
 
     /// A notice's file is of the class `completeUnlessOpen` (B), set with `fcntl` on the file made (#1254). On a phone
-    /// `keep` sets it; on the simulator it sets none, since the simulator's kernel, the Mac's, holds a file of class B
-    /// closed once it is closed. That is shown here, with the write `keep` makes: given the class, the file does not open
-    /// again on the simulator (`EPERM`); given none, it keeps the class it was made with, C there, and opens.
+    /// `keep` sets it; on the simulator it sets none, since the simulator's files are the Mac's, which holds a file of
+    /// class B closed while the Mac is locked (`EPERM`), so a simulator on a locked Mac could not read its own inbox.
+    /// Shown here with the write `keep` makes: given the class, the file either opens and is of class B (the Mac
+    /// unlocked, or a phone), or does not open, with `EPERM` (the Mac locked); given none, it keeps the class it was made
+    /// with (C on the simulator) and opens. Both sides were seen on the simulator, on a Mac locked and unlocked.
     @Test func aKeptNoticeIsCompleteUnlessOpen() throws {
         let files = Files()
         defer { files.cleanUp() }
@@ -463,9 +465,13 @@ struct PushInboxMergeTests {
         }
 
         try PushInbox.write(Data("{}".utf8), as: "b", in: directory, protection: PushInbox.protectionClass)
-        #if targetEnvironment(simulator)
-        #expect(openat(directory, "b", O_RDONLY | O_CLOEXEC) == -1 && errno == EPERM, "of class B: closed once closed")
-        #endif
+        let protected = openat(directory, "b", O_RDONLY | O_CLOEXEC)
+        if protected >= 0 {
+            defer { close(protected) }
+            #expect(fcntl(protected, F_GETPROTECTIONCLASS) == PushInbox.protectionClass, "opened: of class B")
+        } else {
+            #expect(errno == EPERM, "not opened: only as a protected file is refused")
+        }
     }
 
     /// A folder in the inbox is removed however deep it goes (#1254): past `deepest` levels, what lies deeper is moved up
