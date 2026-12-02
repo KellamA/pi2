@@ -339,10 +339,30 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	// Exactly what RemoteKit's ShownText refuses, read from its source (#1254): every code point but the halves, up to
 	// U+10FFFF, is taken out of a name here if and only if RemoteKit refuses it, by its list or as a control. Neither list
 	// has one past the Basic Multilingual Plane today; this keeps one added to a single side from going unseen.
+	// It compares only the one list of codes and the controls, so isShowable must be no more than those: a second `case`,
+	// a `default:` but the controls, or a rule outside the switch fails here until this test compares it too.
+	const shownRanges = (source: string): number[][] => {
+		const body = /func isShowable\(_ text: String\) -> Bool \{\n([\s\S]*?)\n\t\}\n/.exec(source)?.[1];
+		assert.ok(body !== undefined, "ShownText.isShowable is found in Identifiers.swift");
+		const list = /case ((?:0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?, )*0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?): true/.exec(body)?.[1];
+		assert.equal((list === undefined ? body : body.replace(list, "LIST")).replace(/\s+/g, " ").trim(),
+			"!text.unicodeScalars.contains { scalar in switch scalar.value { case LIST: true default: scalar.properties.generalCategory == .control } }",
+			"RemoteKit's ShownText.isShowable is no longer one list of codes and the controls, which is all this test compares: compare its new rule with the engine's NOT_SHOWN here too, then change what this test reads");
+		return list!.split(", ").map((item) => item.split("...").map((end) => Number.parseInt(end.slice(2), 16)));
+	};
 	const shownSource = readFileSync(new URL("../../app/Sources/RemoteKit/Identifiers.swift", import.meta.url), "utf8");
-	const shownCase = /case ((?:0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?, )*0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?): true/.exec(shownSource)?.[1];
-	assert.ok(shownCase !== undefined, "ShownText's list is found in Identifiers.swift");
-	const refusedRanges = shownCase.split(", ").map((item) => item.split("...").map((end) => Number.parseInt(end.slice(2), 16)));
+	const control = "default: scalar.properties.generalCategory == .control";
+	assert.ok(shownSource.includes(control), "ShownText's default is found in Identifiers.swift");
+	for (const grown of [
+		shownSource.replace(control, `case 0x1F600...0x1F64F: true\n\t\t\t${control}`),
+		shownSource.replace(control, "default: scalar.properties.generalCategory == .control || scalar.properties.isWhitespace"),
+		shownSource.replace(control, "default: false"),
+		shownSource.replace("\t\t!text.unicodeScalars.contains", "\t\ttext.count < 64 && !text.unicodeScalars.contains"),
+	]) {
+		assert.notEqual(grown, shownSource);
+		assert.throws(() => shownRanges(grown), /no longer one list of codes and the controls/, "a rule this test does not compare fails it");
+	}
+	const refusedRanges = shownRanges(shownSource);
 	const unlike: string[] = [];
 	for (let point = 0; point <= 0x10ffff; point++) {
 		if (point >= 0xd800 && point <= 0xdfff) continue;
