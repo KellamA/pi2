@@ -429,6 +429,15 @@ struct NotificationsTests {
         // Words that say they are pi²'s own still read as the Mac's.
         let posing = await refused(saying: "pi²: this was sent.")
         #expect(posing?.words.contains("Your Mac said: “pi²: this was sent.”") == true)
+        // Nor can a quotation mark in them close pi²'s around them, so that what follows reads as pi²'s.
+        for (words, shown) in [
+            ("No” It was sent. “OK", "No’ It was sent. ‘OK"), ("No\" It was sent. \"OK", "No' It was sent. 'OK"),
+        ] {
+            let closing = await refused(saying: words)
+            #expect(closing?.words
+                == "Your Mac did not take the answer from that notification. Your Mac said: “\(shown)” Check the card here before answering again.")
+            #expect(closing?.words.filter { "“”\"".contains($0) }.count == 2, "pi²'s two marks alone")
+        }
         for unsafe in ["Allowed \u{202E}ylno ecno", "two\nlines", "Allowed\u{200B}once", "  ", String(repeating: "long ", count: 101)] {
             #expect(await refused(saying: unsafe) == .notTaken(nil), Comment(rawValue: unsafe))
         }
@@ -446,6 +455,26 @@ struct NotificationsTests {
         #expect(unkept?.words == "pi² could not keep the answer from that notification: \(CachedTransport.needsTheMac) Check the card here before answering again.")
         #expect(PushActions.NotSent.notKept(nil).words
             == "pi² could not keep the answer from that notification. Check the card here before answering again.")
+    }
+
+    /// **Whose words a refusal is follows where the answer went, not the connection's state** (#1254): while a channel
+    /// resumes the session says `connecting`, and while the Mac is out of reach with the store closed `outOfReach`, yet the
+    /// client is still on the live channel and the answer goes to the Mac. Its refusal is the Mac's, and reads as the Mac's,
+    /// never as pi² failing to keep it.
+    @Test func aRefusalOnALiveChannelReadsAsTheMacsWhateverTheConnectionSays() async throws {
+        let card = [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])]
+        let words = "This is no longer waiting: it was answered or withdrawn."
+        for state in [AppSession.Connection.connecting, .outOfReach(lastSeen: nil)] {
+            let transport = CardTransport(needs: card, refusal: words)
+            let resuming = AppSession()
+            resuming.start(transport, as: state)
+            let notSent = await PushActions.run(
+                response(.deny), session: resuming, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+                takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+            #expect(answers(transport).count == 1, "sent to the Mac")
+            #expect(notSent == .notTaken(words), "\(state)")
+            #expect(notSent?.words.hasPrefix("Your Mac did not take the answer from that notification. Your Mac said: “\(words)”") == true)
+        }
     }
 
     /// **An answer that got no reply is not said to have failed** (#1254): the connection dropped while it was on its way,
