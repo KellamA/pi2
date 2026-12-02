@@ -51,7 +51,7 @@ Keep each issue's record as [CLAUDE.md](../CLAUDE.md#issues-one-for-every-piece-
 - a note for each decision or dead end worth keeping, since nobody saw you make it;
 - once the pull request is merged, the summary (`scripts/issue done`, or the tool's `finish`), then a check that the issue ended closed with no "in progress" label;
 - an idea filed for anything worth doing outside your issue, and leave it.
-- Do not classify issues (the labels `local model` and `cloud model`, the tool's `class`): the agent that handed out the work does that ([issue-classes.md](issue-classes.md)). If you think an issue is in the wrong class, say so in your report.
+- Do not set an issue's difficulty tier: the agent that handed out the work does that ([issue tiers](issue-tiers.md)). If you think it has the wrong tier, say so in your report.
 
 ## Doing the work
 

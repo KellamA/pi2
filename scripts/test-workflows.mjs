@@ -1812,14 +1812,17 @@ function loadsCode(text, where, first = 1, slashes = false, zsh = false, yaml = 
 const KEY_HOLDER_COPIES = [
 	{
 		workflow: 'ci.yml',
-		command: 'bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer"',
+		command: 'bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$MORE_LABEL" "$APP" "$ENGINE" "$RELAY" "$IPHONE" <"$answer"',
 		copy: 'scripts/ci-runner-free',
 		step: [
 			'- id: runner',
 			'env:',
 			'RUNNER_LABEL: ${{ vars.CI_MAC_RUNNER }}',
-			'APP_NEEDED: ${{ steps.files.outputs.app }}',
-			'ENGINE_NEEDED: ${{ steps.files.outputs.engine }}',
+			'MORE_LABEL: ${{ vars.CI_MAC_RUNNER_MORE }}',
+			'APP: ${{ steps.files.outputs.app }}',
+			'ENGINE: ${{ steps.files.outputs.engine }}',
+			'RELAY: ${{ steps.files.outputs.relay }}',
+			'IPHONE: ${{ steps.files.outputs.iphone }}',
 			'run: |',
 			'word=',
 			'answer="$RUNNER_TEMP/ci-runners.json"',
@@ -1829,13 +1832,13 @@ const KEY_HOLDER_COPIES = [
 			"if [[ $(git cat-file -t 'HEAD^1:scripts/ci-runner-free' 2>/dev/null) != blob ]]; then",
 			'echo "The commit this one is merged on has no scripts/ci-runner-free: every macOS job on GitHub\'s runners."',
 			"elif git cat-file blob 'HEAD^1:scripts/ci-runner-free' >\"$RUNNER_TEMP/ci-runner-free\"; then",
-			'word=$(bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer") || word=',
+			'word=$(bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$MORE_LABEL" "$APP" "$ENGINE" "$RELAY" "$IPHONE" <"$answer") || word=',
 			'fi',
 			'fi',
 			'rm -f "$answer" "$RUNNER_TEMP/ci-runner-free"',
 			"# Only the one word the jobs below read, and only a job's name: nothing of the answer is written out.",
 			'case $word in',
-			'app | engine) ;;',
+			'iphone | app | engine | relay) ;;',
 			'*)',
 			'[[ -z $word ]] || echo "The answer was \'$word\', which is no job\'s name: every macOS job on GitHub\'s runners."',
 			'word=',
@@ -3006,6 +3009,213 @@ for (const [what, workflow, change, expect] of [
 	});
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Where ci.yml's macOS jobs run (#1041, #1235). Every `runs-on` that reads a variable is evaluated as GitHub would, over
+// every combination of what it reads, and held to the rule: a job goes to the owner's runner only on attempt 1 of a pull
+// request from a branch of this repository, opened and pushed by the owner, with its own variable set, and only when the
+// first job's `runner` output names it, so one job of a run at most; GitHub's own label for it otherwise. And the step
+// of the first job that asks about the runner runs on those same pull requests alone. What the output says is
+// scripts/ci-runner-free's, which scripts/test-ci-runner-free holds; here it is every value it could be, and more.
+
+/** The jobs whose `runs-on` may name the owner's runner, each with the word the first job's `runner` output names it by,
+ * the variable that names the runner, and GitHub's label it runs on otherwise. */
+const ROUTED = new Map([
+	['iphone', { word: 'iphone', variable: 'CI_MAC_RUNNER_MORE', github: 'xcode-27' }],
+	['app', { word: 'app', variable: 'CI_MAC_RUNNER', github: 'macos-26' }],
+	['engine', { word: 'engine', variable: 'CI_MAC_RUNNER', github: 'macos-26' }],
+	['relay-protocol', { word: 'relay', variable: 'CI_MAC_RUNNER_MORE', github: 'macos-26' }],
+]);
+
+/** A GitHub Actions expression, in the part of the language the routing uses: names of the contexts given (dotted, as
+ * `github.event.pull_request.user.login`), single-quoted strings, `!`, `==`, `!=`, `&&`, `||` and parentheses, with
+ * GitHub's precedence and values: `&&` and `||` give one of their operands, null, '' and false are false, and `==`
+ * compares two strings in any letter case and anything else as numbers, null and '' being 0. Throws for anything else,
+ * a name `context` does not hold among them, so that a new term is added to the test on purpose. */
+function evaluate(expression, context) {
+	const tokens = [];
+	const token = /\s*('(?:[^']|'')*'|==|!=|&&|\|\||!|\(|\)|[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*)\s*/y;
+	for (let at = 0; at < expression.length; at = token.lastIndex) {
+		token.lastIndex = at;
+		const found = token.exec(expression);
+		if (!found) throw new Error(`a part of the expression this test does not read: ${expression.slice(at, at + 30)}`);
+		tokens.push(found[1]);
+	}
+	let i = 0;
+	const truthy = v => v !== null && v !== '' && v !== false;
+	const number = v => (v === null || v === '' ? 0 : Number(v));
+	const equal = (a, b) => (typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase() : number(a) === number(b));
+	const primary = () => {
+		const t = tokens[i++];
+		if (t === undefined) throw new Error('an expression that ends too soon');
+		if (t === '!') return !truthy(primary());
+		if (t === '(') {
+			const v = or();
+			if (tokens[i++] !== ')') throw new Error('a ( that is never closed');
+			return v;
+		}
+		if (t.startsWith("'")) return t.slice(1, -1).replace(/''/g, "'");
+		if (!/^[A-Za-z_]/.test(t)) throw new Error(`${t} where a value should be`);
+		if (!Object.hasOwn(context, t)) throw new Error(`a name this test does not know: ${t}`);
+		return context[t];
+	};
+	const comparison = () => {
+		let v = primary();
+		while (tokens[i] === '==' || tokens[i] === '!=') {
+			const op = tokens[i++];
+			const same = equal(v, primary());
+			v = op === '==' ? same : !same;
+		}
+		return v;
+	};
+	const and = () => {
+		let v = comparison();
+		while (tokens[i] === '&&') {
+			i++;
+			const right = comparison();
+			if (truthy(v)) v = right;
+		}
+		return v;
+	};
+	function or() {
+		let v = and();
+		while (tokens[i] === '||') {
+			i++;
+			const right = and();
+			if (!truthy(v)) v = right;
+		}
+		return v;
+	}
+	const v = or();
+	if (i !== tokens.length) throw new Error(`more after the expression: ${tokens.slice(i).join(' ')}`);
+	return v;
+}
+
+/** Every way ci.yml's routing strays from the rule above, each naming the job and a combination where it does (the
+ * first few), or what this test cannot read. */
+function routingFaults(text) {
+	const faults = [];
+	const expressions = new Map();
+	for (const [name, j] of jobs(text)) {
+		const line = j.body.find(line => /^ {4}runs-on:/.test(line)) ?? '';
+		if (!/\bvars\./i.test(line)) {
+			if (ROUTED.has(name)) faults.push(`the job ${name} no longer reads a variable in its runs-on: take it off ROUTED`);
+			continue;
+		}
+		if (!ROUTED.has(name)) {
+			faults.push(`the job ${name}'s runs-on reads a variable, and the job is not on ROUTED: add it there, with the word the first job's runner output names it by, and to scripts/ci-runner-free`);
+			continue;
+		}
+		const expression = /^ {4}runs-on: "\$\{\{ (.*) \}\}"$/.exec(line)?.[1];
+		if (!expression) faults.push(`the job ${name}'s runs-on is not one expression in double quotes on its line, which this test reads: ${line.trim()}`);
+		else expressions.set(name, expression);
+	}
+	for (const name of ROUTED.keys()) if (!expressions.has(name) && !faults.some(f => f.includes(`job ${name} `))) faults.push(`the job ${name} is on ROUTED but is gone: take it off`);
+	// The step that asks about the runner, with the token: its `if:` is a block of the lines below it.
+	const lines = text.split('\n');
+	const step = lines.findIndex(line => /^ {6}- id: runners$/.test(line));
+	let asks = null;
+	if (step >= 0 && /^ {8}if: >-$/.test(lines[step + 1] ?? '')) {
+		const block = [];
+		for (let k = step + 2; k < lines.length && /^ {10}\S/.test(lines[k]); k++) block.push(lines[k].trim());
+		asks = /^\$\{\{ (.*) \}\}$/.exec(block.join(' '))?.[1] ?? null;
+	}
+	if (asks === null) faults.push("the first job's step `- id: runners` has no `if: >-` with one expression on the lines below it, which this test reads");
+	if (faults.length) return faults;
+
+	const values = {
+		'github.run_attempt': ['1', '2'],
+		'github.event_name': ['pull_request', 'push'],
+		'github.event.pull_request.head.repo.full_name': ['owner/pi2', 'someone/pi2', null],
+		'github.event.pull_request.user.login': ['owner', 'someone', null],
+		'github.actor': ['owner', 'someone'],
+		'vars.CI_MAC_RUNNER': ['', 'pi2-mini', 'mini-two'],
+		'vars.CI_MAC_RUNNER_MORE': ['', 'pi2-mini', 'mini-two'],
+		// Missing when the first job failed or was skipped, and a word that names no job.
+		'needs.changes.outputs.runner': [null, '', ...[...ROUTED.values()].map(r => r.word), 'other'],
+	};
+	const fixed = { 'github.repository': 'owner/pi2', 'github.repository_owner': 'owner' };
+	let combinations = [{ ...fixed }];
+	for (const [name, list] of Object.entries(values)) combinations = combinations.flatMap(c => list.map(v => ({ ...c, [name]: v })));
+	const said = c => Object.keys(values).map(name => `${name.replace(/^.*\./, '')}=${c[name] === null ? 'null' : `'${c[name]}'`}`).join(' ');
+	const add = fault => {
+		if (faults.length < 8) faults.push(fault);
+	};
+	for (const c of combinations) {
+		const owners = c['github.run_attempt'] === '1' && c['github.event_name'] === 'pull_request' && c['github.event.pull_request.head.repo.full_name'] === 'owner/pi2'
+			&& c['github.event.pull_request.user.login'] === 'owner' && c['github.actor'] === 'owner';
+		try {
+			const asked = evaluate(asks, c);
+			if ((asked !== null && asked !== '' && asked !== false) !== owners) add(`the step that asks about the runner ${owners ? 'does not run' : 'runs'} with ${said(c)}`);
+		} catch (error) {
+			return [`the step that asks about the runner: ${error.message}`];
+		}
+		const owned = [];
+		for (const [name, { word, variable, github }] of ROUTED) {
+			const label = c[`vars.${variable}`];
+			const wanted = owners && label !== '' && c['needs.changes.outputs.runner'] === word ? label : github;
+			let got;
+			try {
+				got = evaluate(expressions.get(name), c);
+			} catch (error) {
+				return [`the job ${name}'s runs-on: ${error.message}`];
+			}
+			if (got !== wanted) add(`the job ${name} runs on ${got === null ? 'null' : `'${got}'`}, not '${wanted}', with ${said(c)}`);
+			if (got !== github) owned.push(name);
+		}
+		if (owned.length > 1) add(`${owned.join(' and ')} all go to the owner's runner, with ${said(c)}`);
+	}
+	return faults;
+}
+
+test("ci.yml: a macOS job goes to the owner's runner only when the first job gave it the runner, one job of a run at most (#1235)", () => {
+	assert.deepEqual(routingFaults(read('ci.yml')), []);
+});
+
+test('the routing expressions are read as GitHub reads them', () => {
+	const c = { a: 'x', b: '', n: null, t: 'X' };
+	assert.equal(evaluate("a == 'X'", c), true);
+	assert.equal(evaluate("a && b || 'y'", c), 'y');
+	assert.equal(evaluate("a && t || 'y'", c), 'X');
+	assert.equal(evaluate("n == ''", c), true);
+	assert.equal(evaluate("n == 'x'", c), false);
+	assert.equal(evaluate("b != ''", c), false);
+	assert.equal(evaluate("!(a == 'x') || n", c), null);
+	assert.equal(evaluate("'it''s' == 'IT''S'", c), true);
+	assert.throws(() => evaluate("a == 'x' && unknown.name", c), /a name this test does not know: unknown\.name/);
+	assert.throws(() => evaluate("contains(a, 'x')", c), /does not read: , 'x'\)/);
+	assert.throws(() => evaluate("a == 'x' &&", c), /ends too soon/);
+	assert.throws(() => evaluate('a < b', c), /does not read/);
+});
+
+const runsOn = (job, change) => text => {
+	const all = jobs(text);
+	const j = all.get(job);
+	const at = j.body.findIndex(line => /^ {4}runs-on:/.test(line));
+	const lines = text.split('\n');
+	lines[j.first - 1 + at] = change(lines[j.first - 1 + at]);
+	return lines.join('\n');
+};
+for (const [what, change, expect] of [
+	['the iPhone job on a re-run too', runsOn('iphone', line => line.replace("github.run_attempt == '1' && ", '')), /^the job iphone runs on 'pi2-mini', not 'xcode-27', with run_attempt='2'/],
+	['the iPhone job for anyone\'s pull request', runsOn('iphone', line => line.replace(' && github.event.pull_request.user.login == github.repository_owner', '')), /^the job iphone runs on 'pi2-mini', not 'xcode-27', with .*login='someone'/],
+	['the iPhone job whatever the first job said', runsOn('iphone', line => line.replace(" && needs.changes.outputs.runner == 'iphone'", '')), /^the job iphone runs on 'pi2-mini', not 'xcode-27', with .*runner=null/],
+	['the protocol test when the App job was given the runner', runsOn('relay-protocol', line => line.replace("== 'relay'", "== 'app'")), /^app and relay-protocol all go to the owner's runner, with /],
+	['the protocol test by the other variable', runsOn('relay-protocol', line => line.replace("vars.CI_MAC_RUNNER_MORE != ''", "vars.CI_MAC_RUNNER != ''")), /^the job relay-protocol runs on 'macos-26', not 'pi2-mini', with .*CI_MAC_RUNNER='' CI_MAC_RUNNER_MORE='pi2-mini'/],
+	['the App job by the iPhone job\'s variable', runsOn('app', line => line.replace(/vars\.CI_MAC_RUNNER\b(?!_)/g, 'vars.CI_MAC_RUNNER_MORE')), /^the job app runs on 'macos-26', not 'pi2-mini', with .*CI_MAC_RUNNER='pi2-mini' CI_MAC_RUNNER_MORE=''/],
+	['the iPhone job as the variable alone said, before #1235', runsOn('iphone', () => "    runs-on: \"${{ vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'xcode-27' }}\""), /^the job iphone runs on 'pi2-mini', not 'xcode-27'/],
+	['a runs-on that reads another name', runsOn('engine', line => line.replace("github.run_attempt == '1'", "github.head_ref != ''")), /^the job engine's runs-on: a name this test does not know: github\.head_ref/],
+	['the step that asks without the actor', text => text.replace(/^( {10}github\.event\.pull_request\.user\.login == github\.repository_owner) && github\.actor == github\.repository_owner \}\}$/m, '$1 }}'), /^the step that asks about the runner runs with .*actor='someone'/],
+	['a new job that reads a variable for its runner', text => `${text.replace(/\n*$/, '')}\n  extra:\n    runs-on: "\${{ vars.CI_MAC_RUNNER || 'macos-26' }}"\n    timeout-minutes: 5\n    steps:\n      - run: true\n`, /^the job extra's runs-on reads a variable, and the job is not on ROUTED/],
+]) {
+	test(`ci.yml's routing, planted: ${what} (#1235)`, () => {
+		const original = read('ci.yml');
+		const text = change(original);
+		assert.notEqual(text, original, 'the plant no longer applies');
+		const found = routingFaults(text);
+		assert.ok(found.some(fault => expect.test(fault)), found.join('\n') || 'nothing');
+	});
+}
+
 test('relay.yml: no deploying job runs unless the check of its environment passed first', () => {
 	const relay = jobs(read('relay.yml'));
 	const checks = [...relay].filter(([, j]) => /node scripts\/check-environment\.mjs "\$ENVIRONMENT"/.test(j.code)).map(([name]) => name);
@@ -3315,10 +3525,10 @@ const OTHER_PLANTS = [
 	// The second read of #1136: the copy written from elsewhere, and the workflow's own env: and defaults:.
 	{ what: 'the copy written from another file in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)elif git cat-file blob 'HEAD\^1:scripts\/ci-runner-free' >"\$RUNNER_TEMP\/ci-runner-free"; then$/m, (_, indent) => `${indent}elif cp scripts/free-x "$RUNNER_TEMP/ci-runner-free"; then`), scripts: { 'scripts/free-x': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\nnpm install\n' }, expect: /the step excepted for .* is there 0 times/ },
 	{ what: 'the copy written again before its block', workflow: 'ci.yml', change: text => text.replace(/^( +)answer="\$RUNNER_TEMP\/ci-runners\.json"$/m, (line, indent) => `${line}\n${indent}cp scripts/free-x "\${RUNNER_TEMP}"/ci-runner-free`), scripts: { 'scripts/free-x': () => 'npm install\n' }, expect: /ci\.yml:\d+: cp scripts\/free-x .*: names the copy excepted for .* outside the step that writes and runs it/ },
-	{ what: 'the copy run again after its block', workflow: 'ci.yml', change: text => text.replace(/^( +)rm -f "\$answer" "\$RUNNER_TEMP\/ci-runner-free"$/m, line => `${line.replace(/rm.*/, '')}bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer"\n${line}`), expect: /names the copy excepted for .* outside the step/ },
+	{ what: 'the copy run again after its block', workflow: 'ci.yml', change: text => text.replace(/^( +)rm -f "\$answer" "\$RUNNER_TEMP\/ci-runner-free"$/m, line => `${line.replace(/rm.*/, '')}bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$MORE_LABEL" "$APP" "$ENGINE" "$RELAY" "$IPHONE" <"$answer"\n${line}`), expect: /names the copy excepted for .* outside the step/ },
 	// The third read: what the step around those lines does to them. Any change to the step fails until its copy changes.
 	{ what: 'a function named git, set before the lines that write the copy', workflow: 'ci.yml', change: text => text.replace(/^( +)answer="\$RUNNER_TEMP\/ci-runners\.json"$/m, (line, indent) => `${line}\n${indent}git() { cat scripts/free-x; }`), scripts: { 'scripts/free-x': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\n' }, expect: /the step excepted for .* is there 0 times as KEY_HOLDER_COPIES holds it, not once: any change to that step must change its copy/ },
-	{ what: "GIT_DIR in the step's env", workflow: 'ci.yml', change: text => text.replace(/^( +)ENGINE_NEEDED: \$\{\{ steps\.files\.outputs\.engine \}\}$/m, (line, indent) => `${line}\n${indent}GIT_DIR: /tmp/other.git`), expect: /the step excepted for .* is there 0 times/ },
+	{ what: "GIT_DIR in the step's env", workflow: 'ci.yml', change: text => text.replace(/^( +)ENGINE: \$\{\{ steps\.files\.outputs\.engine \}\}$/m, (line, indent) => `${line}\n${indent}GIT_DIR: /tmp/other.git`), expect: /the step excepted for .* is there 0 times/ },
 	{ what: "a command added at the end of the step's script", workflow: 'ci.yml', change: text => text.replace(/^( +)(printf 'runner=%s\\n' "\$word" >>"\$GITHUB_OUTPUT")$/m, (line, indent) => `${line}\n${indent}bash scripts/free-x`), scripts: { 'scripts/free-x': () => 'npm install\n' }, expect: /the step excepted for .* is there 0 times/ },
 	{ what: 'a script the job runs writes the copy', workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, line => `${line}\ncp scripts/free-x "$RUNNER_TEMP/ci-runner-free"`), 'scripts/free-x': () => 'npm install\n' }, expect: /^scripts\/ci-changes:\d+: cp scripts\/free-x .*names the copy excepted/ },
 	{ what: "a secret in the workflow's own env, and an action of someone else's in a job without one", workflow: 'ci.yml', change: text => text.replace(/^permissions:\n {2}contents: read\n/m, block => `${block}\nenv:\n  CI_RUNNER_STATUS_TOKEN: \${{ secrets.CI_RUNNER_STATUS_TOKEN }}\n`).replace(/(\n {6}- uses: actions\/checkout@\w+ # v7\n)/, step => `${step}      - uses: someone/tool@${'a'.repeat(40)} # v1.0.0\n`), expect: /ci\.yml: the workflow names a secret outside its jobs/ },

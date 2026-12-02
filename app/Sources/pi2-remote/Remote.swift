@@ -324,7 +324,9 @@ package final class Remote: @unchecked Sendable {
 	}
 
 	/// The person started again on the Mac (#917, `devices.startAgain`): the engine revoked every device, each `revoke`
-	/// sent before this on the same connection, and forgot its pairing, which this names. pi² Remote forgets it too, with
+	/// sent before this on the same connection, and forgot its pairing, which this names. Or the engine is about to register
+	/// a new pairing in place of one no phone was ever added to, which the relay does not know or soon will not (#1199):
+	/// then there is no device to revoke. pi² Remote forgets it too, with
 	/// its registration and what is left of the list (nothing, but a device the engine revoked while it was not told),
 	/// in one write; the next `register` registers a new pairing at the relay now set. Nothing is sent to any relay.
 	private func forgetPairing(_ event: JSONValue) {
@@ -339,7 +341,7 @@ package final class Remote: @unchecked Sendable {
 		self.pairing = nil
 		registration = nil
 		keep([], homeKey: nil)
-		log("the pairing was forgotten, as the person asked on the Mac: the next pairing is registered anew at the relay in use")
+		log("the pairing was forgotten, as the engine asked: the next pairing is registered anew at the relay in use")
 		relayEnd.reconsider()
 	}
 

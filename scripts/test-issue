@@ -19,7 +19,7 @@ git init -q -b work "$repo"
 git -C "$repo" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false \
 	commit -q --allow-empty -m start
 # The labels exist: scripts/issue skips creating them.
-touch "$(git -C "$repo" rev-parse --absolute-git-dir)/pi2-issue-labels"
+touch "$(git -C "$repo" rev-parse --absolute-git-dir)/pi2-issue-labels-tiers"
 
 # The stand-in. It answers "issue view N" from $CANNED/N.json, "issue list"
 # from $CANNED/list.json, and applies -q as gh does. A command named in
@@ -39,7 +39,7 @@ if [[ -f $CANNED/fail ]] && grep -qxF "$2" "$CANNED/fail"; then
 fi
 case "$1 $2" in
 	"issue view") file=$CANNED/$3.json ;;
-	"issue list") file=$CANNED/list.json ;;
+	"issue list"|"label list") file=$CANNED/list.json ;;
 	*) exit 0 ;;
 esac
 [[ -f $file ]] || { echo "gh: no canned answer in $file" >&2; exit 1; }
@@ -228,83 +228,93 @@ check "start with a text and --body-file: exit status not 0" test "$status" -ne 
 check "start with a text and --body-file: says to give one" said "not both"
 check "start with a text and --body-file: no gh call" test ! -s "$GH_LOG"
 
-# classify: the class label goes on the issue, and the other one comes off.
-run classify-local classify 44 local
-report 0 "$status" "classify local: exit status"
-check "classify local: the label goes on and the other comes off" \
-	logged "gh issue edit 44 --remove-label cloud\\ model --add-label local\\ model"
-check "classify local: says what it did" said "[pi2-issue] classified #44 (local model)"
-run classify-cloud classify 45 cloud
-report 0 "$status" "classify cloud: exit status"
-check "classify cloud: the label goes on and the other comes off" \
-	logged "gh issue edit 45 --remove-label local\\ model --add-label cloud\\ model"
-check "classify cloud: says what it did" said "[pi2-issue] classified #45 (cloud model)"
+# Each tier is accepted, replacing only the other tier labels.
+for tier in 1 2 3 4; do
+	run "classify-$tier" classify 44 "$tier"
+	report 0 "$status" "classify $tier: exit status"
+	check "classify $tier: the tier goes on" logged "--add-label tier\\ $tier"
+	check "classify $tier: says what it did" said "[pi2-issue] classified #44 (tier $tier)"
+	for other in 1 2 3 4; do
+		if [[ $other == "$tier" ]]; then
+			check "classify $tier: does not remove the selected tier" not_logged "--remove-label tier\\ $tier"
+		else
+			check "classify $tier: removes tier $other" logged "--remove-label tier\\ $other"
+		fi
+	done
+	check "classify $tier: leaves legacy labels alone" not_logged '\\ model'
+done
 
-# A class that is neither local nor cloud, or no class at all: nothing is asked
-# of GitHub.
-run classify-other classify 44 other
-check "classify with another class: exit status not 0" test "$status" -ne 0
-check "classify with another class: says what it takes" said "expected a class, local or cloud"
-check "classify with another class: no gh call" test ! -s "$GH_LOG"
-run classify-none classify 44
-check "classify with no class: exit status not 0" test "$status" -ne 0
-check "classify with no class: no gh call" test ! -s "$GH_LOG"
-run classify-no-number classify "" local
+# A bad or missing tier, or a missing issue number: nothing is asked of GitHub.
+for bad in 0 5 1.5 local ""; do
+	run classify-invalid classify 44 "$bad"
+	check "classify '$bad': exit status not 0" test "$status" -ne 0
+	check "classify '$bad': says what it takes" said "expected a tier from 1 to 4"
+	check "classify '$bad': no gh call" test ! -s "$GH_LOG"
+done
+run classify-no-number classify "" 1
 check "classify with no number: exit status not 0" test "$status" -ne 0
 check "classify with no number: no gh call" test ! -s "$GH_LOG"
 
-# --model gives an issue its class as it is made.
-run idea-model idea "An idea with a class" --model local
-report 0 "$status" "idea with --model local: exit status"
-check "idea with --model local: the class label goes on" logged "--label local\\ model"
-check "idea with --model local: the backlog label stays" logged "--label backlog"
-check "idea with --model local: says which issue" said "[pi2-issue] filed #"
-run start-model start "Work with a class" --model cloud
-report 0 "$status" "start with --model cloud: exit status"
-check "start with --model cloud: the class label goes on" logged "--label cloud\\ model"
-check "start with --model cloud: the status label goes on" logged "--label in\\ progress"
-run idea-model-other idea "An idea" --model other
-check "idea with --model other: exit status not 0" test "$status" -ne 0
-check "idea with --model other: no gh call" test ! -s "$GH_LOG"
+# --tier gives an issue its difficulty as it is made.
+run idea-tier idea "An idea with a tier" --tier 4
+report 0 "$status" "idea with --tier 4: exit status"
+check "idea with --tier 4: the tier label goes on" logged "--label tier\\ 4"
+check "idea with --tier 4: the backlog label stays" logged "--label backlog"
+check "idea with --tier 4: says which issue" said "[pi2-issue] filed #"
+run start-tier start "Work with a tier" --tier 1
+report 0 "$status" "start with --tier 1: exit status"
+check "start with --tier 1: the tier label goes on" logged "--label tier\\ 1"
+check "start with --tier 1: the status label goes on" logged "--label in\\ progress"
+run idea-tier-invalid idea "An idea" --tier 5
+check "idea with --tier 5: exit status not 0" test "$status" -ne 0
+check "idea with --tier 5: no gh call" test ! -s "$GH_LOG"
+run idea-tier-twice idea "An idea" --tier 3 --tier 4
+check "idea with repeated --tier: exit status not 0" test "$status" -ne 0
+check "idea with repeated --tier: no gh call" test ! -s "$GH_LOG"
 
 # A linked worktree of the throwaway repository, which is where an agent doing
 # the work runs: classifying is refused there, and the refusal is checked word
 # for word against the sentence the script says.
 worktree=$T/linked
 git -C "$repo" worktree add -q --detach "$worktree" HEAD
-only_the_orchestrator="Only the agent that hands out the work classifies issues. Say in your report which class you think it needs."
-run_in classify-worktree "$worktree" classify 46 local
+only_the_orchestrator="Only the agent that hands out the work classifies issues. Say in your report which tier you think it needs."
+run_in classify-worktree "$worktree" classify 46 4
 check "classify in a linked worktree: exit status not 0" test "$status" -ne 0
 check "classify in a linked worktree: says who classifies" said "$only_the_orchestrator"
 check "classify in a linked worktree: no gh call" test ! -s "$GH_LOG"
-run_in idea-model-worktree "$worktree" idea "An idea" --model local
-check "idea with --model in a linked worktree: exit status not 0" test "$status" -ne 0
-check "idea with --model in a linked worktree: says who classifies" said "$only_the_orchestrator"
-check "idea with --model in a linked worktree: no gh call" test ! -s "$GH_LOG"
-run_in start-model-worktree "$worktree" start "Work" --model cloud
-check "start with --model in a linked worktree: exit status not 0" test "$status" -ne 0
-check "start with --model in a linked worktree: says who classifies" said "$only_the_orchestrator"
-check "start with --model in a linked worktree: no gh call" test ! -s "$GH_LOG"
-# Without a class, the same commands work in a worktree as everywhere else.
-run_in idea-worktree "$worktree" idea "An idea with no class"
-report 0 "$status" "idea without --model in a linked worktree: exit status"
-check "idea without --model in a linked worktree: the issue is made" logged "gh issue create"
-check "idea without --model in a linked worktree: no class label goes on" not_logged "--label local\\ model"
-check "idea without --model in a linked worktree: says which issue" said "[pi2-issue] filed #"
+run_in idea-tier-worktree "$worktree" idea "An idea" --tier 4
+check "idea with --tier in a linked worktree: exit status not 0" test "$status" -ne 0
+check "idea with --tier in a linked worktree: says who classifies" said "$only_the_orchestrator"
+check "idea with --tier in a linked worktree: no gh call" test ! -s "$GH_LOG"
+run_in start-tier-worktree "$worktree" start "Work" --tier 2
+check "start with --tier in a linked worktree: exit status not 0" test "$status" -ne 0
+check "start with --tier in a linked worktree: says who classifies" said "$only_the_orchestrator"
+check "start with --tier in a linked worktree: no gh call" test ! -s "$GH_LOG"
+# Without a tier, the same commands work in a worktree as everywhere else.
+run_in idea-worktree "$worktree" idea "An idea with no tier"
+report 0 "$status" "idea without --tier in a linked worktree: exit status"
+check "idea without --tier in a linked worktree: the issue is made" logged "gh issue create"
+check "idea without --tier in a linked worktree: no tier label goes on" not_logged "--label tier"
+check "idea without --tier in a linked worktree: says which issue" said "[pi2-issue] filed #"
 
-# list shows each open issue's class, and "(no class)" when it has none.
+# A worker cannot bypass the tier check with a raw label.
+run_in idea-raw-tier "$worktree" idea "An idea" --label "bug,Tier 1"
+check "idea with a raw tier label: exit status not 0" test "$status" -ne 0
+check "idea with a raw tier label: no gh call" test ! -s "$GH_LOG"
+
+# list shows tier labels only, not legacy classes.
 jq -n '[
-	{number: 50, title: "Local work", labels: [{name: "in progress"}, {name: "local model"}]},
-	{number: 51, title: "Cloud work", labels: [{name: "waiting"}, {name: "cloud model"}]},
-	{number: 52, title: "Unclassified work", labels: [{name: "backlog"}]},
-	{number: 53, title: "In both classes", labels: [{name: "local model"}, {name: "cloud model"}]}
+	{number: 50, title: "Small work", labels: [{name: "in progress"}, {name: "tier 4"}]},
+	{number: 51, title: "Hard work", labels: [{name: "waiting"}, {name: "tier 1"}]},
+	{number: 52, title: "Old work", labels: [{name: "backlog"}, {name: "cloud model"}]},
+	{number: 53, title: "Conflicting work", labels: [{name: "tier 2"}, {name: "tier 3"}]}
 ]' | canned list list
 run list list
 report 0 "$status" "list: exit status"
-check "list: the class of a local model issue" said "#50  Local work  (local model)"
-check "list: the class of a cloud model issue" said "#51  Cloud work  (cloud model)"
-check "list: an issue with no class says so" said "#52  Unclassified work  (no class)"
-check "list: an issue in both classes shows both" said "#53  In both classes  (local model) (cloud model)"
+check "list: tier 4" said "#50  Small work  (tier 4)"
+check "list: tier 1" said "#51  Hard work  (tier 1)"
+check "list: a legacy label is not a tier" said "#52  Old work  (no tier)"
+check "list: an issue with two tiers shows both" said "#53  Conflicting work  (tier 2) (tier 3)"
 
 # audit, on a board with one of each kind of problem and some issues that are fine.
 ago() { jq -nr --argjson s "$1" 'now - $s | floor | todate'; }
@@ -312,22 +322,22 @@ hour=$(ago 3600) twodays=$(ago 172800)
 jq -n --arg hour "$hour" --arg twodays "$twodays" '
 	def i(n; s; r; l; u; c): {number: n, state: s, stateReason: r, labels: [l[] | {name: .}], updatedAt: u, closedAt: c};
 	[
-		i(20; "CLOSED"; "COMPLETED"; ["bug", "waiting", "local model"]; $hour; $hour),
-		i(21; "OPEN"; ""; ["bug", "cloud model"]; $hour; null),
-		i(22; "OPEN"; ""; ["in progress", "waiting", "local model"]; $hour; null),
-		i(23; "OPEN"; ""; ["in progress", "cloud model"]; $twodays; null),
-		i(24; "OPEN"; ""; ["in progress", "local model"]; $hour; null),
+		i(20; "CLOSED"; "COMPLETED"; ["bug", "waiting", "tier 4"]; $hour; $hour),
+		i(21; "OPEN"; ""; ["bug", "tier 2"]; $hour; null),
+		i(22; "OPEN"; ""; ["in progress", "waiting", "tier 4"]; $hour; null),
+		i(23; "OPEN"; ""; ["in progress", "tier 2"]; $twodays; null),
+		i(24; "OPEN"; ""; ["in progress", "tier 4"]; $hour; null),
 		i(25; "CLOSED"; "COMPLETED"; ["agent"]; $hour; "2026-11-10T10:00:00Z"),
 		i(26; "CLOSED"; "COMPLETED"; ["agent"]; $hour; "2026-11-10T10:00:00Z"),
 		i(27; "CLOSED"; "COMPLETED"; ["agent"]; $hour; "2026-06-01T10:00:00Z"),
 		i(28; "CLOSED"; "NOT_PLANNED"; ["agent"]; $hour; "2026-11-10T10:00:00Z"),
 		i(29; "CLOSED"; "COMPLETED"; ["bug"]; $hour; "2026-11-10T10:00:00Z"),
-		i(30; "OPEN"; ""; ["backlog", "agent", "cloud model"]; $twodays; null),
+		i(30; "OPEN"; ""; ["backlog", "agent", "tier 2"]; $twodays; null),
 		i(31; "CLOSED"; "COMPLETED"; ["agent"]; $hour; "2026-11-10T10:00:00Z"),
-		i(32; "OPEN"; ""; ["waiting", "blocked", "backlog", "local model"]; $hour; null),
+		i(32; "OPEN"; ""; ["waiting", "blocked", "backlog", "tier 4"]; $hour; null),
 		i(33; "OPEN"; ""; ["agent"]; $hour; null),
-		i(34; "OPEN"; ""; ["backlog", "agent"]; $hour; null),
-		i(35; "OPEN"; ""; ["waiting", "local model", "cloud model"]; $hour; null),
+		i(34; "OPEN"; ""; ["backlog", "agent", "local model"]; $hour; null),
+		i(35; "OPEN"; ""; ["waiting", "tier 1", "tier 4"]; $hour; null),
 		i(36; "CLOSED"; "COMPLETED"; ["agent"]; $hour; "2026-11-10T10:00:00Z"),
 		i(37; "CLOSED"; "COMPLETED"; ["agent"]; $hour; "2026-11-10T10:00:00Z")
 	]' | canned audit list
@@ -347,11 +357,11 @@ check "audit: closed with a status label" said '#20  closed, but still labelled 
 check "audit: open with no status label" said "#21  open with no status label"
 check "audit: open with two status labels" said "#22  open with 2 status labels: in progress, waiting"
 check "audit: open with three status labels" said "#32  open with 3 status labels: waiting, blocked, backlog"
-check "audit: open with no class label" said "#34  open with no class label"
-check "audit: open with both class labels" said "#35  open with 2 class labels: local model, cloud model"
+check "audit: open with no tier label" said "#34  open with no tier label"
+check "audit: open with two tier labels" said "#35  open with 2 tier labels: tier 1, tier 4"
 check "audit: an issue with two problems is listed twice" test "$(grep -c '^#33 ' <<<"$out")" -eq 2
 check "audit: one of the two problems of #33" said "#33  open with no status label"
-check "audit: the other problem of #33" said "#33  open with no class label"
+check "audit: the other problem of #33" said "#33  open with no tier label"
 check "audit: in progress for two days untouched" said "#23  in progress, but nothing has happened on it since $twodays"
 check "audit: agent issue closed as completed with no summary" said "#25  closed as completed, but has no **Done.** summary"
 check "audit: a comment that is not a summary does not count" said "#31  closed as completed, but has no **Done.** summary"
@@ -382,13 +392,26 @@ check "audit with a bad date: says what it takes" said "--since takes a date"
 
 # A board with nothing wrong.
 jq -n --arg hour "$hour" '[
-	{number: 40, state: "OPEN", stateReason: "", labels: [{name: "backlog"}, {name: "cloud model"}], updatedAt: $hour, closedAt: null},
+	{number: 40, state: "OPEN", stateReason: "", labels: [{name: "backlog"}, {name: "tier 2"}, {name: "cloud model"}], updatedAt: $hour, closedAt: null},
 	{number: 41, state: "CLOSED", stateReason: "COMPLETED", labels: [{name: "agent"}], updatedAt: $hour, closedAt: $hour}
 ]' | canned audit-clean list
 comments "**Done.** All good." | canned audit-clean 41
 run audit-clean audit --since 2026-01-01
 report 0 "$status" "audit on a clean board: exit status"
 check "audit on a clean board: says so" said "The board is in order."
+
+# A checkout with the previous stamp still creates missing tiers, but preserves any existing tier label.
+gitdir=$(git -C "$repo" rev-parse --absolute-git-dir)
+rm "$gitdir/pi2-issue-labels-tiers"
+touch "$gitdir/pi2-issue-labels"
+canned bootstrap list <<<'[{"name":"tier 1"}]'
+run bootstrap idea "New tier labels" --tier 2
+report 0 "$status" "first use of tiers: exit status"
+check "first use of tiers: preserves an existing label" not_logged 'gh label create tier\ 1'
+for tier in 2 3 4; do
+	check "first use of tiers: creates tier $tier" logged "gh label create tier\\ $tier"
+done
+check "first use of tiers: new stamp is written" test -f "$gitdir/pi2-issue-labels-tiers"
 
 echo "$pass passed, $fail failed"
 ((fail == 0))

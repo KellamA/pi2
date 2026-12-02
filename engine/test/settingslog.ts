@@ -1,8 +1,9 @@
 // What engine.log keeps of the person's changes to an agent's settings (#1155, src/settingslog.ts): a line for each save
 // that changes something, naming the agent and the settings that changed, with the values before and after only for the
 // settings that decide its reach, and never the text the person wrote. Also the line the carry-over writes for each
-// agent it makes (#1215), which says the carry-over made it. A real engine on a throwaway data folder, driven over its
-// socket as the app drives it; a save from a paired device is checked in engine/test/devices.ts.
+// agent it makes (#1215), which says the carry-over made it, and the line a project's new orchestrator has (#1224). A
+// real engine on a throwaway data folder, driven over its socket as the app drives it; a save from a paired device is
+// checked in engine/test/devices.ts.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -50,6 +51,8 @@ step("the line names what changed, gives values only for reach, cuts lists, and 
 
 const home = mkdtempSync(join(tmpdir(), "pi2-settingslog-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-settingslog-work-")));
+/** A folder of its own for the second project, since one folder holds one project. */
+const other = realpathSync(mkdtempSync(join(tmpdir(), "pi2-settingslog-other-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 process.env.PI2_LOGIN_SHELL ??= "off";
 // The demo model runs the conversations below (a project's orchestrator and an agent under Ask first) quickly enough not to matter.
@@ -62,6 +65,7 @@ process.on("exit", () => {
 	if (engine !== undefined && engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
 	rmSync(home, { recursive: true, force: true });
 	rmSync(work, { recursive: true, force: true });
+	rmSync(other, { recursive: true, force: true });
 });
 
 let logged = "";
@@ -160,8 +164,30 @@ try {
 	assert.equal(bare(await next(duplicate, from)), `[pi2-engine] agent ${duplicate}: made by the person in the app: access: none → read; name: changed; instructions: changed`);
 	step("a duplicate: a line saying it was made, with its reach, and none of the instructions' text");
 
-	// The project: its orchestrator's conversation is where the person removes an agent through the project's tools.
+	// A project made with a template: its orchestrator is a copy of it, and has a line saying it was made, with what it
+	// may reach and the memory switch among it, and none of its instructions' text (#1224).
+	from = logged.length;
+	const second = (await client.call("projects.create", { folder: other, template })) as { id: string; conversation: number };
+	const orchestratorOf = (projectId: string) =>
+		client.until("the project's orchestrator", () => (client.events.projects?.projects as { id: string; orchestratorId: string }[] | undefined)?.find((row) => row.id === projectId)?.orchestratorId);
+	const secondOrchestrator = await orchestratorOf(second.id);
+	assert.equal(
+		bare(await next(secondOrchestrator, from)),
+		`[pi2-engine] agent ${secondOrchestrator}: made by the person in the app: access: none → read; name: changed; instructions: changed; folder: changed`,
+	);
+	for (const text of [TEMPLATE_TEXT, "Check the sources"]) assert.ok(!logged.includes(text), `engine.log holds nothing of what the person wrote: ${text}`);
+	step("a project made from a template: a line saying its orchestrator was made, with what it may reach");
+
+	// The project: its orchestrator's conversation is where the person removes an agent through the project's tools. Its
+	// orchestrator, a copy of the default one, has a line too, as an agent added to a project or the carry-over's does.
+	from = logged.length;
 	const { id: projectId, conversation: parent } = (await client.call("projects.create", { folder: work })) as { id: string; conversation: number };
+	const orchestrator = await orchestratorOf(projectId);
+	assert.equal(
+		bare(await next(orchestrator, from)),
+		`[pi2-engine] agent ${orchestrator}: made by the person in the app: access: none → ask; built-in tools: +compact on; memory: off → on; name: changed; instructions: changed; early summarizing: changed; folder: changed`,
+	);
+	step("a project made with no template: a line saying its orchestrator was made, its memory switch among what it may reach");
 	await client.call("conversation.open", { id: parent });
 	await client.until("the orchestrator's conversation", () => client.conversations.get(parent)?.state);
 

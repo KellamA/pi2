@@ -106,6 +106,100 @@ struct RelayNotificationsTests {
         #expect(opened.params["decision"]?.stringValue == "once")
         #expect(opened.params["id"]?.stringValue == "n-1")
     }
+
+    /// The phone's push token through the relay itself (#1203; docs/iphone.md 5.3, 7): the connection gives it as the
+    /// relay comes ready, and a push the Mac asks for this phone is then sent to it. With the relay's stand-in for Apple's
+    /// service on (`PUSH_STAND_IN=on`, as `scripts/relay-protocol-test --remote` starts it), the push comes out of it to
+    /// this phone's token and environment, sealed, and opens with this phone's keys; without it, the relay has no push key
+    /// and answers `unavailable`, which it says only once it holds a token. Once the phone unpairs here, the relay has
+    /// dropped the token with its slot, and no push goes.
+    @Test func thePhonesTokenReachesTheRelayAndTheMacsPushGoesToIt() async throws {
+        let (mac, record, keys, store) = try await paired()
+        defer { mac.stop() }
+        let device = try #require(mac.state.withLock { $0.paired.first })
+        let phoneKeys = try #require(try keys.keys())
+        let software = try #require(keys.software)
+        let pairing = try #require(PairingID(record.pairing))
+        let deviceToken = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+        let token = TestDeviceToken(deviceToken)
+        let apple = StandInApple(relay: try #require(Self.relay))
+        let before = await apple.taken()
+
+        let connection = try RemoteConnection(
+            record: record, keys: phoneKeys, keyStore: keys, store: store, routes: Self.routes(),
+            pushTokens: PushTokenSource(deviceToken: { token.data }, environment: .development))
+        connection.backoff = RelayBackoff(first: 100, longest: 500)
+        connection.start()
+        #expect(await Wait.until(90) { connection.connection == .connected(.relay, relayReachable: true) })
+
+        // An alert as pi² Remote seals it for this device, with the collapse id it works out.
+        let body = try JSON.parse(#"{"v":1,"type":"need","category":"pi2.approval","title":"Forge needs approval","body":"bash: npm test","whole":true}"#)
+        let sealed = try PushSealing.seal(
+            body, kind: .alert, pairing: pairing, device: device, deviceRecordKey: software.record.publicKey, recordKey: mac.recordKey,
+            identity: mac.identity)
+        let collapse = try PushSealing.collapse("need:n-1", pairing: pairing, device: device, recordKey: mac.recordKey, deviceRecordKey: software.record.publicKey)
+        let push = RelayPush.sealed(device: device, kind: .alert, sealed: sealed, collapse: collapse)
+        // The token goes as the relay comes ready, a moment after the connection says so: asked until it holds one.
+        var answer: RelayPushAnswer?
+        let noToken = RelayPushAnswer.refused(try #require(RelayWhy(word: "no-token")))
+        for _ in 0..<100 {
+            answer = try await mac.push(push)
+            if answer != noToken { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if let before {
+            #expect(answer == .sent, "the relay sends it to the phone's token: \(String(describing: answer))")
+            let taken = await apple.taken() ?? []
+            #expect(taken.count == before.count + 1, "one push reaches Apple's stand-in")
+            let last = try #require(taken.last)
+            #expect(last.token == ConnectionTests.hex(deviceToken) && last.environment == "development", "to the token and the environment the phone gave")
+            let opened = try PushSealing.open(
+                try #require(last.sealed), pairing: pairing, device: device, recordKey: software.record, macRecordKey: mac.recordKey.publicKey,
+                identityKey: mac.identity.publicKey)
+            #expect(opened.kind == .alert && opened.body == body, "sealed for this phone, and it opens as the Mac wrote it")
+        } else {
+            #expect(answer == .refused(.unavailable), "with no push key, the relay holds the token and has no way to send: \(String(describing: answer))")
+        }
+
+        // Unpaired here: the leave removes the phone's slot at the relay, its token with it.
+        #expect(await connection.unpairHere())
+        let after = await apple.taken()
+        let gone = try await mac.push(push)
+        #expect(gone != .sent && gone != .refused(.unavailable), "no token for a phone that left: \(gone)")
+        #expect(await apple.taken()?.count == after?.count, "and nothing reaches Apple's stand-in")
+    }
+}
+
+/// The local relay's stand-in for Apple's service (`relay/test/protocol/worker.ts`), read at `/pushes`: only with
+/// `PUSH_STAND_IN=on`; nil from a relay without it.
+struct StandInApple {
+    struct Taken {
+        let environment: String
+        let token: String
+        let sealed: Data?
+    }
+
+    let base: URL
+
+    init(relay: URL) {
+        var parts = URLComponents(url: relay, resolvingAgainstBaseURL: false)!
+        parts.scheme = "http"
+        parts.path = "/pushes"
+        base = parts.url!
+    }
+
+    func taken() async -> [Taken]? {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await session.data(from: base), (response as? HTTPURLResponse)?.statusCode == 200,
+              case let .array(items)? = try? JSON.parse(data) else { return nil }
+        return items.map { item in
+            let payload = item["payload"]?.stringValue.flatMap { try? JSON.parse(Data($0.utf8)) }
+            return Taken(
+                environment: item["environment"]?.stringValue ?? "", token: item["token"]?.stringValue ?? "",
+                sealed: payload?["sealed"]?.stringValue.flatMap { Base64URL.decode($0) })
+        }
+    }
 }
 
 /// A test's own failure.

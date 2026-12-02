@@ -196,19 +196,36 @@ try {
 	step("attaching: refused without a folder, for a repository gh cannot see and over open work; an agent's request allowed by the person");
 
 	// ---- An agent files an issue, two take it at once, and the holder opens a pull request
-	// A worker's class is left for the orchestrator (#604), and the tool says so in a line after the item.
-	const filedAnswer = await client.work(worker, "file", { title: "Make widgets blue", text: "They are grey.", class: "cloud" });
+	// A worker's tier is left for the orchestrator (#604), and the tool says so in a line after the item.
+	const filedAnswer = await client.work(worker, "file", { title: "Make widgets blue", text: "They are grey.", tier: 2 });
 	// A line saying what was filed, with its new page (#636).
-	assert.equal(said(filedAnswer), "Filed #1 “Make widgets blue”, not classified.\nIts page: https://github.com/example/widgets/issues/1\nFiled without a class: only the orchestrator classifies work, and it will.");
+	assert.equal(said(filedAnswer), "Filed #1 “Make widgets blue”, no tier.\nIts page: https://github.com/example/widgets/issues/1\nFiled without a tier: only the orchestrator sets tiers.");
 	const filed = await client.until("the filed issue listed", () => client.github(projectId)?.issues?.find((one: any) => one.id === 1));
-	assert.deepEqual([filed.state, filed.class, filed.filedBy, filed.text], ["open", null, { kind: "agent", agentId: workerId, conversationId: worker }, "They are grey."]);
+	assert.deepEqual([filed.state, filed.tier, filed.filedBy, filed.text], ["open", null, { kind: "agent", agentId: workerId, conversationId: worker }, "They are grey."]);
 	const issue = widgets().issues[0];
 	assert.match(issue.body, /^\*From Worker, an agent of the pi² project “Widgets”\.\*\n\nThey are grey\.\n\n<!-- pi2:[0-9a-f]{16} -->$/);
 	// An agent's issue carries the `agent` label, as scripts/issue's do (#604).
 	assert.deepEqual(issue.labels.map((label: any) => label.name).sort(), ["agent", "backlog"]);
-	assert.deepEqual(widgets().labels.map((label) => label.name).sort(), ["agent", "backlog", "blocked", "cloud model", "in progress", "local model", "waiting"]);
-	assert.equal(said(await client.work(parent, "classify", { id: 1, class: "cloud" })), "Classified #1 “Make widgets blue”: cloud model.", "the orchestrator classifies it");
+	assert.deepEqual(widgets().labels.map((label) => label.name).sort(), ["agent", "backlog", "blocked", "in progress", "tier 1", "tier 2", "tier 3", "tier 4", "waiting"]);
+	assert.equal(said(await client.work(parent, "classify", { id: 1, tier: 2 })), "Classified #1 “Make widgets blue”: tier 2.", "the orchestrator classifies it");
+	// Old labels alone do not imply a tier. Classifying replaces only tier labels, not old or unrelated labels.
+	const issueLabels = (labels: string[]) => changeStandIn((whole) => {
+		whole.repos["example/widgets"].issues[0].labels = labels.map((name) => ({ name }));
+	});
+	issueLabels(["agent", "backlog", "cloud model"]);
+	assert.match(said(await client.work(reviewer, "show", { id: 1 })), /^#1 open · no tier ·/);
+	issueLabels(["agent", "backlog", "cloud model", "tier 4", "tier 3"]);
+	assert.match(said(await client.work(reviewer, "show", { id: 1 })), /^#1 open · tier 3 ·/, "show the harder tier when there are two");
+	refusal(await client.work(worker, "classify", { id: 1, tier: 1 }), /Only the orchestrator can classify work/);
+	assert.match(said(await client.work(parent, "classify", { id: 1, tier: 2 })), /: tier 2\.$/);
+	assert.deepEqual(widgets().issues[0].labels.map((label: any) => label.name).sort(), ["agent", "backlog", "cloud model", "tier 2"]);
+	const cleared = await client.call("work.act", { projectId, id: 1, action: "classify", tier: null });
+	assert.equal(cleared.item.tier, null);
+	assert.deepEqual(widgets().issues[0].labels.map((label: any) => label.name).sort(), ["agent", "backlog", "cloud model"]);
+	issueLabels(["agent", "backlog", "tier 2"]);
+	await client.work(reviewer, "show", { id: 1 });
 	const { items, readAt } = await client.call("work.list", { projectId });
+	assert.equal(items[0].tier, 2);
 	assert.deepEqual(items.map((item: any) => item.id), [1]);
 	assert.equal(typeof readAt, "number");
 	const listing = await client.work(reviewer, "list");
@@ -243,7 +260,7 @@ try {
 	// Both claimed and the later one let go: one claim stands.
 	const comments = widgets().issues[0].comments.map((comment: any) => comment.body.split("\n\n")[1]);
 	assert.deepEqual(comments.map((text: string) => text.split(",")[0].split(":")[0]), ["Taken by Worker", "Taken by Reviewer", "Released"], comments.join(" / "));
-	assert.deepEqual(widgets().issues[0].labels.map((label: any) => label.name).sort(), ["agent", "cloud model", "in progress"]);
+	assert.deepEqual(widgets().issues[0].labels.map((label: any) => label.name).sort(), ["agent", "in progress", "tier 2"]);
 	// A take that won, but reads the issue back after it changed hands, is refused, naming the holder (#928): the Worker's
 	// take is held after its labels while the orchestrator lets it go and the Reviewer takes it.
 	said(await client.work(parent, "release", { id: 1 }));
@@ -265,11 +282,11 @@ try {
 	const commentsBefore = widgets().issues[0].comments.length;
 	const again = await client.work(worker, "take", { id: 1 });
 	assert.equal(again.isError, false, again.text);
-	assert.match(again.text, /^#1 is yours already: carry on\.\n#1 in progress · cloud model · Worker, sub-chat \d+ · changed .+ · Make widgets blue$/);
+	assert.match(again.text, /^#1 is yours already: carry on\.\n#1 in progress · tier 2 · Worker, sub-chat \d+ · changed .+ · Make widgets blue$/);
 	assert.equal(widgets().issues[0].comments.length, commentsBefore, "nothing posted");
 	// `show` answers in plain lines: its line, its text, and its notes (#595).
 	const shown = (await client.work(reviewer, "show", { id: 1 })).text;
-	assert.match(shown, /^#1 in progress · cloud model · (Worker|Reviewer), sub-chat \d+ · changed .+ · Make widgets blue$/m);
+	assert.match(shown, /^#1 in progress · tier 2 · (Worker|Reviewer), sub-chat \d+ · changed .+ · Make widgets blue$/m);
 	assert.match(shown, /\n\nThey are grey\./);
 	assert.ok(!shown.includes("Notes ("), "no notes yet");
 	step("an agent files an issue (labels made as scripts/issue makes them), two take it at once and the earlier holds it, said so before the later lets go; a take read back after it changed hands is refused");
@@ -306,7 +323,7 @@ try {
 	});
 	// The listing is read at most once a minute, so the orchestrator's classify of #1 as what it already is changes
 	// nothing there and makes the read that brings the roll-up in.
-	said(await client.work(parent, "classify", { id: 1, class: "cloud" }));
+	said(await client.work(parent, "classify", { id: 1, tier: 2 }));
 	const named = await client.until("the failing checks named", () => {
 		const failing = client.github(projectId)?.pulls?.find((one: any) => one.number === 2)?.failingChecks;
 		return Array.isArray(failing) && failing.length === 2 ? failing : undefined;
@@ -318,7 +335,7 @@ try {
 	assert.deepEqual((client.github(projectId)?.pulls ?? []).map((one: any) => [one.number, one.checks, one.failingChecks]), [[3, "none", []], [2, "failing", named]]);
 	assert.match((await client.work(reviewer, "list")).text, /^#2 pull request open · checks failing · no review · Blue widgets$/m, "a pull request's checks, in a word (#595)");
 	changeStandIn((whole) => void (whole.repos["example/widgets"].pulls[0].statusCheckRollup = []));
-	said(await client.work(parent, "classify", { id: 1, class: "cloud" }));
+	said(await client.work(parent, "classify", { id: 1, tier: 2 }));
 	const calmed = await client.until("none failing", () => {
 		const pull = client.github(projectId)?.pulls?.find((one: any) => one.number === 2);
 		return pull?.checks === "none" && pull.failingChecks?.length === 0 ? pull : undefined;
@@ -365,7 +382,7 @@ try {
 	assert.deepEqual([summed.state, summed.heldAtClose], ["done", undefined]);
 	const one = widgets().issues[0];
 	assert.deepEqual([one.state, one.stateReason], ["CLOSED", "COMPLETED"]);
-	assert.deepEqual(one.labels.map((label: any) => label.name).sort(), ["agent", "cloud model"]);
+	assert.deepEqual(one.labels.map((label: any) => label.name).sort(), ["agent", "tier 2"]);
 	assert.match(one.comments.at(-1).body, /^\*From Worker, an agent of the pi² project “Widgets”\.\*\n\n\*\*Done\.\*\* Blue now; tested by hand\./);
 	assert.equal(calls().filter(({ args }) => args[0] === "issue" && args[1] === "close" && args[2] === "1").length, 0, "not closed again");
 	refusal(await client.work(worker, "finish", { id: 1, text: "Twice" }), /^#1 is done\. Reopen it first\.$/);
@@ -547,7 +564,7 @@ try {
 	assert.equal(widgets().issues.filter((one) => one.title === "Lost before the write").length, 1, "filed once, by hand, after it was settled");
 
 	const kept = await crash("Made before the crash", "after");
-	assert.match(said(kept), /^Filed #\d+ “Made before the crash”, not classified\.\nIts page: https:\/\/github\.com\/example\/widgets\/issues\/\d+$/);
+	assert.match(said(kept), /^Filed #\d+ “Made before the crash”, no tier\.\nIts page: https:\/\/github\.com\/example\/widgets\/issues\/\d+$/);
 	assert.equal(widgets().issues.filter((one) => one.title === "Made before the crash").length, 1, "found by its marker, not made again");
 	assert.deepEqual(client.github(projectId)?.unknown ?? (await client.until("listing", () => client.github(projectId))).unknown, []);
 	const durable = await client.until("pull requests after restarts", () => client.github(projectId)?.pulls?.find((one: any) => one.number === 2));
