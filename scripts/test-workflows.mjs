@@ -67,7 +67,12 @@
 //   tried, not Ubuntu's bash 5. Code sh runs (dash on Ubuntu) is read as bash reads it but for `(( … ))` and `$'…'`,
 //   which are refused there; Ubuntu's dash was not tried.
 // - A name whose setter is given it put together as the script runs (`read "${p}X"`), which the search of the
-//   script's text for the name does not find; and a function or a trap of a caller that sources the script.
+//   script's text for the name does not find; and a function or a trap of a caller that sources the script. A declarer
+//   that sets names by a pattern or a name it puts together (`typeset -m`, `typeset "$x$y=…"`) is caught: its script
+//   resolves no name.
+// - Code kept in a variable's value and run by an expansion, `eval` without the word: bash runs the `$(cmd)` of
+//   `x='a[$(cmd)]'` where `(( x ))`, `$(( x ))` or `[[ $x -eq 0 ]]` reads it as a number; zsh's `${(e)x}`; bash 5's
+//   `${x@P}`. Not looked for (the delta read of #1196).
 // - The floor, main's test, still leaves out of a job's text every line starting `#`, and out of a module's the lines
 //   it takes for comments, as main's did: the structured reading above reads those lines (#1186).
 // - 14: folders macOS links to the data volume, as read from /usr/share/firmlinks (DATA_FOLDERS): first from one
@@ -1161,8 +1166,18 @@ function follow(sources, readScript) {
 			while (i < words.length && (Object.hasOwn(WRAPPERS, words[i]) || words[i].startsWith('-'))) i++;
 			return words[i] === '.' || words[i] === 'source';
 		});
+		// A declarer that sets names by a pattern (zsh's `typeset -m 'NOD?=x'`, in any cluster of its options) or by a name it
+		// puts together or matches (`typeset "${P}DE=x"`, `N*E=x`) can set any name without spelling it (the delta read of
+		// #1196): a script with one resolves none.
+		const anyName = commands.some(c => {
+			const words = c.words.slice(c.start).map(w => w.text.replace(/\$(?=['"])/g, '').replace(/["'\\]/g, ''));
+			let i = 0;
+			while (i < words.length && (Object.hasOwn(WRAPPERS, words[i]) || words[i].startsWith('-'))) i++;
+			if (!DECLARERS.has(words[i]) && words[i] !== 'integer' && words[i] !== 'float') return false;
+			return words.slice(i + 1).some(word => (/^[-+]/.test(word) ? /^[-+][a-zA-Z]*m/.test(word) : !/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(word.split(/\+?=/)[0])));
+		});
 		const plainly = name => {
-			if (sources) return false;
+			if (sources || anyName) return false;
 			let assignments = 0;
 			// As a word of its own, or after the letters of an option (`-raX`, `-vX`).
 			for (const m of joined.matchAll(new RegExp(`(?:(?<!\\w)|(?<=(?<![\\w-])-[A-Za-z]+))${name}(?!\\w)`, 'g'))) {
@@ -2610,6 +2625,10 @@ test('every way a script is run is followed (#1118)', () => {
 		'while read -r x; do ./extra.sh; done < list', 'diff <(./extra.sh) x', '{ ./extra.sh; } >&2', 'ls \\\n  && ./extra.sh',
 	]) assert.deepEqual(found(code), ['app/extra.sh'], code);
 	assert.deepEqual(found('./sub/inner.sh'), ['app/sub/inner.sh']);
+	// `$'` and `$"` inside double quotes are two plain characters, so the script between is run (#1196's read): a reader
+	// that took `$'` for a quote there would take it all for one word.
+	assert.deepEqual(found('echo "$\'"; ./extra.sh; echo "\'"'), ['app/extra.sh']);
+	assert.deepEqual(found('echo "a$"; ./extra.sh; echo "b$"'), ['app/extra.sh']);
 	assert.deepEqual(found('time -p ./extra.sh'), ['app/extra.sh']);
 	// A name given once, plainly, at the top of the script, then read (#1186): after a compound command closed, in a
 	// function defined after it, with a comment that names it.
@@ -2712,7 +2731,7 @@ test('a way of running a script this check cannot follow fails, naming the line 
 		['X=./extra.sh; : "${X:=y}"; $X', /cannot resolve/], ['X=./extra.sh; declare -n R=X; $X', /cannot resolve/],
 		['X=false; X=true; for X in a; do :; done; $X', /cannot resolve/], ['trap -- "$X" EXIT', /trap with code this check cannot resolve/],
 		// The security read of #1196: what bash and zsh read otherwise than this reader, refused.
-		['x=`./extra.sh`', /a backquote/], ['X=./extra.sh; $X', /outside double quotes/], ['X=./extra.sh; bash ${X}', /outside double quotes/], ['echo "$\'"; ./extra.sh \'', /cannot read/], ['echo "${x#\'}"', /a quote inside/], ['((./extra.sh); (true))', /not plain arithmetic/],
+		['x=`./extra.sh`', /a backquote/], ['X=./extra.sh; $X', /outside double quotes/], ['X=./extra.sh; bash ${X}', /outside double quotes/], ["X=./extra.sh; typeset -m 'Y?=a'; \"$X\"", /cannot resolve/], ['X=./extra.sh; local -am Z; "$X"', /cannot resolve/], ['X=./extra.sh; integer "$1"=1; "$X"', /cannot resolve/], ['echo "${x#\'}"', /a quote inside/], ['((./extra.sh); (true))', /not plain arithmetic/],
 		['x=$(( $(./extra.sh) ))', /not plain arithmetic/], ['x=$[ 1 ]', /\$\[/], ["sh -c '((./extra.sh))'", /in code sh runs/], ['dash -c "echo \\$\'a\'"', /in code sh runs/],
 		// #1186: a name given its value any way but once, plainly, at the top, before it is read; or named anywhere else.
 		['X=./extra.sh; time read -r X <f; $X', /cannot resolve/], ['X=./extra.sh; command -p printf -v X %s y; $X', /cannot resolve/],
@@ -3773,6 +3792,13 @@ const PLANTS = [
 	{ what: 'a step of the signing job under run: |2, its here-document ending elsewhere', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |2\n            cat <<EOF\n            EOF\n            #$(npm install)\n\n${line}`), expect: /^the reader: .*an indentation indicator/s },
 	// 3: a name the shell sets by itself, and a command named by a variable outside double quotes.
 	{ what: 'release.sh runs "$REPLY", given ./ok3.sh, after a read that sets it', scripts: { 'app/release.sh': afterNotes('REPLY=./ok3.sh\nread -r <<<./fetch-tools.sh\n"$REPLY"'), 'app/ok3.sh': () => 'true\n', 'app/fetch-tools.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: "\$REPLY": runs what the variable REPLY names, which is not on NAMED_BY_VARIABLES/s },
+	// The delta read of #1196: a declarer that sets names by a pattern (zsh's typeset -m), or by a name it puts together,
+	// can set any name the script never spells.
+	...["typeset -m 'NOD?=./fetch-tools'", "typeset -gm 'N*E=./fetch-tools'", 'read -r P <<<NO\ntypeset "${P}DE=./fetch-tools"'].map(line => ({
+		what: `build.sh runs "$NODE" after ${line}`,
+		scripts: { 'app/build.sh': replace(/^NODE="\$\(command -v node\)"$/m, node => `${node}\n${line}`), 'app/fetch-tools': () => '#!/bin/zsh\nnpm install\n' },
+		expect: /^every script.*app\/build\.sh:\d+: "\$NODE" \.\.\/engine.*: a command whose name this check cannot resolve/s,
+	})),
 	{ what: 'build.sh runs node by its name, where NAMED_BY_VARIABLES holds NODE', scripts: { 'app/build.sh': replace(/^ {2}"\$NODE" \.\.\/engine/m, () => '  node ../engine') }, expect: /^every script.*app\/build\.sh: NODE is on NAMED_BY_VARIABLES, but no longer names what runs/s },
 	{ what: 'build.sh runs $NODE outside double quotes', scripts: { 'app/build.sh': replace(/^ {2}"\$NODE" \.\.\/engine/m, () => '  $NODE ../engine') }, expect: /^every script.*app\/build\.sh:\d+: \$NODE .*: a command or script named by a variable outside double quotes/s },
 	// 5: a script run by its path is read as its #! line says, and that line is one of those used today.
