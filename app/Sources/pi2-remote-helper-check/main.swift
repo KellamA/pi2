@@ -109,6 +109,8 @@ if let relayURL {
 	if let engineMain { RealEngine.run(engineMain: engineMain, helper: built, root: root, relay: relayURL) }
 	// Starting again at the relay now set, through a real engine, with a front of the check's own on that relay (#917).
 	if let engineMain { StartAgain.run(engineMain: engineMain, helper: built, root: root, relay: relayURL) }
+	// A pending pairing the relay deleted, with no phone and then with one (#1199).
+	if let engineMain { UnknownPairing.run(engineMain: engineMain, helper: built, root: root, relay: relayURL) }
 } else {
 	Units.run(sources: sources, helper: built)
 	Pushes.run(home: root)

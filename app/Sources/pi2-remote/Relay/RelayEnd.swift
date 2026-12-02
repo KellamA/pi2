@@ -45,8 +45,10 @@ enum RelayPathState: Equatable {
 	case ready
 	/// The socket dropped; the client connects again at `retryAt` (ms since 1970).
 	case down(String, retryAt: Int64)
-	/// The client stopped on a refusal trying again would not change, if the relay says true.
-	case stopped(String)
+	/// The client stopped on a refusal trying again would not change, if the relay says true; with the relay's own word
+	/// when it gave one (`refused`, #1199), which the engine reads beside the words: `unknown-pairing` and `deleted` say it
+	/// does not know this pairing.
+	case stopped(String, refused: String? = nil)
 
 	/// `registered` and `address` (#1013): where this Mac's pairing is registered beside the relay's address now set, and
 	/// that address, whatever the state, so that the engine opens no pairing whose code would name the pairing to
@@ -59,7 +61,9 @@ enum RelayPathState: Equatable {
 		case .connecting: members = [("available", .bool(false)), ("state", .string("connecting"))]
 		case .ready: members = [("available", .bool(true)), ("state", .string("ready"))]
 		case let .down(why, retryAt): members = [("available", .bool(false)), ("state", .string("down")), ("why", .string(why)), ("retryAt", .integer(retryAt))]
-		case let .stopped(why): members = [("available", .bool(false)), ("state", .string("stopped")), ("why", .string(why))]
+		case let .stopped(why, refused):
+			members = [("available", .bool(false)), ("state", .string("stopped")), ("why", .string(why))]
+			if let refused { members.append(("refused", .string(refused))) }
 		}
 		if let anotherMacAt { members.append(("anotherMacAt", .integer(anotherMacAt))) }
 		if let registered { members.append(("registered", .string(registered))) }
@@ -361,7 +365,7 @@ final class RelayEnd: RelayLinkOwner, @unchecked Sendable {
 			running = nil
 			let why = Self.describe(reason)
 			log("the relay path stopped: \(why); it starts again when Reach through pi²'s relay is turned off and on, in an hour, or at the next launch, and nothing is forgotten on the relay's word")
-			report(.stopped(why))
+			if case let .refused(word) = reason { report(.stopped(why, refused: word.word)) } else { report(.stopped(why)) }
 			restart?.cancel()
 			let again = DispatchWorkItem { [unowned self] in
 				self.restart = nil

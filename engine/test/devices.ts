@@ -52,6 +52,7 @@ import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
+import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
@@ -2440,6 +2441,249 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	step("devices.startAgain is tied to what the person's yes was about: as before while nothing changes, and refused with nothing revoked, forgotten or sent when the relay's address, a switch or the pairing changes while pi² Remote's word is awaited (#917's second read)");
 }
 
+// ---- A pairing the relay does not know (#1199): a first pairing left unfinished for 15 minutes is registered anew by
+// the next code when nothing is kept with it; with phones paired, nothing is forgotten on the relay's word, no code opens
+// and starting again is offered and works.
+
+{
+	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "unknown-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	const at = "ws://127.0.0.1:9/v1";
+	const rewire = () => wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const made = (name: string, revoked = false): Device => ({
+		id: `dev_${b64url(randomBytes(16))}`, name, model: "iPhone 17 Pro", system: "iOS 27.1", deviceKey: revoked ? "" : spki(p256().publicKey), presenceKey: spki(p256().publicKey), pendingPresenceKey: null,
+		channelKey: b64url(randomBytes(32)), recordKey: spki(p256().publicKey), attestKeyId: "", build: "7", suspendedAt: null, pairedAt: Date.now() - 60_000, lastSeenAt: null, lastPath: "home", revokedAt: revoked ? Date.now() - 60_000 : null,
+		...(revoked ? { relayOwed: true as const } : {}),
+	});
+	/** The record as a Mac left it: this pairing, these devices, remote access and the relay on at `at`. */
+	const from = async (pairing: string, devices: Device[], relaySwitch = true) => {
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Devices);
+			Object.assign(doc, { pairing, relay: at, devices, macKeys: { identity: spki(p256().publicKey), channel: b64url(randomBytes(32)), record: spki(p256().publicKey), relay: spki(p256().publicKey), secureEnclave: false } });
+			doc.remote = { ...doc.remote, preview: true, on: true, relay: relaySwitch };
+		}, context);
+		await rewire();
+	};
+	const saved = { ...remoteHooks };
+	const told: any[] = [];
+	let registers: string[] = [];
+	/** What pi² Remote says at once, and what it says once the relay has answered this Mac (`settled`). */
+	let first: Record<string, unknown> | null = null;
+	let settled: Record<string, unknown> | null = null;
+	const asked: boolean[] = [];
+	Object.assign(remoteHooks, {
+		toHelper: (event: any) => {
+			told.push(event);
+			if (event.kind === "register") {
+				const given = b64url(randomBytes(16));
+				registers.push(given);
+				setTimeout(() => void helperReported({ pairing: given }), 10);
+			}
+		},
+		ready: async () => ({ addresses: ["127.0.0.1:4242"] }),
+		addresses: () => ["127.0.0.1:4242"],
+		changed: () => {},
+		closeSessions: () => {},
+		helper: () => ({ running: true, stoppedInLastHour: 0, relay: first }),
+		relayWord: async (_within: number, wantSettled?: boolean) => {
+			asked.push(wantSettled === true);
+			if (wantSettled !== true) return first;
+			// As remote.ts does: the word reaches the devices' record before the waiter sees it.
+			if (settled !== null) relayHeard(settled);
+			return settled;
+		},
+		lastRelayWord: () => first,
+	});
+	const client = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	const pairStart = async () => {
+		const { payload } = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+		return new URL(payload).searchParams.get("p");
+	};
+	const cancel = () => deviceRequests["devices.pairCancel"]!({}, client);
+	const connecting = { available: false, state: "connecting", registered: "here", address: at };
+	const ready = { available: true, state: "ready", registered: "here", address: at };
+	const unknown = (word = "unknown-pairing", address = at) => ({ available: false, state: "stopped", why: `the relay refused, saying ${word}`, refused: word, registered: "here", address });
+	const reset = () => {
+		told.length = 0;
+		registers = [];
+		asked.length = 0;
+	};
+
+	// (1) The owner's case: a pairing of an earlier run with nothing on it. pi² Remote, started for the code, is still
+	// connecting; the relay answers unknown-pairing. The engine forgets the pairing and registers a new one, and the code
+	// names that.
+	const dead = b64url(randomBytes(16));
+	await from(dead, []);
+	reset();
+	first = connecting;
+	settled = unknown();
+	const renewed = await pairStart();
+	assert.deepEqual(asked, [false, true], "the relay's answer to this Mac awaited, pi² Remote still connecting");
+	assert.ok(renewed !== dead && renewed === registers[0], `the code names a new pairing: ${renewed}`);
+	const kinds = told.map((event) => event.kind);
+	assert.ok(kinds.indexOf("forgetPairing") !== -1 && kinds.indexOf("forgetPairing") < kinds.indexOf("register") && kinds.indexOf("register") < kinds.indexOf("openJoin"), `the old pairing forgotten, a new one registered, then the window opened: ${kinds.join(" ")}`);
+	assert.deepEqual(told.find((event) => event.kind === "forgetPairing"), { kind: "forgetPairing", pairing: dead });
+	assert.equal(devicesState().pairing, renewed);
+	await helperReported({ pairing: dead });
+	assert.equal(devicesState().pairing, renewed, "the forgotten pairing is never taken back from pi² Remote");
+	assert.equal(devicesEvent().unknownAtRelay, undefined, "and the page is told nothing of the old pairing's word");
+	await cancel();
+	step("devices.pairStart, a pairing of an earlier run with no phone, nothing owed, and the relay saying unknown-pairing: pi² Remote's answer awaited, the pairing forgotten and a new one registered as a first pairing is, and the code names the new one (#1199)");
+
+	// (2) The same, the relay knowing the pairing: kept. And `deleted` is taken as unknown-pairing is.
+	const known = b64url(randomBytes(16));
+	await from(known, []);
+	reset();
+	first = connecting;
+	settled = ready;
+	assert.equal(await pairStart(), known, "the relay takes this Mac as the pairing's: kept");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
+	await cancel();
+	reset();
+	first = connecting;
+	settled = null;
+	assert.equal(await pairStart(), known, "no answer from the relay within the wait (down, unreachable): kept, and the home path pairs");
+	await cancel();
+	reset();
+	first = unknown("deleted");
+	relayHeard(first);
+	const afterDeleted = await pairStart();
+	assert.ok(afterDeleted !== known && afterDeleted === registers[0] && asked.length === 1, "the relay's word already heard (deleted): no wait, a new pairing");
+	await cancel();
+	step("devices.pairStart keeps a pairing the relay takes, or whose relay does not answer within the wait; the relay's deleted is taken as unknown-pairing, and a word already heard needs no wait");
+
+	// (3) A pairing this engine registered: kept while young; past PENDING_FRESH_MS, by either clock, registered anew
+	// before the code opens, with no word from the relay at all, so that the window does not outlast the relay's 15 minutes.
+	first = ready;
+	settled = ready;
+	reset();
+	const young = devicesState().pairing;
+	assert.equal(await pairStart(), young, "registered by this engine a moment ago: kept");
+	await cancel();
+	assert.equal(PENDING_FRESH_MS, 9 * 60_000, "nine minutes: the five-minute window and a minute for the claim end before the relay's fifteen");
+	const realNow = Date.now;
+	Date.now = () => realNow() + PENDING_FRESH_MS + 1_000;
+	try {
+		reset();
+		const byWall = await pairStart();
+		assert.ok(byWall !== young && byWall === registers[0], "past it by the wall clock: a new pairing");
+		assert.deepEqual(told.find((event) => event.kind === "forgetPairing"), { kind: "forgetPairing", pairing: young });
+		await cancel();
+	} finally {
+		Date.now = realNow;
+	}
+	const wallYoung = devicesState().pairing;
+	const realMonotonic = performance.now;
+	const set = (now: () => number) => Object.defineProperty(performance, "now", { value: now, configurable: true, writable: true });
+	// The Mac's clock set back, or a sleep the monotonic clock did not count: the older of the two counts.
+	Date.now = () => realNow() - 3_600_000;
+	set(() => realMonotonic.call(performance) + PENDING_FRESH_MS + 1_000);
+	try {
+		reset();
+		const byMonotonic = await pairStart();
+		assert.ok(byMonotonic !== wallYoung && byMonotonic === registers[0], "past it by the monotonic clock, the wall clock set back an hour: a new pairing");
+		await cancel();
+	} finally {
+		Date.now = realNow;
+		set(realMonotonic);
+		delete (performance as unknown as Record<string, unknown>).now;
+	}
+	step("devices.pairStart registers anew a pairing this engine registered more than nine minutes ago with nothing on it, by the wall clock or the monotonic one, whichever is older, with no word from the relay; a younger one is kept");
+
+	// (4) Nothing is forgotten on the relay's word while something is kept: a phone paired, or a revocation owed.
+	const alex = made("Alex's iPhone");
+	for (const [what, devices] of [
+		["a phone paired", [alex]],
+		["a revocation owed to the relay", [made("Old iPhone", true)]],
+	] as const) {
+		const kept = b64url(randomBytes(16));
+		await from(kept, [...devices]);
+		reset();
+		first = unknown();
+		relayHeard(first);
+		assert.deepEqual(devicesEvent().unknownAtRelay, { word: "unknown-pairing", renews: false }, `the page is told, and that the person must start again: ${what}`);
+		await assert.rejects(deviceRequests["devices.pairStart"]!({}, client), (error: Error) => error.message === PAIRING_UNKNOWN_AT_RELAY, `no code: ${what}`);
+		assert.ok(devicesState().pairing === kept && !told.some((event) => ["forgetPairing", "register", "openJoin"].includes(event.kind)), `nothing forgotten, registered or opened: ${what}`);
+		assert.equal(devicesEvent().pairingWindow, null);
+	}
+	// With the relay switch off, a code names no relay: the relay's word does not hold, and the code opens as before.
+	await harness.commit(async (tx) => void ((await tx.doc(Devices)).remote.relay = false), context);
+	await rewire();
+	first = { available: false, state: "off", registered: "here", address: at };
+	assert.equal(devicesEvent().unknownAtRelay, undefined, "the relay switch off: no word held");
+	reset();
+	const offCode = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+	assert.equal(new URL(offCode.payload).searchParams.get("u"), NO_RELAY, "a code for this Mac's network, naming no relay");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
+	await cancel();
+	step("with a phone paired or a revocation owed, the relay's unknown-pairing forgets nothing and opens no code: the page is told the person must start again; with the relay switch off the code names no relay and opens as before");
+
+	// (5) A window open for the pairing when the word comes: closed, in words that say what to do.
+	const windowed = b64url(randomBytes(16));
+	await from(windowed, [made("Sam's iPhone")]);
+	first = ready;
+	reset();
+	assert.equal(await pairStart(), windowed);
+	relayHeard(unknown());
+	assert.ok(devicesEvent().pairingWindow === null && devicesEvent().closed?.why === UNKNOWN_CLOSED, "phones paired: the window closed, starting again said");
+	const lone = b64url(randomBytes(16));
+	await from(lone, []);
+	first = ready;
+	settled = ready;
+	reset();
+	assert.equal(await pairStart(), lone);
+	relayHeard(unknown());
+	assert.ok(devicesEvent().pairingWindow === null && devicesEvent().closed?.why === UNKNOWN_CLOSED_RENEWS, "no phone: the window closed, a new code said");
+	assert.deepEqual(devicesEvent().unknownAtRelay, { word: "unknown-pairing", renews: true }, "and the page is told the next code makes a new pairing");
+	relayHeard(ready);
+	assert.equal(devicesEvent().unknownAtRelay, undefined, "the relay taking this Mac as the pairing's again forgets the word");
+	// Words that are not about this pairing at this relay hold nothing.
+	for (const [what, word] of [
+		["another address", unknown("unknown-pairing", "ws://127.0.0.1:10/v1")],
+		["a pairing registered elsewhere", { ...unknown(), registered: "another-relay" }],
+		["another refusal", unknown("signature")],
+		["not stopped", { ...unknown(), state: "down" }],
+	] as const) {
+		relayHeard(word as Record<string, unknown>);
+		assert.equal(devicesEvent().unknownAtRelay, undefined, `nothing held: ${what}`);
+	}
+	step("a window open for the pairing closes when the relay says it does not know it, saying to start again or to pair again; a ready forgets the word; a word about another address, another registration, another refusal or another state holds nothing");
+
+	// (6) Starting again for it, with phones paired: the person's yes, as for another relay; refused once the word is gone.
+	const sam = made("Sam's iPhone");
+	const ours = b64url(randomBytes(16));
+	await from(ours, [sam]);
+	first = ready;
+	reset();
+	await assert.rejects(deviceRequests["devices.startAgain"]!({}, client), (error: Error) => error.message === NOTHING_TO_START_AGAIN, "the relay takes the pairing: nothing to start again");
+	first = unknown();
+	relayHeard(first);
+	// The word gone while pi² Remote's is awaited: what the person's yes was about no longer holds.
+	const relayWordBefore = remoteHooks.relayWord;
+	remoteHooks.relayWord = async () => {
+		relayHeard(ready);
+		return ready;
+	};
+	await assert.rejects(deviceRequests["devices.startAgain"]!({}, client), (error: Error) => error.message === NOTHING_TO_START_AGAIN, "the relay took the pairing meanwhile");
+	assert.ok(devicesState().pairing === ours && activeDevices().length === 1 && told.length === 0, "nothing revoked, forgotten or sent");
+	remoteHooks.relayWord = relayWordBefore;
+	first = unknown();
+	relayHeard(first);
+	const answer = (await deviceRequests["devices.startAgain"]!({}, client)) as { revoked: string[] };
+	assert.deepEqual(answer.revoked, [sam.id], "the phone revoked");
+	assert.equal(devicesState().pairing, null, "and the pairing forgotten");
+	assert.deepEqual(told.map((event) => event.kind), ["revoke", "forgetPairing"]);
+	assert.equal(devicesEvent().unknownAtRelay, undefined);
+	reset();
+	first = { available: false, state: "unavailable", reason: "no-pairing", address: at };
+	const afterAgain = await pairStart();
+	assert.ok(afterAgain !== ours && afterAgain === registers[0], "the next code registers a new pairing");
+	await cancel();
+	step("devices.startAgain for a pairing the relay says it does not know, with a phone paired: the phone revoked and the pairing forgotten on the person's yes, and the next code registers anew; refused when the relay takes the pairing, or takes it again while pi² Remote's word is awaited");
+
+	Object.assign(remoteHooks, saved);
+	await harness.close(context);
+}
+
 // ---- A new Face ID key against a real store (#786): the log's kept share, and the races of a save under way
 
 {
@@ -4590,6 +4834,12 @@ try {
 		await app.until("the relay's state on the Devices page", () => app.devicesEvents.at(-1)?.helper?.relay?.state === "down");
 		assert.match((await remote.call("remote.state", { relay: { available: "no" } })).error, /relay's state is not one/);
 		assert.match((await remote.call("remote.state", { relay: { available: false, state: "gone" } })).error, /relay's state is not one/);
+		// The relay's own word a stop names (#1199): only with `stopped`, and only a word as RemoteKit reads one.
+		assert.match((await remote.call("remote.state", { relay: { available: false, state: "down", refused: "unknown-pairing" } })).error, /relay's state is not one/);
+		assert.match((await remote.call("remote.state", { relay: { available: false, state: "stopped", refused: "Unknown Pairing" } })).error, /relay's state is not one/);
+		assert.match((await remote.call("remote.state", { relay: { available: false, state: "stopped", refused: "a".repeat(33) } })).error, /relay's state is not one/);
+		assert.deepEqual((await remote.call("remote.state", { relay: { available: false, state: "stopped", why: "the relay refused, saying update-required", refused: "update-required" } })).result, {});
+		await app.until("the relay's word on the Devices page", () => app.devicesEvents.at(-1)?.helper?.relay?.refused === "update-required");
 	}
 	step("the mailbox: a request a phone left is checked again, handled on the path mailbox and taken, with a receipt left for the phone; the same item again is refused and taken with no receipt; remote.state carries the relay path's state to the Devices page; a widening request by mailbox is on disk before it is taken and the person is told; a fault by mailbox gets the fixed refusal");
 

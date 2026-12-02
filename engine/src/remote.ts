@@ -70,6 +70,7 @@ import {
 	fromBase64url,
 	helperReported,
 	helperWant,
+	relayHeard,
 	owedClock,
 	OWED_LONGEST_WAIT_MS,
 	logDevice,
@@ -580,6 +581,8 @@ export const helperRequests: Record<string, (current: Helper, params: Params) =>
 			if (relay === null) throw new Error("The relay's state is not one pi² Remote reports.");
 			current.relay = relay;
 			lastWord = { relay, pairing: devicesState().pairing };
+			// The relay's word that it does not know this pairing (#1199): kept, and a window open for it closed.
+			relayHeard(relay);
 			sessionsChanged();
 			// A word that this pairing is at another relay or at none ends what is owed to the relay (`owedAtRelay`, #1088).
 			reconsider();
@@ -679,12 +682,14 @@ const RELAY_REASONS = ["address", "key", "no-pairing", "unregistered", "another-
 function relayState(value: unknown): Record<string, unknown> | null {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
 	const given = value as Record<string, unknown>;
-	if (Object.keys(given).some((key) => !["available", "state", "why", "reason", "retryAt", "anotherMacAt", "registered", "address"].includes(key))) return null;
+	if (Object.keys(given).some((key) => !["available", "state", "why", "reason", "refused", "retryAt", "anotherMacAt", "registered", "address"].includes(key))) return null;
 	if (given.registered !== undefined && !["here", "another-relay", "none"].includes(given.registered as string)) return null;
 	if (given.address !== undefined && (typeof given.address !== "string" || given.address.length > 2048)) return null;
 	if (typeof given.available !== "boolean") return null;
 	if (given.state !== undefined && !RELAY_STATES.includes(given.state as string)) return null;
 	if (given.reason !== undefined && (given.state !== "unavailable" || !RELAY_REASONS.includes(given.reason as string))) return null;
+	// The relay's own word it stopped on, as RemoteKit reads one (`RelayWhy`), beside the words (#1199).
+	if (given.refused !== undefined && (given.state !== "stopped" || typeof given.refused !== "string" || !/^[a-z][a-z-]{0,31}$/.test(given.refused))) return null;
 	if (given.why !== undefined && typeof given.why !== "string") return null;
 	for (const time of [given.retryAt, given.anotherMacAt]) if (time !== undefined && !Number.isSafeInteger(time)) return null;
 	return {
@@ -692,6 +697,7 @@ function relayState(value: unknown): Record<string, unknown> | null {
 		state: given.state ?? (given.available ? "ready" : "unavailable"),
 		...(given.why === undefined ? {} : { why: maskKeys((given.why as string).slice(0, 500)) }),
 		...(given.reason === undefined ? {} : { reason: given.reason }),
+		...(given.refused === undefined ? {} : { refused: given.refused }),
 		...(given.retryAt === undefined ? {} : { retryAt: given.retryAt }),
 		...(given.anotherMacAt === undefined ? {} : { anotherMacAt: given.anotherMacAt }),
 		...(given.registered === undefined ? {} : { registered: given.registered }),
@@ -711,15 +717,21 @@ let lastWord: { relay: Record<string, unknown>; pairing: string | null } | null 
  * What pi² Remote last said of the relay path, once it is about the relay's address now set (`address`, #1013), from a
  * pi² Remote that said hello; null if none says it within `within` ms. It says it after every hello, and again whenever
  * the address or where the pairing is registered changes, so a word about another address is one still on its way.
+ * `settled` (#1199): a word other than `connecting`, the relay's answer to this Mac, or the last word about this address
+ * once `within` ms have passed.
  */
-function relayWord(within: number): Promise<Record<string, unknown> | null> {
+function relayWord(within: number, settled = false): Promise<Record<string, unknown> | null> {
 	const deadline = Date.now() + within;
 	return new Promise((resolve) => {
+		let latest: Record<string, unknown> | null = null;
 		const look = () => {
 			// Never the word of one being stopped, such as a quiet one a pairing replaces (#1116).
 			const relay = helper?.hello != null && !helper.stopping ? helper.relay : null;
-			if (relay !== null && relay.address === devicesState().relay) return resolve(relay);
-			if (Date.now() >= deadline) return resolve(null);
+			if (relay !== null && relay.address === devicesState().relay) {
+				if (!settled || relay.state !== "connecting") return resolve(relay);
+				latest = relay;
+			}
+			if (Date.now() >= deadline) return resolve(latest);
 			setTimeout(look, 50).unref();
 		};
 		look();

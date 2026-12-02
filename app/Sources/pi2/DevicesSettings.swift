@@ -75,6 +75,9 @@ struct DevicesEvent: Decodable, Equatable {
         var why: String?
         /// Why it is unavailable, as a fixed word beside the words (#917): what the page acts on, never the words.
         var reason: String?
+        /// The relay's own word it stopped on (#1199), beside the words: `unknown-pairing` or `deleted` say it does not
+        /// know this Mac's pairing.
+        var refused: String?
         /// When pi² Remote connects again, while it is down (ms since 1970).
         var retryAt: Double?
         /// The relay's word that another copy of pi² Remote tried to connect as this Mac, and when (3.4).
@@ -84,7 +87,7 @@ struct DevicesEvent: Decodable, Equatable {
         var registered: String?
         var address: String?
 
-        private enum CodingKeys: String, CodingKey { case available, state, why, reason, retryAt, anotherMacAt, registered, address }
+        private enum CodingKeys: String, CodingKey { case available, state, why, reason, refused, retryAt, anotherMacAt, registered, address }
 
         init(from decoder: any Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -104,6 +107,7 @@ struct DevicesEvent: Decodable, Equatable {
             }
             why = ((try? container.decodeIfPresent(String.self, forKey: .why)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
             reason = (try? container.decodeIfPresent(String.self, forKey: .reason)) ?? nil
+            refused = (try? container.decodeIfPresent(String.self, forKey: .refused)) ?? nil
             retryAt = (try? container.decodeIfPresent(Double.self, forKey: .retryAt)) ?? nil
             anotherMacAt = (try? container.decodeIfPresent(Double.self, forKey: .anotherMacAt)) ?? nil
             registered = (try? container.decodeIfPresent(String.self, forKey: .registered)) ?? nil
@@ -155,6 +159,13 @@ struct DevicesEvent: Decodable, Equatable {
     /// Where this Mac's pairing is registered beside the relay now set (`here`, `another-relay`, `none`), by pi² Remote's
     /// last word about this address and pairing, kept while it is stopped (#917, #1013).
     var pairingRegistered: String?
+    /// The relay's word that it does not know this Mac's pairing (#1199), and whether the next pairing code makes a new
+    /// pairing by itself (`renews`: no phone paired and nothing owed to the relay) or the person must start again.
+    struct UnknownAtRelay: Decodable, Equatable {
+        let word: String
+        let renews: Bool
+    }
+    var unknownAtRelay: UnknownAtRelay?
     /// The relay refused this Mac's Live Activity pushes because its clock seems wrong, and no activity push has gone
     /// unanswered since (`pushClock`, #915): the page says so with its other relay lines, and says nothing when absent.
     var pushClock: Bool?
@@ -277,11 +288,14 @@ enum RelayPathWords {
     }
 
     /// What the page says beside **Start Again at This Relay…** (#917), from where pi² Remote says the pairing is
-    /// registered (`another-relay`, or `unregistered`: at no relay), and what starting again does.
+    /// registered (`another-relay`, or `unregistered`: at no relay), or the relay's word that it does not know it
+    /// (`unknown`, #1199), and what starting again does.
     static func elsewhere(_ word: String, paired: Int) -> String {
-        let what = word == "another-relay"
-            ? "This Mac’s pairing was made at another relay, and pi² shows a pairing to no relay but its own, so this relay cannot carry it."
-            : "This Mac’s pairing is registered at no relay, so this relay cannot carry it."
+        let what = switch word {
+        case "another-relay": "This Mac’s pairing was made at another relay, and pi² shows a pairing to no relay but its own, so this relay cannot carry it."
+        case "unknown": "pi²’s relay says it does not know this Mac’s pairing, so it cannot carry it. That is the relay’s word: nothing is unpaired on it."
+        default: "This Mac’s pairing is registered at no relay, so this relay cannot carry it."
+        }
         let reach = paired == 0 ? nil : "A paired iPhone reaches this Mac only directly, not through the relay."
         return join(what, reach, paired == 0 ? "To pair an iPhone through this relay, start again: this Mac makes a new pairing here." : "To use this relay, start again: this Mac makes a new pairing here, and each iPhone pairs again.")
     }
@@ -323,7 +337,8 @@ enum RelayPathWords {
 ///     defaults write dev.pi2.app.test-7 relay-sample -string 'down'
 ///
 /// `off`, `unavailable`, `another-relay` and `unregistered` (a pairing only starting again mends, #917), `no-pairing`,
-/// `connecting`, `ready`, `down`, `busy` (down past a limit), `stopped`, `another` (ready, and the relay's word of
+/// `unknown-pairing` (the relay does not know this Mac's pairing, #1199: the next code makes a new one with no phone
+/// paired, else starting again is offered), `connecting`, `ready`, `down`, `busy` (down past a limit), `stopped`, `another` (ready, and the relay's word of
 /// another Mac) and `unknown` (a state this version does not know, with a member it cannot read). Each
 /// is JSON as pi² Remote sends it, read by the same decoder as the engine's. See docs/development.md, "Choosing what a
 /// copy shows".
@@ -342,7 +357,8 @@ enum RelaySample {
         case "ready": #"{"available":true,"state":"ready"}"#
         case "down": #"{"available":false,"state":"down","why":"the connection to the relay was lost","retryAt":"# + "\(now + 40_000)}"
         case "busy": #"{"available":false,"state":"down","why":"the relay says this Mac is past a limit, until "# + "\(now + 1_800_000)\",\"retryAt\":\(now + 1_800_000)}"
-        case "stopped": #"{"available":false,"state":"stopped","why":"the relay refused, saying update-required"}"#
+        case "stopped": #"{"available":false,"state":"stopped","why":"the relay refused, saying update-required","refused":"update-required"}"#
+        case "unknown-pairing": #"{"available":false,"state":"stopped","why":"the relay refused, saying unknown-pairing","refused":"unknown-pairing","registered":"here"}"#
         case "another": #"{"available":true,"state":"ready","anotherMacAt":"# + "\(now - 180_000)}"
         case "unknown": #"{"available":false,"state":"resting","why":"the relay asked this Mac to rest","retryAt":"soon"}"#
         default: nil
@@ -677,6 +693,11 @@ struct DevicesSettings: View {
         let running = state?.helper?.running == true
         if address.isEmpty && switches.relay { return (Theme.tx3, "No relay’s address yet: type it below to pair through one, or turn the relay off to pair on this Mac’s network alone.") }
         if !switches.on { return (Theme.tx3, "Not connected while Reach from an iPhone is off · \(host)") }
+        // The relay's word that it does not know this pairing (#1199), whether pi² Remote runs or not.
+        if let unknown = unknownAtRelay {
+            if unknown.renews { return (Theme.warn, "pi²’s relay no longer knows this Mac’s pairing: it forgets one no iPhone joined within 15 minutes. The next pairing code makes a new one. · \(host)") }
+            return (Theme.bad, "Not connected: pi²’s relay says it does not know this Mac’s pairing. · \(host)")
+        }
         if let relayPath {
             let line = RelayPathWords.line(relayPath, paired: !store.active.isEmpty, now: now)
             return (line.dot, relayPath.state == .off || host.isEmpty ? line.words : "\(line.words) · \(host)")
@@ -705,7 +726,19 @@ struct DevicesSettings: View {
             return switches.relay ? "Start again at this relay first" : "This Mac’s pairing belongs to another relay: set its address back"
         }
         if pairingRegistered == "none" && switches.relay { return "Start again at this relay first" }
+        // #1199: with nothing to keep, the next code makes a new pairing; with phones paired, the person starts again.
+        if switches.relay, let unknown = unknownAtRelay, !unknown.renews { return "Start again at this relay first" }
         return nil
+    }
+
+    /// The relay's word that it does not know this Mac's pairing (#1199), as the engine keeps it; or the stand-in's, from
+    /// a stopped relay path that names `unknown-pairing` or `deleted` for a pairing registered here.
+    private var unknownAtRelay: DevicesEvent.UnknownAtRelay? {
+        if let sample = RelaySample.asked {
+            guard sample.state == .stopped, let word = sample.refused, ["unknown-pairing", "deleted"].contains(word), sample.registered == "here" else { return nil }
+            return DevicesEvent.UnknownAtRelay(word: word, renews: store.active.isEmpty)
+        }
+        return state?.unknownAtRelay
     }
 
     /// Where this Mac's pairing is registered beside the relay now set, by pi² Remote's last word about this address and
@@ -720,7 +753,11 @@ struct DevicesSettings: View {
     private var startAgainOffered: String? {
         // Not with no address to start again at (#1169): the page asks for the address first, as the engine does.
         guard store.remoteOn, switches.relay, state?.relay != "" else { return nil }
-        return pairingRegistered == "another-relay" ? "another-relay" : pairingRegistered == "none" ? "unregistered" : nil
+        if pairingRegistered == "another-relay" { return "another-relay" }
+        if pairingRegistered == "none" { return "unregistered" }
+        // #1199: offered only when phones are paired or a revocation is owed; with nothing to keep, Pair an iPhone mends it.
+        if let unknown = unknownAtRelay, !unknown.renews { return "unknown" }
+        return nil
     }
 
     /// Whether the relay refused this Mac's Live Activity numbers for its clock (#915), or a development build's stand-in
