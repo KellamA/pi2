@@ -15,7 +15,7 @@ struct HomeConnectionBar: View {
     #endif
 
     var body: some View {
-        let reading = Reading(session.connection, mac: session.macName)
+        let reading = Reading(session.connection, mac: session.macName, withoutRelay: session.pairedWithoutRelay)
         Button { explaining = true } label: {
             // The dot on the first line, about the middle of its letters, so that it stays by the first words when the
             // line wraps; at the largest text sizes "Why" goes under the line, which keeps the room for the words.
@@ -99,7 +99,9 @@ struct HomeConnectionBar: View {
         let title: String
         let explanation: String
 
-        init(_ connection: AppSession.Connection, mac: String?, now: Date = Date()) {
+        /// `withoutRelay`: the pairing was made with the Mac's relay switch off (#1188), so no relay is reached for it, which
+        /// is the person's choice rather than a fault: "at home only", not "relay unreachable".
+        init(_ connection: AppSession.Connection, mac: String?, withoutRelay: Bool = false, now: Date = Date()) {
             // The Mac's name, or "your Mac" in a sentence and "Your Mac" at the start of one.
             let named = mac
             let mac = named ?? String(localized: "your Mac")
@@ -119,7 +121,21 @@ struct HomeConnectionBar: View {
                 line = String(localized: "Reaching \(mac)…")
                 tone = .busy
                 title = line
-                explanation = String(localized: "pi² is reaching \(mac), over this network or through pi²'s relay, whichever answers first. Everything shows once it does.")
+                explanation = withoutRelay
+                    ? String(localized: "pi² is reaching \(mac) over this network. Everything shows once it answers.")
+                    : String(localized: "pi² is reaching \(mac), over this network or through pi²'s relay, whichever answers first. Everything shows once it does.")
+            case .connected(let path, _) where withoutRelay && path != .relay:
+                let without = String(localized: "This iPhone was paired with pi²'s relay turned off, so it reaches \(mac) only where a network reaches the Mac, and has no notifications while the app is closed. To use the relay, turn on Reach through pi²'s relay in pi² › Settings › Devices on the Mac, then pair this iPhone again.")
+                tone = .ok
+                if path == .home {
+                    line = String(localized: "\(Mac) · at home only")
+                    title = String(localized: "At home only")
+                    explanation = String(localized: "This iPhone reaches \(mac) directly, over this network. Everything pi² does on the Mac can be done from here. \(without)")
+                } else {
+                    line = String(localized: "\(Mac) · direct only")
+                    title = String(localized: "Direct only")
+                    explanation = String(localized: "This iPhone reaches \(mac) straight at another of its addresses, such as a private network's. Everything pi² does on the Mac can be done from here. \(without)")
+                }
             case .connected(let path, let relayReachable):
                 switch (path, relayReachable) {
                 case (.home, true):

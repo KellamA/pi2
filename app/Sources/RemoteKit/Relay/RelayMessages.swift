@@ -124,6 +124,8 @@ public enum RelayRequestKind: String, Sendable, CaseIterable {
 	case openJoin, closeJoin, addDevice, removeDevice, deletePairing, state, put, take, took, token
 	/// The Mac's push (#689), and a phone's Live Activity token and its taking back.
 	case push, activityToken, dropActivity
+	/// A phone taking its push token back (#1188).
+	case dropToken
 }
 
 /// A device as the Mac's `ready` lists it.
@@ -431,7 +433,7 @@ extension RelayIncoming {
 		let mine: Bool
 		switch kind {
 		case .openJoin, .closeJoin, .addDevice, .removeDevice, .deletePairing, .state, .push: mine = end == .mac
-		case .token, .activityToken, .dropActivity: mine = end == .device
+		case .token, .dropToken, .activityToken, .dropActivity: mine = end == .device
 		case .put, .take, .took: mine = true
 		}
 		guard mine else { throw RemoteKitError(fields.part, "what is not a request this end sends") }
@@ -457,6 +459,8 @@ public enum RelayOutgoing: Sendable {
 	/// What the reader has kept of what its takes handed over, by id: the relay deletes those, and only those (#806).
 	case took(ids: [ItemID])
 	case token(apns: String, environment: RelayPushEnvironment)
+	/// A phone taking its push token back: iOS took it away (#1188).
+	case dropToken
 	/// The relay's signature over this connection's challenge, and the time and notice for the Mac (`RelayLeft`).
 	case leave(signature: Data, at: Int64, notice: Data)
 	case ping
@@ -486,6 +490,7 @@ public enum RelayOutgoing: Sendable {
 		case .take: "take"
 		case .took: "took"
 		case .token: "token"
+		case .dropToken: "dropToken"
 		case .leave: "leave"
 		case .ping: "ping"
 		case .push: "push"
@@ -514,7 +519,7 @@ public enum RelayOutgoing: Sendable {
 			]
 		case let .openJoin(tokenHash, expires):
 			return [("tokenHash", .string(Base64URL.encode(tokenHash))), ("expires", .integer(expires))]
-		case .closeJoin, .deletePairing, .take, .ping:
+		case .closeJoin, .deletePairing, .take, .ping, .dropToken:
 			return []
 		case let .addDevice(device, deviceKey, attestKeyId):
 			return [("device", .string(device.text)), ("deviceKey", .string(PublicKeys.text(deviceKey))), ("attestKeyId", .string(attestKeyId.text))]

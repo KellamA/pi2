@@ -26,7 +26,8 @@ import RemoteKit
 ///   when a channel drops, the next attempt resumes the session wherever the Mac answers (the relay, at once).
 /// - It hands the relay path this phone's push token (#1203; docs/iphone.md 3.3 step 9 and 7): the device token iOS
 ///   gave, as `pushTokens` reads it, with the build's push environment, from the first `start` on, and again whenever it
-///   changes; the relay path gives it at each `ready`. Never once the phone is unpaired or unpairing: as either begins,
+///   changes; the relay path gives it at each `ready`, and takes it back (`dropToken`) when iOS takes it away while the
+///   phone stays paired (#1188). Never once the phone is unpaired or unpairing: as either begins,
 ///   every relay connection it holds (the session's, which may carry the leave, and one an earlier stop left open) is
 ///   told to give none, even at a `ready` to come; and never on the relay connection opened for a leave alone. A token
 ///   request already on the wire when that happens is not called back.
@@ -103,14 +104,19 @@ final class RemoteConnection {
     /// How long after the Outbox changes a round starts: a notification action's answer, written to the Outbox and sent
     /// to the mailbox by its own round at once (`PushActions`, #691), goes by that round, which says what came of it.
     @ObservationIgnored var mailboxSettle: Duration = .seconds(1)
-    /// The relay path a stop left open while an attach sent over it waits for the Mac's answer (#1169): stopped once that
-    /// attach is answered and a session the Mac opened on it ended, or at the answer's limit, whichever comes first.
+    /// The relay path a stop left open while an attach sent over it waits for the Mac's answer (#1169): stopped once every
+    /// stop's hold on it has ended (`holds`), unless `start` took it back for the next session first.
     @ObservationIgnored private var lingering: RelayPath?
-    /// What the lingering relay path still waits for: an attach's answer, a channel's last lines to be sent.
-    @ObservationIgnored private var lingerHolds = 0
+    /// What each stop keeps a relay path open for, a hold of its own for each stop (#1188): an attach's answer, a channel's
+    /// last lines to be sent, each hold with its own count and its own limit. A relay path is stopped only once no hold on
+    /// it is left, and a channel of the next session waits on it until then (`isHeld`).
+    @ObservationIgnored private var holds: [RelayHold] = []
     /// The attach of this connection's own that waits over the relay, by its round's stop flag: what a stop keeps the relay
     /// path open for.
     @ObservationIgnored private var attachOnRelay: AttachStopped?
+    /// The device token iOS gave was taken away while paired (#1188): the relay is to drop the one it holds (`dropToken`),
+    /// until a relay path says it did or iOS gives a token again.
+    @ObservationIgnored private var tokenTakenBack = false
     @ObservationIgnored private var runner: Task<Void, Never>?
     @ObservationIgnored private var channel: OpenChannel?
     /// The session moving to another path (5.8): the channel it is on, the channel it was resumed on, and how many of
@@ -185,10 +191,14 @@ final class RemoteConnection {
         guard runner == nil, !unpaired, !unpairing else { return }
         problem = nil
         if relay == nil, let lingering {
-            // A stop's relay connection, still open for an attach's answer: taken back rather than a second one opened.
+            // A stop's relay connection, still open for an attach's answer: taken back rather than a second one opened,
+            // which the relay would take for this phone's new socket in place of that one. Its holds stay: the next
+            // session's channel waits on it until they end (#1188). One a drop stopped meanwhile is not taken back.
             self.lingering = nil
-            lingerHolds = 0
-            relay = lingering
+            if !lingering.isStopped {
+                lingering.holdThisSocketOnly(false)
+                relay = lingering
+            }
         }
         if relay == nil {
             relayWasReady = false
@@ -197,7 +207,7 @@ final class RemoteConnection {
         }
         relay?.read(with: mailboxReader())
         if followsPushToken {
-            relay?.give(pushToken)
+            handTokenOn()
             relay?.give(activities: relayActivities)
         } else {
             followsPushToken = true
@@ -238,54 +248,74 @@ final class RemoteConnection {
         // An attach sent over the relay that waits for the Mac's answer reads it through the relay's connection, and ends
         // there the session the Mac opened on it (#1169); a channel over the relay sends its `sessionEnd` through it. The
         // connection stays open until both are done, at most for the answer's limit and a second, and nothing else goes
-        // on it, the run being cancelled.
-        let holds = (attachOnRelay != nil ? 1 : 0) + (draining != nil ? 1 : 0)
-        if let relay, holds > 0 {
-            linger(relay, holds: holds)
-            if let draining {
+        // on it, the run being cancelled. The hold is this stop's own (#1188): an earlier stop's limit, or its attach's
+        // late answer, never ends it.
+        let attach = attachOnRelay
+        if relay != nil { attachOnRelay = nil }
+        if let relay {
+            // Only the socket it is on now can carry either: one that is not up has closed the attach's link and the
+            // channel's writer with it, and a new one would carry neither (#1188).
+            let count = relay.status.ready ? (attach != nil ? 1 : 0) + (draining != nil ? 1 : 0) : 0
+            if count > 0 {
+                let hold = RelayHold(relay: relay, count: count, attach: attach)
+                holds.append(hold)
+                // A second beyond the attach's own limit, which runs from before the stop.
+                let limit = Attach.answerWithin + .seconds(1)
                 Task { [weak self] in
-                    await draining.sent()
-                    self?.release(relay)
+                    try? await Task.sleep(for: limit)
+                    self?.end(hold)
+                }
+                if let draining {
+                    Task { [weak self] in
+                        await draining.sent()
+                        self?.release(hold)
+                    }
                 }
             }
-        } else {
-            relay?.stop()
+            if isHeld(relay) {
+                if lingering !== relay { lingering?.stop() }
+                lingering = relay
+                // Kept open for this socket alone: a relay that drops it is not dialled again with a hello the device key
+                // signs for nothing (#1188).
+                relay.holdThisSocketOnly(true)
+            } else {
+                relay.stop()
+            }
         }
         relay = nil
         if !unpaired { connection = .outOfReach(lastSeen: lastSeen) }
     }
 
-    private func linger(_ relay: RelayPath, holds: Int) {
-        lingering?.stop()
-        lingering = relay
-        lingerHolds = holds
-        // A second beyond the attach's own limit, which runs from before the stop.
-        let limit = Attach.answerWithin + .seconds(1)
-        Task { [weak self] in
-            try? await Task.sleep(for: limit)
-            self?.endLinger(relay)
-        }
+    /// Whether a stop's hold on `relay` is still open. A channel of the next session waits until none is (#1188): a new
+    /// channel on that connection would end the one an attach's answer or a `sessionEnd` is still on (the relay carries
+    /// one channel at a time), and leave the session the Mac opened there for its resume window.
+    private func isHeld(_ relay: RelayPath) -> Bool {
+        holds.contains { $0.relay === relay }
     }
 
-    private func endLinger(_ relay: RelayPath) {
-        guard lingering === relay else { return }
+    /// The hold's limit passed, or nothing is left for it to wait for: once no hold is left on its relay path, a path
+    /// that is lingering (not taken back for the next session) is stopped.
+    private func end(_ hold: RelayHold) {
+        guard let index = holds.firstIndex(where: { $0 === hold }) else { return }
+        holds.remove(at: index)
+        let relay = hold.relay
+        guard !isHeld(relay), lingering === relay else { return }
         lingering = nil
-        lingerHolds = 0
         relay.stop()
     }
 
-    /// One thing the lingering relay path waited for is done: stopped once none is left.
-    private func release(_ relay: RelayPath) {
-        guard lingering === relay else { return }
-        lingerHolds -= 1
-        if lingerHolds <= 0 { endLinger(relay) }
+    /// One thing the hold waited for is done: ended once none is left.
+    private func release(_ hold: RelayHold) {
+        hold.count -= 1
+        if hold.count <= 0 { end(hold) }
     }
 
-    /// The round's attach is answered, or gave up: a relay connection kept open for it is stopped now.
+    /// A round's attach is answered, or gave up: the hold a stop made for it lets go of its relay path.
     private func attachAnswered(_ stopped: AttachStopped) {
-        guard attachOnRelay === stopped else { return }
-        attachOnRelay = nil
-        if let lingering { release(lingering) }
+        if attachOnRelay === stopped { attachOnRelay = nil }
+        guard let hold = holds.first(where: { $0.attach === stopped }) else { return }
+        hold.attach = nil
+        release(hold)
     }
 
     /// "Unpair this iPhone" from the phone's side, and the first step of pairing again (3.3, 3.6): the session ends, the
@@ -326,7 +356,9 @@ final class RemoteConnection {
             path = relayPath(changed: { _ in })
             path?.start()
         }
-        // The notice the Mac believes names its identity key, which the relay never sees (#813).
+        // The notice the Mac believes names its identity key, which the relay never sees (#813). A pairing made with the
+        // relay off has no relay to tell (`relayPath` makes none for it): not told, at once, rather than after a wait for
+        // a relay that does not exist (#1188).
         let told = await path?.leave(mac: mac.identityKey, within: routes.leaveWithin) ?? false
         if !told { log.notice("unpairing: the relay did not answer the leave") }
         await unpair()
@@ -336,18 +368,46 @@ final class RemoteConnection {
     /// Reads the push token and hands it to the session's relay path, then again at each change. Once the phone is
     /// unpaired or unpairing there is no session's relay path to hand it to (`unpair` and `unpairHere` let it go first,
     /// and `start` makes none), and the paths it had were told to give none (`give(nil)`).
+    ///
+    /// A token that iOS takes away while paired is taken back at the relay too (`dropToken`, #1188), so that nothing is
+    /// pushed to a token this phone no longer has; never at the end of a pairing, whose leave or revocation drops it with
+    /// the phone's slot.
     private func followPushToken() {
+        // Unpaired or unpairing: nothing to hand on, and the observation ends here rather than re-arming at each change
+        // for the life of the object (#1188).
+        guard !unpaired, !unpairing else { return }
+        let had = pushToken
         pushToken = withObservationTracking {
             pushTokens.current()
         } onChange: { [weak self] in
             Task { @MainActor in self?.followPushToken() }
         }
-        relay?.give(pushToken)
+        if pushToken != nil {
+            tokenTakenBack = false
+        } else if had != nil {
+            tokenTakenBack = true
+        }
+        handTokenOn()
+    }
+
+    /// The token as last read, or its drop, to the session's relay path.
+    private func handTokenOn() {
+        if tokenTakenBack {
+            relay?.takeTokenBack()
+        } else {
+            relay?.give(pushToken)
+        }
+    }
+
+    /// A relay path's relay dropped the token iOS took away: not asked again, unless iOS gives and takes one again.
+    private func tokenDropped() {
+        if pushToken == nil { tokenTakenBack = false }
     }
 
     /// Reads the Live Activities' tokens and ends and hands them to the session's relay path, then again at each change,
     /// as `followPushToken` does the device token, and under the same rules (#1204).
     private func followActivityTokens() {
+        guard !unpaired, !unpairing else { return }
         relayActivities = withObservationTracking {
             activityTokens.current()
         } onChange: { [weak self] in
@@ -363,12 +423,16 @@ final class RemoteConnection {
 
     /// The phone's own connection to the relay, as this device, not started: given nothing until it is handed the tokens
     /// (the leave's connection never is), telling this connection of each activity's token the relay dropped, and
-    /// remembering the mailbox items taken on the ones before (#1207).
+    /// remembering the mailbox items taken on the ones before (#1207). None for a pairing made with the Mac's relay switch
+    /// off, whose code names the engine's placeholder (`PairedMac.noRelay`, #1169): there is no relay to reach, and a dial
+    /// of the placeholder would only look up a name no resolver answers (#1188).
     private func relayPath(changed: @escaping @Sendable (RelayPath.Status) -> Void) -> RelayPath? {
-        try? RelayPath(
+        guard !mac.namesNoRelay else { return nil }
+        return try? RelayPath(
             mac: mac, keys: keys, build: RelayBuild(build) ?? RelayBuild("1")!, connector: routes.relayConnector, options: routes.relayOptions,
             itemMemory: mailbox?.itemMemory ?? RelayItemMemory(), changed: changed,
-            dropped: { [weak self] id in Task { @MainActor in self?.activityDropped(id) } })
+            dropped: { [weak self] id in Task { @MainActor in self?.activityDropped(id) } },
+            tokenDropped: { [weak self] in Task { @MainActor in self?.tokenDropped() } })
     }
 
     // MARK: - The mailbox (#1207)
@@ -711,7 +775,12 @@ final class RemoteConnection {
         var links = HomeReach.attempts(addresses: mac.addresses, homeKey: mac.homeKey, pairing: mac.pairing, routes: routes)
         if let relay, relay.status.stopped == nil {
             let within = routes.relayWithin
-            links.append { Reached(link: try await relay.openLink(within: within), path: .relay) }
+            links.append { [weak self] in
+                // A stop just before still uses this connection for an attach's answer or a `sessionEnd` (#1188): the new
+                // channel waits for them, a stop's limit at most, and the home paths go meanwhile.
+                while await self?.isHeld(relay) == true { try await Task.sleep(for: .milliseconds(50)) }
+                return Reached(link: try await relay.openLink(within: within), path: .relay)
+            }
         }
         let mac = mac, keys = keys
         return links.map { link in
@@ -983,6 +1052,7 @@ final class RemoteConnection {
         relay = nil
         lingering?.stop()
         lingering = nil
+        holds = []
         forgetSession("This iPhone was revoked on the Mac.")
         try? await keyStore.wipe()
         try? store.delete()
@@ -998,6 +1068,22 @@ final class RemoteConnection {
         let fresh = status.ready && !relayWasReady
         relayWasReady = status.ready
         sendThroughMailbox(fresh ? .relayReady : .connection)
+    }
+}
+
+/// What one stop keeps a relay path open for (#1169, #1188): the attach sent over it that waits for the Mac's answer, and
+/// the channel's `sessionEnd` being sent, counted apart from every other stop's.
+@MainActor
+private final class RelayHold {
+    let relay: RelayPath
+    var count: Int
+    /// The attach it waits for, until it is answered or gave up.
+    var attach: AttachStopped?
+
+    init(relay: RelayPath, count: Int, attach: AttachStopped?) {
+        self.relay = relay
+        self.count = count
+        self.attach = attach
     }
 }
 

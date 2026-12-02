@@ -348,6 +348,21 @@ struct AppCallsTests {
         #expect(registration.deviceToken == nil, "a late callback cannot restore a token")
     }
 
+    @Test func aPairingMadeWithTheRelayOffIsSaidToBeAtHomeOnly() async throws {
+        // The record names the engine's placeholder for no relay (#1169): the bar says so, as the person's choice (#1188).
+        let link = try Self.registrationLink()
+        var record = Self.registrationRecord
+        record.relay = PairedMac.noRelay
+        link.startPaired(record)
+        #expect(link.session.pairedWithoutRelay)
+        let reading = HomeConnectionBar.Reading(.connected(.home, relayReachable: false), mac: "Test Mac", withoutRelay: link.session.pairedWithoutRelay)
+        #expect(reading.line == "Test Mac · at home only")
+        await link.unpairThisIPhone()
+        #expect(!link.session.pairedWithoutRelay, "nothing paired: nothing to say of a relay")
+        link.startPaired(Self.registrationRecord)
+        #expect(!link.session.pairedWithoutRelay, "a pairing with a relay")
+    }
+
     @Test func theDemoDoesNotRegisterOrAskForPushPermission() async throws {
         let registration = RemoteNotificationRegistration(
             register: { Issue.record("the demo does not register") }, unregister: { Issue.record("the demo does not unregister") },
@@ -747,20 +762,99 @@ struct AppCallsTests {
         #expect(tokens.tokens.isEmpty && tokens.ended.isEmpty)
     }
 
+    /// Whether the launch knows if a Mac is paired, as `PhoneLink.pairingKnown` says it, for a test to change.
+    @MainActor
+    @Observable
+    final class Known {
+        var value: Bool
+        init(_ value: Bool) { self.value = value }
+    }
+
     @Test func noTokenGoesTowardsTheRelayWhileNoMacIsPaired() async throws {
-        // An activity of an earlier launch gives its token before the pairing is read (the session not paired yet): kept,
-        // and handed on only once a Mac is paired.
-        let session = try await Self.replay(as: .notPaired)
-        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        // An activity of an earlier launch gives its token before the pairing is read (a launch before the first unlock,
+        // #1246: the session says `.connecting`, the pairing not known): kept, and handed on only once a Mac is known to be
+        // paired (#1188, from #1252's read).
+        let session = try await Self.replay(as: .connecting)
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens(), known = Known(false)
         let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
         try await control.start(projectID: project.id, projectName: project.name, state: ProjectActivities.State(working: 1, needs: 0, finished: 0, at: Date()), throughRelay: true)
-        let following = Self.following(session, control, mac, tokens)
+        let following = ProjectActivityFollowing(
+            session: session, control: control, file: nil, heardAt: { Date() }, pairingKnown: { known.value }, tokens: tokens, call: { try await mac.call($0, $1) })
         let id = try #require(control.ids[project.id].flatMap(ItemID.init))
         control.give(ConnectionTests.activityToken, to: project.id)
-        #expect(tokens.tokens.isEmpty, "not while no Mac is paired")
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(tokens.tokens.isEmpty, "not while it is not known whether a Mac is paired")
         session.connection = .outOfReach(lastSeen: nil)
-        #expect(await Wait.until { tokens.tokens == [id: ConnectionTests.activityToken] }, "handed on once one is")
+        known.value = true
+        #expect(await Wait.until { tokens.tokens == [id: ConnectionTests.activityToken] }, "handed on once one is known to be")
         _ = following
+    }
+
+    @Test func tokensGatheredBeforeALaunchFindsNoPairingAreForgotten() async throws {
+        // A launch before the first unlock gathers an activity's token; the pairing then reads as none (#1188, from #1252's
+        // read): what was gathered is forgotten, so a pairing made later in the same process is not given it.
+        let session = try await Self.replay(as: .connecting)
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens(), known = Known(false)
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+        try await control.start(projectID: project.id, projectName: project.name, state: ProjectActivities.State(working: 1, needs: 0, finished: 0, at: Date()), throughRelay: true)
+        let following = ProjectActivityFollowing(
+            session: session, control: control, file: nil, heardAt: { Date() }, pairingKnown: { known.value }, tokens: tokens, call: { try await mac.call($0, $1) })
+        control.give(ConnectionTests.activityToken, to: project.id)
+        known.value = true
+        session.connection = .notPaired
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(tokens.tokens.isEmpty)
+        // A pairing made now: nothing gathered before it is given.
+        session.connection = .outOfReach(lastSeen: nil)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(tokens.tokens.isEmpty, "the token of the launch that found no pairing is not handed on")
+        // A token iOS gives from now on is.
+        let id = try #require(control.ids[project.id].flatMap(ItemID.init))
+        control.give(ConnectionTests.newActivityToken, to: project.id)
+        #expect(await Wait.until { tokens.tokens == [id: ConnectionTests.newActivityToken] })
+        _ = following
+    }
+
+    @Test func theMacsListIsMatchedByTheActivityAloneAndReadSoFarOnly() async throws {
+        // A Mac that names an activity running here under another project (#1188, from #1248's read): not unfollowed, and
+        // its token not dropped; followed again under its own project, which takes the wrong one's place at the Mac.
+        let session = try await Self.replay()
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        let following = Self.following(session, control, mac, tokens)
+        let projects = session.engine.projects.filter { $0.archivedAt == nil && $0.deletedAt == nil }
+        let project = projects[0], other = projects[1]
+        #expect(await Wait.until { mac.requests == ["read"] })
+        await following.turnOn(project)
+        let id = try #require(control.ids[project.id])
+        let running = ProjectActivity(projectID: project.id, activity: id)
+        #expect(await Wait.until { mac.follows == [running] })
+        control.give(ConnectionTests.activityToken, to: project.id)
+
+        mac.follows = [ProjectActivity(projectID: other.id, activity: id), ProjectActivity(projectID: project.id, activity: id)]
+        session.start(try #require(ReplayTransport.recording()), as: .connected(.home))
+        #expect(await Wait.until { mac.requests.filter { $0 == "read" }.count == 2 })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!mac.requests.contains { $0.hasPrefix("unfollow") }, "\(mac.requests)")
+        let item = try #require(ItemID(id))
+        #expect(tokens.ended.isEmpty && tokens.tokens[item] == ConnectionTests.activityToken, "its token stays at the relay")
+
+        mac.follows = [ProjectActivity(projectID: other.id, activity: id)]
+        session.start(try #require(ReplayTransport.recording()), as: .connected(.home))
+        #expect(await Wait.until { mac.follows == [running] }, "followed again under its own project: \(mac.requests)")
+        #expect(!mac.requests.contains { $0.hasPrefix("unfollow") } && tokens.ended.isEmpty)
+
+        // A list longer than a phone may follow: read only as far as that, so that it costs no more requests and pushes
+        // no real ended activity out of those kept for the relay to drop.
+        let real = ItemID.random()
+        tokens.drop(real.text)
+        mac.follows = [running] + (0..<20).map { _ in ProjectActivity(projectID: other.id, activity: ItemID.random().text) }
+        let before = mac.requests.count
+        session.start(try #require(ReplayTransport.recording()), as: .connected(.home))
+        #expect(await Wait.until { mac.requests.count >= before + ProjectActivityFollowing.followsRead }, "\(mac.requests.dropFirst(before))")
+        try await Task.sleep(for: .milliseconds(500))
+        let unfollowed = mac.requests.dropFirst(before).filter { $0.hasPrefix("unfollow") }
+        #expect(unfollowed.count == ProjectActivityFollowing.followsRead - 1, "\(unfollowed.count) unfollowed")
+        #expect(tokens.ended.first == real && tokens.ended.count == ProjectActivityFollowing.followsRead, "the real one is still kept to drop")
     }
 
     @Test func theDemoAsksForNoTokenAndTellsTheRelayAndTheMacNothing() async throws {

@@ -172,6 +172,7 @@ final class PhoneLink {
         paired = true
         pairingKnown = true
         session.macName = record.macName
+        session.pairedWithoutRelay = record.namesNoRelay
         session.connection = .outOfReach(lastSeen: store.lastHeard)
         if keyring.session.state == .open { Task { await sessionOpened() } }
     }
@@ -513,6 +514,7 @@ final class PhoneLink {
         carrier = .none
         session.engine.forgetConversations()
         session.macName = nil
+        session.pairedWithoutRelay = false
         session.start(LockedTransport(), as: .notPaired)
         onEnded?(ending)
     }

@@ -19,14 +19,22 @@ import Synchronization
 /// not take is given again at the next `ready`, not before; it is sent once on a socket whether the relay refuses it or
 /// never answers it, and the client's own limit (`RelayOptions.answerWithin`) ends a socket whose answer never comes.
 /// Nothing is given while it has no token (`give(nil)`, which a giver already running reads before its next request),
-/// and nothing is taken back when it loses one: the relay drops the token with the phone's slot (`leave`, or the Mac's
-/// `removeDevice`).
+/// and nothing is taken back at the end of a pairing: the relay drops the token with the phone's slot (`leave`, or the
+/// Mac's `removeDevice`).
 ///
 /// It gives the Live Activities' tokens the same way (`give(activities:)`, #1204): each running activity's token at each
 /// `ready` and whenever it changes (`activityToken`), and `dropActivity` for each activity that ended, once the relay
 /// took it on any socket (`dropped` tells the connection). The device token goes first, then the drops, which make room
 /// among the relay's five, then the activities' tokens; a request that failed on a socket is not asked again on it.
 /// `give(activities: nil)` gives and drops none.
+///
+/// It takes the device token back (`takeTokenBack`, `dropToken`, #1188) when iOS took it away while the phone is paired:
+/// once, first, on the first socket that takes it, after which `tokenDropped` tells the connection; a new token given
+/// meanwhile, or `give(nil)` (the pairing ending, whose leave drops it with the slot), calls it off.
+///
+/// A relay path a stop keeps open for an attach's answer or a `sessionEnd` (`holdThisSocketOnly`, #1188) is not
+/// connected again when the relay drops its socket: what it was kept for went with that socket, and a new one would only
+/// sign a hello for nothing. It is stopped instead.
 ///
 /// It takes the phone's mailbox (`read(with:)`, #1207; docs/iphone.md 5.3): at each `ready` and whenever the relay says
 /// there is mail, one take at a time, through RemoteKit's acknowledged `take`, whose closure hands what came to the
@@ -59,12 +67,14 @@ final class RelayPath: Sendable {
     /// One request of the giver's.
     private enum Request {
         case token(RelayPushToken)
+        case dropToken
         case activity(ItemID, RelayActivityToken)
         case drop(ItemID)
 
         /// What a failure is remembered by, for the rest of the socket.
         enum Key: Hashable {
             case token
+            case dropToken
             case activity(ItemID)
             case drop(ItemID)
         }
@@ -72,6 +82,7 @@ final class RelayPath: Sendable {
         var key: Key {
             switch self {
             case .token: .token
+            case .dropToken: .dropToken
             case let .activity(id, _): .activity(id)
             case let .drop(id): .drop(id)
             }
@@ -84,6 +95,8 @@ final class RelayPath: Sendable {
         var token: RelayPushToken?
         /// The token the relay took on this socket, nil until one was.
         var given: RelayPushToken?
+        /// iOS took the token away while paired: the relay is to drop the one it holds, once, on any socket (#1188).
+        var dropToken = false
         /// The Live Activities' tokens and ends to give (#1204): the newest the connection handed in, nil while none.
         var activities: RelayActivities?
         /// The activities' tokens the relay took on this socket.
@@ -99,6 +112,7 @@ final class RelayPath: Sendable {
 
         /// The next request due on this socket: the device token, then the drops, then the activities' tokens.
         var next: Request? {
+            if dropToken, !failed.contains(.dropToken) { return .dropToken }
             if let token, given != token, !failed.contains(.token) { return .token(token) }
             guard let activities else { return nil }
             if let id = activities.ended.first(where: { !dropped.contains($0) && !failed.contains(.drop($0)) }) { return .drop(id) }
@@ -142,21 +156,31 @@ final class RelayPath: Sendable {
     private let changes: @Sendable (Status) -> Void
     /// Told of each ended activity whose token the relay dropped (#1204).
     private let dropped: @Sendable (ItemID) -> Void
+    /// Told when the relay dropped the device token (#1188).
+    private let tokenDropped: @Sendable () -> Void
+    /// Kept open for the socket it is on alone (`holdThisSocketOnly`), and whether it was stopped.
+    private let socketOnly = Mutex(false)
+    private let stopped = Mutex(false)
     private static let log = Logger(subsystem: "dev.pi2.ios", category: "relay")
 
     init(
         mac: PairedMac, keys: PairedKeys, build: RelayBuild, connector: any RelayConnector, options: RelayOptions,
         itemMemory: RelayItemMemory = RelayItemMemory(),
-        changed: @escaping @Sendable (Status) -> Void, dropped: @escaping @Sendable (ItemID) -> Void = { _ in }
+        changed: @escaping @Sendable (Status) -> Void, dropped: @escaping @Sendable (ItemID) -> Void = { _ in },
+        tokenDropped: @escaping @Sendable () -> Void = {}
     ) throws {
         client = try RelayClient(
             relay: mac.relay, role: .device(mac.pairing, mac.device), build: build,
             signer: try DeviceStatementSigner(keys.device).relaySigner, connector: connector, options: options, itemMemory: itemMemory)
         changes = changed
         self.dropped = dropped
+        self.tokenDropped = tokenDropped
     }
 
     var status: Status { state.withLock { $0.status } }
+
+    /// Whether `stop` (or the end of a leave) stopped it: it never connects again.
+    var isStopped: Bool { stopped.withLock { $0 } }
 
     func start() {
         let client = client
@@ -167,14 +191,24 @@ final class RelayPath: Sendable {
     }
 
     func stop() {
+        stopped.withLock { $0 = true }
         let client = client
         Task { await client.stop() }
         state.withLock { $0.link }?.close()
     }
 
+    /// Kept open after the session ended for what a stop still waits for on this socket, an attach's answer or a
+    /// `sessionEnd` (#1169), or taken back for the next session (false). While on, a socket the relay drops is not
+    /// replaced: the client is stopped, since a new socket could carry neither, and its hello would be signed by the
+    /// device key for nothing (#1188).
+    func holdThisSocketOnly(_ on: Bool) {
+        socketOnly.withLock { $0 = on }
+    }
+
     private func handle(_ event: RelayEvent) {
         var status: Status?
         var closing: RelayChannelLink?
+        var endsHere = false
         state.withLock { state in
             switch event {
             case let .deviceReady(macOnline, _):
@@ -204,6 +238,7 @@ final class RelayPath: Sendable {
                 closing = state.link
                 state.link = nil
                 status = state.status
+                if socketOnly.withLock({ $0 }) { endsHere = true }
             case let .stopped(reason):
                 state.status.ready = false
                 // The user's own stop says nothing of the relay.
@@ -217,6 +252,10 @@ final class RelayPath: Sendable {
             }
         }
         closing?.close()
+        if endsHere {
+            Self.log.notice("a relay connection kept for a stop's last words dropped: not connected again")
+            stop()
+        }
         if let status { changes(status) }
         if case .deviceReady = event { giveIfDue() }
         switch event {
@@ -310,7 +349,23 @@ final class RelayPath: Sendable {
 
     /// The push token the relay is to have (nil: none to give): given now if the relay is ready, else at its next `ready`.
     func give(_ token: RelayPushToken?) {
-        state.withLock { $0.giving.token = token }
+        state.withLock { state in
+            state.giving.token = token
+            // A new token takes the dropped one's place at the relay; none at all (the pairing ending) asks nothing.
+            state.giving.dropToken = false
+        }
+        giveIfDue()
+    }
+
+    /// iOS took the device token away while paired (#1188): the relay is to drop the one it holds (`dropToken`), now if it
+    /// is ready, else at its next `ready`, once.
+    func takeTokenBack() {
+        state.withLock { state in
+            state.giving.token = nil
+            state.giving.dropToken = true
+            // Whatever this socket took before, a token given after the drop is given again, the same one included.
+            state.giving.given = nil
+        }
         giveIfDue()
     }
 
@@ -348,6 +403,17 @@ final class RelayPath: Sendable {
                         self.state.withLock { state in
                             if state.giving.socket == next.socket { state.giving.given = token }
                         }
+                    case .dropToken:
+                        try await client.dropToken()
+                        // Done at the relay, whatever socket comes next; unless a token came meanwhile, which it now has.
+                        let done = self.state.withLock { state in
+                            // The relay holds no token now, whatever this socket was given before.
+                            state.giving.given = nil
+                            guard state.giving.dropToken else { return false }
+                            state.giving.dropToken = false
+                            return true
+                        }
+                        if done { self.tokenDropped() }
                     case let .activity(id, token):
                         try await client.setActivityToken(token.apns, environment: token.environment, for: id)
                         self.state.withLock { state in
@@ -374,6 +440,7 @@ final class RelayPath: Sendable {
     private static func describe(_ request: Request) -> String {
         switch request {
         case .token: "the push token"
+        case .dropToken: "the drop of the push token"
         case .activity: "a Live Activity's token"
         case .drop: "the drop of a Live Activity's token"
         }
@@ -435,6 +502,7 @@ final class RelayPath: Sendable {
         }
         let told = await leaving.value
         limiter.cancel()
+        stopped.withLock { $0 = true }
         await client.stop()
         state.withLock { $0.link }?.close()
         return told

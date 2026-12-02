@@ -29,6 +29,8 @@ final class PassingRelay: RelayConnector {
     /// The `activityToken` and `dropActivity` messages the phone sent (#1204), in order, as their text, each answered `ok`
     /// as the relay does, with the number of the connection that carried it.
     let activities = Mutex<[(text: String, connection: Int)]>([])
+    /// The connection that carried each `dropToken` the phone sent (#1188), each answered `ok` as the relay does.
+    let tokenDrops = Mutex<[Int]>([])
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[PassingSocket]>([])
 
@@ -79,6 +81,9 @@ final class PassingSocket: RelaySocket {
             } else if text.hasPrefix(#"{"token""#) {
                 relay.tokens.withLock { $0.append((text, number)) }
                 frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("token"))]))]))))
+            } else if text == #"{"dropToken":{}}"# {
+                relay.tokenDrops.withLock { $0.append(number) }
+                frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("dropToken"))]))]))))
             } else if let what = ["activityToken", "dropActivity"].first(where: { text.hasPrefix("{\"\($0)\"") }) {
                 relay.activities.withLock { $0.append((text, number)) }
                 frames.push(.text(JSON.text(.object([("ok", .object([("what", .string(what))]))]))))

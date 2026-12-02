@@ -472,6 +472,12 @@ public actor RelayClient {
 		try await expectOK(.token(apns: apns, environment: environment), .token)
 	}
 
+	/// Takes the push token back (7): iOS took it away from the phone (#1188).
+	public func dropToken() async throws {
+		try requireDevice()
+		try await expectOK(.dropToken, .dropToken)
+	}
+
 	/// Gives the relay a Live Activity's push token, for the activity this phone started under `activity` (7).
 	public func setActivityToken(_ apns: String, environment: RelayPushEnvironment, for activity: ItemID) async throws {
 		try requireDevice()

@@ -43,6 +43,9 @@ final class AppSession: EngineSessionHost {
     var connection: Connection
     /// The paired Mac's name, for the bar; nil when none is paired or its name is not known yet.
     var macName: String?
+    /// The pairing was made with the Mac's **Reach through pi²'s relay** off (#1169): no relay is reached for it, so the
+    /// bar says "at home only" rather than that the relay cannot be reached (#1188). False when none is paired.
+    var pairedWithoutRelay = false
     /// The engine's client: what the Mac's engine has sent, read into the shared models, and its requests.
     let engine = EngineSession<MessageField>()
 
