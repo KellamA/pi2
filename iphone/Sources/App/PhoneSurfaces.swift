@@ -63,6 +63,12 @@ final class PhoneSurfaces {
     @ObservationIgnored private var lastNeeds: Set<String>?
     /// Whether a Mac is paired (`PhoneLink.paired`): nothing of the Mac is written for an extension before pairing.
     @ObservationIgnored private let paired: @MainActor () -> Bool
+    /// Whether the launch knows yet if a Mac is paired (`PhoneLink.pairingKnown`, #1246): false before the phone's first
+    /// unlock, when the pairing record cannot be read and `paired` says nothing. Nothing is cleared or taken away
+    /// meanwhile as for a phone with no Mac.
+    @ObservationIgnored private let known: @MainActor () -> Bool
+    /// Whether the launch's look at the widgets' file is done: once the pairing is known (`changed`).
+    @ObservationIgnored private var launchChecked = false
     /// When the phone last heard from its Mac (`PhoneStore.lastHeard`), for the widgets' "Updated" while out of reach.
     @ObservationIgnored private let lastHeard: @MainActor () -> Date?
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "surfaces")
@@ -89,6 +95,7 @@ final class PhoneSurfaces {
         widgets: WidgetsPublisher = WidgetsPublisher(),
         share: ShareDrop? = ShareDrop.inAppGroup(),
         paired: @escaping @MainActor () -> Bool,
+        known: @escaping @MainActor () -> Bool = { true },
         lastHeard: @escaping @MainActor () -> Date?,
         shareWay: @escaping @MainActor () -> AppShareSender.Way = { .none },
         keep: @escaping @MainActor (_ method: String, _ params: [String: Any]) throws -> Void = { _, _ in throw StoreError("Open pi² with Face ID first.") },
@@ -113,6 +120,7 @@ final class PhoneSurfaces {
         self.widgets = widgets
         self.share = share
         self.paired = paired
+        self.known = known
         self.lastHeard = lastHeard
         self.shareWay = shareWay
         shareSender = AppShareSender(way: shareWay, call: { [weak session] method, params in
@@ -144,6 +152,7 @@ final class PhoneSurfaces {
         self.init(
             session: link.session,
             paired: { [weak link] in link?.paired ?? false },
+            known: { [weak link] in link?.pairingKnown ?? false },
             lastHeard: { [weak link] in link?.store.lastHeard },
             shareWay: { [weak link] in link.map(AppShareSender.way(for:)) ?? .none },
             keep: { [weak link] method, params in
@@ -161,9 +170,9 @@ final class PhoneSurfaces {
                     response, session: link.session,
                     isOpen: { [weak link] in
                         // A tap is answered only under the session Face ID opened (4.5); with no Mac paired there
-                        // is nothing to answer, and the demo asks no Face ID.
+                        // is nothing to answer, and the demo asks no Face ID. Not while it is not known yet (#1246).
                         guard let link else { return false }
-                        return !link.paired || link.keyring.session.state == .open
+                        return (link.pairingKnown && !link.paired) || link.keyring.session.state == .open
                     },
                     outbox: link.outbox, mailbox: PushMailbox.forLink(link), records: records, pairing: pairing,
                     takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) })
@@ -178,6 +187,7 @@ final class PhoneSurfaces {
     private struct Seen {
         var connection: AppSession.Connection
         var paired: Bool
+        var known: Bool
         var shareWay: AppShareSender.Way
     }
 
@@ -194,7 +204,7 @@ final class PhoneSurfaces {
         let e = session.engine
         // Read for the tracking: each one's change is a reason to write the widgets' file again.
         _ = (e.needs, e.activity, e.projects, e.allAgents, e.usage, e.extras["limits"], e.conversations, session.macName)
-        return Seen(connection: session.connection, paired: paired(), shareWay: shareWay())
+        return Seen(connection: session.connection, paired: paired(), known: known(), shareWay: shareWay())
     }
 
     private func changed(_ seen: Seen) {
@@ -213,8 +223,13 @@ final class PhoneSurfaces {
         }
         // A launch with nothing paired and no demo (#1210): the widgets' file a demo left, or one a pairing that ended
         // while pi² was not running left, would be drawn for up to the seven days a snapshot is kept. With no Mac there
-        // is nothing of one to show, so the file goes.
-        if before == nil, !seen.paired, seen.connection != .demo { widgets.clear() }
+        // is nothing of one to show, so the file goes. Looked at once the launch knows whether a Mac is paired (#1246):
+        // not before `Launch` has read the record, nor while a launch before the first unlock cannot read it, when a
+        // paired phone's file would go too.
+        if !launchChecked, seen.known {
+            launchChecked = true
+            if !seen.paired, seen.connection != .demo { widgets.clear() }
+        }
         followNeeds(seen)
         if inForeground, seen.paired, !activities.followed.isEmpty { Task { await activities.reconcile() } }
         if let snapshot = widgetsSnapshot(seen) { widgets.update(snapshot) }
@@ -347,10 +362,10 @@ final class PhoneSurfaces {
     /// What is left of an ended pairing, as pi² comes to the foreground (#1128): a notification the service extension
     /// handed iOS just after the end took the rest away (having read the keys before they went), and its notice in the
     /// extension's file, both named by their pairing. Nothing while a Mac is paired whose pairing does not read: nothing
-    /// is known to have ended.
+    /// is known to have ended, nor while it is not known yet whether a Mac is paired (before the first unlock, #1246).
     func sweepEndedPairings() async {
         let now = pairing()
-        guard now != nil || !paired() else { return }
+        guard known(), now != nil || !paired() else { return }
         if let notifications { await PushRemoval.sweep(keeping: now, in: notifications) }
         do {
             try pushInbox?.forgetOthers(than: now)

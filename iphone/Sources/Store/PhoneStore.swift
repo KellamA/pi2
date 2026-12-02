@@ -22,6 +22,14 @@ import UIKit
 /// by the Mac, and on the person's request; and by `sweep()`, at every launch and return to the foreground, once seven
 /// days pass without the Mac. Deleting the app deletes its container, and the store with it.
 ///
+/// **`notices.sealed` and the version.** It came without raising the store's version (`StoreMigrations.current`), as
+/// chosen (#1231): a raised version would make a build put back to an older one wipe the whole store, the Outbox not yet
+/// sent with it. Such a build neither reads nor sweeps `notices.sealed`, which stays sealed with the cache key until the
+/// store is wiped, and drops `newestNoticeAt` when it writes the manifest; back on this build, a notices file with no
+/// date is swept at the first launch. The notices are a copy of what the Mac's mailbox holds, so losing them loses no need.
+///
+/// Nothing the store is given is kept in the clear: `StoreInTheClearTests`, the owner's, holds every way in to that.
+///
 /// **Unread while the phone is locked** (#1240). Every file of the store is `NSFileProtectionComplete`, so a launch iOS
 /// makes in the background while the phone is locked, or before its first unlock (a background push, an app refresh
 /// task, prewarming), finds the manifest there and cannot read it. Such a store is not wiped as one this build cannot
@@ -31,9 +39,13 @@ import UIKit
 /// (`sweepWhenUnlocked(center:_:)`), or `open(key:)`. The seven days are then counted from the manifest's dates as at
 /// any launch. Keys/ guards the same case at the first launch (`PhoneKeys.removeLeftoversAtFirstLaunch`).
 ///
-/// What is there and cannot be read while the phone is *unlocked* is a store this build cannot read, and is wiped as
-/// before: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is not
-/// taken for a broken store.
+/// No manifest at all, while the phone is locked, is left unread the same way (#1246): a locked phone might not list the
+/// folder's names either, and a store taken for a new one would then have its parts wiped as dateless at the unlock.
+///
+/// What is there and cannot be read while the phone is *unlocked* is a store this build cannot read, and is wiped, but
+/// not at once: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is
+/// not taken for a broken store, and the wipe waits for a call at least `unreadableWait` after the first that found it so
+/// (#1246), so that a phone that has just locked, and still says unlocked, is not taken for one either.
 @MainActor
 @Observable
 final class PhoneStore {
@@ -68,6 +80,13 @@ final class PhoneStore {
     @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "store")
     @ObservationIgnored private var unlockObserver: (any NSObjectProtocol)?
+    /// When a read first found the manifest there and unreadable with the phone unlocked: the wipe waits until
+    /// `unreadableWait` after it.
+    @ObservationIgnored private var unreadableSince: Date?
+
+    /// How long a manifest that cannot be read with the phone unlocked is left before it is wiped as unreadable: past any
+    /// lag between the phone locking and `isProtectedDataAvailable` saying so (#1246).
+    static let unreadableWait: TimeInterval = 60
 
     /// What is unsealed: read at once, at every launch, or once the phone is unlocked (`isRead`). A new store's while
     /// unread, which nothing writes.
@@ -109,8 +128,9 @@ final class PhoneStore {
     private func read() -> Bool {
         guard !isRead else { return true }
         var found = StoreManifest.find(folder)
-        if found == .cannotRead {
-            // Looked at after the read, so that a phone that locked during it counts as locked.
+        if found == .cannotRead || found == .none {
+            // Looked at after the read, so that a phone that locked during it counts as locked. No manifest is not
+            // believed while locked either: the folder's names may not list then (#1246).
             guard protectedDataAvailable() else {
                 log.notice("The store cannot be read while the phone is locked: it is read once it is unlocked.")
                 return false
@@ -118,6 +138,17 @@ final class PhoneStore {
             // Unlocked now: once more, in case it was unlocked between the read and the look.
             found = StoreManifest.find(folder)
         }
+        if found == .cannotRead {
+            // Still unreadable with the phone unlocked: wiped as a store this build cannot read, but only by a call at
+            // least `unreadableWait` after the first that found it so, past a lock the phone does not say yet.
+            let since = unreadableSince ?? now()
+            unreadableSince = since
+            guard now().timeIntervalSince(since) >= Self.unreadableWait else {
+                log.notice("The store cannot be read with the phone unlocked: it is read again later before it is wiped.")
+                return false
+            }
+        }
+        unreadableSince = nil
         let readManifest: StoreManifest? = if case .manifest(let manifest) = found { manifest } else { nil }
         isRead = true
         manifest = readManifest ?? StoreManifest()
@@ -302,13 +333,23 @@ final class PhoneStore {
             }
             if let saved {
                 notices = Self.mergeNotices(saved, pairing: pairing, at: date)
-                if notices != saved { try writeNotices(notices, key: key, at: date) }
+                if notices != saved {
+                    try writeNotices(notices, key: key, at: date)
+                } else if let newest = notices.last,
+                          (manifest.newestNoticeAt ?? .distantPast) < Self.noticeExpiry(newest, at: date).addingTimeInterval(-1) {
+                    // The sealed file was written and its date was not: write the date now. (A second's leeway, as the
+                    // manifest keeps milliseconds.)
+                    try writeNewestNoticeAt(Self.noticeExpiry(newest, at: date))
+                }
             } else {
                 try folder.remove(Self.noticesFile)
                 manifest.newestNoticeAt = nil
             }
         }
-        try inbox?.take(pairing: pairing) { incoming in
+        // Reached only once the store was read and opened, in a session Face ID opened (#1240): never while it is unread,
+        // so nothing is taken from the inbox that the store did not keep. Whether the phone is unlocked is asked again,
+        // as it may have locked since: a notice that cannot be opened is removed only while it is.
+        try inbox?.take(pairing: pairing, unlocked: protectedDataAvailable()) { incoming in
             let merged = Self.mergeNotices(notices + incoming, pairing: pairing, at: date)
             if merged != notices { try writeNotices(merged, key: key, at: date) }
             notices = merged
@@ -317,6 +358,11 @@ final class PhoneStore {
 
     private static func noticeDate(_ notice: PushInbox.Entry) -> Date {
         Date(timeIntervalSince1970: TimeInterval(notice.at) / 1_000)
+    }
+
+    /// The date the notices' seven days are counted from: their newest's, never later than now.
+    private static func noticeExpiry(_ newest: PushInbox.Entry, at date: Date) -> Date {
+        min(noticeDate(newest), date)
     }
 
     private static func mergeNotices(_ entries: [PushInbox.Entry], pairing: String, at date: Date) -> [PushInbox.Entry] {
@@ -333,17 +379,23 @@ final class PhoneStore {
     private func writeNotices(_ entries: [PushInbox.Entry], key: SymmetricKey, at date: Date) throws {
         if let newest = entries.last {
             let data = try StoreSeal.seal(Self.encoder.encode(entries), part: StorePart.notices.rawValue, version: manifest.version, key: key)
-            // Write the expiry date first. If interrupted, the store still has its old file and the inbox can retry.
-            var next = manifest
-            next.newestNoticeAt = min(Self.noticeDate(newest), date)
-            try next.write(folder)
-            manifest = next
+            // The sealed file first, then its date (#1231). If the date is not written, the manifest keeps the older one
+            // (or none), which only makes the file expire sooner, the inbox keeps its files for the next open to take
+            // again, and that open writes the date.
             try folder.write(data, as: Self.noticesFile)
+            try writeNewestNoticeAt(Self.noticeExpiry(newest, at: date))
         } else {
             try folder.remove(Self.noticesFile)
             manifest.newestNoticeAt = nil
             try manifest.write(folder)
         }
+    }
+
+    private func writeNewestNoticeAt(_ date: Date) throws {
+        var next = manifest
+        next.newestNoticeAt = date
+        try next.write(folder)
+        manifest = next
     }
 
     // MARK: - The cache
