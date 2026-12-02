@@ -28,19 +28,35 @@ let items, requests, response, keyFile = join(folder, 'no-key'), keyResponse = {
 const emptyLibrary = { event: 'library', conversations: [], archived: [] };
 let library = emptyLibrary;
 const server = createServer(socket => {
-	// The client under test may close its end before the stand-in has answered everything (#787): a write then fails
-	// with EPIPE, which must not end this process, and nothing more is written.
-	socket.on('error', () => {});
-	const send = message => { if (socket.writable && !socket.writableEnded) socket.write(JSON.stringify(message) + '\n'); };
+	// The client under test closes its end as soon as it has its answer, or has refused one, and can be gone before the
+	// stand-in has written everything it meant to (#787, #1260): a write into the closed pipe then fails with EPIPE,
+	// which must not end this process, and nothing more is written to that connection. Node's readline interface
+	// listens to the socket's 'error' and re-emits it on itself, so it needs a handler too: with only the socket's, the
+	// run died on the interface's unhandled error, with a stack trace and no check named. Any other error is said out
+	// loud and fails the run.
+	let gone = false;
+	const lost = error => {
+		if (gone) return;
+		gone = true;
+		if (error.code === 'EPIPE' || error.code === 'ECONNRESET') return; // the reader went away, as the client under test may
+		console.error(`FAIL: the stand-in's connection met ${error.code ?? error.message}`);
+		process.exitCode = 1;
+	};
+	socket.on('error', lost);
+	const lines = createInterface({ input: socket });
+	lines.on('error', lost);
+	const send = message => { if (!gone && socket.writable && !socket.writableEnded) socket.write(JSON.stringify(message) + '\n'); };
 	send({ event: 'inbox', items });
 	send(library);
-	createInterface({ input: socket }).on('line', line => {
+	lines.on('line', line => {
 		const request = JSON.parse(line);
 		requests.push(request);
 		send({ event: 'conversation', id: 1 }); // not the reply, despite its id
 		send({ id: request.id, ...(request.id === 0 ? keyResponse : response) });
 	});
 });
+// Which check is running, so that a check that fails says its name before the stack trace says how (#1260).
+let check = 'the stand-in answers';
 try {
 	await new Promise(resolve => server.listen(path, resolve));
 	requests = [];
@@ -55,6 +71,7 @@ try {
 	library = emptyLibrary;
 	console.log('ok: conversations lists the initial Library and Archive without sending a request');
 
+	check = 'the conversation form answers only a single matching approval';
 	for (const [decision, word, wire] of [['allow', 'Allowed once', 'once'], ['deny', 'Denied', 'deny']]) {
 		items = [approval, { ...approval, id: 'other', conversationId: 4 }, { ...approval, id: 'question', kind: 'question' }];
 		requests = []; response = { result: {} };
@@ -69,6 +86,7 @@ try {
 	assert.deepEqual(await run('answer', path, '8', 'allow'), [1, '', 'test-copy: That request is no longer waiting']);
 	console.log('ok: the conversation form answers only a single matching approval');
 
+	check = 'answer takes every kind of Needs you answer, and the copy’s key first when it has one';
 	const answers = [
 		{ kind: 'approval', decision: 'once' }, { kind: 'question', text: 'Friday at noon' },
 		{ kind: 'decision', choice: 'c2' }, { kind: 'decision', text: 'Another layout' },
@@ -104,6 +122,7 @@ try {
 	keyFile = join(folder, 'no-key'); keyResponse = { result: {} };
 	console.log('ok: answer gives the copy’s key first when it has one, and says so when the engine refuses it');
 
+	check = 'fill sends one fixture request and refuses an out-of-range entry count';
 	requests = []; response = { result: { id: 32, entries: 600 } };
 	assert.deepEqual(await run('fill', path, '600'), [0, 'Created conversation #32 with 600 entries in test-7.', '']);
 	assert.deepEqual(await run('fill', path, '10001'), [1, '', 'test-copy: entries must be a positive integer (up to 10000)']);
@@ -116,6 +135,7 @@ try {
 	}
 	assert.deepEqual(requests, Array.from({ length: 2 }, () => ({ id: 1, method: 'test-copy.fillProject', params: {} })));
 
+	check = 'show, size, choose, press and attached send requests to the recorded app and report only after it replies';
 	const control = join(folder, 'control');
 	// As the copy's own writer (TestCopyControl's answer): written whole under a temporary name and renamed into
 	// place, so the reader never finds a half-written response.json (#860).
@@ -239,6 +259,22 @@ try {
 	]) assert.deepEqual(await run('press', control, '321', ...args), [1, '', `test-copy: ${words}`]);
 	assert.deepEqual(readdirSync(control), []);
 	console.log('ok: show, size, choose, press and attached send requests to the recorded app and report only after it replies');
+
+	// A reader can go before the stand-in has written everything it meant to (#1260, after #787): the copy's own driver
+	// closes its end as soon as it has its answer, or has refused one, and the stand-in then writes into a closed pipe.
+	// A greeting too large for the socket to take at once is still in flight when the reader goes, which makes that
+	// happen every time rather than by chance as it does on a loaded runner. The check that follows it is what shows
+	// the stand-in lived: were its 'error' events unhandled, the run would end here with a stack trace instead.
+	check = 'the stand-in outlives a reader that closes its end before it has written everything';
+	items = [approval, { ...approval, id: 'second' }];
+	library = { event: 'library', conversations: Array.from({ length: 20_000 }, (_, id) => ({ id, title: `Conversation ${id}`, agentId: null })), archived: [] };
+	assert.deepEqual(await run('answer', path, '8', 'allow'), [1, '', 'test-copy: conversation #8 has 2 approvals waiting; choose one in the copy instead']);
+	items = [approval]; library = emptyLibrary;
+	assert.deepEqual(await run('conversations', path), [0, '', '']);
+	console.log('ok: the stand-in outlives a reader that closes its end before it has written everything');
+} catch (error) {
+	console.error(`FAIL: ${check}`);
+	throw error;
 } finally {
 	server.close();
 	rmSync(folder, { recursive: true, force: true });
