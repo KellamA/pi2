@@ -13,6 +13,14 @@ import Synchronization
 /// phone forgets, wipes and re-pairs on nothing the relay says, only on the Mac's signed revocation, which comes inside
 /// the channel. After a stop the relay path stays down until the app starts it again (the next launch, or the person's
 /// word), and the home path is still tried.
+///
+/// It gives the relay this phone's push token (`give`, #1203): at each `ready`, every socket being a new connection to
+/// the relay, and whenever the token changes while ready. One at a time, the newest token last; a token the relay did
+/// not take is given again at the next `ready`, not before; it is sent once on a socket whether the relay refuses it or
+/// never answers it, and the client's own limit (`RelayOptions.answerWithin`) ends a socket whose answer never comes.
+/// Nothing is given while it has no token (`give(nil)`, which a giver already running reads before its next request),
+/// and nothing is taken back when it loses one: the relay drops the token with the phone's slot (`leave`, or the Mac's
+/// `removeDevice`).
 final class RelayPath: Sendable {
     /// What the relay last said, for the connection's state.
     struct Status: Equatable, Sendable {
@@ -24,9 +32,22 @@ final class RelayPath: Sendable {
         var stopped: RelayStop?
     }
 
+    /// The push token the relay is to have, and where giving it stands on this connection.
+    private struct Giving {
+        /// The token to give: the newest the connection handed in, nil while it has none.
+        var token: RelayPushToken?
+        /// The token the relay took on this socket, nil until one was.
+        var given: RelayPushToken?
+        /// A giver is running: `give` and `ready` leave the newest token to it.
+        var running = false
+        /// Counts the sockets that came ready, so that a token taken on one socket is not counted as given on the next.
+        var socket = 0
+    }
+
     let client: RelayClient
-    private let state = Mutex<(status: Status, link: RelayChannelLink?)>((Status(), nil))
+    private let state = Mutex<(status: Status, link: RelayChannelLink?, giving: Giving)>((Status(), nil, Giving()))
     private let changes: @Sendable (Status) -> Void
+    private static let log = Logger(subsystem: "dev.pi2.ios", category: "relay")
 
     init(mac: PairedMac, keys: PairedKeys, build: RelayBuild, connector: any RelayConnector, options: RelayOptions, changed: @escaping @Sendable (Status) -> Void) throws {
         client = try RelayClient(
@@ -60,13 +81,16 @@ final class RelayPath: Sendable {
                 state.status.ready = true
                 state.status.macOnline = macOnline
                 status = state.status
+                // A new socket: the relay is given the token again on it (it writes it only when it changed).
+                state.giving.socket += 1
+                state.giving.given = nil
             case let .macOnline(online):
                 state.status.macOnline = online
                 status = state.status
             case let .data(_, bytes):
                 state.link?.inbox.push(bytes)
             case let .disconnected(drop, _):
-                Logger(subsystem: "dev.pi2.ios", category: "relay").notice("relay connection dropped: \(String(describing: drop), privacy: .public)")
+                Self.log.notice("relay connection dropped: \(String(describing: drop), privacy: .public)")
                 state.status.ready = false
                 closing = state.link
                 state.link = nil
@@ -85,6 +109,68 @@ final class RelayPath: Sendable {
         }
         closing?.close()
         if let status { changes(status) }
+        if case .deviceReady = event { giveIfDue() }
+    }
+
+    // MARK: - The push token
+
+    /// The push token the relay is to have (nil: none to give): given now if the relay is ready, else at its next `ready`.
+    func give(_ token: RelayPushToken?) {
+        state.withLock { $0.giving.token = token }
+        giveIfDue()
+    }
+
+    /// Starts the giver if the relay is ready and has not taken the newest token on this socket, and none runs.
+    private func giveIfDue() {
+        let start = state.withLock { state in
+            guard !state.giving.running, state.status.ready, let token = state.giving.token, state.giving.given != token else { return false }
+            state.giving.running = true
+            return true
+        }
+        guard start else { return }
+        let client = client
+        Task {
+            // One socket's failure is not tried again on that socket: its next `ready` tries again.
+            var failedOn: Int?
+            while true {
+                let next: (token: RelayPushToken, socket: Int)? = self.state.withLock { state in
+                    guard state.status.ready, let token = state.giving.token, state.giving.given != token, state.giving.socket != failedOn else {
+                        state.giving.running = false
+                        return nil
+                    }
+                    return (token, state.giving.socket)
+                }
+                guard let next else { return }
+                do {
+                    try await client.setPushToken(next.token.apns, environment: next.token.environment)
+                    self.state.withLock { state in
+                        if state.giving.socket == next.socket { state.giving.given = next.token }
+                    }
+                } catch {
+                    // The token itself is never logged (docs/iphone.md 5.3).
+                    Self.log.notice("the relay did not take the push token: \(Self.describe(error), privacy: .public)")
+                    failedOn = next.socket
+                }
+            }
+        }
+    }
+
+    /// What went wrong giving the token, in words that name nothing the token is.
+    private static func describe(_ error: any Error) -> String {
+        guard let error = error as? RelayClientError else { return "not answered" }
+        switch error {
+        case .notConnected: return "not connected"
+        case .disconnected: return "disconnected"
+        case let .refused(why): return "refused (\(why.word))"
+        case .busy: return "busy"
+        case let .http(status): return "http-\(status)"
+        case .lost: return "no answer"
+        case .unreadable: return "unreadable answer"
+        case .wrongEnd: return "wrong end"
+        case .cannotSign: return "cannot sign"
+        case .stopped: return "stopped"
+        case .invalid: return "not a token the relay takes"
+        }
     }
 
     /// Removes this phone from the pairing at the relay (3.6): `leave`, signed with the device key, once the connection is

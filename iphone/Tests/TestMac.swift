@@ -287,6 +287,12 @@ final class TestMac: @unchecked Sendable {
         dropChannels()
     }
 
+    /// Asks the relay for a push to one of its devices, as pi² Remote does (#935): the relay's answer.
+    func push(_ push: RelayPush) async throws -> RelayPushAnswer {
+        guard let client = relayClient else { throw LinkError.closed }
+        return try await client.push(push)
+    }
+
     /// Takes the Mac's mailbox at the relay, keeping what is there (`mailItems`). The Mac's keys open what a phone
     /// put there.
     func takeMailbox() async throws {

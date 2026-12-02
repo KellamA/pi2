@@ -24,6 +24,12 @@ import RemoteKit
 /// - It moves the session between paths (5.8, #693): over the relay, the Mac's addresses are tried in the background,
 ///   and once one gives a channel whose Mac proves itself, the session resumes there and the relay channel is closed;
 ///   when a channel drops, the next attempt resumes the session wherever the Mac answers (the relay, at once).
+/// - It hands the relay path this phone's push token (#1203; docs/iphone.md 3.3 step 9 and 7): the device token iOS
+///   gave, as `pushTokens` reads it, with the build's push environment, from the first `start` on, and again whenever it
+///   changes; the relay path gives it at each `ready`. Never once the phone is unpaired or unpairing: as either begins,
+///   every relay connection it holds (the session's, which may carry the leave, and one an earlier stop left open) is
+///   told to give none, even at a `ready` to come; and never on the relay connection opened for a leave alone. A token
+///   request already on the wire when that happens is not called back.
 @MainActor
 @Observable
 final class RemoteConnection {
@@ -46,6 +52,12 @@ final class RemoteConnection {
     @ObservationIgnored private let routes: Routes
     @ObservationIgnored private let build: String
     @ObservationIgnored private let now: @Sendable () -> Date
+    /// Where the phone's device token is read from, for the relay (#1203).
+    @ObservationIgnored private let pushTokens: PushTokenSource
+    /// The push token as last read, which the session's relay path is handed; nil while there is none to give.
+    @ObservationIgnored private var pushToken: RelayPushToken?
+    /// The token is followed (from the first `start`), until the phone is unpaired or unpairing.
+    @ObservationIgnored private var followsPushToken = false
     @ObservationIgnored private var relay: RelayPath?
     /// The relay path a stop left open while an attach sent over it waits for the Mac's answer (#1169): stopped once that
     /// attach is answered and a session the Mac opened on it ended, or at the answer's limit, whichever comes first.
@@ -88,12 +100,12 @@ final class RemoteConnection {
 
     /// A connection for the pairing kept in `store` with the keys kept in `keyStore`, or nil when none is paired (or
     /// what is kept does not read, which counts as none: nothing half kept is used).
-    static func paired(keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(), build: String = PhoneDescription.bundleBuild, now: @escaping @Sendable () -> Date = { Date() }) async -> RemoteConnection? {
+    static func paired(keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(), build: String = PhoneDescription.bundleBuild, now: @escaping @Sendable () -> Date = { Date() }, pushTokens: PushTokenSource = .registration) async -> RemoteConnection? {
         guard let record = try? store.load(), let keys = try? await keyStore.pairedKeys() else { return nil }
-        return try? RemoteConnection(record: record, keys: keys, keyStore: keyStore, store: store, routes: routes, build: build, now: now)
+        return try? RemoteConnection(record: record, keys: keys, keyStore: keyStore, store: store, routes: routes, build: build, now: now, pushTokens: pushTokens)
     }
 
-    init(record: PairingRecord, keys: PairedKeys, keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(), build: String = PhoneDescription.bundleBuild, now: @escaping @Sendable () -> Date = { Date() }) throws {
+    init(record: PairingRecord, keys: PairedKeys, keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(), build: String = PhoneDescription.bundleBuild, now: @escaping @Sendable () -> Date = { Date() }, pushTokens: PushTokenSource = .registration) throws {
         mac = try record.mac()
         macName = record.macName
         self.keys = keys
@@ -102,6 +114,7 @@ final class RemoteConnection {
         self.routes = routes
         self.build = build
         self.now = now
+        self.pushTokens = pushTokens
     }
 
     /// The engine's lines for the session being attached or kept: the same transport until the session is lost, then
@@ -126,6 +139,12 @@ final class RemoteConnection {
         if relay == nil {
             relay = relayPath(changed: { [weak self] status in Task { @MainActor in self?.relayChanged(status) } })
             relay?.start()
+        }
+        if followsPushToken {
+            relay?.give(pushToken)
+        } else {
+            followsPushToken = true
+            followPushToken()
         }
         connection = lastSeen.map { .outOfReach(lastSeen: $0) } ?? .connecting
         runner = Task { [weak self] in await self?.run() }
@@ -222,6 +241,10 @@ final class RemoteConnection {
     func unpairHere() async -> Bool {
         guard !unpaired else { return true }
         unpairing = true
+        // No relay connection of a pairing being ended hands the push token over again (#1203): neither the session's,
+        // which may carry the leave and come ready (again) while it waits, nor one an earlier stop left open.
+        relay?.give(nil)
+        lingering?.give(nil)
         // The session's relay client, if the relay has not stopped it: `stop` below must not close its socket under the
         // leave. One the relay stopped takes no leave, and a new one is opened in its place.
         let held = relay
@@ -240,6 +263,18 @@ final class RemoteConnection {
         if !told { log.notice("unpairing: the relay did not answer the leave") }
         await unpair()
         return told
+    }
+
+    /// Reads the push token and hands it to the session's relay path, then again at each change. Once the phone is
+    /// unpaired or unpairing there is no session's relay path to hand it to (`unpair` and `unpairHere` let it go first,
+    /// and `start` makes none), and the paths it had were told to give none (`give(nil)`).
+    private func followPushToken() {
+        pushToken = withObservationTracking {
+            pushTokens.current()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followPushToken() }
+        }
+        relay?.give(pushToken)
     }
 
     /// The phone's own connection to the relay, as this device, not started.
@@ -705,6 +740,8 @@ final class RemoteConnection {
         runner = nil
         channel?.drop()
         channel = nil
+        relay?.give(nil)
+        lingering?.give(nil)
         relay?.stop()
         relay = nil
         lingering?.stop()
