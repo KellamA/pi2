@@ -1,5 +1,7 @@
 
 import Foundation
+import Observation
+import os
 import UIKit
 import UserNotifications
 
@@ -7,8 +9,8 @@ import UserNotifications
 /// set at launch, the notification centre's delegate, whose tap opens the card's screen once Face ID has opened the
 /// session, and a background push that takes a notification away (`Pi2AppDelegate`).
 ///
-/// Nothing here asks iOS for anything the person must allow: setting the categories and the delegate raises no prompt.
-/// Registering for remote notifications needs Push Notifications on the app's App ID (#682), and is not done here.
+/// Installing the categories and delegate raises no prompt. The paired app's APNs registration and its one-time
+/// permission request are separate (`RemoteNotificationRegistration`).
 @MainActor
 final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     static let shared = AppNotifications()
@@ -75,10 +77,165 @@ extension PushResponse {
     }
 }
 
-/// The app delegate, for what SwiftUI's scene has no hook for: a background push (`remote-notification` in the app's
-/// `UIBackgroundModes`), which iOS hands to the app, not to the service extension.
+/// The paired app's APNs registration. The opaque device token is read and observed as `deviceToken` on the main
+/// actor (e.g. with `withObservationTracking`). It lives in process memory only and is never logged or backed up.
+@MainActor
+@Observable
+final class RemoteNotificationRegistration {
+    static let shared = RemoteNotificationRegistration()
+
+    private(set) var deviceToken: Data?
+    private(set) var askingPermission = false
+    @ObservationIgnored private weak var link: PhoneLink?
+    @ObservationIgnored private var didLaunch = false
+    @ObservationIgnored private var registered = false
+    @ObservationIgnored private var askAfterPairing = true
+    @ObservationIgnored private var permission: Task<Void, Never>?
+    @ObservationIgnored private var pairingGeneration = 0
+    @ObservationIgnored private let register: () -> Void
+    @ObservationIgnored private let unregister: () -> Void
+    @ObservationIgnored private let needsPermission: () async -> Bool
+    @ObservationIgnored private let requestPermission: () async throws -> Void
+    @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "push-registration")
+
+    init(
+        register: @escaping @MainActor () -> Void = { UIApplication.shared.registerForRemoteNotifications() },
+        unregister: @escaping @MainActor () -> Void = { UIApplication.shared.unregisterForRemoteNotifications() },
+        needsPermission: @escaping @MainActor () async -> Bool = {
+            #if DEBUG && targetEnvironment(simulator)
+            // `test-copy pair` can answer Face ID, but cannot tap the system notification prompt.
+            if PairingDebugLaunch.payload != nil { return false }
+            #endif
+            return await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .notDetermined
+        },
+        requestPermission: @escaping @MainActor () async throws -> Void = {
+            _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+        }
+    ) {
+        self.register = register
+        self.unregister = unregister
+        self.needsPermission = needsPermission
+        self.requestPermission = requestPermission
+    }
+
+    /// Called after Launch has chosen a real pairing or a non-paired mode. A restored pairing registers again without
+    /// prompting; it isn't a new pairing, even if iOS has not yet asked for permission.
+    func followPairing(_ link: PhoneLink) {
+        self.link = link
+        askAfterPairing = !isPaired
+        registerIfPaired()
+    }
+
+    private var isPaired: Bool {
+        guard let link else { return false }
+        return link.paired && link.session.connection != .demo
+    }
+
+    func applicationDidLaunch() {
+        didLaunch = true
+        registerIfPaired()
+    }
+
+    private func registerIfPaired() {
+        guard didLaunch, isPaired, !registered else { return }
+        // APNs registration is independent of permission to display alerts.
+        registered = true
+        register()
+    }
+
+    /// PhoneLink opens Face ID as soon as the pairing finishes. Ask for notifications first (docs/iphone.md 3.3,
+    /// step 9), sharing any request still in flight if the session is interrupted and reopened.
+    func beforeOpeningFaceID() async -> Bool {
+        guard isPaired else { return false }
+        registerIfPaired()
+        let generation = pairingGeneration
+        if askAfterPairing {
+            askAfterPairing = false
+            permission = Task { [weak self] in await self?.askPermission(generation: generation) }
+        }
+        await permission?.value
+        return pairingGeneration == generation && isPaired
+    }
+
+    private func askPermission(generation: Int) async {
+        guard isPaired, await needsPermission(), pairingGeneration == generation, isPaired else { return }
+        askingPermission = true
+        do {
+            try await requestPermission()
+        } catch {
+            log.error("Could not ask iOS for notification permission (code \((error as NSError).code)).")
+        }
+        guard pairingGeneration == generation else { return }
+        askingPermission = false
+    }
+
+    func pairingEnded() {
+        pairingGeneration += 1
+        permission?.cancel()
+        permission = nil
+        askAfterPairing = true
+        askingPermission = false
+        registered = false
+        unregister()
+        if deviceToken != nil { deviceToken = nil }
+    }
+
+    func didRegister(deviceToken: Data) {
+        // An in-flight registration may still call back after unpairing.
+        guard registered, isPaired, self.deviceToken != deviceToken else { return }
+        self.deviceToken = deviceToken
+    }
+
+    func didFailToRegister(_ error: any Error) {
+        guard registered, isPaired else { return }
+        log.error("Could not register for remote notifications (code \((error as NSError).code)).")
+    }
+}
+
+/// Keeps the two system prompts from competing on a new pairing, without changing how Face ID authenticates or
+/// how each of its checks signs. Only opening the session waits, not a check for a connection's signature.
+@MainActor
+final class PairingNotificationFaceID: FaceIDGate {
+    private let faceID: any FaceIDGate
+    private let notifications: RemoteNotificationRegistration
+    var isOpening: () -> Bool = { true }
+    private var openingAttempt = 0
+
+    init(notifications: RemoteNotificationRegistration, faceID: any FaceIDGate = LocalFaceID()) {
+        self.notifications = notifications
+        self.faceID = faceID
+    }
+
+    func availability() -> Result<Data?, SessionFailure> { faceID.availability() }
+
+    func check(reason: String) async -> FaceIDOutcome {
+        if reason == PresenceSession.openReason {
+            openingAttempt += 1
+            let attempt = openingAttempt
+            // Locking or reopening pi² while the request waits must not start a superseded Face ID check.
+            guard await notifications.beforeOpeningFaceID(), isOpening(), attempt == openingAttempt else { return .cancelled }
+        }
+        return await faceID.check(reason: reason)
+    }
+}
+
+/// The app delegate, for APNs registration and for a background push (`remote-notification` in `UIBackgroundModes`),
+/// which iOS hands to the app, not to the service extension.
 @MainActor
 final class Pi2AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        RemoteNotificationRegistration.shared.applicationDidLaunch()
+        return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        RemoteNotificationRegistration.shared.didRegister(deviceToken: deviceToken)
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
+        RemoteNotificationRegistration.shared.didFailToRegister(error)
+    }
+
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
         // A `pushGone`, opened and verified, takes its need's notifications away; anything else changes nothing.
         await PushRemoval.handle(userInfo) ? .newData : .noData

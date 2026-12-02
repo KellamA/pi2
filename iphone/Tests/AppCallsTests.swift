@@ -1,8 +1,10 @@
 
 import CryptoKit
 import Foundation
+import Observation
 import PiModels
 import SwiftUI
+import Synchronization
 import Testing
 @testable import pi2
 
@@ -206,6 +208,118 @@ struct AppCallsTests {
         let surfaces = PhoneSurfaces(session: AppSession(), widgets: try Widgets().publisher, share: drop, paired: { true }, lastHeard: { nil })
         surfaces.forgetTheMac()
         #expect(!FileManager.default.fileExists(atPath: drop.folder.path))
+    }
+
+    // MARK: - APNs registration (#1201)
+
+    /// Only the lifecycle is under test, so the record names no reachable Mac and is not saved.
+    private static let registrationRecord = PairingRecord(
+        pairing: "test", device: "test", macName: "Test Mac", macChannelKey: "", macIdentityKey: "",
+        macRecordKey: "", homeKey: "", relay: "", addresses: [], pairedAt: Date())
+
+    private static func registrationLink(faceID: any FaceIDGate = FakeFaceID()) throws -> PhoneLink {
+        let keyring = PhoneKeyring(keys: PhoneKeys(keychain: MemoryKeychain(), secureEnclave: false), faceID: faceID, attester: NoAttester())
+        _ = try keyring.keys.makeDeviceKey()
+        _ = try keyring.makePairingKeys()
+        return PhoneLink(session: AppSession(), keyring: keyring, store: PhoneStore(folder: StoreFolder(try folder("registration"))),
+                         pairingStore: MemoryPairingStore())
+    }
+
+    @Test func aPairedLaunchRegistersAndAnnouncesNewDeviceTokens() async throws {
+        var registrations = 0
+        let registration = RemoteNotificationRegistration(
+            register: { registrations += 1 }, needsPermission: { true },
+            requestPermission: { Issue.record("a launch with an existing pairing does not ask again") })
+        let link = try Self.registrationLink()
+        link.startPaired(Self.registrationRecord)
+        registration.followPairing(link)
+        #expect(registrations == 0, "waits for UIKit to launch")
+        registration.applicationDidLaunch()
+        #expect(registrations == 1, "register even before Face ID")
+        #expect(await registration.beforeOpeningFaceID())
+        #expect(registrations == 1)
+        #expect(registration.deviceToken == nil)
+
+        let first = Data([1, 2, 3])
+        let second = Data([4, 5, 6, 7])
+        let changes = Mutex(0)
+        withObservationTracking { _ = registration.deviceToken } onChange: { changes.withLock { $0 += 1 } }
+        registration.didRegister(deviceToken: first)
+        #expect(registration.deviceToken == first)
+        #expect(changes.withLock { $0 } == 1)
+
+        withObservationTracking { _ = registration.deviceToken } onChange: { changes.withLock { $0 += 1 } }
+        registration.didRegister(deviceToken: first)
+        #expect(changes.withLock { $0 } == 1, "the same token is not a change")
+        registration.didFailToRegister(NSError(domain: "TestRegistration", code: 1))
+        #expect(registration.deviceToken == first, "a failure supplies no new token")
+        registration.didRegister(deviceToken: second)
+        #expect(registration.deviceToken == second)
+        #expect(changes.withLock { $0 } == 2)
+    }
+
+    @Test func finishingPairingRegistersAndAsksOnceBeforeFaceID() async throws {
+        var registrations = 0
+        var requests = 0
+        let (waiting, permissionResult) = AsyncStream<Void>.makeStream()
+        defer { permissionResult.finish() }
+        let registration = RemoteNotificationRegistration(
+            register: { registrations += 1 }, needsPermission: { true }, requestPermission: {
+                requests += 1
+                for await _ in waiting {}
+            })
+        let base = FakeFaceID()
+        base.outcomes = [.cancelled, .cancelled]
+        let faceID = PairingNotificationFaceID(notifications: registration, faceID: base)
+        let link = try Self.registrationLink(faceID: faceID)
+        faceID.isOpening = { [weak link] in link?.keyring.session.state == .opening }
+        registration.applicationDidLaunch()
+        registration.followPairing(link)
+        #expect(registrations == 0 && requests == 0)
+
+        link.didPair(Self.registrationRecord)
+        #expect(await Wait.until { requests == 1 })
+        #expect(registrations == 1 && base.checks == 0, "APNs registration is not held by permission; Face ID is")
+        #expect(registration.askingPermission)
+        permissionResult.finish()
+        #expect(await Wait.until { base.checks == 1 && link.keyring.session.state == .locked })
+        #expect(!registration.askingPermission)
+        await link.keyring.session.open()
+        #expect(base.checks == 2 && requests == 1 && registrations == 1, "a later unlock does not ask or register again")
+    }
+
+    @Test func endingThePairingUnregistersAndForgetsTheToken() async throws {
+        var unregistrations = 0
+        let registration = RemoteNotificationRegistration(register: {}, unregister: { unregistrations += 1 })
+        let link = try Self.registrationLink()
+        link.startPaired(Self.registrationRecord)
+        link.onEnded = { _ in registration.pairingEnded() }
+        registration.applicationDidLaunch()
+        registration.followPairing(link)
+        registration.didRegister(deviceToken: Data([1]))
+        #expect(registration.deviceToken == Data([1]))
+        let changes = Mutex(0)
+        withObservationTracking { _ = registration.deviceToken } onChange: { changes.withLock { $0 += 1 } }
+
+        await link.unpairThisIPhone()
+        #expect(!link.paired && unregistrations == 1)
+        #expect(registration.deviceToken == nil && changes.withLock { $0 } == 1)
+        registration.didRegister(deviceToken: Data([2]))
+        #expect(registration.deviceToken == nil, "a late callback cannot restore a token")
+    }
+
+    @Test func theDemoDoesNotRegisterOrAskForPushPermission() async throws {
+        let registration = RemoteNotificationRegistration(
+            register: { Issue.record("the demo does not register") }, unregister: { Issue.record("the demo does not unregister") },
+            needsPermission: { true }, requestPermission: { Issue.record("the demo does not ask for push permission") })
+        let link = try Self.registrationLink()
+        link.startPaired(Self.registrationRecord)
+        link.session.connection = .demo
+        registration.applicationDidLaunch()
+        registration.followPairing(link)
+        #expect(!(await registration.beforeOpeningFaceID()))
+        registration.didRegister(deviceToken: Data([1]))
+        #expect(registration.deviceToken == nil)
     }
 
     // MARK: - Notifications (#690)
