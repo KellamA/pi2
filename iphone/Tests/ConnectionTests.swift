@@ -863,8 +863,8 @@ struct ConnectionTests {
         #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 })
         token.data = nil
         #expect(await Wait.until { relay.tokenDrops.withLock { $0 } == [1] })
-        // Given again, then taken away again: each once.
-        token.data = Self.secondToken
+        // Given again, the same token, then taken away again: each once.
+        token.data = Self.firstToken
         #expect(await Wait.until { relay.tokens.withLock { $0.count } == 2 })
         token.data = nil
         #expect(await Wait.until { relay.tokenDrops.withLock { $0 } == [1, 1] })

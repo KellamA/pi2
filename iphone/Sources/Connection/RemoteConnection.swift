@@ -109,7 +109,7 @@ final class RemoteConnection {
     @ObservationIgnored private var lingering: RelayPath?
     /// What each stop keeps a relay path open for, a hold of its own for each stop (#1188): an attach's answer, a channel's
     /// last lines to be sent, each hold with its own count and its own limit. A relay path is stopped only once no hold on
-    /// it is left, and a channel of the next session waits on it until then (`relayHeld`).
+    /// it is left, and a channel of the next session waits on it until then (`isHeld`).
     @ObservationIgnored private var holds: [RelayHold] = []
     /// The attach of this connection's own that waits over the relay, by its round's stop flag: what a stop keeps the relay
     /// path open for.
@@ -317,8 +317,6 @@ final class RemoteConnection {
         hold.attach = nil
         release(hold)
     }
-
-
 
     /// "Unpair this iPhone" from the phone's side, and the first step of pairing again (3.3, 3.6): the session ends, the
     /// relay is told `leave`, signed with the device key, and only then are the keys and the record deleted. The leave

@@ -161,6 +161,25 @@ struct RelayNotificationsTests {
             #expect(answer == .refused(.unavailable), "with no push key, the relay holds the token and has no way to send: \(String(describing: answer))")
         }
 
+        // iOS takes the token away while paired (#1188): the relay is told to drop it (`dropToken`), and the Mac's push
+        // finds none; given again, it goes to it again.
+        token.data = nil
+        var dropped: RelayPushAnswer?
+        for _ in 0..<100 {
+            dropped = try await mac.push(push)
+            if dropped == noToken { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(dropped == noToken, "the relay dropped the token: \(String(describing: dropped))")
+        token.data = deviceToken
+        var again: RelayPushAnswer?
+        for _ in 0..<100 {
+            again = try await mac.push(push)
+            if again != noToken { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(again == answer, "and holds it again once given: \(String(describing: again))")
+
         // Unpaired here: the leave removes the phone's slot at the relay, its token with it.
         #expect(await connection.unpairHere())
         let after = await apple.taken()

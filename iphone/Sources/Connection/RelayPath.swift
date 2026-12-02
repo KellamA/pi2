@@ -363,6 +363,8 @@ final class RelayPath: Sendable {
         state.withLock { state in
             state.giving.token = nil
             state.giving.dropToken = true
+            // Whatever this socket took before, a token given after the drop is given again, the same one included.
+            state.giving.given = nil
         }
         giveIfDue()
     }
@@ -405,6 +407,8 @@ final class RelayPath: Sendable {
                         try await client.dropToken()
                         // Done at the relay, whatever socket comes next; unless a token came meanwhile, which it now has.
                         let done = self.state.withLock { state in
+                            // The relay holds no token now, whatever this socket was given before.
+                            state.giving.given = nil
                             guard state.giving.dropToken else { return false }
                             state.giving.dropToken = false
                             return true
