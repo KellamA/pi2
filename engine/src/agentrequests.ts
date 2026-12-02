@@ -21,7 +21,7 @@ import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
 import { validateScheduleSettings } from "./selfschedule.ts";
-import { changedBy, listChange, ruleKey, ruleShown, settingsChanged, settingsLine } from "./settingslog.ts";
+import { BY_APPROVAL, changedBy, listChange, ruleKey, ruleShown, settingsChanged, settingsLine } from "./settingslog.ts";
 import { ACCESS_LEVELS, type AgentProfile, Agents, type ModelRef } from "./state.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
 import { inRepository, madeWorktrees } from "./worktrees.ts";
@@ -213,8 +213,9 @@ const sameWords = (a: readonly string[], b: readonly string[]) => a.length === b
 export async function addCommandRule(agentId: string, folder: string, words: string[]): Promise<CommandRule> {
 	const { rule, added } = await addRule(agentId, folder, words);
 	// An approval answered "rule" keeps an allowed command as `rules.add` does, and says so the same way (#1155, #1190).
-	// Who answered is not known here (the hook that keeps it is given no connection), so the line says the app.
-	if (added) log(settingsLine(agentId, [`allowed commands: ${listChange([], [rule], ruleKey, ruleShown)}`], changedBy(undefined)));
+	// Who answered is not known here: the hook that keeps it is given no connection, so the line says only that it was
+	// answered in an approval, never that it was done in the app or from a device.
+	if (added) log(settingsLine(agentId, [`allowed commands: ${listChange([], [rule], ruleKey, ruleShown)}`], BY_APPROVAL));
 	return rule;
 }
 

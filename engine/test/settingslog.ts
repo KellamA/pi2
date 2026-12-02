@@ -235,10 +235,11 @@ try {
 		(client.events.inbox?.items as { kind: string; tool?: string; rule?: unknown; id: string }[] | undefined)?.find((item) => item.kind === "approval" && item.tool === "bash" && item.rule !== undefined),
 	);
 	await client.call("inbox.decide", { id: approval.id, decision: "rule" });
-	// The rule the engine offered is the command's first word, as rules.ts keeps it.
-	assert.equal(bare(await next(askerRuns, from)), `[pi2-engine] agent ${askerRuns}: settings changed by the person in the app: allowed commands: +echo`);
+	// The rule the engine offered is the command's first word, as rules.ts keeps it, and the line says only that it was
+	// answered in an approval: the hook that keeps it does not know whether the app or a paired device answered.
+	assert.equal(bare(await next(askerRuns, from)), `[pi2-engine] agent ${askerRuns}: settings changed by the person, answering an approval: allowed commands: +echo`);
 	await client.until("the run over", () => client.conversations.get(asking)?.state?.busy === false);
-	step("an approval answered rule: the allowed command it keeps, said as rules.add says it");
+	step("an approval answered rule: the allowed command it keeps is said, and only that it was answered in an approval");
 } finally {
 	client.close();
 	await stop(engine);

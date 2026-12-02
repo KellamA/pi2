@@ -23,6 +23,12 @@ export function changedBy(client: Pick<Client, "device"> | undefined): string {
 	return client?.device === undefined ? "by the person in the app" : `by the person from the paired device ${client.device.id}`;
 }
 
+/**
+ * Who made the change when an approval was answered "rule", which keeps an allowed command: known to be the person,
+ * but not whether they answered it in the app or from a paired device, so the line says only what is known (#1190).
+ */
+export const BY_APPROVAL = "by the person, answering an approval";
+
 const onOff = (value: unknown) => (value === true ? "on" : "off");
 
 /** One entry of a list as the line shows it: on one line, cut short. */
