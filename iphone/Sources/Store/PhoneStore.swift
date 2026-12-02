@@ -22,6 +22,14 @@ import UIKit
 /// by the Mac, and on the person's request; and by `sweep()`, at every launch and return to the foreground, once seven
 /// days pass without the Mac. Deleting the app deletes its container, and the store with it.
 ///
+/// **`notices.sealed` and the version.** It came without raising the store's version (`StoreMigrations.current`), as
+/// chosen (#1231): a raised version would make a build put back to an older one wipe the whole store, the Outbox not yet
+/// sent with it. Such a build neither reads nor sweeps `notices.sealed`, which stays sealed with the cache key until the
+/// store is wiped, and drops `newestNoticeAt` when it writes the manifest; back on this build, a notices file with no
+/// date is swept at the first launch. The notices are a copy of what the Mac's mailbox holds, so losing them loses no need.
+///
+/// Nothing the store is given is kept in the clear: `StoreInTheClearTests`, the owner's, holds every way in to that.
+///
 /// **Unread while the phone is locked** (#1240). Every file of the store is `NSFileProtectionComplete`, so a launch iOS
 /// makes in the background while the phone is locked, or before its first unlock (a background push, an app refresh
 /// task, prewarming), finds the manifest there and cannot read it. Such a store is not wiped as one this build cannot
@@ -325,13 +333,23 @@ final class PhoneStore {
             }
             if let saved {
                 notices = Self.mergeNotices(saved, pairing: pairing, at: date)
-                if notices != saved { try writeNotices(notices, key: key, at: date) }
+                if notices != saved {
+                    try writeNotices(notices, key: key, at: date)
+                } else if let newest = notices.last,
+                          (manifest.newestNoticeAt ?? .distantPast) < Self.noticeExpiry(newest, at: date).addingTimeInterval(-1) {
+                    // The sealed file was written and its date was not: write the date now. (A second's leeway, as the
+                    // manifest keeps milliseconds.)
+                    try writeNewestNoticeAt(Self.noticeExpiry(newest, at: date))
+                }
             } else {
                 try folder.remove(Self.noticesFile)
                 manifest.newestNoticeAt = nil
             }
         }
-        try inbox?.take(pairing: pairing) { incoming in
+        // Reached only once the store was read and opened, in a session Face ID opened (#1240): never while it is unread,
+        // so nothing is taken from the inbox that the store did not keep. Whether the phone is unlocked is asked again,
+        // as it may have locked since: a notice that cannot be opened is removed only while it is.
+        try inbox?.take(pairing: pairing, unlocked: protectedDataAvailable()) { incoming in
             let merged = Self.mergeNotices(notices + incoming, pairing: pairing, at: date)
             if merged != notices { try writeNotices(merged, key: key, at: date) }
             notices = merged
@@ -340,6 +358,11 @@ final class PhoneStore {
 
     private static func noticeDate(_ notice: PushInbox.Entry) -> Date {
         Date(timeIntervalSince1970: TimeInterval(notice.at) / 1_000)
+    }
+
+    /// The date the notices' seven days are counted from: their newest's, never later than now.
+    private static func noticeExpiry(_ newest: PushInbox.Entry, at date: Date) -> Date {
+        min(noticeDate(newest), date)
     }
 
     private static func mergeNotices(_ entries: [PushInbox.Entry], pairing: String, at date: Date) -> [PushInbox.Entry] {
@@ -356,17 +379,23 @@ final class PhoneStore {
     private func writeNotices(_ entries: [PushInbox.Entry], key: SymmetricKey, at date: Date) throws {
         if let newest = entries.last {
             let data = try StoreSeal.seal(Self.encoder.encode(entries), part: StorePart.notices.rawValue, version: manifest.version, key: key)
-            // Write the expiry date first. If interrupted, the store still has its old file and the inbox can retry.
-            var next = manifest
-            next.newestNoticeAt = min(Self.noticeDate(newest), date)
-            try next.write(folder)
-            manifest = next
+            // The sealed file first, then its date (#1231). If the date is not written, the manifest keeps the older one
+            // (or none), which only makes the file expire sooner, the inbox keeps its files for the next open to take
+            // again, and that open writes the date.
             try folder.write(data, as: Self.noticesFile)
+            try writeNewestNoticeAt(Self.noticeExpiry(newest, at: date))
         } else {
             try folder.remove(Self.noticesFile)
             manifest.newestNoticeAt = nil
             try manifest.write(folder)
         }
+    }
+
+    private func writeNewestNoticeAt(_ date: Date) throws {
+        var next = manifest
+        next.newestNoticeAt = date
+        try next.write(folder)
+        manifest = next
     }
 
     // MARK: - The cache

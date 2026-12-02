@@ -130,6 +130,11 @@
 # This holds how a part is sealed, not whether it is: PhoneStore.swift, beside it and not the owner's, decides which
 # parts go through the seal at all (#1167), and adding it would make every change to the store wait for the owner.
 /iphone/Sources/Store/StoreSeal.swift @KellamA
+# What holds PhoneStore.swift to sealing (#1231): a test that gives the store a marker through every way in and finds it
+# in no file of the store's folder, with the reviewed lists of the store's files and of the manifest's keys. A change to
+# the store that kept anything in the clear, a new file or a new key fails it until this file changes, which waits for
+# the owner. StoreManifest.swift is not listed: what it writes is held here by its keys and their values being numbers.
+/iphone/Tests/StoreInTheClearTests.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
 # and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.
