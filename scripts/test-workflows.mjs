@@ -726,7 +726,7 @@ const systemProgram = name => {
 /** Commands that change the shell's folder. */
 const CHANGES_FOLDER = new Set(['cd', 'pushd', 'popd', 'chdir', 'source']);
 
-/** Where each function of shell code is written, as [from, to] offsets of the code: from its name to the end of its
+/** Where each function of shell code is written, as [from, to, name], offsets of the code from its name to the end of its
  * body (`f() { … }`, `function f { … }`, a body in parentheses too). A body this reading cannot find the end of runs to
  * the end of the code. */
 function functionBodies(units) {
@@ -736,7 +736,9 @@ function functionBodies(units) {
 		for (let i = 0; i < tokens.length; i++) {
 			const t = tokens[i];
 			let j;
+			let name = t.text;
 			if (t.type === 'word' && t.text === 'function' && tokens[i + 1]?.type === 'word') {
+				name = tokens[i + 1].text;
 				j = i + 2;
 				if (tokens[j]?.text === '(' && tokens[j + 1]?.text === ')') j += 2;
 			} else if (t.type === 'word' && tokens[i + 1]?.type === 'separator' && tokens[i + 1].text === '(' && tokens[i + 2]?.type === 'separator' && tokens[i + 2].text === ')') {
@@ -755,7 +757,7 @@ function functionBodies(units) {
 					}
 				}
 			}
-			bodies.push([t.at, to]);
+			bodies.push([t.at, to, name]);
 		}
 	}
 	return bodies;
@@ -820,6 +822,54 @@ function commandsOf(tokens) {
 		current.words.push(t);
 	}
 	return commands;
+}
+
+// The words that open and close a compound command where a command starts, and those that go inside one.
+const OPENS = new Set(['if', 'while', 'until', 'for', 'select', 'case', '{']);
+const CLOSES = new Set(['fi', 'done', 'esac', '}']);
+const INSIDE = new Set(['then', 'else', 'elif', 'do', '!', 'coproc']);
+
+/** Whether the command (or compound command) of `tokens`, a unit of `readShell`, whose first token is at `at` runs
+ * whenever the code reaches its place: it starts a command at the top level of the code, in no compound command,
+ * function or subshell, and what comes before it is a whole command, ended by `;` or a line's end, not `&&`, `||`, `|`
+ * or `&` (#1186). With `nothingBefore`, no compound command may come before it either, closed or not: one could hold it
+ * up for ever (`while true`). */
+function runsAlways(tokens, at, nothingBefore = false) {
+	const index = tokens.findIndex(t => t.at === at);
+	if (index < 0 || tokens[index].type === 'separator') return false;
+	const open = [];
+	let first = true;
+	for (let i = 0; i < index; i++) {
+		const t = tokens[i];
+		if (t.type === 'separator') {
+			// A case's patterns end in `)`, and may start with `(`.
+			if (t.text === '(' && open.at(-1) !== 'case') open.push('(');
+			else if (t.text === ')' && open.at(-1) !== 'case' && open.pop() !== '(') return false;
+			if ((t.text === '(' || t.text === ')') && nothingBefore) return false;
+			first = true;
+		} else if (t.type === 'redirect') {
+			if (tokens[i + 1]?.type === 'word') i++;
+		} else if (first && t.text === 'function') {
+			// Its name, then a `{` that opens its body.
+			i++;
+			if (nothingBefore) return false;
+		} else {
+			if (first && OPENS.has(t.text)) {
+				if (nothingBefore) return false;
+				open.push(t.text);
+			} else if (first && CLOSES.has(t.text)) {
+				if (open.pop() === undefined) return false;
+			} else if (first && INSIDE.has(t.text) && nothingBefore) return false;
+			// A command starts after `then`, `do`, `!`, and after `if`, `while`, `until` and `{`; a word after `for` and `case`.
+			first = first && (INSIDE.has(t.text) || ['if', 'while', 'until', '{'].includes(t.text));
+		}
+	}
+	if (open.length) return false;
+	let j = index - 1;
+	while (j >= 0 && tokens[j].type === 'separator' && tokens[j].text === '\n') j--;
+	if (j < 0) return true;
+	// A subshell's `)` ends a command as a word does.
+	return tokens[j].type === 'separator' && tokens[j].text !== ')' ? tokens[j].text === ';' : j < index - 1;
 }
 
 /** A shell word as the shell would pass it, with each `$NAME` or `${NAME}` put in that the check can resolve: a
@@ -952,7 +1002,9 @@ const OTHER_BREAKS = /[\r\u0085\u2028\u2029]/;
 function follow(sources, readScript) {
 	// `git`: each git command run, with its words as the shell passes them (null where it cannot tell), for the job that
 	// reads a file out of git's objects (#1160).
-	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [] };
+	// `programs`: each program or builtin run by its name, with its words as written, and `functions` the names of the
+	// scripts' functions, for the job that reads a file out of git's objects (#1186).
+	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [], programs: [], functions: new Set() };
 	for (const { file, code, cwd, line } of sources) shell(file, code, cwd, line, new Map(), null);
 	return state;
 
@@ -1111,6 +1163,7 @@ function follow(sources, readScript) {
 		const cds = commands.filter(c => !c.sub && moves(c.words.slice(c.start).map(said), 0));
 		const firstCd = cds.length ? Math.min(...cds.map(endOf)) : Infinity;
 		const bodies = functionBodies(units);
+		for (const [, , name] of bodies) state.functions.add(`${file}\u0000${name}`);
 		const moved = at => Boolean(self?.moved) || (cds.length > 0 && (at >= firstCd || bodies.some(([from, to]) => at >= from && at <= to)));
 		const selfAt = at => (self && moved(at) ? { ...self, moved: true } : self);
 		for (const c of commands) run(c);
@@ -1153,6 +1206,7 @@ function follow(sources, readScript) {
 					return fault(`runs ${name}, a program at an absolute path outside the system's own folders (${SYSTEM_FOLDERS.join(', ')}), which the job could have made itself: run a script of the checkout, or a program by its name from PATH`);
 				}
 				const base = name.split('/').pop();
+				state.programs.push({ file, where, name: base, words: c.words.slice(k + 1).map(w => w.text) });
 				const wrapper = WRAPPERS[base];
 				if (wrapper) {
 					let i = k + 1;
@@ -1577,6 +1631,10 @@ const setting = name => new RegExp([
 	String.raw`(?<!\$)\{\s*${name}\s*[,}]|,\s*${name}\s*[,}]`,
 ].join('|'));
 
+/** A line that sets a name of git's own environment (GIT_DIR, GIT_EXTERNAL_DIFF, GIT_CONFIG_COUNT…), as `setting` reads one
+ * (#1186). */
+const GIT_SETTING = setting('GIT_\\w*');
+
 /** Names a job that holds a key may not set or write, in its text, the workflow's text outside its jobs, or any script
  * it runs, each with the pattern that finds it on a line. A file the runner reads between steps (`GITHUB_ENV`,
  * `GITHUB_PATH`, or their folder by its name), and the variables that make a shell or node load a file first
@@ -1667,6 +1725,16 @@ const KEY_HOLDER_COPIES = [
 		],
 		names: /(?<![\w/.-])ci-runner-free\b|RUNNER_TEMP[}"']*\/+ci-runner-free/,
 		why: "main's own scripts/ci-runner-free, written out of git's objects of the commit this one is merged on",
+		// The programs and builtins the job may run by name, its own functions aside (#1186): those it runs today, each
+		// with null for any words, or the one way it is run, its words as written. Any other could run git, or a script
+		// nothing follows, without naming git where `follow` sees it: python3 -c, node -e, find -exec, awk's system(),
+		// sed's e. bash runs only what `follow` follows, or what it refuses.
+		programs: {
+			git: null, bash: null, echo: null, printf: null, rm: null, set: null, export: null, exit: null, local: null, shopt: null, return: null,
+			shift: null, ':': null, trap: null, read: null, continue: null, mktemp: null, true: null, tr: null,
+			curl: ['--config - --silent --show-error --fail --max-time 5 --output "$RUNNER_TEMP/ci-runners.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"'],
+			sed: ["-e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' app/VERSION"],
+		},
 	},
 ];
 
@@ -1818,6 +1886,32 @@ function loadedBesideSteps(workflow, text, readScript) {
 				});
 			}
 			const jobComments = yamlComments(j.text);
+			// What else could run git, or a script nothing follows: a program the job does not run today, or a GIT_ name set
+			// (GIT_EXTERNAL_DIFF makes git diff run a script of its choosing), in the job's text or a script it runs (#1186).
+			for (const { file: from, where, name: program, words } of followed.programs) {
+				if (followed.functions.has(`${from}\u0000${program}`)) continue;
+				const allowed = c.programs[program];
+				if (allowed === undefined) faults.push(`${where}: runs ${program}, which is not among the programs the job ${name} runs (KEY_HOLDER_COPIES: ${Object.keys(c.programs).join(' ')}), and could run git as it likes${beforeRead}`);
+				else if (allowed !== null && !allowed.includes(words.join(' '))) faults.push(`${where}: runs ${program} with words KEY_HOLDER_COPIES does not hold for it (${allowed.join('; ')}), which could make it run git as it likes${beforeRead}`);
+			}
+			// And the list stays what the job runs.
+			for (const [program, allowed] of Object.entries(c.programs)) {
+				const runs = followed.programs.filter(p => p.name === program && !followed.functions.has(`${p.file}\u0000${program}`));
+				if (!runs.length) faults.push(`${file}: ${program} is on KEY_HOLDER_COPIES's programs for the job ${name}, which no longer runs it: take it off`);
+				for (const words of allowed ?? []) if (!runs.some(p => p.words.join(' ') === words)) faults.push(`${file}: ${program} ${words} is on KEY_HOLDER_COPIES's programs for the job ${name}, which no longer runs it so: take it off`);
+			}
+			const setsGit = (text, where, first, yaml) => {
+				const lines = text.split('\n');
+				const comments = yaml ? yamlComments(text) : commentLines(text, false);
+				lines.forEach((line, i) => {
+					if (comments[i]) return;
+					const readings = [line, line.replace(/["'\\]/g, '')];
+					const set = readings.map(reading => GIT_SETTING.exec(reading)).find(Boolean);
+					if (set) faults.push(`${where}:${first + i}: ${line.trim().slice(0, 120)}: sets ${/GIT_\w*/.exec(set[0])[0]}, which changes what git reads or runs${beforeRead}`);
+				});
+			};
+			setsGit(j.body.join('\n'), file, j.first, true);
+			for (const [path, { text: script, type }] of followed.scripts) if (type === 'shell') setsGit(script, path, 1, false);
 			j.body.forEach((line, i) => {
 				if (!jobComments[i] && GIT_FOLDER.test(line)) faults.push(`${file}:${j.first + i}: ${line.trim().slice(0, 120)}: names git's own folder, which says what HEAD^1: means${beforeRead}`);
 			});
@@ -2774,54 +2868,6 @@ const REMOVAL_CHECK = [
 	'fi',
 ];
 
-// The words that open and close a compound command where a command starts, and those that go inside one.
-const OPENS = new Set(['if', 'while', 'until', 'for', 'select', 'case', '{']);
-const CLOSES = new Set(['fi', 'done', 'esac', '}']);
-const INSIDE = new Set(['then', 'else', 'elif', 'do', '!', 'coproc']);
-
-/** Whether the command (or compound command) of `tokens`, a unit of `readShell`, whose first token is at `at` runs
- * whenever the code reaches its place: it starts a command at the top level of the code, in no compound command,
- * function or subshell, and what comes before it is a whole command, ended by `;` or a line's end, not `&&`, `||`, `|`
- * or `&` (#1186). With `nothingBefore`, no compound command may come before it either, closed or not: one could hold it
- * up for ever (`while true`). */
-function runsAlways(tokens, at, nothingBefore = false) {
-	const index = tokens.findIndex(t => t.at === at);
-	if (index < 0 || tokens[index].type === 'separator') return false;
-	const open = [];
-	let first = true;
-	for (let i = 0; i < index; i++) {
-		const t = tokens[i];
-		if (t.type === 'separator') {
-			// A case's patterns end in `)`, and may start with `(`.
-			if (t.text === '(' && open.at(-1) !== 'case') open.push('(');
-			else if (t.text === ')' && open.at(-1) !== 'case' && open.pop() !== '(') return false;
-			if ((t.text === '(' || t.text === ')') && nothingBefore) return false;
-			first = true;
-		} else if (t.type === 'redirect') {
-			if (tokens[i + 1]?.type === 'word') i++;
-		} else if (first && t.text === 'function') {
-			// Its name, then a `{` that opens its body.
-			i++;
-			if (nothingBefore) return false;
-		} else {
-			if (first && OPENS.has(t.text)) {
-				if (nothingBefore) return false;
-				open.push(t.text);
-			} else if (first && CLOSES.has(t.text)) {
-				if (open.pop() === undefined) return false;
-			} else if (first && INSIDE.has(t.text) && nothingBefore) return false;
-			// A command starts after `then`, `do`, `!`, and after `if`, `while`, `until` and `{`; a word after `for` and `case`.
-			first = first && (INSIDE.has(t.text) || ['if', 'while', 'until', '{'].includes(t.text));
-		}
-	}
-	if (open.length) return false;
-	let j = index - 1;
-	while (j >= 0 && tokens[j].type === 'separator' && tokens[j].text === '\n') j--;
-	if (j < 0) return true;
-	// A subshell's `)` ends a command as a word does.
-	return tokens[j].type === 'separator' && tokens[j].text !== ')' ? tokens[j].text === ';' : j < index - 1;
-}
-
 const RELEASE_CHECKS = {
 	'the reader of the jobs finds them': ({ release, holdsKeys }) => {
 		assert.deepEqual(holdsKeys.map(name => release.get(name).environment), holdsKeys.map(() => 'release'));
@@ -3141,6 +3187,27 @@ const OTHER_PLANTS = [
 	{ what: "issue-labels.yml's permissions: left bare, and a step that writes GITHUB_ENV", workflow: 'issue-labels.yml', change: text => text.replace(/^permissions:\n {2}issues: write\n/m, () => 'permissions:\n').replace(/^( {10})set -euo pipefail$/m, (line, indent) => `${line}\n${indent}echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"`), expect: /issue-labels\.yml:\d+: .*sets or writes GITHUB_ENV/ },
 	// 17: a line of the held step's script that starts with # is held too.
 	{ what: 'a line starting # added to the held step\'s script', workflow: 'ci.yml', change: text => text.replace(/^( +)(rm -f "\$answer" "\$RUNNER_TEMP\/ci-runner-free")$/m, (line, indent) => `${line}\n${indent}# x`), expect: /the step excepted for .* is there 0 times/ },
+	// #1186, 4: git reached through another program, before the held step reads HEAD^1: only the programs the job runs
+	// today may run there, and no GIT_ name is set.
+	...[
+		['python3 -c', `python3 -c 'import subprocess; subprocess.run(["git", "replace", "a", "b"])'`, /runs python3, which is not among the programs/],
+		['node -e', `node -e 'require("node:child_process").execSync("git replace a b")'`, /runs node, which is not among the programs/],
+		['find -exec', "find . -maxdepth 0 -exec git replace a b ';'", /runs find, which is not among the programs/],
+		["awk's system()", `awk 'BEGIN { system("git replace a b") }'`, /runs awk, which is not among the programs/],
+		['GIT_EXTERNAL_DIFF before an allowed git diff', "GIT_EXTERNAL_DIFF=scripts/x5.sh git diff 'HEAD^1' HEAD", /sets GIT_EXTERNAL_DIFF/],
+		['an exported GIT_EXTERNAL_DIFF', 'export GIT_EXTERNAL_DIFF=scripts/x5.sh', /sets GIT_EXTERNAL_DIFF/],
+		["sed's e flag", "sed -e 's/^/git replace a b/e' app/VERSION", /runs sed with words KEY_HOLDER_COPIES does not hold for it/],
+		['/usr/bin/python3 by its path', `/usr/bin/python3 -c 'import os; os.system("git replace a b")'`, /runs python3, which is not among the programs/],
+	].map(([how, line, why]) => ({
+		what: `scripts/ci-changes runs git through ${how}, before the held step reads HEAD^1`,
+		workflow: 'ci.yml',
+		scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, set => `${set}\n${line}`), 'scripts/x5.sh': () => 'git replace a b\n' },
+		expect: new RegExp(`^scripts/ci-changes:\\d+: .*${why.source}.*the step excepted for`),
+	})),
+	{ what: "a step of the changes job runs git through python3", workflow: 'ci.yml', change: text => text.replace(/^( {8})run: scripts\/ci-changes "\$EVENT" "\$BEFORE"$/m, (line, indent) => `${indent}run: python3 -c 'import os; os.system("git replace a b")'\n      - run: scripts/ci-changes "$EVENT" "$BEFORE"`), expect: /^\.github\/workflows\/ci\.yml:\d+: .*runs python3, which is not among the programs/ },
+	{ what: 'scripts/ci-changes no longer runs sed', workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace(/^\t+trimmed=\$\(sed .*\n\t+\[\[ \$trimmed == .*\n/m, () => '') }, expect: /^\.github\/workflows\/ci\.yml: sed -e .* is on KEY_HOLDER_COPIES's programs for the job changes, which no longer runs it so/ },
+	{ what: "GIT_EXTERNAL_DIFF in the env: of the step that runs ci-changes", workflow: 'ci.yml', change: text => text.replace(/^( {10})BEFORE: \$\{\{ github\.event\.before \}\}$/m, (line, indent) => `${line}\n${indent}GIT_EXTERNAL_DIFF: scripts/x5.sh`), expect: /^\.github\/workflows\/ci\.yml:\d+: GIT_EXTERNAL_DIFF: scripts\/x5\.sh: sets GIT_EXTERNAL_DIFF/ },
+
 	// #1186, 1: a line starting # inside a quoted string is no comment to the shell, in a script the job runs or in a step.
 	{ what: "scripts/ci-changes writes into git's folder on a line starting # inside a quoted string", workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, set => `${set}\necho "a\n#"; printf x >.git/HEAD; echo "\n"`) }, expect: /^scripts\/ci-changes:\d+: #"; printf x >\.git\/HEAD.*names git's own folder/ },
 	{ what: "a step of the changes job writes into git's folder on a line starting # inside a quoted string", workflow: 'ci.yml', change: text => text.replace(/^( {8})run: scripts\/ci-changes "\$EVENT" "\$BEFORE"$/m, (_, indent) => `${indent}run: |\n${indent}  echo "a\n${indent}  #"; printf x >.git/HEAD; echo "\n${indent}  "\n${indent}  scripts/ci-changes "$EVENT" "$BEFORE"`), expect: /^\.github\/workflows\/ci\.yml:\d+: #"; printf x >\.git\/HEAD.*names git's own folder/ },
