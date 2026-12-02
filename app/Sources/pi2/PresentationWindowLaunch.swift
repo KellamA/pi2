@@ -71,7 +71,7 @@ enum PresentationFixture {
                 return stream
             },
             picture: { version, item in PresentedBytes(mimeType: "image/png", data: picture(version: version, item: item)) },
-            page: { _ in PresentedPage(entry: "index.html", files: [PresentedFile(path: "index.html", size: page.count, mimeType: "text/html")]) },
+            page: { _, _ in PresentedPage(entry: "index.html", files: [PresentedFile(path: "index.html", size: page.count, mimeType: "text/html")]) },
             files: { _, _ in FixtureFiles() },
             setNetwork: { version, allow in
                 network[version] = allow

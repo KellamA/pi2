@@ -397,7 +397,11 @@ type NeedItem =
 			answers: ("once" | "always" | "rule" | "deny")[];
 	  })
 	| (WireBase & { kind: "question"; question: string })
-	| (WireBase & { kind: "decision"; question: string; choices: { id: string; label: string }[]; words: boolean })
+	| (WireBase & {
+			kind: "decision"; question: string; choices: { id: string; label: string }[]; words: boolean;
+			/** A `present` question's (#946): what it is about, for its pictures on the card (design/presenting.md). */
+			presentation?: { conversationId: number; presentation: string; version: number };
+	  })
 	| (WireBase & { kind: "reach"; change: ReachChange; why: string | null })
 	| (WireBase & { kind: "rule"; text: string; binds: "orchestrator" | "everyone"; why: string | null })
 	| (WireBase & { kind: "limit"; start: Start; limit: LimitReading });

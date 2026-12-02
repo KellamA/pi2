@@ -4,14 +4,14 @@ import PiModels
 import TranscriptKit
 
 /// Where a presentation's window reads what it shows: the engine (`presented.list`, `conversation.presented`,
-/// `presented.picture`, `presented.file`, `presented.network`), or, in a development build, a fixture of hostile texts
+/// `presented.picture`, `presented.page`, `presented.file`, `presented.network`), or, in a development build, a fixture of hostile texts
 /// (`PresentationFixture`).
 @MainActor
 struct PresentationFeed {
     var list: () async throws -> [PresentationRecord]
     var updates: () -> AsyncStream<PresentationRecord>
     var picture: (_ version: Int, _ item: Int) async throws -> PresentedBytes
-    var page: (_ item: PresentedItem) throws -> PresentedPage
+    var page: (_ version: Int, _ item: Int) async throws -> PresentedPage
     var files: (_ version: Int, _ item: Int) -> any PresentedFiles
     var setNetwork: (_ version: Int, _ allow: Bool) async throws -> Void
 
@@ -20,7 +20,7 @@ struct PresentationFeed {
             list: { try await engine.presentedList(conversation: conversation) },
             updates: { engine.presentedUpdates(conversation: conversation) },
             picture: { version, item in try await engine.presentedPicture(conversation: conversation, presentation: presentation, version: version, item: item) },
-            page: { item in try engine.presentedPage(conversation: conversation, item: item) },
+            page: { version, item in try await engine.presentedPage(conversation: conversation, presentation: presentation, version: version, item: item) },
             files: { version, item in EnginePresentedFiles(engine: engine, conversation: conversation, presentation: presentation, version: version, item: item) },
             setNetwork: { version, allow in try await engine.presentedNetwork(conversation: conversation, presentation: presentation, version: version, allow: allow) }
         )
@@ -332,13 +332,6 @@ final class PresentationWindowModel {
         guard wanted != pageKey else { return }
         dropPage()
         pageKey = wanted
-        let page: PresentedPage
-        do {
-            page = try feed.page(current)
-        } catch {
-            pageProblem = error.localizedDescription
-            return
-        }
         let source = files[key] ?? CachedPresentedFiles(feed.files(key.version, key.item))
         files[key] = source
         let before = ending
@@ -346,6 +339,15 @@ final class PresentationWindowModel {
             // The page shown before is ended first, its process gone and its place given back.
             await before?.value
             guard let self, self.pageKey == wanted else { return }
+            // Its list of files, from the engine, before a place is taken for its process.
+            let page: PresentedPage
+            do {
+                page = try await self.feed.page(key.version, key.item)
+            } catch {
+                if self.pageKey == wanted { self.pageProblem = error.localizedDescription }
+                return
+            }
+            guard self.pageKey == wanted else { return }
             // Every presented page's process has a place, the app's drawings' and windows' together; none without one.
             guard let place = PresentedProcesses.shared.take() else {
                 self.pageProblem = PresentedProcesses.shared.refusal

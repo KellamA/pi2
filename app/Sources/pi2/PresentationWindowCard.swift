@@ -7,9 +7,9 @@ import SwiftUI
 /// the version asked about, small, from `presented.picture` (a page by its snapshot once drawn), with its label; a click
 /// opens the presentation's window at that item. The card's buttons and field are the decision's own.
 ///
-/// Which presentation a decision is about is found from the conversation's records: the version whose question's `need`
-/// is this need's id (an Inbox item's for one that waits, the stored need's for `wait: false`). A decision that is no
-/// presentation's (`needs_you`'s) finds none and shows nothing here.
+/// Which presentation and version a decision is about, the engine says in the need itself (`presentation`, for one that
+/// waits and for `wait: false` alike); the version is then read from that conversation's records. A decision that is no
+/// presentation's (`needs_you`'s) has none and shows nothing here.
 struct NeedPresentationPictures<Question: View>: View {
     let engine: EngineClient
     let need: NeedItem
@@ -41,14 +41,11 @@ struct NeedPresentationPictures<Question: View>: View {
     }
 
     private func find() async {
-        guard need.kind == "decision", let records = try? await engine.presentedList(conversation: need.conversationId) else { return }
-        for record in records {
-            if let version = record.versions.last(where: { $0.question?.need == need.id }) {
-                let next = Found(ref: PresentationRef(conversation: need.conversationId, presentation: record.id), version: version)
-                if next != found { found = next }
-                return
-            }
-        }
+        guard need.kind == "decision", let about = need.presentation,
+              let records = try? await engine.presentedList(conversation: about.conversationId),
+              let version = records.first(where: { $0.id == about.presentation })?.version(about.version) else { return }
+        let next = Found(ref: PresentationRef(conversation: about.conversationId, presentation: about.presentation), version: version)
+        if next != found { found = next }
     }
 }
 

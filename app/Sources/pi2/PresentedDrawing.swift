@@ -133,7 +133,7 @@ final class PresentedDrawing {
         guard item.kind == .page else { return PresentedDrawAnswer.failed("that item is a picture, not a page") }
         let page: PresentedPage
         do {
-            page = try engine.presentedPage(conversation: request.conversation, item: item)
+            page = try await engine.presentedPage(conversation: request.conversation, presentation: request.presentation, version: request.version, item: request.item)
         } catch {
             return PresentedDrawAnswer.failed("the app could not read the page's list of files: \(error.localizedDescription)")
         }

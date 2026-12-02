@@ -84,5 +84,29 @@ func checkPresented() {
         && !PresentationRecord.isID("p1234567890") && !PresentationRecord.isID("p") && !PresentationRecord.isID("p١") && !PresentationRecord.isID("q1"), "presentation ids")
     let ref = PresentationRef(conversation: 42, presentation: "p1")
     expect(ref.conversationId == "42" && ref.conversation == 42 && ref == PresentationRef(conversationId: "42", presentation: "p1"), "a presentation's reference")
+    checkPresentedNeeds(expect)
     print("pi2-client-check: presented records read as the engine sends them (\(records.count) of 5 kept)")
+}
+
+/// A `present` question under Needs you (#1212): the decision carries the presentation and version it is about, as
+/// engine/src/needs.ts sends it, whether it waits (an Inbox item) or not (a stored need); `needs_you`'s has none.
+private func checkPresentedNeeds(_ expect: (Bool, String) -> Void) {
+    let base = #""projectId": "p-1", "rootConversationId": 7, "title": "Sign-in", "rootTitle": "Sign-in", "agentId": null, "agentName": null, "createdAt": 1"#
+    let event = """
+        {"event": "needs", "items": [
+          {"id": "inbox-7", "kind": "decision", "conversationId": 7, "blocking": true, \(base), "question": "Which one?",
+           "choices": [{"id": "c1", "label": "Use A"}], "words": true, "presentation": {"conversationId": 7, "presentation": "p2", "version": 3}},
+          {"id": "n12", "kind": "decision", "conversationId": 7, "blocking": false, \(base), "question": "Which one?",
+           "choices": [{"id": "c1", "label": "Use A"}], "words": true, "presentation": {"conversationId": 7, "presentation": "p1", "version": 1, "later": 1}},
+          {"id": "n13", "kind": "decision", "conversationId": 7, "blocking": false, \(base), "question": "Ship?",
+           "choices": [{"id": "c1", "label": "Yes"}], "words": false}
+        ]}
+        """
+    guard let items = try? JSONDecoder().decode(NeedItemsEvent.self, from: Data(event.utf8)).items, items.count == 3 else {
+        fail("presented: a needs event with present questions cannot be read")
+    }
+    func about(_ need: NeedItem) -> String? { need.presentation.map { "\($0.conversationId) \($0.presentation) \($0.version)" } }
+    expect(about(items[0]) == "7 p2 3", "a waiting present question's presentation")
+    expect(about(items[1]) == "7 p1 1", "a stored present question's presentation")
+    expect(items[2].presentation == nil, "a needs_you decision has no presentation")
 }

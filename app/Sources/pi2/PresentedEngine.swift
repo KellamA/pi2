@@ -1,11 +1,11 @@
-import CryptoKit
 import Foundation
 import PiModels
 import TranscriptKit
 
 // The engine's requests and event for what agents presented (docs/design/presenting.md, "Events and requests for the app
-// and the phone"), on the app's engine client: the records of a conversation, a picture or a page's snapshot, one file of
-// a page, the person's network switch, and `conversation.presented` as it comes, for whoever follows a conversation.
+// and the phone"), on the app's engine client: the records of a conversation, a picture or a page's snapshot, a page's
+// list of files and one file of it, the person's network switch, and `conversation.presented` as it comes, for whoever
+// follows a conversation.
 
 /// A picture or a file as the engine answers it: its type, and its bytes.
 struct PresentedBytes: Sendable {
@@ -42,13 +42,12 @@ extension EngineClient {
         presentedFollowers.follow(conversation)
     }
 
-    /// The manifest of a presented page: its entry and its files, for `PresentedPageView`. The engine has no request
-    /// for it, so it is read where the engine keeps it in the data folder (`presented/<conversation>/pages/<sha256>.json`),
-    /// never through a link, and taken only if its SHA-256 is the one the record names: exactly what the engine kept.
-    func presentedPage(conversation: Int, item: PresentedItem) throws -> PresentedPage {
-        guard item.kind == .page else { throw EngineError(message: "That item is a picture, not a page.") }
-        let data = try PresentedManifest.read(home: home, conversation: conversation, sha256: item.sha256)
-        return try PresentedManifest.page(from: data)
+    /// The list of a presented page's files, its manifest, for `PresentedPageView` before it asks `presented.file`:
+    /// `presented.page`. The engine reads the manifest it kept, checked against its SHA-256 and through no link, and
+    /// answers its entry and every file's path, size and type; the app never reads the data folder for it.
+    func presentedPage(conversation: Int, presentation: String, version: Int, item: Int) async throws -> PresentedPage {
+        let answer = try await call("presented.page", ["id": conversation, "presentation": presentation, "version": version, "item": item])
+        return try PresentedListing.page(from: JSONEncoder().encode(answer))
     }
 
     private static func bytes(_ answer: JSONValue) throws -> PresentedBytes {
@@ -100,55 +99,34 @@ struct EnginePresentedFiles: PresentedFiles {
     }
 }
 
-/// Reading a page's manifest where the engine keeps it.
-enum PresentedManifest {
-    /// Larger than any manifest of 500 files whose paths are at most 1,024 bytes.
-    static let largest = 4 * 1024 * 1024
+/// What `presented.page` answers, `{ entry, files: [{ path, bytes, type }] }`, as `PresentedPageView` takes it.
+enum PresentedListing {
+    private struct Listing: Decodable {
+        struct File: Decodable {
+            let path: String
+            let bytes: Int
+            let type: String
+        }
 
-    static func read(home: URL, conversation: Int, sha256: String) throws -> Data {
-        let hex = Set("0123456789abcdef".utf8)
-        guard conversation >= 0, sha256.utf8.count == 64, sha256.utf8.allSatisfy({ hex.contains($0) }) else {
-            throw EngineError(message: "This conversation has no such presentation.")
+        /// A file whose path, size or type cannot be read is left out, not the whole page.
+        struct Kept: Decodable {
+            let file: File?
+            init(from decoder: any Decoder) throws { file = try? File(from: decoder) }
         }
-        // Each folder from `presented` down must be a folder, not a link, as the engine requires of what it reads.
-        var url = home.appendingPathComponent("presented", isDirectory: true)
-        for step in [String(conversation), "pages"] {
-            try folder(url)
-            url = url.appendingPathComponent(step, isDirectory: true)
-        }
-        try folder(url)
-        let file = url.appendingPathComponent("\(sha256).json")
-        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw EngineError(message: "The page's list of files is not there.") }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size <= largest,
-              let data = try handle.read(upToCount: largest + 1), data.count <= largest else {
-            throw EngineError(message: "The page's list of files cannot be read.")
-        }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard digest == sha256 else { throw EngineError(message: "The page's list of files has changed on disk since it was kept, so it is not drawn.") }
-        return data
+
+        let entry: String
+        let files: [Kept]
     }
 
-    /// The manifest's entry and files. A file whose path or size cannot be read is left out, and so is a 404.
+    /// The page's entry and files, by path. A page whose entry is not among its files cannot be drawn.
     static func page(from data: Data) throws -> PresentedPage {
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], let entry = object["entry"] as? String,
-              let files = object["files"] as? [String: Any], files[entry] != nil else {
+        guard let listing = try? JSONDecoder().decode(Listing.self, from: data) else {
             throw EngineError(message: "The page's list of files cannot be read.")
         }
-        let listed = files.compactMap { path, value -> PresentedFile? in
-            guard let file = value as? [String: Any], let size = (file["bytes"] as? NSNumber)?.intValue, size >= 0,
-                  let type = file["type"] as? String else { return nil }
-            return PresentedFile(path: path, size: size, mimeType: type)
-        }
-        return PresentedPage(entry: entry, files: listed.sorted { $0.path < $1.path })
-    }
-
-    private static func folder(_ url: URL) throws {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
-            throw EngineError(message: "The presented files of this conversation are not there.")
-        }
+        let files = listing.files.compactMap(\.file).filter { $0.bytes >= 0 }
+            .map { PresentedFile(path: $0.path, size: $0.bytes, mimeType: $0.type) }
+            .sorted { $0.path < $1.path }
+        guard files.contains(where: { $0.path == listing.entry }) else { throw EngineError(message: "The page's list of files cannot be read.") }
+        return PresentedPage(entry: listing.entry, files: files)
     }
 }
