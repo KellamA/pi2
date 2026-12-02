@@ -83,7 +83,11 @@ export type Why =
 	| "push-later" // Apple asked the relay to slow down, or could not be reached: nothing is sent there for a while
 	| "clock"; // a Live Activity push whose `at` is more than a day behind the relay's clock or five minutes ahead (apns.ts)
 
-/** A build, as the end's `CFBundleVersion` or the Mac's build number: up to three numbers with dots between. */
+/**
+ * A build, as the end's `CFBundleVersion` or the Mac's build number: up to three numbers with dots between, each of at
+ * most nine digits and with no leading zero. scripts/test-iphone-release reads `readBuild`'s rule, and holds the phone's
+ * build numbers the upload makes to it (#1183).
+ */
 export type Build = number[];
 
 export function readBuild(text: unknown): Build | null {

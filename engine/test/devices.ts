@@ -1800,6 +1800,73 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	step("a claim with no attestation pairs only in a test copy's development engine started with --remote: not with PI2_TEST_COPY empty, dev, or without the copy's folders; with no App Attest key kept or told");
 }
 
+// ---- What a TestFlight build sends, as a release engine checks it (#1183)
+
+{
+	// The claim a TestFlight build on iOS 27 makes: App Attest's production environment, Apple's launch category 2, and a
+	// bundle version that is the build the upload makes (YYYYMMDD.HHMM, the minute as a number), the build the claim
+	// names. A release engine is one with a BUILD file beside its src (testswitches.ts), and reads no test switch, so App
+	// Attest's stand-in cannot answer it; what the release flag decides of a claim (the categories and environments it
+	// takes) is wireDevices' `release`, which main.ts sets from that same file and which is set here, in this development
+	// checkout, with the stand-in standing for Apple's verifier. The verifier's own reading of the category and the
+	// bundle version is engine/test/appattest.ts's, with Apple's sample.
+	process.env.PI2_APP_ATTEST_STAND_IN = "1";
+	process.env.PI2_APP_ATTEST_TEAM = "ABCDE12345";
+	const build = "20261202.1305";
+	const testFlight = { environment: "production", validationCategory: 2, bundleVersion: build };
+	const pairOnce = async (release: boolean, attest: Record<string, unknown>, phone = new Phone("Alex's iPhone", build)) => {
+		const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "testflight-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+		const pairing = b64url(randomBytes(16));
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Devices);
+			Object.assign(doc, { pairing, relay: "wss://relay.example/v1", macKeys: { identity: spki(p256().publicKey), channel: b64url(randomBytes(32)), record: spki(p256().publicKey), relay: spki(p256().publicKey), secureEnclave: false } });
+			doc.remote = { ...doc.remote, preview: true, on: true };
+		}, context);
+		await wireDevices({ harness, context, log: () => {}, release, names: { conversation: () => undefined, project: () => undefined } });
+		const told: any[] = [];
+		Object.assign(remoteHooks, { toHelper: (event: unknown) => told.push(event), ready: async () => ({ addresses: [] }), addresses: () => [], changed: () => {} });
+		const client = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+		try {
+			const { payload } = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+			const secret = Buffer.from(new URL(payload).searchParams.get("s")!, "base64url");
+			const binding = randomBytes(32);
+			const challenge = randomBytes(32);
+			const digits = String(createHmac("sha256", secret).update(Buffer.concat([Buffer.from("pi2-digits"), Buffer.from([0]), binding])).digest().readUInt32BE(0) % 1_000_000).padStart(6, "0");
+			await pairClaim({ claim: phone.claim(pairing, binding, challenge, attest), binding: b64url(binding), challenge: b64url(challenge), path: "relay" });
+			const { device } = (await deviceRequests["devices.pairConfirm"]!({ digits }, client)) as { device: string };
+			// And its first attach, naming the same build, on a channel of its own.
+			phone.id = device;
+			const attachBinding = randomBytes(32);
+			const attached = await checkAttach({ attach: phone.attach({ pairing, challenge: attachChallenge().challenge, binding: attachBinding }), binding: b64url(attachBinding), path: "relay" });
+			return { paired: told.find((event) => event.kind === "paired"), attached, stored: devicesState().devices.find((one) => one.id === device) };
+		} finally {
+			await harness.close(context);
+		}
+	};
+	for (const release of [true, false]) {
+		const engine = release ? "a release engine" : "a development engine";
+		const { paired, attached, stored } = await pairOnce(release, testFlight);
+		assert.ok(paired, `${engine} pairs a TestFlight build`);
+		assert.equal(attached.device.id, stored?.id, "and attaches it");
+		assert.equal(stored?.build, build, "with the build it named");
+		assert.ok((await pairOnce(release, { ...testFlight, validationCategory: 4 })).paired, `${engine} pairs an App Store build`);
+		for (const [what, category] of [["an operating system executable", 1], ["enterprise or ad hoc", 5], ["Developer ID", 6], ["another kind", 10], ["none", null]] as const) {
+			await assert.rejects(pairOnce(release, { ...testFlight, validationCategory: category }), release ? /App Attest: the app was not launched as a TestFlight or App Store build/ : /App Attest: the app was not launched as a TestFlight, App Store or development build/, `${engine} refuses the category of ${what}`);
+		}
+		// The build the upload made until #1183, twelve digits: not a build the engine reads, whether the phone names it or
+		// (as it did, falling back) names 1 while App Attest says the real one.
+		await assert.rejects(pairOnce(release, { ...testFlight, bundleVersion: "202612011814" }, new Phone("Alex's iPhone", "202612011814")), /The claim's name, model, system or build is not one/, `${engine} refuses a twelve-digit build`);
+		await assert.rejects(pairOnce(release, { ...testFlight, bundleVersion: "202612011814" }, new Phone("Alex's iPhone", "1")), /the app's build is not the one the claim names/, `${engine} refuses an attested build that is not the claim's`);
+	}
+	// A build signed for development: only a development engine takes it, and only a development engine App Attest's
+	// development environment.
+	const development = { environment: "development", validationCategory: 3, bundleVersion: build };
+	await assert.rejects(pairOnce(true, { ...testFlight, validationCategory: 3 }), /not launched as a TestFlight or App Store build of pi² for iPhone \(Apple's launch category: 3\)/, "a release engine refuses a development build");
+	await assert.rejects(pairOnce(true, development), /App Attest: The attestation comes from an App Attest environment that is not taken/, "and App Attest's development environment");
+	assert.ok((await pairOnce(false, development)).paired, "a development engine takes both");
+	step("a TestFlight build on iOS 27 (production, category 2, build 20261202.1305) pairs and attaches with a release engine and a development one, and so does an App Store build (4); category 1, 5, 6, 10 and none are refused by both, a development build (3) by a release engine, and a twelve-digit build by both");
+}
+
 // ---- The same claim in a release-laid-out engine: refused, with both switches set and the copy's folders there (10)
 
 {
@@ -2872,8 +2939,9 @@ try {
 		["one for another app", { appId: "ZZZZZ99999.dev.pi2.ios" }, () => {}, /made for another app/],
 		["one not of the stand-in's", {}, (line) => (line.attestation = b64url(randomBytes(64))), /App Attest/],
 		["no attestation", {}, (line) => ((line.attestation = null), (line.keyId = null)), /no App Attest attestation/],
-		["a launch validation category of 2", { validationCategory: 2 }, () => {}, /not launched as/],
-		["none", { validationCategory: null }, () => {}, /not launched as/],
+		["a launch validation category of 1, an operating system executable", { validationCategory: 1 }, () => {}, /not launched as a TestFlight, App Store or development build of pi² for iPhone \(Apple's launch category: 1\)/],
+		["a launch validation category of 6, Developer ID", { validationCategory: 6 }, () => {}, /not launched as/],
+		["none", { validationCategory: null }, () => {}, /Apple's launch category: none, which a system before iOS 27 gives/],
 		["a bundle version that is not its build", { bundleVersion: "6" }, () => {}, /build is not the one the claim names/],
 		["an App Attest key tied to a pairing already", { keyId: phone.keyId }, (line) => (line.keyId = phone.keyId), /tied to another pairing/],
 		["a signature by another key", {}, (line) => (line.signature = signText(line.signed, p256().privateKey)), /not signed by the device key/],

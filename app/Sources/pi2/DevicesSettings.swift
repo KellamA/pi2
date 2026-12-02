@@ -531,7 +531,7 @@ struct DevicesSettings: View {
             if store.preview {
                 reach
                 paired
-                if state?.pairing != nil && store.active.isEmpty { forget }
+                if state?.pairing != nil && store.active.isEmpty && Self.forgetRequest != nil { forget }
                 if store.devices.contains(where: \.revoked) { revoked }
             }
         }
@@ -861,7 +861,8 @@ struct DevicesSettings: View {
     }
 
     /// 3.6: with every device revoked, the pairing at the relay can be deleted. The engine has no request for it yet
-    /// (#679's report); the button lights up when `forgetRequest` names one.
+    /// (#679's report), so the section shows only once `forgetRequest` names one: until then it would be a button that
+    /// does nothing, in a release build too since #1158 (#1168).
     private var forget: some View {
         Section {
             HStack {

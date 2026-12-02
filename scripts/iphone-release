@@ -39,9 +39,12 @@
 # --dry-run checks everything that can be checked without signing or uploading, says what it would run, and stops
 # there: nothing is archived, signed or uploaded. Run it first, every time.
 #
-# --version defaults to the project's MARKETING_VERSION; --build defaults to the UTC minute, `YYYYMMDDHHMM`, since
-# TestFlight refuses a build number it already has for that version. --root is for scripts/test-iphone-release, which
-# runs a copy of this script in a stand-in checkout; a person does not need it.
+# --version defaults to the project's MARKETING_VERSION; --build defaults to the UTC minute as two numbers,
+# `YYYYMMDD.HHMM` with the second written as a number (20261202.1305, and 20261202.5 at 00:05), since TestFlight refuses
+# a build number it already has for that version. A build number must be one the relay, RemoteKit and the engine all
+# read (#1183): one to three numbers of at most nine digits, no leading zero. The build is what App Attest attests and
+# what the phone names to them, so one they cannot read refuses every pairing; a twelve-digit build did. --root is for
+# scripts/test-iphone-release, which runs a copy of this script in a stand-in checkout; a person does not need it.
 
 set -uo pipefail
 export LC_ALL=C
@@ -76,7 +79,8 @@ environment and never prints them:
 
   --dry-run        Check everything, say what it would run, and stop before signing or uploading.
   --version <v>    The version to build (default: the project's MARKETING_VERSION), such as 0.1.
-  --build <n>      The build number (default: the UTC minute, YYYYMMDDHHMM).
+  --build <n>      The build number (default: the UTC minute, YYYYMMDD.HHMM, the minute without leading zeros):
+                   one to three numbers of at most nine digits each, with no leading zero.
   --allow-dirty    Build from a checkout with uncommitted changes, which TestFlight could not trace.
   --root <folder>  The checkout to build (default: this script's).
 EOF
@@ -264,9 +268,30 @@ if [[ -z $version ]]; then
 fi
 [[ $version =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || die "--version is not a version: up to three numbers, such as 0.1 or 1.2.3."
 if [[ -z $build ]]; then
-	build=$(date -u +%Y%m%d%H%M)
+	# The day and the minute in it, in two numbers that each fit nine digits, rising with the time: 10# reads the minute
+	# as a number, so 0005 is 5, not octal and with no leading zero.
+	minute=$(date -u +%Y%m%d%H%M)
+	build="${minute:0:8}.$((10#${minute:8:4}))"
 fi
-[[ $build =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || die "--build is not a build number: up to three numbers, such as 42 or 202611280830."
+# The relay's readBuild (relay/src/protocol.ts), RemoteKit's RelayBuild and the engine's buildText (engine/src/devices.ts)
+# read a build number; this takes only what all three take, the relay's rule, which is the narrowest, and App Store
+# Connect's (one to three numbers). scripts/test-iphone-release holds it to theirs.
+BUILD_NUMBER='^(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){0,2}$'
+if ! [[ $build =~ $BUILD_NUMBER ]]; then
+	if ! [[ $build =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+		why="it is not numbers with dots between"
+	elif [[ $build =~ ^[^.]+(\.[^.]+){3,}$ ]]; then
+		why="it has more than three numbers"
+	elif [[ $build =~ (^|\.)[0-9]{10,}($|\.) ]]; then
+		why="a number in it has more than nine digits, which the relay, RemoteKit and the engine cannot read"
+	else
+		why="a number in it begins with 0, which the relay and RemoteKit do not read"
+	fi
+	die "--build $build is not a build number pi² can pair with: $why. Use one to three numbers of at most nine digits, with no leading zero, such as 42 or 20261202.1305."
+fi
+# And at least 1, the lowest the relay (MIN_BUILD_DEVICE) and the engine (MINIMUM_PHONE_BUILD) take today.
+[[ $build != 0 && $build != 0.* ]] ||
+	die "--build $build is below 1, the lowest build the relay and the engine take from a phone."
 
 archive="$release/pi2-$version-$build.xcarchive"
 exports="$release/pi2-$version-$build-export"

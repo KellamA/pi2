@@ -15,7 +15,7 @@ import { Worker } from "node:worker_threads";
 /** Why a program failed, as `execFile` says it: its exit code (or a system error's, such as ENOENT), or the signal that killed it. */
 export type RanError = Error & { code: number | string | null; killed: boolean; signal: string | null };
 export type Ran = { error: RanError | null; stdout: string; stderr: string };
-export type Options = { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; maxBuffer?: number; input?: string };
+export type Options = { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; killSignal?: NodeJS.Signals; maxBuffer?: number; input?: string };
 
 // The worker: runs each program with execFile and posts back how it ended. Plain JavaScript, so it needs nothing loaded.
 const WORKER = `
@@ -74,8 +74,8 @@ function start(): Worker {
 
 /**
  * Runs `file` with `args` to its end, off the engine's thread, as `execFile` would: `error` is set when it could not be
- * started, exited with a code other than 0 (`code`), was killed at `timeout` (`killed`), or printed more than
- * `maxBuffer`. `input` is written to its standard input, which is closed after it.
+ * started, exited with a code other than 0 (`code`), was killed at `timeout` (`killed`, with `killSignal`, SIGTERM unless
+ * given), or printed more than `maxBuffer`. `input` is written to its standard input, which is closed after it.
  */
 /** `runOffThread` with `execFile`'s callback, for code written for that. */
 export function execFileOffThread(file: string, args: readonly string[], options: Options, callback: (error: RanError | null, stdout: string, stderr: string) => void): void {

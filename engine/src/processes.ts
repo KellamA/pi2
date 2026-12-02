@@ -11,10 +11,12 @@
 import { type ChildProcess, execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
-import { type BigIntStats, closeSync, constants, mkdirSync, openSync, rmSync } from "node:fs";
+import { appendFileSync, type BigIntStats, closeSync, constants, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, readdir, unlink } from "node:fs/promises";
+import { setTimeout as pause } from "node:timers/promises";
 import { execFileOffThread } from "./offthread.ts";
 import { join } from "node:path";
+import { testSwitch } from "./testswitches.ts";
 
 /**
  * A command's process group: its id, which is the pid of the process that leads it, and when that process started, as
@@ -202,7 +204,7 @@ async function holdersOf(marker: string, pids: number[] | "all", timeout = PROOF
 	if (file === undefined || !file.isFile() || (file.mode & 0o7777n) !== 0n || file.uid !== BigInt(process.getuid?.() ?? -1)) return found;
 	const listed = await new Promise<string | undefined>((resolve) => {
 		const which = pids === "all" ? ["--", path] : ["-p", pids.join(",")];
-		execFileOffThread("/usr/sbin/lsof", ["-w", "-n", "-P", "-F", "pDi", ...which], { timeout, maxBuffer: 16 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
+		execFileOffThread("/usr/sbin/lsof", ["-w", "-n", "-P", "-F", "pDi", ...which], { timeout, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
 			// lsof exits 1 when one of the processes asked about is not there, or when nothing has the file open: what it
 			// listed still stands.
 			resolve(error && (error as { code?: unknown }).code !== 1 ? undefined : String(stdout));
@@ -294,7 +296,7 @@ function commandLines(pids: number[], environment: boolean, timeout = PROOF_TIME
 function listCommands(which: string[], environment: boolean, timeout = PROOF_TIMEOUT_MS): Promise<Map<number, Listed & { command: string }>> {
 	return new Promise((resolve, reject) => {
 		const args = [...(environment ? ["-E"] : []), "-ww", ...which, "-o", "pid=,pgid=,stat=,lstart=,command="];
-		execFileOffThread("/bin/ps", args, { timeout, maxBuffer: 32 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
+		execFileOffThread("/bin/ps", args, { timeout, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024, env: psEnv() }, (error, stdout) => {
 			const found = new Map<number, Listed & { command: string }>();
 			for (const line of String(stdout).split("\n")) {
 				// The start time is five words ("Mon Nov 16 20:57:27 2026"); the command is everything after it.
@@ -319,12 +321,15 @@ function listCommands(which: string[], environment: boolean, timeout = PROOF_TIM
  * process is listed without it too and only what `-E` added counts: naming the marker in an argument is not carrying it.
  * A value with a space in it could spell the marker as a word of its own, but only by knowing the run's random value.
  * The files are read first, so that the listing that tells whether each is still the same process comes after.
+ *
+ * `step` runs each of the two steps, the files and then the command lines, with the time it is given: each its own
+ * `PROOF_TIMEOUT_MS` unless the caller shares one limit between them (`stopOutside`).
  */
-async function carrying(members: [number, Listed][], marker: string, timeout = PROOF_TIMEOUT_MS): Promise<[number, Listed][]> {
+async function carrying(members: [number, Listed][], marker: string, step: ProofStep = (_, query) => query(PROOF_TIMEOUT_MS)): Promise<[number, Listed][]> {
 	const pids = members.map(([pid]) => pid).filter(signallable);
 	if (pids.length === 0) return [];
-	const holders = await holding(pids, marker, timeout).catch(() => new Set<number>());
-	const [bare, full] = await Promise.all([commandLines(pids, false, timeout), commandLines(pids, true, timeout)]);
+	const holders = await step("file", (timeout) => holding(pids, marker, timeout)).catch(() => new Set<number>());
+	const [bare, full] = await step("lines", (timeout) => Promise.all([commandLines(pids, false, timeout), commandLines(pids, true, timeout)]));
 	return members.filter(([pid, was]) => {
 		const [a, b] = [bare.get(pid), full.get(pid)];
 		if (!signallable(pid) || a === undefined || b === undefined || [a, b].some((each) => each.group !== was.group || each.start !== was.start)) return false;
@@ -361,6 +366,38 @@ export function killLater(members: [number, Listed][], graceMs: number, group?: 
 /** What a stop's look outside a command's group did: the processes it signalled, or that it ran out of time first. */
 export type Outside = { stopped: [number, Listed][]; unfinished: boolean };
 
+/** How `carrying` runs a step of its proof, by name: `query` with the time it is given, in ms. */
+type ProofStep = <T>(name: "file" | "lines", query: (timeout: number) => Promise<T>) => Promise<T>;
+
+/**
+ * A step of a stop's proof, given `timeout` ms. A test holds it as a query held up on a busy Mac would be
+ * (`PI2_STOP_PROOF_GATE`, testswitches.ts): while the file it names exists, for no longer than the step was given, having
+ * added the step's name and that time to `<file>.started` as a line; a step held all of that fails, as a query cut off at
+ * its limit does, and one let go sooner runs with what is left. Only in a development engine.
+ */
+async function proofStep<T>(name: string, timeout: number, query: (timeout: number) => Promise<T>): Promise<T> {
+	const gate = testSwitch("PI2_STOP_PROOF_GATE");
+	if (gate === undefined || !existsSync(gate)) return await query(timeout);
+	appendFileSync(`${gate}.started`, `${name} ${timeout}\n`);
+	const until = Date.now() + timeout;
+	while (existsSync(gate)) {
+		if (Date.now() >= until) throw new Error(`the ${name} step was held at PI2_STOP_PROOF_GATE for all of its ${timeout} ms`);
+		await pause(Math.min(50, until - Date.now()));
+	}
+	return await query(Math.max(1, until - Date.now()));
+}
+
+/**
+ * A test holds a stop's look once its proof is in, before its last check of the time (`PI2_STOP_LOOK_GATE`,
+ * testswitches.ts): while the file it names exists, having written `<file>.started`. Only in a development engine.
+ */
+async function lookGate(): Promise<void> {
+	const gate = testSwitch("PI2_STOP_LOOK_GATE");
+	if (gate === undefined || !existsSync(gate)) return;
+	writeFileSync(`${gate}.started`, "");
+	while (existsSync(gate)) await pause(50);
+}
+
 /**
  * Stop what a running command started that is outside its process `group`, where a signal to the group does not reach:
  * a program that moved into a session of its own (`setsid`, `daemon()`, Node's `detached: true`, Python's
@@ -378,8 +415,11 @@ export type Outside = { stopped: [number, Listed][]; unfinished: boolean };
  * command's own group, which the caller signals as a whole.
  *
  * The whole look has `limitMs`, far less than the two minutes `stopLeftOver` waits for its proof: a stop's answer and
- * what is said of its end wait for it. Every query is cut off at that time, and a look that has run out of it signals
- * nothing (`unfinished`): the stop is then of the group alone, as it was before there was this look.
+ * what is said of its end wait for it. It is one deadline for every query, each given what is left of it when it starts,
+ * the two steps of the proof included, and ended with SIGKILL when that runs out, which `ps` and `lsof` cannot put off
+ * as they could SIGTERM. So the answer comes in about `limitMs`: a query the kernel holds past SIGKILL, the 1 ms floor
+ * of `left()` and the time a loaded Mac takes to start a program can stretch it, never the signals. A look that has run
+ * out of time signals nothing (`unfinished`): the stop is then of the group alone, as it was before there was this look.
  *
  * On macOS only: elsewhere `ps -E` and `lsof` are not what this reads, and a stop reaches the group alone, as before.
  */
@@ -403,13 +443,16 @@ export async function stopOutside(marker: string | undefined, group: number | un
 			.filter(([pid, each]) => signallable(pid) && each.group !== group && each.group !== ownGroup && (held.has(pid) || each.command.includes(named)))
 			.map(([pid, each]): [number, Listed] => [pid, { group: each.group, start: each.start }]);
 		if (candidates.length === 0) return none;
-		proved = await carrying(candidates, marker, left());
+		// What is left of the limit is read as each step starts, not once for both.
+		proved = await carrying(candidates, marker, (name, query) => proofStep(name, left(), query));
 	} catch (error) {
 		// A query cut off at the limit fails: that is running out of time, not an answer.
 		if (late()) return unfinished;
 		throw error;
 	}
-	// Nothing is signalled once the time is up, whatever the look found.
+	await lookGate();
+	// Nothing is signalled once the time is up, whatever the look found: each query met its own limit, but together they
+	// may not have. Nothing is awaited from here to the signals.
 	if (late()) return unfinished;
 	for (const [pid] of proved) {
 		try {

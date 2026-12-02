@@ -197,24 +197,28 @@ enum PairingFailure: Equatable, Sendable {
         case .unreachable:
             "pi² couldn't reach your Mac, through pi²'s relay or on this network. Check that your Mac is awake and still shows the code, then scan it again."
         case let .relayRefused(word):
+            // The relay's own word at the end of each, so that a refusal names itself (#1183): the first TestFlight build
+            // was refused for `bundle-version`, which these words alone did not tell from a refused attestation.
             switch word {
             case "token", "window-closed", "window-ended", "unknown-pairing":
-                "The code was used already, has closed, or isn't this Mac's. On your Mac, start pairing again for a new code."
+                "The code was used already, has closed, or isn't this Mac's. On your Mac, start pairing again for a new code (the relay says “\(word)”)."
             case "attestation", "category", "bundle-version", "attest-key-taken":
-                "pi²'s relay couldn't confirm this is a genuine pi² for iPhone. Install it from TestFlight, then scan again."
+                "pi²'s relay couldn't confirm this is a genuine pi² for iPhone. Install it from TestFlight, then scan again (the relay says “\(word)”)."
             case "update-required":
-                "This version of pi² for iPhone is too old for pi²'s relay. Update it from TestFlight, then scan again."
+                "This version of pi² for iPhone is too old for pi²'s relay. Update it from TestFlight, then scan again (the relay says “\(word)”)."
             case "busy", "limits", "too-many", "unavailable", "timeout":
-                "pi²'s relay is busy just now. Wait a minute, then scan the code again."
+                "pi²'s relay is busy just now. Wait a minute, then scan the code again (the relay says “\(word)”)."
             default:
-                "pi²'s relay refused to pair (it says “\(word)”). On your Mac, start pairing again."
+                "pi²'s relay refused to pair. On your Mac, start pairing again (the relay says “\(word)”)."
             }
         case .noAppAttest:
             "This build can't prove itself to pi²'s relay: it has no App Attest (the simulator has none). Pair with your iPhone on the same network as your Mac."
         case .macNotProved:
             "What answered couldn't prove it is the Mac that showed this code. Nothing was paired, and nothing was sent to it. Start again on your Mac."
         case .macDidNotPair:
-            "The digits typed may not have matched, the code may have closed, or another device tried to use it. Start again on your Mac, and don't show the code on a shared or recorded screen."
+            // The Mac says why it refused a claim on its own screen, not to the phone (remotekit.md, "The pairRefused
+            // line": only `unsaved` and `cancelled` are told), so these words send the person there.
+            "The digits typed may not have matched, the code may have closed, another device tried to use it, or your Mac refused this iPhone; your Mac says which. Start again there, and don't show the code on a shared or recorded screen."
         case .macCouldNotSave:
             "The Mac could not save the pairing. Start again."
         case .cancelledOnMac:

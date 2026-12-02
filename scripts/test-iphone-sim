@@ -34,7 +34,8 @@ reset_devices() {
 
 # xcrun simctl: list, create (a new id each time, from a counter), bootstatus -b, shutdown, delete, install, uninstall,
 # launch (which writes down the SIMCTL_CHILD_ variables it would pass on), spawn, ui and io. $T/fail-create makes create
-# fail, and $T/boot-hangs makes bootstatus never end. `spawn launchctl list` names SpringBoard with the pid each line of
+# fail, $T/boot-fails makes bootstatus fail at once, and $T/boot-hangs makes it never end; with $T/ignores-term, what
+# never ends ignores TERM, and ends by itself after 30 seconds instead of 600. `spawn launchctl list` names SpringBoard with the pid each line of
 # $T/springboard gives in turn, the last one for good (100 with no file): a crash is a pid that changes; and takes the
 # seconds $T/spawn-seconds says on the clock, none without it; $T/spawn-hangs makes it never end.
 #
@@ -54,6 +55,11 @@ set_state() {
 	jq --arg u "$1" --arg s "$2" '.devices[] |= map(if .udid == $u then .state = $s else . end)' "$DEVICES" >"$DEVICES.new" &&
 		mv "$DEVICES.new" "$DEVICES"
 }
+hang() {
+	echo $$ >"$(dirname "$LOG")/$1"
+	[[ ! -f $(dirname "$LOG")/ignores-term ]] || { trap '' TERM; exec /bin/sleep 30; }
+	exec /bin/sleep 600
+}
 case $1 in
 list) cat "$DEVICES" ;;
 create)
@@ -66,9 +72,9 @@ create)
 	echo "$udid"
 	;;
 bootstatus)
-	[[ ! -f $(dirname "$LOG")/boot-hangs ]] ||
-		{ echo $$ >"$(dirname "$LOG")/boot-pid"; touch "$(dirname "$LOG")/boot-started"; exec /bin/sleep 600; }
+	[[ ! -f $(dirname "$LOG")/boot-hangs ]] || { touch "$(dirname "$LOG")/boot-started"; hang boot-pid; }
 	touch "$(dirname "$LOG")/boot-started"
+	[[ ! -f $(dirname "$LOG")/boot-fails ]] || { echo "Unable to boot device in current state: Creating" >&2; exit 149; }
 	set_state "$2" Booted
 	;;
 shutdown) set_state "$2" Shutdown ;;
@@ -80,7 +86,7 @@ install | uninstall | ui) ;;
 # notifyutil -g answers with the state set last, as the simulator's own does.
 spawn)
 	if [[ $3 == launchctl ]]; then
-		[[ ! -f $(dirname "$LOG")/spawn-hangs ]] || { echo $$ >"$(dirname "$LOG")/spawn-pid"; exec /bin/sleep 600; }
+		[[ ! -f $(dirname "$LOG")/spawn-hangs ]] || hang spawn-pid
 		slow=$(dirname "$LOG")/spawn-seconds
 		clock=$(dirname "$LOG")/clock
 		[[ ! -f $slow ]] || { echo $(($(cat "$clock") + $(cat "$slow"))) >"$clock.new" && mv "$clock.new" "$clock"; }
@@ -318,6 +324,15 @@ expect_no_log "launchctl"
 [[ -f $T/boot-pid ]] || fail "no boot was started"
 ! kill -0 "$(cat "$T/boot-pid" 2>/dev/null)" 2>/dev/null || fail "the boot was left running after the build failed"
 rm -f "$T/boot-hangs" "$T/boot-pid" "$T/build-waits-for-boot" "$T/boot-started" "$T/build-status"
+# A boot that fails while the build passes (#1151's read): waited for once the build is done, and the run stops there.
+touch "$T/boot-fails" "$T/build-waits-for-boot"
+run "test when the boot fails" test pi2-1
+expect_status 1
+expect_err "could not boot $U1"
+expect_log "build-for-testing while booting"
+expect_no_log "test-without-building"
+expect_no_log "launchctl"
+rm -f "$T/boot-fails" "$T/build-waits-for-boot" "$T/boot-started"
 run "test once the build passes" test pi2-1
 expect_status 0
 expect_log "nice -n 15 xcodebuild test-without-building"
@@ -362,7 +377,15 @@ expect_no_log "test-without-building"
 expect_no_log "launchctl"
 [[ $(grep -c '^sleep 0.2$' "$LOG") == 30 ]] || fail "waited $(grep -c '^sleep 0.2$' "$LOG") turns of ten seconds for the boot, not 30"
 ! kill -0 "$(cat "$T/boot-pid")" 2>/dev/null || fail "the boot was left running"
-rm -f "$T/boot-hangs" "$T/boot-pid" "$T/sleep-seconds"
+# And one that ignores TERM: killed five seconds on the clock later, not waited on for its 30 seconds (#1165's read).
+touch "$T/ignores-term"
+began=$SECONDS
+run "test when the boot never ends and ignores TERM" test pi2-1
+expect_status 1
+expect_err "did not finish booting within 300s"
+((SECONDS - began < 20)) || fail "waited $((SECONDS - began))s for a boot that ignores TERM"
+! kill -0 "$(cat "$T/boot-pid")" 2>/dev/null || fail "the boot that ignores TERM was left running"
+rm -f "$T/boot-hangs" "$T/boot-pid" "$T/sleep-seconds" "$T/ignores-term"
 run "test a release build" test pi2-1 --release
 expect_refused "test runs the Debug build's tests"
 # A look at SpringBoard that never answers: stopped at the settle's two minutes on the clock, by its pid, and the run
@@ -375,8 +398,18 @@ expect_err "SpringBoard did not last 20s"
 [[ $(grep -c 'launchctl list' "$LOG") == 1 ]] || fail "SpringBoard was asked $(grep -c 'launchctl list' "$LOG") times, not once"
 expect_log "nice -n 15 xcodebuild test"
 ! kill -0 "$(cat "$T/spawn-pid")" 2>/dev/null || fail "the look was left running"
-rm -f "$T/spawn-hangs" "$T/spawn-pid" "$T/sleep-seconds"
 run "shut it down after the look that never answered" shutdown pi2-1
+expect_status 0
+# And one that ignores TERM: killed five seconds on the clock later, not waited on for its 30 seconds (#1165's read).
+touch "$T/ignores-term"
+began=$SECONDS
+run "test when a look at SpringBoard never answers and ignores TERM" test pi2-1
+expect_status 0
+expect_err "SpringBoard did not last 20s"
+((SECONDS - began < 20)) || fail "waited $((SECONDS - began))s for a look that ignores TERM"
+! kill -0 "$(cat "$T/spawn-pid")" 2>/dev/null || fail "the look that ignores TERM was left running"
+rm -f "$T/spawn-hangs" "$T/spawn-pid" "$T/sleep-seconds" "$T/ignores-term"
+run "shut it down after the look that ignored TERM" shutdown pi2-1
 expect_status 0
 run "build with other derived data" build pi2-1 --derived-data "$T/elsewhere"
 expect_status 0

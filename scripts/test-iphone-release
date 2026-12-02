@@ -29,7 +29,7 @@
 #   scripts/test-iphone-release --real-xcode the settings come from this Mac's own xcodebuild instead, so that the
 #                                            stand-in's reading is checked against Xcode's; nothing is built or signed
 #
-# Needs bash, plutil, jq and git; it runs on macOS, where Xcode and plutil are. It builds nothing and touches no
+# Needs bash, plutil, jq, git and node (#1183: the build number is held to the relay's and the engine's rules); it runs on macOS, where Xcode and plutil are. It builds nothing and touches no
 # simulator. With --real-xcode, Xcode reads the stand-in's project and resolves its package (this checkout's app/,
 # linked, read only) into its own DerivedData, as any build of the project does.
 
@@ -41,6 +41,7 @@ checkout="$(cd -P -- "$here/.." && pwd -P)"
 script="$here/iphone-release"
 [[ -f $script ]] || { echo "test-iphone-release: $script is not there" >&2; exit 1; }
 command -v jq >/dev/null || { echo "test-iphone-release: needs jq" >&2; exit 1; }
+command -v node >/dev/null || { echo "test-iphone-release: needs node, to read the relay's and the engine's build numbers" >&2; exit 1; }
 REAL_XCODEBUILD=
 case ${1:-} in
 	"") ;;
@@ -68,6 +69,9 @@ cp "$checkout/iphone/Widgets/Widgets.entitlements" "$T/real/Widgets/Widgets.enti
 cp "$checkout/iphone/ShareExtension/ShareExtension.entitlements" "$T/real/ShareExtension/ShareExtension.entitlements"
 
 SECRET='FAKE-P8-SECRET-BODY-0123456789abcdef'
+# The project's version, which a run without --version builds.
+V=$(sed -n 's/^[[:space:]]*MARKETING_VERSION = \(.*\);$/\1/p' "$checkout/iphone/pi2.xcodeproj/project.pbxproj" | head -n 1)
+[[ -n $V ]] || { echo "test-iphone-release: the project has no MARKETING_VERSION" >&2; exit 1; }
 
 # A checkout as the script finds one: this checkout's iPhone files, and no .git unless a case asks for one.
 reset_repo() {
@@ -753,8 +757,8 @@ run "the settings read" --dry-run --build 42
 expect_status 0
 expect_out "the Release configuration signs each of the four targets for its own App ID"
 expect_settings_calls 2
-expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -scheme pi2 -destination generic/platform=iOS archive -configuration Release MARKETING_VERSION=0.1 CURRENT_PROJECT_VERSION=42 DEVELOPMENT_TEAM=ABCDE12345 -showBuildSettings -json"
-expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -alltargets -sdk iphoneos -configuration Release MARKETING_VERSION=0.1 CURRENT_PROJECT_VERSION=42 DEVELOPMENT_TEAM=ABCDE12345 -showBuildSettings -json"
+expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -scheme pi2 -destination generic/platform=iOS archive -configuration Release MARKETING_VERSION=$V CURRENT_PROJECT_VERSION=42 DEVELOPMENT_TEAM=ABCDE12345 -showBuildSettings -json"
+expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -alltargets -sdk iphoneos -configuration Release MARKETING_VERSION=$V CURRENT_PROJECT_VERSION=42 DEVELOPMENT_TEAM=ABCDE12345 -showBuildSettings -json"
 nothing_left || fail "the temporary folder was left behind after a dry run"
 
 reset_repo
@@ -927,8 +931,8 @@ run "a dry run" --dry-run --build 42
 expect_status 0
 expect_calls 0
 expect_settings_calls 2
-expect_out "version 0.1 (42), team ABCDE12345, App Store Connect key ABC1234567"
-expect_out "archive $T/repo/iphone/build/release/pi2-0.1-42.xcarchive"
+expect_out "version $V (42), team ABCDE12345, App Store Connect key ABC1234567"
+expect_out "archive $T/repo/iphone/build/release/pi2-$V-42.xcarchive"
 expect_out "dry run: nothing is signed or uploaded"
 expect_out "-destination generic/platform=iOS"
 expect_out "-exportOptionsPlist"
@@ -936,18 +940,86 @@ expect_out "method app-store-connect, destination upload, team ABCDE12345, signi
 expect_out "$KEY"
 [[ ! -e $T/repo/iphone/build/release ]] || fail "a dry run made the release folder"
 
-run "a dry run with the build number left out" --dry-run
-expect_status 0
-grep -qE -- "version 0\.1 \([0-9]{12}\), team" "$T/out" || fail "the default build number is not YYYYMMDDHHMM"
 run "a version given" --dry-run --version 1.2.3 --build 7
 expect_status 0
 expect_out "version 1.2.3 (7)"
 run "a version that is not one" --dry-run --version latest
 expect_status 1
 expect_err "--version is not a version"
-run "a build number that is not one" --dry-run --build v7
-expect_status 1
-expect_err "--build is not a build number"
+
+# --- the build number (#1183) ----------------------------------------------------------------------------------------
+# What the phone's build is read by: the relay's readBuild (relay/src/protocol.ts), at its hello and in the attested
+# bundle version of its join; RemoteKit's RelayBuild, from which the phone names its build at the relay, to the Mac and
+# to the engine; and the engine's buildText (engine/src/devices.ts), in the claim, which must be the attested build, and
+# in every attach. A twelve-digit build, which this script made until #1183, none of them reads, and so every pairing
+# was refused. The script takes a build only if all of them do, and refuses it before anything is archived.
+day_before=$(date -u +%Y%m%d)
+run "a dry run with the build number left out" --dry-run
+expect_status 0
+day_after=$(date -u +%Y%m%d)
+made=$(sed -n "s/^.*version $V (\([^)]*\)), team.*$/\1/p" "$T/out")
+[[ $made =~ ^[0-9]{8}\.(0|[1-9][0-9]{0,3})$ && ( ${made%.*} == "$day_before" || ${made%.*} == "$day_after" ) && ${made#*.} -le 2359 ]] ||
+	fail "the default build number is not today's YYYYMMDD.HHMM with the minute as a number: $made"
+
+case_name="the build number's rule, held to its readers'"
+# The relay's rule and the engine's, read from their files; RemoteKit's RelayBuild is Swift, and the lines of it that
+# make the same rule are looked for (pi2-relay-check runs the cases below against it).
+relay_rule=$(node -e 'const t = require("fs").readFileSync(process.argv[1], "utf8"); const m = t.match(/export function readBuild\(text: unknown\): Build \| null \{\n\tif \(typeof text !== "string" \|\| !\/(.*)\/\.test\(text\)\) return null;/); if (!m) process.exit(1); console.log(m[1]);' "$checkout/relay/src/protocol.ts") ||
+	fail "the relay's readBuild is not where this test reads its rule (relay/src/protocol.ts): hold the script's rule to it again"
+engine_rule=$(node -e 'const t = require("fs").readFileSync(process.argv[1], "utf8"); const m = t.match(/const buildText = \(value: unknown\): value is string => typeof value === "string" && \/(.*)\/\.test\(value\);/); if (!m) process.exit(1); console.log(m[1]);' "$checkout/engine/src/devices.ts") ||
+	fail "the engine's buildText is not where this test reads its rule (engine/src/devices.ts): hold the script's rule to it again"
+remotekit=$checkout/app/Sources/RemoteKit/Relay/RelayMessages.swift
+for line in 'guard (1...3).contains(parts.count) else { return nil }' \
+	'guard (1...9).contains(part.utf8.count), part.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else { return nil }' \
+	'if part.utf8.count > 1, part.utf8.first == UInt8(ascii: "0") { return nil }'; do
+	grep -qF -- "$line" "$remotekit" || fail "RemoteKit's RelayBuild no longer has: $line (hold the script's rule to it again)"
+done
+# The script's own rule is the relay's, written for bash: the same text once the relay's (?: groups are plain ones.
+script_rule=$(sed -n "s/^BUILD_NUMBER='\(.*\)'$/\1/p" "$script")
+[[ -n $script_rule && $script_rule == "${relay_rule//\(\?:/(}" ]] ||
+	fail "the script's rule ($script_rule) is not the relay's ($relay_rule)"
+# And every build the relay's rule takes, the engine's takes too, over every string of up to 12 digits and dots and
+# some longer ones: so a build the script takes, all three read.
+node -e '
+	const [relay, engine] = [new RegExp(process.argv[1]), new RegExp(process.argv[2])];
+	const some = ["999999999.999999999.999999999", "123456789.123456789", "1234567890", "20261202.1305", "202612011814"];
+	const all = [""];
+	for (let length = 1, last = [""]; length <= 6; length++) {
+		last = last.flatMap((text) => ["0", "1", "9", "."].map((c) => text + c));
+		all.push(...last);
+	}
+	const wrong = [...all, ...some].filter((text) => relay.test(text) && !engine.test(text));
+	if (wrong.length > 0) { console.error(wrong.join(" ")); process.exit(1); }
+' "$relay_rule" "$engine_rule" || fail "the relay takes builds the engine does not, above"
+
+# Cases, each run through the script and the two rules read above (and in pi2-relay-check through RelayBuild).
+for taken in 42 1 1.0.0 20261202.1305 20261202.5 20261202.0 999999999.999999999.999999999; do
+	run "a build number all of them read: $taken" --dry-run --build "$taken"
+	expect_status 0
+	expect_out "version $V ($taken)"
+	node -e 'process.exit(new RegExp(process.argv[1]).test(process.argv[3]) && new RegExp(process.argv[2]).test(process.argv[3]) ? 0 : 1)' "$relay_rule" "$engine_rule" "$taken" ||
+		fail "the relay or the engine does not read $taken"
+done
+while IFS='|' read -r refused why <&3; do
+	run "a build number one of them refuses: $refused" --dry-run --build "$refused"
+	expect_status 1
+	expect_err "--build $refused is not a build number pi² can pair with: $why"
+	node -e 'process.exit(new RegExp(process.argv[1]).test(process.argv[2]) ? 1 : 0)' "$relay_rule" "$refused" || fail "the relay reads $refused"
+done 3<<'EOF'
+202612011814|a number in it has more than nine digits
+20261202.1234567890|a number in it has more than nine digits
+20261202.0005|a number in it begins with 0
+01|a number in it begins with 0
+1.2.3.4|it has more than three numbers
+v7|it is not numbers with dots between
+1.|it is not numbers with dots between
+1 |it is not numbers with dots between
+EOF
+for low in 0 0.5; do
+	run "a build number below the minimum: $low" --dry-run --build "$low"
+	expect_status 1
+	expect_err "--build $low is below 1, the lowest build the relay and the engine take from a phone."
+done
 
 # --- an export up to App Store Connect, with stand-ins --------------------------------------------------------------
 reset_repo
@@ -955,15 +1027,15 @@ run "an upload" --build 42
 expect_status 0
 expect_log "xcodebuild -project $T/repo/iphone/pi2.xcodeproj -scheme pi2 -configuration Release"
 expect_log "-destination generic/platform=iOS"
-expect_log "-archivePath $T/repo/iphone/build/release/pi2-0.1-42.xcarchive"
-expect_log "MARKETING_VERSION=0.1 CURRENT_PROJECT_VERSION=42"
+expect_log "-archivePath $T/repo/iphone/build/release/pi2-$V-42.xcarchive"
+expect_log "MARKETING_VERSION=$V CURRENT_PROJECT_VERSION=42"
 expect_log "DEVELOPMENT_TEAM=ABCDE12345 -allowProvisioningUpdates"
 expect_log "-authenticationKeyPath $KEY -authenticationKeyID ABC1234567 -authenticationKeyIssuerID 11111111-2222-3333-4444-555555555555"
-expect_log "-exportArchive -archivePath $T/repo/iphone/build/release/pi2-0.1-42.xcarchive"
-expect_log "-exportPath $T/repo/iphone/build/release/pi2-0.1-42-export"
+expect_log "-exportArchive -archivePath $T/repo/iphone/build/release/pi2-$V-42.xcarchive"
+expect_log "-exportPath $T/repo/iphone/build/release/pi2-$V-42-export"
 expect_log "-exportOptionsPlist "
 expect_calls 2
-expect_out "uploaded 0.1 (42)"
+expect_out "uploaded $V (42)"
 # What the export is given: an upload to App Store Connect for that team, no secret, and the run's own folder.
 plutil -lint "$T/options.plist" >/dev/null 2>&1 || fail "the export options are not a property list"
 [[ $(plutil -extract method raw "$T/options.plist" 2>/dev/null) == app-store-connect ]] || fail "the export method is not app-store-connect"
@@ -977,7 +1049,7 @@ options_path=$(cat "$T/options-path" 2>/dev/null || true)
 nothing_left || fail "the temporary folder was left behind"
 [[ -d $T/repo/iphone/build/release ]] || fail "the release folder was not made"
 # What the archive was signed with is read before the export, bundle by bundle (#1123).
-app=$T/repo/iphone/build/release/pi2-0.1-42.xcarchive/Products/Applications/pi2.app
+app=$T/repo/iphone/build/release/pi2-$V-42.xcarchive/Products/Applications/pi2.app
 expect_log "codesign -d --entitlements - --xml $app"
 for extension in NotificationService Widgets ShareExtension; do
 	expect_log "codesign -d --entitlements - --xml $app/PlugIns/$extension.appex"
@@ -996,7 +1068,7 @@ expect_err "the archive is not signed as reviewed"
 expect_err "NotificationService (dev.pi2.ios.notifications): keychain-access-groups is signed as [\"ABCDE12345.group.dev.pi2.ios\",\"ABCDE12345.dev.pi2.ios\"], not [\"ABCDE12345.group.dev.pi2.ios\"]"
 expect_err "nothing was uploaded"
 expect_calls 1
-expect_log "-archivePath $T/repo/iphone/build/release/pi2-0.1-42.xcarchive"
+expect_log "-archivePath $T/repo/iphone/build/release/pi2-$V-42.xcarchive"
 nothing_left || fail "the temporary folder was left behind after a refused archive"
 SIGNED_EDIT='if $target == "pi2" then .["keychain-access-groups"] |= reverse else . end' \
 	AFTER_ARCHIVE=1 run "the app's Keychain groups signed in the other order" --build 42
@@ -1074,7 +1146,7 @@ expect_status 0
 expect_calls 2
 # A folder in the app that cannot be read hides what it holds from the listing (#1181's security read): refused.
 ARCHIVE_EDIT=unreadable AFTER_ARCHIVE=1 run "an archive with a folder that cannot be read" --build 42
-chmod 700 "$T/repo/iphone/build/release/pi2-0.1-42.xcarchive/Products/Applications/pi2.app/Locked" 2>/dev/null
+chmod 700 "$T/repo/iphone/build/release/pi2-$V-42.xcarchive/Products/Applications/pi2.app/Locked" 2>/dev/null
 expect_status 1
 expect_err "could not list every bundle in the app"
 expect_err "Locked"
