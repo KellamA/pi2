@@ -22,8 +22,9 @@
 // could set CLOUDFLARE_API_BASE_URL and send the token elsewhere). It passes the Cloudflare token and account id on
 // (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID), and nothing else of the caller's environment but PATH. A dry run
 // passes neither. A real deploy does not echo Wrangler's output, which can name the account's workers.dev subdomain, its
-// e-mail address and its accounts in the workflow's public log: it says the version deployed, or Wrangler's error lines
-// with the subdomain hidden (deploy-output.mjs). A dry run, which reaches no account, shows Wrangler's output whole.
+// e-mail address and its accounts in the workflow's public log: it says the version deployed (and, if reading
+// Wrangler's output failed though Wrangler exited 0, why), or Wrangler's error lines with the subdomain, the accounts'
+// names and e-mail addresses hidden (deploy-output.mjs). A dry run, which reaches no account, shows Wrangler's output whole.
 // scripts/test-deploy.mjs tests the refusals, what a deploy shows, and the `.env` file left unread.
 
 import { spawnSync } from "node:child_process";
@@ -31,7 +32,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deployedVersion, failureLines } from "./deploy-output.mjs";
+import { deployReport } from "./deploy-output.mjs";
 
 const relay = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 let home;
@@ -140,17 +141,10 @@ try {
 			maxBuffer: 64 * 1024 * 1024,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
-		status = run.status ?? 1;
-		const output = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;
-		if (status === 0) {
-			process.stdout.write(`deploy: deployed: ${deployment}, version ${deployedVersion(output) ?? "(Wrangler named none)"}\n`);
-			process.stdout.write(`deploy: check it with \`node relay/scripts/register.mjs wss://<its address>/v1\` (docs/relay.md).\n`);
-		} else {
-			for (const line of failureLines(output)) process.stderr.write(`deploy: wrangler: ${line}\n`);
-			process.stderr.write(
-				`deploy: Wrangler failed (${run.error?.message ?? `exit ${status}`}). Only its error lines are shown: the rest can name the account, and this log may be public.\n`,
-			);
-		}
+		const report = deployReport(deployment, run);
+		status = report.status;
+		process.stdout.write(report.stdout);
+		process.stderr.write(report.stderr);
 	}
 } finally {
 	rmSync(home, { recursive: true, force: true });

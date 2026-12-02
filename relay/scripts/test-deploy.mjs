@@ -3,11 +3,13 @@
 // builds both deployments as dry runs, and checks each refusal: a configuration that turns something on, a binding
 // or a build step the relay does not have, a secret among the variables, production in neither of its two shapes (on
 // workers.dev, as committed, or on one custom domain) or a mixture of them, a workers.dev address in the top level,
-// production taking App Attest's development environment, other categories or another app's bundle id, source maps uploaded, an `unsafe` block
+// production taking App Attest's development environment, other categories or another app's bundle id (held to the
+// setting of the app target in the Xcode project), source maps uploaded, an `unsafe` block
 // of `false` or `null` values, a deploy with no token. That a `.env` file planted in relay/ is not read by Wrangler (it
 // could send the token elsewhere). And what a real deploy shows of Wrangler's output (deploy-output.mjs), on Wrangler's
 // own lines and through deploy.mjs with a stand-in Wrangler: the version, its errors, its status, never the account's
-// subdomain, e-mail address or accounts (#1162).
+// subdomain, e-mail address or accounts (#1162); the rarer forms, what the owner needs kept, no line dropped, a long
+// line read in linear time, and a failure to read Wrangler's output after it exited 0 (#1173).
 //
 //   npm run test-deploy
 
@@ -18,7 +20,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { deployedVersion, failureLines, hideSubdomain } from "./deploy-output.mjs";
+import { deployedVersion, deployReport, failureLines, hideSubdomain } from "./deploy-output.mjs";
 
 const relay = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const original = readFileSync(join(relay, "wrangler.jsonc"), "utf8");
@@ -159,10 +161,25 @@ test("the bundle id deploy.mjs holds production to is pi² for iPhone's, the app
 	const script = readFileSync(join(relay, "scripts/deploy.mjs"), "utf8");
 	const held = /const PRODUCTION_ATTEST = \{ APP_ATTEST_BUNDLE_ID: "([^"]+)"/.exec(script)?.[1];
 	assert.equal(held, "dev.pi2.ios");
-	// The app target's two configurations, Debug and Release, and no other target has it: each extension's is longer.
+	// The setting of the app target itself, in each of its configurations (#1173): not a count of the lines that match.
 	const project = readFileSync(join(relay, "../iphone/pi2.xcodeproj/project.pbxproj"), "utf8");
-	assert.equal(project.split(`PRODUCT_BUNDLE_IDENTIFIER = ${held};`).length - 1, 2);
+	const section = /\/\* Begin PBXNativeTarget section \*\/\n([\s\S]*?)\/\* End PBXNativeTarget section \*\//.exec(project)?.[1] ?? "";
+	const apps = [...section.matchAll(/^\t\t([0-9A-F]{24})\b/gm)].map((target) => pbxObject(project, target[1])).filter((target) => /^\t*productType = "com\.apple\.product-type\.application";$/m.test(target));
+	assert.equal(apps.length, 1, "the Xcode project has one app target");
+	const list = pbxObject(project, /^\t*buildConfigurationList = ([0-9A-F]{24})\b/m.exec(apps[0])?.[1]);
+	const configurations = [.../^\t*buildConfigurations = \(([^)]*)\);$/m.exec(list)?.[1].matchAll(/[0-9A-F]{24}/g) ?? []].map((id) => pbxObject(project, id[0]));
+	assert.deepEqual(configurations.map((configuration) => /^\t*name = (\w+);$/m.exec(configuration)?.[1]).sort(), ["Debug", "Release"]);
+	for (const configuration of configurations) {
+		assert.equal(/^\t*PRODUCT_BUNDLE_IDENTIFIER = "?([^";]+)"?;$/m.exec(configuration)?.[1], held);
+	}
 });
+
+/** The object of a `project.pbxproj` with this id: what is between its `{` and the `};` at its own indent. */
+function pbxObject(project, id) {
+	const start = new RegExp(`^(\\t*)${id}(?: /\\*[^\\n]*?\\*/)? = \\{$`, "m").exec(project);
+	assert.ok(start !== null, `the Xcode project has an object ${id}`);
+	return project.slice(start.index + start[0].length, project.indexOf(`\n${start[1]}};`, start.index));
+}
 
 test("production on one custom domain, with workers.dev off, builds as a dry run and says so", () => {
 	const run = deploy(["production", "--dry-run"], withDomain);
@@ -223,7 +240,11 @@ const failed = [
 	"",
 	"Getting User settings...",
 	"👋 You are logged in with an User API Token, associated with the email owner@example.com.",
-	"│ Owner's Account │ 0123 │",
+	"┌─────────────────┬────────────┐",
+	"│ Account Name    │ Account ID │",
+	"├─────────────────┼────────────┤",
+	"│ Owner's Account │ 0123       │",
+	"└─────────────────┴────────────┘",
 	'✘ [ERROR] Could not automatically register "owners-subdomain" as your `workers.dev` subdomain. Register a subdomain at https://dash.cloudflare.com/0123/workers/onboarding.',
 	"✘ [ERROR] Creating a workers.dev subdomain for your account at https://owners-subdomain.workers.dev. Ok to proceed?",
 ].join("\n");
@@ -231,8 +252,7 @@ const failed = [
 test("a deploy shows the version it deployed, not the address", () => {
 	assert.equal(deployedVersion(succeeded), "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b");
 	assert.equal(deployedVersion("Uploaded pi2-relay-production"), null);
-	assert.equal(hideSubdomain(succeeded).includes("owners-subdomain"), false);
-	assert.match(hideSubdomain(succeeded), /https:\/\/pi2-relay-production\.<subdomain>\.workers\.dev/);
+	assert.equal(hideSubdomain(succeeded.split("\n")[3]), "  https://pi2-relay-production.<subdomain>.workers.dev");
 	assert.equal(hideSubdomain("https://pi2-relay-production.owners-subdomain.fed.workers.dev"), "https://pi2-relay-production.<subdomain>.fed.workers.dev");
 });
 
@@ -267,6 +287,127 @@ test("the rarer forms of the subdomain on an error line are hidden too", () => {
 	]);
 });
 
+// #1173: what the read of #1164 found the filter let through, and what it hid that the owner needs. Made-up names only.
+test("the subdomain written bare after the word, or in an API path, is hidden; the plain words after it stay", () => {
+	assert.deepEqual(
+		failureLines(
+			[
+				"✘ [ERROR] The subdomain zq-madeup-sub is taken [code: 10031]",
+				"✘ [ERROR] Your subdomain: zqmadeup.",
+				"✘ [ERROR] No subdomain named zqmadeup could be found [code: 10007]",
+				"✘ [ERROR] A request to the Cloudflare API (/accounts/0123/workers/subdomains/zq-madeup-sub) failed.",
+				"✘ [ERROR] Subdomain is unavailable, please try a different subdomain.",
+				"✘ [ERROR] You need to register a workers.dev subdomain before publishing to workers.dev",
+				"✘ [ERROR] Could not register the subdomain for your account [code: 10000]",
+			].join("\n"),
+		),
+		[
+			"✘ [ERROR] The subdomain <subdomain> is taken [code: 10031]",
+			"✘ [ERROR] Your subdomain: <subdomain>.",
+			"✘ [ERROR] No subdomain named <subdomain> could be found [code: 10007]",
+			"✘ [ERROR] A request to the Cloudflare API (/accounts/0123/workers/subdomains/<subdomain>) failed.",
+			"✘ [ERROR] Subdomain is unavailable, please try a different subdomain.",
+			"✘ [ERROR] You need to register a workers.dev subdomain before publishing to workers.dev",
+			"✘ [ERROR] Could not register the subdomain for your account [code: 10000]",
+		],
+	);
+});
+
+test("what the owner needs on a failed deploy stays: a quoted permission's name, wrangler@<version>, `true`", () => {
+	const lines = [
+		"✘ [ERROR] The token lacks 'Workers Scripts: Edit', which setting the workers.dev subdomain needs [code: 10000]",
+		'✘ [ERROR] The token lacks "Account Settings: Read" to read the subdomain [code: 10000]',
+		"✘ [ERROR] Set `workers_dev` to `true` to use the subdomain.",
+		"✘ [ERROR] The subdomain isn't set; the subdomain Workers Scripts: Edit needs is missing.",
+		"✘ [ERROR] wrangler@4.166.0 could not reach the API [code: 10013]",
+		"✘ [ERROR] Install @cloudflare/workers-types@4.20261101.0 first.",
+	];
+	assert.deepEqual(failureLines(lines.join("\n")), lines);
+	// An e-mail address beside them is still hidden, and the sentence's full stop kept.
+	assert.deepEqual(failureLines("✘ [ERROR] wrangler@4.166.0 ran as someone.else+deploy@mail.example.invalid."), ["✘ [ERROR] wrangler@4.166.0 ran as <e-mail>."]);
+});
+
+test("an address broken across two lines is hidden on both, wherever it breaks", () => {
+	const broken = [
+		["https://pi2-relay-production.zq-made", "  up-sub.workers.dev", "https://pi2-relay-production.<subdomain>", "<subdomain>.workers.dev"],
+		["https://pi2-relay-production.zq-madeup-sub.", "workers.dev", "https://pi2-relay-production.<subdomain>.", "workers.dev"],
+		["https://pi2-relay-production.zq-madeup-sub.work", "ers.dev", "https://pi2-relay-production.<subdomain>.work", "ers.dev"],
+		["https://pi2-relay-production.zq-madeup-sub", ".workers.dev", "https://pi2-relay-production.<subdomain>", ".workers.dev"],
+		["https://", "zq-madeup-sub.workers.dev", "https://", "<subdomain>.workers.dev"],
+	];
+	for (const [first, second, shownFirst, shownSecond] of broken) {
+		assert.deepEqual(failureLines(`✘ [ERROR] At ${first}\n${second} [code: 1]`), [`✘ [ERROR] At ${shownFirst}`, `${shownSecond} [code: 1]`]);
+		// The second line is not an error line: not shown, but the first is still hidden.
+		assert.equal(failureLines(`✘ [ERROR] At ${first}\n${second} did not answer.`).join("\n").includes("zq-made"), false, first);
+	}
+});
+
+test("the subdomain and the accounts' names Wrangler's output names anywhere are hidden wherever they stand on an error line", () => {
+	const output = [
+		"Deployed pi2-relay-production triggers (0.50 sec)",
+		"  https://pi2-relay-production.zqmadeup.workers.dev",
+		"✘ [ERROR] zqmadeup is not yours [code: 10031]",
+		"✘ [ERROR] Zq Madeup Account may not deploy pi2-relay-production [code: 10000]",
+		"✘ [ERROR] Zq Other Account, Zq Listed Account and Zq Member Account are not it.",
+		"✘ [ERROR] owner@example.com's Account is not it either.",
+		"Getting User settings...",
+		"👋 You are logged in with an Account API Token, associated with the account Zq Madeup Account.",
+		"┌──────────────────┬────────────┐",
+		"│ Account Name     │ Account ID │",
+		"├──────────────────┼────────────┤",
+		"│ Zq Other Account │ 0123       │",
+		"├──────────────────┼────────────┤",
+		"│ owner@example.com's Account │ 4567 │",
+		"└──────────────────┴────────────┘",
+		"Available accounts are (`<name>`: `<account_id>`):",
+		"  `Zq Listed Account`: `89ab`",
+		"  `(redacted)`: `cdef`",
+		'🎢 Membership roles in "Zq Member Account": Contact account super admin to change your permissions.',
+	].join("\n");
+	assert.deepEqual(failureLines(output), [
+		"✘ [ERROR] <subdomain> is not yours [code: 10031]",
+		"✘ [ERROR] <account> may not deploy pi2-relay-production [code: 10000]",
+		"✘ [ERROR] <account>, <account> and <account> are not it.",
+		"✘ [ERROR] <account> is not it either.",
+	]);
+	// A name is hidden as a whole word: a longer word that starts with it stays.
+	assert.deepEqual(failureLines("https://zq.workers.dev\n✘ [ERROR] zq zqs zq-relay (zq) [code: 1]"), ["✘ [ERROR] <subdomain> zqs zq-relay (<subdomain>) [code: 1]"]);
+});
+
+test("no rule drops a line or adds one", () => {
+	const output = [failed, succeeded, "✘ [ERROR] subdomain", "✘ [ERROR] \"\" '' `` [code: 2]", "[code: 3] https://x.workers.dev", "✘ [ERROR] a@b.c", ""].join("\n");
+	const errorLines = output.split("\n").filter((line) => /\[ERROR\]|\[code: \d+\]/.test(line.replace(/\u001b\[[0-9;]*m/g, "")));
+	assert.equal(failureLines(output).length, errorLines.length);
+});
+
+test("a very long error line is read in a time that grows with its length, not its square", () => {
+	// Each took about 45 seconds at this length before #1173 (the address pattern, the e-mail one, a line about the
+	// subdomain); each now takes milliseconds. The bound is a thousand times that.
+	const length = 200_000;
+	for (const line of ["a".repeat(length), `${"a".repeat(length)}@`, `subdomain ${"a".repeat(length)}_`, "a.".repeat(length / 2), `${"a".repeat(length)}.workers`]) {
+		const started = Date.now();
+		const [shown] = failureLines(`✘ [ERROR] ${line}`);
+		assert.ok(Date.now() - started < 5000, `${line.slice(0, 20)}… took ${Date.now() - started} ms`);
+		assert.equal(shown.length > length / 2, true);
+	}
+});
+
+test("a deploy that succeeds says so if reading Wrangler's output failed; one that fails, why", () => {
+	const ok = deployReport("production", { status: 0, stdout: succeeded, stderr: "" });
+	assert.equal(ok.status, 0);
+	assert.match(ok.stdout, /deploy: deployed: production, version 0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b/);
+	assert.equal(ok.stderr, "");
+	const overflowed = deployReport("production", { status: 0, stdout: "Uploaded pi2-relay-production", stderr: "", error: new Error("spawnSync wrangler ENOBUFS") });
+	assert.equal(overflowed.status, 0);
+	assert.match(overflowed.stdout, /version \(Wrangler named none\)/);
+	assert.match(overflowed.stderr, /Wrangler exited 0, but reading its output failed \(spawnSync wrangler ENOBUFS\)/);
+	const killed = deployReport("production", { status: null, signal: "SIGTERM", stdout: failed, stderr: "", error: new Error("spawnSync wrangler ENOBUFS") });
+	assert.equal(killed.status, 1);
+	assert.match(killed.stderr, /deploy: wrangler: Authentication error \[code: 10000\]/);
+	assert.match(killed.stderr, /Wrangler failed \(spawnSync wrangler ENOBUFS\)/);
+	assert.equal(deployReport("development", { status: 7, stdout: "", stderr: "" }).status, 7);
+});
+
 // deploy.mjs itself, end to end, with a stand-in for Wrangler in a copy of relay/ whose node_modules is the real one's
 // entries linked one by one but for `.bin/wrangler`: so that a deploy.mjs that echoed Wrangler's output again, as
 // before #1162, fails here. The stand-in reads what to do from CLOUDFLARE_ACCOUNT_ID, the one value of the test's own
@@ -284,6 +425,7 @@ console.log(address);
 console.error("✘ [ERROR] A request to the Cloudflare API (/accounts/x/workers/scripts/pi2-relay-production) failed.\\n\\n  Authentication error [code: 10000]\\n");
 console.log("Getting User settings...\\n👋 You are logged in with an User API Token, associated with the email someone@example.invalid.");
 console.log("│ Account Name     │ Account ID │\\n│ Zq Madeup Account │ x          │");
+console.error("✘ [ERROR] Zq Madeup Account may not deploy to zq-madeup-sub [code: 10000]");
 process.exit(1);
 `;
 
@@ -325,6 +467,7 @@ test("a real deploy that fails keeps Wrangler's status and shows its error lines
 	const run = standInDeploy("fail");
 	assert.equal(run.status, 1, run.output);
 	assert.match(run.output, /deploy: wrangler: Authentication error \[code: 10000\]/);
+	assert.match(run.output, /deploy: wrangler: ✘ \[ERROR\] <account> may not deploy to <subdomain> \[code: 10000\]/);
 	assert.match(run.output, /Wrangler failed \(exit 1\)/);
 	showsNothingOfTheAccount(run.output);
 	const killed = standInDeploy("signal");
