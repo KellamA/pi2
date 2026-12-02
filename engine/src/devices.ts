@@ -1882,7 +1882,12 @@ async function renewalDue(pairing: string, word: Record<string, unknown>): Promi
 		return unknown === null ? null : `the relay said ${unknown}`;
 	};
 	if (said() !== null) return said();
-	const mine = registeredThisRun?.pairing === pairing ? registeredThisRun : null;
+	// Not once a phone was paired on it, since revoked (else there would be something to keep): the relay added the phone,
+	// so the pairing is no longer pending there and its fifteen minutes do not apply; it is judged as a pairing of unknown
+	// age, on the relay's word alone (#1220's security read, suggestion 3). Every device paired on it was paired after it
+	// was registered.
+	const ours = registeredThisRun;
+	const mine = ours?.pairing === pairing && !state.devices.some((device) => device.pairedAt >= ours.at) ? ours : null;
 	if (mine !== null) {
 		const age = Math.max(Date.now() - mine.at, performance.now() - mine.since);
 		return age >= PENDING_FRESH_MS ? `registered ${Math.round(age / 60_000)} minutes ago, and no phone was added` : null;

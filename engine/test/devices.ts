@@ -2812,6 +2812,23 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.ok(!told.some((event) => event.kind === "revoke" || event.kind === "forgetPairing"), "and nothing told to pi² Remote");
 	step("devices.startAgain for a pairing the relay said it does not know reads the word again inside its commit: the relay taking the pairing again just then revokes and forgets nothing (#1220's security read)");
 
+	// (10) A phone paired on a pairing this engine registered, then revoked, the relay's removal answered: nothing is kept,
+	// but the relay added a phone, so the pairing is no longer pending there. Past nine minutes it is kept while the relay
+	// takes it, and not registered anew (#1220's security read, suggestion 3).
+	const unpended = await registerFresh();
+	const once: Device = { ...made("Once Paired", true), pairedAt: Date.now() };
+	delete once.relayOwed;
+	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(once), context);
+	await rewire();
+	first = hereWord("ready");
+	settled = hereWord("ready");
+	reset();
+	const afterOnce = await later(PENDING_FRESH_MS + 1_000, pairStart);
+	assert.equal(afterOnce, unpended, "past nine minutes, a pairing a phone was once added to is kept while the relay takes it");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
+	await cancel();
+	step("a pairing this engine registered that a phone was paired on, since revoked with nothing owed, is not registered anew at nine minutes: the relay added a phone, so it is no longer pending (#1220's security read)");
+
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
 }
