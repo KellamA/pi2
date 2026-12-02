@@ -27,6 +27,24 @@ import Synchronization
 /// took it on any socket (`dropped` tells the connection). The device token goes first, then the drops, which make room
 /// among the relay's five, then the activities' tokens; a request that failed on a socket is not asked again on it.
 /// `give(activities: nil)` gives and drops none.
+///
+/// It takes the phone's mailbox (`read(with:)`, #1207; docs/iphone.md 5.3): at each `ready` and whenever the relay says
+/// there is mail, one take at a time, through RemoteKit's acknowledged `take`, whose closure hands what came to the
+/// reader (`PhoneMailbox`), remembers what it kept, and names what it is done with for `took`. `mail` and `ready`'s
+/// count are the relay's word: a take is made at every `ready` whatever it says, and `mail` that brings nothing kept
+/// makes the next take wait longer (`takePause`, doubling up to `longestTakePause`), so that a relay repeating it
+/// cannot make the phone spin. Nothing is taken while it has no reader: before the store is joined, once the session
+/// ended, and once the phone is unpaired or unpairing.
+///
+/// **The order at a `ready`** (#1207 with #1204): the mailbox first, then the tokens. The giver waits until the socket's
+/// first take has ended (its `took` sent, or the take failed), then gives the device token, the drops and the activities'
+/// tokens in #1204's order, one request at a time. With no reader joined, the giver waits for nothing. After that, a take
+/// asked for by `mail` and the giver's requests share the client's one request at a time, first come, first served, so
+/// each waits behind at most one request of the other's. A request the relay never answers holds what is behind it on that
+/// socket only until the client takes the socket for dead (`RelayOptions.answerWithin`, looked at with each ping: about a
+/// minute with the defaults); every request still waiting then fails at once, nothing more goes on that socket, and the
+/// next socket begins again with the take. So the wait does not grow with the number of requests: at most one unanswered
+/// request's limit for each socket, however many tokens and activities there are.
 final class RelayPath: Sendable {
     /// What the relay last said, for the connection's state.
     struct Status: Equatable, Sendable {
@@ -91,8 +109,36 @@ final class RelayPath: Sendable {
         }
     }
 
+    /// Where taking the mailbox stands on this connection.
+    private struct Taking {
+        var reader: (any MailboxReading)?
+        /// A take is under way, or waiting out its pause.
+        var running = false
+        /// A take is owed: a `ready` or `mail` came since the last one began.
+        var due = false
+        /// The pause before a take that follows another, which doubles while takes keep nothing.
+        var pause: Duration
+        /// The last socket (by `Giving.socket`) whose first take has ended, kept or not: the giver waits for it.
+        var doneOn = 0
+        /// A new socket came ready while the taker waited out a pause: it takes at once.
+        var wake = false
+    }
+
+    /// Whether the giver waits for the mailbox: a reader is joined and this socket's first take has not ended yet. A ready
+    /// takes the mailbox first, then gives the tokens (see the order at the top of this type).
+    private static func waitsForTake(_ state: (status: Status, link: RelayChannelLink?, giving: Giving, taking: Taking)) -> Bool {
+        state.taking.reader != nil && state.taking.doneOn < state.giving.socket
+    }
+
+    /// The pause before a take that follows another, at first.
+    static let takePause: Duration = .seconds(1)
+    /// The longest pause between takes the relay asks for with `mail`.
+    static let longestTakePause: Duration = .seconds(64)
+
     let client: RelayClient
-    private let state = Mutex<(status: Status, link: RelayChannelLink?, giving: Giving)>((Status(), nil, Giving()))
+    private let state = Mutex<(status: Status, link: RelayChannelLink?, giving: Giving, taking: Taking)>((Status(), nil, Giving(), Taking(pause: RelayPath.takePause)))
+    /// How many takes were begun: for the checks.
+    let takes = Mutex(0)
     private let changes: @Sendable (Status) -> Void
     /// Told of each ended activity whose token the relay dropped (#1204).
     private let dropped: @Sendable (ItemID) -> Void
@@ -100,11 +146,12 @@ final class RelayPath: Sendable {
 
     init(
         mac: PairedMac, keys: PairedKeys, build: RelayBuild, connector: any RelayConnector, options: RelayOptions,
+        itemMemory: RelayItemMemory = RelayItemMemory(),
         changed: @escaping @Sendable (Status) -> Void, dropped: @escaping @Sendable (ItemID) -> Void = { _ in }
     ) throws {
         client = try RelayClient(
             relay: mac.relay, role: .device(mac.pairing, mac.device), build: build,
-            signer: try DeviceStatementSigner(keys.device).relaySigner, connector: connector, options: options)
+            signer: try DeviceStatementSigner(keys.device).relaySigner, connector: connector, options: options, itemMemory: itemMemory)
         changes = changed
         self.dropped = dropped
     }
@@ -140,9 +187,15 @@ final class RelayPath: Sendable {
                 state.giving.given = nil
                 state.giving.givenActivities = [:]
                 state.giving.failed = []
+                // And the mailbox is taken on it, whatever its count says, without the pause a run of `mail` built up.
+                state.taking.due = true
+                state.taking.pause = Self.takePause
+                state.taking.wake = state.taking.running
             case let .macOnline(online):
                 state.status.macOnline = online
                 status = state.status
+            case .mail:
+                state.taking.due = true
             case let .data(_, bytes):
                 state.link?.inbox.push(bytes)
             case let .disconnected(drop, _):
@@ -159,13 +212,98 @@ final class RelayPath: Sendable {
                 state.link = nil
                 status = state.status
             default:
-                // A Mac's notices never reach a phone's client; `mail` is the mailbox's (#692).
+                // A Mac's notices never reach a phone's client.
                 break
             }
         }
         closing?.close()
         if let status { changes(status) }
         if case .deviceReady = event { giveIfDue() }
+        switch event {
+        case .deviceReady, .mail: takeIfDue()
+        default: break
+        }
+    }
+
+    // MARK: - The mailbox (#1207)
+
+    /// Who keeps what the mailbox holds (nil: nothing is taken). A reader given while the relay is ready takes at once.
+    func read(with reader: (any MailboxReading)?) {
+        state.withLock { state in
+            state.taking.reader = reader
+            if reader != nil { state.taking.due = true }
+        }
+        takeIfDue()
+        // No reader: nothing for the giver to wait for.
+        if reader == nil { giveIfDue() }
+    }
+
+    /// Starts the taker if a take is owed, the relay is ready, there is a reader, and none runs.
+    private func takeIfDue() {
+        let start = state.withLock { state in
+            guard !state.taking.running, state.taking.due, state.status.ready, state.taking.reader != nil else { return false }
+            state.taking.running = true
+            return true
+        }
+        guard start else { return }
+        let client = client
+        Task {
+            while true {
+                let next: (reader: any MailboxReading, socket: Int)? = self.state.withLock { state in
+                    guard state.taking.due, state.status.ready, let reader = state.taking.reader else {
+                        state.taking.running = false
+                        return nil
+                    }
+                    state.taking.due = false
+                    state.taking.wake = false
+                    return (reader, state.giving.socket)
+                }
+                guard let next else {
+                    // No take to make now (the relay dropped, or no reader): the giver is not held by one.
+                    self.giveIfDue()
+                    return
+                }
+                let reader = next.reader, socket = next.socket
+                self.takes.withLock { $0 += 1 }
+                let genuine = TakeKept()
+                do {
+                    // Kept, remembered, then acknowledged: `took` names only what `keep` was done with (remotekit.md).
+                    _ = try await client.take { taken in
+                        let kept = try await reader.keep(taken)
+                        await client.remember(kept.remember)
+                        await reader.remembered(await client.itemMemory)
+                        if kept.genuine { genuine.value.withLock { $0 = true } }
+                        return kept.done
+                    }
+                } catch {
+                    Self.log.notice("the mailbox was not taken: \(Self.describe(error), privacy: .public)")
+                }
+                // The socket's first take has ended, kept or not: the tokens go now.
+                let first = self.state.withLock { state in
+                    guard state.taking.doneOn < socket else { return false }
+                    state.taking.doneOn = socket
+                    return true
+                }
+                if first { self.giveIfDue() }
+                // A take that kept something genuine lets the next come soon; one that kept nothing (a relay repeating
+                // `mail`, or handing over what does not open) waits longer each time, up to a minute or so.
+                let pause = self.state.withLock { state in
+                    state.taking.pause = genuine.value.withLock { $0 } ? Self.takePause : min(state.taking.pause * 2, Self.longestTakePause)
+                    return state.taking.pause
+                }
+                let owed = self.state.withLock { $0.taking.due }
+                if owed { await self.waitOut(pause) }
+            }
+        }
+    }
+
+    /// Waits out a pause between takes, or until a new socket comes ready, which takes at once.
+    private func waitOut(_ pause: Duration) async {
+        let end = ContinuousClock.now + pause
+        while ContinuousClock.now < end {
+            if state.withLock({ $0.taking.wake }) { return }
+            try? await Task.sleep(for: min(.milliseconds(100), end - ContinuousClock.now))
+        }
     }
 
     // MARK: - The push token
@@ -186,7 +324,7 @@ final class RelayPath: Sendable {
     /// Starts the giver if the relay is ready and something is due on this socket, and none runs.
     private func giveIfDue() {
         let start = state.withLock { state in
-            guard !state.giving.running, state.status.ready, state.giving.next != nil else { return false }
+            guard !state.giving.running, state.status.ready, !Self.waitsForTake(state), state.giving.next != nil else { return false }
             state.giving.running = true
             return true
         }
@@ -196,7 +334,7 @@ final class RelayPath: Sendable {
             while true {
                 // Read afresh before each request: a `give(nil)` or `give(activities: nil)` meanwhile stops what it named.
                 let next: (request: Request, socket: Int)? = self.state.withLock { state in
-                    guard state.status.ready, let request = state.giving.next else {
+                    guard state.status.ready, !Self.waitsForTake(state), let request = state.giving.next else {
                         state.giving.running = false
                         return nil
                     }
@@ -241,8 +379,9 @@ final class RelayPath: Sendable {
         }
     }
 
-    /// What went wrong giving the token, in words that name nothing the token is.
+    /// What went wrong giving a token or taking the mailbox, in words that name nothing either carries.
     private static func describe(_ error: any Error) -> String {
+        if let error = error as? MailboxNotNow { return "not now (\(error))" }
         guard let error = error as? RelayClientError else { return "not answered" }
         switch error {
         case .notConnected: return "not connected"
@@ -327,6 +466,11 @@ final class RelayPath: Sendable {
         case .cannotSign: "cannot-sign"
         }
     }
+}
+
+/// Whether a take kept something genuine, as its closure says.
+private final class TakeKept: Sendable {
+    let value = Mutex(false)
 }
 
 /// One channel's link over the phone's relay connection.

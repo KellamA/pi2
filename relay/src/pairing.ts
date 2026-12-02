@@ -564,8 +564,12 @@ export class Pairing extends DurableObject<Env> {
 			return this.refuse(ws, "unavailable");
 		}
 		if (!tied) return this.refuseJoin(ws, window.id, "attest-key-taken");
-		// The window may have closed, or filled, while the attestation was checked.
+		// The window may have closed, or filled, while the attestation was checked. So may the phone's socket itself, at its
+		// ten seconds to prove itself (the alarm's `timeout`) or as the phone went (#1188): a slot for a socket that is gone
+		// would take one of the window's joins and keep its key tied until the window ends, and the Mac would be told of a
+		// phone that is not there. Every way it goes marks it (`close`, `gone`).
 		const still = this.meta?.window;
+		if (ws.deserializeAttachment() === null) return this.untie(meta.pairing, device, [join.keyId]);
 		if (this.meta !== meta || still?.id !== window.id || !this.windowOpen(Date.now()) || still.joins >= WINDOW_JOINS) {
 			this.refuse(ws, still?.id === window.id && still.joins >= WINDOW_JOINS ? "full" : "window-closed");
 			return this.untie(meta.pairing, device, [join.keyId]);

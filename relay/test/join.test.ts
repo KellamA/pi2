@@ -290,6 +290,59 @@ describe("join", () => {
 		await joining.client.refused("window-ended");
 	});
 
+	it("gives no slot to a join whose socket ran out of its ten seconds while its attestation was checked (#1188)", async () => {
+		const mac = await register();
+		const token = await openWindow(mac);
+		// App Attest's verifier is slow to answer (a call to another object, a busy relay): the socket's ten seconds to prove
+		// itself run out meanwhile, and the alarm closes it. Polled, since a promise is not resolved from another request.
+		const gate = { entered: false, open: false, untied: false };
+		await runInDurableObject(pairingObject(mac.pairing), (instance: Pairing) => {
+			instance.verify = async () => {
+				gate.entered = true;
+				while (!gate.open) await new Promise((wake) => setTimeout(wake, 10));
+				return attested();
+			};
+			// The key's own object, as it is, but saying when the join lets go of the key again.
+			const keys = instance.keyObject.bind(instance);
+			instance.keyObject = (keyId: string) => {
+				const key = keys(keyId);
+				return {
+					tie: (pairing: string, device: string) => key.tie(pairing, device),
+					retie: (pairing: string, from: string, to: string) => key.retie(pairing, from, to),
+					untie: async (pairing: string, device: string) => {
+						await key.untie(pairing, device);
+						gate.untied = true;
+					},
+				} as unknown as ReturnType<Pairing["keyObject"]>;
+			};
+		});
+		const joining = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, joining, token);
+		while (!gate.entered) await new Promise((wake) => setTimeout(wake, 10));
+		vi.setSystemTime(Date.now() + 10 * 1000);
+		await runDurableObjectAlarm(pairingObject(mac.pairing));
+		await joining.client.refused("timeout");
+		gate.open = true;
+		// The join goes on once the verifier answers: until it has let go of the key, or kept a slot.
+		const slots = () => runInDurableObject(pairingObject(mac.pairing), async (_: Pairing, state) => Object.keys((await state.storage.get<object>("devices")) ?? {}).length);
+		for (let tries = 0; tries < 500 && !gate.untied && (await slots()) === 0; tries++) await new Promise((wake) => setTimeout(wake, 10));
+
+		// The Mac is told of no phone, the pairing keeps no slot, the window counts no join, and the App Attest key is free.
+		const before = await mac.client.settle();
+		expect(before).toEqual([]);
+		const kept = await runInDurableObject(pairingObject(mac.pairing), async (_: Pairing, state) => ({
+			devices: await state.storage.get<object>("devices"),
+			meta: await state.storage.get<{ window: { joins: number } | null }>("meta"),
+		}));
+		expect(kept.devices ?? {}).toEqual({});
+		expect(kept.meta?.window?.joins).toBe(0);
+		await standInVerifier(mac.pairing);
+		const again = await joinHello(mac.pairing);
+		again.keyId = joining.keyId;
+		sendJoin(mac.pairing, again, token);
+		await joined(again);
+	});
+
 	it("ends an alarm whose pairing was deleted while it closed the window, keeping and setting nothing (#1140)", async () => {
 		const mac = await register();
 		await standInVerifier(mac.pairing);

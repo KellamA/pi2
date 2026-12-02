@@ -9,8 +9,12 @@ import RemoteKit
 /// receipt either way; the Outbox's entry says where the answer stands (`inMailbox`), and how long the Mac may still
 /// take it is the item's lifetime (an hour for one that widens reach, a day for any other, 4.3).
 ///
-/// The Outbox's general relay courier is #692's; this one carries the answers of notification actions, through
-/// `Outbox.send(through:)`, which marks what went. It keeps no state of its own.
+/// The Outbox's general relay courier is `MailboxCourier` (#1207); this one carries the answers of notification actions,
+/// through `Outbox.send(through:)`, which marks what went, and marks each item it is handed as one for the mailbox alone
+/// before the put (`putsInMailbox`, `OutboxItem.mailbox`): a put may be stored at the relay with its answer lost, and the
+/// same item sent again on the channel, which carries no nonce, would run twice. Where nothing of the item left the phone
+/// (no keys, a new Face ID key waiting, not sealed, the relay not ready, a put refused before it was sent) it answers
+/// `notCarried`, so that the item is not pinned to the mailbox for nothing. It keeps no state of its own.
 struct PushMailbox: OutboxCourier {
     /// What one item needs, read as it is sent: the pairing's two ends and the three keys that write for them.
     struct Ends: Sendable {
@@ -41,19 +45,31 @@ struct PushMailbox: OutboxCourier {
     /// Why nothing went while a new Face ID key waits to be accepted on the Mac.
     static let keyWaits = "Your new Face ID key waits to be accepted on your Mac, so your answer waits on this iPhone until then."
 
+    /// What `put` throws when nothing went to the relay (it was not ready, or the request was refused before it was
+    /// sent): the item is not carried, and keeps no mark. Anything else `put` throws may have reached the relay.
+    struct NotSent: Error, Equatable {}
+
+    var putsInMailbox: Bool { true }
+
+    /// Every item, one handed to the mailbox before among them: it goes only this way, or the general courier's.
+    func carries(_ item: OutboxItem) -> Bool { true }
+
     func deliver(_ item: OutboxItem) async -> OutboxDelivery {
-        guard let ends = await ends() else { return .unreachable(Self.unreachable) }
+        guard let ends = await ends() else { return .notCarried(Self.unreachable) }
         // A presence key made after Face ID was enrolled again signs nothing the Mac takes until the person accepts it
         // there (3.2, #891). Put in the mailbox, the item would be marked as there and its notification taken away, and
         // the Mac would refuse it unseen: it stays here instead, to go once the key is accepted (#1077). A key that
         // cannot be read counts as waiting, as for an attach.
-        if (try? ends.presence.presenceKeyWaits()) != false { return .unreachable(Self.keyWaits) }
+        if (try? ends.presence.presenceKeyWaits()) != false { return .notCarried(Self.keyWaits) }
+        let sealed: Data
+        let id: ItemID
         do {
             // The item's id is its nonce (OutboxItem.make made it once, 16 bytes base64url): the engine takes the
             // request once, however many times the item is put or handed over.
-            guard let id = ItemID(item.id), let params = try? JSON.parse(Data(item.params.utf8)) else {
-                return .unreachable(Self.unreachable)
+            guard let itemID = ItemID(item.id), let params = try? JSON.parse(Data(item.params.utf8)) else {
+                return .notCarried(Self.unreachable)
             }
+            id = itemID
             // The presence signature is asked of the session, which signs asynchronously (4.3): the item is made
             // twice from the same fields, first with throwaway keys for the exact text, then with the device key's
             // signature and the session's (`PresenceSignatures.attach`'s way) — the same `at`, so that the two
@@ -70,12 +86,20 @@ struct PushMailbox: OutboxCourier {
                 deviceKey: DeviceStatementSigner(ends.deviceKey),
                 presenceKey: Presigned(text: text, signature: signature, publicKey: try presenceKey(ends.presence)))
             // Sealed for the Mac's record key, authenticated by the phone's (5.3).
-            let sealed = try SealedItem.seal(
+            sealed = try SealedItem.seal(
                 signed.plaintext, to: ItemAddress(pairing: ends.pairing, reader: .mac, id: id),
                 readerKey: ends.macRecordKey, writerKey: ends.recordKey)
+        } catch {
+            // Not signed or not sealed: nothing left the phone.
+            return .notCarried(Self.unreachable)
+        }
+        do {
             try await put(sealed, id, item.widens)
             return .inMailbox
+        } catch is NotSent {
+            return .notCarried(Self.unreachable)
         } catch {
+            // It may be stored at the relay, its answer lost: it stays marked for the mailbox alone.
             return .unreachable(Self.unreachable)
         }
     }

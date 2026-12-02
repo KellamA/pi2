@@ -453,9 +453,11 @@ extension PushMailbox {
                     deviceKey: deviceKey, presence: link.keyring.session)
             },
             put: { [weak link] item, id, presence in
-                guard let link,
-                      let answer = await link.connection?.putInMailbox(item, id: id, presence: presence, within: PushActions.relayLimit),
-                      answer else { throw RemoteKitError("mailbox", PushMailbox.unreachable) }
+                // Nil: nothing went to the relay (no connection, or its relay not ready), so the item keeps no mark;
+                // false: it may have reached the relay, its answer lost (#1207).
+                guard let link, let answer = await link.connection?.putInMailbox(item, id: id, presence: presence, within: PushActions.relayLimit)
+                else { throw PushMailbox.NotSent() }
+                guard answer else { throw RemoteKitError("mailbox", PushMailbox.unreachable) }
             })
     }
 }

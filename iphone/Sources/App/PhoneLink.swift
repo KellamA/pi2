@@ -340,6 +340,9 @@ final class PhoneLink {
         defer { opening = false }
         if connection == nil {
             connection = await RemoteConnection.paired(keyStore: keyring, store: pairingStore, routes: routes)
+            // The relay's mailbox, both ways (#1207): what the Mac left is kept into the store and the Outbox, and the
+            // Outbox goes to the Mac's mailbox while the Mac is out of reach.
+            connection?.mailbox = PhoneMailbox(store: store, outbox: outbox, recordKey: { [keyring] in try keyring.keys.recordKey() })
         }
         guard paired, keyring.session.state == .open else { return }
         guard let connection else {

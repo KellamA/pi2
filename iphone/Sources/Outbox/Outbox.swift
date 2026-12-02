@@ -9,7 +9,12 @@ import Observation
 ///   each), or refuses it with why. It keeps at most 50 items, what the relay's mailbox takes from one device (5.3).
 /// - **Sending**: `send(through:)` hands the items to the Mac oldest first, one at a time, through a courier the
 ///   session gives (`OutboxCourier`). What the Mac takes leaves the Outbox; what it refuses stays, saying why, with its
-///   text to send again; what could not reach it stops the round, so nothing written later overtakes it.
+///   text to send again; what could not reach it stops the round, so nothing written later overtakes it. Rounds go one
+///   at a time: a round asked for while another runs waits for it, so that the channel's courier and the mailbox's
+///   (#1207) never hold the same item at once.
+/// - **The mailbox** (#1207): an item a mailbox courier is handed is marked as one that goes only that way from then
+///   on (`OutboxItem.mailbox`), before it goes; its place is then `inMailbox` until the Mac's receipt (`receipt`) says
+///   whether it took it.
 /// - **Late**: an item the Mac has not taken within its lifetime (a day; an hour for one that widens reach, 4.3) is not
 ///   sent, and says so.
 @MainActor
@@ -32,6 +37,8 @@ final class Outbox {
     let store: PhoneStore
     /// Whether a round of sending is under way.
     private(set) var sending = false
+    /// Rounds asked for while one ran, in order.
+    @ObservationIgnored private var queued: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private let now: @MainActor () -> Date
 
     init(store: PhoneStore, now: @escaping @MainActor () -> Date = { Date() }) {
@@ -108,58 +115,86 @@ final class Outbox {
 
     // MARK: - Sending
 
-    /// Sends what waits, oldest first, one at a time, through `courier`; a round already under way is not doubled.
+    /// Sends what waits, oldest first, one at a time, through `courier`: what it carries (`OutboxCourier.carries`), the
+    /// rest left as it is. A round asked for while another is under way waits for it to end, then sends what is still
+    /// pending, so that nothing is handed over twice at once.
     @discardableResult
     func send(through courier: some OutboxCourier) async -> Report {
         var report = Report()
-        guard !sending, store.isOpen else { return report }
+        guard store.isOpen else { return report }
+        while sending { await withCheckedContinuation { queued.append($0) } }
+        guard store.isOpen else {
+            if !queued.isEmpty { queued.removeFirst().resume() }
+            return report
+        }
         sending = true
-        defer { sending = false }
+        defer {
+            sending = false
+            if !queued.isEmpty { queued.removeFirst().resume() }
+        }
         expire(into: &report)
         var handed: Set<String> = []
+        let mailbox = courier.putsInMailbox
         // Read afresh each time: the person may add or remove items while one is on its way.
-        while let next = items.first(where: { $0.isPending && !handed.contains($0.id) }) {
+        while let next = items.first(where: { $0.isPending && !handed.contains($0.id) && courier.carries($0) }) {
             handed.insert(next.id)
             if next.isExpired(at: now()) {
                 guard update(next.id, { $0.state = .notSent($0.tooLate) }) else { break }
                 report.notSent.append(next.id)
                 continue
             }
-            // Kept as handed over before it goes, so that if the app stops now it is sent again with the same id.
-            guard update(next.id, { $0.state = .sending }) else { break }
+            let wasMailbox = next.mailbox
+            // Kept as handed over before it goes, so that if the app stops now it is sent again with the same id, and,
+            // for the mailbox, only through the mailbox.
+            guard update(next.id, {
+                $0.state = .sending
+                if mailbox { $0.mailbox = true }
+            }) else { break }
             let outcome = await courier.deliver(next)
+            // What happened meanwhile stands: a receipt that came while it was on its way (#1207), or the person's remove.
+            let stillSending = { (item: OutboxItem) in item.state == .sending }
             switch outcome {
             case .taken:
                 guard (try? store.setOutbox(items.filter { $0.id != next.id })) != nil else { return report }
                 report.taken.append(next.id)
             case .refused(let why):
-                guard update(next.id, { $0.state = .notSent(why) }) else { return report }
+                guard update(next.id, { if stillSending($0) { $0.state = .notSent(why) } }) else { return report }
                 report.notSent.append(next.id)
             case .inMailbox:
                 let date = now()
-                guard update(next.id, { $0.state = .inMailbox(date) }) else { return report }
+                guard update(next.id, { if stillSending($0) { $0.state = .inMailbox(date) } }) else { return report }
                 report.inMailbox.append(next.id)
             case .unreachable(let why):
                 _ = update(next.id) {
+                    guard stillSending($0) else { return }
                     $0.state = .waiting
                     $0.tries += 1
                 }
                 report.stopped = why
                 return report
+            case .notCarried:
+                // Nothing of it left the phone: as it was before this round.
+                guard update(next.id, {
+                    guard stillSending($0) else { return }
+                    $0.state = .waiting
+                    $0.mailbox = wasMailbox
+                }) else { return report }
             }
         }
         return report
     }
 
     /// The Mac's receipt for an item it found in its mailbox (5.3): taken, or refused with why ("This is no longer
-    /// waiting…", "Not sent: more than a day passed…").
-    func receipt(for id: String, taken: Bool, why: String? = nil) {
-        guard items.contains(where: { $0.id == id }) else { return }
+    /// waiting…", "Not sent: more than a day passed…"). Whatever state the item is in, the receipt is the Mac's word and
+    /// settles it: one marked too late that the Mac did take leaves the Outbox. Answers whether the Outbox is as the
+    /// receipt says, on disk (true for an id it does not hold); false when it could not be kept (the store closed).
+    @discardableResult
+    func receipt(for id: String, taken: Bool, why: String? = nil) -> Bool {
+        guard items.contains(where: { $0.id == id }) else { return true }
         if taken {
-            try? store.setOutbox(items.filter { $0.id != id })
-        } else {
-            _ = update(id) { $0.state = .notSent(why ?? "Your Mac did not take this.") }
+            return (try? store.setOutbox(items.filter { $0.id != id })) != nil
         }
+        return update(id) { $0.state = .notSent(why ?? "Your Mac did not take this.") }
     }
 
     /// Marks as not sent what waited past its lifetime: what was never sent, and what lies in the mailbox with no
