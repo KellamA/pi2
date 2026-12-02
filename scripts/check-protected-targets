@@ -258,11 +258,15 @@ fi
 # the reading above follows only the links on a target's own path, but SwiftPM follows a link inside a target's folder
 # too, so a target whose plain folder held a link to pi2-peer's would be built from pi2-peer's sources; and a link
 # inside a protected folder that led out of it would put what it is built from outside the owner's paths. There is
-# none today. A link elsewhere in app/ that no target is built from (a build's output has some) is not this check's.
+# none today. The same in every folder SwiftPM builds a target with no path from (Plugins, Tests, Source, src, srcs
+# besides Sources), whatever this check makes of which target a link there would reach (#1187's security read). A link
+# elsewhere in app/ that no target is built from (a build's output has some) is not this check's.
 while IFS= read -r link; do
-	fail "${link#"$root"/} is a symbolic link, and none may be under app/Sources or in a folder a target is built from: SwiftPM follows it, so a target would be built from wherever it leads"
+	fail "${link#"$root"/} is a symbolic link, and none may be under app/Sources, another folder SwiftPM builds targets from by default, or a folder a target is built from: SwiftPM follows it, so a target would be built from wherever it leads"
 done < <({
-	find "$root/app/Sources" -type l 2>/dev/null
+	for folder in Sources Source src srcs Tests Plugins; do
+		find "$root/app/$folder" -type l 2>/dev/null
+	done
 	jq -j --argjson defaults "$defaults" '.targets[] | .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path
 		| if (.sources // []) | length > 0 then (.sources[] | $path + "/" + .) else $path end
 		| select(test("[[:cntrl:]]") | not) | . + "\u0000"' "$dump" |

@@ -276,6 +276,14 @@ mkdir -p "$T/linked/app/Plugins/Gen"
 printf 'let x = 1\n' >"$T/linked/app/Plugins/Gen/plugin.swift"
 ln -s ../Sources/pi2-peer "$T/linked/app/Plugins/inner"
 tree_case "a lone plugin gen beside the folder Plugins/Gen, and a link in Plugins" "app/Plugins/inner is a symbolic link" ".targets += [$gen | .name = \"gen\"]"
+# A link in any folder SwiftPM builds targets from by default is refused, as under app/Sources, whichever target this
+# check makes of it (#1187's security read).
+for folder in Plugins Tests src; do
+	fresh_tree
+	mkdir -p "$T/linked/app/$folder/Some"
+	ln -s ../../Sources/pi2-peer "$T/linked/app/$folder/Some/inner"
+	tree_case "a link in app/$folder, no target named for its folder" "app/$folder/Some/inner is a symbolic link" "."
+done
 fresh_tree
 mkdir -p "$T/linked/app/Tests/Checks"
 jq '.targets += [{name: "Checks", type: "test", dependencies: [], exclude: [], resources: [], settings: []}]' "$T/good.json" >"$T/case.json"
