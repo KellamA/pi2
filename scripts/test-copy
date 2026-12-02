@@ -57,7 +57,9 @@ Usage: scripts/test-copy <command> [arguments]
                                    makes (a conversation of that many entries, or a demo project), then stops, so the
                                    first start finds it there. --remote turns on remote access for a phone in the
                                    simulator (pair): the copy's own development pi² Remote, on 127.0.0.1 alone, with
-                                   no Bonjour and no Keychain, its keys and devices in the copy's data folder.
+                                   no Bonjour and no Keychain, its keys and devices in the copy's data folder, and the
+                                   relay switch off, which needs no relay's address: the phone pairs on its home
+                                   path.
   pair <suffix> [--sim <name>] [--show <route>] [--env NAME=VALUE]
                                    Pair the debug build in a simulator of your own (scripts/iphone-sim create; pi2-N
                                    for a copy test-N unless --sim names another) with a copy started with --remote, with
@@ -285,13 +287,6 @@ PHONE_ADDRESS="" FORWARD_PID="" FORWARD_START="" FORWARD_EXE=""
 # claim with no App Attest attestation, which a simulator cannot make (devices.ts, docs/iphone.md 10). A development
 # engine alone honours it (testswitches.ts).
 REMOTE_ENV=PI2_PAIR_UNATTESTED=1
-# The relay address the copy's engine is given: the engine opens no pairing without one (devices.ts, pairStart), and no
-# relay runs. An address on loopback where nothing of pi² listens. It is not a port nobody can use: only root can bind
-# 127.0.0.1:9 itself, but on macOS any process may bind *:9, which takes connections to 127.0.0.1:9. So remote_on turns
-# the relay switch off: pi² Remote has a relay client now (#678), and with the switch on it would register there at the
-# first pairing. With it off, pi² Remote makes the pairing's id itself and dials no relay (RelayEnd.register), and the
-# phone pairs and attaches over the home path; the address is only what the pairing's code names.
-REMOTE_RELAY=ws://127.0.0.1:9/v1
 TEST_ENV=()
 # Only explicit demo switches may cross the clean launch boundary. Never accept an open-ended PI2_* prefix:
 # PI2_HOME and the Keychain service are owned by this script, and future switches may weaken isolation.
@@ -758,12 +753,14 @@ from_json() {
 
 # start --remote: remote access on in the copy's engine, as the person would turn it on in Settings › Devices, with the
 # preview on, Find on this network on (the home path, which a development pi² Remote holds on 127.0.0.1 alone),
-# Direct from any address off, the relay off, and REMOTE_RELAY, on loopback, where nothing of pi² listens. pi² Remote
-# itself starts only with a pairing.
+# Direct from any address off, and the relay off, with no address: with the switch off the engine needs none (#1169,
+# #1182), and the code it makes names no relay, so pi² Remote makes the pairing's id itself and dials none
+# (RelayEnd.register), and the phone pairs and attaches over the home path. pi² Remote itself starts only with a
+# pairing.
 remote_on() {
 	local out
-	out=$(engine_call devices.set "{\"on\":true,\"preview\":true,\"home\":true,\"direct\":false,\"relay\":false,\"relayAddress\":\"$REMOTE_RELAY\"}")
-	[[ $(from_json 'r.remote.on && r.remote.preview && r.remote.home && !r.remote.direct && !r.remote.relay && r.relay' <<<"$out") == "$REMOTE_RELAY" ]] ||
+	out=$(engine_call devices.set "{\"on\":true,\"preview\":true,\"home\":true,\"direct\":false,\"relay\":false}")
+	[[ $(from_json 'r.remote.on && r.remote.preview && r.remote.home && !r.remote.direct && !r.remote.relay' <<<"$out") == true ]] ||
 		die "the copy's engine did not turn remote access on as asked: $out"
 }
 
