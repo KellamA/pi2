@@ -51,6 +51,8 @@ const home = mkdtempSync(join(tmpdir(), "pi2-settingslog-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-settingslog-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 process.env.PI2_LOGIN_SHELL ??= "off";
+// The demo model runs the conversations below (a project's orchestrator and an agent under Ask first) quickly enough not to matter.
+process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 // Nothing here writes a sign-in; a service of its own all the same, so nothing reads the person's.
 const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-settingslog-${process.pid}`, PI2_APP_BUNDLE: standInApp() };
 
@@ -73,6 +75,8 @@ const linesOf = (id: string, from: number) =>
 		.slice(from)
 		.split("\n")
 		.filter((line) => line.includes(`[pi2-engine] agent ${id}: `));
+/** A line as `linesOf` gives it, from the engine's tag on, to compare whole. */
+const bare = (line: string) => line.slice(line.indexOf("[pi2-engine]"));
 /** Waits for the next such line after `from`, and answers it: each check below ends with a change that writes one. */
 const next = (id: string, from: number) => until(`a line about ${id} in engine.log`, () => linesOf(id, from)[0]);
 
@@ -138,6 +142,104 @@ try {
 	await client.call("memory.setEnabled", { agentId: id, enabled: true });
 	assert.match(await next(id, from), /settings changed by the person in the app: memory: off → on$/, "a removal of a command it did not have wrote nothing");
 	step("Allow everything, an allowed command and the memory switch: a line for each change, none for no change");
+
+	// ---- The other ways the person makes or changes an agent (#1190): a duplicate, an agent added to a project, Update
+	// from template, a removed project agent put back, and an approval answered "rule".
+
+	// An agent as the app is sent it, by its id.
+	const stored = (agentId: string) => (client.events.agents?.agents as { id: string; removedAt?: number }[] | undefined)?.find((agent) => agent.id === agentId);
+	const TEMPLATE_TEXT = "Check the sources before you write, and never quote this line";
+	from = logged.length;
+	const template = (await client.call("agents.save", { agent: { name: "Researcher", access: "read", instructions: TEMPLATE_TEXT } })).id as string;
+	await next(template, from);
+
+	// A duplicate: a made line, with what it may reach, and nothing of the source's instructions.
+	from = logged.length;
+	const duplicate = (await client.call("agents.duplicate", { id: template })).id as string;
+	assert.equal(bare(await next(duplicate, from)), `[pi2-engine] agent ${duplicate}: made by the person in the app: access: none → read; name: changed; instructions: changed`);
+	step("a duplicate: a line saying it was made, with its reach, and none of the instructions' text");
+
+	// The project: its orchestrator's conversation is where the person removes an agent through the project's tools.
+	const { id: projectId, conversation: parent } = (await client.call("projects.create", { folder: work })) as { id: string; conversation: number };
+	await client.call("conversation.open", { id: parent });
+	await client.until("the orchestrator's conversation", () => client.conversations.get(parent)?.state);
+
+	// An agent added to the project, from a template and from settings: a made line each.
+	from = logged.length;
+	const research = (await client.call("projects.addAgent", { projectId, template })).id as string;
+	assert.equal(
+		bare(await next(research, from)),
+		`[pi2-engine] agent ${research}: made by the person in the app: access: none → read; name: changed; instructions: changed; folder: changed`,
+	);
+	from = logged.length;
+	const helper = (await client.call("projects.addAgent", { projectId, agent: { name: "Helper", access: "ask", browser: { enabled: true } } })).id as string;
+	assert.equal(bare(await next(helper, from)), `[pi2-engine] agent ${helper}: made by the person in the app: access: none → ask; browser: off → on; name: changed; folder: changed`);
+	step("an agent added to a project, from a template or from settings: a line saying it was made");
+
+	// Update from template: the settings it brought, and the memory switch with them, in one line.
+	const SECOND_TEXT = "Read the sources twice before writing, and never quote this line";
+	await client.call("agents.save", { agent: { id: template, name: "Researcher", access: "full", instructions: SECOND_TEXT } });
+	await client.call("memory.setEnabled", { agentId: template, enabled: true });
+	from = logged.length;
+	assert.equal((await client.call("agents.updateFromTemplate", { id: research, apply: true })).applied, true);
+	assert.equal(bare(await next(research, from)), `[pi2-engine] agent ${research}: settings changed by the person in the app: access: read → full; memory: off → on; instructions: changed`);
+	// Nothing left to bring: no line at all, the next change's being the first.
+	from = logged.length;
+	await client.call("agents.updateFromTemplate", { id: research, apply: true });
+	await client.call("memory.setEnabled", { agentId: helper, enabled: true });
+	await next(helper, from);
+	await client.call("engine.info");
+	assert.deepEqual(linesOf(research, from).map(bare), [], "an update that brings nothing wrote no line");
+	step("Update from template: one line for the settings it brought, the memory switch among them, and none for nothing to change");
+	for (const text of [TEMPLATE_TEXT, SECOND_TEXT, "Check the sources", "never quote this line"]) assert.ok(!logged.includes(text), `engine.log holds nothing of what the person wrote: ${text}`);
+
+	// Restore: nothing for an agent that is not removed; a line of its own once it is.
+	from = logged.length;
+	await client.call("agents.restore", { id: research });
+	await client.call("memory.setEnabled", { agentId: helper, enabled: false });
+	await next(helper, from);
+	await client.call("engine.info");
+	assert.deepEqual(linesOf(research, from).map(bare), [], "restoring an agent that is not removed wrote nothing");
+	/** Runs a `project_agents` call in the project's conversation, and waits for its run to end. */
+	const projectTool = async (args: Record<string, unknown>) => {
+		const tools = () => ((client.conversations.get(parent)?.items ?? []) as { kind: string }[]).filter((item) => item.kind === "tool").length;
+		const before = tools();
+		await client.call("submit", { id: parent, text: `/tool project_agents ${JSON.stringify(args)}` });
+		await client.until("the tool's answer", () => {
+			const conversation = client.conversations.get(parent);
+			return conversation !== undefined && conversation.state.busy === false && tools() > before ? conversation : undefined;
+		});
+	};
+	await projectTool({ action: "remove", agent: "Researcher" });
+	await client.until("the agent removed", () => stored(research)?.removedAt !== undefined);
+	from = logged.length;
+	await client.call("agents.restore", { id: research });
+	assert.equal(
+		bare(await next(research, from)),
+		`[pi2-engine] agent ${research}: restored by the person in the app: access: none → full; name: changed; instructions: changed; folder: changed`,
+	);
+	step("a removed project agent put back: a line of its own, with what it may reach; none for one not removed");
+
+	// An approval answered "rule" keeps an allowed command for the agent, and says so as `rules.add` does.
+	const asker = (await client.call("agents.save", { agent: { name: "Asker", access: "ask" } })).id as string;
+	const { id: asking } = await client.call("conversation.create", { agentId: asker });
+	await client.call("conversation.open", { id: asking });
+	await client.until("the conversation under Ask first", () => client.conversations.get(asking)?.state);
+	// The agent it runs as: one the engine carried into a project is a copy, and the rule goes to that one (carryover.ts).
+	const askerRuns = await client.until("the conversation's agent", () =>
+		(client.events.library?.conversations as { id: number; runsAs?: string }[] | undefined)?.find((row) => row.id === asking)?.runsAs,
+	);
+	from = logged.length;
+	void client.call("submit", { id: asking, text: "/bash echo hello" });
+	const approval = await client.until("an approval offering a rule", () =>
+		(client.events.inbox?.items as { kind: string; tool?: string; rule?: unknown; id: string }[] | undefined)?.find((item) => item.kind === "approval" && item.tool === "bash" && item.rule !== undefined),
+	);
+	await client.call("inbox.decide", { id: approval.id, decision: "rule" });
+	// The rule the engine offered is the command's first word, as rules.ts keeps it, and the line says only that it was
+	// answered in an approval: the hook that keeps it does not know whether the app or a paired device answered.
+	assert.equal(bare(await next(askerRuns, from)), `[pi2-engine] agent ${askerRuns}: settings changed by the person, answering an approval: allowed commands: +echo`);
+	await client.until("the run over", () => client.conversations.get(asking)?.state?.busy === false);
+	step("an approval answered rule: the allowed command it keeps is said, and only that it was answered in an approval");
 } finally {
 	client.close();
 	await stop(engine);

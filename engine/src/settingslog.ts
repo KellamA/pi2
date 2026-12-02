@@ -1,5 +1,7 @@
 // The line engine.log keeps for each change the person makes to an agent's settings (#1155): a save in the app or from a
-// paired device (`agents.save`), Allow everything turned on or off, an allowed command added or removed, the memory switch.
+// paired device (`agents.save`), Allow everything turned on or off, an allowed command added or removed (in an agent's
+// settings, or by an approval answered "rule"), the memory switch; and the other ways the person makes or changes an
+// agent (#1190): a duplicate, an agent added to a project, Update from template, and a removed project agent put back.
 // The agents document keeps only its latest revision and `pi2.changes` only the changes agents make through tools, so
 // without this line nothing could say later whether, or when, an agent was allowed to act without asking.
 //
@@ -20,6 +22,12 @@ const MAX_ENTRY = 60;
 export function changedBy(client: Pick<Client, "device"> | undefined): string {
 	return client?.device === undefined ? "by the person in the app" : `by the person from the paired device ${client.device.id}`;
 }
+
+/**
+ * Who made the change when an approval was answered "rule", which keeps an allowed command: known to be the person,
+ * but not whether they answered it in the app or from a paired device, so the line says only what is known (#1190).
+ */
+export const BY_APPROVAL = "by the person, answering an approval";
 
 const onOff = (value: unknown) => (value === true ? "on" : "off");
 
@@ -117,4 +125,13 @@ export function settingsChanged(before: AgentProfile | undefined, after: AgentPr
 export function settingsLine(agentId: string, parts: readonly string[], by: string, made = false): string | null {
 	if (parts.length === 0) return null;
 	return `agent ${agentId}: ${made ? "made" : "settings changed"} ${by}: ${parts.join("; ")}`;
+}
+
+/**
+ * The line for a removed project agent the person puts back: `agent forge: restored by the person in the app: access: read`.
+ * What the agent may reach is named as it is for a new agent, since a restore is the agent's reach coming back (#1190).
+ */
+export function restoredLine(agentId: string, agent: AgentProfile, by: string): string {
+	const parts = settingsChanged(undefined, agent);
+	return `agent ${agentId}: restored ${by}${parts.length === 0 ? "" : `: ${parts.join("; ")}`}`;
 }

@@ -17,9 +17,11 @@
 
 import { realpathSync } from "node:fs";
 import type { Tx } from "@earendil-works/pi-durable";
+import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature, FeatureParts } from "./features.ts";
 import { allProjects, inProject, PROJECT_ARCHIVED, type Project, projectDeleted, projectOf } from "./projects.ts";
+import { changedBy, restoredLine, settingsChanged, settingsLine } from "./settingslog.ts";
 import { type AgentProfile, agentOf, Agents } from "./state.ts";
 
 /** What `agents.save` refuses for a project agent given a folder that is not its project's (3.3). */
@@ -195,6 +197,16 @@ export async function removeAgentIn(tx: Tx, id: string): Promise<void> {
 export const projectAgents: Feature = (host, engine) => {
 	wired = { host, engine };
 
+	/**
+	 * The line engine.log keeps for an agent the person made, with what it may reach, as for a new agent (#1190,
+	 * settingslog.ts): a copy of a template, or one made from settings. `saveAgent` answers only its id.
+	 */
+	const logMade = (id: string, client: Client | undefined): void => {
+		const agent = engine.agents()[id];
+		const line = agent === undefined ? null : settingsLine(id, settingsChanged(undefined, agent), changedBy(client), true);
+		if (line !== null) engine.log(line);
+	};
+
 	/** A project that exists and was not deleted; for a change, one not archived either (4.1). */
 	const projectFor = (value: unknown, changing: boolean): Project => {
 		const project = typeof value === "string" ? allProjects()[value] : undefined;
@@ -254,20 +266,27 @@ export const projectAgents: Feature = (host, engine) => {
 			 * `{ projectId, template?, agent? }`: an agent of the project, a copy of `template` or made from `agent` (the
 			 * fields `agents.save` takes), with the same checks as `agents.save`. Answers `{ id }`.
 			 */
-			"projects.addAgent": async (params) => {
+			"projects.addAgent": async (params, connection) => {
 				const project = projectFor(params.projectId, true);
 				if (params.template !== undefined && params.agent !== undefined) throw new Error("Give a template to copy, or the agent's settings, not both");
-				if (params.template !== undefined) return copyTemplate(project, params.template);
-				if (params.agent === null || typeof params.agent !== "object" || Array.isArray(params.agent)) throw new Error("agent must be the agent's settings, or give a template to copy");
-				return engine.saveAgent({ ...(params.agent as Partial<AgentProfile>), id: undefined }, { project: project.id });
+				let id: string;
+				if (params.template !== undefined) ({ id } = await copyTemplate(project, params.template));
+				else {
+					if (params.agent === null || typeof params.agent !== "object" || Array.isArray(params.agent)) throw new Error("agent must be the agent's settings, or give a template to copy");
+					({ id } = await engine.saveAgent({ ...(params.agent as Partial<AgentProfile>), id: undefined }, { project: project.id }));
+				}
+				logMade(id, connection as Client | undefined);
+				return { id };
 			},
 			/** `{ id }`: put back a project agent removed through a tool. Nothing to do for one not removed. */
-			"agents.restore": async (params) => {
+			"agents.restore": async (params, connection) => {
 				const agent = typeof params.id === "string" ? engine.agents()[params.id] : undefined;
 				if (agent?.projectId === undefined) throw new Error(`Unknown agent: ${String(params.id)}`);
 				projectFor(agent.projectId, true);
 				if (agent.removedAt === undefined) return {};
 				await engine.harness().commit(async (tx) => void delete (await tx.doc(Agents)).agents[agent.id]?.removedAt, engine.context());
+				// Its reach comes back with it, said as it is for a new agent (#1190, settingslog.ts).
+				engine.log(restoredLine(agent.id, agent, changedBy(connection as Client | undefined)));
 				return {};
 			},
 			/**
@@ -275,7 +294,7 @@ export const projectAgents: Feature = (host, engine) => {
 			 * changes it, through `agents.save`'s checks, and notes when the copy was brought up to date. With `apply` false
 			 * or absent it changes nothing, and is allowed in an archived project.
 			 */
-			"agents.updateFromTemplate": async (params) => {
+			"agents.updateFromTemplate": async (params, connection) => {
 				if (params.apply !== undefined && typeof params.apply !== "boolean") throw new Error("apply must be true or false");
 				const copy = projectAgent(params.id);
 				projectFor(copy.projectId, params.apply === true);
@@ -287,15 +306,23 @@ export const projectAgents: Feature = (host, engine) => {
 				if (params.apply !== true) return { changes, applied: false };
 				const settings = Object.fromEntries(changes.filter((change) => change.setting !== "memory").map((change) => [change.setting, structuredClone(change.template)]));
 				const now = Date.now();
+				const before = structuredClone(copy);
 				await engine.saveAgent(
 					{ ...settings, id: copy.id, name: copy.name },
 					{ marks: { template: { id: template.id, copiedAt: now, templateUpdatedAt: template.updatedAt ?? template.createdAt } } },
 				);
-				if (changes.some((change) => change.setting === "memory")) {
-					// Called unbound, as every handler is (#1131).
+				const switchChanged = memory.copy !== memory.template && memoryFeature() !== undefined;
+				if (switchChanged) {
+					// Called unbound, as every handler is (#1131), and with no connection: this request writes one line for everything
+					// it changed, the memory switch among it, and a handler given no connection writes none of its own (#1190).
 					const setEnabled = memoryFeature()?.handlers?.["memory.setEnabled"];
 					await setEnabled?.({ agentId: copy.id, enabled: memory.template });
 				}
+				// One line for everything this request changed, the memory switch with the rest (#1190, settingslog.ts).
+				const after = engine.agents()[copy.id];
+				const parts = after === undefined ? [] : settingsChanged(before, after, switchChanged ? { before: memory.copy, after: memory.template } : undefined);
+				const line = settingsLine(copy.id, parts, changedBy(connection as Client | undefined));
+				if (line !== null) engine.log(line);
 				return { changes, applied: true };
 			},
 		},
