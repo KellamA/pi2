@@ -129,9 +129,14 @@ try {
 	await client.call("rules.remove", { agentId: id, folder: work, words: ["npm", "test"] });
 	assert.match(await next(id, from), /allowed commands: −npm test$/, "one it had already wrote nothing; removing it did");
 	assert.ok(!logged.includes(work), "the allowed command's folder is not given");
+	// A removal of a command the agent does not have (never allowed, or removed already) removes nothing, and says
+	// nothing: the memory switch's line after them is the first line about the agent.
 	from = logged.length;
+	for (const words of [["npm", "run", "lint"], ["npm", "test"]]) {
+		await client.call("rules.remove", { agentId: id, folder: work, words }).catch(() => undefined);
+	}
 	await client.call("memory.setEnabled", { agentId: id, enabled: true });
-	assert.match(await next(id, from), /settings changed by the person in the app: memory: off → on$/);
+	assert.match(await next(id, from), /settings changed by the person in the app: memory: off → on$/, "a removal of a command it did not have wrote nothing");
 	step("Allow everything, an allowed command and the memory switch: a line for each change, none for no change");
 } finally {
 	client.close();
