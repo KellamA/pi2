@@ -1890,7 +1890,13 @@ async function renewalDue(pairing: string, word: Record<string, unknown>): Promi
 	const mine = ours?.pairing === pairing && !state.devices.some((device) => device.pairedAt >= ours.at) ? ours : null;
 	if (mine !== null) {
 		const age = Math.max(Date.now() - mine.at, performance.now() - mine.since);
-		return age >= PENDING_FRESH_MS ? `registered ${Math.round(age / 60_000)} minutes ago, and no phone was added` : null;
+		if (age < PENDING_FRESH_MS) return null;
+		// Only while the relay can be reached, as its answer to this Mac shows (#1220's security read, suggestion 4): with
+		// the relay down or silent, the new registration would fail and leave no code at all, where the old pairing still
+		// pairs at home, and the relay that deletes it is not there to.
+		const answer = word.state === "connecting" ? await remoteHooks.relayWord(RELAY_VERDICT_WAIT_MS, true) : word;
+		if (said() !== null) return said();
+		return answer?.state === "ready" ? `registered ${Math.round(age / 60_000)} minutes ago, and no phone was added` : null;
 	}
 	if (word.state === "connecting") await remoteHooks.relayWord(RELAY_VERDICT_WAIT_MS, true);
 	return said();

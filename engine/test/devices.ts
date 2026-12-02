@@ -2734,7 +2734,10 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	const hereWord = (state: string, more: Record<string, unknown> = {}) => ({ available: state === "ready", state, registered: "here", address: at, ...more });
 	Object.assign(remoteHooks, {
 		ready: async () => ({ addresses: ["127.0.0.1:4242"] }),
-		relayWord: async (_within: number, wantSettled?: boolean) => (wantSettled === true ? settled : first),
+		relayWord: async (_within: number, wantSettled?: boolean) => {
+			asked.push(wantSettled === true);
+			return wantSettled === true ? settled : first;
+		},
 		lastRelayWord: () => first,
 	});
 	const registerFresh = async () => {
@@ -2828,6 +2831,32 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
 	await cancel();
 	step("a pairing this engine registered that a phone was paired on, since revoked with nothing owed, is not registered anew at nine minutes: the relay added a phone, so it is no longer pending (#1220's security read)");
+
+	// (11) Past nine minutes with the relay out of reach: the old pairing is kept, since a new registration would fail and
+	// leave no code, where the old one still pairs at home. Registered anew once the relay answers (#1220's security
+	// read, suggestion 4).
+	const unreached = await registerFresh();
+	for (const [what, now, then, waited] of [
+		["pi² Remote still connecting, then the relay down", hereWord("connecting"), hereWord("down", { why: "the connection to the relay was lost", retryAt: Date.now() + 30_000 }), true],
+		["pi² Remote still connecting, and no answer within the wait", hereWord("connecting"), null, true],
+		["the relay down already", hereWord("down", { why: "the connection to the relay was lost", retryAt: Date.now() + 30_000 }), null, false],
+	] as const) {
+		first = now;
+		settled = then;
+		reset();
+		const kept = await later(PENDING_FRESH_MS + 1_000, pairStart);
+		assert.equal(kept, unreached, `kept: ${what}`);
+		assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), `nothing forgotten or registered: ${what}`);
+		assert.equal(asked.includes(true), waited, `the relay's answer awaited only while connecting: ${what}`);
+		await cancel();
+	}
+	first = hereWord("connecting");
+	settled = hereWord("ready");
+	reset();
+	const reached = await later(PENDING_FRESH_MS + 1_000, pairStart);
+	assert.ok(reached !== unreached && reached === registers[0], "the relay answering: a new pairing");
+	await cancel();
+	step("past nine minutes, a pairing this engine registered is kept while the relay is down or silent, so that a code still opens at home; registered anew once the relay answers this Mac (#1220's security read)");
 
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
