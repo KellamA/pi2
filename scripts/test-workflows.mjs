@@ -309,8 +309,10 @@ function job(body, first) {
 	const text = body.join('\n');
 	const permissions = readPermissions(body);
 	// The job's own lines only, comments left out, so that a comment naming a secret or a command does not count.
-	// Trailing comments stay: ` # ` inside a quoted shell argument is no comment.
-	const code = body.filter(line => !/^\s*#/.test(line)).join('\n');
+	// Trailing comments stay: ` # ` inside a quoted shell argument is no comment. Nor is a line of a script starting `#`
+	// inside a quoted string, nor one of a block's text (#1186).
+	const comments = yamlComments(text);
+	const code = body.filter((_, i) => !comments[i]).join('\n');
 	return { text, code, body, first, needs: readNeeds(body), permissions, environment: readEnvironment(body), secrets: namesSecrets(text) };
 }
 
@@ -433,13 +435,29 @@ const SLASH_COMMENTS = /\.(?:mjs|mts|cjs|cts|js|ts|swift)$/;
 
 /** Whether each line of `text` is a whole-line comment, which runs nothing. With `slashes`, a line starting `//`, one
  * starting `/*` with nothing after its `*\/`, a line starting `*` inside such a comment, and a first line `#!`;
- * otherwise a line starting `#`. Never more lines than the rule before #1136 (any line starting `#`, `//`, `/*` or `*`),
- * so a reading that used that rule is never weakened by this one. */
+ * otherwise a line starting `#` where the shell reads a comment: not one inside a quoted string over several lines, nor
+ * a line of a here-document's text, which `echo "a` / `#"; npm install; echo "` would hide (#1186), and none at all in
+ * text the shell reader cannot read to its end. Never more lines than the rule before #1136 (any line starting `#`,
+ * `//`, `/*` or `*`), so a reading that used that rule is never weakened by this one. */
 function commentLines(text, slashes) {
 	let block = false;
+	let starts = null;
+	let offset = 0;
 	return text.split('\n').map((line, i) => {
 		const t = line.trimStart();
-		if (!slashes) return t.startsWith('#');
+		const at = offset + line.length - t.length;
+		offset += line.length + 1;
+		if (!slashes) {
+			if (!t.startsWith('#')) return false;
+			if (!starts) {
+				try {
+					starts = new Set(readShell(text).comments);
+				} catch {
+					starts = new Set();
+				}
+			}
+			return starts.has(at);
+		}
 		if (i === 0 && t.startsWith('#!')) return true;
 		if (t.startsWith('//')) return true;
 		const opens = !block && t.startsWith('/*');
@@ -452,6 +470,27 @@ function commentLines(text, slashes) {
 		block = false;
 		return (opens || t.startsWith('*')) && t.slice(close + 2).trim() === '';
 	});
+}
+
+/** Whether each line of a workflow's text, or of a job's, is a comment: a line of its structure starting `#`, which YAML
+ * reads as one, or a line of a `run: |` script the shell reads as one (`commentLines`). Never a line of another block's
+ * text, nor a line of a script inside a quoted string or a here-document (#1186). */
+function yamlComments(text) {
+	const lines = text.split('\n');
+	const structural = new Set(structuralLines(text).map(({ number }) => number - 1));
+	const out = lines.map((line, i) => structural.has(i) && /^\s*#/.test(line));
+	lines.forEach((line, i) => {
+		const start = structural.has(i) ? LINE_START.exec(bare(line)) : null;
+		if (start?.[2] !== 'run' || !/^\|[-+0-9]*$/.test(bare(line).slice(start[0].length))) return;
+		let end = i + 1;
+		while (end < lines.length && !structural.has(end)) end++;
+		const block = lines.slice(i + 1, end);
+		const indent = Math.min(...block.filter(text => text.trim()).map(text => /^ */.exec(text)[0].length));
+		commentLines(block.map(text => text.slice(indent)).join('\n'), false).forEach((comment, k) => {
+			out[i + 1 + k] = comment;
+		});
+	});
+	return out;
 }
 
 /** A script's text without its whole-line comments, which run nothing, by its kind (`commentLines`). */
@@ -470,9 +509,11 @@ const REDIRECTS = new Set(['&>>', '<<<', '<<-', '&>', '>>', '<<', '<>', '>&', '<
  * one for each command substitution (`$(…)`, backticks), process substitution and unquoted here-document's
  * substitutions, since the shell runs those too. Quotes, escapes, comments, `${…}`, `$((…))`, `((…))`, an array's
  * elements and here-documents' text are read as such, never as commands. Throws, with the offset, for code it cannot
- * read to the end: a quote, a substitution or a here-document never closed. */
+ * read to the end: a quote, a substitution or a here-document never closed. `comments` holds the offset of each `#`
+ * the shell reads as the start of a comment (#1186). */
 function readShell(code) {
 	const units = [];
+	const comments = [];
 	const fail = (at, why) => {
 		throw Object.assign(new Error(why), { at });
 	};
@@ -602,6 +643,7 @@ function readShell(code) {
 				continue;
 			}
 			if (c === '#') {
+				comments.push(i);
 				while (i < limit && code[i] !== '\n') i++;
 				continue;
 			}
@@ -663,7 +705,7 @@ function readShell(code) {
 		return i;
 	}
 	unit(0, null);
-	return units;
+	return Object.assign(units, { comments });
 }
 
 /** The folders a script may run a program from by its absolute path: the system's own, which a job does not make. */
@@ -1515,11 +1557,12 @@ const LOADS_CODE = [
  * together: with the lines a `\` at their end carries it on to, and without quotes and backslashes, so that a name spelt
  * in pieces (`BA""SH_ENV`, `E\NV`, `"$GITHUB\` then `_ENV"`) is found too (#1160). In a module or Swift, every line, its
  * comments too: a `/*` or `//` inside a string or a template literal would make a line of code look like one, and no
- * comment of a real file names these (#1160). `zsh` for a script zsh runs. */
-function loadsCode(text, where, first = 1, slashes = false, zsh = false) {
+ * comment of a real file names these (#1160). `zsh` for a script zsh runs; `yaml` for a workflow's text, whose comments
+ * are its structure's and its scripts' (`yamlComments`, #1186). */
+function loadsCode(text, where, first = 1, slashes = false, zsh = false, yaml = false) {
 	const found = [];
 	const lines = text.split('\n');
-	const comments = slashes ? lines.map(() => false) : commentLines(text, false);
+	const comments = slashes ? lines.map(() => false) : yaml ? yamlComments(text) : commentLines(text, false);
 	const kinds = new Set(['all', ...(slashes ? [] : ['shell']), ...(zsh ? ['zsh'] : [])]);
 	lines.forEach((line, i) => {
 		if (comments[i]) return;
@@ -1633,7 +1676,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 	if (!holders.length) return { faults, unfollowed };
 	// The workflow's own `env:` and `defaults:` reach every job, wherever they stand. Its `defaults:` could give every
 	// step another folder or shell than the one followed here: refused where a job holds a key, as release.yml's are.
-	faults.push(...loadsCode(around, file));
+	faults.push(...loadsCode(around, file, 1, false, false, true));
 	around.split('\n').forEach((line, i) => {
 		if (/^defaults:/.test(line)) faults.push(`${file}:${i + 1}: ${line.trim()}: the workflow's own defaults, which this check does not read: give the job its defaults: (defaults:, run:, working-directory:) or the step its working-directory:`);
 	});
@@ -1651,11 +1694,12 @@ function loadedBesideSteps(workflow, text, readScript) {
 	const copies = KEY_HOLDER_COPIES.filter(c => c.workflow === workflow);
 	const copied = new Map(copies.map(c => [c, 0]));
 	const blocks = new Map(copies.map(c => [c, stepAt(text, c.step)]));
+	const workflowComments = yamlComments(text);
 	for (const c of copies) {
 		const at = blocks.get(c);
 		if (at.length !== 1) faults.push(`${file}: the step excepted for ${c.why}, which writes the copy and runs it, is there ${at.length} times as KEY_HOLDER_COPIES holds it, not once: any change to that step must change its copy in KEY_HOLDER_COPIES in the same change, where a reviewer reads it`);
 		text.split('\n').forEach((line, i) => {
-			if (/^\s*#/.test(line) || !c.names.test(line) || at.some(([from, to]) => i + 1 >= from && i + 1 <= to)) return;
+			if (workflowComments[i] || !c.names.test(line) || at.some(([from, to]) => i + 1 >= from && i + 1 <= to)) return;
 			faults.push(`${file}:${i + 1}: ${line.trim()}: names the copy excepted for ${c.why} outside the step that writes and runs it: leave it to that step`);
 		});
 	}
@@ -1684,7 +1728,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 			if (key) faults.push(`${file}:${j.first + i}: ${line.trim()}: a job that holds a key run ${key === 'container' ? 'in a container, whose image every step runs in' : 'beside services, images of their own'}: run it on the runner itself, with no ${key}:`);
 		});
 		yamlFaults(j.body, j.first);
-		faults.push(...loadsCode(j.body.join('\n'), file, j.first));
+		faults.push(...loadsCode(j.body.join('\n'), file, j.first, false, false, true));
 		const read = runScripts(j, file, { readDefaults: workflow !== 'release.yml' });
 		const followed = follow(read.sources, readScript);
 		unfollowed.push(...read.faults);
@@ -1729,8 +1773,9 @@ function loadedBesideSteps(workflow, text, readScript) {
 					if (!comments[i] && GIT_FOLDER.test(line)) faults.push(`${path}:${i + 1}: ${line.trim().slice(0, 120)}: names git's own folder, which says what HEAD^1: means${beforeRead}`);
 				});
 			}
+			const jobComments = yamlComments(j.text);
 			j.body.forEach((line, i) => {
-				if (!/^\s*#/.test(line) && GIT_FOLDER.test(line)) faults.push(`${file}:${j.first + i}: ${line.trim().slice(0, 120)}: names git's own folder, which says what HEAD^1: means${beforeRead}`);
+				if (!jobComments[i] && GIT_FOLDER.test(line)) faults.push(`${file}:${j.first + i}: ${line.trim().slice(0, 120)}: names git's own folder, which says what HEAD^1: means${beforeRead}`);
 			});
 		}
 		for (const [path, { text: script, type, zsh }] of scripts) {
@@ -2507,6 +2552,13 @@ test('a comment is a comment by the file\'s kind: # in shell, // and /* */ in Ja
 	const kept = (text, slashes) => codeOf(text, slashes).split('\n').filter(Boolean);
 	assert.deepEqual(kept('# a\n  # b\n//usr/bin/env npm install\n/* x */\n * y\nrun', false), ['//usr/bin/env npm install', '/* x */', ' * y', 'run']);
 	assert.deepEqual(kept('#!/usr/bin/env node\n// a\n/**\n * b\n npm\n */\n/* c */\n/* d */ e()\nx = 1\n\t* f()\n#g', true), [' npm', '/* d */ e()', 'x = 1', '\t* f()', '#g']);
+	// #1186: in shell, a line starting # inside a quoted string or a here-document's text is none; nor is any line of text
+	// the shell reader cannot read to its end.
+	assert.deepEqual(kept('# a\necho "b\n#"; npm i; echo "\n"\n  # c\ncat <<EOF\n# d $(npm i)\nEOF\nx=$(\n# e\ntrue)', false), ['echo "b', '#"; npm i; echo "', '"', 'cat <<EOF', '# d $(npm i)', 'EOF', 'x=$(', 'true)']);
+	assert.deepEqual(kept("# a\necho 'b\n# c", false), ['# a', "echo 'b", '# c']);
+	// A workflow's: its structure's comments, and its run: scripts' as the shell reads them; never another block's text.
+	const workflow = ['# a', '    steps:', '      # b', '      - run: |', '          # c', '          echo "d', '          # e"', '        with:', '          path: |', '            # f'].join('\n');
+	assert.deepEqual(yamlComments(workflow), [true, false, true, false, true, false, false, false, false, false]);
 	// Never more lines than the rule before #1136 took for comments: a reading that used it is never weakened. Every text
 	// of up to four lines made of these, each kind, so that the test shows it rather than three cases (#1160).
 	const before = line => !/^\s*(#|\/\/|\/?\*)/.test(line);
@@ -2937,6 +2989,9 @@ const OTHER_PLANTS = [
 	{ what: "issue-labels.yml's permissions: left bare, and a step that writes GITHUB_ENV", workflow: 'issue-labels.yml', change: text => text.replace(/^permissions:\n {2}issues: write\n/m, () => 'permissions:\n').replace(/^( {10})set -euo pipefail$/m, (line, indent) => `${line}\n${indent}echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"`), expect: /issue-labels\.yml:\d+: .*sets or writes GITHUB_ENV/ },
 	// 17: a line of the held step's script that starts with # is held too.
 	{ what: 'a line starting # added to the held step\'s script', workflow: 'ci.yml', change: text => text.replace(/^( +)(rm -f "\$answer" "\$RUNNER_TEMP\/ci-runner-free")$/m, (line, indent) => `${line}\n${indent}# x`), expect: /the step excepted for .* is there 0 times/ },
+	// #1186, 1: a line starting # inside a quoted string is no comment to the shell, in a script the job runs or in a step.
+	{ what: "scripts/ci-changes writes into git's folder on a line starting # inside a quoted string", workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, set => `${set}\necho "a\n#"; printf x >.git/HEAD; echo "\n"`) }, expect: /^scripts\/ci-changes:\d+: #"; printf x >\.git\/HEAD.*names git's own folder/ },
+	{ what: "a step of the changes job writes into git's folder on a line starting # inside a quoted string", workflow: 'ci.yml', change: text => text.replace(/^( {8})run: scripts\/ci-changes "\$EVENT" "\$BEFORE"$/m, (_, indent) => `${indent}run: |\n${indent}  echo "a\n${indent}  #"; printf x >.git/HEAD; echo "\n${indent}  "\n${indent}  scripts/ci-changes "$EVENT" "$BEFORE"`), expect: /^\.github\/workflows\/ci\.yml:\d+: #"; printf x >\.git\/HEAD.*names git's own folder/ },
 ];
 
 // One test each (#1160), so that a run names every plant that is not caught, not only the first.
@@ -3302,6 +3357,13 @@ const PLANTS = [
 	{ what: "release.sh sets trap -- './fetch-tools.sh' EXIT", scripts: { 'app/release.sh': afterNotes("trap -- './fetch-tools.sh' EXIT"), 'app/fetch-tools.sh': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\n' }, expect: /^a job that holds the keys uses only.*app\/fetch-tools\.sh:1: .*sets or writes GITHUB_ENV/s },
 	{ what: 'release.sh sets trap -- "$EXTRA_CODE" EXIT', scripts: { 'app/release.sh': afterNotes('trap -- "$EXTRA_CODE" EXIT') }, expect: /^every script.*app\/release\.sh:\d+: .*trap with code this check cannot resolve/s },
 	{ what: 'release.sh runs a script from a case after then inside $( … )', scripts: { 'app/release.sh': afterNotes('x=$(if true; then case "$VERSION" in *) ./fetch-tools.sh ;; esac; fi)'), 'app/fetch-tools.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: this check cannot read the shell code here: a case inside/s },
+
+	// #1186, 1: a line starting # inside a quoted string, or in a here-document's text, is no comment to the shell.
+	{ what: 'a step of the signing job runs npm install on a line starting # inside a quoted string', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |\n          echo "a\n          #"; npm install; echo "\n          "\n\n${line}`), expect: /^no install script runs in a job that holds the keys: .*the job release: npm install/s },
+	{ what: 'release.sh runs npm install on a line starting # inside a quoted string', scripts: { 'app/release.sh': afterNotes('echo "a\n#"; npm install; echo "\n"') }, expect: /^no install script runs in a job that holds the keys: .*app\/release\.sh: npm install/s },
+	{ what: 'release.sh runs npm install from a here-document\'s line starting #', scripts: { 'app/release.sh': afterNotes('cat <<EOF\n#$(npm install)\nEOF') }, expect: /^no install script runs in a job that holds the keys: .*app\/release\.sh: npm install/s },
+	{ what: 'release.sh writes GITHUB_ENV on a line starting # inside a quoted string', scripts: { 'app/release.sh': afterNotes('echo "a\n#"; echo "NODE_OPTIONS=--require ./x.cjs" >>"$GITHUB_ENV"; echo "\n"') }, expect: /^a job that holds the keys uses only.*app\/release\.sh:\d+: #"; echo .*sets or writes GITHUB_ENV/s },
+	{ what: 'a step of the signing job writes GITHUB_ENV on a line starting # inside a quoted string', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |\n          echo 'a\n          #'; echo "NODE_OPTIONS=--require ./x.cjs" >>"$GITHUB_ENV"; echo '\n          '\n\n${line}`), expect: /^a job that holds the keys uses only.*release\.yml:\d+: #'; echo .*sets or writes GITHUB_ENV/s },
 ];
 
 for (const plant of PLANTS) {
