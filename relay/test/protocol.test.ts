@@ -6,7 +6,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { base64url, random } from "../src/bytes.ts";
 import type { Pairing } from "../src/pairing.ts";
 import { readMessage, proofText } from "../src/protocol.ts";
-import { addPhone, connect, macHello, newAddress, newKey, pairingObject, phoneHello, register, worker } from "./helpers.ts";
+import {
+	addPhone,
+	Client,
+	connect,
+	macHello,
+	newAddress,
+	newAttestKeyId,
+	newKey,
+	openWindow,
+	pairingObject,
+	phoneHello,
+	register,
+	sendJoin,
+	standInVerifier,
+	worker,
+} from "./helpers.ts";
 
 beforeEach(() => {
 	vi.useFakeTimers({ toFake: ["Date"] });
@@ -275,6 +290,81 @@ describe("proving within ten seconds", () => {
 		bare[1].send({ proof: { signature: "x" } });
 		await bare[1].refused("malformed");
 		expect(await mac.client.settle()).toEqual([]);
+	});
+
+	it("keeps eight waiting from one address at most, whatever a client says its address is (#1140)", async () => {
+		const mac = await register();
+		// From another address, said nothing, older than any below.
+		const elsewhere = await connect(mac.pairing);
+		const address = newAddress();
+		// A client's own Pi2-Address is not the Worker's: each of these names another, and all count as the one address.
+		const from = async (said: string) => {
+			const headers = { Upgrade: "websocket", "CF-Connecting-IP": address, "Pi2-Pairing": mac.pairing, "Pi2-Address": said };
+			const response = await worker.fetch("https://relay.test/v1", { headers });
+			expect(response.status).toBe(101);
+			return new Client(response.webSocket!);
+		};
+		const held = [];
+		for (let index = 0; index < 8; index++) {
+			vi.setSystemTime(Date.now() + 1);
+			held.push(await from(`address ${index}`));
+		}
+		await (await from("another address")).refused("too-many");
+		await (await connect(mac.pairing, address)).refused("too-many");
+		// Another address is taken: nine wait in all, far from the pairing's 64.
+		const other = await connect(mac.pairing);
+		other.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+		expect(Object.keys(await other.json())).toEqual(["challenge"]);
+		// Five seconds on, the address's oldest that said nothing gives its place to the address's newcomer; the older one
+		// from elsewhere is no candidate, since it is not that address's.
+		vi.setSystemTime(Date.now() + 5 * 1000);
+		const later = await connect(mac.pairing, address);
+		await held[0].refused("timeout");
+		later.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+		expect(Object.keys(await later.json())).toEqual(["challenge"]);
+		elsewhere.send({ proof: { signature: "x" } });
+		await elsewhere.refused("malformed");
+		expect(await mac.client.settle()).toEqual([]);
+	});
+
+	it("counts an IPv6 address's waiting sockets by its /48, all its /64s together (#1140)", async () => {
+		const mac = await register();
+		const block = `2001:db8:${(Date.now() % 65_000).toString(16)}`;
+		for (let index = 0; index < 8; index++) await connect(mac.pairing, `${block}:${index.toString(16)}::1`);
+		await (await connect(mac.pairing, `${block}:ff::1`)).refused("too-many");
+		const other = await connect(mac.pairing, `2001:db9:1:1::1`);
+		other.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+		expect(Object.keys(await other.json())).toEqual(["challenge"]);
+	});
+
+	it("gives a household's every end a place from one address at once: the Mac, five phones and one joining (#1140)", async () => {
+		const mac = await register();
+		const phones = [];
+		for (let index = 0; index < 5; index++) phones.push(await addPhone(mac));
+		await standInVerifier(mac.pairing);
+		const token = await openWindow(mac);
+		mac.client.close();
+		const home = newAddress();
+		// Each says its hello and is challenged before any proves itself: seven wait at once from the one address.
+		const hello = async (said: object) => {
+			const client = await connect(mac.pairing, home);
+			client.send({ hello: { v: 1, pairing: mac.pairing, ...said } });
+			return { client, challenge: (await client.json()).challenge as string };
+		};
+		const macEnd = await hello({ role: "mac", build: "120" });
+		const phoneEnds = [];
+		for (const phone of phones) phoneEnds.push(await hello({ role: "device", device: phone.device, build: "3" }));
+		const joiningEnd = await hello({ role: "device", build: "3" });
+		macEnd.client.send({ proof: { signature: await mac.key.sign(proofText("mac", mac.pairing, "", macEnd.challenge)) } });
+		expect(Object.keys(await macEnd.client.json())).toEqual(["ready"]);
+		for (const [index, phone] of phones.entries()) {
+			const end = phoneEnds[index];
+			end.client.send({ proof: { signature: await phone.key.sign(proofText("device", mac.pairing, phone.device, end.challenge)) } });
+			expect(await end.client.json()).toEqual({ ready: { mac: true, mail: 0 } });
+		}
+		const joining = { client: joiningEnd.client, challenge: joiningEnd.challenge, key: await newKey(), keyId: newAttestKeyId() };
+		sendJoin(mac.pairing, joining, token);
+		expect(Object.keys((await joining.client.json()).joined)).toEqual(["device"]);
 	});
 
 	it("takes no Mac's proof for a pairing deleted while its signature was checked (#1085)", async () => {
