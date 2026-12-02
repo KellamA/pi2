@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -225,6 +225,66 @@ try {
 		);
 		process.kill(outside, "SIGKILL");
 		step("a look outside the group that runs out of time signals nothing outside it; the stop is of the group alone, and the answer and engine.log say so");
+	}
+
+	// ---- The look's limit is one deadline for all of it, and nothing is signalled past it (#1166). Its two gates hold it
+	// where a busy Mac could: each step of the proof, as a `ps` or `lsof` held up until cut off at the time it was given
+	// (PI2_STOP_PROOF_GATE), and the look once its proof is in, before its last check of the time (PI2_STOP_LOOK_GATE).
+	const LIMIT_MS = 5_000;
+	const proofGate = join(scratch, "proof-gate");
+	const lookGate = join(scratch, "look-gate");
+	const unfinishedAnswer = (bg: string) =>
+		new RegExp(`^Stopped ${bg} \\(.*\\) and everything it started, after \\d+ seconds?\\. The look for what it had started outside its process group did not finish in time, so nothing outside the group was stopped\\.$`);
+	/** A command with a child outside its group that only its environment proves, started and running. */
+	const withChild = async (name: string) => {
+		const [child, leaderFile] = [pidFile(name), pidFile(`${name}-leader`)];
+		const { details } = await client.tool(z, `/background ${detachedNode(child)}; echo $$ > ${q(leaderFile)}; sleep ${LONG_SECONDS}`);
+		const bg = details.background.id as string;
+		return { bg, leader: await pidIn(leaderFile), outside: await pidIn(child) };
+	};
+	{
+		await stop(engine);
+		engine = boot({ PI2_STOP_LOOK_MS: String(LIMIT_MS), PI2_STOP_PROOF_GATE: proofGate, PI2_STOP_LOOK_GATE: lookGate });
+		client = await Client.attach(engine);
+		await client.call("conversation.open", { id: z });
+		// Each step of the proof is held for all the time it is given, so the first takes what the listing left.
+		writeFileSync(proofGate, "");
+		const { bg, leader, outside } = await withChild("shared");
+		const answer = await client.background(z, { action: "stop", id: bg });
+		assert.match(answer.text, unfinishedAnswer(bg), answer.text);
+		const given = readFileSync(`${proofGate}.started`, "utf8").trim().split("\n").map((line) => line.split(" "));
+		assert.deepEqual(given.map(([name]) => name), ["file", "lines"], `both steps of the proof were held: ${JSON.stringify(given)}`);
+		const [file, lines] = given.map(([, ms]) => Number(ms)) as [number, number];
+		// What the first step was given is gone by the second, which gets the 1 ms floor: not a new allowance of its own.
+		assert.ok(file > 0 && file <= LIMIT_MS && file + lines <= LIMIT_MS + 1, `the two steps were given ${file} and ${lines} ms of a ${LIMIT_MS} ms limit`);
+		await until("the command's group stopped", () => !alive(leader), { patience: AFTER_GRACE_MS });
+		await sleep(AFTER_GRACE_MS);
+		assert.ok(alive(outside), "what it started outside its group was not signalled");
+		process.kill(outside, "SIGKILL");
+		rmSync(proofGate);
+		step("the two steps of a stop's proof share the look's one limit: the second is given only what the first left");
+	}
+	{
+		// Every query meets its own limit, but the look is held once its proof is in until past its deadline.
+		writeFileSync(lookGate, "");
+		const { bg, leader, outside } = await withChild("held");
+		const answering = client.background(z, { action: "stop", id: bg });
+		answering.catch(() => {});
+		await until("the look held with its proof in", () => existsSync(`${lookGate}.started`));
+		// The deadline was set before the gate was reached, so it has passed by the end of a whole limit from here.
+		await sleep(LIMIT_MS);
+		rmSync(lookGate);
+		const answer = await answering;
+		assert.match(answer.text, unfinishedAnswer(bg), answer.text);
+		await until("the command's group stopped", () => !alive(leader), { patience: AFTER_GRACE_MS });
+		await sleep(AFTER_GRACE_MS);
+		assert.ok(alive(outside), "what its proof found outside the group was not signalled once the time was up");
+		assert.ok(
+			readFileSync(engineLog, "utf8").includes(`the look for what background command ${bg} of conversation ${z} started outside its process group did not finish within ${LIMIT_MS} ms, so nothing outside the group was signalled`),
+			"engine.log says the look ran out of time",
+		);
+		process.kill(outside, "SIGKILL");
+		step("a look whose proof is in but whose time ran out before its signals signals nothing outside the group");
 	}
 	console.log("PASS");
 	passed = true;
