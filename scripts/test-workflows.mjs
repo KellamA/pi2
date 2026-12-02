@@ -68,8 +68,13 @@
 //   which are refused there; Ubuntu's dash was not tried.
 // - A name whose setter is given it put together as the script runs (`read "${p}X"`), which the search of the
 //   script's text for the name does not find; and a function or a trap of a caller that sources the script. A declarer
-//   that sets names by a pattern or a name it puts together (`typeset -m`, `typeset "$x$y=…"`) is caught: its script
-//   resolves no name.
+//   that sets names by a pattern or a name it puts together is caught where the script's text, put together as the
+//   shell does (no quotes, backslashes or line continuations), holds `typeset`, `declare`, `local`, `export`,
+//   `readonly`, `integer`, `float` or `private` as a word, after any word and inside any string (a trap's, `sh -c`'s),
+//   followed on its line by an option cluster holding `m`, a word with `=` whose name part is not a plain name, or a
+//   word that is an expansion (`"$@"`); or holds `alias` as a word: then the script resolves no name. Not caught: such
+//   a declarer reached by a name the text does not spell, as zsh's `functions -c`, `enable` or `disable` could give
+//   it (the third read of #1196).
 // - Code kept in a variable's value and run by an expansion, `eval` without the word: bash runs the `$(cmd)` of
 //   `x='a[$(cmd)]'` where `(( x ))`, `$(( x ))` or `[[ $x -eq 0 ]]` reads it as a number; zsh's `${(e)x}`; bash 5's
 //   `${x@P}`. Not looked for (the delta read of #1196).
@@ -1168,14 +1173,14 @@ function follow(sources, readScript) {
 		});
 		// A declarer that sets names by a pattern (zsh's `typeset -m 'NOD?=x'`, in any cluster of its options) or by a name it
 		// puts together or matches (`typeset "${P}DE=x"`, `N*E=x`) can set any name without spelling it (the delta read of
-		// #1196): a script with one resolves none.
-		const anyName = commands.some(c => {
-			const words = c.words.slice(c.start).map(w => w.text.replace(/\$(?=['"])/g, '').replace(/["'\\]/g, ''));
-			let i = 0;
-			while (i < words.length && (Object.hasOwn(WRAPPERS, words[i]) || words[i].startsWith('-'))) i++;
-			if (!DECLARERS.has(words[i]) && words[i] !== 'integer' && words[i] !== 'float') return false;
-			return words.slice(i + 1).some(word => (/^[-+]/.test(word) ? /^[-+][a-zA-Z]*m/.test(word) : !/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(word.split(/\+?=/)[0])));
-		});
+		// #1196): a script with one resolves none. Looked for in the text as the shell puts it together, wherever the word
+		// stands, so after any word before it (zsh's `noglob`, `nocorrect`) and inside any string, a trap's or `sh -c`'s
+		// among them (the third read): the declarer as a word, then on the rest of its line an option cluster holding `m`,
+		// a word with `=` whose name part is not a plain name, or a word that is an expansion (`typeset "$@"` in a function,
+		// whose caller gives it `-m`); or `alias` anywhere, since zsh expands an alias in a script (`alias ts=typeset`).
+		const anyName = joined.split('\n').some(line => [...line.matchAll(/(?<![\w./-])(?:typeset|declare|local|export|readonly|integer|float|private)(?![\w-])(.*)$/g)].some(([, rest]) =>
+			rest.split(/[\s;&|()]+/).some(word => /^[-+][a-zA-Z]*m/.test(word) || (word.includes('=') ? !/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(word.split('=')[0].replace(/\+$/, '')) : word.startsWith('$'))),
+		)) || /(?<![\w./-])alias(?![\w-])/.test(joined);
 		const plainly = name => {
 			if (sources || anyName) return false;
 			let assignments = 0;
@@ -2731,7 +2736,8 @@ test('a way of running a script this check cannot follow fails, naming the line 
 		['X=./extra.sh; : "${X:=y}"; $X', /cannot resolve/], ['X=./extra.sh; declare -n R=X; $X', /cannot resolve/],
 		['X=false; X=true; for X in a; do :; done; $X', /cannot resolve/], ['trap -- "$X" EXIT', /trap with code this check cannot resolve/],
 		// The security read of #1196: what bash and zsh read otherwise than this reader, refused.
-		['x=`./extra.sh`', /a backquote/], ['X=./extra.sh; $X', /outside double quotes/], ['X=./extra.sh; bash ${X}', /outside double quotes/], ["X=./extra.sh; typeset -m 'Y?=a'; \"$X\"", /cannot resolve/], ['X=./extra.sh; local -am Z; "$X"', /cannot resolve/], ['X=./extra.sh; integer "$1"=1; "$X"', /cannot resolve/], ['echo "${x#\'}"', /a quote inside/], ['((./extra.sh); (true))', /not plain arithmetic/],
+		['x=`./extra.sh`', /a backquote/], ['X=./extra.sh; $X', /outside double quotes/], ['X=./extra.sh; bash ${X}', /outside double quotes/], ["X=./extra.sh; typeset -m 'Y?=a'; \"$X\"", /cannot resolve/], ['X=./extra.sh; local -am Z; "$X"', /cannot resolve/], ['X=./extra.sh; integer "$1"=1; "$X"', /cannot resolve/], ["X=./extra.sh; nocorrect typeset -m 'Y?=a'; \"$X\"", /cannot resolve/],
+		[`X=./extra.sh; trap "typeset -m 'Y?=a'" DEBUG; "$X"`, /cannot resolve/], ['X=./extra.sh; f() { local "$@"; }; "$X"', /cannot resolve/], ['X=./extra.sh; alias l=local; "$X"', /cannot resolve/], ['echo "${x#\'}"', /a quote inside/], ['((./extra.sh); (true))', /not plain arithmetic/],
 		['x=$(( $(./extra.sh) ))', /not plain arithmetic/], ['x=$[ 1 ]', /\$\[/], ["sh -c '((./extra.sh))'", /in code sh runs/], ['dash -c "echo \\$\'a\'"', /in code sh runs/],
 		// #1186: a name given its value any way but once, plainly, at the top, before it is read; or named anywhere else.
 		['X=./extra.sh; time read -r X <f; $X', /cannot resolve/], ['X=./extra.sh; command -p printf -v X %s y; $X', /cannot resolve/],
@@ -3794,7 +3800,13 @@ const PLANTS = [
 	{ what: 'release.sh runs "$REPLY", given ./ok3.sh, after a read that sets it', scripts: { 'app/release.sh': afterNotes('REPLY=./ok3.sh\nread -r <<<./fetch-tools.sh\n"$REPLY"'), 'app/ok3.sh': () => 'true\n', 'app/fetch-tools.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: "\$REPLY": runs what the variable REPLY names, which is not on NAMED_BY_VARIABLES/s },
 	// The delta read of #1196: a declarer that sets names by a pattern (zsh's typeset -m), or by a name it puts together,
 	// can set any name the script never spells.
-	...["typeset -m 'NOD?=./fetch-tools'", "typeset -gm 'N*E=./fetch-tools'", 'read -r P <<<NO\ntypeset "${P}DE=./fetch-tools"'].map(line => ({
+	// And the third read: after a precommand modifier zsh has, and in a trap's code.
+	...[
+		"typeset -m 'NOD?=./fetch-tools'", "typeset -gm 'N*E=./fetch-tools'", 'read -r P <<<NO\ntypeset "${P}DE=./fetch-tools"',
+		'noglob typeset -m NOD?=./fetch-tools', "nocorrect typeset -m 'NOD?=./fetch-tools'", `trap "typeset -m 'NOD?=./fetch-tools'" DEBUG`,
+		// And two more of the same setter: an alias zsh expands in a script, and a function that hands its words on.
+		"alias ts=typeset\nts -m 'NOD?=./fetch-tools'", "set3() { typeset \"$@\"; }\nset3 -m 'NOD?=./fetch-tools'",
+	].map(line => ({
 		what: `build.sh runs "$NODE" after ${line}`,
 		scripts: { 'app/build.sh': replace(/^NODE="\$\(command -v node\)"$/m, node => `${node}\n${line}`), 'app/fetch-tools': () => '#!/bin/zsh\nnpm install\n' },
 		expect: /^every script.*app\/build\.sh:\d+: "\$NODE" \.\.\/engine.*: a command whose name this check cannot resolve/s,
