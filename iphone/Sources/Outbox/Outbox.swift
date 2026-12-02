@@ -14,7 +14,9 @@ import Observation
 ///   (#1207) never hold the same item at once. A round for the mailbox waits at most `roundWait` (#1254), then stops
 ///   with nothing handed over (`busy`): its callers try again or say it is not sent yet, where a channel's round that
 ///   hangs (`engine.call` has no limit of its own) would hold them as long as it does. The channel's round waits as long
-///   as it takes: it is the one that must go, and what it waits for, a mailbox put, ends within the relay client's limit.
+///   as it takes: it is the one that must go, and what it waits for, a mailbox put, ends within the relay client's limit,
+///   four seconds more for a notification action's wait for the relay, or, in Face ID's fallback mode, a Face ID prompt
+///   of a `MailboxCourier` round, which has no limit of its own.
 /// - **The mailbox** (#1207): an item a mailbox courier is handed is marked as one that goes only that way from then
 ///   on (`OutboxItem.mailbox`), before it goes; its place is then `inMailbox` until the Mac's receipt (`receipt`) says
 ///   whether it took it.
