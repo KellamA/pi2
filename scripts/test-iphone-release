@@ -60,6 +60,8 @@ cp -R "$checkout/iphone/pi2.xcodeproj" "$T/real/pi2.xcodeproj"
 rm -rf "$T/real/pi2.xcodeproj/xcuserdata" "$T/real/pi2.xcodeproj/project.xcworkspace/xcuserdata"
 cp "$checkout/iphone/Info.plist" "$T/real/Info.plist"
 cp "$checkout/iphone/NotificationService/Info.plist" "$T/real/NotificationService/Info.plist"
+cp "$checkout/iphone/Widgets/Info.plist" "$T/real/Widgets/Info.plist"
+cp "$checkout/iphone/ShareExtension/Info.plist" "$T/real/ShareExtension/Info.plist"
 cp "$checkout/iphone/pi2.entitlements" "$T/real/pi2.entitlements"
 cp "$checkout/iphone/NotificationService/NotificationService.entitlements" "$T/real/NotificationService/NotificationService.entitlements"
 cp "$checkout/iphone/Widgets/Widgets.entitlements" "$T/real/Widgets/Widgets.entitlements"
@@ -78,6 +80,8 @@ reset_repo() {
 	[[ -z $REAL_XCODEBUILD ]] || ln -s "$checkout/app" "$T/repo/app"
 	cp "$T/real/Info.plist" "$T/repo/iphone/Info.plist"
 	cp "$T/real/NotificationService/Info.plist" "$T/repo/iphone/NotificationService/Info.plist"
+	cp "$T/real/Widgets/Info.plist" "$T/repo/iphone/Widgets/Info.plist"
+	cp "$T/real/ShareExtension/Info.plist" "$T/repo/iphone/ShareExtension/Info.plist"
 	cp "$T/real/pi2.entitlements" "$T/repo/iphone/pi2.entitlements"
 	cp "$T/real/NotificationService/NotificationService.entitlements" "$T/repo/iphone/NotificationService/NotificationService.entitlements"
 	cp "$T/real/Widgets/Widgets.entitlements" "$T/repo/iphone/Widgets/Widgets.entitlements"
@@ -189,11 +193,11 @@ if [[ " $* " == *" archive "* ]]; then
 	app="$archive_path/Products/Applications/pi2.app"
 	[[ $archive_path == */*.xcarchive ]] || { echo "stand-in xcodebuild: archive where?" >&2; exit 64; }
 	rm -rf "$archive_path"
-	for entry in "pi2|dev.pi2.ios|pi2.entitlements" \
-		"NotificationService|dev.pi2.ios.notifications|NotificationService/NotificationService.entitlements" \
-		"Widgets|dev.pi2.ios.widgets|Widgets/Widgets.entitlements" \
-		"ShareExtension|dev.pi2.ios.share|ShareExtension/ShareExtension.entitlements"; do
-		IFS='|' read -r target id file <<<"$entry"
+	for entry in "pi2|dev.pi2.ios|pi2.entitlements|Info.plist" \
+		"NotificationService|dev.pi2.ios.notifications|NotificationService/NotificationService.entitlements|NotificationService/Info.plist" \
+		"Widgets|dev.pi2.ios.widgets|Widgets/Widgets.entitlements|Widgets/Info.plist" \
+		"ShareExtension|dev.pi2.ios.share|ShareExtension/ShareExtension.entitlements|ShareExtension/Info.plist"; do
+		IFS='|' read -r target id file info <<<"$entry"
 		if [[ $target == pi2 ]]; then bundle=$app; else bundle="$app/PlugIns/$target.appex"; fi
 		mkdir -p "$bundle"
 		plutil -convert json -o - "$(dirname "$project")/$file" | jq --arg team "$team" --arg id "$id" --arg target "$target" '
@@ -201,6 +205,11 @@ if [[ " $* " == *" archive "* ]]; then
 				| gsub("\\$\\(PI2_APP_ATTEST_ENVIRONMENT\\)"; "production") else . end)
 			+ {"application-identifier": "\($team).\($id)", "com.apple.developer.team-identifier": $team, "get-task-allow": true}
 			| '"${SIGNED_EDIT:-.}" >"$bundle/signed.json" || exit 70
+		# Its Info.plist as Xcode builds it: the target's, with the team's prefix written in. PLIST_EDIT changes it.
+		plutil -convert json -o - "$(dirname "$project")/$info" | jq --arg team "$team" --arg target "$target" '
+			walk(if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; $team + ".") else . end)
+			| '"${PLIST_EDIT:-.}" >"$bundle/Info.json" || exit 70
+		plutil -convert binary1 -o "$bundle/Info.plist" "$bundle/Info.json" && rm "$bundle/Info.json" || exit 70
 	done
 	case ${ARCHIVE_EDIT:-} in
 		extra) mkdir -p "$app/PlugIns/Extra.appex" ;;
@@ -210,6 +219,7 @@ if [[ " $* " == *" archive "* ]]; then
 		nested) mkdir -p "$app/PlugIns/Widgets.appex/Inner.appex" ;;
 		missing) rm -rf "$app/PlugIns/Widgets.appex" ;;
 		unsigned) rm -f "$app/PlugIns/ShareExtension.appex/signed.json" ;;
+		no-plist) rm -f "$app/PlugIns/Widgets.appex/Info.plist" ;;
 	esac
 fi
 exit 0
@@ -967,6 +977,33 @@ ARCHIVE_EDIT=nested AFTER_ARCHIVE=1 run "an archive with an extension inside the
 expect_status 1
 expect_err "the app holds PlugIns/Widgets.appex/Inner.appex, which is not one of its three extensions"
 expect_calls 1
+# The archive's own Info.plist files (#1167, from #1153's security read): the export declaration and the Keychain
+# groups as they were built, whatever wrote them, held to each target's reviewed Info.plist with the team's prefix.
+PLIST_EDIT='if $target == "pi2" then .ITSAppUsesNonExemptEncryption = true else . end' \
+	AFTER_ARCHIVE=1 run "the app built declaring non-exempt encryption" --build 42
+expect_status 1
+expect_err "the archive is not signed as reviewed"
+expect_err "pi2 (dev.pi2.ios): its built Info.plist has ITSAppUsesNonExemptEncryption true, not false as Info.plist says"
+expect_calls 1
+PLIST_EDIT='if $target == "NotificationService" then .PI2KeychainAccessGroup = "ABCDE12345.dev.pi2.ios" else . end' \
+	AFTER_ARCHIVE=1 run "the extension built naming the app's own Keychain group" --build 42
+expect_status 1
+expect_err "NotificationService (dev.pi2.ios.notifications): its built Info.plist has PI2KeychainAccessGroup \"ABCDE12345.dev.pi2.ios\", not \"ABCDE12345.group.dev.pi2.ios\" as NotificationService/Info.plist says"
+expect_calls 1
+PLIST_EDIT='if $target == "Widgets" then .ITSEncryptionExportComplianceCode = "ABC123" elif $target == "pi2" then del(.PI2KeychainOwnGroup) else . end' \
+	AFTER_ARCHIVE=1 run "a compliance code built into the widgets, and the app's own group left out" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): its built Info.plist has ITSEncryptionExportComplianceCode \"ABC123\", not nothing as Widgets/Info.plist says"
+expect_err "pi2 (dev.pi2.ios): its built Info.plist has PI2KeychainOwnGroup nothing, not \"ABCDE12345.dev.pi2.ios\" as Info.plist says"
+expect_calls 1
+ARCHIVE_EDIT=no-plist AFTER_ARCHIVE=1 run "an extension built with no Info.plist" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): its built Info.plist could not be read"
+expect_calls 1
+# Other keys Xcode writes are not this check's.
+PLIST_EDIT='.CFBundleVersion = "42" | .DTPlatformName = "iphoneos"' run "Info.plist files built with Xcode's own keys" --build 42
+expect_status 0
+expect_calls 2
 ARCHIVE_EDIT=missing AFTER_ARCHIVE=1 run "an archive without the widgets" --build 42
 expect_status 1
 expect_err "Widgets (dev.pi2.ios.widgets): the archive has no Products/Applications/pi2.app/PlugIns/Widgets.appex"
