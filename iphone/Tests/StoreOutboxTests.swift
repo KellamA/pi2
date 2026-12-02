@@ -546,5 +546,9 @@ struct StoreOutboxTests {
     @Test func theOutboxLineCounts() {
         #expect(OutboxLine.words(waiting: 1, notSent: 0) == "Outbox: 1 waits for your Mac")
         #expect(OutboxLine.words(waiting: 2, notSent: 1) == "Outbox: 2 wait for your Mac, 1 not sent")
+        #expect(OutboxLine.words(waiting: 0, notSent: 0, sharesNotSent: 2)
+            == "Outbox: 2 shares not sent", "the share sheet's, beside the Outbox's own (#1209)")
+        #expect(OutboxLine.words(waiting: 1, notSent: 1, sharesNotSent: 1)
+            == "Outbox: 1 waits for your Mac, 1 not sent, 1 share not sent")
     }
 }
