@@ -15,6 +15,10 @@ protocol OutboxCourier {
     /// Whether it puts items in the relay's mailbox (#1207): the Outbox then marks each item it hands it as one that goes
     /// only through the mailbox from then on (`OutboxItem.mailbox`), before it is handed over.
     var putsInMailbox: Bool { get }
+    /// For a courier that `putsInMailbox`: waits, before the Outbox marks an item for it, until it could put one now, and
+    /// says why not if it cannot within its wait (#1254, item 63). Nil: it can, and the item is marked and handed over;
+    /// words: the round stops there, nothing marked. Asked once for each item, before the mark. By default, nil at once.
+    func readyToPut() async -> String?
     /// Whether it carries `item` now: one the Outbox passes over waits, as it is, for a courier that does, and the round
     /// goes on with the next. By default, every item but one handed to the mailbox before, which goes only that way.
     func carries(_ item: OutboxItem) -> Bool
@@ -22,6 +26,8 @@ protocol OutboxCourier {
 
 extension OutboxCourier {
     var putsInMailbox: Bool { false }
+
+    func readyToPut() async -> String? { nil }
 
     func carries(_ item: OutboxItem) -> Bool { item.mailbox != true }
 }

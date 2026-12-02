@@ -574,6 +574,20 @@ final class RemoteConnection {
         start()
     }
 
+    /// Whether the session's relay path is ready to put an item in the Mac's mailbox, waiting up to `within` for it
+    /// (#1254, item 63): a notification action's round asks it before it marks an item for the mailbox (`PushMailbox`),
+    /// and then puts with no wait of its own. False at once, and at each look, once Unpair has started or the Mac has
+    /// revoked the phone, with no relay path, or one the relay stopped. It hands nothing out.
+    func relayReady(within: Duration) async -> Bool {
+        let deadline = ContinuousClock.now + within
+        while true {
+            guard !unpairing, !unpaired, let relay, relay.status.stopped == nil else { return false }
+            if relay.status.ready { return true }
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     /// Puts a sealed item in the Mac's mailbox through the relay (docs/iphone.md 5.3), waiting up to `within` for the
     /// relay connection to be ready, as a notification action's answer goes while the Mac is away (#691; `PushMailbox`).
     /// Nil when nothing went to the relay: no relay path to put it through, it did not come ready, the pairing is ending,

@@ -43,6 +43,10 @@ import Synchronization
 /// went is closed, and nothing is sent as if it were still up. A path kept for a stop's last words ends there, and is not
 /// marked ready on the next socket (#1254). Its reason is not known, and the log says so.
 ///
+/// A stopped path (`stop`, the end of a leave, or a drop of a socket kept alone) is never marked ready again, and starts
+/// neither the giver nor the taker, though its client may still bring a socket's `ready` before its own stop lands
+/// (#1254).
+///
 /// It takes the phone's mailbox (`read(with:)`, #1207; docs/iphone.md 5.3): at each `ready` and whenever the relay says
 /// there is mail, one take at a time, through RemoteKit's acknowledged `take`, whose closure hands what came to the
 /// reader (`PhoneMailbox`), remembers what it kept, and names what it is done with for `took`. `mail` and `ready`'s
@@ -176,7 +180,9 @@ final class RelayPath: Sendable {
     let whenDropEnds = Mutex<(@Sendable () async -> Void)?>(nil)
     /// A check's hook, awaited before each of the client's events is handled: a test holds the reader there, so that the
     /// client's buffer fills and its notice of a drop is lost in the middle of a session (#1254). Read by the path's reader
-    /// from the task that started the path; nil outside the phone's tests, and not in a release build at all.
+    /// from the task that started the path; nil outside the phone's tests, and not in a release build at all. A test that
+    /// sets it around `RemoteConnection.start()` reaches the tasks `start()` makes too, and any path started from them
+    /// (none is today).
     @TaskLocal static var beforeEachEvent: (@Sendable (RelayEvent) async -> Void)? = nil
     #endif
 
@@ -259,6 +265,8 @@ final class RelayPath: Sendable {
         state.withLock { state in
             switch event {
             case let .deviceReady(macOnline, _):
+                // A stopped path whose client came ready before its stop landed: not marked ready (#1254).
+                guard !isStopped else { break }
                 state.status.ready = true
                 state.status.macOnline = macOnline
                 status = state.status
@@ -343,7 +351,7 @@ final class RelayPath: Sendable {
     /// Starts the taker if a take is owed, the relay is ready, there is a reader, and none runs.
     private func takeIfDue() {
         let start = state.withLock { state in
-            guard !state.taking.running, state.taking.due, state.status.ready, state.taking.reader != nil else { return false }
+            guard !state.taking.running, state.taking.due, state.status.ready, !isStopped, state.taking.reader != nil else { return false }
             state.taking.running = true
             return true
         }
@@ -352,7 +360,7 @@ final class RelayPath: Sendable {
         Task {
             while true {
                 let next: (reader: any MailboxReading, socket: Int)? = self.state.withLock { state in
-                    guard state.taking.due, state.status.ready, let reader = state.taking.reader else {
+                    guard state.taking.due, state.status.ready, !self.isStopped, let reader = state.taking.reader else {
                         state.taking.running = false
                         return nil
                     }
@@ -442,7 +450,7 @@ final class RelayPath: Sendable {
     /// Starts the giver if the relay is ready and something is due on this socket, and none runs.
     private func giveIfDue() {
         let start = state.withLock { state in
-            guard !state.giving.running, state.status.ready, !Self.waitsForTake(state), state.giving.next != nil else { return false }
+            guard !state.giving.running, state.status.ready, !isStopped, !Self.waitsForTake(state), state.giving.next != nil else { return false }
             state.giving.running = true
             return true
         }
@@ -452,7 +460,7 @@ final class RelayPath: Sendable {
             while true {
                 // Read afresh before each request: a `give(nil)` or `give(activities: nil)` meanwhile stops what it named.
                 let next: (request: Request, socket: Int)? = self.state.withLock { state in
-                    guard state.status.ready, !Self.waitsForTake(state), let request = state.giving.next else {
+                    guard state.status.ready, !self.isStopped, !Self.waitsForTake(state), let request = state.giving.next else {
                         state.giving.running = false
                         return nil
                     }

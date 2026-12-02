@@ -3,7 +3,8 @@ import SwiftUI
 /// The Outbox (docs/design/iphone.md, "The phone when the Mac is asleep or out of reach"): what the person wrote while
 /// the Mac was out of reach, each saying whether it went. The entry view for the route `.outbox`: `OutboxView()`. It
 /// reads the Outbox from the environment (`.environment(outbox)` at the root while the store is open); without one, as
-/// before Face ID opens the session, it says the Outbox opens with Face ID.
+/// before Face ID opens the session, it says the Outbox opens with Face ID, or, while the store is there and cannot be
+/// read with the phone unlocked, says so (`closed`, #1254).
 ///
 /// Drawn `.inline` (`RouteView(.outbox, placement: .inline)`, under the projects list, where a tap opens the screen), it
 /// is one line that counts what waits, and nothing when nothing does.
@@ -13,7 +14,19 @@ import SwiftUI
 struct OutboxView: View {
     @Environment(Outbox.self) private var outbox: Outbox?
     @Environment(PhoneSurfaces.self) private var surfaces: PhoneSurfaces?
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.placement) private var placement
+
+    /// What the screen says while there is no Outbox to show: that the store cannot be read now, in words that agree with
+    /// `Outbox.storeUnreadable`, while `store.cannotReadUnlocked`; else that the Outbox opens with Face ID (#1254).
+    static func closed(_ store: PhoneStore?) -> (title: String, detail: String) {
+        if store?.cannotReadUnlocked == true {
+            return (
+                "The Outbox can't be read right now",
+                "pi² can't read what it keeps on this iPhone right now. It tries again each time you come back to it. If it still can't a minute after its first try, with your iPhone unlocked all that time, it starts again empty.")
+        }
+        return ("The Outbox opens with Face ID", "What you write while your Mac can't be reached is kept here until it takes it.")
+    }
 
     var body: some View {
         if let outbox {
@@ -25,7 +38,8 @@ struct OutboxView: View {
                 })
             }
         } else if placement == .screen {
-            ContentUnavailableView("The Outbox opens with Face ID", systemImage: "tray.and.arrow.up", description: Text("What you write while your Mac can't be reached is kept here until it takes it."))
+            let words = Self.closed(link?.store)
+            ContentUnavailableView(words.title, systemImage: "tray.and.arrow.up", description: Text(words.detail))
                 .navigationTitle("Outbox")
         }
     }

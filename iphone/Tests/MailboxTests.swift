@@ -566,6 +566,107 @@ struct MailboxTests {
         #expect(phone.outbox.items.allSatisfy { $0.mailbox == nil && $0.state == .waiting && $0.tries == 0 })
     }
 
+    /// A notification action's round waits for the relay before it marks an item for the mailbox (item 63 of #1254): with
+    /// the relay not ready, an item iOS cuts pi² off from during that wait is not the mailbox's on disk, and goes on the
+    /// channel after the next launch. The wait running out stops the round with nothing marked or put; an item removed
+    /// during the wait is not put; once the relay is ready, the item is marked, then put, once.
+    @Test func aNotificationActionsItemIsMarkedOnlyOnceTheRelayIsReady() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let software = phone.software
+        let ends = PushMailbox.Ends(
+            pairing: phone.pairing, device: phone.device, macRecordKey: phone.paired.mac.recordKey.publicKey, recordKey: software.record,
+            deviceKey: software.device, presence: software.softwarePresence)
+        // A store of the test's own, whose key it keeps, to read it again as the next launch does.
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+        defer { try? folder.remove() }
+        let key = SymmetricKey(size: .bits256)
+        let store = PhoneStore(folder: folder)
+        store.open(key: key)
+        defer { store.close() }
+        let outbox = Outbox(store: store)
+        let answer = try outbox.add("inbox.decide", ["id": "a-1", "decision": "deny"])
+        let relay = RelayGate()
+        var put: [ItemID] = []
+        let courier = PushMailbox(ends: { ends }, ready: { await relay.wait() }, put: { _, id, _ in put.append(id) })
+
+        let round = Task { await outbox.send(through: courier) }
+        #expect(await Wait.until { relay.waiting }, "the round waits for the relay")
+        // iOS ends pi² here: what is on disk is what the next launch finds.
+        let relaunched = PhoneStore(folder: folder)
+        relaunched.open(key: key)
+        let kept = try #require(relaunched.outbox.first { $0.id == answer.id })
+        #expect(kept.mailbox == nil && kept.state == .waiting, "not the mailbox's: nothing of it left the phone")
+        #expect(EngineOutboxCourier(AppSession().engine).carries(kept))
+        let channel = ChannelCourier()
+        #expect(await Outbox(store: relaunched).send(through: channel).taken == [answer.id], "and it goes on the channel")
+        relaunched.close()
+
+        // Had pi² not been cut off: the relay not ready within the wait stops the round, nothing marked or put.
+        relay.answer = false
+        let report = await round.value
+        #expect(report.stopped == PushMailbox.unreachable && report.inMailbox.isEmpty && put.isEmpty)
+        #expect(outbox.items.map(\.id) == [answer.id])
+        #expect(outbox.items.allSatisfy { $0.mailbox == nil && $0.state == .waiting && $0.tries == 0 })
+
+        // Removed during the wait: not put.
+        relay.answer = nil
+        let removed = Task { await outbox.send(through: courier) }
+        #expect(await Wait.until { relay.waiting })
+        try outbox.remove(answer.id)
+        relay.answer = true
+        #expect(await removed.value.inMailbox.isEmpty && put.isEmpty)
+
+        // The relay ready: marked, then put, once.
+        let again = try outbox.add("inbox.decide", ["id": "a-2", "decision": "deny"])
+        #expect(await outbox.send(through: courier).inMailbox == [again.id])
+        #expect(put.map(\.text) == [again.id])
+        #expect(outbox.items.first?.mailbox == true)
+    }
+
+    /// A relay the test makes ready, or not, while a round waits for it.
+    @MainActor
+    final class RelayGate {
+        /// The answer to give; nil: the wait goes on.
+        var answer: Bool?
+        private(set) var waiting = false
+
+        func wait() async -> Bool {
+            waiting = true
+            defer { waiting = false }
+            while true {
+                if let answer { return answer }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+    }
+
+    /// Whether the connection's relay is ready to put in the Mac's mailbox (item 63 of #1254): no once its wait runs out with
+    /// the relay not ready, yes once it is, and no at once once Unpair has started, and after.
+    @Test func theRelayIsReadyToPutOnlyWhileTheConnectionMayPut() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let unreachable = try ConnectionTests.relayed(phone.paired, relay: UnreachableRelay())
+        unreachable.start()
+        let started = ContinuousClock.now
+        #expect(await unreachable.relayReady(within: .milliseconds(500)) == false)
+        #expect(ContinuousClock.now - started >= .milliseconds(500), "it waited")
+        unreachable.stop()
+
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, holdLeave: true))
+        let (connection, _) = try Self.connection(phone, relay: relay, leaveWithin: .seconds(2))
+        connection.start()
+        defer { connection.stop() }
+        #expect(await connection.relayReady(within: .seconds(10)))
+        let leaving = Task { await connection.unpairHere() }
+        try await Task.sleep(for: .milliseconds(200))
+        let asked = ContinuousClock.now
+        #expect(await connection.relayReady(within: .seconds(10)) == false, "Unpair has started")
+        #expect(ContinuousClock.now - asked < .seconds(1), "at once")
+        _ = await leaving.value
+        #expect(await connection.relayReady(within: .seconds(10)) == false, "unpaired")
+    }
+
     /// An item handed to the mailbox that waited past its lifetime with no word from the Mac (its put unanswered, or
     /// refused by a relay that may lie) may have been stored and taken: it says so, not that it was not sent (item 30 of
     /// #1254). One never handed to the mailbox says it was not sent.

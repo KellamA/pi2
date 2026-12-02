@@ -502,6 +502,33 @@ struct StoreLockedTests {
         store.close()
     }
 
+    /// The Outbox's screen, with no Outbox to show, says why as the Outbox's refusal does (#1254, item 102): that the store
+    /// cannot be read now while it is there and cannot be read with the phone unlocked, and otherwise that the Outbox
+    /// opens with Face ID.
+    @Test func theOutboxScreenSaysWhyItCannotOpen() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        let faceID = "The Outbox opens with Face ID"
+        #expect(OutboxView.closed(nil).title == faceID, "no store at all, as in the demo")
+
+        phone.locked = true
+        #expect(OutboxView.closed(launch()).title == faceID, "locked")
+
+        phone.locked = false
+        phone.failNext(2)
+        let store = launch()
+        #expect(store.cannotReadUnlocked)
+        let words = OutboxView.closed(store)
+        #expect(words.title == "The Outbox can't be read right now")
+        // The same claims as the refusal's, past its first sentence.
+        #expect(words.detail.hasPrefix("pi² can't read what it keeps on this iPhone right now."))
+        #expect(Outbox.storeUnreadable.hasSuffix(String(words.detail.drop { $0 != "." }.dropFirst(2))))
+
+        // Read, and not opened yet: as before.
+        #expect(store.sweep().isEmpty)
+        #expect(OutboxView.closed(store).title == faceID)
+    }
+
     /// A part that is there and does not read while the phone says it is unlocked is still taken as empty by
     /// `open(key:)`, and the log names it, by its name alone (#1254, item 58).
     @Test func aPartThatDoesNotReadUnlockedIsLoggedAsItIsOpened() throws {

@@ -1496,6 +1496,12 @@ struct ConnectionTests {
             #expect(
                 await Wait.until { if case .connected(.direct, _) = connection.connection { true } else { false } },
                 "the one resume is the move to the Mac's address: \(connection.connection)")
+            // Counted again once it is there: a resume over the relay after a drop, then the move, would be two (#1254,
+            // item 103).
+            let again = paired.mac.state.withLock { state in
+                (opened: state.attaches.filter { $0.session == nil }.count, resumed: state.attaches.filter { $0.session != nil }.count, ends: state.sessionEnds)
+            }
+            #expect(again.opened == 1 && again.resumed == 1 && again.ends == 0, "one session, resumed once, by the move: \(again)")
         }
         if resumed == 0, case .connected(.direct, _) = connection.connection {
             #expect(relay.fromPhone.withLock { $0 }.allSatisfy { $0 == 1 }, "the relay's channel carried the handshake's first message alone: no attach, no bye")
@@ -2039,6 +2045,42 @@ struct ConnectionTests {
         #expect(relay.connections.withLock { $0 } == 2, "the client stopped there")
     }
 
+    /// A path the session's `stop()` stopped, its socket's drop reported first, then the next socket's `ready` reaching it
+    /// before the client's own stop has landed (#1254, item 105, from #1278's read): it is not marked ready, and it takes
+    /// no mailbox there. The reader is held at that `ready` while the path is stopped, then let go.
+    @Test func aStoppedPathIsNotMadeReadyByAReadyBeforeItsClientStops() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        var record = paired.record
+        record.relay = "wss://relay.example.dev/v1"
+        let relay = PassingRelay(.connected(paired.mac))
+        var options = RelayOptions()
+        options.backoff = RelayBackoff(first: 100, longest: 200)
+        let statuses = Mutex<[RelayPath.Status]>([])
+        let path = try RelayPath(
+            mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay, options: options,
+            changed: { status in statuses.withLock { $0.append(status) } })
+        let hold = SecondReadyHold()
+        // A reader, so that a take would begin at a `ready`; the relay in memory never answers it.
+        path.read(with: NoMail())
+        RelayPath.$beforeEachEvent.withValue({ await hold.before($0) }) { path.start() }
+        defer { path.stop() }
+        #expect(await Wait.until(10) { path.status.ready && path.takes.withLock { $0 } == 1 }, "ready, and the mailbox taken on it")
+        relay.dropAll()
+        #expect(await Wait.until(10) { hold.holding }, "the next socket's ready, held before the path hears it")
+        #expect(statuses.withLock { $0.map(\.ready) } == [true, false], "the drop was reported: \(statuses.withLock { $0.map(\.ready) })")
+        path.stop()
+        hold.release()
+        // What the path says after the drop is its client's stop alone.
+        #expect(await Wait.until(10) { statuses.withLock { $0.count } >= 3 })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(
+            statuses.withLock { $0.map(\.ready) } == [true, false, false],
+            "ready, the drop, the stop: \(statuses.withLock { $0.map(\.ready) })")
+        #expect(!path.status.ready && path.isStopped)
+        #expect(path.takes.withLock { $0 } == 1, "no take on the stopped path")
+    }
+
     /// The client's buffer overflows in the middle of a session over the relay, its words that the socket dropped and that
     /// it opens the next lost with the rest, as on a phone whose relay path falls behind (#1254, from #1274's read; with
     /// room for a few hundred events, not the 100,000 of `routes()`). The session goes on as after any drop of its channel
@@ -2329,6 +2371,34 @@ final class OverflowHold: RelayConnector {
         guard first else { return }
         _ = await Wait.untilAsync(30) { self.state.withLock { $0.asked } }
     }
+}
+
+/// The relay path's hook (`RelayPath.beforeEachEvent`) that holds its reader at the second `ready`, until `release()`.
+final class SecondReadyHold: Sendable {
+    private let state = Mutex((readies: 0, holding: false, released: false))
+
+    var holding: Bool { state.withLock { $0.holding } }
+
+    func release() {
+        state.withLock { $0.released = true }
+    }
+
+    func before(_ event: RelayEvent) async {
+        let hold = state.withLock { state in
+            guard case .deviceReady = event else { return false }
+            state.readies += 1
+            state.holding = state.readies == 2
+            return state.holding
+        }
+        guard hold else { return }
+        _ = await Wait.untilAsync(30) { self.state.withLock { $0.released } }
+    }
+}
+
+/// A mailbox reader that keeps nothing: for a take to begin.
+struct NoMail: MailboxReading {
+    func keep(_ taken: RelayTaken) async throws -> MailboxKept { MailboxKept() }
+    func remembered(_ memory: RelayItemMemory) async {}
 }
 
 /// TCP links whose sends each wait first: a phone whose writer gets its turn late.

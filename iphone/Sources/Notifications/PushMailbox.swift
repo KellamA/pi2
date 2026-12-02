@@ -15,8 +15,9 @@ import RemoteKit
 /// same item sent again on the channel, which carries no nonce, would run twice. Where nothing of the item left the phone
 /// (no keys, a new Face ID key waiting, not sealed, the relay not ready, a put refused before it was sent) it answers
 /// `notCarried`, so that the item is not pinned to the mailbox for nothing; `notReady` where the put found no relay
-/// ready, which stops the round, so that no other item is marked and waits for the relay too (#1254). It keeps no state
-/// of its own.
+/// ready, which stops the round, so that no other item is marked and waits for the relay too (#1254). Its wait for the
+/// relay is `ready`, which the Outbox's round calls before it marks each item (`readyToPut`, #1254, item 63): an item iOS
+/// cuts pi² off from during that wait keeps no mark, and still goes on the channel. It keeps no state of its own.
 struct PushMailbox: OutboxCourier {
     /// What one item needs, read as it is sent: the pairing's two ends and the three keys that write for them.
     struct Ends: Sendable {
@@ -32,13 +33,17 @@ struct PushMailbox: OutboxCourier {
     }
 
     private let ends: @MainActor () async -> Ends?
+    /// Waits for the relay to be ready, within its limit: whether it is.
+    private let ready: @MainActor () async -> Bool
     private let put: @MainActor (_ item: Data, _ id: ItemID, _ presence: Bool) async throws -> Void
 
     init(
         ends: @escaping @MainActor () async -> Ends?,
+        ready: @escaping @MainActor () async -> Bool = { true },
         put: @escaping @MainActor (_ item: Data, _ id: ItemID, _ presence: Bool) async throws -> Void
     ) {
         self.ends = ends
+        self.ready = ready
         self.put = put
     }
 
@@ -55,6 +60,11 @@ struct PushMailbox: OutboxCourier {
 
     /// Every item, one handed to the mailbox before among them: it goes only this way, or the general courier's.
     func carries(_ item: OutboxItem) -> Bool { true }
+
+    /// The relay not ready within `ready`'s wait: the round stops before the mark, with the words `notReady` gives.
+    func readyToPut() async -> String? {
+        await ready() ? nil : Self.unreachable
+    }
 
     func deliver(_ item: OutboxItem) async -> OutboxDelivery {
         guard let ends = await ends() else { return .notCarried(Self.unreachable) }
@@ -100,8 +110,8 @@ struct PushMailbox: OutboxCourier {
             try await put(sealed, id, item.widens)
             return .inMailbox
         } catch is NotSent {
-            // The relay not ready within its wait, or none: no other item would go now, and each would be marked for the
-            // mailbox while it waits a while of its own, which iOS may cut short (#1254). The round stops here.
+            // The relay not ready at the put (gone since `ready`), or none: no other item would go now (#1254). The round
+            // stops here, and the item's mark is taken back.
             return .notReady(Self.unreachable)
         } catch {
             // It may be stored at the relay, its answer lost: it stays marked for the mailbox alone.
