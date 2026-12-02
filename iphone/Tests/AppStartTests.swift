@@ -328,9 +328,37 @@ struct AppStartTests {
         // #1117: the person locks pi² and opens it again while unpairing waits for the Mac, and the Mac revokes the phone
         // at the attach the new session makes. That session's watch must not end the pairing as well: one ending, one
         // wipe of the store, and what the Outbox had not sent still shown.
+        //
+        // The lock fails the request (3.6: a failed request is not the Mac's word), and the wait for the Mac ends at its
+        // next look, within 50 ms. Over this loopback the revocation nearly always comes first (#1192): then nothing goes
+        // to the relay, and the new session's watch sees the connection unpaired while the wait runs, which is the order
+        // #1117 is about. When the look comes first, as on a slow runner, the relay is told once, as the next test holds
+        // every time. No test can make the revocation win every time: the phone gives it 50 ms at most.
+        let (leaves, signed) = try await Self.lockAndOpenWhileUnpairing(revokingAfterTheLeave: false)
+        #expect(leaves <= 1 && signed, "no leave when the revocation came in the wait, else one, with this phone's key: \(leaves)")
+    }
+
+    @Test func aLockWhileUnpairingWaitsForTheMacTellsTheRelayOnce() async throws {
+        // #1192: the same, in the order a path slower than this loopback gives, and a slow runner gave on `main`: the Mac's
+        // revocation at the new session's attach comes only after the wait ended on the request the lock failed. The relay
+        // is told, once, with the device key this phone still holds, and a revocation that comes after it (if the new
+        // session's attach went before the unpairing stopped the connection) ends nothing again.
+        let (leaves, signed) = try await Self.lockAndOpenWhileUnpairing(revokingAfterTheLeave: true)
+        #expect(leaves == 1 && signed, "the relay told once, with this phone's key: \(leaves)")
+    }
+
+    /// Unpairing waits for the Mac, which takes `devices.forgetSelf` and does not answer; the person locks pi² and opens it
+    /// again, and the Mac answers the new session's attach with its signed revocation: at once, or, with
+    /// `revokingAfterTheLeave`, only once the relay has had the phone's leave. Checks what holds in either order (#1117):
+    /// one ending, one wipe of the store, what the Outbox had not sent still shown, nothing of the pairing left. Answers
+    /// how many leaves the relay had, and whether each was signed by this phone's device key, for its Mac.
+    private static func lockAndOpenWhileUnpairing(revokingAfterTheLeave: Bool) async throws -> (leaves: Int, signed: Bool) {
         let relay = LyingRelay(.readyThenLeave)
         let phone = try await Self.livePhone(relay: relay)
         defer { phone.stop() }
+        let mac = try phone.record.mac()
+        let keys = try #require(try phone.keyring.keys.publicKeys())
+        let deviceKey = try P256.Signing.PublicKey(derRepresentation: keys.device)
         let item = try phone.link.outbox.add("submit", ["id": 9, "text": "Not yet sent"])
         phone.mac.rules.withLock { $0.forgetSelf = .silent }
         let before = phone.link.steps.count
@@ -339,10 +367,13 @@ struct AppStartTests {
 
         let unpairing = Task { await phone.link.unpairThisIPhone() }
         #expect(await Wait.until { phone.mac.state.withLock { $0.requests.contains("devices.forgetSelf") } }, "the Mac was asked")
-        phone.mac.rules.withLock { $0.revokeWithLine = true }
+        phone.mac.rules.withLock { rules in
+            rules.revokeWithLine = true
+            if revokingAfterTheLeave { rules.revokeWhen = { relay.leaves.withLock { !$0.isEmpty } } }
+        }
         // Locked and opened again with nothing run between, and the new session started here, before what the lock
-        // queued: the client is on the new session's transport before the locked one's close could fail the request, so
-        // the wait for the Mac ends on its revocation, as in the security read of #1097, not on a failed request.
+        // queued. The lock's end of the session fails the request at once (`EngineSession` fails what waits when its
+        // transport closes): a request this phone's own lock cut off, not an answer.
         phone.keyring.session.end(.lockButton)
         await phone.keyring.session.open()
         await phone.link.sessionOpened()
@@ -352,12 +383,22 @@ struct AppStartTests {
 
         let steps = Array(phone.link.steps.dropFirst(before))
         #expect(steps.contains(.connectionStarted), "the session opened during the wait started the connection: \(steps)")
-        #expect(relay.leaves.withLock { $0.isEmpty }, "the Mac's revocation came in the wait: no leave signed with the keys it deleted")
-        #expect(endings == [.unpaired], "ended once: \(endings)")
+        #expect(endings == [.unpaired], "ended once, the Mac or the relay told: \(endings)")
         #expect(steps.filter { if case .wiped = $0 { true } else { false } } == [.wiped(.unpaired)], "the store wiped once: \(steps)")
         #expect(phone.link.unsent.map(\.id) == [item.id], "what the Outbox had not sent, still shown")
         #expect(!phone.link.paired && phone.link.connection == nil && phone.session.connection == .notPaired)
         #expect(try phone.keyring.keys.deviceKey() == nil && (try phone.link.pairingStore.load()) == nil)
+
+        let leaves = relay.leaves.withLock { $0 }
+        let signed = try leaves.allSatisfy { leave in
+            let fields = try #require(try JSONSerialization.jsonObject(with: Data(leave.utf8)) as? [String: Any])
+            let body = try #require(fields["leave"] as? [String: Any])
+            let at = try #require((body["at"] as? NSNumber)?.int64Value)
+            let noticeText = try #require(body["notice"] as? String)
+            let notice = try #require(Base64URL.decode(noticeText))
+            return RelayLeft(device: mac.device, at: at, notice: notice).verified(pairing: mac.pairing, identityKey: mac.identityKey, deviceKey: deviceKey, now: at) != nil
+        }
+        return (leaves.count, signed)
     }
 
     @Test func aSecondUnpairWhileTheFirstWaitsDoesNothing() async throws {
