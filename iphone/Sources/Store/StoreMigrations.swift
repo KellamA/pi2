@@ -27,14 +27,11 @@ enum StoreMigrations {
     /// unsealed; a step that needs the sealed parts runs when the store is next opened with its key.
     static let steps: [Int: @Sendable (StoreFolder) throws -> Void] = [:]
 
-    /// The plan for the manifest found, nil when there is none it can read. A manifest that is there and cannot be read
-    /// while the phone is locked gets no plan at all: the store waits until it can read it (`PhoneStore`, #1240).
-    static func plan(_ manifest: StoreManifest?, folder: StoreFolder) -> Plan {
-        plan(manifest, names: folder.names())
-    }
-
-    /// The same, with the names the folder was listed with: none is a new store only when the folder listed (#1254),
-    /// which `PhoneStore` sees to before it asks.
+    /// The plan for the manifest found, nil when there is none it can read, with the names the folder listed. A manifest
+    /// that is there and cannot be read while the phone is locked gets no plan at all: the store waits until it can read
+    /// it (`PhoneStore`, #1240). No names is a new store only when the folder did list (#1254), which `PhoneStore` sees to
+    /// before it asks: a folder that cannot be listed is not an empty one. So there is no form that lists the folder
+    /// itself, which would have to answer for one that does not list (#1254).
     static func plan(_ manifest: StoreManifest?, names: [String]) -> Plan {
         guard let manifest else {
             return names.isEmpty ? .fresh : .discard("The store has no manifest it can read.")

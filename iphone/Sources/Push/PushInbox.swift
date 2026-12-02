@@ -230,6 +230,11 @@ struct PushInbox: Sendable {
     /// link and never replacing a file, so a folder swapped for a link since the open is not written through, and given
     /// the class `protection` before a byte is written, if it did not inherit it from the folder. A file not written
     /// whole is removed; nothing reads one under its writing name meanwhile.
+    ///
+    /// Not `openat_dprotected_np`, which would make the file in its class from the start (#1254, item 35): Swift cannot
+    /// call it (a variadic C function, with no `va_list` form), so it would need C of the app's own, which the targets do
+    /// not have; the simulator could not run it (`keptClass` is nil there); and on a phone the folder's class B is
+    /// inherited, so the `fcntl` below never runs, and when it does no byte is written before the class is B.
     static func write(_ data: Data, as name: String, in directory: Int32, protection: Int32?) throws {
         let file = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw failure(errno) }

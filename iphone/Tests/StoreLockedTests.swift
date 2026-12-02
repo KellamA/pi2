@@ -365,6 +365,112 @@ struct StoreLockedTests {
         store.close()
     }
 
+    /// A store read while the phone was unlocked, which has locked since, is not opened (#1254, item 32): its parts are
+    /// there and do not read, and taken for empty they would be written over, the Outbox with only what is added next.
+    @Test func aStoreReadThenLockedIsNotOpened() throws {
+        defer { cleanUp() }
+        let before = try fill()
+        let store = launch()
+        #expect(store.isRead)
+
+        phone.locked = true
+        #expect(store.open(key: key, noticePairing: pairing, pushInbox: inbox).unreadable.isEmpty)
+        #expect(!store.isOpen, "its parts do not read: not opened")
+        #expect(store.lastWipe == nil)
+        #expect(throws: StoreError.self) { try Outbox(store: store, now: { [clock] in clock.date }).add("abort", ["id": 9]) }
+        store.take(lines: line(["event": "projects", "projects": [["id": "p-2", "name": "Another"]]]))
+        store.saveNow()
+        #expect(try files() == before, "nothing written over what did not read")
+
+        // The next session, unlocked: all of it there.
+        phone.locked = false
+        #expect(store.open(key: key, noticePairing: pairing, pushInbox: inbox).unreadable.isEmpty)
+        #expect(store.isOpen)
+        #expect(store.cache.events.map(\.kind) == ["projects"])
+        #expect(store.outbox.map(\.summary) == ["Written on the train"])
+        #expect(store.notices.map(\.body) == ["Which branch?"])
+        store.close()
+
+        // A store read new, then locked, still opens: it has no part to write over.
+        let phone = phone
+        let empty = PhoneStore(
+            folder: StoreFolder(root.appending(path: "Empty", directoryHint: .isDirectory), reader: { try phone.read($0) }),
+            now: { [clock] in clock.date }, protectedDataAvailable: { !phone.locked })
+        #expect(empty.isRead)
+        phone.locked = true
+        empty.open(key: key)
+        #expect(empty.isOpen)
+        empty.close()
+    }
+
+    /// Parts `open(key:)` wipes as sealed with another key (Face ID enrolled again) are reported as they are wiped
+    /// (#1254, item 33), so the widgets' file of what the cache held goes with them, as a read's wipe takes it.
+    @Test func partsSealedWithAnotherKeyAreReportedAsTheyAreWiped() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        let widgets = try AppCallsTests.Widgets()
+        try widgets.file.write(WidgetsSnapshot(
+            needs: [], activity: [], projects: [], agents: [], usage: nil, limits: nil, heardAt: Date(), macName: "Test Mac"))
+        let surfaces = PhoneSurfaces(session: AppSession(), widgets: widgets.publisher, paired: { true }, lastHeard: { nil })
+        let swept = Swept()
+
+        let store = launch()
+        surfaces.swept(store.sweep())
+        store.sweepWhenUnlocked(center: NotificationCenter()) { [surfaces] parts in
+            swept.parts.append(parts)
+            surfaces.swept(parts)
+        }
+        #expect(widgets.file.read() != nil)
+
+        #expect(store.open(key: SymmetricKey(size: .bits256), noticePairing: pairing).unreadable == [.cache, .outbox, .notices])
+        #expect(swept.parts == [[.cache, .outbox, .notices]])
+        #expect(widgets.file.read() == nil, "the widgets' file goes with the cache")
+        #expect(store.sweep().isEmpty, "and nothing is reported again")
+        store.close()
+    }
+
+    /// A store that cannot be read with the phone unlocked says so (#1254, item 36): `cannotReadUnlocked`, for a screen
+    /// to say why the Outbox keeps nothing, while the store waits its unbroken minute; not while the phone is locked, nor
+    /// once it reads or is wiped.
+    @Test func aStoreUnreadableWhileUnlockedSaysSo() throws {
+        defer { cleanUp() }
+        _ = try fill()
+
+        phone.locked = true
+        let locked = launch()
+        #expect(!locked.isRead && !locked.cannotReadUnlocked, "locked is not unreadable")
+
+        phone.locked = false
+        phone.failNext(2)
+        let store = launch()
+        #expect(store.cannotReadUnlocked)
+        phone.failNext(2)
+        store.open(key: key)
+        #expect(!store.isOpen && store.cannotReadUnlocked)
+
+        // Seen locked: no longer said, until a read unlocked finds it unreadable again.
+        phone.locked = true
+        #expect(store.sweep().isEmpty)
+        #expect(!store.cannotReadUnlocked)
+        phone.locked = false
+        phone.failNext(2)
+        #expect(store.sweep().isEmpty)
+        #expect(store.cannotReadUnlocked)
+
+        // Read: no longer said.
+        #expect(store.sweep().isEmpty)
+        #expect(store.isRead && !store.cannotReadUnlocked)
+
+        // Wiped after its minute: no longer said either.
+        phone.failNext(2)
+        let broken = launch()
+        #expect(broken.cannotReadUnlocked)
+        clock.advance(PhoneStore.unreadableWait)
+        phone.failNext(2)
+        #expect(broken.sweep() == Set(StorePart.allCases))
+        #expect(!broken.cannotReadUnlocked && broken.lastWipe == .unreadable)
+    }
+
     /// The minute a store must stay unreadable before it is wiped is one unbroken spell unlocked, on a clock that does
     /// not jump (#1254): a sighting just after one lock and another just after a lock an hour later wipe nothing, nor
     /// does a clock set forward; a whole minute unlocked and unreadable does.
