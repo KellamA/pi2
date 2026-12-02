@@ -11,6 +11,7 @@ struct DashboardField: View {
     @Environment(AppSession.self) private var session
     @State private var text = ""
     @State private var sending = false
+    @State private var tellWhenAnswered = false
     @State private var problem: String?
     @FocusState private var focused: Bool
 
@@ -24,6 +25,10 @@ struct DashboardField: View {
     }
     private var canSend: Bool {
         !trimmed.isEmpty && closed == nil && !sending && engine.status == .connected
+    }
+
+    private var canAskForAnswerNotice: Bool {
+        project.conversation.map { ConversationRequests.answerNoticeAvailable($0, in: session) } == true
     }
 
     var body: some View {
@@ -59,6 +64,11 @@ struct DashboardField: View {
                 .disabled(!canSend)
                 .accessibilityLabel("Send to \(project.name)’s orchestrator")
             }
+            if canAskForAnswerNotice || tellWhenAnswered {
+                Toggle("Tell me when it answers", isOn: $tellWhenAnswered)
+                    .font(.footnote)
+                    .accessibilityHint("For the next message, if answer notifications are on for this project.")
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -66,6 +76,7 @@ struct DashboardField: View {
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .background(.bar)
         .onChange(of: text) { _, _ in if !sending { problem = nil } }
+        .onChange(of: project.conversation) { tellWhenAnswered = false }
         #if DEBUG
         .task {
             guard HubDebugAct.act != nil else { return }
@@ -81,12 +92,33 @@ struct DashboardField: View {
     private func send() {
         guard canSend else { return }
         let message = trimmed
+        let notify = tellWhenAnswered
+        guard !notify || canAskForAnswerNotice else {
+            problem = ConversationRequests.answerNoticeUnavailable
+            return
+        }
         sending = true
+        tellWhenAnswered = false
         problem = nil
         Task {
-            let refusal = await HubRequests.message(engine, message, to: project)
-            sending = false
-            if let refusal {
+            defer { sending = false }
+            if notify, let id = project.conversation {
+                guard ConversationRequests.answerNoticeAvailable(id, in: session) else {
+                    problem = ConversationRequests.answerNoticeUnavailable
+                    return
+                }
+                let busy = engine.conversations.first { $0.id == id }?.busy == true
+                let requests = ConversationRequests(engine: engine, conversationID: id)
+                switch await requests.send(message, pictures: [], steer: busy, tellWhenAnswered: true) {
+                case .sent:
+                    if trimmed == message { text = "" }
+                case .refused(let why):
+                    problem = why
+                case .unconfirmed(let why):
+                    if trimmed == message { text = "" }
+                    problem = why
+                }
+            } else if let refusal = await HubRequests.message(engine, message, to: project) {
                 problem = "Not sent: \(refusal)"
             } else if trimmed == message {
                 text = ""

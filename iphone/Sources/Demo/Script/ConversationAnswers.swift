@@ -33,6 +33,7 @@ extension DemoScript {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { throw DemoRefusal("The message is empty") }
             let submission = world.newSubmissionID()
             let mode = request.string("mode") == "steer" ? "steer" : "queue"
+            DemoPushes.wantAnswer(for: id, request: request, world: world)
             DemoReplies.take(DemoReplies.Message(submission: submission, text: text, mode: mode, attachments: attachments), in: id, world: world)
             DemoLibrary.touch(id, title: text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").first.map(String.init) ?? attachments.first?["name"] as? String, world: world)
             return ["submissionId": submission]
@@ -167,6 +168,7 @@ enum DemoRuns {
     /// how it ended ("answered", "failed" or "stopped"), under what finished today.
     static func ended(_ id: Int, outcome: String, world: DemoWorld) {
         DemoReplies.working(id, false, world: world)
+        DemoPushes.runEnded(id, world: world)
         guard let reports = world.event("reports")?["projects"] as? [String: Any],
               reports.values.contains(where: { ($0 as? [[String: Any]] ?? []).contains { open($0, of: id) } }) else { return }
         world.change("reports") { event in

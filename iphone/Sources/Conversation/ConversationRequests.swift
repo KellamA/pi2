@@ -1,5 +1,6 @@
 import EngineKit
 import Foundation
+import PiModels
 
 /// The requests the conversation's screen makes, each made as the Mac app makes it, through the same client
 /// (`session.engine`), so that they work as they are once a real channel carries them (docs/iphone.md 4.2: every one of
@@ -13,10 +14,12 @@ struct ConversationRequests {
     /// Sends a message: `submit`, as the Mac's message field sends it (`ConversationDraft.send`, through
     /// `EngineSession.submit`, which keeps it in `outgoing` until the conversation shows it). `steer` while the agent
     /// works and the person chose Steer; queued otherwise.
-    func send(_ text: String, pictures: [ConversationPicture], steer: Bool) async -> SendOutcome {
+    func send(_ text: String, pictures: [ConversationPicture], steer: Bool, tellWhenAnswered: Bool = false) async -> SendOutcome {
         // Refused here as the engine would refuse it (#924), and given back to the field without a request.
         if let tooLong = TypedTextLimit.refusal(text) { return .refused(Self.sentence("Not sent.", tooLong)) }
-        let outcome = await engine.submit(text, attachments: pictures.map(\.payload), to: conversationID, steer: steer)
+        let attachments = pictures.map(\.payload)
+        if tellWhenAnswered { return await sendWithNotice(text, attachments: attachments, steer: steer) }
+        let outcome = await engine.submit(text, attachments: attachments, to: conversationID, steer: steer)
         switch outcome {
         case .sent:
             return .sent
@@ -25,6 +28,32 @@ struct ConversationRequests {
         case .unconfirmed:
             return .unconfirmed(engine.lastError ?? "The message may not have been sent. Check the conversation before sending it again.")
         }
+    }
+
+    /// The current project conversation is the only one the engine can notify for (iphone.md 7.1).
+    static func answerNoticeAvailable(_ id: Int, in session: AppSession) -> Bool {
+        HubRequests.isLive(session) && session.engine.projects.contains { $0.conversation == id && $0.archivedAt == nil }
+    }
+
+    static let answerNoticeUnavailable = "Not sent. To ask for an answer notification, connect to your Mac and use the current conversation with the orchestrator."
+
+    private func sendWithNotice(_ text: String, attachments: [[String: Any]], steer: Bool) async -> SendOutcome {
+        // EngineKit's submit helper has no notification flag. Send through its call API and do not repeat an
+        // unconfirmed request: the engine registers the alert before it checks the submit's request id.
+        var params: [String: Any] = [
+            "id": conversationID, "text": text, "mode": steer ? "steer" : "queue",
+            "requestId": UUID().uuidString, "tellWhenAnswered": true,
+        ]
+        if !attachments.isEmpty { params["attachments"] = attachments }
+        do {
+            let result = try await engine.call("submit", params)
+            if result["submissionId"]?.intValue != nil { return .sent }
+        } catch let error as EngineError where !error.unanswered {
+            return .refused(Self.sentence("Not sent.", error.localizedDescription))
+        } catch {
+            // A dropped line may have reached the Mac. Do not put the draft back as if the Mac refused it.
+        }
+        return .unconfirmed("The message may have been sent. Check the conversation before sending it again.")
     }
 
     enum SendOutcome: Equatable {

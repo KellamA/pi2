@@ -7,6 +7,7 @@ struct ConversationFooter: View {
     let draft: MessageField?
     let pictures: ConversationPictures
     @Binding var steer: Bool
+    let answerNotice: Binding<Bool>?
     let connected: Bool
     /// What the engine said when it refused the screen's last request.
     @Binding var problem: String?
@@ -40,7 +41,7 @@ struct ConversationFooter: View {
             if let archived = status.archived {
                 archivedBar(archived)
             } else if let draft {
-                ConversationComposer(draft: draft, pictures: pictures, status: status, steer: $steer, connected: connected, send: send, stop: stop)
+                ConversationComposer(draft: draft, pictures: pictures, status: status, steer: $steer, answerNotice: answerNotice, connected: connected, send: send, stop: stop)
             }
         }
         .padding(.top, 8)

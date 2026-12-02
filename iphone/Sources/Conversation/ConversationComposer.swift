@@ -9,6 +9,7 @@ struct ConversationComposer: View {
     let pictures: ConversationPictures
     let status: ConversationStatus
     @Binding var steer: Bool
+    let answerNotice: Binding<Bool>?
     /// Whether the client is connected to the engine: sending waits for it.
     let connected: Bool
     let send: () -> Void
@@ -57,6 +58,12 @@ struct ConversationComposer: View {
                 .accessibilityHint("Steer: read after its current step. Queue: read once it has answered.")
             }
             field
+            if let answerNotice {
+                Toggle("Tell me when it answers", isOn: answerNotice)
+                    .font(.footnote)
+                    .padding(.horizontal, 16)
+                    .accessibilityHint("For the next message, if answer notifications are on for this project.")
+            }
             if let holdBack {
                 Text(holdBack)
                     .font(.footnote)

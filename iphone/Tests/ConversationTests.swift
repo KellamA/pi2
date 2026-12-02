@@ -307,6 +307,7 @@ struct ConversationTests {
         #expect(session.engine.outgoing[9] == nil)
         _ = await requests.send(exactly, pictures: [], steer: false)
         #expect(transport.params(of: "submit")?["text"] as? String == exactly, "exactly 1 MB goes")
+        #expect(transport.params(of: "submit")?["tellWhenAnswered"] == nil, "ordinary sends do not opt in")
     }
 
     @Test func sendingAPicturePutsItInTheRequest() async throws {
@@ -316,12 +317,15 @@ struct ConversationTests {
         #expect(try await eventually { session.engine.status == .connected })
         let picture = ConversationPicture(name: "Photo 1", data: Data([1, 2, 3]), mimeType: "image/jpeg", thumbnail: Data())
         let requests = ConversationRequests(engine: session.engine, conversationID: 9)
-        _ = await requests.send("Look", pictures: [picture], steer: true)
+        let outcome = await requests.send("Look", pictures: [picture], steer: true, tellWhenAnswered: true)
+        #expect(outcome == .refused("Not sent. Not answered here."))
         // The session sends conversations.shown too, on connecting: the request is found by its method.
         let params = try #require(transport.params(of: "submit"))
         #expect(params["id"] as? Int == 9)
         #expect(params["text"] as? String == "Look")
         #expect(params["mode"] as? String == "steer")
+        #expect(params["tellWhenAnswered"] as? Bool == true)
+        #expect((params["requestId"] as? String).flatMap(UUID.init(uuidString:)) != nil)
         let attachments = try #require(params["attachments"] as? [[String: Any]])
         #expect(attachments.first?["kind"] as? String == "image")
         #expect(attachments.first?["mimeType"] as? String == "image/jpeg")

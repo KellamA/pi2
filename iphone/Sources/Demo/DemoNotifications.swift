@@ -53,6 +53,18 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
         return await schedule(Self.requests(needs: needs, projects: projects, records: records))
     }
 
+    /// An opt-in from the composer uses notifications only if the person has already allowed them in iOS.
+    func showAnswer(_ answer: DemoAnswerNotice, stillInDemo: () -> Bool) async {
+        let settings = await center.notificationSettings()
+        guard stillInDemo() else { return }
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            let request = UNNotificationRequest(identifier: "\(Self.prefix)answer.\(answer.conversationID)", content: Self.answerContent(answer), trigger: nil)
+            _ = await schedule([request])
+        default: break
+        }
+    }
+
     /// Schedules the demo's notifications; returns a line to show the person when iOS refuses one.
     func schedule(_ requests: [UNNotificationRequest]) async -> String? {
         for request in requests {
@@ -149,6 +161,19 @@ final class DemoNotifications: NSObject, UNUserNotificationCenterDelegate {
         content.threadIdentifier = project.id
         content.sound = .default
         content.userInfo = ["kind": Kind.notice.rawValue, "projectId": project.id, "conversationId": project.conversation ?? 0]
+        return content
+    }
+
+    /// Like the Mac's alert, it says who answered, never the answer's words.
+    static func answerContent(_ answer: DemoAnswerNotice) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = "\(answer.agentName ?? "The orchestrator") answered"
+        content.subtitle = answer.projectName
+        content.body = "Open pi² to read the answer."
+        content.categoryIdentifier = Kind.notice.category
+        content.threadIdentifier = answer.projectID
+        content.sound = .default
+        content.userInfo = ["kind": Kind.notice.rawValue, "projectId": answer.projectID, "conversationId": answer.conversationID]
         return content
     }
 
