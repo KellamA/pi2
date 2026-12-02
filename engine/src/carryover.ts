@@ -27,6 +27,8 @@
 // - Copies are made here, inside each project's commit, not through `engine.saveAgent`, which commits on its own: a run
 //   cut off part way must never leave a copy without its project. So the features' `agentDuplicated` hooks are not run;
 //   what knowledge.ts's and variables.ts's do (the memory switch, the variables' names) is done here, in the same commit.
+//   Each agent the commit makes, a copy or a project's default orchestrator, has the line engine.log keeps of a new agent
+//   (#1215), written once the commit is done.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -49,6 +51,7 @@ import {
 } from "./projects.ts";
 import { RequestError } from "./requesterror.ts";
 import { Schedules } from "./schedules.ts";
+import { BY_CARRY_OVER, settingsChanged, settingsLine } from "./settingslog.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { ignoredTestSwitches, testSwitch } from "./testswitches.ts";
 import { copyAgentValues } from "./variables.ts";
@@ -107,19 +110,28 @@ type Made = {
 	run: { backup: string | null; left: string[] } | undefined;
 };
 
+/**
+ * The agents one project's commit made, with whether each one's memory switch is on: what the line engine.log keeps of
+ * them is written from (#1215).
+ */
+export type MadeAgents = readonly { agent: AgentProfile; memory: boolean }[];
+
 /** Something the plan counted on is no longer so, part way through a run: it stops, and the next run finds what was done. */
 export const CHANGED_DURING = "Something changed while carrying over ran, so it stopped part way. Look at it again, and run it again.";
 
 /**
  * One project of the plan, in one commit (9.8, 4): the project, its copies, the conversations' fields, the notes, and the
- * record. Everything it finds done (by an earlier run, or by the person since) it leaves as it is.
+ * record. Everything it finds done (by an earlier run, or by the person since) it leaves as it is. Answers the agents it
+ * made, for the line engine.log keeps of them (#1215).
  */
-export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, grouping: Grouping): Promise<void> {
+export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, grouping: Grouping): Promise<MadeAgents> {
 	const doc = await tx.doc(Projects);
 	const { agents } = await tx.doc(Agents);
 	const { conversations } = await tx.doc(Library);
 	const memory = await tx.doc(Memory);
 	const { now } = made;
+	/** The agents this commit made: a copy of a template, and the project's default orchestrator. */
+	const madeHere: { id: string; memory: boolean }[] = [];
 	let project: Project;
 	if (entry.existing !== null) {
 		const found = doc.projects[entry.existing];
@@ -198,7 +210,9 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 		if (worktreeOff) copy.worktree = false;
 		agents[copy.id] = copy;
 		doc.carry.copies[pair] = copy.id;
-		memory.agents[copy.id] = { enabled: planned.memory && memoryNow, notes: [], next: 1 };
+		const memoryOn = planned.memory && memoryNow;
+		memory.agents[copy.id] = { enabled: memoryOn, notes: [], next: 1 };
+		madeHere.push({ id: copy.id, memory: memoryOn });
 		const names = planned.variables.filter((name) => valuesNow.includes(name));
 		if (names.length > 0) doc.carry.secrets.push({ copyId: copy.id, templateId: template.id, names, tries: 0, lastError: null });
 		copyOf[planned.template] = copy.id;
@@ -223,6 +237,7 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 			const orchestrator = made.orchestrator!;
 			agents[orchestrator.id] = orchestrator;
 			memory.agents[orchestrator.id] = { enabled: DEFAULT_ORCHESTRATOR.memory, notes: [], next: 1 };
+			madeHere.push({ id: orchestrator.id, memory: DEFAULT_ORCHESTRATOR.memory });
 			project.orchestratorId = orchestrator.id;
 		}
 	}
@@ -280,6 +295,8 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 		if (doc.carry.backup === null) doc.carry.backup = made.run.backup;
 		doc.carry.ranAt = now;
 	}
+	// Copied through JSON, as every commit here copies a document: what a commit gives is not a plain object.
+	return madeHere.map(({ id, memory: on }) => ({ agent: JSON.parse(JSON.stringify(agents[id]!)) as AgentProfile, memory: on }));
 }
 
 // ---- The feature
@@ -364,6 +381,18 @@ export const carryOver: Feature = (host, engine) => {
 		return { projectId, copies, orchestrator, now, run: undefined };
 	};
 
+	/**
+	 * The line engine.log keeps for each agent the carry-over made (#1215, settingslog.ts): a project's copy of a template,
+	 * and a project's default orchestrator. It says the carry-over made it, never the person or one of their agents, and
+	 * what the agent may reach, as a duplicate's line or one added to a project does; nothing of what the person wrote.
+	 */
+	const logMade = (agents: MadeAgents): void => {
+		for (const { agent, memory } of agents) {
+			const line = settingsLine(agent.id, settingsChanged(undefined, agent, { before: false, after: memory }), BY_CARRY_OVER, true);
+			if (line !== null) engine.log(line);
+		}
+	};
+
 	/** Each project of `plan` in a commit of its own, in order. */
 	const apply = async (plan: CarryPlan, documents: CarrySnapshot, run: Made["run"]) => {
 		const grouping = new Grouping(documents.worktrees, documents.home);
@@ -371,7 +400,7 @@ export const carryOver: Feature = (host, engine) => {
 		for (const [index, entry] of plan.projects.entries()) {
 			if (index > 0) await gate("PI2_CARRY_COMMIT_GATE");
 			const made = { ...madeFor(entry, Date.now()), run: run === undefined ? undefined : { backup: run.backup, left: index === last ? run.left : [] } };
-			await engine.harness().commit(async (tx) => applyProject(tx, entry, made, grouping), engine.context());
+			logMade(await engine.harness().commit(async (tx) => applyProject(tx, entry, made, grouping), engine.context()));
 		}
 		// Nothing but notes left to record: one commit for them.
 		if (plan.projects.length === 0 && run !== undefined && run.left.length > 0) {
@@ -613,7 +642,7 @@ export const carryOver: Feature = (host, engine) => {
 				engine.log("restoring: backed up to", backup);
 			}
 			await gate("PI2_RESTORE_COMMIT_GATE");
-			const { report, entry, from, projectId } = await engine.harness().commit(async (tx) => {
+			const { report, entry, from, projectId, madeAgents } = await engine.harness().commit(async (tx) => {
 				// Other requests do not share the carry queue. Replan inside the write transaction, after the backup.
 				const { report, documents, entry, from, family } = await lookRestore(id, tx);
 				if (given !== report.plan) throw new RequestError(RESTORE_CHANGED, report);
@@ -625,14 +654,14 @@ export const carryOver: Feature = (host, engine) => {
 					if (member === id) delete meta.archivedAt;
 				}
 				const made = madeFor(entry, Date.now());
-				await applyProject(tx, entry, made, new Grouping(documents.worktrees, documents.home));
+				const madeAgents = await applyProject(tx, entry, made, new Grouping(documents.worktrees, documents.home));
 				const { projects, carry } = await tx.doc(Projects);
 				const source = projects[from]!;
 				if (source.conversation === id) source.conversation = null;
 				if (source.earlier.includes(id)) source.earlier = source.earlier.filter((other) => other !== id);
 				if (carry.backup === null) carry.backup = backup;
 				checkIdle(family);
-				return { report, entry, from, projectId: made.projectId };
+				return { report, entry, from, projectId: made.projectId, madeAgents };
 			}, engine.context()).catch(async (error) => {
 				// A refused first restore must not leave an unrecorded backup in the way of retrying it.
 				if (newBackup !== undefined) {
@@ -644,6 +673,7 @@ export const carryOver: Feature = (host, engine) => {
 				}
 				throw error;
 			});
+			logMade(madeAgents);
 			engine.log(`restored conversation ${id} of the deleted project ${from} into ${projectId}`);
 			if (entry.copies.some((copy) => copy.existing === null && copy.variables.length > 0)) await retrySecrets().catch(() => {});
 			const stored = (await engine.harness().snapshot(Projects, engine.context()))?.carry ?? carryRecord();
