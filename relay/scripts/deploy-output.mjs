@@ -3,20 +3,29 @@
 // `https://pi2-relay-<relay>.<the account's subdomain>.workers.dev`, which names the subdomain; and an authentication
 // error prints Wrangler's `whoami`, the e-mail address and every account's name and id the token can reach. So a deploy
 // shows only the version it deployed, and, when it fails, Wrangler's error lines and Cloudflare's error codes, each
-// line whole (no line is dropped and no rule changes the status) but with these put as `<e-mail>`, `<account>` and
-// `<subdomain>`, in this order, so that no rule leaves part of what an earlier one would hide:
+// line whole up to LINE_LIMIT characters (no line is dropped and no rule changes the status) but with these put as
+// `<e-mail>`, `<account>` and `<subdomain>`, in this order, so that no rule leaves part of what an earlier one would
+// hide:
 //
-// - an e-mail address: anything with an `@` in it, as before #1173, but for a package's version (`wrangler@4.166.0`),
-//   whose part after the `@` is three numbers;
+// - an e-mail address: anything with an `@` in it, as before #1173, but for the version of a package Wrangler's errors
+//   name (`wrangler@4.166.0`, `@cloudflare/workers-types@4.20261101.0`: PACKAGES), whose part after the `@` is three
+//   numbers and at most a pre-release of one word and a number (#1218: not `owner@1.2.3`, nor `1.2.3-mail.example.com`);
 // - an account's name, once Wrangler's output names it anywhere: in `whoami`'s lines and table, or in the list of
-//   accounts Wrangler prints when it cannot choose one (in CI it writes "(redacted)" there itself);
+//   accounts Wrangler prints when it cannot choose one (in CI it writes "(redacted)" there itself). On a line about the
+//   subdomain, the quote marks of a name hidden stay beside `<account>`, so that the rule for quotes pairs them as it
+//   would have with the name there (#1218);
 // - the label before `.workers.dev` in an address, also when the address is broken across two lines, and the name in
 //   an API path `/workers/subdomains/<name>`;
-// - on a line about the subdomain: every word inside quotes but `workers.dev` and a word with a capital followed by
-//   small letters, so that a permission's name ('Workers Scripts: Edit') stays; and the word right after "subdomain"
-//   ("the subdomain zq-name is taken") unless it has a capital or is one of the plain English words that follow it
-//   (PLAIN);
+// - on a line about the subdomain: every word inside quotes but `workers.dev` and a permission's name, whole
+//   ('Workers Scripts: Edit': words of Cloudflare's permission groups, then Read or Edit; PERMISSION), and no other
+//   word with a capital, which an account's name has too (#1218); and the word right after "subdomain" ("the subdomain
+//   zq-name is taken") unless it has a capital or is one of the plain English words that follow it (PLAIN);
 // - the subdomain wherever it stands on a shown line, once Wrangler's output names it in an address.
+//
+// A shown line longer than LINE_LIMIT is cut at the last space before it and ends in ` …` (#1218), after its e-mail
+// addresses and addresses are hidden on the whole line: no word is shown in part, an account's name that runs to the
+// cut is hidden to it, and a quote on a line about the subdomain that the cut leaves open is closed there, as its pair
+// beyond the cut would have closed it. So a line takes memory with what is shown of it, not with its length.
 //
 // What is learned is bounded: a subdomain is one DNS label, so a label of more than 63 characters is not learned (it is
 // still hidden where it stands in an address); an account's name is matched on at most ACCOUNT_LIMIT characters, and a
@@ -27,19 +36,24 @@
 // An error line can hold the account's id, in an API path; it is the environment's secret CLOUDFLARE_ACCOUNT_ID, which
 // GitHub masks in a run's log, and a deploy by hand shows it only in the owner's own terminal. The owner knows the
 // address (docs/relay.md, "A relay for yourself alone"). scripts/test-deploy.mjs tests it on Wrangler's own lines and
-// on made-up ones, that it never shows more than the filter before #1173 did (but for a permission's name and a
-// package's version), and that deploy.mjs shows nothing else (a stand-in Wrangler).
+// on made-up ones, and that deploy.mjs shows nothing else (a stand-in Wrangler). It is meant to show no word the filter
+// before #1173 hid, but for a permission's name and a package's version; test-deploy.mjs keeps that filter and holds
+// this one to it on a table of lines, which is a test of those lines, not a proof for every line.
 //
 // Not caught (no message of Wrangler 4.166's on a deploy has any of them): the subdomain written bare elsewhere than
 // right after "subdomain" ("zq-name is taken"), when Wrangler's output has it in no address; an account's name on a
 // shown line when Wrangler printed it nowhere it is learned from; an address broken across three lines or more. What
 // may be hidden that need not be: a word after "subdomain" not in PLAIN, any word in quotes on a line about the
-// subdomain, and the last word of a line that the next line's `workers.dev` would make an address.
+// subdomain, the last word of a line that the next line's `workers.dev` would make an address, the version of a package
+// not in PACKAGES, and the last words of a cut line that begin an account's name.
 //
 // Time: each pattern starts only where a run of the characters it reads starts, or at a fixed text, and the names
 // learned are looked up word by word in one pass over a line, so the work grows with the output's length (for an
 // account's name, by at most ACCOUNT_LIMIT characters' work for each word of a shown line), not with its square or
-// with the number of names (#1173; the address pattern took seconds on 80,000 letters before).
+// with the number of names (#1173; the address pattern took seconds on 80,000 letters before). Memory: what is read
+// word by word (a shown line, an account's name as it is learned) is at most LINE_LIMIT characters (and one more for a
+// name, to tell a longer one), and whoami's table
+// is read by searching for its `│`, not by splitting a line at them (#1218).
 
 const DOT = "[.\u3002\uff0e\uff61]";
 const LABEL = "[a-z0-9_-]";
@@ -69,24 +83,45 @@ const PLAIN = new Set(
 );
 // Anything with an `@`, as the filter before #1173 hid it, starting only where a run of its characters starts.
 const EMAIL = /(?<![^\s@<>()"'`])[^\s@<>()"'`]+@[^\s@<>()"'`]+/g;
-// What follows the `@` of a package's version, but a sentence's punctuation: three numbers, then a pre-release or build.
-const VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9a-z.-]*)?$/i;
+// The packages whose version a deploy's errors may name (`wrangler@4.166.0`), and any of Cloudflare's own scope
+// (`@cloudflare/workers-types@4.20261101.0`): a fixed list, since `owner@1.2.3` is an address as much as a version.
+const PACKAGES = new Set(["wrangler", "workerd", "miniflare", "esbuild"]);
+const CLOUDFLARE_PACKAGE = /^cloudflare\/[a-z0-9][a-z0-9._-]*$/;
+// What follows the `@` of a package's version, but a sentence's punctuation: three numbers, then at most a pre-release
+// of one word and a number (`-beta.1`, `-rc.0`), never more (`1.2.3-mail.example.com` is a domain).
+const VERSION = /^\d+\.\d+\.\d+(?:-[0-9a-z]+(?:\.\d+)?)?$/i;
+// A permission's name as Cloudflare writes it, which stays in quotes on a line about the subdomain: words of its
+// permission groups' names, then its level ('Workers Scripts: Edit', "Account Settings: Read"). Nothing else in quotes
+// there stays, not even a word with a capital, which an account's name has too.
+const PERMISSION = /^([A-Za-z0-9]+(?: [A-Za-z0-9]+)*): (?:Read|Edit)$/;
+const PERMISSION_WORDS = new Set(
+	(
+		"Account Settings Workers Scripts Routes KV Storage R2 Tail Observability Builds Configuration Zone DNS SSL and " +
+		"Certificates User Details Memberships Analytics Pages Cloudflare D1 Queues Containers Secrets Store AI Gateway " +
+		"Hyperdrive Vectorize Pipelines Email Routing Addresses"
+	).split(" "),
+);
 // A subdomain is one DNS label.
 const SUBDOMAIN_LIMIT = 63;
 // An account's name is matched on this many characters at most. Cloudflare's default name for an account is its
 // owner's e-mail address and "'s Account", at most 264 characters (an address has at most 254); a longer name is
 // matched on its first words, and hides the rest of the line where it starts.
 const ACCOUNT_LIMIT = 300;
+// A shown line is cut to this many characters at most, at a space, so that no word is shown in part: reading a line
+// word by word takes memory with its length (a 30 MB line took 2 GB), and no error of Wrangler's is near this long.
+const LINE_LIMIT = 2000;
 const ERROR_LINE = /\[ERROR\]|\[code: \d+\]/;
 
 /** `line` with every e-mail address put as `<e-mail>`, but a package's version (`wrangler@4.166.0`). */
 export function hideEmail(line) {
 	// A sentence's punctuation after it stays.
-	return line.replace(EMAIL, (address) => {
+	return line.replace(EMAIL, (address, start) => {
 		const at = address.indexOf("@");
 		let end = address.length;
 		while (end > at + 1 && ".,;:!?".includes(address[end - 1])) end--;
-		return VERSION.test(address.slice(at + 1, end)) ? address : `<e-mail>${address.slice(end)}`;
+		const name = address.slice(0, at);
+		const known = PACKAGES.has(name) || (line[start - 1] === "@" && CLOUDFLARE_PACKAGE.test(name));
+		return known && VERSION.test(address.slice(at + 1, end)) ? address : `<e-mail>${address.slice(end)}`;
 	});
 }
 
@@ -109,9 +144,15 @@ function subdomainLine(line, about = /subdomain/i.test(line)) {
 	// "Could not automatically register \"<name>\" as your workers.dev subdomain …", and the same in '' or ``.
 	return line
 		.replace(QUOTED, (quoted, mark, inside) =>
-			/^workers\.dev$/i.test(inside) ? quoted : `${mark}${inside.replace(QUOTED_WORD, (word) => (word.startsWith("<") || /^\p{Lu}\p{Ll}+$/u.test(word) ? word : "<subdomain>"))}${mark}`,
+			/^workers\.dev$/i.test(inside) || permission(inside) ? quoted : `${mark}${inside.replace(QUOTED_WORD, (word) => (word.startsWith("<") ? word : "<subdomain>"))}${mark}`,
 		)
 		.replace(AFTER_SUBDOMAIN, (word, before, name) => (PLAIN.has(name.toLowerCase()) || name !== name.toLowerCase() ? word : `${before}<subdomain>`));
+}
+
+/** Whether a quoted text is a permission's name, all of it. */
+function permission(inside) {
+	const name = PERMISSION.exec(inside)?.[1];
+	return name !== undefined && name.split(" ").every((word) => PERMISSION_WORDS.has(word));
 }
 
 /** The version a successful deploy deployed, from Wrangler's `Current Version ID:` line, or null. */
@@ -134,10 +175,34 @@ export function failureLines(output) {
 		// that no address or name taken out of it changes either.
 		if (!ERROR_LINE.test(raw[i])) continue;
 		const addressed = hideAddresses(lines[i].trim());
-		const line = subdomainLine(hideAccounts(addressed, accounts), /subdomain/i.test(raw[i]) || /subdomain/i.test(addressed));
-		shown.push(line.replace(new RegExp(`${PLACEHOLDER}|${LABEL}+`, "gi"), (word) => (subdomains.has(word.toLowerCase()) ? "<subdomain>" : word)));
+		const about = /subdomain/i.test(raw[i]) || /subdomain/i.test(addressed);
+		const { kept, cut } = cutLine(addressed);
+		// The quotes of an account's name stay beside `<account>` on a line about the subdomain, so that the rule for quotes
+		// pairs them as it would have without the name hidden ("<e-mail>'s Account zq-name isn't" hides `zq-name`); and the
+		// one a cut line leaves open is closed at the cut, as its pair beyond it would have closed it.
+		const accountsHidden = hideAccounts(kept, accounts, about, cut);
+		const line = subdomainLine(cut && about ? closeQuote(accountsHidden) : accountsHidden, about);
+		const hidden = line.replace(new RegExp(`${PLACEHOLDER}|${LABEL}+`, "gi"), (word) => (subdomains.has(word.toLowerCase()) ? "<subdomain>" : word));
+		shown.push(cut ? `${hidden} …` : hidden);
 	}
 	return shown;
+}
+
+/**
+ * `line` cut to LINE_LIMIT characters at most, at the last space before them, so that no word, address or name is cut
+ * in two (an address has no space in it); all of it if it has no such space.
+ */
+function cutLine(line) {
+	if (line.length <= LINE_LIMIT) return { kept: line, cut: false };
+	let end = LINE_LIMIT;
+	while (end > 0 && !/\s/.test(line[end])) end--;
+	return { kept: line.slice(0, end).trimEnd(), cut: true };
+}
+
+/** `line` with its last quote mark put again at its end: a quote it leaves open, closed. */
+function closeQuote(line) {
+	const at = Math.max(line.lastIndexOf('"'), line.lastIndexOf("'"), line.lastIndexOf("`"));
+	return at === -1 ? line : `${line}${line[at]}`;
 }
 
 /**
@@ -223,30 +288,35 @@ function words(text) {
 /**
  * `line` with every account's name in `accounts` (a tree of their words, from learn) put as `<account>`: at each word,
  * the longest name that starts there, whole words only. A name longer than ACCOUNT_LIMIT is matched on its first words,
- * and hides the rest of the line.
+ * and hides the rest of the line. With `keepQuotes`, the quote marks of what is hidden follow `<account>`. On a line
+ * `cut` for length, the first words of a name that run to the cut are taken as the name.
  */
-function hideAccounts(line, accounts) {
+function hideAccounts(line, accounts, keepQuotes = false, cut = false) {
 	if (accounts.next.size === 0) return line;
 	const parts = words(line);
+	const hidden = (from, to) => `<account>${keepQuotes ? parts.slice(from, to).join("").replace(/[^"'`]/g, "") : ""}`;
 	let shown = "";
 	for (let i = 0; i < parts.length; ) {
 		let node = accounts;
 		let length = 0;
 		let found = null;
-		for (let j = i; j < parts.length; j++) {
+		let j = i;
+		for (; j < parts.length; j++) {
 			if (j > i && length + parts[j].length > ACCOUNT_LIMIT) break;
-			node = node.next.get(parts[j]);
-			if (node === undefined) break;
+			const next = node.next.get(parts[j]);
+			if (next === undefined) break;
+			node = next;
 			length += parts[j].length;
 			if (node.end !== null) found = { end: j + 1, long: node.end };
 		}
+		if (cut && j === parts.length && j > i) found = { end: j, long: found?.long ?? false };
 		if (found === null) {
 			shown += parts[i];
 			i++;
 		} else if (found.long) {
-			return `${shown}<account>`;
+			return `${shown}${hidden(i, parts.length)}`;
 		} else {
-			shown += "<account>";
+			shown += hidden(i, found.end);
 			i = found.end;
 		}
 	}
@@ -266,8 +336,10 @@ function learn(lines) {
 	let table = false;
 	const add = (name) => {
 		if (name === undefined || name === "" || name === "(redacted)") return;
-		// As it stands in Wrangler's output, and with its e-mail address hidden, as it stands on a shown line.
-		for (const form of new Set([name, hideEmail(name)])) {
+		// As it stands in Wrangler's output, and with its e-mail address hidden, as it stands on a shown line. Read on no
+		// more than a shown line holds, so that a name's length takes no memory: a word longer than that is never on one.
+		for (const whole of new Set([name, hideEmail(name)])) {
+			const form = whole.slice(0, LINE_LIMIT + 1);
 			let node = accounts;
 			let length = 0;
 			let long = false;
@@ -304,10 +376,23 @@ function learn(lines) {
 		}
 		add(between(text, 'Membership roles in "', '":'));
 		add(between(text, 'the account in use is "', '" with id '));
-		const cells = text.startsWith("│") ? text.split("│").slice(1, -1).map((cell) => cell.trim()) : [];
+		const cells = tableRow(text);
 		if (cells.length === 2 && cells[0] === "Account Name" && cells[1] === "Account ID") table = true;
 		else if (table && cells.length === 2) add(cells[0]);
 		else if (text.startsWith("└")) table = false;
 	}
 	return { subdomains, accounts };
+}
+
+/**
+ * The two cells of a row of `whoami`'s table (`│ <name> │ <id> │`), or none: what is between a line's first `│` and its
+ * second and third, when it starts with one and has three. Found by searching, not split, so that a line of many `│`
+ * takes no memory.
+ */
+function tableRow(text) {
+	if (!text.startsWith("│")) return [];
+	const second = text.indexOf("│", 1);
+	const third = second === -1 ? -1 : text.indexOf("│", second + 1);
+	if (third === -1 || text.indexOf("│", third + 1) !== -1) return [];
+	return [text.slice(1, second).trim(), text.slice(second + 1, third).trim()];
 }
