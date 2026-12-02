@@ -247,6 +247,10 @@ enum StartAgain {
 final class RecordingFront: @unchecked Sendable {
 	private let listener: Int32
 	private let upstream: UInt16
+	/// The address the relay is told each connection comes from (`CF-Connecting-IP`, which the local runtime keeps when a
+	/// request has it), or nil to leave it to the runtime: a check of its own address, so that its registrations are not
+	/// counted against the other checks' five an hour from 127.0.0.1 (#1199).
+	private let connectingIP: String?
 	let url: URL
 	private let state = Locked<(seen: Data, frames: Data, connections: Int, open: [Int32], compressed: Int, offersTaken: Int)>((Data(), Data(), 0, [], 0, 0))
 	private let stopped = Locked(false)
@@ -260,9 +264,10 @@ final class RecordingFront: @unchecked Sendable {
 	/// Request heads whose `Sec-WebSocket-Extensions` offer the front took out before the relay saw them.
 	var offersTaken: Int { state.get().offersTaken }
 
-	init?(to relay: URL) {
+	init?(to relay: URL, connectingIP: String? = nil) {
 		guard relay.host == "127.0.0.1", let port = relay.port, let upstream = UInt16(exactly: port) else { return nil }
 		self.upstream = upstream
+		self.connectingIP = connectingIP
 		let descriptor = socket(AF_INET, SOCK_STREAM, 0)
 		var address = sockaddr_in()
 		address.sin_family = sa_family_t(AF_INET)
@@ -353,8 +358,12 @@ final class RecordingFront: @unchecked Sendable {
 				}
 				let text = String(decoding: held[held.startIndex ..< end.lowerBound], as: UTF8.self)
 				let lines = text.components(separatedBy: "\r\n")
-				let kept = lines.filter { !$0.lowercased().hasPrefix("sec-websocket-extensions:") }
+				var kept = lines.filter { !$0.lowercased().hasPrefix("sec-websocket-extensions:") }
 				if kept.count != lines.count { state.update { $0.offersTaken += 1 } }
+				if let connectingIP {
+					kept.removeAll { $0.lowercased().hasPrefix("cf-connecting-ip:") }
+					kept.append("CF-Connecting-IP: \(connectingIP)")
+				}
 				bytes = Data((kept.joined(separator: "\r\n") + "\r\n\r\n").utf8) + held[end.upperBound...]
 				head = nil
 			}

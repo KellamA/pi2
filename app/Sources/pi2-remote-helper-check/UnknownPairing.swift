@@ -20,9 +20,16 @@ import pi2_remote
 /// - With that phone paired: the pairing deleted at the relay (the relay switch off meanwhile, so that pi² Remote is not
 ///   connected as its Mac). Nothing is forgotten on the relay's word: the page is told the person must start again, no
 ///   code opens, and starting again unpairs the phone and registers a new pairing at the next code.
+///
+/// It registers four pairings, and the relay takes five an hour from one address, which the checks before it use up
+/// from 127.0.0.1: so it reaches the relay through a front of its own (`RecordingFront`) that tells the relay its
+/// connections come from a documentation address (`CF-Connecting-IP`, which the local runtime keeps when given).
 enum UnknownPairing {
-	static func run(engineMain: String, helper: URL, root: URL, relay: URL) {
+	static func run(engineMain: String, helper: URL, root: URL, relay local: URL) {
 		Check.section("through a real engine and the relay on this computer: a pending pairing the relay deleted, then a new code (#1199)")
+		guard let front = RecordingFront(to: local, connectingIP: "192.0.2.199") else { return Check.expect(false, "a front for the relay, on 127.0.0.1") }
+		defer { front.stop() }
+		let relay = front.url
 		guard let started = RealEngine.startEngine(engineMain: engineMain, helper: helper, root: root, name: "up") else { return }
 		var (engine, app) = (started.0, started.1)
 		let home = started.2
