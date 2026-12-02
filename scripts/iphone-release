@@ -310,8 +310,12 @@ settings() {
 # setting the script checks can name another by `$(…)`. The same for a setting made for one build variant (`[variant=…]`),
 # which the read does not resolve either, and for any value that names the architecture as a setting
 # (`$(CURRENT_ARCH)`, `${arch}`, inside another reference too), which the read answers with no architecture while the
-# archive answers arm64 (#1123's security read). A conditional form of a setting the script checks, for an SDK or
-# a configuration, is one the read resolves for this archive only; refused too, so that what is checked is written once.
+# archive answers arm64 (#1123's security read). The same for the target triple, by a condition
+# (`[__normalized_unversioned_triple=…]`) or inside a value (`$(CURRENT_SLICE_UNVERSIONED)`, `$(CURRENT_TARGET_TRIPLE…)`),
+# which the read shows with no triple bound; and for any condition but an SDK's and a configuration's, the two the read
+# is known to resolve for this archive (#1167, from #1153's security read). A conditional form of a setting the script
+# checks, for an SDK or a configuration, is one the read resolves for this archive only; refused too, so that what is
+# checked is written once.
 # And a configuration file (.xcconfig) the project is based on: its later edits would sit outside
 # iphone/pi2.xcodeproj/, which the owner reviews. The project has none of these; each is the owner's to add, here too.
 CHECKED_SETTINGS='["CONFIGURATION", "PRODUCT_TYPE", "PRODUCT_BUNDLE_IDENTIFIER", "CODE_SIGN_ENTITLEMENTS", "INFOPLIST_FILE",
@@ -335,14 +339,23 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" '
 			| "\($where): it is based on a configuration file (\(.)), whose later edits would not be the owner'\''s to review"),
 		  (($c.buildSettings // {}) | keys[] | select(test("\\[")) | . as $k
 			| (capture("^\\s*(?<name>[^\\[\\s]*)").name) as $name
-			| if test("\\[\\s*arch\\s*=") then "\($where): \($k) is set for one architecture, which Xcode'\''s read of the settings does not show"
-			  elif test("\\[\\s*variant\\s*=") then "\($where): \($k) is set for one build variant, which Xcode'\''s read of the settings does not show"
+			| [scan("\\[([^=\\]]*)=") | .[0] | gsub("^\\s+|\\s+$"; "")] as $conditions
+			| if $conditions | index("arch") then "\($where): \($k) is set for one architecture, which Xcode'\''s read of the settings does not show"
+			  elif $conditions | index("variant") then "\($where): \($k) is set for one build variant, which Xcode'\''s read of the settings does not show"
+			  elif $conditions | index("__normalized_unversioned_triple") then "\($where): \($k) is set for one target triple, which Xcode'\''s read of the settings does not show"
+			  elif [$conditions[] | select(. != "sdk" and . != "config")] | length > 0
+				then "\($where): \($k) is set for a condition this script does not know, which Xcode'\''s read of the settings may not resolve as the archive would: only [sdk=…] and [config=…] are read"
 			  elif ($checked | index($name)) then "\($where): \($k) is a conditional form of \($name), which this script checks: set it plainly"
 			  else empty end),
 		  (($c.buildSettings // {}) | to_entries[]
-			| select([.key, (.value | if type == "array" then (.[] | tostring) else tostring end)]
-				| any(test("\\$[({]\\s*(CURRENT_ARCH|arch)\\s*(:[^)}]*)?[)}]")))
-			| "\($where): \(.key) names the architecture (\(.value | if type == "array" then map(tostring) | join(" ") else tostring end)), which Xcode'\''s read of the settings does not resolve as the archive would")),
+			| ([.key, (.value | if type == "array" then (.[] | tostring) else tostring end)]) as $texts
+			| (.value | if type == "array" then map(tostring) | join(" ") else tostring end) as $shown
+			| def names($macros): $texts | any(test("\\$[({]\\s*(" + $macros + ")\\s*(:[^)}]*)?[)}]"));
+			  if names("CURRENT_ARCH|arch") then
+				"\($where): \(.key) names the architecture (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
+			  elif names("CURRENT_SLICE|CURRENT_SLICE_UNVERSIONED|CURRENT_TARGET_TRIPLE|CURRENT_TARGET_TRIPLE_UNVERSIONED") then
+				"\($where): \(.key) names the target triple (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
+			  else empty end)),
 	($o[] | select(.isa == "PBXFileReference")
 		| select(((((.path // "") + " " + (.name // "")) | ascii_downcase | test("\\.xcconfig( |$)"))
 			or ([.lastKnownFileType, .explicitFileType] | index("text.xcconfig") != null)))

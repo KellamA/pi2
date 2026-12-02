@@ -602,6 +602,38 @@ expect_err "target Widgets (Release): PI2_A names the architecture (\${CURRENT_A
 expect_err "target Widgets (Release): PI2_B names the architecture (\$(arch))"
 expect_err "target ShareExtension (Release): PI2_C names the architecture (-D \${PI2_FLAG_\${arch}})"
 expect_err "target ShareExtension (Release): PI2_D names the architecture (\$(CURRENT_ARCH:lower))"
+# The target triple, by a condition or inside a value (#1167, from #1153's security read): the read shows each with no
+# triple bound. Refused by the project file's text, as the architecture is; and any condition the script does not know.
+reset_repo
+release_setting project '"PI2_X[__normalized_unversioned_triple=arm64-apple-ios]" = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_X)";'
+release_setting Widgets '"PI2_E[__platform_filter=ios]" = DEBUG;'
+release_setting Widgets '"PI2_G[target=Widgets][sdk=iphoneos*]" = DEBUG;'
+run "settings for one target triple, or for a condition the script does not know" --dry-run
+expect_status 1
+expect_err "the project (Release): PI2_X[__normalized_unversioned_triple=arm64-apple-ios] is set for one target triple, which Xcode's read of the settings does not show"
+expect_err "target Widgets (Release): PI2_E[__platform_filter=ios] is set for a condition this script does not know"
+expect_err "target Widgets (Release): PI2_G[target=Widgets][sdk=iphoneos*] is set for a condition this script does not know"
+expect_settings_calls 2
+reset_repo
+release_setting project 'PI2_FLAG_arm64_apple_ios = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_FLAG_$(CURRENT_SLICE_UNVERSIONED))";'
+release_setting Widgets 'PI2_B = "${CURRENT_TARGET_TRIPLE}";'
+release_setting Widgets 'PI2_C = "$(CURRENT_TARGET_TRIPLE_UNVERSIONED:lower)";'
+release_setting ShareExtension 'PI2_D = "-D $(CURRENT_SLICE)";'
+run "the target triple named in a value" --dry-run
+expect_status 1
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names the target triple (\$(PI2_FLAG_\$(CURRENT_SLICE_UNVERSIONED))), which Xcode's read of the settings does not resolve as the archive would"
+expect_err "target Widgets (Release): PI2_B names the target triple (\${CURRENT_TARGET_TRIPLE})"
+expect_err "target Widgets (Release): PI2_C names the target triple (\$(CURRENT_TARGET_TRIPLE_UNVERSIONED:lower))"
+expect_err "target ShareExtension (Release): PI2_D names the target triple (-D \$(CURRENT_SLICE))"
+expect_settings_calls 2
+# Names that only begin like the triple's are not it, and an SDK and a configuration together are conditions it reads.
+reset_repo
+release_setting pi2 'PI2_TRIPLE_NOTE = "$(CURRENT_SLICE_NAME) $(CURRENT_TARGET_TRIPLES)";'
+release_setting pi2 '"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphoneos*][config=Release]" = AppIcon;'
+run "names that only begin like the triple's, and a setting for an SDK and a configuration" --dry-run
+expect_status 0
 # A setting whose name only contains the word is not one.
 reset_repo
 release_setting pi2 'PI2_ARCHIVE_NOTE = "$(ARCHS) $(CURRENT_ARCHIVE) $(archive)";'
