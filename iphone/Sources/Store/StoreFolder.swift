@@ -11,8 +11,9 @@ import Foundation
 /// - **Nothing outside it**: every write is atomic within the folder, and wiping removes the folder whole.
 ///
 /// - **Locked**: while the phone is locked, or before its first unlock, no file of it can be read or written, but the
-///   folder's names can still be listed and its files removed. `load(_:)` tells a file that is not there from one that
-///   is there and cannot be read (#1240).
+///   folder's names can still be listed and its files removed, as far as is known. `load(_:)` tells a file that is not
+///   there from one that is there and cannot be read (#1240), and `listing()` a folder that is empty from one that
+///   cannot be listed (#1254), in case a phone does not list them.
 ///
 /// It holds no key: what is secret in the store is sealed with the cache key (`StoreSeal`), which `Keys/` keeps.
 struct StoreFolder: Sendable, Equatable {
@@ -96,9 +97,21 @@ struct StoreFolder: Sendable, Equatable {
         try FileManager.default.removeItem(at: file)
     }
 
-    /// The names of what the folder holds, sorted; empty when there is no folder.
+    /// The names of what the folder holds, sorted; empty when there is no folder, or when it cannot be listed.
     func names() -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []).sorted()
+        listing() ?? []
+    }
+
+    /// The names of what the folder holds, sorted; empty when there is no folder, and nil when it is there and cannot be
+    /// listed (#1254), which a phone locked may answer, and which is not an empty store.
+    func listing() -> [String]? {
+        do {
+            return try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        } catch {
+            return nil
+        }
     }
 
     /// Removes the folder and everything in it.
