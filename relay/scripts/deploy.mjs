@@ -32,7 +32,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deployReport } from "./deploy-output.mjs";
+import { reportSafely } from "./deploy-output.mjs";
 
 const relay = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 let home;
@@ -141,7 +141,8 @@ try {
 			maxBuffer: 64 * 1024 * 1024,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
-		const report = deployReport(deployment, run);
+		// If the filter fails, a fixed line and Wrangler's status, never its output or the error's message.
+		const report = reportSafely(deployment, run);
 		status = report.status;
 		process.stdout.write(report.stdout);
 		process.stderr.write(report.stderr);

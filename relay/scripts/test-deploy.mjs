@@ -8,8 +8,10 @@
 // of `false` or `null` values, a deploy with no token. That a `.env` file planted in relay/ is not read by Wrangler (it
 // could send the token elsewhere). And what a real deploy shows of Wrangler's output (deploy-output.mjs), on Wrangler's
 // own lines and through deploy.mjs with a stand-in Wrangler: the version, its errors, its status, never the account's
-// subdomain, e-mail address or accounts (#1162); the rarer forms, what the owner needs kept, no line dropped, a long
-// line read in linear time, and a failure to read Wrangler's output after it exited 0 (#1173).
+// subdomain, e-mail address or accounts (#1162); the rarer forms, what the owner needs kept, no line dropped, never a
+// word shown that the filter before #1173 hid (that filter is kept here), a name too long for a pattern, a filter that
+// fails, long lines and many names read in a time that grows with the output, and a failure to read Wrangler's output
+// after it exited 0 (#1173).
 //
 //   npm run test-deploy
 
@@ -20,7 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { deployedVersion, deployReport, failureLines, hideSubdomain } from "./deploy-output.mjs";
+import { deployedVersion, deployReport, failureLines, hideSubdomain, reportSafely } from "./deploy-output.mjs";
 
 const relay = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const original = readFileSync(join(relay, "wrangler.jsonc"), "utf8");
@@ -171,6 +173,10 @@ test("the bundle id deploy.mjs holds production to is pi² for iPhone's, the app
 	assert.deepEqual(configurations.map((configuration) => /^\t*name = (\w+);$/m.exec(configuration)?.[1]).sort(), ["Debug", "Release"]);
 	for (const configuration of configurations) {
 		assert.equal(/^\t*PRODUCT_BUNDLE_IDENTIFIER = "?([^";]+)"?;$/m.exec(configuration)?.[1], held);
+		// Nothing that would give a build another id: a setting for one SDK or architecture only
+		// (`"PRODUCT_BUNDLE_IDENTIFIER[sdk=iphoneos*]"`), or an .xcconfig file under the configuration.
+		assert.doesNotMatch(configuration, /PRODUCT_BUNDLE_IDENTIFIER\[/);
+		assert.doesNotMatch(configuration, /baseConfigurationReference/);
 	}
 });
 
@@ -178,7 +184,9 @@ test("the bundle id deploy.mjs holds production to is pi² for iPhone's, the app
 function pbxObject(project, id) {
 	const start = new RegExp(`^(\\t*)${id}(?: /\\*[^\\n]*?\\*/)? = \\{$`, "m").exec(project);
 	assert.ok(start !== null, `the Xcode project has an object ${id}`);
-	return project.slice(start.index + start[0].length, project.indexOf(`\n${start[1]}};`, start.index));
+	const end = project.indexOf(`\n${start[1]}};`, start.index);
+	assert.ok(end !== -1, `the Xcode project's object ${id} ends`);
+	return project.slice(start.index + start[0].length, end);
 }
 
 test("production on one custom domain, with workers.dev off, builds as a dry run and says so", () => {
@@ -313,11 +321,10 @@ test("the subdomain written bare after the word, or in an API path, is hidden; t
 	);
 });
 
-test("what the owner needs on a failed deploy stays: a quoted permission's name, wrangler@<version>, `true`", () => {
+test("what the owner needs on a failed deploy stays: a quoted permission's name, wrangler@<version>", () => {
 	const lines = [
 		"✘ [ERROR] The token lacks 'Workers Scripts: Edit', which setting the workers.dev subdomain needs [code: 10000]",
 		'✘ [ERROR] The token lacks "Account Settings: Read" to read the subdomain [code: 10000]',
-		"✘ [ERROR] Set `workers_dev` to `true` to use the subdomain.",
 		"✘ [ERROR] The subdomain isn't set; the subdomain Workers Scripts: Edit needs is missing.",
 		"✘ [ERROR] wrangler@4.166.0 could not reach the API [code: 10013]",
 		"✘ [ERROR] Install @cloudflare/workers-types@4.20261101.0 first.",
@@ -389,6 +396,195 @@ test("a very long error line is read in a time that grows with its length, not i
 		const [shown] = failureLines(`✘ [ERROR] ${line}`);
 		assert.ok(Date.now() - started < 5000, `${line.slice(0, 20)}… took ${Date.now() - started} ms`);
 		assert.equal(shown.length > length / 2, true);
+	}
+});
+
+// #1200's security read: what the first version of #1173's filter showed that the filter before it hid, and where it
+// could fail open or take time with the square of the output. Made-up names only.
+test("an e-mail address is hidden whole, before a subdomain or an account's name inside it", () => {
+	const learned = ["  https://pi2-relay-production.zqmade.workers.dev", "👋 You are logged in with an Account API Token, associated with the account zqcorp."];
+	assert.deepEqual(
+		failureLines(
+			[
+				...learned,
+				"✘ [ERROR] Token of zqmade@example.com cannot deploy [code: 10000]",
+				"✘ [ERROR] Send it to me@zqmade.example [code: 10000]",
+				"✘ [ERROR] Write to owner@zqcorp.com [code: 10000]",
+				"✘ [ERROR] Your subdomain: owner@zqcorp.com",
+			].join("\n"),
+		),
+		["✘ [ERROR] Token of <e-mail> cannot deploy [code: 10000]", "✘ [ERROR] Send it to <e-mail> [code: 10000]", "✘ [ERROR] Write to <e-mail> [code: 10000]", "✘ [ERROR] Your subdomain: <e-mail>"],
+	);
+	// Cloudflare's default name for an account, "<e-mail>'s Account", with a subdomain that is the address's first part.
+	const shown = failureLines(
+		[
+			"  https://pi2-relay-production.zqmail.workers.dev",
+			"👋 You are logged in with an Account API Token, associated with the account zqmail@zqmail.example's Account.",
+			"✘ [ERROR] zqmail@zqmail.example's Account may not deploy [code: 10000]",
+			"✘ [ERROR] Ask zqmail@zqmail.example [code: 10000]",
+		].join("\n"),
+	);
+	assert.deepEqual(shown, ["✘ [ERROR] <account> may not deploy [code: 10000]", "✘ [ERROR] Ask <e-mail> [code: 10000]"]);
+});
+
+test("an e-mail address at a domain written with combining marks is hidden, as before #1173", () => {
+	assert.deepEqual(failureLines("✘ [ERROR] owner@मेल.भारत and owner@ทีโอที.ไทย [code: 1]"), ["✘ [ERROR] <e-mail> and <e-mail> [code: 1]"]);
+});
+
+test("an address followed by `_` is hidden, as before #1173", () => {
+	assert.deepEqual(failureLines("✘ [ERROR] zq-madeup.workers.dev_x and See _https://zq-madeup.workers.dev_ [code: 1]"), [
+		"✘ [ERROR] <subdomain>.workers.dev_x and See _https://<subdomain>.workers.dev_ [code: 1]",
+	]);
+});
+
+test("a name too long for any pattern is hidden, the error lines and the status kept", () => {
+	const word = `Zq${"x".repeat(40_000)}`;
+	const words = Array.from({ length: 200 }, (_, i) => `Zq${i}`).join(" ");
+	const label = `zq${"y".repeat(40_000)}`;
+	const output = [
+		`👋 You are logged in with an Account API Token, associated with the account ${word}.`,
+		"┌─┬─┐",
+		"│ Account Name │ Account ID │",
+		`│ ${words} │ 0123 │`,
+		"└─┴─┘",
+		`https://${label}.workers.dev`,
+		`✘ [ERROR] ${word} may not deploy [code: 10000]`,
+		`✘ [ERROR] ${words} may not deploy [code: 10000]`,
+		`✘ [ERROR] At https://${label}.workers.dev [code: 10000]`,
+	].join("\n");
+	const report = deployReport("production", { status: 7, stdout: output, stderr: "" });
+	assert.equal(report.status, 7);
+	assert.deepEqual(report.stderr.split("\n").slice(0, 3), [
+		"deploy: wrangler: ✘ [ERROR] <account> may not deploy [code: 10000]",
+		// More than ACCOUNT_LIMIT characters: the rest of the line goes with it.
+		"deploy: wrangler: ✘ [ERROR] <account>",
+		"deploy: wrangler: ✘ [ERROR] At https://<subdomain>.workers.dev [code: 10000]",
+	]);
+	assert.match(report.stderr, /Wrangler failed \(exit 7\)/);
+	for (const name of ["xxxxxxxx", "yyyyyyyy", "Zq199", "Zq0 "]) assert.equal(report.stderr.includes(name), false, name);
+});
+
+test("if the filter fails anyway, deploy.mjs prints a fixed line, nothing of the output, and Wrangler's status", () => {
+	const failing = () => {
+		throw new Error("Invalid regular expression: /zq-madeup-sub/");
+	};
+	for (const [status, shownStatus] of [[7, 7], [null, 1], [0, 0]]) {
+		const report = reportSafely("production", { status, stdout: "https://zq-madeup-sub.workers.dev", stderr: "" }, failing);
+		assert.equal(report.status, shownStatus);
+		assert.equal(report.stdout, "");
+		assert.match(report.stderr, /could not be filtered, so none of it is shown/);
+		assert.equal(report.stderr.includes("zq"), false);
+		assert.equal(report.stderr.split("\n").length, 2);
+	}
+	assert.deepEqual(reportSafely("production", { status: 1, stdout: failed, stderr: "" }), deployReport("production", { status: 1, stdout: failed, stderr: "" }));
+});
+
+test("what is learned is read in a time that grows with the output, however many names it holds", () => {
+	// Each took from 3 to 25 seconds in #1200's first version (a pattern scanning to the end of a line from every
+	// occurrence; a pattern built for each name on each error line); each now takes milliseconds.
+	const many = 4000;
+	const errors = Array.from({ length: many }, (_, i) => `✘ [ERROR] zq${i} and Zq Account ${i} [code: 1]`);
+	const outputs = {
+		membership: `🎢 ${'Membership roles in "'.repeat(10_000)}`,
+		pages: `If you are targeting it (${'the account in use is "'.repeat(8_000)}`,
+		account: `associated with the account ${"associated with the account \r".repeat(7_000)}`,
+		list: `\`${"`: `".repeat(50_000)}\``,
+		subdomains: [...Array.from({ length: many }, (_, i) => `https://zq${i}.workers.dev`), ...errors].join("\n"),
+		accounts: ["│ Account Name │ Account ID │", ...Array.from({ length: many }, (_, i) => `│ Zq Account ${i} │ 0123 │`), "└─┘", ...errors].join("\n"),
+	};
+	for (const [what, output] of Object.entries(outputs)) {
+		const started = Date.now();
+		const lines = failureLines(`${output}\n✘ [ERROR] zq [code: 1]`);
+		assert.ok(Date.now() - started < 5000, `${what} took ${Date.now() - started} ms`);
+		assert.equal(lines.length, what === "subdomains" || what === "accounts" ? many + 1 : 1);
+	}
+	assert.equal(failureLines(outputs.subdomains).join("\n").includes("zq1 "), false);
+	assert.equal(failureLines(outputs.accounts).join("\n").includes("Zq Account 1 "), false);
+});
+
+test("on a line about the subdomain, every quoted word is hidden but a word with a capital and small letters", () => {
+	assert.deepEqual(
+		failureLines(
+			[
+				'✘ [ERROR] Could not register "zq-madeup " as your subdomain.',
+				'✘ [ERROR] Could not register "zq-madeup." as your subdomain.',
+				'✘ [ERROR] Could not register the subdomain: "zq-madeup is taken".',
+				'✘ [ERROR] Could not register "ZQ-MADEUP" or "taken" as your subdomain.',
+				"✘ [ERROR] Set `workers_dev` to `true` to use the subdomain.",
+				"✘ [ERROR] The subdomain zq-madeup's owner is not you.",
+			].join("\n"),
+		),
+		[
+			'✘ [ERROR] Could not register "<subdomain> " as your subdomain.',
+			'✘ [ERROR] Could not register "<subdomain>." as your subdomain.',
+			'✘ [ERROR] Could not register the subdomain: "<subdomain> <subdomain> <subdomain>".',
+			'✘ [ERROR] Could not register "<subdomain>" or "<subdomain>" as your subdomain.',
+			"✘ [ERROR] Set `<subdomain>` to `<subdomain>` to use the subdomain.",
+			"✘ [ERROR] The subdomain <subdomain>'s owner is not you.",
+		],
+	);
+});
+
+test("a subdomain seen only in an address broken inside its label is learned for the other lines", () => {
+	assert.deepEqual(failureLines("Deployed at https://pi2-relay-production.zq-made\n  up-sub.workers.dev\n✘ [ERROR] zq-madeup-sub is gone [code: 1]"), ["✘ [ERROR] <subdomain> is gone [code: 1]"]);
+	// Broken where a sentence could end, it is hidden there, and not learned: "failed" stays elsewhere.
+	assert.deepEqual(failureLines("✘ [ERROR] It failed.\nworkers.dev is off\n✘ [ERROR] It failed again [code: 1]"), ["✘ [ERROR] It <subdomain>.", "✘ [ERROR] It failed again [code: 1]"]);
+});
+
+// The filter as it was before #1173 (68d5af22), kept here to hold the new one to: on any line it may hide more, never
+// less. A permission's name and a package's version, which #1173 shows on purpose, are tested above, not here.
+const OLD_DOT = "[.\u3002\uff0e\uff61]";
+const OLD_ADDRESS = new RegExp(`[a-z0-9_-]+((?:${OLD_DOT}fed)?${OLD_DOT}workers${OLD_DOT}dev)(?![a-z0-9-])`, "gi");
+function oldFailureLines(output) {
+	return output
+		.replace(/\u001b\[[0-9;]*m/g, "")
+		.split("\n")
+		.filter((line) => /\[ERROR\]|\[code: \d+\]/.test(line))
+		.map((line) => {
+			const hidden = line.trim().replace(OLD_ADDRESS, "<subdomain>$1");
+			const quoted = /subdomain/i.test(hidden) ? hidden.replace(/(["'`])([^"'`\n]*)\1/g, (all, mark, inside) => (/^workers\.dev$/i.test(inside) ? all : `${mark}<subdomain>${mark}`)) : hidden;
+			return quoted.replace(/[^\s@<>()"'`]+@[^\s@<>()"'`]+/g, "<e-mail>");
+		});
+}
+
+/** How many times each word of `lines` shows, but for what a rule put there. */
+function shownWords(lines) {
+	const counts = new Map();
+	for (const word of lines.join("\n").replace(/<(?:e-mail|account|subdomain)>/g, " ").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []) counts.set(word, (counts.get(word) ?? 0) + 1);
+	return counts;
+}
+
+test("the filter never shows a word that the filter before #1173 hid", () => {
+	const table = [
+		failed,
+		succeeded,
+		'✘ [ERROR] Could not automatically register "zq-madeup" as your workers.dev subdomain.',
+		"✘ [ERROR] Could not register 'zq-madeup' or `zq-other` as your `workers.dev` subdomain.",
+		'✘ [ERROR] Could not register "zq-madeup ", "zq-madeup.", "zq-madeup is taken", "taken" as your subdomain.',
+		"✘ [ERROR] Set `workers_dev` to `true` to use the subdomain.",
+		"✘ [ERROR] https://pi2-relay-production.zq_madeup.workers.dev did not answer.",
+		"✘ [ERROR] https://pi2-relay-production.zq-madeup\u3002workers\u3002dev did not answer.",
+		"✘ [ERROR] zq-madeup.workers.dev_x and See _https://zq-madeup.workers.dev_ [code: 1]",
+		"✘ [ERROR] https://zq-madeup.fed.workers.dev [code: 1]",
+		"✘ [ERROR] Token of someone@example.invalid, owner@localhost, owner@zq_host, owner@192.0.2.1, zq@latest [code: 1]",
+		"✘ [ERROR] owner@मेल.भारत and owner@ทีโอที.ไทย and owner@bücher.example [code: 1]",
+		'✘ [ERROR] "zq" for subdomain-owner@example.com [code: 1]',
+		"✘ [ERROR] https://me@zq-madeup.workers.dev and me@pi2.zq-madeup.workers.dev [code: 1]",
+		"✘ [ERROR] x@y[ERROR] and a@b@c [code: 1]",
+		["  https://pi2-relay-production.zqmade.workers.dev", "associated with the account zqcorp.", "✘ [ERROR] zqmade@example.com, me@zqmade.example, owner@zqcorp.com [code: 1]", "✘ [ERROR] Your subdomain: owner@zqcorp.com"].join("\n"),
+		["associated with the account zqmail@zqmail.example's Account.", "✘ [ERROR] zqmail@zqmail.example's Account may not deploy [code: 10000]"].join("\n"),
+		"✘ [ERROR] At https://pi2-relay-production.zq-made\n  up-sub.workers.dev [code: 1]",
+		"✘ [ERROR] At owner@zq.\nworkers.dev [code: 1]",
+		"✘ [ERROR] A request to the Cloudflare API (/accounts/0123/workers/subdomains/zq-madeup) failed.",
+		"✘ [ERROR] The subdomain zq-madeup is taken [code: 10031]",
+		"✘ [ERROR] \"\" '' `` [code: 2]",
+	];
+	for (const output of table) {
+		const before = oldFailureLines(output);
+		const now = failureLines(output);
+		assert.equal(now.length, before.length, output);
+		const hidden = shownWords(before);
+		for (const [word, count] of shownWords(now)) assert.ok(count <= (hidden.get(word) ?? 0), `${JSON.stringify(word)} shows in ${JSON.stringify(now)}, not in ${JSON.stringify(before)}`);
 	}
 });
 
