@@ -53,9 +53,12 @@ enum PushActions {
         /// Sent to the Mac, and refused there: with the Mac's words when they may be shown (`refusal(_:fromTheMac:)`), framed
         /// as the Mac's, never in pi²'s own voice; nil for a fixed line.
         case notTaken(String?)
-        /// Sent, and no reply came: the connection dropped on its way, or the engine's client stopped before an answer
-        /// (`EngineError.unanswered`). It may have reached the Mac and been taken, so it is not said to have failed (#1254).
+        /// No reply said what came of it (`NeedAnswering.Sent.noReply`): the connection dropped on its way, the engine's
+        /// client stopped before an answer, or it failed on the phone with an error not the engine's. It may have reached
+        /// the Mac and been taken, so it is not said to have failed (#1254).
         case noReply
+        /// The client was not connected, so nothing left the phone (`NeedAnswering.Sent.notSent`, #1254).
+        case notConnected
         /// Refused on the phone, while the Mac is out of reach: the Outbox did not keep it, in pi²'s own words.
         case notKept(String?)
 
@@ -66,6 +69,8 @@ enum PushActions {
         /// longer than `refusalLength`, and passing RemoteKit's `ShownText`, as a Mac's name and a device's name must,
         /// so that no control, invisible or direction-changing character from the other end reaches Needs you. The
         /// Mac's (`fromTheMac`) are `notTaken`, framed as what the Mac said; the phone's own Outbox's are `notKept`.
+        /// `ShownText` refuses every character that breaks a line (the controls, U+2028 and U+2029), so the Mac's words
+        /// shown are one line, the last of `words`, with nothing of pi²'s after them to pose as.
         static func refusal(_ words: String, fromTheMac: Bool) -> NotSent {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
             let shown = !trimmed.isEmpty && trimmed.utf8.count <= refusalLength && ShownText.isShowable(trimmed) ? trimmed : nil
@@ -91,24 +96,20 @@ enum PushActions {
             case .requestNotWhole:
                 "Allow was not sent: part of that request is hidden from your iPhone. Allow it on your Mac, or refuse it on the card here."
             case .notTaken(let why?):
-                "Your Mac did not take the answer from that notification. Your Mac said: “\(Self.quoted(why))” Check the card here before answering again."
+                // The Mac's words on a line of their own, last, with no quotation marks a character in them could pose
+                // as the end of (#1254).
+                "Your Mac did not take the answer from that notification. Check the card here before answering again. Your Mac said:\n\(why)"
             case .notTaken(nil):
                 "Your Mac did not take the answer from that notification. Check the card here before answering again."
             case .noReply:
                 "Your Mac did not say whether it took the answer from that notification. Check on your Mac before answering it again."
+            case .notConnected:
+                "pi² was not connected to your Mac, so nothing was sent from that notification. Answer on the card here."
             case .notKept(let why?):
                 "pi² could not keep the answer from that notification: \(Self.sentence(why)) Check the card here before answering again."
             case .notKept(nil):
                 "pi² could not keep the answer from that notification. Check the card here before answering again."
             }
-        }
-
-        /// The Mac's words with their double quotation marks made single, so that none of them closes the marks pi² puts
-        /// around them and words after it read as pi²'s own (#1254).
-        static func quoted(_ text: String) -> String {
-            text.replacingOccurrences(of: "\u{201C}", with: "\u{2018}")
-                .replacingOccurrences(of: "\u{201D}", with: "\u{2019}")
-                .replacingOccurrences(of: "\"", with: "'")
         }
 
         /// `text` ending as a sentence does, so that the line after it reads apart.
@@ -188,9 +189,8 @@ enum PushActions {
         }
         guard records.take(token) else { return nil }
         let agent = need.agentName
-        // No reply at all is not a refusal: the answer may have arrived and been taken (#1254).
-        guard let delivered = await Self.deliver(reply, to: need.id, through: session.engine) else { return .noReply }
-        switch delivered.sent {
+        // The card's own call, and its outcome as the card reads it (#1254).
+        switch await NeedAnswering.deliver(reply, to: need.id, through: session.engine) {
         case .taken, .held:
             await takeAway([need.id])
         case .kept:
@@ -220,36 +220,17 @@ enum PushActions {
             } else {
                 await tellOnce(line, pairing: record.pairing)
             }
-        case .refused(let why):
+        case .refused(let why, let fromTheMac):
             // Refused: the record is taken, so the notification answers no more, and Needs you says why, in the words that
             // came back when they may be shown, as the Mac's when they are (#1254).
-            return .refusal(why, fromTheMac: !delivered.onThePhone)
+            return .refusal(why, fromTheMac: fromTheMac)
+        case .noReply:
+            // No reply is not a refusal: the answer may have arrived and been taken (#1254).
+            return .noReply
+        case .notSent:
+            return .notConnected
         }
         return nil
-    }
-
-    /// What came of the answer, as `NeedAnswering.deliver` says it, from the same request (`NeedReply.request(for:)`) on
-    /// the same client; nil when no reply came (`EngineError.unanswered`: the connection dropped while it was on its way,
-    /// or the client stopped before an answer), which `deliver` gives as a refusal in the client's own words.
-    ///
-    /// With it, whether the call went to the phone's own cache (`CachedTransport`, the Mac out of reach), whose refusals
-    /// are the Outbox's, in pi²'s words, rather than the Mac's. It is the transport the call goes through, read in the
-    /// same turn as `call` sends on it (nothing suspends between), not the connection's state: while a channel resumes,
-    /// the state says `connecting` and the call still goes to the Mac on the live channel (#1254). Every other transport
-    /// carries the Mac's words: the channel (`RecordingTransport` around `ChannelTransport`), the demo's engine, which
-    /// stands in for the Mac, and a debug build's recorded session; `LockedTransport` answers nothing.
-    private static func deliver(
-        _ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>
-    ) async -> (sent: NeedAnswering.Sent, onThePhone: Bool)? {
-        let request = reply.request(for: id)
-        let onThePhone = engine.transport is CachedTransport
-        do {
-            return (NeedAnswering.sent(try await engine.call(request.method, request.params)), onThePhone)
-        } catch let error as EngineError where error.unanswered {
-            return nil
-        } catch {
-            return (.refused(error.localizedDescription), onThePhone)
-        }
     }
 
     /// Whether the Outbox's item `id` left the phone for the Mac: waiting in the mailbox, or no longer in the Outbox

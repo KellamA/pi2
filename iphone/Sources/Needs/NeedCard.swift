@@ -28,10 +28,13 @@ struct NeedCard: View {
     @State private var answered = false
     /// The answer was kept in the Outbox, the Mac out of reach or not attached yet: it has not seen it.
     @State private var kept = false
-    /// Why the engine did not take the answer, in its words.
+    /// The card's whole line for an answer not taken: the Mac's refusal framed as the Mac's, the Outbox's, or that nothing
+    /// left the phone (`Sent.notSent`), as `NeedAnswering.refusalLine` and `notSentLine` make it.
     @State private var problem: String?
     /// A start allowed past a limit that the engine held again, its limit having moved on since the card was drawn.
     @State private var heldAgain = false
+    /// No reply said what came of the answer: it may have been taken, so it is not said to have failed (#1254).
+    @State private var noReply = false
     /// An answer in words being typed.
     @State private var words = ""
     /// A proposed rule being changed before it is accepted.
@@ -476,7 +479,7 @@ struct NeedCard: View {
         .controlSize(.large)
     }
 
-    /// The answer's state: on its way, taken, or refused with the engine's words.
+    /// The answer's state: on its way, taken, kept, held again, unknown for want of a reply, or not sent and why.
     @ViewBuilder
     private var outcome: some View {
         if sending {
@@ -509,9 +512,20 @@ struct NeedCard: View {
             .font(.footnote)
             .foregroundStyle(.secondary)
             .accessibilityElement(children: .combine)
+        } else if noReply {
+            Label {
+                Text(NeedAnswering.noReplyWords)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "questionmark.circle")
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
         } else if let problem {
             Label {
-                Text("Not sent. \(problem)")
+                // Shown as it is, never read as Markdown or looked up as a localized key: part of it can be the Mac's.
+                Text(verbatim: problem)
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -527,13 +541,18 @@ struct NeedCard: View {
         sending = true
         problem = nil
         heldAgain = false
+        noReply = false
         Task {
             let sent = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)
             sending = false
             switch sent {
-            case .refused(let why):
-                problem = why
-                UIAccessibility.post(notification: .announcement, argument: "Not sent. \(why)")
+            case .refused(let why, let fromTheMac):
+                notTaken(NeedAnswering.refusalLine(why, fromTheMac: fromTheMac))
+            case .notSent:
+                notTaken(NeedAnswering.notSentLine)
+            case .noReply:
+                noReply = true
+                UIAccessibility.post(notification: .announcement, argument: NeedAnswering.noReplyWords)
             case .taken, .kept:
                 answered = sent == .taken
                 kept = sent == .kept
@@ -548,6 +567,11 @@ struct NeedCard: View {
                 holdAgain()
             }
         }
+    }
+
+    private func notTaken(_ line: String) {
+        problem = line
+        UIAccessibility.post(notification: .announcement, argument: line)
     }
 
     private func holdAgain() {
