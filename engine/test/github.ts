@@ -723,6 +723,57 @@ try {
 	gitIn("checkout", "-q", "feature");
 	step("a pull request whose text closes an issue in passing says so; a Part of line takes the Fixes off and says so; without it Fixes is kept");
 
+	// ---- Every Fixes line the text has stays, whatever the new text says, unless a Part of line takes one off (#1216)
+	const agentLineText = "*From Worker, an agent of the pi² project “Widgets”.*";
+	onBranch("fixes-one");
+	const other = filedId(await client.work(worker, "file", { title: "The other half", text: "Left for later." }));
+	const third = filedId(await client.work(worker, "file", { title: "A third thing", text: "Not fixed here." }));
+	const openedTwo = await client.work(worker, "pull_request", { id: pathy.id, title: "Two fixes", text: `What changed.\n\nFixes #${other}.` });
+	const twoNumber = Number(/^Opened pull request #(\d+) from fixes-one into main: /.exec(said(openedTwo))![1]);
+	const twoPull = () => widgets().pulls.find((one: any) => one.number === twoNumber);
+	const twoMarker = /<!-- pi2:[0-9a-f]{16} -->$/.exec(twoPull().body)![0];
+	const twoUrl = `https://github.com/example/widgets/pull/${twoNumber}`;
+	assert.equal(twoPull().body, `${agentLineText}\n\nWhat changed.\n\nFixes #${other}.\n\nFixes #${pathy.id}\n\n${twoMarker}`, "opened with two Fixes lines");
+	// A title alone leaves the text as it is.
+	const twoTextBefore = twoPull().body;
+	assert.equal(said(await client.work(worker, "update_pull_request", { id: twoNumber, title: "Two fixes, retitled" })), `Updated the title of pull request #${twoNumber} “Two fixes, retitled”: ${twoUrl}`);
+	assert.deepEqual([twoPull().title, twoPull().body], ["Two fixes, retitled", twoTextBefore]);
+	// A text with no Fixes line of its own, and no title, keeps both.
+	assert.equal(said(await client.work(worker, "update_pull_request", { id: twoNumber, text: "Tested by hand." })), `Updated the text of pull request #${twoNumber} “Two fixes, retitled”, keeping the line naming its agent, Fixes #${other}, Fixes #${pathy.id} and pi²'s marker: ${twoUrl}`);
+	assert.equal(twoPull().body, `${agentLineText}\n\nTested by hand.\n\nFixes #${other}\n\nFixes #${pathy.id}\n\n${twoMarker}`);
+	// A text with a different Fixes line of its own keeps both, and says the new one closes its issue when this merges.
+	const withThird = await client.work(worker, "update_pull_request", { id: twoNumber, title: "Two fixes, tested", text: `Tested, and more.\n\nFixes #${third}.` });
+	assert.equal(said(withThird), `Updated the title and text of pull request #${twoNumber} “Two fixes, tested”, keeping the line naming its agent, Fixes #${other}, Fixes #${pathy.id} and pi²'s marker: ${twoUrl}\nGitHub will close #${third} when this merges, because the text says "Fixes #${third}". If that is not meant, reword it and use update_pull_request.`);
+	assert.equal(twoPull().body, `${agentLineText}\n\nTested, and more.\n\nFixes #${third}.\n\nFixes #${other}\n\nFixes #${pathy.id}\n\n${twoMarker}`);
+	// A title with a text that has none of its own keeps all three.
+	assert.equal(said(await client.work(worker, "update_pull_request", { id: twoNumber, title: "Two fixes, finally", text: "Tested again." })), `Updated the title and text of pull request #${twoNumber} “Two fixes, finally”, keeping the line naming its agent, Fixes #${third}, Fixes #${other}, Fixes #${pathy.id} and pi²'s marker: ${twoUrl}`);
+	assert.equal(twoPull().body, `${agentLineText}\n\nTested again.\n\nFixes #${third}\n\nFixes #${other}\n\nFixes #${pathy.id}\n\n${twoMarker}`);
+
+	// A text with several Fixes lines of its own takes the Fixes the body had beside them, once, and not twice.
+	onBranch("fixes-two");
+	const withSeveral = await client.work(worker, "pull_request", { id: pathy.id, title: "Several", text: "What changed." });
+	const severalNumber = Number(/^Opened pull request #(\d+) from fixes-two into main: /.exec(said(withSeveral))![1]);
+	const severalPull = () => widgets().pulls.find((one: any) => one.number === severalNumber);
+	const severalMarker = /<!-- pi2:[0-9a-f]{16} -->$/.exec(severalPull().body)![0];
+	const severalUrl = `https://github.com/example/widgets/pull/${severalNumber}`;
+	const several = await client.work(worker, "update_pull_request", { id: severalNumber, text: `Both halves.\n\nFixes #${other}\n\nFixes #${third}.` });
+	assert.equal(said(several), `Updated the text of pull request #${severalNumber} “Several”, keeping the line naming its agent, Fixes #${pathy.id} and pi²'s marker: ${severalUrl}\nGitHub will close #${other} when this merges, because the text says "Fixes #${other}". If that is not meant, reword it and use update_pull_request.\nGitHub will close #${third} when this merges, because the text says "Fixes #${third}". If that is not meant, reword it and use update_pull_request.`);
+	assert.equal(severalPull().body, `${agentLineText}\n\nBoth halves.\n\nFixes #${other}\n\nFixes #${third}.\n\nFixes #${pathy.id}\n\n${severalMarker}`);
+	// A Part of line for an issue of its own takes that one's Fixes off, and leaves the others standing.
+	assert.equal(said(await client.work(worker, "update_pull_request", { id: severalNumber, text: `Part of #${pathy.id}.\n\nThe rest of #${pathy.id} is done elsewhere, and Fixes #${other} stays.` })), `Updated the text of pull request #${severalNumber} “Several”, keeping the line naming its agent, Fixes #${other}, Fixes #${third}, no longer fixing #${pathy.id} and pi²'s marker: ${severalUrl}`);
+	assert.equal(severalPull().body, `${agentLineText}\n\nPart of #${pathy.id}.\n\nThe rest of #${pathy.id} is done elsewhere, and Fixes #${other} stays.\n\nFixes #${third}\n\n${severalMarker}`);
+	// A Part of line for a longer number is not one for the issue the body fixes.
+	onBranch("fixes-three");
+	const withPartPrefix = await client.work(worker, "pull_request", { id: pathy.id, title: "Part of a longer number", text: "What changed." });
+	const prefixNumber = Number(/^Opened pull request #(\d+) from fixes-three into main: /.exec(said(withPartPrefix))![1]);
+	const prefixPull = () => widgets().pulls.find((one: any) => one.number === prefixNumber);
+	const prefixMarker = /<!-- pi2:[0-9a-f]{16} -->$/.exec(prefixPull().body)![0];
+	const longer = Number(`${pathy.id}0`);
+	assert.equal(said(await client.work(worker, "update_pull_request", { id: prefixNumber, text: `Part of #${longer} only.` })), `Updated the text of pull request #${prefixNumber} “Part of a longer number”, keeping the line naming its agent, Fixes #${pathy.id} and pi²'s marker: https://github.com/example/widgets/pull/${prefixNumber}`);
+	assert.equal(prefixPull().body, `${agentLineText}\n\nPart of #${longer} only.\n\nFixes #${pathy.id}\n\n${prefixMarker}`);
+	gitIn("checkout", "-q", "feature");
+	step("update_pull_request keeps every Fixes line whatever the new text says, with or without a title, and a Part of line for another number takes none off; a Part of line for its own takes that one off");
+
 	// ---- A first read reads everything, and what is closed comes brief until it is opened (#599)
 	const secondFolder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-anew-")));
 	const { id: anew } = await client.call("projects.create", { folder: secondFolder, name: "Widgets anew" });
