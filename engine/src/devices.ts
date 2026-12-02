@@ -359,7 +359,7 @@ export function helperWanted(): boolean {
  * - "listen": a device paired, a pairing open or a paired device being saved. It listens on the home path when the
  *   switches say so (5.4), as it always has.
  * - "quiet": with none of those, only for what it has to say to the relay: a revocation owed there (`owedAtRelay`),
- *   within a try of the bounded schedule (`owedTry`), or `devices.startAgain` asking for its word. It then opens no
+ *   within a try of the bounded schedule (`owedTry`), or `devices.startAgain` or the page (`askRelayWord`) asking for its word. It then opens no
  *   listener, home or direct, and advertises nothing: no phone is paired that could use one, and a pairing that opens
  *   starts it again listening.
  * - null: not at all.
@@ -1524,6 +1524,8 @@ export function devicesEvent(notice?: Notice) {
 		helper: remoteHooks.helper(),
 		/** Where this Mac's pairing is registered beside the relay now set (#917, #1013): what the page offers by. */
 		pairingRegistered: pairingRegisteredNow(),
+		/** pi² Remote is being asked where the pairing is registered (`askRelayWord`): no code is offered meanwhile. */
+		...(askingWord === null ? {} : { relayWordAwaited: true as const }),
 		/**
 		 * The relay's word that it does not know this Mac's pairing (#1199), and whether the next code makes a new pairing by
 		 * itself (`renews`: nothing to keep) or the person must start again; absent while there is no such word.
@@ -2225,11 +2227,53 @@ async function revoke(id: string): Promise<void> {
 export const START_AGAIN_REASONS: readonly string[] = ["another-relay", "unregistered"];
 /** Pairings forgotten by starting again, this run: pi² Remote's word naming one is not taken back (`helperReported`). */
 const forgottenPairings = new Set<string>();
-/** `devices.startAgain` calls asking pi² Remote for its word: it is wanted meanwhile, with no device paired too. */
+/** `devices.startAgain` calls, and the page's (`askRelayWord`), asking pi² Remote for its word: it is wanted meanwhile, with no device paired too. */
 let askingAgain = 0;
 export const NOTHING_TO_START_AGAIN = "pi² Remote does not say this Mac's pairing belongs to another relay or to none, nor that the relay does not know it, so there is nothing to start again.";
 /** `devices.startAgain` refused: what the person's yes was about is not what the Mac holds now (#917's second read). */
 export const START_AGAIN_CHANGED = "This Mac's pairing, the relay's address or the switches changed while starting again; nothing was changed. Try again.";
+
+/** The pairing and address pi² Remote is being asked about for the page (`askRelayWord`), and the last asked, when. */
+let askingWord: string | null = null;
+let lastAsked: { key: string; at: number } | null = null;
+/** How soon the same pairing and address are asked about again for the page, at most. */
+const ASK_AGAIN_MS = 60_000;
+
+/**
+ * Has pi² Remote say where this Mac's pairing is registered beside the relay's address now set, when the engine holds a
+ * pairing and has no word about this address (#1199's second part): after the relay's address or a switch changed
+ * (`devices.set`), or when the Devices page opens (`devices.watch`). With no phone paired pi² Remote is not running,
+ * and the page would otherwise offer a code that `pairStart` refuses (another relay, none) and not offer starting again
+ * until that refusal. pi² Remote is started quiet for it, as `devices.startAgain` starts it, kept wanted while its word
+ * is awaited (and, for a pairing registered here with nothing to keep, the relay's answer to this Mac, so that a pairing
+ * the relay forgot is found too), and stopped a moment after. Never awaited by the request that called it; once a minute
+ * at most for the same pairing and address, so that a pi² Remote that cannot start is not started again and again.
+ */
+function askRelayWord(): void {
+	if (!remoteOn() || state.pairing === null || remoteHooks.lastRelayWord() !== null) return;
+	const key = `${state.pairing}\n${state.relay}`;
+	const now = Date.now();
+	if (askingWord === key || (lastAsked?.key === key && now - lastAsked.at < ASK_AGAIN_MS)) return;
+	askingWord = key;
+	lastAsked = { key, at: now };
+	askingAgain += 1;
+	remoteHooks.changed();
+	announce();
+	void (async () => {
+		try {
+			await remoteHooks.ready();
+			const word = await remoteHooks.relayWord(RELAY_WORD_WAIT_MS);
+			if (word?.registered === "here" && word.state === "connecting" && state.remote.relay && nothingToKeep(state)) await remoteHooks.relayWord(RELAY_VERDICT_WAIT_MS, true);
+		} catch (error) {
+			log("devices: pi² Remote could not be asked where this Mac's pairing is registered:", error instanceof Error ? error.message : String(error));
+		} finally {
+			askingAgain -= 1;
+			if (askingWord === key) askingWord = null;
+			remoteHooks.changed();
+			announce();
+		}
+	})();
+}
 
 /**
  * Where this Mac's pairing is registered beside the relay's address now set, by pi² Remote's last word about this
@@ -2845,6 +2889,7 @@ const deviceId = (params: Params): string => {
 export const deviceRequests: Record<string, (params: Params, client: Client) => Promise<unknown>> = {
 	"devices.watch": async (_params, client) => {
 		watchers.add(client);
+		askRelayWord();
 		return devicesEvent();
 	},
 	"devices.set": async (params) => {
@@ -2865,6 +2910,8 @@ export const deviceRequests: Record<string, (params: Params, client: Client) => 
 			for (const device of state.devices) remoteHooks.closeSessions(device.id, "Reach from an iPhone was turned off.");
 		}
 		remoteHooks.toHelper({ kind: "settings", relay: state.relay, switches: state.remote });
+		// A new address or switch with a pairing held: where it is registered beside the address now set (#1199).
+		askRelayWord();
 		return devicesEvent();
 	},
 	"devices.pairStart": async () => pairStart(),

@@ -209,7 +209,15 @@ enum StartAgain {
 		}
 		Check.expect(stopped && pairing() == atFront.pairing.text, "with no phone paired, pi² Remote stops, and the pairing is kept")
 		guard case .success = app.call("devices.set", .object([("relayAddress", .string(relay.absoluteString))])) else { return Check.expect(false, "the relay's address changed back") }
-		Check.expect(registeredNow() == nil, "a word about another address is not taken for this one")
+		let atOnce = registeredNow()
+		Check.expect(atOnce == nil || atOnce == "another-relay", "a word about another address is not taken for this one", atOnce ?? "none")
+		// #1199: the engine asks pi² Remote at once, so the page offers to start again before any code is asked for.
+		var toldAtOnce = false
+		for _ in 0 ..< 300 where !toldAtOnce {
+			toldAtOnce = registeredNow() == "another-relay"
+			if !toldAtOnce { usleep(100_000) }
+		}
+		Check.expect(toldAtOnce, "with no phone paired, the page is told the pairing belongs to another relay once the address changes, before any code is asked for (#1199)")
 		refused("belongs to another relay. Start again at this relay first", "with no phone paired, for the pairing registered at the front's address")
 		usleep(4_000_000)
 		Check.expect(helperRunning() == false && registeredNow() == "another-relay", "pi² Remote stopped again, and the engine keeps its word: the page goes on offering to start again", "running \(String(describing: helperRunning())), registered \(registeredNow() ?? "none")")

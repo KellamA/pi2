@@ -2680,6 +2680,56 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	await cancel();
 	step("devices.startAgain for a pairing the relay says it does not know, with a phone paired: the phone revoked and the pairing forgotten on the person's yes, and the next code registers anew; refused when the relay takes the pairing, or takes it again while pi² Remote's word is awaited");
 
+	// (7) The relay's address changed with a pairing held and no phone (#1199's second part): pi² Remote is not running,
+	// and no word is kept for the new address. The engine asks it at once, without holding the request, and the page is
+	// told no code is offered until it has said; then where the pairing is registered.
+	const held = b64url(randomBytes(16));
+	await from(held, []);
+	const moved = "ws://127.0.0.1:10/v1";
+	let kept: Record<string, unknown> | null = null;
+	let readies = 0;
+	let release = () => {};
+	const said = new Promise<void>((resolve) => (release = resolve));
+	const wantedWhileAsked: boolean[] = [];
+	Object.assign(remoteHooks, {
+		lastRelayWord: () => kept,
+		ready: async () => {
+			readies += 1;
+			return { addresses: [] };
+		},
+		relayWord: async () => {
+			wantedWhileAsked.push(helperWanted());
+			await said;
+			kept = { available: false, state: "unavailable", reason: "another-relay", registered: "another-relay", address: moved };
+			return kept;
+		},
+	});
+	const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(helperWanted(), false, "no phone and no code: pi² Remote not wanted");
+	await deviceRequests["devices.set"]!({ relayAddress: moved }, client);
+	assert.equal(devicesEvent().relayWordAwaited, true, "the page is told the word is awaited, and offers no code meanwhile");
+	await tick();
+	assert.deepEqual([readies, wantedWhileAsked], [1, [true]], "pi² Remote started and kept wanted while its word is awaited");
+	release();
+	await tick();
+	assert.equal(devicesEvent().relayWordAwaited, undefined, "no longer awaited once said");
+	assert.equal(devicesEvent().pairingRegistered, "another-relay", "and the page is told the pairing belongs to another relay, so it offers to start again");
+	assert.equal(helperWanted(), false, "pi² Remote no longer wanted");
+	await deviceRequests["devices.watch"]!({}, client);
+	assert.equal(readies, 1, "a word kept for this address: not asked again when the page opens");
+	kept = null;
+	await deviceRequests["devices.watch"]!({}, client);
+	assert.equal(readies, 1, "nor within the minute for the same pairing and address");
+	// A pi² Remote that cannot start: nothing thrown to the request, and the page no longer told a word is awaited.
+	remoteHooks.ready = async () => {
+		throw new Error("pi² Remote is not part of this engine.");
+	};
+	const answered = await deviceRequests["devices.set"]!({ relayAddress: "ws://127.0.0.1:11/v1" }, client);
+	assert.ok(answered !== undefined);
+	await tick();
+	assert.ok(devicesEvent().relayWordAwaited === undefined && helperWanted() === false, "pi² Remote could not be asked: nothing awaited, nothing wanted");
+	step("with a pairing held and no phone, a new relay address or the page opening has pi² Remote asked where the pairing is registered, without holding the request: wanted meanwhile, the page told no code is offered until it says, then told where; not asked again while a word is kept, nor within the minute; a pi² Remote that cannot start leaves nothing awaited (#1199)");
+
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
 }

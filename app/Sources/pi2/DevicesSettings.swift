@@ -166,6 +166,9 @@ struct DevicesEvent: Decodable, Equatable {
         let renews: Bool
     }
     var unknownAtRelay: UnknownAtRelay?
+    /// The engine is asking pi² Remote where this Mac's pairing is registered beside the relay now set (#1199), as after
+    /// the relay's address changed with no phone paired: no pairing code is offered until it has said.
+    var relayWordAwaited: Bool?
     /// The relay refused this Mac's Live Activity pushes because its clock seems wrong, and no activity push has gone
     /// unanswered since (`pushClock`, #915): the page says so with its other relay lines, and says nothing when absent.
     var pushClock: Bool?
@@ -726,6 +729,8 @@ struct DevicesSettings: View {
     private var pairBlocked: String? {
         // As the engine's pairStart refuses (#1169): with the relay off, a code names no relay and needs no address.
         if switches.relay && state?.relay == "" { return "Type the relay’s address first, or turn the relay off" }
+        // #1199: the word the rest is decided by is on its way.
+        if state?.relayWordAwaited == true { return "Checking where this Mac’s pairing is registered…" }
         if pairingRegistered == "another-relay" {
             return switches.relay ? "Start again at this relay first" : "This Mac’s pairing belongs to another relay: set its address back"
         }
