@@ -1,3 +1,4 @@
+import EngineKit
 import Foundation
 import PiModels
 import RemoteKit
@@ -49,20 +50,26 @@ enum PushActions {
         case callNotWhole
         /// **Allow…** on a request for more reach with something hidden from the phone (5.7, #1139).
         case requestNotWhole
-        /// Sent, and not taken: the engine refused it, or the connection gave no answer. With the words it came back with
-        /// when they may be shown (`refusal(_:)`); nil for a fixed line.
+        /// Sent to the Mac, and refused there: with the Mac's words when they may be shown (`refusal(_:fromTheMac:)`), framed
+        /// as the Mac's, never in pi²'s own voice; nil for a fixed line.
         case notTaken(String?)
+        /// Sent, and no reply came: the connection dropped on its way, or the engine's client stopped before an answer
+        /// (`EngineError.unanswered`). It may have reached the Mac and been taken, so it is not said to have failed (#1254).
+        case noReply
+        /// Refused on the phone, while the Mac is out of reach: the Outbox did not keep it, in pi²'s own words.
+        case notKept(String?)
 
         /// The longest refusal shown in its own words, in UTF-8 bytes: longer, and the fixed line says it.
         static let refusalLength = 500
 
         /// A refusal, shown in its own words only when they are text a person may be shown from the Mac: not empty, not
         /// longer than `refusalLength`, and passing RemoteKit's `ShownText`, as a Mac's name and a device's name must,
-        /// so that no control, invisible or direction-changing character from the other end reaches Needs you.
-        static func refusal(_ words: String) -> NotSent {
+        /// so that no control, invisible or direction-changing character from the other end reaches Needs you. The
+        /// Mac's (`fromTheMac`) are `notTaken`, framed as what the Mac said; the phone's own Outbox's are `notKept`.
+        static func refusal(_ words: String, fromTheMac: Bool) -> NotSent {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed.utf8.count <= refusalLength, ShownText.isShowable(trimmed) else { return .notTaken(nil) }
-            return .notTaken(trimmed)
+            let shown = !trimmed.isEmpty && trimmed.utf8.count <= refusalLength && ShownText.isShowable(trimmed) ? trimmed : nil
+            return fromTheMac ? .notTaken(shown) : .notKept(shown)
         }
 
         var words: String {
@@ -84,9 +91,15 @@ enum PushActions {
             case .requestNotWhole:
                 "Allow was not sent: part of that request is hidden from your iPhone. Allow it on your Mac, or refuse it on the card here."
             case .notTaken(let why?):
-                "The answer from that notification did not go through: \(Self.sentence(why)) Check the card here before answering again."
+                "Your Mac did not take the answer from that notification. Your Mac said: “\(why)” Check the card here before answering again."
             case .notTaken(nil):
-                "The answer from that notification did not go through. Check the card here before answering again."
+                "Your Mac did not take the answer from that notification. Check the card here before answering again."
+            case .noReply:
+                "Your Mac did not say whether it took the answer from that notification. Check on your Mac before answering it again."
+            case .notKept(let why?):
+                "pi² could not keep the answer from that notification: \(Self.sentence(why)) Check the card here before answering again."
+            case .notKept(nil):
+                "pi² could not keep the answer from that notification. Check the card here before answering again."
             }
         }
 
@@ -167,7 +180,15 @@ enum PushActions {
         }
         guard records.take(token) else { return nil }
         let agent = need.agentName
-        let outcome = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)
+        // Whose words a refusal is: the Mac's, on its channel (or the demo's engine, which stands in for it), or the
+        // phone's own Outbox's while the Mac is out of reach (`CachedTransport`), which are pi²'s own.
+        let toTheMac: Bool
+        switch session.connection {
+        case .connected, .demo: toTheMac = true
+        default: toTheMac = false
+        }
+        // No reply at all is not a refusal: the answer may have arrived and been taken (#1254).
+        guard let outcome = await Self.deliver(reply, to: need.id, through: session.engine) else { return .noReply }
         switch outcome {
         case .taken, .held:
             await takeAway([need.id])
@@ -199,11 +220,25 @@ enum PushActions {
                 await tellOnce(line, pairing: record.pairing)
             }
         case .refused(let why):
-            // The engine refused the answer, or no answer came: the record is taken, so the notification answers no more,
-            // and Needs you says why, in the words that came back when they may be shown (#1254).
-            return .refusal(why)
+            // Refused: the record is taken, so the notification answers no more, and Needs you says why, in the words that
+            // came back when they may be shown, as the Mac's when they are (#1254).
+            return .refusal(why, fromTheMac: toTheMac)
         }
         return nil
+    }
+
+    /// What came of the answer, as `NeedAnswering.deliver` says it, from the same request (`NeedReply.request(for:)`) on
+    /// the same client; nil when no reply came (`EngineError.unanswered`: the connection dropped while it was on its way,
+    /// or the client stopped before an answer), which `deliver` gives as a refusal in the client's own words.
+    private static func deliver(_ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>) async -> NeedAnswering.Sent? {
+        let request = reply.request(for: id)
+        do {
+            return NeedAnswering.sent(try await engine.call(request.method, request.params))
+        } catch let error as EngineError where error.unanswered {
+            return nil
+        } catch {
+            return .refused(error.localizedDescription)
+        }
     }
 
     /// Whether the Outbox's item `id` left the phone for the Mac: waiting in the mailbox, or no longer in the Outbox

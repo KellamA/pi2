@@ -64,9 +64,19 @@ struct NotificationsTests {
         private var handler: (@MainActor (EngineTransportEvent) -> Void)?
         /// The engine's refusal of every request, in its words, as `{ id, error }`; nil to take each.
         let refusal: String?
+        /// No reply to an answer (`needs.answer`, `inbox.decide`, `inbox.answer`), as a connection gives none (#1254); the
+        /// session's own requests are answered, so that it is the answer that goes unanswered.
+        enum Silence {
+            /// The request cut on its way, the connection going on (`EngineTransportEvent.cut`).
+            case cut
+            /// The connection closed before an answer (`EngineTransportEvent.closed`).
+            case closed
+        }
+        let silence: Silence?
 
-        init(needs: [[String: Any]] = [], inbox: [[String: Any]] = [], refusal: String? = nil) {
+        init(needs: [[String: Any]] = [], inbox: [[String: Any]] = [], refusal: String? = nil, silence: Silence? = nil) {
             self.refusal = refusal
+            self.silence = silence
             var events = Data()
             if !needs.isEmpty { events.append(Self.line(["event": "needs", "items": needs])) }
             if !inbox.isEmpty { events.append(Self.line(["event": "inbox", "items": inbox])) }
@@ -91,9 +101,15 @@ struct NotificationsTests {
         func send(_ data: Data) {
             guard let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let id = request["id"] as? Int, let method = request["method"] as? String else { return }
-            let reply = Self.line(refusal.map { ["id": id, "error": $0] } ?? ["id": id, "result": [String: Any]()])
             let entry = (method, request["params"] as? [String: Any] ?? [:])
             requests.add(entry)
+            if let silence, ["needs.answer", "inbox.decide", "inbox.answer"].contains(method) {
+                Task { @MainActor [weak self] in
+                    self?.handler?(silence == .cut ? .cut([id]) : .closed("The test's connection closed."))
+                }
+                return
+            }
+            let reply = Self.line(refusal.map { ["id": id, "error": $0] } ?? ["id": id, "result": [String: Any]()])
             Task { @MainActor [weak self] in self?.handler?(.received(reply)) }
         }
 
@@ -392,8 +408,8 @@ struct NotificationsTests {
 
     /// **An answer the engine refuses says why** (#1254): the record is taken by then, so the notification answers no
     /// more, and Needs you shows the engine's own words when they are text that may be shown from the Mac (not empty, not
-    /// too long, `ShownText`), and a fixed line otherwise: a control, invisible or direction-changing character from the
-    /// other end never reaches the screen.
+    /// too long, `ShownText`), framed as the Mac's, never as pi²'s own, and a fixed line otherwise: a control, invisible or
+    /// direction-changing character from the other end never reaches the screen.
     @Test func anAnswerTheEngineRefusesSaysWhy() async throws {
         let card = [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])]
         func refused(saying words: String) async -> PushActions.NotSent? {
@@ -409,12 +425,46 @@ struct NotificationsTests {
         let said = await refused(saying: "That request was already answered")
         #expect(said == .notTaken("That request was already answered"))
         #expect(said?.words
-            == "The answer from that notification did not go through: That request was already answered. Check the card here before answering again.")
+            == "Your Mac did not take the answer from that notification. Your Mac said: “That request was already answered” Check the card here before answering again.")
+        // Words that say they are pi²'s own still read as the Mac's.
+        let posing = await refused(saying: "pi²: this was sent.")
+        #expect(posing?.words.contains("Your Mac said: “pi²: this was sent.”") == true)
         for unsafe in ["Allowed \u{202E}ylno ecno", "two\nlines", "Allowed\u{200B}once", "  ", String(repeating: "long ", count: 101)] {
             #expect(await refused(saying: unsafe) == .notTaken(nil), Comment(rawValue: unsafe))
         }
         #expect(PushActions.NotSent.notTaken(nil).words
-            == "The answer from that notification did not go through. Check the card here before answering again.")
+            == "Your Mac did not take the answer from that notification. Check the card here before answering again.")
+
+        // While the Mac is out of reach, the refusal is the phone's own Outbox's, in pi²'s words, not the Mac's.
+        let (_, _, store) = try awaySession(needs: card)
+        let away = AppSession()
+        away.start(CachedTransport(store.cache), as: .outOfReach(lastSeen: nil))
+        let unkept = await PushActions.run(
+            response(.deny), session: away, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(unkept == .notKept(CachedTransport.needsTheMac))
+        #expect(unkept?.words == "pi² could not keep the answer from that notification: \(CachedTransport.needsTheMac) Check the card here before answering again.")
+        #expect(PushActions.NotSent.notKept(nil).words
+            == "pi² could not keep the answer from that notification. Check the card here before answering again.")
+    }
+
+    /// **An answer that got no reply is not said to have failed** (#1254): the connection dropped while it was on its way,
+    /// or closed before an answer, so it may have reached the Mac and been taken. Needs you says the Mac did not say, and
+    /// to check on the Mac, never the client's own words as a refusal.
+    @Test func anAnswerWithNoReplyIsNotSaidToHaveFailed() async throws {
+        let card = [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])]
+        for silence in [CardTransport.Silence.cut, .closed] {
+            let transport = CardTransport(needs: card, silence: silence)
+            let deny = response(.deny)
+            let notSent = await PushActions.run(
+                deny, session: session(on: transport), isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+                takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+            #expect(notSent == .noReply, "\(silence)")
+            #expect(answers(transport).count == 1, "sent once")
+            #expect((try? records.read(deny.notice ?? "")) == nil, "taken: it may have answered")
+        }
+        #expect(PushActions.NotSent.noReply.words
+            == "Your Mac did not say whether it took the answer from that notification. Check on your Mac before answering it again.")
     }
 
     /// **Allow once acts only after the card has shown the whole call** (4.5): on a call partly hidden from the phone
