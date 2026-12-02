@@ -233,7 +233,7 @@ final class PairingReads {
     }
 
     /// Reads the record from `store`. One that cannot tell, read in front with protected data available, is counted, and
-    /// `readAgain` is called `again` later while the count is below the limit.
+    /// `readAgain` is called `again` later while the count is below the limit, if pi² is still in front then.
     func read(_ store: any PairingStore, protectedDataAvailable: () -> Bool, readAgain: @escaping @MainActor () -> Void) -> PairingRead {
         let read = store.read(protectedDataAvailable: protectedDataAvailable)
         retry?.cancel()
@@ -251,7 +251,8 @@ final class PairingReads {
             let wait = wait
             retry = Task { [weak self] in
                 try? await Task.sleep(for: wait)
-                guard !Task.isCancelled, self != nil else { return }
+                // Only while pi² is still in front: once it has left, the next read is the one its return makes.
+                guard !Task.isCancelled, let self, self.inFront() else { return }
                 readAgain()
             }
         } else if count == Self.limit {
