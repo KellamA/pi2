@@ -1866,7 +1866,12 @@ function nothingToKeep(doc: Readonly<DevicesState>): boolean {
  * after `registeredAt` (the registration's wall-clock time, when this engine registered the pairing), or, with no such
  * time, any device on record, revoked ones included, which may have been paired on it. A device after the marked one
  * (`pairedOnDevice`) was paired since by an engine that does not mark, after a downgrade (#1254), and is judged the same
- * way: so a mark naming an older pairing never hides a phone such an engine paired on this one.
+ * way: so a mark naming an older pairing never hides a phone such an engine paired on this one. The record cannot tell
+ * such a phone from one that engine paired on the older pairing and revoked as it started again on this one (#1259's
+ * security read): then this pairing is taken for paired on though it is still pending at the relay, and the Devices
+ * page's line (`pairingMayHaveEnded`) is not shown where it should be, as for a record with no mark. Nothing else follows
+ * from it: `renewalDue` registers a pairing of an earlier run anew on the relay's word alone either way, and that word,
+ * at the next code, mends it.
  */
 function pairedOnPairing(doc: Readonly<DevicesState>, registeredAt: number | null): boolean {
 	if (doc.pairing === null) return false;

@@ -336,16 +336,17 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	assert.equal(shownName("\uDFFF\uD83D", "iPhone"), "iPhone");
 	// The Arabic letter mark, the line and paragraph separators and U+2060 to U+2064 too (#1254).
 	assert.equal(shownName("Kim\u061C's\u2028 i\u2029Pho\u2060\u2061\u2062\u2063\u2064ne", "iPhone"), "Kim's iPhone");
-	// Exactly what RemoteKit's ShownText refuses, read from its source (#1254): every character of the Basic Multilingual
-	// Plane but the halves is taken out of a name here if and only if RemoteKit refuses it, by its list or as a control.
+	// Exactly what RemoteKit's ShownText refuses, read from its source (#1254): every code point but the halves, up to
+	// U+10FFFF, is taken out of a name here if and only if RemoteKit refuses it, by its list or as a control. Neither list
+	// has one past the Basic Multilingual Plane today; this keeps one added to a single side from going unseen.
 	const shownSource = readFileSync(new URL("../../app/Sources/RemoteKit/Identifiers.swift", import.meta.url), "utf8");
 	const shownCase = /case ((?:0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?, )*0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?): true/.exec(shownSource)?.[1];
 	assert.ok(shownCase !== undefined, "ShownText's list is found in Identifiers.swift");
 	const refusedRanges = shownCase.split(", ").map((item) => item.split("...").map((end) => Number.parseInt(end.slice(2), 16)));
 	const unlike: string[] = [];
-	for (let point = 0; point <= 0xffff; point++) {
+	for (let point = 0; point <= 0x10ffff; point++) {
 		if (point >= 0xd800 && point <= 0xdfff) continue;
-		const character = String.fromCharCode(point);
+		const character = String.fromCodePoint(point);
 		const refused = refusedRanges.some(([low, high = low]) => point >= low! && point <= high) || /\p{Cc}/u.test(character);
 		if (refused !== (shownName(`a${character}b`, "") === "ab")) unlike.push(point.toString(16));
 	}
@@ -3063,8 +3064,11 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 		});
 	};
 	first = hereWord("down", { why: "the connection to the relay was lost", retryAt: Date.now() + 30_000 });
+	// The same record is left by that engine pairing the later phone on the older pairing, then revoking it as it started
+	// again on this one, still pending at the relay (#1259's security read): the record cannot tell the two, so the line is
+	// not shown then either, as docs/pi2-remote.md says. The relay's word mends it at the next code.
 	await markedSo([markedPhone, laterPhone], { pairedOn: olderPairing, pairedOnDevice: markedPhone.id });
-	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "a phone paired after the marked one, by an engine that does not mark: may have been paired on, no line");
+	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "a phone paired after the marked one, by an engine that does not mark: may have been paired on, no line (nor when it was paired on the older pairing and revoked as this one began)");
 	await markedSo([markedPhone], { pairedOn: olderPairing, pairedOnDevice: markedPhone.id });
 	assert.equal(devicesEvent().pairingMayHaveEnded, true, "none after it: the mark names another pairing, the line");
 	await markedSo([laterPhone, markedPhone], { pairedOn: olderPairing, pairedOnDevice: markedPhone.id });
