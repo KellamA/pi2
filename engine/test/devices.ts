@@ -2788,6 +2788,30 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	remoteHooks.ready = async () => ({ addresses: ["127.0.0.1:4242"] });
 	step("two codes asked for at once at the nine-minute edge: the one whose placeholder the other closed forgets nothing, and the other's open code keeps the pairing it names (#1220's security read)");
 
+	// (9) Starting again for a pairing the relay said it does not know, with a phone paired: the relay takes the pairing
+	// again (`ready`) after startAgain has read its word and before its commit writes. The word is read again inside the
+	// commit (`still`), so nothing is revoked or forgotten (#1220's security read, suggestion 2).
+	const phone = made("Alex's iPhone");
+	const stillOurs = b64url(randomBytes(16));
+	await from(stillOurs, [phone]);
+	first = unknown();
+	relayHeard(first);
+	reset();
+	const commitBefore = harness.commit.bind(harness);
+	(harness as unknown as { commit: typeof commitBefore }).commit = (async (body: Parameters<typeof commitBefore>[0], ...rest: unknown[]) =>
+		commitBefore(async (tx) => {
+			relayHeard(hereWord("ready"));
+			return body(tx);
+		}, ...(rest as [typeof context]))) as typeof commitBefore;
+	try {
+		await assert.rejects(deviceRequests["devices.startAgain"]!({}, client), (error: Error) => error.message === START_AGAIN_CHANGED, "the relay took the pairing again during the commit");
+	} finally {
+		(harness as unknown as { commit: typeof commitBefore }).commit = commitBefore;
+	}
+	assert.ok(devicesState().pairing === stillOurs && activeDevices().some((one) => one.id === phone.id), "the phone still paired, and the pairing kept");
+	assert.ok(!told.some((event) => event.kind === "revoke" || event.kind === "forgetPairing"), "and nothing told to pi² Remote");
+	step("devices.startAgain for a pairing the relay said it does not know reads the word again inside its commit: the relay taking the pairing again just then revokes and forgets nothing (#1220's security read)");
+
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
 }
