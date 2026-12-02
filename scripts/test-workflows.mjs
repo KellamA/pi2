@@ -1032,6 +1032,50 @@ function follow(sources, readScript) {
 				});
 			}
 		}
+		// Rather than list more ways (#1186): a name resolves only where the script gives it its value once, by a plain
+		// assignment that is a command of its own and runs always (`runsAlways`: not on one branch, behind `&&` or in a
+		// function), before anything reads it, and names it nowhere else, its comments aside: not in a setter of any kind
+		// (`time read X`, `read -raX`, `vared X`, `wait -p X`), spelt in pieces or not, nor in a script that reads another
+		// into itself (`.`, `source`), whose assignments are not followed back. Code a shell or a trap is given (`inherited`)
+		// may read a name its caller gave, and name it nowhere else.
+		const top = units[0].tokens;
+		let spoken = '';
+		let from = 0;
+		for (const at of [...units.comments].sort((a, b) => a - b)) {
+			if (at < from) continue;
+			const end = code.indexOf('\n', at) < 0 ? code.length : code.indexOf('\n', at);
+			spoken += code.slice(from, at) + ' '.repeat(end - at);
+			from = end;
+		}
+		spoken += code.slice(from);
+		// As the shell puts words together: no line continuations, quotes or backslashes, `$'…'` as `'…'`.
+		const joined = spoken.replace(/\\\n/g, '').replace(/\$(?=['"])/g, '').replace(/["'\\]/g, '');
+		const sources = commands.some(c => {
+			const words = c.words.slice(c.start).map(w => w.text.replace(/["'\\]/g, ''));
+			let i = 0;
+			while (i < words.length && (Object.hasOwn(WRAPPERS, words[i]) || words[i].startsWith('-'))) i++;
+			return words[i] === '.' || words[i] === 'source';
+		});
+		const plainly = name => {
+			if (sources) return false;
+			let assignments = 0;
+			// As a word of its own, or after the letters of an option (`-raX`, `-vX`).
+			for (const m of joined.matchAll(new RegExp(`(?:(?<!\\w)|(?<=(?<![\\w-])-[A-Za-z]+))${name}(?!\\w)`, 'g'))) {
+				const before = joined.slice(Math.max(0, m.index - 2), m.index);
+				const after = joined[m.index + name.length];
+				if (before.endsWith('$') || (before === '${' && after === '}')) continue;
+				if (after === '=' || after === '[' || joined.startsWith('+=', m.index + name.length)) assignments++;
+				else return false;
+			}
+			if (inherited.has(name)) return assignments === 0;
+			// Not in a pipeline or in the background either, where it would set the name in a subshell of its own.
+			const alone = c => !['|', '|&', '&'].includes(top[top.findIndex(t => t.at === c.at) + 1]?.text);
+			const plain = commands.filter(c => !c.sub && c.words.length === 1 && c.start === 1 && c.redirects.length === 0 && new RegExp(`^${name}=`).test(c.words[0].text) && runsAlways(top, c.at) && alone(c));
+			if (assignments !== 1 || plain.length !== 1) return false;
+			const read = new RegExp(`\\$\\{?${name}(?!\\w)`).exec(spoken);
+			return !read || read.index > plain[0].at;
+		};
+		for (const name of vars.keys()) if (!plainly(name)) elsewhere(name);
 		// Where the shell is no longer in the folder the script started in (#1136): after the end of its first `cd` (or
 		// pushd, popd, chdir: any command that names one, in a subshell `( … )` too, but not in a `$( … )`), anywhere in a function of a script that has
 		// one, since a function runs when it is called, and everywhere in a script sourced or a trap set after one.
@@ -2368,6 +2412,11 @@ test('every way a script is run is followed (#1118)', () => {
 	]) assert.deepEqual(found(code), ['app/extra.sh'], code);
 	assert.deepEqual(found('./sub/inner.sh'), ['app/sub/inner.sh']);
 	assert.deepEqual(found('time -p ./extra.sh'), ['app/extra.sh']);
+	// A name given once, plainly, at the top of the script, then read (#1186): after a compound command closed, in a
+	// function defined after it, with a comment that names it.
+	for (const code of ['if a; then b; fi\nX=./extra.sh\n$X', 'X=./extra.sh # X is the script\nf() { "$X"; }\nf', 'X=./extra.sh\n# X=./other.sh\n${X}']) {
+		assert.deepEqual(found(code), ['app/extra.sh'], code);
+	}
 	// A script's own folder, from `$0`: in zsh `${0:A:h}`, in any shell `$(dirname "$0")` and `${0%/*}`.
 	for (const [script, line, shebang] of [
 		['app/sub/zsh.sh', 'node "${0:A:h}/../extra.mjs"', '#!/bin/zsh'],
@@ -2463,6 +2512,11 @@ test('a way of running a script this check cannot follow fails, naming the line 
 		['X=./extra.sh; for X in a; do :; done; $X', /cannot resolve/], ['X=./extra.sh; read -r X <f; $X', /cannot resolve/],
 		['X=./extra.sh; : "${X:=y}"; $X', /cannot resolve/], ['X=./extra.sh; declare -n R=X; $X', /cannot resolve/],
 		['X=false; X=true; for X in a; do :; done; $X', /cannot resolve/], ['trap -- "$X" EXIT', /trap with code this check cannot resolve/],
+		// #1186: a name given its value any way but once, plainly, at the top, before it is read; or named anywhere else.
+		['X=./extra.sh; time read -r X <f; $X', /cannot resolve/], ['X=./extra.sh; command -p printf -v X %s y; $X', /cannot resolve/],
+		['X=./extra.sh; read -raX <f; $X', /cannot resolve/], ['X=./extra.sh; time read -r ""X <f; $X', /cannot resolve/], ['X=./extra.sh; . ./extra.sh; $X', /cannot resolve/],
+		['true && X=./extra.sh; $X', /cannot resolve/], ['X=./extra.sh | true; $X', /cannot resolve/], ['$X; X=./extra.sh', /cannot resolve/],
+		['{ X=./extra.sh; }; $X', /cannot resolve/], ['X=./extra.sh; vared X; $X', /cannot resolve/], ['X=./extra.sh; sh -c "read X; \\$X"', /cannot resolve/],
 		// Given only true and false: a command named by a variable is refused whatever its values.
 		['dry=false; [ -z "$1" ] || dry=true; if $dry; then echo x; fi', /cannot resolve/],
 		// Set only by a for, with no plain assignment: one value, SET_ELSEWHERE, which `lookup` must not take for a name.
@@ -2502,15 +2556,27 @@ test('a way of running a script this check cannot follow fails, naming the line 
 });
 
 test('a command runs always only at the top of its script, after no condition and no compound command (#1186)', () => {
-	const always = code => {
+	const always = (code, nothingBefore) => {
 		const tokens = readShell(code)[0].tokens;
-		return runsAlways(tokens, code.lastIndexOf('x'));
+		return runsAlways(tokens, code.lastIndexOf('x'), nothingBefore);
 	};
-	for (const code of ['x', 'a\nx', 'a; x', 'a || b\nx', 'a 2>/dev/null || true\n\nx', '# c\nx', 'a=1 b\nx']) assert.equal(always(code), true, code);
+	const after = ['if a; then b; fi\nx', 'while a; do b; done\nx', 'case a in (b) c ;; d) e ;; esac\nx', 'f() { a; }\nx', 'function f { a; }\nx', '(a)\nx', '{ a; } || b\nx'];
+	for (const code of ['x', 'a\nx', 'a; x', 'a || b\nx', 'a 2>/dev/null || true\n\nx', '# c\nx', 'a=1 b\nx']) {
+		assert.equal(always(code, false), true, code);
+		assert.equal(always(code, true), true, code);
+	}
+	// After a compound command closed: at the top still, but not where nothing may come before.
+	for (const code of after) {
+		assert.equal(always(code, false), true, code);
+		assert.equal(always(code, true), false, code);
+	}
 	for (const code of [
-		'a || x', 'a && x', 'a ||\nx', 'a | x', 'a & x', '! x', 'if a; then x; fi', 'if a; then b; fi\nx', '{ x; }', '(x)', 'while a; do b; done\nx',
-		'case a in b) c ;; esac\nx', 'f() { a; }\nx', 'echo x', 'cat <<E\nx\nE',
-	]) assert.equal(always(code), false, code);
+		'a || x', 'a && x', 'a ||\nx', 'a | x', 'a & x', '! x', 'if a; then x; fi', 'if x; then a; fi', 'while a; do x; done', '{ x; }', '(x)', 'f() { x; }',
+		'function f {\n  x\n}', 'case a in b) x ;; esac', 'for a in b; do x; done', 'if a; then\n  b\nelse\n  x\nfi', 'echo x', 'cat <<E\nx\nE',
+	]) {
+		assert.equal(always(code, false), false, code);
+		assert.equal(always(code, true), false, code);
+	}
 });
 
 test('a module\'s imports are followed, and one whose path cannot be read fails', () => {
@@ -2708,33 +2774,52 @@ const REMOVAL_CHECK = [
 	'fi',
 ];
 
-// The words that start or end a compound command, or turn the next command's status round.
-const COMPOUND_WORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'for', 'select', 'case', 'esac', '{', '}', '!', 'coproc', 'function']);
+// The words that open and close a compound command where a command starts, and those that go inside one.
+const OPENS = new Set(['if', 'while', 'until', 'for', 'select', 'case', '{']);
+const CLOSES = new Set(['fi', 'done', 'esac', '}']);
+const INSIDE = new Set(['then', 'else', 'elif', 'do', '!', 'coproc']);
 
 /** Whether the command (or compound command) of `tokens`, a unit of `readShell`, whose first token is at `at` runs
- * whenever the code reaches it: it starts a command, no compound command or subshell comes before it (one could stop
- * it or skip it: `if [ 1 = 2 ]; then`, `while true`), and what comes before it is a whole command, ended by `;` or a
- * line's end, not `&&`, `||`, `|` or `&` (#1186). */
-function runsAlways(tokens, at) {
+ * whenever the code reaches its place: it starts a command at the top level of the code, in no compound command,
+ * function or subshell, and what comes before it is a whole command, ended by `;` or a line's end, not `&&`, `||`, `|`
+ * or `&` (#1186). With `nothingBefore`, no compound command may come before it either, closed or not: one could hold it
+ * up for ever (`while true`). */
+function runsAlways(tokens, at, nothingBefore = false) {
 	const index = tokens.findIndex(t => t.at === at);
 	if (index < 0 || tokens[index].type === 'separator') return false;
+	const open = [];
 	let first = true;
 	for (let i = 0; i < index; i++) {
 		const t = tokens[i];
 		if (t.type === 'separator') {
-			if (t.text === '(' || t.text === ')') return false;
+			// A case's patterns end in `)`, and may start with `(`.
+			if (t.text === '(' && open.at(-1) !== 'case') open.push('(');
+			else if (t.text === ')' && open.at(-1) !== 'case' && open.pop() !== '(') return false;
+			if ((t.text === '(' || t.text === ')') && nothingBefore) return false;
 			first = true;
 		} else if (t.type === 'redirect') {
 			if (tokens[i + 1]?.type === 'word') i++;
+		} else if (first && t.text === 'function') {
+			// Its name, then a `{` that opens its body.
+			i++;
+			if (nothingBefore) return false;
 		} else {
-			if (first && COMPOUND_WORDS.has(t.text)) return false;
-			first = false;
+			if (first && OPENS.has(t.text)) {
+				if (nothingBefore) return false;
+				open.push(t.text);
+			} else if (first && CLOSES.has(t.text)) {
+				if (open.pop() === undefined) return false;
+			} else if (first && INSIDE.has(t.text) && nothingBefore) return false;
+			// A command starts after `then`, `do`, `!`, and after `if`, `while`, `until` and `{`; a word after `for` and `case`.
+			first = first && (INSIDE.has(t.text) || ['if', 'while', 'until', '{'].includes(t.text));
 		}
 	}
+	if (open.length) return false;
 	let j = index - 1;
 	while (j >= 0 && tokens[j].type === 'separator' && tokens[j].text === '\n') j--;
 	if (j < 0) return true;
-	return tokens[j].type === 'separator' ? tokens[j].text === ';' : j < index - 1;
+	// A subshell's `)` ends a command as a word does.
+	return tokens[j].type === 'separator' && tokens[j].text !== ')' ? tokens[j].text === ';' : j < index - 1;
 }
 
 const RELEASE_CHECKS = {
@@ -2871,7 +2956,7 @@ const RELEASE_CHECKS = {
 			const script = read[removal].code;
 			const top = readShell(script)[0].tokens;
 			const own = commandsOf(top);
-			const always = (what, test) => assert.ok(own.some(c => test(c.words.map(w => w.text)) && runsAlways(top, c.at)), `the removal's ${what} does not always run: put it at the top of the step's script, with no &&, || or | before it and in no if, while, case or { … }`);
+			const always = (what, test) => assert.ok(own.some(c => test(c.words.map(w => w.text)) && runsAlways(top, c.at, true)), `the removal's ${what} does not always run: put it at the top of the step's script, with no &&, || or | before it and in no if, while, case or { … }`);
 			always('security delete-keychain "$RUNNER_TEMP/signing.keychain-db"', words => words.join(' ') === 'security delete-keychain "$RUNNER_TEMP/signing.keychain-db"');
 			always('rm -f of the notary key, the profile and the certificate', words => words[0] === 'rm' && words[1] === '-f' && ['notary.p8', 'pi2-remote.provisionprofile', 'developer-id.p12'].every(file => words.includes(`"$RUNNER_TEMP/${file}"`)));
 			const lines = script.split('\n');
@@ -2881,7 +2966,7 @@ const RELEASE_CHECKS = {
 				if (rest.join('\n') !== REMOVAL_CHECK.join('\n') || line.trim() !== REMOVAL_CHECK[0]) return [];
 				return [starts[i] + line.length - line.trimStart().length];
 			});
-			assert.ok(held.some(at => runsAlways(top, at)), `the removal's check that the keys are gone is not as REMOVAL_CHECK holds it, at the top of the step's script: ${REMOVAL_CHECK.join(' / ')}`);
+			assert.ok(held.some(at => runsAlways(top, at, true)), `the removal's check that the keys are gone is not as REMOVAL_CHECK holds it, at the top of the step's script: ${REMOVAL_CHECK.join(' / ')}`);
 		}
 	},
 
@@ -3322,11 +3407,13 @@ const PLANTS = [
 	{ what: 'release-notes.mjs sets NODE_OPTIONS after a /* comment */ on the same line', scripts: { 'app/release-notes.mjs': text => `/* why */ process.env.NODE_OPTIONS = "--require ./x.cjs";\n${text}` }, expect: /^a job that holds the keys uses only.*app\/release-notes\.mjs:1: .*sets or writes NODE_OPTIONS/s },
 	// 5: a cd the reader did not count, and $0 forms inside single quotes, which the shell keeps as typed.
 	...[
-		['a quoted "cd"', '"cd" "$WORK"'], ['\\cd', '\\cd "$WORK"'], ['builtin cd', 'builtin cd "$WORK"'], ['a cd named by a variable', 'GO=cd\n    "$GO" "$WORK"'],
+		['a quoted "cd"', '"cd" "$WORK"'], ['\\cd', '\\cd "$WORK"'], ['builtin cd', 'builtin cd "$WORK"'],
+		// Given its name at the top of the script, where a name resolves (#1186).
+		['a cd named by a variable', '"$GO" "$WORK"', 'GO=cd'],
 		['a sourced script that runs cd', 'source "${0:A:h}/moves.sh"'],
-	].map(([how, line]) => ({
+	].map(([how, line, top]) => ({
 		what: `remote-helper.sh runs ${how}, then a module from \${0:A:h}`,
-		scripts: { 'app/remote-helper.sh': replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, work => `${work}\n    ${line}\n    node "\${0:A:h}/f2.mjs"`), 'app/moves.sh': () => 'cd "$WORK"\n', 'app/f2.mjs': () => '' },
+		scripts: { 'app/remote-helper.sh': text => replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, work => `${work}\n    ${line}\n    node "\${0:A:h}/f2.mjs"`)(top ? text.replace(/^set -euo pipefail$/m, set => `${set}\n${top}`) : text), 'app/moves.sh': () => 'cd "$WORK"\n', 'app/f2.mjs': () => '' },
 		expect: /^every script.*app\/remote-helper\.sh:\d+: node "\$\{0:A:h\}\/f2\.mjs": the script's own folder from \$0 after a cd/s,
 	})),
 	...[
@@ -3438,6 +3525,27 @@ const PLANTS = [
 		['its exit 1 behind true ||', /^( {12})exit 1(?=\n {10}fi\n\n {6}- name: Start the packaged app)/m, (_, indent) => `${indent}true || exit 1`, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
 		['its check inside an if that never runs', /^( {10})(if \[ -e [\s\S]*?\n {10}fi)$/m, (_, indent, rest) => `${indent}if [ 1 = 2 ]; then\n${indent}${rest}\n${indent}fi`, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
 	].map(([how, at, by, expect]) => ({ what: `the removal step with ${how}`, workflow: replace(at, by), expect: new RegExp(`^the keys are gone.*${expect.source}`, 's') })),
+
+	// #1186, 3: a command named by a variable a plain assignment gives one value, and that something else sets: refused,
+	// since the name is set some other way than by that one assignment, alone, before anything reads it.
+	...[
+		'time read -r RUN3 <<<./fetch-tools.sh', 'time printf -v RUN3 %s ./fetch-tools.sh', 'command -p read -r RUN3 <<<./fetch-tools.sh',
+		'command -- read -r RUN3 <<<./fetch-tools.sh', 'read -raRUN3 <<<./fetch-tools.sh', 'time read -r "RU"N3 <<<./fetch-tools.sh',
+		'time read -r RU\\N3 <<<./fetch-tools.sh', "time read -r $'RUN3' <<<./fetch-tools.sh", '. ./set3.sh', 'vared -c RUN3', 'zparseopts -A RUN3', 'wait -p RUN3',
+		'unset RUN3',
+	].map(line => ({
+		what: `release.sh runs $RUN3, given ./ok3.sh by a plain assignment, after ${line}`,
+		scripts: { 'app/release.sh': afterNotes(`RUN3=./ok3.sh\n${line}\n$RUN3`), 'app/ok3.sh': () => 'true\n', 'app/set3.sh': () => 'RUN3=./fetch-tools.sh\n', 'app/fetch-tools.sh': () => 'npm install\n' },
+		expect: /^every script.*app\/release\.sh:\d+: \$RUN3: a command whose name this check cannot resolve/s,
+	})),
+	...[
+		['given its value on one branch only', 'if [ -n "$CI" ]; then\n  RUN3=./ok3.sh\nfi'], ['given it behind &&', '[ -n "$CI" ] && RUN3=./ok3.sh'],
+		['given it in a function', 'set3() { RUN3=./ok3.sh; }\nset3'], ['given it after a read of it', 'echo "$RUN3"\nRUN3=./ok3.sh'],
+	].map(([how, lines]) => ({
+		what: `release.sh runs $RUN3, ${how}`,
+		scripts: { 'app/release.sh': afterNotes(`${lines}\n$RUN3`), 'app/ok3.sh': () => 'true\n' },
+		expect: /^every script.*app\/release\.sh:\d+: \$RUN3: a command whose name this check cannot resolve/s,
+	})),
 
 	// #1186, 1: a line starting # inside a quoted string, or in a here-document's text, is no comment to the shell.
 	{ what: 'a step of the signing job runs npm install on a line starting # inside a quoted string', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |\n          echo "a\n          #"; npm install; echo "\n          "\n\n${line}`), expect: /^no install script runs in a job that holds the keys: .*the job release: npm install/s },
