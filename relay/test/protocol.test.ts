@@ -6,16 +6,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { base64url, random } from "../src/bytes.ts";
 import { verifySignature } from "../src/crypto.ts";
 import type { Pairing } from "../src/pairing.ts";
-import { readMessage, proofText } from "../src/protocol.ts";
+import { ADDRESS_HEADER, PAIRING_HEADER, proofText, readMessage, ROUTE_HEADER } from "../src/protocol.ts";
 import {
 	addPhone,
 	Client,
 	connect,
+	MAC_BUILD,
 	macHello,
 	newAddress,
 	newAttestKeyId,
 	newKey,
 	openWindow,
+	PHONE_BUILD,
 	pairingObject,
 	phoneHello,
 	register,
@@ -458,6 +460,72 @@ describe("proving within ten seconds", () => {
 			yielding.close();
 		} finally {
 			gate.heard = true;
+			subtle.verify = real;
+		}
+	});
+
+	// Should a later runtime make the check give a turn, a socket could go while its proof is checked, and `prove` checks
+	// that it is still open after the wait, as the join does (#1259's security read). Here the check closes the socket being
+	// proved as it answers, so that its close is not yet delivered and only the socket's own state says it went.
+	it("takes no proof whose socket closed while its signature was checked (#1254)", async () => {
+		const closing = { kind: "", sockets: (): WebSocket[] => [] };
+		const closeWhileChecking = (pairing: string, kind: string) =>
+			runInDurableObject(pairingObject(pairing), (_: Pairing, state) => {
+				closing.sockets = () => state.getWebSockets();
+				closing.kind = kind;
+			});
+		const subtle = crypto.subtle as unknown as { verify: (...args: unknown[]) => Promise<boolean> };
+		const real = subtle.verify;
+		subtle.verify = async (...args: unknown[]) => {
+			const answer = await real.apply(crypto.subtle, args);
+			for (const ws of closing.sockets()) {
+				if ((ws.deserializeAttachment() as { kind?: string } | null)?.kind === closing.kind) ws.close(1000, "gone");
+			}
+			return answer;
+		};
+		try {
+			// A Mac: the connected one gone quiet past 90 seconds, which a Mac that proves itself replaces, is kept, and the
+			// connected phone is not told a Mac came online.
+			const mac = await register();
+			const phone = await addPhone(mac);
+			const online = await phoneHello(mac.pairing, phone);
+			expect(await mac.client.json()).toEqual({ online: { device: phone.device } });
+			vi.setSystemTime(Date.now() + 91 * 1000);
+			await closeWhileChecking(mac.pairing, "mac?");
+			const second = await connect(mac.pairing);
+			second.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: MAC_BUILD } });
+			const macChallenge = (await second.json()).challenge;
+			second.send({ proof: { signature: await mac.key.sign(proofText("mac", mac.pairing, "", macChallenge)) } });
+			expect(await second.next()).toMatchObject({ reason: "gone" });
+			expect(await online.client.settle()).toEqual([]);
+			expect(await mac.client.settle()).toEqual([]);
+
+			// A phone: its connected socket is not replaced, and the Mac is not told it came online again.
+			await closeWhileChecking(mac.pairing, "device?");
+			const again = await connect(mac.pairing);
+			again.send({ hello: { v: 1, role: "device", pairing: mac.pairing, device: phone.device, build: PHONE_BUILD } });
+			const phoneChallenge = (await again.json()).challenge;
+			again.send({ proof: { signature: await phone.key.sign(proofText("device", mac.pairing, phone.device, phoneChallenge)) } });
+			expect(await again.next()).toMatchObject({ reason: "gone" });
+			expect(await mac.client.settle()).toEqual([]);
+			expect(await online.client.settle()).toEqual([]);
+
+			// A registration: no pairing is made for a Mac that is no longer there. Its object is reached as the Worker reaches
+			// it, so that the test knows the pairing's id.
+			const pairing = base64url(random(16));
+			await closeWhileChecking(pairing, "register?");
+			const response = await pairingObject(pairing).fetch("https://pairing.invalid/v1", {
+				headers: { Upgrade: "websocket", [ROUTE_HEADER]: "register", [PAIRING_HEADER]: pairing, [ADDRESS_HEADER]: newAddress() },
+			});
+			const registering = new Client(response.webSocket!);
+			const key = await newKey();
+			registering.send({ register: { v: 1, build: MAC_BUILD, relayKey: key.publicKey } });
+			const registerChallenge = (await registering.json()).challenge;
+			registering.send({ proof: { signature: await key.sign(proofText("register", "", "", registerChallenge)) } });
+			expect(await registering.next()).toMatchObject({ reason: "gone" });
+			const kept = await runInDurableObject(pairingObject(pairing), async (_: Pairing, state) => (await state.storage.get("meta")) ?? null);
+			expect(kept).toBeNull();
+		} finally {
 			subtle.verify = real;
 		}
 	});

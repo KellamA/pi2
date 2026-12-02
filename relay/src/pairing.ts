@@ -471,11 +471,19 @@ export class Pairing extends DurableObject<Env> {
 		send(ws, { challenge });
 	}
 
+	/**
+	 * A proof. After each wait on the signature's check, the socket must still be open, as the join checks after its own
+	 * (#1254): one that went meanwhile is made ready for nothing, registers nothing, and takes no other socket's place.
+	 * Under the workerd these tests run, Web Crypto answers without giving the runtime a turn, so nothing can come in during
+	 * the check (`protocol.test.ts`); Cloudflare's runtime can change under a deployed relay with no test run, and the
+	 * check costs nothing.
+	 */
 	private async prove(ws: WebSocket, attachment: Attachment, signature: string, now: number): Promise<void> {
 		const challenge = attachment.challenge!;
 		if (attachment.kind === "register?") {
 			const key = attachment.relayKey!;
 			if (!(await verifySignature(key, signature, proofText("register", "", "", challenge)))) return this.refuse(ws, "signature");
+			if (!stillOpen(ws)) return;
 			if (this.meta !== null) return this.refuse(ws, "unavailable");
 			this.mailbox.create();
 			this.meta = {
@@ -497,6 +505,7 @@ export class Pairing extends DurableObject<Env> {
 		if (meta === null) return this.refuse(ws, "unknown-pairing");
 		if (attachment.kind === "mac?") {
 			if (!(await verifySignature(meta.relayKey, signature, proofText("mac", meta.pairing, "", challenge)))) return this.refuse(ws, "signature");
+			if (!stillOpen(ws)) return;
 			// The pairing may have been deleted while the signature was checked (#1085), as the device's and the join's paths
 			// check too: nothing is marked ready on a pairing that is gone.
 			if (this.meta !== meta) return this.refuse(ws, "unknown-pairing");
@@ -528,6 +537,7 @@ export class Pairing extends DurableObject<Env> {
 		const device = this.devices[id];
 		if (device?.listed !== true) return this.refuse(ws, "not-listed");
 		if (!(await verifySignature(device.key, signature, proofText("device", meta.pairing, id, challenge)))) return this.refuse(ws, "signature");
+		if (!stillOpen(ws)) return;
 		if (this.devices[id]?.listed !== true) return this.refuse(ws, "not-listed");
 		const old = this.deviceSocket(id);
 		if (old !== null) this.refuse(old, "replaced");
@@ -570,7 +580,7 @@ export class Pairing extends DurableObject<Env> {
 		// phone that is not there. Every way it goes marks it (`close`, `gone`), and a close not yet delivered leaves it no
 		// longer open (#1254).
 		const still = this.meta?.window;
-		if (ws.deserializeAttachment() === null || ws.readyState !== WebSocket.OPEN) return this.untie(meta.pairing, device, [join.keyId]);
+		if (!stillOpen(ws)) return this.untie(meta.pairing, device, [join.keyId]);
 		if (this.meta !== meta || still?.id !== window.id || !this.windowOpen(Date.now()) || still.joins >= WINDOW_JOINS) {
 			this.refuse(ws, still?.id === window.id && still.joins >= WINDOW_JOINS ? "full" : "window-closed");
 			return this.untie(meta.pairing, device, [join.keyId]);
@@ -1182,6 +1192,14 @@ export class Pairing extends DurableObject<Env> {
 		const current = await this.ctx.storage.getAlarm();
 		if (current === null || current > next || current < Date.now()) await this.ctx.storage.setAlarm(next);
 	}
+}
+
+/**
+ * Whether a socket is still there after a wait on something for it: every way it goes marks it (`close`, `gone`), and a
+ * close not yet delivered leaves it no longer open (#1188, #1254).
+ */
+function stillOpen(ws: WebSocket): boolean {
+	return ws.deserializeAttachment() !== null && ws.readyState === WebSocket.OPEN;
 }
 
 function isReady(attachment: Attachment): boolean {
