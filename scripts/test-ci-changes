@@ -167,6 +167,13 @@ decide "a phone file and the relay" $PR "true false false true" "" "put iphone/S
 decide "one engine test" $PR "false true false false" "" "put engine/test/wipe.ts"
 # ...but the browser test (#1113) starts the probe, which App (build) builds and runs, so it needs that job as well.
 decide "the engine's browser test" $PR "false true true false" "" "put engine/test/browser.ts"
+# ...and so does what it imports from engine/test/ (#1217): the file below, checked against this checkout's imports at
+# the end. In any letter case, which the runner's disk ignores; a folder in another case is on no list, and runs all.
+decide "the browser test's stand-ins" $PR "false true true false" "" "put engine/test/patience.ts"
+decide "the browser test in another case" $PR "false true true false" "" "put engine/test/Browser.ts"
+decide "the browser test's stand-ins in another case" $PR "false true true false" "" "put engine/test/PATIENCE.TS"
+decide "the browser test in a folder in another case" $PR "false true true true" "" "put engine/Test/browser.ts"
+decide "an engine test and the browser test's stand-ins" $PR "false true true false" "" "put engine/test/wipe.ts; put engine/test/patience.ts"
 decide "two engine tests" $PR "false true false false" "" "put engine/test/wipe.ts; put engine/test/load-script.ts"
 decide "an engine test and the app" $PR "false true true false" "" "put engine/test/wipe.ts; put app/Sources/PaneKit/Pane.swift"
 decide "an engine test and a RemoteKit file" $PR "true true true true" "" "put engine/test/wipe.ts; put app/Sources/RemoteKit/Frames.swift"
@@ -353,6 +360,27 @@ while IFS= read -r value; do
 	[[ $seen != " " ]] || fail "found no product of $package that $project links"
 done < <(grep -oE 'relativePath = "?[^";]*"?;' "$project")
 ((packages > 0)) || fail "found no local package in $project"
+
+# What the browser test reaches in engine/test/, in this checkout (#1217): every file it imports there, and every one
+# those import, must run the App job, which runs the test. Imports from engine/src/ or engine/scripts/ run every job.
+todo=(engine/test/browser.ts)
+seen=" "
+reached=0
+while ((${#todo[@]})); do
+	file=${todo[0]}
+	todo=("${todo[@]:1}")
+	[[ $seen == *" $file "* ]] && continue
+	seen+="$file "
+	[[ -f $file ]] || { fail "the browser test imports $file, which is not there"; continue; }
+	if [[ $file != engine/test/browser.ts ]]; then
+		decide "$file, which the browser test imports" $PR "false true true false" "" "put $file"
+		reached=$((reached + 1))
+	fi
+	while IFS= read -r name; do
+		todo+=("engine/test/${name#./}")
+	done < <(grep -oE "(from|import)[[:space:]]*\(?[[:space:]]*[\"'][.]/[^\"']+[\"']" "$file" | grep -oE "[.]/[^\"']+")
+done
+((reached > 0)) || fail "found no file of engine/test/ the browser test imports (patience.ts)"
 
 if ((failures)); then
 	echo "test-ci-changes: $failures failed" >&2

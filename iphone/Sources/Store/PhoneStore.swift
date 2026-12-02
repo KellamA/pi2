@@ -2,15 +2,17 @@ import CryptoKit
 import Foundation
 import Observation
 import os
+import UIKit
 
 /// The phone's store (docs/iphone.md 3.6, 12.1: P23's): what the phone keeps of its Mac between launches, and nothing
 /// else. One folder in the app's container (`StoreFolder`), protected, out of backups, holding:
 ///
 /// | File | What | Sealed | Kept |
 /// |---|---|---|---|
-/// | `manifest.json` | the version, when the Mac was last heard from, when the Outbox last changed, the highest state number shown | no: dates and a number | while paired |
+/// | `manifest.json` | the version, dates for expiry, the highest state number shown | no: dates and a number | while paired |
 /// | `cache.sealed` | the last state the Mac sent, and its newest conversations (`StateCache`) | with the cache key | until 7 days without the Mac |
 /// | `outbox.sealed` | what the person wrote that the Mac has not taken (`OutboxItem`) | with the cache key | until taken, removed, or 7 days untouched |
+/// | `notices.sealed` | what the notification extension kept for the current pairing (`PushInbox.Entry`) | with the cache key | newest 200, up to 7 days old |
 ///
 /// **The cache key behind the session.** The sealed parts open only with the cache key (`StoreSeal`), which `Keys/`
 /// reads under the authentication context Face ID evaluated for the session: `open(key:)` when the session opens,
@@ -19,6 +21,19 @@ import os
 /// **Wiped**: by `wipe(_:)`, in one call that leaves no file of the store behind, on unpairing, on a revocation signed
 /// by the Mac, and on the person's request; and by `sweep()`, at every launch and return to the foreground, once seven
 /// days pass without the Mac. Deleting the app deletes its container, and the store with it.
+///
+/// **Unread while the phone is locked** (#1240). Every file of the store is `NSFileProtectionComplete`, so a launch iOS
+/// makes in the background while the phone is locked, or before its first unlock (a background push, an app refresh
+/// task, prewarming), finds the manifest there and cannot read it. Such a store is not wiped as one this build cannot
+/// read: it stays `isRead == false`, with no plan made, and nothing is wiped or written while it is (`sweep()` answers
+/// nothing, `open(key:)` does not open). The first call that finds the phone unlocked reads it: `sweep()`, which the
+/// app calls at every return to the foreground and when protected data becomes available
+/// (`sweepWhenUnlocked(center:_:)`), or `open(key:)`. The seven days are then counted from the manifest's dates as at
+/// any launch. Keys/ guards the same case at the first launch (`PhoneKeys.removeLeftoversAtFirstLaunch`).
+///
+/// What is there and cannot be read while the phone is *unlocked* is a store this build cannot read, and is wiped as
+/// before: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is not
+/// taken for a broken store.
 @MainActor
 @Observable
 final class PhoneStore {
@@ -30,6 +45,7 @@ final class PhoneStore {
 
     static let cacheFile = "cache.sealed"
     static let outboxFile = "outbox.sealed"
+    static let noticesFile = "notices.sealed"
 
     /// Why the store was wiped.
     enum Wipe: String, Sendable {
@@ -48,16 +64,25 @@ final class PhoneStore {
 
     let folder: StoreFolder
     @ObservationIgnored private let now: @MainActor () -> Date
+    /// Whether the store's files can be read now: `UIApplication.isProtectedDataAvailable`, or a test's.
+    @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "store")
+    @ObservationIgnored private var unlockObserver: (any NSObjectProtocol)?
 
-    /// What is unsealed: read at once, at every launch.
+    /// What is unsealed: read at once, at every launch, or once the phone is unlocked (`isRead`). A new store's while
+    /// unread, which nothing writes.
     private(set) var manifest: StoreManifest
+    /// Whether the manifest has been read (or the store made new or wiped): false after a launch while the phone was
+    /// locked, until a call finds it unlocked. While false nothing is wiped, opened or written.
+    private(set) var isRead = false
     /// Whether the store is open: the session's cache key was given, and the sealed parts read.
     private(set) var isOpen = false
     /// The last state the Mac sent. Empty while closed.
     @ObservationIgnored private(set) var cache = StateCache()
     /// What the person wrote that the Mac has not taken, oldest first. Empty while closed.
     private(set) var outbox: [OutboxItem] = []
+    /// Notices from the extension, oldest first. Empty while closed. Not a source of notification action authority.
+    private(set) var notices: [PushInbox.Entry] = []
     /// Why the store was last wiped, while this launch lasts, for a screen that says so.
     private(set) var lastWipe: Wipe?
 
@@ -65,13 +90,38 @@ final class PhoneStore {
     @ObservationIgnored private var pendingCache: Task<Void, Never>?
     @ObservationIgnored private var cacheDirty = false
 
-    /// Reads the manifest and brings the folder to this build's version, or wipes what it cannot read. Needs no key.
-    init(folder: StoreFolder = .standard, now: @escaping @MainActor () -> Date = { Date() }) {
+    /// Reads the manifest and brings the folder to this build's version, or wipes what is not a store this build reads;
+    /// while the phone is locked, leaves it unread (`isRead`). Needs no key.
+    init(
+        folder: StoreFolder = .standard,
+        now: @escaping @MainActor () -> Date = { Date() },
+        protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
+    ) {
         self.folder = folder
         self.now = now
-        let found = StoreManifest.read(folder)
-        manifest = found ?? StoreManifest()
-        switch StoreMigrations.plan(found, folder: folder) {
+        self.protectedDataAvailable = protectedDataAvailable
+        manifest = StoreManifest()
+        read()
+    }
+
+    /// Reads the manifest, if it is not read yet, and makes the plan for what it found. Answers whether it is read.
+    @discardableResult
+    private func read() -> Bool {
+        guard !isRead else { return true }
+        var found = StoreManifest.find(folder)
+        if found == .cannotRead {
+            // Looked at after the read, so that a phone that locked during it counts as locked.
+            guard protectedDataAvailable() else {
+                log.notice("The store cannot be read while the phone is locked: it is read once it is unlocked.")
+                return false
+            }
+            // Unlocked now: once more, in case it was unlocked between the read and the look.
+            found = StoreManifest.find(folder)
+        }
+        let readManifest: StoreManifest? = if case .manifest(let manifest) = found { manifest } else { nil }
+        isRead = true
+        manifest = readManifest ?? StoreManifest()
+        switch StoreMigrations.plan(readManifest, folder: folder) {
         case .fresh, .upToDate:
             break
         case .migrate(let version):
@@ -84,6 +134,20 @@ final class PhoneStore {
             }
         case .discard(let why):
             wipe(.unreadable, because: why)
+        }
+        return true
+    }
+
+    /// Sweeps each time protected data becomes available (the phone is unlocked), handing what was wiped to `swept`: a
+    /// store a locked launch could not read is read then, and the seven days counted at once (#1240). The app calls it
+    /// once, at launch.
+    func sweepWhenUnlocked(center: NotificationCenter = .default, _ swept: @escaping @MainActor @Sendable (Set<StorePart>) -> Void) {
+        if let unlockObserver { center.removeObserver(unlockObserver) }
+        unlockObserver = center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                swept(self.sweep())
+            }
         }
     }
 
@@ -103,19 +167,27 @@ final class PhoneStore {
     }
 
     /// Wipes what has gone seven days without the Mac: the cache once the Mac has not been heard from for seven days,
-    /// and the Outbox once it has not changed for seven days. Needs no key, so the session's owner calls it at every
+    /// the notices once their newest is seven days old, and the Outbox once it has not changed for seven days.
+    /// Needs no key, so the session's owner calls it at every
     /// launch and every return to the foreground, before Face ID. Returns what it wiped.
+    ///
+    /// A store not read yet is read first; while it cannot be (the phone is locked), nothing is wiped: its dates are
+    /// not known, and a part without them would be taken for one seven days old.
     @discardableResult
     func sweep() -> Set<StorePart> {
+        guard read() else { return [] }
         let limit = now().addingTimeInterval(-Self.keptWithoutMac)
         let hasCache = folder.has(Self.cacheFile) || !cache.isEmpty
         let hasOutbox = folder.has(Self.outboxFile) || !outbox.isEmpty
+        let hasNotices = folder.has(Self.noticesFile) || !notices.isEmpty
         var wiped: Set<StorePart> = []
-        // A part with no date was never written by a session that heard the Mac: it has nothing to wait for.
+        // A part with no date has nothing to wait for.
         if hasCache, (manifest.lastHeard ?? .distantPast) < limit { wiped.insert(.cache) }
         if hasOutbox, (manifest.outboxChangedAt ?? .distantPast) < limit { wiped.insert(.outbox) }
+        if hasNotices, (manifest.newestNoticeAt ?? .distantPast) < limit { wiped.insert(.notices) }
         guard !wiped.isEmpty else { return [] }
-        if (!hasCache || wiped.contains(.cache)) && (!hasOutbox || wiped.contains(.outbox)) {
+        if (!hasCache || wiped.contains(.cache)) && (!hasOutbox || wiped.contains(.outbox))
+            && (!hasNotices || wiped.contains(.notices)) {
             // Nothing would be left: the whole store goes, its folder too.
             wipe(.expired)
             return wiped
@@ -135,6 +207,12 @@ final class PhoneStore {
             try? manifest.write(folder)
             log.notice("The Outbox was wiped: seven days untouched.")
         }
+        if wiped.contains(.notices) {
+            notices = []
+            try? folder.remove(Self.noticesFile)
+            manifest.newestNoticeAt = nil
+            try? manifest.write(folder)
+        }
         return wiped
     }
 
@@ -146,11 +224,17 @@ final class PhoneStore {
         var unreadable: Set<StorePart> = []
     }
 
-    /// Opens the store with the session's cache key: reads the cache and the Outbox. A part sealed with another key
-    /// (the cache key is made anew when Face ID is enrolled again) cannot be read and is wiped, and said so.
+    /// Opens the store with the session's cache key and folds in what the extension kept for the current pairing.
+    /// A part sealed with another key (made anew when Face ID is enrolled again) cannot be read and is wiped. A store
+    /// that still cannot be read (the phone locked again as Face ID opened the session) is not opened: nothing is then
+    /// written over what was not read, and the Outbox says to open pi² with Face ID.
     @discardableResult
-    func open(key: SymmetricKey) -> Opened {
+    func open(key: SymmetricKey, noticePairing: String? = nil, pushInbox: PushInbox? = nil) -> Opened {
         sweep()
+        guard isRead else {
+            log.notice("The store was not opened: the phone is locked.")
+            return Opened()
+        }
         self.key = key
         isOpen = true
         var opened = Opened()
@@ -175,6 +259,14 @@ final class PhoneStore {
                 manifest.outboxChangedAt = nil
             }
         }
+        notices = []
+        if let noticePairing {
+            do {
+                try openNotices(pairing: noticePairing, inbox: pushInbox, key: key, opened: &opened)
+            } catch {
+                log.error("The store could not merge the notification inbox.")
+            }
+        }
         if !opened.unreadable.isEmpty {
             lastWipe = .unreadable
             try? manifest.write(folder)
@@ -190,6 +282,68 @@ final class PhoneStore {
         isOpen = false
         cache = StateCache()
         outbox = []
+        notices = []
+    }
+
+    // MARK: - Notices
+
+    private func openNotices(pairing: String, inbox: PushInbox?, key: SymmetricKey, opened: inout Opened) throws {
+        let date = now()
+        if folder.has(Self.noticesFile) {
+            // If protected data is unavailable, leave both copies alone and try at the next open.
+            guard let data = folder.read(Self.noticesFile) else { return }
+            let saved: [PushInbox.Entry]?
+            do {
+                let bytes = try StoreSeal.open(data, part: StorePart.notices.rawValue, version: manifest.version, key: key)
+                saved = try Self.decoder.decode([PushInbox.Entry].self, from: bytes)
+            } catch {
+                opened.unreadable.insert(.notices)
+                saved = nil
+            }
+            if let saved {
+                notices = Self.mergeNotices(saved, pairing: pairing, at: date)
+                if notices != saved { try writeNotices(notices, key: key, at: date) }
+            } else {
+                try folder.remove(Self.noticesFile)
+                manifest.newestNoticeAt = nil
+            }
+        }
+        try inbox?.take(pairing: pairing) { incoming in
+            let merged = Self.mergeNotices(notices + incoming, pairing: pairing, at: date)
+            if merged != notices { try writeNotices(merged, key: key, at: date) }
+            notices = merged
+        }
+    }
+
+    private static func noticeDate(_ notice: PushInbox.Entry) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(notice.at) / 1_000)
+    }
+
+    private static func mergeNotices(_ entries: [PushInbox.Entry], pairing: String, at date: Date) -> [PushInbox.Entry] {
+        let limit = date.addingTimeInterval(-keptWithoutMac)
+        var byItem: [String: PushInbox.Entry] = [:]
+        for entry in entries where entry.pairing == pairing && noticeDate(entry) >= limit {
+            // A retry may include items already written. Keep the newest copy, preferring the one already stored on ties.
+            if let previous = byItem[entry.item], previous.at >= entry.at { continue }
+            byItem[entry.item] = entry
+        }
+        return Array(byItem.values.sorted { ($0.at, $0.item) < ($1.at, $1.item) }.suffix(PushInbox.limit))
+    }
+
+    private func writeNotices(_ entries: [PushInbox.Entry], key: SymmetricKey, at date: Date) throws {
+        if let newest = entries.last {
+            let data = try StoreSeal.seal(Self.encoder.encode(entries), part: StorePart.notices.rawValue, version: manifest.version, key: key)
+            // Write the expiry date first. If interrupted, the store still has its old file and the inbox can retry.
+            var next = manifest
+            next.newestNoticeAt = min(Self.noticeDate(newest), date)
+            try next.write(folder)
+            manifest = next
+            try folder.write(data, as: Self.noticesFile)
+        } else {
+            try folder.remove(Self.noticesFile)
+            manifest.newestNoticeAt = nil
+            try manifest.write(folder)
+        }
     }
 
     // MARK: - The cache
@@ -287,7 +441,10 @@ final class PhoneStore {
         cacheDirty = false
         cache = StateCache()
         outbox = []
+        notices = []
         manifest = StoreManifest()
+        // Nothing is left to read: the store starts new.
+        isRead = true
         lastWipe = reason
         do {
             try folder.remove()
@@ -321,4 +478,5 @@ final class PhoneStore {
 enum StorePart: String, CaseIterable, Sendable {
     case cache
     case outbox
+    case notices
 }

@@ -78,7 +78,10 @@
 //   is followed by a word holding `$`, `*`, `?` or `[`, even inside a string (`echo "local copy: $dir"`), or the word
 //   `alias` anywhere outside a comment, makes `"$NODE"` or `"$SPARKLE_BIN"` fail as "a command whose name this check
 //   cannot resolve". Write the text without that word (`echo "copy: $dir"`), or put it in a comment, and never
-//   `alias`; a declarer of a plain name (`local x=$1`) is fine.
+//   `alias`; a declarer of a plain name (`local x=$1`) is fine. A declarer with `)`, `;`, `&` or `|` right after it
+//   is passed over (build.sh's `echo local).$(date …)`) only in a script zsh runs, which stops there; bash goes on to
+//   the next word and sets it (`declare ")" "${p}DE=./x"`), so a bash script, if one is ever put on
+//   NAMED_BY_VARIABLES, is read without that skip, and a line like build.sh's leaves its names unresolved (#1217).
 // - Code kept in a variable's value and run by an expansion, `eval` without the word: bash runs the `$(cmd)` of
 //   `x='a[$(cmd)]'` where `(( x ))`, `$(( x ))` or `[[ $x -eq 0 ]]` reads it as a number; zsh's `${(e)x}`; bash 5's
 //   `${x@P}`. Not looked for (the delta read of #1196).
@@ -1023,7 +1026,8 @@ const NODE_VALUES = new Set([
  * (`REPLY`, after a `read` that names none; `OPTARG`, `PWD`, `MATCH`, `reply`, `_`…) could hold another value than the
  * plain assignment this check reads gave it, so any other name fails until it is added here, where a reviewer reads it;
  * and one no longer used fails too. Such a word is also written inside double quotes, where bash does not split it at
- * IFS. */
+ * IFS. Both scripts are zsh's: a bash script put here is read without the skip `follow` makes for a declarer with `)`
+ * after it, which only zsh stops at (#1217). */
 const NAMED_BY_VARIABLES = { 'app/build.sh': ['NODE'], 'app/release.sh': ['SPARKLE_BIN'] };
 
 /** What `follow` found named by a variable that NAMED_BY_VARIABLES does not hold. */
@@ -1183,8 +1187,14 @@ function follow(sources, readScript) {
 		// a word with `=` whose name part is not a plain name, or a word without one that holds an expansion or a pattern
 		// (`typeset "$@"` in a function whose caller gives it `-m`; `typeset -T NO"$x" nd`, which ties a name it puts
 		// together to an array: the fourth read); or `alias` anywhere, since zsh expands an alias in a script. A declarer
-		// word with `)`, `;`, `&` or `|` right after it has no words and sets nothing (build.sh's `echo local).$(date …)`).
-		const anyName = joined.split('\n').some(line => [...line.matchAll(/(?<![\w./-])(?:typeset|declare|local|export|readonly|integer|float|private)(?![\w-])(?!\s*[;&|)])(.*)$/g)].some(([, rest]) =>
+		// word with `)`, `;`, `&` or `|` right after it has no words and sets nothing (build.sh's `echo local).$(date …)`),
+		// but only in a script zsh runs, which stops the script at a declarer given such a word ("not valid in this
+		// context"). bash reports the bad name and goes on to the next word, so there `declare ")" "${p}DE=./x"` sets NODE
+		// (the last read of #1196): a script bash or sh runs, a step's code and code given to a shell with -c, whose `$0`
+		// names no script, are read without the skip (#1217).
+		const skip = self?.zsh === true ? '(?!\\s*[;&|)])' : '';
+		const declarer = new RegExp(`(?<![\\w./-])(?:typeset|declare|local|export|readonly|integer|float|private)(?![\\w-])${skip}(.*)$`, 'g');
+		const anyName = joined.split('\n').some(line => [...line.matchAll(declarer)].some(([, rest]) =>
 			rest.split(/[\s;&|()]+/).some(word => /^[-+][a-zA-Z]*m/.test(word) || (word.includes('=') ? !/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(word.split('=')[0].replace(/\+$/, '')) : /[$*?[]/.test(word))),
 		)) || /(?<![\w./-])alias(?![\w-])/.test(joined);
 		const plainly = name => {
@@ -2785,6 +2795,32 @@ test('a way of running a script this check cannot follow fails, naming the line 
 		assert.equal(found.length, 1, `${code}: ${found.join('; ')}`);
 		assert.match(found[0], /^app\/x\.sh:2: /, code);
 		assert.match(found[0], why, code);
+	}
+});
+
+test('a declarer with ), ;, & or | right after it is passed over only in a script zsh runs (#1217)', () => {
+	// zsh stops a script at `declare ")" …`; bash reports the bad name and sets the next word's, which may be any name
+	// put together (the last read of #1196). So a script bash runs, sources or is given resolves no name after one.
+	const files = { 'app/extra.sh': '#!/bin/bash\ntrue\n' };
+	const run = (how, line) => {
+		files['app/run.sh'] = `${how === './run.sh' ? '#!/bin/zsh' : '#!/bin/bash'}\nX=./extra.sh\n${line}\n"$X"\n`;
+		return follow([{ file: 'x', code: how, cwd: 'app', line: 1 }], path => files[path] ?? null);
+	};
+	for (const line of ['B="x.$(echo local).$(date)"', 'p=NO; declare ")" "${p}DE=./other.sh"', 'declare "|" "${p}=a"', 'local ";" "$1"', 'typeset \\) "$1"']) {
+		for (const how of ['./run.sh', 'zsh run.sh']) {
+			const followed = run(how, line);
+			assert.deepEqual(followed.faults, [], `${how}: ${line}`);
+			assert.ok(followed.scripts.has('app/extra.sh'), `${how}: ${line}: "$X" was not followed to app/extra.sh`);
+		}
+		for (const how of ['bash run.sh', 'sh run.sh']) {
+			const faults = run(how, line).faults;
+			assert.equal(faults.length, 1, `${how}: ${line}: ${faults.join('; ')}`);
+			assert.match(faults[0], /^app\/run\.sh:4: .*cannot resolve/, `${how}: ${line}`);
+		}
+		// Step code is bash's.
+		const step = follow([{ file: 'x', code: `X=./extra.sh\n${line}\n"$X"`, cwd: 'app', line: 1 }], path => files[path] ?? null).faults;
+		assert.equal(step.length, 1, `a step: ${line}: ${step.join('; ')}`);
+		assert.match(step[0], /^x:3: .*cannot resolve/, `a step: ${line}`);
 	}
 });
 
