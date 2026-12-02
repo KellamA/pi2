@@ -41,6 +41,11 @@ import UIKit
 ///
 /// No manifest at all, while the phone is locked, is left unread the same way (#1246): a locked phone might not list the
 /// folder's names either, and a store taken for a new one would then have its parts wiped as dateless at the unlock.
+/// Nor is no manifest in a folder whose names do not list, locked or not (#1254): it waits as a manifest that cannot be
+/// read does, below, since a phone that has just locked may still say it is unlocked.
+///
+/// A store the read wipes as one this build cannot read is reported by the next `sweep()` as every part wiped, so the
+/// widgets' file of the same pairing goes with it (`PhoneSurfaces.swept`, #1254).
 ///
 /// What is there and cannot be read while the phone is *unlocked* is a store this build cannot read, and is wiped, but
 /// not at once: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is
@@ -83,6 +88,10 @@ final class PhoneStore {
     /// When a read first found the manifest there and unreadable with the phone unlocked: the wipe waits until
     /// `unreadableWait` after it.
     @ObservationIgnored private var unreadableSince: Date?
+    /// Every part, for the next `sweep()` to report, after the read wiped the store as one this build cannot read: what
+    /// it held is not known, so all of it counts as wiped, and the widgets' file goes with it (`PhoneSurfaces.swept`,
+    /// #1254).
+    @ObservationIgnored private var wipedUnread: Set<StorePart> = []
 
     /// How long a manifest that cannot be read with the phone unlocked is left before it is wiped as unreadable: past any
     /// lag between the phone locking and `isProtectedDataAvailable` saying so (#1246).
@@ -138,6 +147,15 @@ final class PhoneStore {
             // Unlocked now: once more, in case it was unlocked between the read and the look.
             found = StoreManifest.find(folder)
         }
+        // No manifest that reads: what else the folder holds decides between a new store and one to wipe, so it must
+        // list. One that does not is not taken for an empty one, which would leave its parts dateless, to be wiped as
+        // expired at the next sweep (#1254): it waits as a manifest that cannot be read does, the phone having just
+        // locked perhaps, and is then wiped as one.
+        var names: [String]? = []
+        if case .manifest = found {} else {
+            names = folder.listing()
+            if names == nil { found = .cannotRead }
+        }
         if found == .cannotRead {
             // Still unreadable with the phone unlocked: wiped as a store this build cannot read, but only by a call at
             // least `unreadableWait` after the first that found it so, past a lock the phone does not say yet.
@@ -152,7 +170,8 @@ final class PhoneStore {
         let readManifest: StoreManifest? = if case .manifest(let manifest) = found { manifest } else { nil }
         isRead = true
         manifest = readManifest ?? StoreManifest()
-        switch StoreMigrations.plan(readManifest, folder: folder) {
+        let plan = names.map { StoreMigrations.plan(readManifest, names: $0) } ?? .discard("The store's folder cannot be listed.")
+        switch plan {
         case .fresh, .upToDate:
             break
         case .migrate(let version):
@@ -161,12 +180,17 @@ final class PhoneStore {
                 manifest.version = StoreMigrations.current
                 try manifest.write(folder)
             } catch {
-                wipe(.unreadable, because: error.localizedDescription)
+                wipeUnread(because: error.localizedDescription)
             }
         case .discard(let why):
-            wipe(.unreadable, because: why)
+            wipeUnread(because: why)
         }
         return true
+    }
+
+    private func wipeUnread(because why: String) {
+        wipe(.unreadable, because: why)
+        wipedUnread = Set(StorePart.allCases)
     }
 
     /// Sweeps each time protected data becomes available (the phone is unlocked), handing what was wiped to `swept`: a
@@ -203,9 +227,20 @@ final class PhoneStore {
     /// launch and every return to the foreground, before Face ID. Returns what it wiped.
     ///
     /// A store not read yet is read first; while it cannot be (the phone is locked), nothing is wiped: its dates are
-    /// not known, and a part without them would be taken for one seven days old.
+    /// not known, and a part without them would be taken for one seven days old. A store the read wiped as one this
+    /// build cannot read is reported by the first sweep after, as every part wiped (#1254).
     @discardableResult
     func sweep() -> Set<StorePart> {
+        // The read, within, may wipe the store: asked first.
+        let due = sweepDue()
+        let wiped = due.union(wipedUnread)
+        wipedUnread = []
+        return wiped
+    }
+
+    /// What `sweep()` wipes as seven days old, without what the read wiped.
+    @discardableResult
+    private func sweepDue() -> Set<StorePart> {
         guard read() else { return [] }
         let limit = now().addingTimeInterval(-Self.keptWithoutMac)
         let hasCache = folder.has(Self.cacheFile) || !cache.isEmpty
@@ -261,7 +296,8 @@ final class PhoneStore {
     /// written over what was not read, and the Outbox says to open pi² with Face ID.
     @discardableResult
     func open(key: SymmetricKey, noticePairing: String? = nil, pushInbox: PushInbox? = nil) -> Opened {
-        sweep()
+        // What the read wipes here stays for the next `sweep()` to report.
+        sweepDue()
         guard isRead else {
             log.notice("The store was not opened: the phone is locked.")
             return Opened()
@@ -367,8 +403,13 @@ final class PhoneStore {
 
     private static func mergeNotices(_ entries: [PushInbox.Entry], pairing: String, at date: Date) -> [PushInbox.Entry] {
         let limit = date.addingTimeInterval(-keptWithoutMac)
+        let latest = Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
         var byItem: [String: PushInbox.Entry] = [:]
-        for entry in entries where entry.pairing == pairing && noticeDate(entry) >= limit {
+        for var entry in entries where entry.pairing == pairing {
+            // One dated ahead of the phone's clock is dated when it is taken (#1254), and keeps that date: its seven days
+            // are counted from it, where the date written beside the notices would otherwise move to each open's.
+            entry.at = min(entry.at, latest)
+            guard noticeDate(entry) >= limit else { continue }
             // A retry may include items already written. Keep the newest copy, preferring the one already stored on ties.
             if let previous = byItem[entry.item], previous.at >= entry.at { continue }
             byItem[entry.item] = entry

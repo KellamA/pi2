@@ -355,11 +355,11 @@ struct PushInboxMergeTests {
         defer { files.cleanUp() }
         let notice = files.notice(1)
         var seen: [String: Data]?
-        try files.inbox.keep(notice, pairing: files.pairing) {
+        try files.inbox.keep(notice, pairing: files.pairing, beforeRename: {
             let folder = files.inbox.folder
             let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
             seen = Dictionary(uniqueKeysWithValues: names.map { ($0, (try? Data(contentsOf: folder.appending(path: $0))) ?? Data()) })
-        }
+        })
         let before = try #require(seen, "keep writes the notice beside, then renames it")
         #expect(before["\(notice.id).json"] == nil, "no notice under its name before it is whole")
         #expect(before.count == 1 && before.keys.allSatisfy { PushInbox.name($0) == .writing })
@@ -406,6 +406,167 @@ struct PushInboxMergeTests {
         try files.inbox.forgetOthers(than: files.pairing)
         try files.inbox.keep(real, pairing: files.pairing)
         #expect(files.has(real))
+    }
+
+    /// The notice's file is made in the folder `keep` opened (#1254): a folder swapped for a link between the open and the
+    /// write is not written through, and the notice is whole in the folder opened.
+    @Test func keepWritesInTheFolderItOpenedThoughItIsSwappedForALink() throws {
+        let files = Files()
+        defer { files.cleanUp() }
+        let manager = FileManager.default
+        let elsewhere = files.root.appending(path: "Elsewhere", directoryHint: .isDirectory)
+        let opened = files.root.appending(path: "Opened", directoryHint: .isDirectory)
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let notice = files.notice(1)
+        var swapped = false
+        try files.inbox.keep(notice, pairing: files.pairing, beforeWrite: {
+            do {
+                try manager.moveItem(at: files.inbox.folder, to: opened)
+                try manager.createSymbolicLink(at: files.inbox.folder, withDestinationURL: elsewhere)
+                swapped = true
+            } catch {
+                Issue.record(error)
+            }
+        })
+        try #require(swapped)
+        #expect(try manager.contentsOfDirectory(atPath: elsewhere.path).isEmpty, "nothing is written through the link")
+        #expect(try manager.contentsOfDirectory(atPath: opened.path) == ["\(notice.id).json"])
+        let kept = try Data(contentsOf: opened.appending(path: "\(notice.id).json"))
+        #expect(try JSONDecoder().decode(PushInbox.Entry.self, from: kept) == PushInbox.Entry(notice, pairing: files.pairing))
+    }
+
+    /// A notice's file is of the class `completeUnlessOpen` (B), set with `fcntl` on the file made (#1254). On a phone
+    /// `keep` sets it; on the simulator it sets none, since the simulator's kernel, the Mac's, holds a file of class B
+    /// closed once it is closed. That is shown here, with the write `keep` makes: given the class, the file does not open
+    /// again on the simulator (`EPERM`); given none, it keeps the class it was made with, C there, and opens.
+    @Test func aKeptNoticeIsCompleteUnlessOpen() throws {
+        let files = Files()
+        defer { files.cleanUp() }
+        #expect(PushInbox.protectionClass == 2, "B, as XNU numbers the classes")
+        #if targetEnvironment(simulator)
+        #expect(PushInbox.keptClass == nil)
+        #else
+        #expect(PushInbox.keptClass == PushInbox.protectionClass)
+        #endif
+        let folder = files.root.appending(path: "Classes", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let directory = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        try #require(directory >= 0)
+        defer { close(directory) }
+
+        try PushInbox.write(Data("{}".utf8), as: "none", in: directory, protection: nil)
+        let plain = openat(directory, "none", O_RDONLY | O_CLOEXEC)
+        #expect(plain >= 0)
+        if plain >= 0 {
+            #expect(fcntl(plain, F_GETPROTECTIONCLASS) != PushInbox.protectionClass)
+            close(plain)
+        }
+
+        try PushInbox.write(Data("{}".utf8), as: "b", in: directory, protection: PushInbox.protectionClass)
+        #if targetEnvironment(simulator)
+        #expect(openat(directory, "b", O_RDONLY | O_CLOEXEC) == -1 && errno == EPERM, "of class B: closed once closed")
+        #endif
+    }
+
+    /// A folder in the inbox is removed however deep it goes (#1254): past `deepest` levels, what lies deeper is moved up
+    /// and removed from there, so it never stays to count toward the 200.
+    @Test func aFolderNestedDeeperThanRemoveGoesIsRemovedToo() throws {
+        let files = Files()
+        defer { files.cleanUp() }
+        let manager = FileManager.default
+        let folder = files.inbox.folder
+        let notice = files.notice(1)
+        try files.inbox.keep(notice, pairing: files.pairing)
+        for top in ["junk", "\(files.notice(2).id).json"] {
+            var deep = folder.appending(path: top, directoryHint: .isDirectory)
+            for _ in 0..<(PushInbox.deepest * 3 + 5) { deep = deep.appending(path: "d", directoryHint: .isDirectory) }
+            try manager.createDirectory(at: deep, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: deep.appending(path: "file"))
+            // One level that may not be listed or entered.
+            try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: deep.path)
+        }
+        #expect(try files.inbox.take(pairing: files.pairing).map(\.item) == [notice.id])
+        #expect(try manager.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+
+    /// A folder whose names cannot be listed is not an empty inbox (#1254): `keep` cannot count its 200, and keeps
+    /// nothing. The simulator gives no folder that opens and does not list, so a listing that fails stands in for one,
+    /// and `names(in:)` is shown to fail on what is not a folder.
+    @Test func aFolderThatDoesNotListKeepsNothing() throws {
+        let files = Files()
+        defer { files.cleanUp() }
+        let manager = FileManager.default
+        try manager.createDirectory(at: files.root, withIntermediateDirectories: true)
+        let plain = files.root.appending(path: "plain")
+        try Data("x".utf8).write(to: plain)
+        let descriptor = open(plain.path, O_RDONLY | O_CLOEXEC)
+        try #require(descriptor >= 0)
+        defer { close(descriptor) }
+        #expect(throws: POSIXError.self) { try PushInbox.names(in: descriptor) }
+
+        let notice = files.notice(1)
+        #expect(throws: POSIXError.self) {
+            try files.inbox.keep(notice, pairing: files.pairing, listing: { _ in throw POSIXError(.EPERM) })
+        }
+        #expect(try manager.contentsOfDirectory(atPath: files.inbox.folder.path).isEmpty)
+        try files.inbox.keep(notice, pairing: files.pairing)
+        #expect(files.has(notice))
+    }
+
+    /// A notice dated ahead of the phone's clock is dated when the store takes it (#1254): the date beside the notices is
+    /// not moved at each open, and they go seven days after.
+    @Test func aNoticeDatedAheadIsDatedWhenTakenAndExpires() throws {
+        let files = Files()
+        defer { files.cleanUp() }
+        let ahead = files.notice(1, at: files.date.addingTimeInterval(86_400))
+        try files.inbox.keep(ahead, pairing: files.pairing)
+        let store = files.store()
+        store.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+        #expect(store.notices.map(\.at) == [Int64(files.date.timeIntervalSince1970 * 1_000)])
+        store.close()
+        let taken = try #require(StoreManifest.read(files.folder)?.newestNoticeAt)
+        #expect(abs(taken.timeIntervalSince(files.date)) < 0.01)
+
+        for days in [0.5, 1.5, 3] {
+            let later = files.store(at: files.date.addingTimeInterval(days * 86_400))
+            later.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+            #expect(later.notices.map(\.item) == [ahead.id])
+            later.close()
+            #expect(StoreManifest.read(files.folder)?.newestNoticeAt == taken, "not moved \(days) days on")
+        }
+        let after = files.store(at: files.date.addingTimeInterval(PhoneStore.keptWithoutMac + 1))
+        #expect(after.sweep() == [.notices])
+        #expect(!files.folder.has(PhoneStore.noticesFile))
+    }
+
+    /// The merge asks whether the phone is unlocked as it takes (#1244, #1254): read unlocked, with no sealed notices yet,
+    /// then locked before Face ID, a notice's file that does not open is left for later; unlocked, one that does not
+    /// open but for the data protection is removed. On a phone the lock refuses with `EPERM`, which is never removed;
+    /// here no permissions stand in, refused with `EACCES`, so that what the merge was told decides.
+    @Test func theMergeLeavesWhatDoesNotOpenWhileThePhoneIsLocked() throws {
+        let files = Files()
+        defer { files.cleanUp() }
+        let phone = Lock()
+        let folder = StoreFolder(files.folder.url, reader: { url in
+            if phone.locked { throw CocoaError(.fileReadNoPermission, userInfo: [NSUnderlyingErrorKey: POSIXError(.EPERM)]) }
+            return try Data(contentsOf: url)
+        })
+        let store = PhoneStore(folder: folder, now: { files.date }, protectedDataAvailable: { !phone.locked })
+        try #require(store.isRead && !folder.has(PhoneStore.noticesFile))
+        let notice = files.notice(1)
+        try files.inbox.keep(notice, pairing: files.pairing)
+        let file = files.inbox.folder.appending(path: "\(notice.id).json")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+
+        phone.locked = true
+        store.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+        #expect(store.notices.isEmpty && files.has(notice), "locked after the read: left for later")
+        store.close()
+
+        phone.locked = false
+        store.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+        #expect(store.notices.isEmpty && !files.has(notice), "unlocked: removed")
+        store.close()
     }
 
     @Test func mergingDoesNotMoveLastSeen() throws {

@@ -218,7 +218,7 @@ struct StoreLockedTests {
         #expect(broken.sweep().isEmpty && broken.folder.exists, "not yet")
         clock.advance(1)
         phone.failNext(2)
-        broken.sweep()
+        #expect(broken.sweep() == Set(StorePart.allCases), "reported as every part wiped (#1254)")
         #expect(broken.lastWipe == .unreadable)
         #expect(!broken.folder.exists)
     }
@@ -249,6 +249,57 @@ struct StoreLockedTests {
         let fresh = StoreFolder(root.appending(path: "Fresh", directoryHint: .isDirectory))
         let new = PhoneStore(folder: fresh, now: { [clock] in clock.date }, protectedDataAvailable: { true })
         #expect(new.isRead && new.lastWipe == nil)
+    }
+
+    /// A folder whose names do not list, with the phone saying it is unlocked (#1254), as one that has just locked might:
+    /// no manifest found there is not taken for a new store, whose parts would have no dates and be wiped as expired at
+    /// the next sweep. It waits as a manifest that cannot be read does. No permissions on the folder stand in: its names
+    /// do not list, and its files neither open nor show.
+    @Test func aFolderThatDoesNotListIsNotTakenForANewStore() throws {
+        let manager = FileManager.default
+        defer {
+            try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.url.path)
+            cleanUp()
+        }
+        let before = try fill()
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.url.path)
+        try #require(folder.listing() == nil)
+
+        let store = launch()
+        #expect(!store.isRead && store.lastWipe == nil, "not believed empty")
+        #expect(store.sweep().isEmpty)
+
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.url.path)
+        #expect(store.sweep().isEmpty)
+        #expect(store.isRead && store.lastWipe == nil)
+        #expect(store.manifest.shownState == 7)
+        #expect(try files() == before)
+
+        // No folder at all lists as empty: a new store.
+        let none = StoreFolder(root.appending(path: "None", directoryHint: .isDirectory))
+        #expect(none.listing() == [])
+    }
+
+    /// A store the read wipes as one this build cannot read is reported by the next sweep as every part wiped, so the
+    /// widgets' file of the same pairing goes with it, as `Pi2App.init` hands the launch's sweep to `PhoneSurfaces`
+    /// (#1254).
+    @Test func aStoreWipedAsUnreadableTakesTheWidgetsWithIt() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        // Written by a newer build, after the app was put back to this one.
+        try StoreManifest(version: StoreMigrations.current + 1).write(folder)
+        let widgets = try AppCallsTests.Widgets()
+        try widgets.file.write(WidgetsSnapshot(
+            needs: [], activity: [], projects: [], agents: [], usage: nil, limits: nil, heardAt: Date(), macName: "Test Mac"))
+        let surfaces = PhoneSurfaces(session: AppSession(), widgets: widgets.publisher, paired: { true }, lastHeard: { nil })
+
+        let store = launch()
+        #expect(store.lastWipe == .unreadable && !store.folder.exists)
+        let swept = store.sweep()
+        #expect(swept == Set(StorePart.allCases))
+        surfaces.swept(swept)
+        #expect(widgets.file.read() == nil)
+        #expect(store.sweep().isEmpty, "reported once")
     }
 
     /// What `Pi2App.init` has done at each unlock since #1240 (`store.sweepWhenUnlocked { surfaces.swept($0) }`), made

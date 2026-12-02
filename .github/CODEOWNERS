@@ -135,6 +135,9 @@
 # the store that kept anything in the clear, a new file or a new key fails it until this file changes, which waits for
 # the owner. StoreManifest.swift is not listed: what it writes is held here by its keys and their values being numbers.
 /iphone/Tests/StoreInTheClearTests.swift @KellamA
+# What holds the notification extension's inbox (`Push/PushInbox.swift`, the owner's) to its rules (#1254): a notice
+# whole or not at all, no link followed, what it does not know removed, and what the store's merge takes from it.
+/iphone/Tests/PushInboxMergeTests.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
 # and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.

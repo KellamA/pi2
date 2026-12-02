@@ -9,12 +9,14 @@ import Testing
 /// change there that writes what the store was given in the clear fails here, and this test cannot be loosened or its
 /// lists widened without the owner's review.
 ///
-/// It gives the store one marker through every way the store takes content — the Mac's lines (the cache: the state and
-/// a conversation), a state from the mailbox (its lines and its number), the Outbox (what the person wrote, and the
-/// Mac's receipt saying why it was not taken), and the notification extension's notices merged in as the store opens —
-/// then reads every file under the store's folder, while it is open and once it is closed. What it cannot see: a way
-/// in that it does not call (a new one is added here when it is made), a file written outside the store's folder, and
-/// the marker written in a form it does not look for (it looks for UTF-8, UTF-16 and Base64).
+/// It gives the store one marker through every way the store takes content — the Mac's lines (the cache: the state, a
+/// conversation, and its older entries sent after it with `conversation.older`), a state from the mailbox (its lines and
+/// its number), the Outbox (what the person wrote, and the Mac's receipt saying why it was not taken), and the
+/// notification extension's notices merged in as the store opens — then reads everything under the store's folder,
+/// while it is open and once it is closed: only the reviewed files may be there, each a plain file directly in it, and
+/// no folder, whose name alone could hold what the store was given (#1254). What it cannot see: a way in that it does
+/// not call (a new one is added here when it is made), a file written outside the store's folder, and the marker
+/// written in a form it does not look for (it looks for UTF-8, UTF-16 and Base64).
 @MainActor
 struct StoreInTheClearTests {
     /// Letters and digits only, so that no JSON escaping changes it on the way in.
@@ -50,7 +52,12 @@ struct StoreInTheClearTests {
         store.take(lines: Self.line(["event": "projects", "projects": [["id": "p-1", "name": "\(marker) project"]]]))
         store.take(lines: Self.line([
             "event": "conversation", "id": 9, "reset": true,
-            "items": [["id": 1, "kind": "assistant", "text": "\(marker) entry"]], "state": ["busy": false, "queued": [Any]()],
+            "items": [["id": 10, "kind": "assistant", "text": "\(marker) entry"]], "state": ["busy": false, "queued": [Any]()],
+        ]))
+        // Its older entries, sent after it.
+        store.take(lines: Self.line([
+            "event": "conversation.older", "id": 9, "earlier": 0,
+            "items": [["id": 5, "kind": "user", "text": "\(marker) older entry"]],
         ]))
         // A state from the mailbox: its lines, then its number.
         store.take(lines: Self.line([
@@ -69,7 +76,7 @@ struct StoreInTheClearTests {
         // First, before anything reads the files (a store that opens a part it cannot read removes it).
         try expectNothingInTheClear("while the store is open")
         // The extension's own file holds the notice in the clear until it is merged, and nothing once it is.
-        #expect(Self.files(under: inbox.folder).isEmpty, "the merged notice is left in the extension's file")
+        #expect(((FileManager.default.enumerator(atPath: inbox.folder.path)?.allObjects) ?? []).isEmpty, "the merged notice is left in the extension's file")
         store.close()
         try expectNothingInTheClear("once the store is closed")
 
@@ -81,37 +88,86 @@ struct StoreInTheClearTests {
         #expect(String(decoding: reopened.cache.stateLines, as: UTF8.self).contains("\(marker) project"))
         #expect(String(decoding: reopened.cache.stateLines, as: UTF8.self).contains("\(marker) question?"))
         #expect(String(decoding: reopened.cache.conversationLine(9) ?? Data(), as: UTF8.self).contains("\(marker) entry"))
+        #expect(String(decoding: reopened.cache.conversationLine(9) ?? Data(), as: UTF8.self).contains("\(marker) older entry"))
         #expect(reopened.outbox.filter { $0.params.contains(marker) }.count == 3)
         #expect(reopened.outbox.contains { $0.state == .notSent("\(marker) why") })
         #expect(reopened.notices.map(\.title) == ["\(marker) title"])
         #expect(reopened.manifest.shownState == 42)
     }
 
-    /// Every file under the store's folder: no name and no byte holds the marker (nor the cache key), every file is one
-    /// of the reviewed ones, and the manifest holds only its reviewed keys, each a number.
+    /// The store holds all its reviewed files, and nothing in the clear (`findings`).
     private func expectNothingInTheClear(_ when: String) throws {
-        let found = Self.files(under: folder.url)
-        #expect(Set(found.map(\.lastPathComponent)) == Self.storeFiles, "the store's files \(when)")
-        let forms = Self.forms(of: Self.marker)
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.url.path)
+        #expect(Set(names) == Self.storeFiles, "the store's files \(when)")
+        for finding in Self.findings(in: folder.url, key: key) {
+            Issue.record("\(finding) (\(when))")
+        }
+    }
+
+    /// What a store's folder holds that it may not, one line each, none when it holds nothing in the clear: everything
+    /// under it, folders and links too, must be a plain file directly in it with a reviewed name (a folder, empty or not,
+    /// is refused, its name being one more place to keep what the store was given, #1254); no name and no byte holds the
+    /// marker (nor the cache key); and the manifest holds only its reviewed keys, each a number, its version among them.
+    static func findings(in url: URL, key: SymmetricKey) -> [String] {
+        var findings: [String] = []
+        let shapes = Self.forms(of: marker)
         let keyBytes = key.withUnsafeBytes { Data($0) }
-        for file in found {
-            let name = file.lastPathComponent
-            #expect(Self.storeFiles.contains(name), "\(name) is not a file of the store as reviewed (\(when))")
-            #expect(!file.path.contains(Self.marker), "\(name)'s path holds the marker (\(when))")
-            let data = try Data(contentsOf: file)
-            for form in forms {
-                #expect(data.range(of: form) == nil, "\(name) holds the marker in the clear (\(when))")
+        let manager = FileManager.default
+        let everything = (manager.enumerator(atPath: url.path)?.allObjects as? [String]) ?? []
+        for path in everything {
+            if path.contains(marker) { findings.append("\(path)'s name holds the marker") }
+            let type = (try? manager.attributesOfItem(atPath: url.appending(path: path).path))?[.type] as? FileAttributeType
+            guard type == .typeRegular, !path.contains("/"), storeFiles.contains(path) else {
+                findings.append("\(path) is not a file of the store as reviewed (\(type?.rawValue ?? "unknown"))")
+                continue
             }
-            #expect(data.range(of: keyBytes) == nil, "\(name) holds the cache key (\(when))")
+            guard let data = try? Data(contentsOf: url.appending(path: path)) else {
+                findings.append("\(path) does not read")
+                continue
+            }
+            if shapes.contains(where: { data.range(of: $0) != nil }) { findings.append("\(path) holds the marker in the clear") }
+            if data.range(of: keyBytes) != nil { findings.append("\(path) holds the cache key") }
         }
 
-        let manifest = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: folder.url.appending(path: "manifest.json"))) as? [String: Any])
-        #expect(Set(manifest.keys).isSubset(of: Self.manifestKeys), "the manifest's keys \(manifest.keys.sorted()) are not the reviewed ones (\(when))")
-        #expect(manifest["version"] != nil)
+        guard let data = try? Data(contentsOf: url.appending(path: "manifest.json")),
+              let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return findings + ["no manifest that reads as one"]
+        }
+        if !Set(manifest.keys).isSubset(of: manifestKeys) {
+            findings.append("the manifest's keys \(manifest.keys.sorted()) are not the reviewed ones")
+        }
+        if manifest["version"] == nil { findings.append("the manifest has no version") }
         for (name, value) in manifest {
             if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { continue }
-            Issue.record("the manifest's \(name) is not a number (\(when))")
+            findings.append("the manifest's \(name) is not a number")
         }
+        return findings
+    }
+
+    /// What `findings` refuses beside the marker (#1254): a folder in the store, empty, under a reviewed file's name or
+    /// one holding what the store was given, and a reviewed file's name inside a folder.
+    @Test func aFolderInTheStoreIsFound() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = FileManager.default
+        let url = folder.url
+        try manager.createDirectory(at: url, withIntermediateDirectories: true)
+        try Data(#"{"version":2,"lastHeard":1790000000000}"#.utf8).write(to: url.appending(path: "manifest.json"))
+        #expect(Self.findings(in: url, key: key).isEmpty)
+
+        try manager.createDirectory(at: url.appending(path: "cache.sealed"), withIntermediateDirectories: false)
+        #expect(Self.findings(in: url, key: key) == ["cache.sealed is not a file of the store as reviewed (NSFileTypeDirectory)"])
+        try manager.removeItem(at: url.appending(path: "cache.sealed"))
+
+        try manager.createDirectory(at: url.appending(path: "\(Self.marker) project"), withIntermediateDirectories: false)
+        #expect(Self.findings(in: url, key: key).contains("\(Self.marker) project's name holds the marker"))
+        try manager.removeItem(at: url.appending(path: "\(Self.marker) project"))
+
+        try manager.createDirectory(at: url.appending(path: "inner"), withIntermediateDirectories: false)
+        try Data().write(to: url.appending(path: "inner/outbox.sealed"))
+        #expect(Set(Self.findings(in: url, key: key)) == [
+            "inner is not a file of the store as reviewed (NSFileTypeDirectory)",
+            "inner/outbox.sealed is not a file of the store as reviewed (NSFileTypeRegular)",
+        ])
     }
 
     /// The marker as UTF-8, UTF-16 either way round, and Base64 at each of the three offsets it can start at.
@@ -127,12 +183,6 @@ struct StoreInTheClearTests {
             forms.append(Data(Data(part.prefix(part.count / 3 * 3)).base64EncodedString().utf8))
         }
         return forms
-    }
-
-    /// Every file under `url`, in folders within it too; a folder itself is listed by what it holds.
-    private static func files(under url: URL) -> [URL] {
-        guard let walk = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey]) else { return [] }
-        return walk.compactMap { $0 as? URL }.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true }
     }
 
     private static func line(_ object: [String: Any]) -> Data {

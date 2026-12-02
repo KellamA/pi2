@@ -30,8 +30,14 @@ enum StoreMigrations {
     /// The plan for the manifest found, nil when there is none it can read. A manifest that is there and cannot be read
     /// while the phone is locked gets no plan at all: the store waits until it can read it (`PhoneStore`, #1240).
     static func plan(_ manifest: StoreManifest?, folder: StoreFolder) -> Plan {
+        plan(manifest, names: folder.names())
+    }
+
+    /// The same, with the names the folder was listed with: none is a new store only when the folder listed (#1254),
+    /// which `PhoneStore` sees to before it asks.
+    static func plan(_ manifest: StoreManifest?, names: [String]) -> Plan {
         guard let manifest else {
-            return folder.names().isEmpty ? .fresh : .discard("The store has no manifest it can read.")
+            return names.isEmpty ? .fresh : .discard("The store has no manifest it can read.")
         }
         if manifest.version == current { return .upToDate }
         if manifest.version > current { return .discard("The store was written by a newer build (version \(manifest.version)).") }
