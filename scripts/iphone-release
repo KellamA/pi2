@@ -387,18 +387,28 @@ CHECKED_SETTINGS='["CONFIGURATION", "PRODUCT_TYPE", "PRODUCT_BUNDLE_IDENTIFIER",
 	"SWIFT_ACTIVE_COMPILATION_CONDITIONS", "OTHER_SWIFT_FLAGS", "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption",
 	"INFOPLIST_KEY_ITSEncryptionExportComplianceCode", "PROJECT_DIR", "PROJECT_FILE_PATH", "SRCROOT", "SOURCE_ROOT"]'
 # The settings of Xcode's a value in the project file may name (#1187): each the same for every architecture, variant and
-# triple, as is any default of Xcode's for them that `$(inherited)` brings in. The project's own settings are named
-# `PI2_`, which Xcode defines none of, and their values are read in turn. A name to add here is the owner's to review.
+# triple, as is any default of Xcode's for them that `$(inherited)` brings in, and the same in the reads above as in the
+# archive. The project's own settings are named `PI2_`, which Xcode defines none of, and their values are read in turn.
+# A name to add here is the owner's to review.
 REFERABLE='["inherited", "TARGET_NAME", "PRODUCT_NAME", "PROJECT_NAME", "CONFIGURATION", "SRCROOT", "SOURCE_ROOT",
-	"PROJECT_DIR", "PROJECT_FILE_PATH", "BUILT_PRODUCTS_DIR", "BUNDLE_EXECUTABLE_FOLDER_PATH", "TEST_HOST"]'
+	"PROJECT_DIR", "PROJECT_FILE_PATH"]'
+# Where the products are built is not the same in the reads as in the archive (iphone/build/Release-iphoneos in the
+# extensions' read, Xcode's ArchiveIntermediates in the archive), and Xcode's operators can compute with the difference
+# (`$(BUILT_PRODUCTS_DIR:relativeto=…:suffix:default=DEBUG)` is `.` in the read and DEBUG in the archive; #1187's security
+# read). So those names are taken in the one place the project needs them, the unit tests' host (`target|setting`), which
+# nothing archived is built from, and refused anywhere else.
+BUILT_PATHS='["BUILT_PRODUCTS_DIR", "BUNDLE_EXECUTABLE_FOLDER_PATH", "TEST_HOST"]'
+BUILT_PATHS_IN='["pi2Tests|TEST_HOST", "pi2Tests|BUNDLE_LOADER"]'
 plutil -convert json -o "$temporary/project.json" "$project/project.pbxproj" 2>/dev/null ||
 	die "could not read $project/project.pbxproj as a property list, so nothing is archived."
 # shellcheck disable=SC2016 # jq's variables, not the shell's
-written=$(jq -r --argjson checked "$CHECKED_SETTINGS" --argjson referable "$REFERABLE" '
+written=$(jq -r --argjson checked "$CHECKED_SETTINGS" --argjson referable "$REFERABLE" --argjson built_paths "$BUILT_PATHS" \
+	--argjson built_paths_in "$BUILT_PATHS_IN" '
 	.objects as $o | $o[.rootObject] as $root
-	| ([{name: "the project", list: $root.buildConfigurationList}]
-		+ [($root.targets // [])[] | $o[.] | {name: "target \(.name)", list: .buildConfigurationList}]) as $owners
+	| ([{name: "the project", target: null, list: $root.buildConfigurationList}]
+		+ [($root.targets // [])[] | $o[.] | {name: "target \(.name)", target: .name, list: .buildConfigurationList}]) as $owners
 	| ([$owners[] | .name as $n | ($o[.list].buildConfigurations // [])[] | {key: ., value: $n}] | from_entries) as $whose
+	| ([$owners[] | .target as $t | ($o[.list].buildConfigurations // [])[] | {key: ., value: $t}] | from_entries) as $target_of
 	| ($o | to_entries[] | select(.value.isa == "XCBuildConfiguration") | .key as $id | .value as $c
 		| "\($whose[$id] // "a configuration no target uses") (\($c.name // "no name"))" as $where
 		| (($c | keys[] | select(startswith("baseConfigurationReference")))
@@ -414,12 +424,14 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" --argjson referable "$REFE
 			  elif ($checked | index($name)) then "\($where): \($k) is a conditional form of \($name), which this script checks: set it plainly"
 			  else empty end),
 		  (($c.buildSettings // {}) | to_entries[]
+			| "\($target_of[$id] // "")|\(.key)" as $place
+			| ($referable + (if $built_paths_in | index($place) then $built_paths else [] end)) as $named
 			| ([.key, (.value | if type == "array" then (.[] | tostring) else tostring end)]) as $texts
 			| (.value | if type == "array" then map(tostring) | join(" ") else tostring end) as $shown
 			# What each `$` names, where it names one plainly, or what follows it; less what may be named (#1187).
 			| ([$texts[] | split("$")[1:][]
 				| if test("^[({]\\s*[A-Za-z0-9_]+\\s*[:)}]") then capture("^[({]\\s*(?<n>[A-Za-z0-9_]+)").n else "$" + (.[:24] | sub("\\s[\\s\\S]*$"; "")) end
-				| select(. as $n | ($referable | index($n)) or ($n | test("^PI2_[A-Za-z0-9_]*$")) | not)] | unique) as $unknown
+				| select(. as $n | ($named | index($n)) or ($n | test("^PI2_[A-Za-z0-9_]*$")) | not)] | unique) as $unknown
 			| def names($macros): $texts | any(test("\\$[({]\\s*(" + $macros + ")\\s*(:[^)}]*)?[)}]"));
 			  if names("CURRENT_ARCH|arch") then
 				"\($where): \(.key) names the architecture (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
@@ -434,6 +446,9 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" --argjson referable "$REFE
 			  elif $texts | any(test("\\$[A-Za-z_]") or test("\\$[({][^:)}]*\\$")) then
 				"\($where): \(.key) names a setting without brackets, or by a name built from parts (\($shown)), which Xcode'\''s read of the settings may not resolve as the archive would: write $(NAME) with a plain name"
 			  # Every other reference: a name on REFERABLE or one of the project'\''s own, and nothing else after a `$` (#1187).
+			  # Where the products are built, outside the unit tests'\'' host (#1187'\''s security read).
+			  elif [$unknown[] | select(. as $n | $built_paths | index($n))] | length > 0 then
+				"\($where): \(.key) names \([$unknown[] | select(. as $n | $built_paths | index($n))] | join(", ")) (\($shown)), where the products are built, which is not the same in Xcode'\''s read of the settings as in the archive: only the unit tests'\'' TEST_HOST and BUNDLE_LOADER may name it"
 			  elif $unknown | length > 0 then
 				"\($where): \(.key) names \($unknown | join(", ")) (\($shown)), which this script does not know to be the same for every architecture, so Xcode'\''s read of the settings may not resolve it as the archive would: name only the project'\''s own PI2_ settings and the ones scripts/iphone-release lists (REFERABLE)"
 			  else empty end)),

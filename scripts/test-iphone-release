@@ -691,9 +691,25 @@ expect_settings_calls 2
 # either bracket.
 reset_repo
 release_setting pi2 'PI2_NOTE = "$(inherited) $(TARGET_NAME:c99extidentifier) ${PRODUCT_NAME} $( SRCROOT )/x $(PI2_APP_ATTEST_ENVIRONMENT)";'
-release_setting Widgets 'PI2_PATHS = ("$(inherited)", "$(BUILT_PRODUCTS_DIR)/$(CONFIGURATION)", "$(PI2_NOTE:default=$(PROJECT_DIR))");'
+release_setting Widgets 'PI2_PATHS = ("$(inherited)", "$(PROJECT_DIR)/$(CONFIGURATION)", "$(PI2_NOTE:default=$(PROJECT_DIR))");'
 run "names the script lists, and the project's own" --dry-run
 expect_status 0
+# Where the products are built (#1187's security read): not the same in the extensions' read as in the archive, so that
+# Xcode's operators can make DEBUG of the difference. The reader's case first. Named only by the unit tests' host.
+reset_repo
+release_setting Widgets 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(BUILT_PRODUCTS_DIR:relativeto=$(PROJECT_DIR)/build/Release-iphoneos:suffix:default=DEBUG)";'
+release_setting ShareExtension 'PI2_A = "$(TEST_HOST)";'
+release_setting project 'PI2_B = "$(BUNDLE_EXECUTABLE_FOLDER_PATH)";'
+release_setting pi2Tests 'PI2_C = "$(BUILT_PRODUCTS_DIR)";'
+run "where the products are built, named outside the unit tests' host" --dry-run
+expect_status 1
+expect_err "target Widgets (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names BUILT_PRODUCTS_DIR (\$(BUILT_PRODUCTS_DIR:relativeto=\$(PROJECT_DIR)/build/Release-iphoneos:suffix:default=DEBUG)), where the products are built, which is not the same in Xcode's read of the settings as in the archive: only the unit tests' TEST_HOST and BUNDLE_LOADER may name it"
+expect_err "target ShareExtension (Release): PI2_A names TEST_HOST ("
+expect_err "the project (Release): PI2_B names BUNDLE_EXECUTABLE_FOLDER_PATH ("
+expect_err "target pi2Tests (Release): PI2_C names BUILT_PRODUCTS_DIR ("
+expect_settings_calls 2
+grep -qF 'TEST_HOST = "$(BUILT_PRODUCTS_DIR)/pi2.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/pi2";' "$T/real/pi2.xcodeproj/project.pbxproj" ||
+	fail "the unit tests' host is no longer where the script takes it: every dry run above takes it there"
 # Names that only begin like the triple's are not it, nor names that only contain the architecture's: refused as names
 # the script does not list, not as the triple or the architecture.
 reset_repo
