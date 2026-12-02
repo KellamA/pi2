@@ -718,7 +718,8 @@ struct DevicesSettings: View {
     /// What starting again is offered for (#917): `another-relay` or `unregistered`, with remote access and the relay on;
     /// as long as a pairing code would be refused for it, whether or not pi² Remote runs.
     private var startAgainOffered: String? {
-        guard store.remoteOn, switches.relay else { return nil }
+        // Not with no address to start again at (#1169): the page asks for the address first, as the engine does.
+        guard store.remoteOn, switches.relay, state?.relay != "" else { return nil }
         return pairingRegistered == "another-relay" ? "another-relay" : pairingRegistered == "none" ? "unregistered" : nil
     }
 
