@@ -14,7 +14,7 @@ import PiModels
 ///   `pull:<number>`: opens that pull request's row.
 ///   On a piece's screen, `edit` opens its editor, `edit:<title>` saves that title in it; `note:<text>` adds a note;
 ///   `close` closes it as done, `close:dropped` as dropped; `release`, `resume` and `reopen` do what their buttons do;
-///   `classify:local`, `classify:cloud` or `classify:none` chooses in Classify.
+///   `classify:1` through `classify:4`, or `classify:none` chooses in Classify.
 /// - `PI2_WORK_FILTER=open|waiting|done`: the list's segment.
 enum WorkDebugAct {
     static let act = ProcessInfo.processInfo.environment["PI2_WORK_ACT"]
@@ -97,10 +97,10 @@ enum WorkSample {
         let second = agents.dropFirst().first?.id ?? first
         func at(_ minutes: Double) -> Double { ms(now.addingTimeInterval(-minutes * 60)) }
         func issue(_ id: Int, _ title: String, _ state: String, text: String = "", holder: (String, Int)? = nil,
-                   modelClass: String? = nil, notes: [(String?, String, Double)] = [], result: String? = nil,
+                   tier: Int? = nil, notes: [(String?, String, Double)] = [], result: String? = nil,
                    changed: Double, partial: Bool = false) -> [String: Any?] {
             [
-                "id": id, "title": title, "text": text, "state": state, "class": modelClass,
+                "id": id, "title": title, "text": text, "state": state, "tier": tier,
                 "takenBy": holder.map { ["agentId": $0.0, "conversationId": $0.1] },
                 "notes": notes.map { ["at": at($0.2), "by": $0.0.map { ["kind": "agent", "agentId": $0] } ?? ["kind": "person"], "text": $0.1] },
                 "result": result, "updatedAt": at(changed), "url": "https://github.com/octo/sample/issues/\(id)", "partial": partial,
@@ -109,9 +109,9 @@ enum WorkSample {
         let issues: [[String: Any?]] = [
             issue(621, "Dashboard on narrow windows", "open",
                   text: "The Dashboard's columns overlap below 900 points. Fold them into pages, as the phone does.",
-                  modelClass: "local", changed: 12),
+                  tier: 4, changed: 12),
             issue(618, "Rules tab: token count", "in_progress", text: "Show how many tokens the rules take, beside their heading.",
-                  holder: (second, 214), modelClass: "cloud", changed: 30),
+                  holder: (second, 214), tier: 2, changed: 30),
             issue(615, "Archive a project with work open", "waiting",
                   text: "Archiving a project while its agents hold work leaves the work held by nobody who can finish it.",
                   holder: (first, 207), notes: [(first, "Waiting on you: should archiving stop the work, or wait for it to finish?", 45)],

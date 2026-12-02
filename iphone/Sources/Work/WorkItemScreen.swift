@@ -197,7 +197,7 @@ struct WorkItemScreen: View {
                     .foregroundStyle(.secondary)
             }
             WorkFlow(spacing: 8) {
-                Text(classWords(item.modelClass))
+                Text(item.tierLabel)
                 if !typeSize.isAccessibilitySize { Text("·").accessibilityHidden(true) }
                 Text("changed ") + Text(WorkTime.ago(item.updatedAt))
             }
@@ -248,17 +248,18 @@ struct WorkItemScreen: View {
                              hint: "Carries on with it: it goes back to in progress.") { act(listed, "resume") }
             }
             Menu {
-                Picker("Class", selection: Binding(get: { item.modelClass ?? "" }, set: { chosen in
-                    act(listed, "classify", ["class": chosen.isEmpty ? (NSNull() as Any) : (chosen as Any)])
+                Picker("Difficulty tier", selection: Binding(get: { item.tier }, set: { chosen in
+                    act(listed, "classify", Self.tierParameters(chosen))
                 })) {
-                    Text("Local model").tag("local")
-                    Text("Cloud model").tag("cloud")
-                    Text("Not classified").tag("")
+                    ForEach(1...4, id: \.self) { tier in
+                        Text("Tier \(tier)").tag(Optional(tier))
+                    }
+                    Text("No tier").tag(nil as Int?)
                 }
             } label: {
                 Label("Classify", systemImage: "cpu")
             }
-            .accessibilityHint("Says what class of model it needs.")
+            .accessibilityHint("Sets its difficulty tier.")
             if !listed.partial {
                 actionButton("Edit", systemImage: "pencil", hint: "Changes its title and text.") { editing = true }
             }
@@ -312,12 +313,8 @@ struct WorkItemScreen: View {
         return words
     }
 
-    private func classWords(_ modelClass: String?) -> String {
-        switch modelClass {
-        case "local": "needs a local model"
-        case "cloud": "needs a cloud model"
-        default: "not classified"
-        }
+    static func tierParameters(_ tier: Int?) -> [String: Any] {
+        ["tier": tier.map { $0 as Any } ?? NSNull()]
     }
 
     private var holding: [String: [WorkPiece]] {
@@ -393,7 +390,8 @@ struct WorkItemScreen: View {
         if WorkDebugAct.take("close") { act(item, "close", ["as": WorkDebugAct.argument("close") == "dropped" ? "dropped" : "done"]) }
         for action in ["release", "resume", "reopen"] where WorkDebugAct.take(action) { act(item, action) }
         if WorkDebugAct.take("classify"), let chosen = WorkDebugAct.argument("classify") {
-            act(item, "classify", ["class": chosen == "none" ? (NSNull() as Any) : (chosen as Any)])
+            let tier = Int(chosen).flatMap { (1...4).contains($0) ? $0 : nil }
+            if chosen == "none" || tier != nil { act(item, "classify", Self.tierParameters(tier)) }
         }
     }
     #endif

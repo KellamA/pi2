@@ -20,8 +20,9 @@ public struct WorkPiece: Identifiable, Equatable, Sendable {
     public let text: String
     /// Where it is, and who has it: what a change on its way shows at once (`showing`), before the engine answers.
     public private(set) var state: String
-    /// The class of model the work needs (docs/issue-classes.md); nil when not classified.
-    public let modelClass: String?
+    /// Difficulty, 1 hardest to 4 easiest; nil when no tier was set.
+    public let tier: Int?
+    public var tierLabel: String { tier.map { "Tier \($0)" } ?? "No tier" }
     /// The agent working on it, and the sub-chat it works in; nil when nobody has it.
     public private(set) var holderAgentId: String?
     public private(set) var holderConversation: Int?
@@ -43,7 +44,11 @@ public struct WorkPiece: Identifiable, Equatable, Sendable {
         self.title = title
         text = value["text"]?.stringValue ?? ""
         state = value["state"]?.stringValue ?? "open"
-        modelClass = value["class"]?.stringValue
+        if case .number(let number)? = value["tier"], let whole = Int(exactly: number), (1...4).contains(whole) {
+            tier = whole
+        } else {
+            tier = nil
+        }
         holderAgentId = taken?["agentId"]?.stringValue
         holderConversation = taken?["conversationId"]?.intValue
         notes = (value["notes"]?.arrayValue ?? []).compactMap { note in

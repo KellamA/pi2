@@ -399,10 +399,11 @@ private func checkedMenus() -> [(name: String, slug: String, menu: AnyView, name
         }), projects, false, ["Demo project", "A project with a long name for its column"]),
         // Fixed words, made with Button as the app makes them.
         ("the Work tab's Classify menu", "classify", AnyView(MenuButton(label: "Classify") {
-            Button("Local model") {}
-            Button("Cloud model") {}
-            Button("Not classified") {}
-        }), ["Local model", "Cloud model", "Not classified"], false, []),
+            ForEach(1...4, id: \.self) { tier in
+                Button("Tier \(tier)") {}
+            }
+            Button("No tier") {}
+        }), ["Tier 1", "Tier 2", "Tier 3", "Tier 4", "No tier"], false, []),
         ("the Work tab's Close menu", "close", AnyView(MenuButton(label: "Close") {
             Button("Close as Done") {}
             Button("Close as Dropped") {}

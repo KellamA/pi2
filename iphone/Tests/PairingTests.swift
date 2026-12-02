@@ -330,7 +330,7 @@ struct PairingTests {
 
     @Test func everyFailureHasWordsOfItsOwn() {
         let failures: [PairingFailure] = [
-            .notACode, .expired, .unreachable, .relayRefused("token"), .relayRefused("attestation"), .relayRefused("update-required"),
+            .notACode, .expired, .unreachable, .relayRefused("token"), .relayRefused("unknown-pairing"), .relayRefused("attestation"), .relayRefused("update-required"),
             .relayRefused("busy"), .relayRefused("something-new"), .noAppAttest, .macNotProved, .macDidNotPair, .macCouldNotSave, .cancelledOnMac,
             .attestation, .keys,
         ]
@@ -342,9 +342,17 @@ struct PairingTests {
     /// Every refusal of the relay's ends with the relay's own word, so that the next one names itself (#1183): the first
     /// TestFlight build was refused for `bundle-version`, which the words alone did not tell from a refused attestation.
     @Test func aRelayRefusalNamesTheRelaysWord() {
-        for word in ["token", "window-closed", "attestation", "category", "bundle-version", "attest-key-taken", "update-required", "busy", "http-429", "something-new"] {
+        for word in ["token", "window-closed", "unknown-pairing", "attestation", "category", "bundle-version", "attest-key-taken", "update-required", "busy", "http-429", "something-new"] {
             #expect(PairingFailure.relayRefused(word).words.hasSuffix(" (the relay says “\(word)”)."), "\(word)")
         }
+    }
+
+    /// A relay that does not know the Mac's pairing is told from a code used or closed (#1199): the Mac's Devices page
+    /// says what to do, since a new code alone may not mend it.
+    @Test func anUnknownPairingSendsThePersonToTheMac() {
+        let words = PairingFailure.relayRefused("unknown-pairing").words
+        #expect(words.contains("doesn't know your Mac's pairing") && words.contains("Settings › Devices"))
+        #expect(words != PairingFailure.relayRefused("token").words.replacingOccurrences(of: "token", with: "unknown-pairing"))
     }
 }
 

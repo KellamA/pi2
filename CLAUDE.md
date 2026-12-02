@@ -24,11 +24,11 @@ Every task an agent does in this repository gets a GitHub issue, so there is a r
 | What is open | `list`, `show` | `list` |
 
 - If `work` refuses an issue as taken outside the tool, it was kept with `scripts/issue` so far: keep it with the script, and say so in your report.
-- **Classifying:** every open issue has a class, `local model` or `cloud model`, saying which kind of model it needs ([docs/issue-classes.md](docs/issue-classes.md)). Only the agent that hands out the work sets it: `work` `classify`, or `scripts/issue classify N local` or `cloud` (`--model` when it files). A worker never does: `file` leaves out a class a worker gives it.
+- **Difficulty tiers:** every open issue has one tier, from 1 (hardest) to 4 (easiest), saying how hard the work is ([docs/issue-tiers.md](docs/issue-tiers.md)). Only the agent that hands out the work sets it: `work` `classify`, or `scripts/issue classify N <1-4>` (`--tier` when it files). A worker never does: `file` leaves out a tier a worker gives it.
 - **Not tracking:** only if GitHub cannot be reached, or the person said not to track something: `scripts/issue skip "why"`, or in a project say so in your report.
 - Mention the issue in commit messages and pull requests (`Fixes #N` closes it on merge; for a part, `Part of #N`, and `pull_request` without `id`).
 - A question that changes no files needs no issue.
-- **Checking the board:** `scripts/issue audit` lists what is wrong (a closed issue with a status label, an open one with none or more than one, one in progress with no activity for a day, an agent's issue closed as completed with no `**Done.**` summary, the script's or the tool's) and exits non-zero if anything is. It changes nothing. A workflow, `.github/workflows/issue-labels.yml`, takes the status labels off any closed issue and puts `backlog` on one reopened with none.
+- **Checking the board:** `scripts/issue audit` lists what is wrong (a closed issue with a status label, an open one with missing or conflicting status or tier labels, one in progress with no activity for a day, an agent's issue closed as completed with no `**Done.**` summary, the script's or the tool's) and exits non-zero if anything is. It changes nothing. A workflow, `.github/workflows/issue-labels.yml`, takes the status labels off any closed issue and puts `backlog` on one reopened with none.
 
 The repository is public, and so are its issues. Write them for any reader: no personal details, keys, or paths from this Mac (the script and the tool turn the home folder into `~`).
 

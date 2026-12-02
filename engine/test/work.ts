@@ -142,11 +142,11 @@ try {
 	refusal(await socket.tool(parent, "update_pull_request", { id: 1, text: "New text" }), /kept by pi², which has no pull requests/);
 	step("greeting order, project-only tools, validation, and no GitHub fallback");
 
-	const id = await create("  Race  ", { text: "Work description", class: "local" });
+	const id = await create("  Race  ", { text: "Work description", tier: 4 });
 	assert.equal(id, 1);
 	assert.equal((await call("create", { projectId: other, title: "Independent" })).id, 1);
 	const first = await show(id);
-	assert.deepEqual(first, { id, title: "Race", text: "Work description", state: "open", class: "local", takenBy: null, notes: [], result: null, filedBy: { kind: "person" }, createdAt: first.createdAt, updatedAt: first.createdAt, closedAt: null });
+	assert.deepEqual(first, { id, title: "Race", text: "Work description", state: "open", tier: 4, takenBy: null, notes: [], result: null, filedBy: { kind: "person" }, createdAt: first.createdAt, updatedAt: first.createdAt, closedAt: null });
 	peer = await Client.connect(engine, home);
 	await peer.until("saved work in the greeting", () => peer?.events.work?.projects[projectId]?.length === 1);
 	const [a, b] = await Promise.all([socket.tool(parent, "take", { id }), socket.tool(worker, "take", { id })]);
@@ -164,7 +164,7 @@ try {
 	// Taking what it holds is no error, and says how to go on (#604).
 	const mine = await socket.tool(winner, "take", { id });
 	assert.equal(mine.isError, false, mine.text);
-	assert.match(mine.text, new RegExp(`^#${id} is yours already, and waiting: use resume to go on\\.\\n#${id} waiting · local model · .+ · Race$`));
+	assert.match(mine.text, new RegExp(`^#${id} is yours already, and waiting: use resume to go on\\.\\n#${id} waiting · tier 4 · .+ · Race$`));
 	assert.equal(answered(await socket.tool(winner, "block", { id, text: "Blocked on the response" })), `Marked #${id} “Race” blocked, held by you, with your reason as a note (2 notes).`);
 	assert.equal((await act(id, "resume")).item.state, "in_progress");
 	assert.deepEqual((await show(id)).takenBy, holder);
@@ -181,7 +181,7 @@ try {
 	assert.equal(empty.isError, false, empty.text);
 	assert.equal(empty.text, "0 items.");
 	const closed = await socket.tool(worker, "list", { states: ["done"] });
-	assert.match(closed.text, new RegExp(`^#${id} done · local model · nobody · changed .+ · Race$`, "m"));
+	assert.match(closed.text, new RegExp(`^#${id} done · tier 4 · nobody · changed .+ · Race$`, "m"));
 	assert.match(closed.text, /^1 item: 1 done\.$/m);
 	const shown = await socket.tool(worker, "show", { id });
 	assert.match(shown.text, new RegExp(`^#${id} done .* · Race$`, "m"));
@@ -193,27 +193,33 @@ try {
 	assert.equal(answered(await socket.tool(parent, "release", { id })), `Released #${id} “Race”: open, held by nobody.`);
 	assert.equal((await show(id)).takenBy, null);
 	assert.equal((await act(id, "edit", { title: "Edited", text: "New description" })).item.text, "New description");
-	assert.equal((await act(id, "classify", { class: "cloud" })).item.class, "cloud");
+	assert.equal((await act(id, "classify", { tier: 2 })).item.tier, 2);
 	assert.equal((await act(id, "note", { text: "Person's note" })).item.notes.at(-1).by.kind, "person");
 	assert.equal((await act(id, "close", { as: "dropped" })).item.state, "dropped");
 	// The orchestrator's own actions answer in a line too (#636).
+	refusal(await socket.tool(worker, "classify", { id, tier: 3 }), /Only the orchestrator can classify work/);
+	for (const tier of [0, 5, 2.5, "3", true]) {
+		await assert.rejects(act(id, "classify", { tier }), /tier must be 1, 2, 3, 4, or null/);
+	}
+	refusal(await socket.tool(parent, "classify", { id, tier: 5 }), /tier must be 1, 2, 3, or 4/);
+	assert.equal((await act(id, "classify", { tier: null })).item.tier, null);
 	assert.equal(answered(await socket.tool(parent, "reopen", { id })), `Reopened #${id} “Edited”: open, held by nobody.`);
-	assert.equal(answered(await socket.tool(parent, "classify", { id, class: "local" })), `Classified #${id} “Edited”: local model.`);
+	assert.equal(answered(await socket.tool(parent, "classify", { id, tier: 4 })), `Classified #${id} “Edited”: tier 4.`);
 	assert.equal(answered(await socket.tool(parent, "edit", { id, text: "Edited again" })), `Edited #${id} “Edited”: its text.`);
 	assert.equal(answered(await socket.tool(parent, "edit", { id, title: "Race" })), `Edited #${id} “Race”: its title.`);
 	assert.equal(answered(await socket.tool(parent, "close", { id, as: "dropped" })), `Closed #${id} “Race” as dropped.`);
-	assert.deepEqual([(await show(id)).state, (await show(id)).class, (await show(id)).text], ["dropped", "local", "Edited again"]);
-	step("concurrent tools claim once, report the holder, and persist state, notes, classification and result");
+	assert.deepEqual([(await show(id)).state, (await show(id)).tier, (await show(id)).text], ["dropped", 4, "Edited again"]);
+	step("concurrent tools claim once, report the holder, and persist state, notes, tier and result");
 
-	// Only the orchestrator classifies: another agent's item is filed unclassed, and told so in a line (#604).
-	const unclassed = await socket.tool(worker, "file", { title: "With a class", class: "local" });
+	// Only the orchestrator classifies: a worker's item is filed without a tier, and told so in a line (#604).
+	const unclassed = await socket.tool(worker, "file", { title: "With a tier", tier: 4 });
 	assert.equal(unclassed.isError, false, unclassed.text);
 	const unclassedId = filedId(unclassed);
-	assert.equal(unclassed.text, `Filed #${unclassedId} “With a class”, not classified.\nFiled without a class: only the orchestrator classifies work, and it will.`);
-	assert.equal((await show(unclassedId)).class, null);
-	const classed = await socket.tool(parent, "file", { title: "Classed by the orchestrator", class: "cloud" });
-	assert.equal(classed.text, `Filed #${filedId(classed)} “Classed by the orchestrator”, cloud model.`, "the orchestrator's class is kept");
-	assert.equal((await show(filedId(classed))).class, "cloud");
+	assert.equal(unclassed.text, `Filed #${unclassedId} “With a tier”, no tier.\nFiled without a tier: only the orchestrator sets tiers.`);
+	assert.equal((await show(unclassedId)).tier, null);
+	const classed = await socket.tool(parent, "file", { title: "Tier set by the orchestrator", tier: 2 });
+	assert.equal(classed.text, `Filed #${filedId(classed)} “Tier set by the orchestrator”, tier 2.`, "the orchestrator's tier is kept");
+	assert.equal((await show(filedId(classed))).tier, 2);
 	for (const item of [unclassedId, filedId(classed)]) await act(item, "close", { as: "dropped" });
 
 	// A long text from a file (#662): from the scratch folder, as `$PI2_SCRATCH/…` and as its real path; refused with a
@@ -435,6 +441,14 @@ try {
 		const item = beforeRestart[0]!;
 		// #465 owns record(op): for now the unconnected operation does not even ask for another document.
 		await recordWork(new Proxy({}, { get: () => { throw new Error("recordWork used the transaction before #465"); } }) as never, { projectId, by: { kind: "person" }, action: "file", before: null, after: item });
+		// Simulate a saved item from before tiers. Neither a list nor an event should infer one from its old class.
+		const noTier = beforeRestart.find((one) => one.tier === null)!;
+		await harness.commit(async (tx) => {
+			const saved = (await tx.doc(Work)).projects[projectId]!.items[String(noTier.id)]!;
+			const old = saved as Partial<WorkItem> & { class?: string };
+			delete old.tier;
+			old.class = "local";
+		}, context);
 	});
 	await client.until("work after restart", () => client?.events.work);
 	assert.deepEqual(client.events.work.projects[projectId], beforeRestart);

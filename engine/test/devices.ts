@@ -52,6 +52,7 @@ import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
+import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
@@ -2440,6 +2441,427 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	step("devices.startAgain is tied to what the person's yes was about: as before while nothing changes, and refused with nothing revoked, forgotten or sent when the relay's address, a switch or the pairing changes while pi² Remote's word is awaited (#917's second read)");
 }
 
+// ---- A pairing the relay does not know (#1199): a first pairing left unfinished for 15 minutes is registered anew by
+// the next code when nothing is kept with it; with phones paired, nothing is forgotten on the relay's word, no code opens
+// and starting again is offered and works.
+
+{
+	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "unknown-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	const at = "ws://127.0.0.1:9/v1";
+	const rewire = () => wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const made = (name: string, revoked = false): Device => ({
+		id: `dev_${b64url(randomBytes(16))}`, name, model: "iPhone 17 Pro", system: "iOS 27.1", deviceKey: revoked ? "" : spki(p256().publicKey), presenceKey: spki(p256().publicKey), pendingPresenceKey: null,
+		channelKey: b64url(randomBytes(32)), recordKey: spki(p256().publicKey), attestKeyId: "", build: "7", suspendedAt: null, pairedAt: Date.now() - 60_000, lastSeenAt: null, lastPath: "home", revokedAt: revoked ? Date.now() - 60_000 : null,
+		...(revoked ? { relayOwed: true as const } : {}),
+	});
+	/** The record as a Mac left it: this pairing, these devices, remote access and the relay on at `at`. */
+	const from = async (pairing: string, devices: Device[], relaySwitch = true) => {
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Devices);
+			Object.assign(doc, { pairing, relay: at, devices, macKeys: { identity: spki(p256().publicKey), channel: b64url(randomBytes(32)), record: spki(p256().publicKey), relay: spki(p256().publicKey), secureEnclave: false } });
+			doc.remote = { ...doc.remote, preview: true, on: true, relay: relaySwitch };
+		}, context);
+		await rewire();
+	};
+	const saved = { ...remoteHooks };
+	const told: any[] = [];
+	let registers: string[] = [];
+	/** What pi² Remote says at once, and what it says once the relay has answered this Mac (`settled`). */
+	let first: Record<string, unknown> | null = null;
+	let settled: Record<string, unknown> | null = null;
+	const asked: boolean[] = [];
+	Object.assign(remoteHooks, {
+		toHelper: (event: any) => {
+			told.push(event);
+			if (event.kind === "register") {
+				const given = b64url(randomBytes(16));
+				registers.push(given);
+				setTimeout(() => void helperReported({ pairing: given }), 10);
+			}
+		},
+		ready: async () => ({ addresses: ["127.0.0.1:4242"] }),
+		addresses: () => ["127.0.0.1:4242"],
+		changed: () => {},
+		closeSessions: () => {},
+		helper: () => ({ running: true, stoppedInLastHour: 0, relay: first }),
+		relayWord: async (_within: number, wantSettled?: boolean) => {
+			asked.push(wantSettled === true);
+			if (wantSettled !== true) return first;
+			// As remote.ts does: the word reaches the devices' record before the waiter sees it.
+			if (settled !== null) relayHeard(settled);
+			return settled;
+		},
+		lastRelayWord: () => first,
+	});
+	const client = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	const pairStart = async () => {
+		const { payload } = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+		return new URL(payload).searchParams.get("p");
+	};
+	const cancel = () => deviceRequests["devices.pairCancel"]!({}, client);
+	const connecting = { available: false, state: "connecting", registered: "here", address: at };
+	const ready = { available: true, state: "ready", registered: "here", address: at };
+	const unknown = (word = "unknown-pairing", address = at) => ({ available: false, state: "stopped", why: `the relay refused, saying ${word}`, refused: word, registered: "here", address });
+	const reset = () => {
+		told.length = 0;
+		registers = [];
+		asked.length = 0;
+	};
+
+	// (1) The owner's case: a pairing of an earlier run with nothing on it. pi² Remote, started for the code, is still
+	// connecting; the relay answers unknown-pairing. The engine forgets the pairing and registers a new one, and the code
+	// names that.
+	const dead = b64url(randomBytes(16));
+	await from(dead, []);
+	reset();
+	first = connecting;
+	settled = unknown();
+	const renewed = await pairStart();
+	assert.deepEqual(asked, [false, true], "the relay's answer to this Mac awaited, pi² Remote still connecting");
+	assert.ok(renewed !== dead && renewed === registers[0], `the code names a new pairing: ${renewed}`);
+	const kinds = told.map((event) => event.kind);
+	assert.ok(kinds.indexOf("forgetPairing") !== -1 && kinds.indexOf("forgetPairing") < kinds.indexOf("register") && kinds.indexOf("register") < kinds.indexOf("openJoin"), `the old pairing forgotten, a new one registered, then the window opened: ${kinds.join(" ")}`);
+	assert.deepEqual(told.find((event) => event.kind === "forgetPairing"), { kind: "forgetPairing", pairing: dead });
+	assert.equal(devicesState().pairing, renewed);
+	await helperReported({ pairing: dead });
+	assert.equal(devicesState().pairing, renewed, "the forgotten pairing is never taken back from pi² Remote");
+	assert.equal(devicesEvent().unknownAtRelay, undefined, "and the page is told nothing of the old pairing's word");
+	await cancel();
+	step("devices.pairStart, a pairing of an earlier run with no phone, nothing owed, and the relay saying unknown-pairing: pi² Remote's answer awaited, the pairing forgotten and a new one registered as a first pairing is, and the code names the new one (#1199)");
+
+	// (2) The same, the relay knowing the pairing: kept. And `deleted` is taken as unknown-pairing is.
+	const known = b64url(randomBytes(16));
+	await from(known, []);
+	reset();
+	first = connecting;
+	settled = ready;
+	assert.equal(await pairStart(), known, "the relay takes this Mac as the pairing's: kept");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
+	await cancel();
+	reset();
+	first = connecting;
+	settled = null;
+	assert.equal(await pairStart(), known, "no answer from the relay within the wait (down, unreachable): kept, and the home path pairs");
+	await cancel();
+	reset();
+	first = unknown("deleted");
+	relayHeard(first);
+	const afterDeleted = await pairStart();
+	assert.ok(afterDeleted !== known && afterDeleted === registers[0] && asked.length === 1, "the relay's word already heard (deleted): no wait, a new pairing");
+	await cancel();
+	step("devices.pairStart keeps a pairing the relay takes, or whose relay does not answer within the wait; the relay's deleted is taken as unknown-pairing, and a word already heard needs no wait");
+
+	// (3) A pairing this engine registered: kept while young; past PENDING_FRESH_MS, by either clock, registered anew
+	// before the code opens, with no word from the relay at all, so that the window does not outlast the relay's 15 minutes.
+	first = ready;
+	settled = ready;
+	reset();
+	const young = devicesState().pairing;
+	assert.equal(await pairStart(), young, "registered by this engine a moment ago: kept");
+	await cancel();
+	assert.equal(PENDING_FRESH_MS, 9 * 60_000, "nine minutes: the five-minute window and a minute for the claim end before the relay's fifteen");
+	const realNow = Date.now;
+	Date.now = () => realNow() + PENDING_FRESH_MS + 1_000;
+	try {
+		reset();
+		const byWall = await pairStart();
+		assert.ok(byWall !== young && byWall === registers[0], "past it by the wall clock: a new pairing");
+		assert.deepEqual(told.find((event) => event.kind === "forgetPairing"), { kind: "forgetPairing", pairing: young });
+		await cancel();
+	} finally {
+		Date.now = realNow;
+	}
+	const wallYoung = devicesState().pairing;
+	const realMonotonic = performance.now;
+	const set = (now: () => number) => Object.defineProperty(performance, "now", { value: now, configurable: true, writable: true });
+	// The Mac's clock set back, or a sleep the monotonic clock did not count: the older of the two counts.
+	Date.now = () => realNow() - 3_600_000;
+	set(() => realMonotonic.call(performance) + PENDING_FRESH_MS + 1_000);
+	try {
+		reset();
+		const byMonotonic = await pairStart();
+		assert.ok(byMonotonic !== wallYoung && byMonotonic === registers[0], "past it by the monotonic clock, the wall clock set back an hour: a new pairing");
+		await cancel();
+	} finally {
+		Date.now = realNow;
+		set(realMonotonic);
+		delete (performance as unknown as Record<string, unknown>).now;
+	}
+	step("devices.pairStart registers anew a pairing this engine registered more than nine minutes ago with nothing on it, by the wall clock or the monotonic one, whichever is older, with no word from the relay; a younger one is kept");
+
+	// (4) Nothing is forgotten on the relay's word while something is kept: a phone paired, or a revocation owed.
+	const alex = made("Alex's iPhone");
+	for (const [what, devices] of [
+		["a phone paired", [alex]],
+		["a revocation owed to the relay", [made("Old iPhone", true)]],
+	] as const) {
+		const kept = b64url(randomBytes(16));
+		await from(kept, [...devices]);
+		reset();
+		first = unknown();
+		relayHeard(first);
+		assert.deepEqual(devicesEvent().unknownAtRelay, { word: "unknown-pairing", renews: false }, `the page is told, and that the person must start again: ${what}`);
+		await assert.rejects(deviceRequests["devices.pairStart"]!({}, client), (error: Error) => error.message === PAIRING_UNKNOWN_AT_RELAY, `no code: ${what}`);
+		assert.ok(devicesState().pairing === kept && !told.some((event) => ["forgetPairing", "register", "openJoin"].includes(event.kind)), `nothing forgotten, registered or opened: ${what}`);
+		assert.equal(devicesEvent().pairingWindow, null);
+	}
+	// With the relay switch off, a code names no relay: the relay's word does not hold, and the code opens as before.
+	await harness.commit(async (tx) => void ((await tx.doc(Devices)).remote.relay = false), context);
+	await rewire();
+	first = { available: false, state: "off", registered: "here", address: at };
+	assert.equal(devicesEvent().unknownAtRelay, undefined, "the relay switch off: no word held");
+	reset();
+	const offCode = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+	assert.equal(new URL(offCode.payload).searchParams.get("u"), NO_RELAY, "a code for this Mac's network, naming no relay");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
+	await cancel();
+	step("with a phone paired or a revocation owed, the relay's unknown-pairing forgets nothing and opens no code: the page is told the person must start again; with the relay switch off the code names no relay and opens as before");
+
+	// (5) A window open for the pairing when the word comes: closed, in words that say what to do.
+	const windowed = b64url(randomBytes(16));
+	await from(windowed, [made("Sam's iPhone")]);
+	first = ready;
+	reset();
+	assert.equal(await pairStart(), windowed);
+	relayHeard(unknown());
+	assert.ok(devicesEvent().pairingWindow === null && devicesEvent().closed?.why === UNKNOWN_CLOSED, "phones paired: the window closed, starting again said");
+	const lone = b64url(randomBytes(16));
+	await from(lone, []);
+	first = ready;
+	settled = ready;
+	reset();
+	assert.equal(await pairStart(), lone);
+	relayHeard(unknown());
+	assert.ok(devicesEvent().pairingWindow === null && devicesEvent().closed?.why === UNKNOWN_CLOSED_RENEWS, "no phone: the window closed, a new code said");
+	assert.deepEqual(devicesEvent().unknownAtRelay, { word: "unknown-pairing", renews: true }, "and the page is told the next code makes a new pairing");
+	relayHeard(ready);
+	assert.equal(devicesEvent().unknownAtRelay, undefined, "the relay taking this Mac as the pairing's again forgets the word");
+	// Words that are not about this pairing at this relay hold nothing.
+	for (const [what, word] of [
+		["another address", unknown("unknown-pairing", "ws://127.0.0.1:10/v1")],
+		["a pairing registered elsewhere", { ...unknown(), registered: "another-relay" }],
+		["another refusal", unknown("signature")],
+		["not stopped", { ...unknown(), state: "down" }],
+	] as const) {
+		relayHeard(word as Record<string, unknown>);
+		assert.equal(devicesEvent().unknownAtRelay, undefined, `nothing held: ${what}`);
+	}
+	step("a window open for the pairing closes when the relay says it does not know it, saying to start again or to pair again; a ready forgets the word; a word about another address, another registration, another refusal or another state holds nothing");
+
+	// (6) Starting again for it, with phones paired: the person's yes, as for another relay; refused once the word is gone.
+	const sam = made("Sam's iPhone");
+	const ours = b64url(randomBytes(16));
+	await from(ours, [sam]);
+	first = ready;
+	reset();
+	await assert.rejects(deviceRequests["devices.startAgain"]!({}, client), (error: Error) => error.message === NOTHING_TO_START_AGAIN, "the relay takes the pairing: nothing to start again");
+	first = unknown();
+	relayHeard(first);
+	// The word gone while pi² Remote's is awaited: what the person's yes was about no longer holds.
+	const relayWordBefore = remoteHooks.relayWord;
+	remoteHooks.relayWord = async () => {
+		relayHeard(ready);
+		return ready;
+	};
+	await assert.rejects(deviceRequests["devices.startAgain"]!({}, client), (error: Error) => error.message === NOTHING_TO_START_AGAIN, "the relay took the pairing meanwhile");
+	assert.ok(devicesState().pairing === ours && activeDevices().length === 1 && told.length === 0, "nothing revoked, forgotten or sent");
+	remoteHooks.relayWord = relayWordBefore;
+	first = unknown();
+	relayHeard(first);
+	const answer = (await deviceRequests["devices.startAgain"]!({}, client)) as { revoked: string[] };
+	assert.deepEqual(answer.revoked, [sam.id], "the phone revoked");
+	assert.equal(devicesState().pairing, null, "and the pairing forgotten");
+	assert.deepEqual(told.map((event) => event.kind), ["revoke", "forgetPairing"]);
+	assert.equal(devicesEvent().unknownAtRelay, undefined);
+	reset();
+	first = { available: false, state: "unavailable", reason: "no-pairing", address: at };
+	const afterAgain = await pairStart();
+	assert.ok(afterAgain !== ours && afterAgain === registers[0], "the next code registers a new pairing");
+	await cancel();
+	step("devices.startAgain for a pairing the relay says it does not know, with a phone paired: the phone revoked and the pairing forgotten on the person's yes, and the next code registers anew; refused when the relay takes the pairing, or takes it again while pi² Remote's word is awaited");
+
+	// (7) The relay's address changed with a pairing held and no phone (#1199's second part): pi² Remote is not running,
+	// and no word is kept for the new address. The engine asks it at once, without holding the request, and the page is
+	// told no code is offered until it has said; then where the pairing is registered.
+	const held = b64url(randomBytes(16));
+	await from(held, []);
+	const moved = "ws://127.0.0.1:10/v1";
+	let kept: Record<string, unknown> | null = null;
+	let readies = 0;
+	let release = () => {};
+	const said = new Promise<void>((resolve) => (release = resolve));
+	const wantedWhileAsked: boolean[] = [];
+	Object.assign(remoteHooks, {
+		lastRelayWord: () => kept,
+		ready: async () => {
+			readies += 1;
+			return { addresses: [] };
+		},
+		relayWord: async () => {
+			wantedWhileAsked.push(helperWanted());
+			await said;
+			kept = { available: false, state: "unavailable", reason: "another-relay", registered: "another-relay", address: moved };
+			return kept;
+		},
+	});
+	const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(helperWanted(), false, "no phone and no code: pi² Remote not wanted");
+	await deviceRequests["devices.set"]!({ relayAddress: moved }, client);
+	assert.equal(devicesEvent().relayWordAwaited, true, "the page is told the word is awaited, and offers no code meanwhile");
+	await tick();
+	assert.deepEqual([readies, wantedWhileAsked], [1, [true]], "pi² Remote started and kept wanted while its word is awaited");
+	release();
+	await tick();
+	assert.equal(devicesEvent().relayWordAwaited, undefined, "no longer awaited once said");
+	assert.equal(devicesEvent().pairingRegistered, "another-relay", "and the page is told the pairing belongs to another relay, so it offers to start again");
+	assert.equal(helperWanted(), false, "pi² Remote no longer wanted");
+	await deviceRequests["devices.watch"]!({}, client);
+	assert.equal(readies, 1, "a word kept for this address: not asked again when the page opens");
+	kept = null;
+	await deviceRequests["devices.watch"]!({}, client);
+	assert.equal(readies, 1, "nor within the minute for the same pairing and address");
+	// A pi² Remote that cannot start: nothing thrown to the request, and the page no longer told a word is awaited.
+	remoteHooks.ready = async () => {
+		throw new Error("pi² Remote is not part of this engine.");
+	};
+	const answered = await deviceRequests["devices.set"]!({ relayAddress: "ws://127.0.0.1:11/v1" }, client);
+	assert.ok(answered !== undefined);
+	await tick();
+	assert.ok(devicesEvent().relayWordAwaited === undefined && helperWanted() === false, "pi² Remote could not be asked: nothing awaited, nothing wanted");
+	step("with a pairing held and no phone, a new relay address or the page opening has pi² Remote asked where the pairing is registered, without holding the request: wanted meanwhile, the page told no code is offered until it says, then told where; not asked again while a word is kept, nor within the minute; a pi² Remote that cannot start leaves nothing awaited (#1199)");
+
+	// From here, a pairing this engine registers at `at`, with pi² Remote's word that it is registered here.
+	const hereWord = (state: string, more: Record<string, unknown> = {}) => ({ available: state === "ready", state, registered: "here", address: at, ...more });
+	Object.assign(remoteHooks, {
+		ready: async () => ({ addresses: ["127.0.0.1:4242"] }),
+		relayWord: async (_within: number, wantSettled?: boolean) => {
+			asked.push(wantSettled === true);
+			return wantSettled === true ? settled : first;
+		},
+		lastRelayWord: () => first,
+	});
+	const registerFresh = async () => {
+		await from(b64url(randomBytes(16)), []);
+		await harness.commit(async (tx) => void ((await tx.doc(Devices)).pairing = null), context);
+		await rewire();
+		first = { available: false, state: "unavailable", reason: "no-pairing", address: at };
+		reset();
+		const made = await pairStart();
+		await cancel();
+		assert.ok(made !== null && made === devicesState().pairing && made === registers[0], "a pairing registered by this engine");
+		return made!;
+	};
+	const later = async <T>(by: number, body: () => Promise<T>): Promise<T> => {
+		const realNow = Date.now;
+		Date.now = () => realNow() + by;
+		try {
+			return await body();
+		} finally {
+			Date.now = realNow;
+		}
+	};
+
+	// (8) Two codes asked for at once at the nine-minute edge (#1220's security read): the first waits for pi² Remote,
+	// the second closes the first's placeholder and opens a code on the pairing, still young; the nine minutes pass, and
+	// the first goes on. It must not forget the pairing the second's open code names.
+	const overlapped = await registerFresh();
+	let letFirstOn = () => {};
+	const firstHeld = new Promise<void>((resolve) => (letFirstOn = resolve));
+	let readyCalls = 0;
+	remoteHooks.ready = async () => {
+		readyCalls += 1;
+		if (readyCalls === 1) await firstHeld;
+		return { addresses: ["127.0.0.1:4242"] };
+	};
+	first = hereWord("ready");
+	settled = hereWord("ready");
+	reset();
+	const firstCode = deviceRequests["devices.pairStart"]!({}, client);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	const secondCode = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+	assert.equal(new URL(secondCode.payload).searchParams.get("p"), overlapped, "the second code names the pairing, still young");
+	await later(PENDING_FRESH_MS + 1_000, async () => {
+		letFirstOn();
+		await assert.rejects(firstCode, /closed while it started/, "the first, its placeholder closed by the second, stops");
+	});
+	assert.equal(devicesState().pairing, overlapped, "the pairing the open code names is kept");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), `nothing forgotten or registered: ${told.map((event) => event.kind).join(" ")}`);
+	assert.notEqual(devicesEvent().pairingWindow, null, "and the second code's window is still open");
+	await cancel();
+	remoteHooks.ready = async () => ({ addresses: ["127.0.0.1:4242"] });
+	step("two codes asked for at once at the nine-minute edge: the one whose placeholder the other closed forgets nothing, and the other's open code keeps the pairing it names (#1220's security read)");
+
+	// (9) Starting again for a pairing the relay said it does not know, with a phone paired: the relay takes the pairing
+	// again (`ready`) after startAgain has read its word and before its commit writes. The word is read again inside the
+	// commit (`still`), so nothing is revoked or forgotten (#1220's security read, suggestion 2).
+	const phone = made("Alex's iPhone");
+	const stillOurs = b64url(randomBytes(16));
+	await from(stillOurs, [phone]);
+	first = unknown();
+	relayHeard(first);
+	reset();
+	const commitBefore = harness.commit.bind(harness);
+	(harness as unknown as { commit: typeof commitBefore }).commit = (async (body: Parameters<typeof commitBefore>[0], ...rest: unknown[]) =>
+		commitBefore(async (tx) => {
+			relayHeard(hereWord("ready"));
+			return body(tx);
+		}, ...(rest as [typeof context]))) as typeof commitBefore;
+	try {
+		await assert.rejects(deviceRequests["devices.startAgain"]!({}, client), (error: Error) => error.message === START_AGAIN_CHANGED, "the relay took the pairing again during the commit");
+	} finally {
+		(harness as unknown as { commit: typeof commitBefore }).commit = commitBefore;
+	}
+	assert.ok(devicesState().pairing === stillOurs && activeDevices().some((one) => one.id === phone.id), "the phone still paired, and the pairing kept");
+	assert.ok(!told.some((event) => event.kind === "revoke" || event.kind === "forgetPairing"), "and nothing told to pi² Remote");
+	step("devices.startAgain for a pairing the relay said it does not know reads the word again inside its commit: the relay taking the pairing again just then revokes and forgets nothing (#1220's security read)");
+
+	// (10) A phone paired on a pairing this engine registered, then revoked, the relay's removal answered: nothing is kept,
+	// but the relay added a phone, so the pairing is no longer pending there. Past nine minutes it is kept while the relay
+	// takes it, and not registered anew (#1220's security read, suggestion 3).
+	const unpended = await registerFresh();
+	const once: Device = { ...made("Once Paired", true), pairedAt: Date.now() };
+	delete once.relayOwed;
+	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(once), context);
+	await rewire();
+	first = hereWord("ready");
+	settled = hereWord("ready");
+	reset();
+	const afterOnce = await later(PENDING_FRESH_MS + 1_000, pairStart);
+	assert.equal(afterOnce, unpended, "past nine minutes, a pairing a phone was once added to is kept while the relay takes it");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
+	await cancel();
+	step("a pairing this engine registered that a phone was paired on, since revoked with nothing owed, is not registered anew at nine minutes: the relay added a phone, so it is no longer pending (#1220's security read)");
+
+	// (11) Past nine minutes with the relay out of reach: the old pairing is kept, since a new registration would fail and
+	// leave no code, where the old one still pairs at home. Registered anew once the relay answers (#1220's security
+	// read, suggestion 4).
+	const unreached = await registerFresh();
+	for (const [what, now, then, waited] of [
+		["pi² Remote still connecting, then the relay down", hereWord("connecting"), hereWord("down", { why: "the connection to the relay was lost", retryAt: Date.now() + 30_000 }), true],
+		["pi² Remote still connecting, and no answer within the wait", hereWord("connecting"), null, true],
+		["the relay down already", hereWord("down", { why: "the connection to the relay was lost", retryAt: Date.now() + 30_000 }), null, false],
+	] as const) {
+		first = now;
+		settled = then;
+		reset();
+		const kept = await later(PENDING_FRESH_MS + 1_000, pairStart);
+		assert.equal(kept, unreached, `kept: ${what}`);
+		assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), `nothing forgotten or registered: ${what}`);
+		assert.equal(asked.includes(true), waited, `the relay's answer awaited only while connecting: ${what}`);
+		await cancel();
+	}
+	first = hereWord("connecting");
+	settled = hereWord("ready");
+	reset();
+	const reached = await later(PENDING_FRESH_MS + 1_000, pairStart);
+	assert.ok(reached !== unreached && reached === registers[0], "the relay answering: a new pairing");
+	await cancel();
+	step("past nine minutes, a pairing this engine registered is kept while the relay is down or silent, so that a code still opens at home; registered anew once the relay answers this Mac (#1220's security read)");
+
+	Object.assign(remoteHooks, saved);
+	await harness.close(context);
+}
+
 // ---- A new Face ID key against a real store (#786): the log's kept share, and the races of a save under way
 
 {
@@ -3984,11 +4406,11 @@ try {
 		};
 		// Measured as in step 1 (#1030): eight rounds of each (sixteen for the title), alternating which comes first, and the
 		// differences held in the result, which each assertion below takes its own figure of. A task is handed to an item of
-		// its own each round, since an item assigned once takes the same task no further. The path takes the median, as the
-		// step above says. The task and the title stay on the mean, with the rounds shown in their messages: with the
-		// task's guard out the median passed in one run of two (#1030), so the mean, which read 170 and 209 MB against the
-		// 69 MB bound, is kept; with the title's out, its fault's median (70.5 in the guard-out run of #1030) is not clearly
-		// above the one-text bound.
+		// its own each round, since an item assigned once takes the same task no further. The path takes the least of its
+		// rounds, as #1219 says below. The task and the title stay on the mean, with the rounds shown in their messages:
+		// with the task's guard out the median passed in one run of two (#1030), so the mean, which read 170 and 209 MB
+		// against the 69 MB bound, is kept; with the title's out, its fault's median (70.5 in the guard-out run of #1030) is
+		// not clearly above the one-text bound.
 		const grew = (one: { before: number; peak: number }) => one.peak - one.before;
 		const mean = (values: number[]) => values.reduce((sum, one) => sum + one, 0) / values.length;
 		const median = (values: number[]) => { const sorted = [...values].sort((one, another) => one - another); const middle = sorted.length / 2; return sorted.length % 2 ? sorted[Math.floor(middle)]! : (sorted[middle - 1]! + sorted[middle]!) / 2; };
@@ -4002,7 +4424,7 @@ try {
 				if (!tableFirst) tableRounds.push(await cost(`huge-${what}-table-${round}`, "variables.set", { agentId: "forge", name: "HUGE", value: huge }));
 			}
 			const differences = sizedRounds.map((one, index) => grew(one) - grew(tableRounds[index]!));
-			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), median: median(differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
+			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), median: median(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
 		};
 		const hugeItem = (await app.call("work.create", { projectId: made.id, title: "Huge" })).id;
 		let items = 0;
@@ -4038,14 +4460,15 @@ try {
 		// sixteen rounds because its reading moves by a whole text in a round: the mean of eight landed on 33 to 35 MB,
 		// half of its bound, in four runs of five.
 		const { id: renamed } = (await ask("conversation.create", { model: demo })).result;
-		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: string; method: string; rounds: number; texts: number; measure: "mean" | "median" })[] = [];
+		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: string; method: string; rounds: number; texts: number; measure: "mean" | "median" | "least" })[] = [];
 		for (const [what, method, params, rounds, texts, measure] of [
-			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8, 2, "median"],
+			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8, 2, "least"],
 			["title", "conversation.rename", { id: renamed, title: huge }, 16, 1, "mean"],
 		] as const)
 			reads.push({ what, method, texts, measure, ...(await againstTable(what, method, () => params, rounds)) });
 		// Both figures are printed before either is checked, so that one run shows what the summary does with both fields.
-		for (const read of reads) console.log(`    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms; the ${read.measure} of its ${read.rounds} rounds grew the engine by ${mb(read.measure === "median" ? read.median : read.more)} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})`);
+		const figureOf = (read: (typeof reads)[number]) => (read.measure === "median" ? read.median : read.measure === "least" ? read.least : read.more);
+		for (const read of reads) console.log(`    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms; the ${read.measure} of its ${read.rounds} rounds grew the engine by ${mb(figureOf(read))} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})`);
 		// The path's own bound, as the typed text's above (#1030): an engine of the test's own, held to the same heap, is
 		// sent the same 66 MiB path four times over, and every round is refused with it still up. Measured on a quiet Mac at
 		// `nice -n 15`, with the summary made for every refused request in `engine/src/remote.ts`'s `deviceRequest` by hand
@@ -4053,11 +4476,22 @@ try {
 		// summary made. The title is not held to the heap: made for a refused title alone, the summary is a copy the engine
 		// makes and drops, 19 MB of resident size under its bound (the mean of its rounds above reads it), and at this limit
 		// the engine lives, ten runs of ten: the title keeps the mean of its rounds, and its time assertion is what fails
-		// for that fault, as #1040 said. Both fields keep that mean too, asserted where #1060 asserts it: it catches one copy
+		// for that fault, as #1040 said. The title keeps that mean too, asserted where #1060 asserts it: it catches one copy
 		// the heap lets through, as a single 69 MB text made and dropped would pass at 448 MB.
+		//
+		// The path's figure is the least of its rounds, where it was the median (#1219). One reading of the engine's resident
+		// size moves by whole texts — the line's own copy still there, or collected, when the next round's start is taken — so
+		// a round of the path reads from four texts under the table's refusal to four over it, most rounds two either way, and
+		// the median of an even number of them lands on the bound itself: `main` failed on 2026-12-02 with rounds 277, 138,
+		// -138, 138, -138, 138, -277, 139 MB, and its median, 138,412,032 bytes or a shade over, against the bound of exactly
+		// that. A fault is not such a step: the summary reading the 66 MiB path costs 742 and 836 MB in every round (the two
+		// fault runs of #1030), so its least round is texts over the bound, which is what the bound is there to catch. What
+		// the least no longer reaches is a fault costing under two texts in a round: that is inside this reading's own step,
+		// which the median only reached by sitting on the bound. The heap the engine of the test's own may not grow past,
+		// asserted everywhere, is what holds the path to its own copy.
 		const boundedPath = await (await boundedNow()).flood("path", "files.preview", async () => ({ id: await (await boundedNow()).conversation(), path: "/ŧ".repeat(huge.length / 2) }), BOUNDED_ROUNDS);
 		for (const read of reads) {
-			const figure = read.measure === "median" ? read.median : read.more;
+			const figure = figureOf(read);
 			memoryOnlySaid(figure <= read.texts * huge.length, `with the engine grown by ${mb(figure)} MB more than the table's refusal of the same line, in the ${read.measure} of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB ${read.what} would show in every round`);
 			if (read.what === "path") assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
 			assert.equal(read.sized.reply.error, overTheRest, `a ${read.what} of 66 MiB is past the rest's count`);
@@ -4590,6 +5024,12 @@ try {
 		await app.until("the relay's state on the Devices page", () => app.devicesEvents.at(-1)?.helper?.relay?.state === "down");
 		assert.match((await remote.call("remote.state", { relay: { available: "no" } })).error, /relay's state is not one/);
 		assert.match((await remote.call("remote.state", { relay: { available: false, state: "gone" } })).error, /relay's state is not one/);
+		// The relay's own word a stop names (#1199): only with `stopped`, and only a word as RemoteKit reads one.
+		assert.match((await remote.call("remote.state", { relay: { available: false, state: "down", refused: "unknown-pairing" } })).error, /relay's state is not one/);
+		assert.match((await remote.call("remote.state", { relay: { available: false, state: "stopped", refused: "Unknown Pairing" } })).error, /relay's state is not one/);
+		assert.match((await remote.call("remote.state", { relay: { available: false, state: "stopped", refused: "a".repeat(33) } })).error, /relay's state is not one/);
+		assert.deepEqual((await remote.call("remote.state", { relay: { available: false, state: "stopped", why: "the relay refused, saying update-required", refused: "update-required" } })).result, {});
+		await app.until("the relay's word on the Devices page", () => app.devicesEvents.at(-1)?.helper?.relay?.refused === "update-required");
 	}
 	step("the mailbox: a request a phone left is checked again, handled on the path mailbox and taken, with a receipt left for the phone; the same item again is refused and taken with no receipt; remote.state carries the relay path's state to the Devices page; a widening request by mailbox is on disk before it is taken and the person is told; a fault by mailbox gets the fixed refusal");
 

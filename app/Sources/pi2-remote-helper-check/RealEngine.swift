@@ -295,7 +295,10 @@ enum RealEngine {
 		let helpers = bundle.appendingPathComponent("Contents/Helpers/pi² Remote.app/Contents/MacOS", isDirectory: true)
 		try! FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
 		try! FileManager.default.createDirectory(at: bundle.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
-		try! FileManager.default.copyItem(at: helper, to: helpers.appendingPathComponent("pi² Remote"))
+		// Started again on the same data folder, as at the next launch (#1199): the bundle made the first time is used again.
+		if !FileManager.default.fileExists(atPath: helpers.appendingPathComponent("pi² Remote").path) {
+			try! FileManager.default.copyItem(at: helper, to: helpers.appendingPathComponent("pi² Remote"))
+		}
 		helperInfo(helpers.appendingPathComponent("pi² Remote"))
 		let peer = bundle.appendingPathComponent("Contents/MacOS/pi2-peer")
 		try! "#!/bin/sh\necho '{\"app\":true,\"why\":\"a stand-in takes every connection for the app'\"'\"'s\"}'\n".write(to: peer, atomically: true, encoding: .utf8)

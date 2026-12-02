@@ -341,11 +341,12 @@ final class Replay: EngineSessionHost {
 
     /// A `github` event as the engine sends one for a project with a repository attached, taken from the phone's test
     /// fixture: the recording's own holds no project, so this is what the `github` reading is decoded against.
+    /// Keep a legacy class beside a numeric tier to check that only the latter is read as a tier.
     private static let githubEvent = """
         {"projects": {"p-1": {"state": "ok", "readAt": 1795359420000, "reading": true, "error": null,
           "issues": [
             {"id": 7, "title": "Open one", "text": "", "state": "open", "class": "local", "takenBy": null, "notes": [], "updatedAt": 1795359540000},
-            {"id": 8, "title": "Newer open one", "text": "", "state": "open", "takenBy": null, "notes": [], "updatedAt": 1795359599000},
+            {"id": 8, "title": "Newer open one", "text": "", "state": "open", "tier": 2, "takenBy": null, "notes": [], "updatedAt": 1795359599000},
             {"id": 9, "title": "Held", "state": "in_progress", "takenBy": {"agentId": "forge", "conversationId": 21}, "notes": [], "updatedAt": 1795359600000},
             {"id": 3, "title": "Closed", "state": "done", "takenBy": null, "notes": [], "result": "Shipped.", "updatedAt": 1795359600000, "partial": true}],
           "pulls": [

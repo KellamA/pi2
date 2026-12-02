@@ -1,4 +1,5 @@
 
+import CoreFoundation
 import Foundation
 
 /// A project's work in the demo (#694), as the engine answers it for a list pi² keeps (`engine/src/work.ts`): `work.list`,
@@ -29,18 +30,14 @@ extension DemoScript {
             let project = try DemoWork.project(request, world: world, writing: true)
             let title = try DemoWork.title(request.params["title"])
             let text = try DemoWork.text(request.params["text"]) ?? ""
-            var modelClass: Any = NSNull()
-            if let given = request.params["class"], !(given is NSNull) {
-                guard let named = given as? String, ["local", "cloud"].contains(named) else { throw DemoRefusal("class must be local, cloud, or null") }
-                modelClass = named
-            }
+            let tier = try DemoWork.tier(request.params["tier"] ?? NSNull())
             let items = DemoWork.items(project, world: world)
             // On GitHub, issues and pull requests are numbered in one sequence.
             let pulls = DemoGitHub.listing(project, world: world)?["pulls"] as? [[String: Any]] ?? []
             let id = ((items.compactMap { ($0["id"] as? NSNumber)?.intValue } + pulls.compactMap { ($0["number"] as? NSNumber)?.intValue }).max() ?? 0) + 1
             let now = world.now
             var item: [String: Any] = [
-                "id": id, "title": title, "text": text, "state": "open", "class": modelClass, "takenBy": NSNull(), "notes": [Any](),
+                "id": id, "title": title, "text": text, "state": "open", "tier": tier, "takenBy": NSNull(), "notes": [Any](),
                 "result": NSNull(), "filedBy": ["kind": "person"], "createdAt": now, "updatedAt": now, "closedAt": NSNull(),
             ]
             if DemoGitHub.listing(project, world: world) != nil {
@@ -73,6 +70,13 @@ extension DemoScript {
 @MainActor
 enum DemoWork {
     static let states = ["open", "in_progress", "waiting", "blocked", "done", "dropped"]
+    static func tier(_ given: Any?) throws -> Any {
+        if given is NSNull { return NSNull() }
+        if let value = given as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+           let number = Int(exactly: value.doubleValue), (1...4).contains(number) { return number }
+        throw DemoRefusal("tier must be 1, 2, 3, 4, or null")
+    }
+
     static let actions = ["file", "take", "assign", "release", "wait", "block", "resume", "finish", "close", "reopen", "note", "edit", "classify"]
     private static let held = ["in_progress", "waiting", "blocked"]
     private static let closed = ["done", "dropped"]
@@ -170,11 +174,7 @@ enum DemoWork {
         let text = params["text"]
         guard text == nil || text is String else { throw DemoRefusal("text must be text") }
         if action == "classify" {
-            let given = params["class"]
-            guard given == nil || given is NSNull || ["local", "cloud"].contains(given as? String ?? "") else {
-                throw DemoRefusal("class must be local, cloud, or null")
-            }
-            item["class"] = given ?? NSNull()
+            item["tier"] = try tier(params["tier"])
         }
         if row.to == "as" {
             guard let closing = params["as"] as? String, closed.contains(closing) else { throw DemoRefusal("as must be done or dropped") }

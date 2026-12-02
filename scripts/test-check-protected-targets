@@ -241,6 +241,53 @@ fresh_tree
 mkdir -p "$T/linked/app/Tests/Shadow"
 ln -s ../../Sources/pi2-peer "$T/linked/app/Tests/Shadow/inner"
 tree_case "a link inside the folder of a target outside app/Sources" "app/Tests/Shadow/inner is a symbolic link" ".targets += [$shadow | .path = \"Tests/Shadow\"]"
+# A target with no path, read from the folder SwiftPM gives it (#1187, from #1184's security read): a plugin's in
+# Plugins, not Sources; a test's in Tests, or in Sources when app/ has no Tests; and a lone target of its kind with no
+# folder of its name, the whole of that folder.
+gen='{name: "Gen", type: "plugin", dependencies: [], exclude: [], resources: [], settings: [], pluginCapability: {buildTool: {}}}'
+fresh_tree
+mkdir -p "$T/linked/app/Plugins/Gen" "$T/linked/app/Plugins/Other"
+ln -s ../../Sources/pi2-peer "$T/linked/app/Plugins/Gen/inner"
+tree_case "a link inside a plugin's folder, the plugin with no path" "app/Plugins/Gen/inner is a symbolic link" ".targets += [$gen, ($gen | .name = \"Other\")]"
+fresh_tree
+mkdir -p "$T/linked/app/Plugins"
+ln -s ../Sources/pi2-peer "$T/linked/app/Plugins/inner"
+tree_case "a link in the Plugins folder, a lone plugin with no path and no folder of its name" "app/Plugins/inner is a symbolic link" ".targets += [$gen]"
+fresh_tree
+tree_case "a lone test target with no path, in a package with no Tests folder" "Checks: it is built from Sources, which holds RemoteKit's folder" ".targets += [{name: \"Checks\", type: \"test\", dependencies: [], exclude: [], resources: [], settings: []}]"
+# A name or path with a backslash keeps it, as SwiftPM does (#1187's security read): the plugin G\en, read from
+# Plugins/G\en as Gen is from Plugins/Gen; a path through a link with one in its name. And a name with a control
+# character in it is refused, not read.
+fresh_tree
+mkdir -p "$T/linked/app/Plugins/G\\en" "$T/linked/app/Plugins/Other"
+ln -s ../../Sources/pi2-peer "$T/linked/app/Plugins/G\\en/inner"
+backslashed='{name: "G\\en", type: "plugin", dependencies: [], exclude: [], resources: [], settings: [], pluginCapability: {buildTool: {}}}'
+tree_case "a link inside the folder of a plugin named with a backslash" 'app/Plugins/G\en/inner is a symbolic link' ".targets += [$backslashed, ($gen | .name = \"Other\")]"
+fresh_tree
+ln -s pi2-peer "$T/linked/app/Sources/Other\\x"
+tree_case "a path with a backslash through a link to pi2-peer's folder" 'Shadow: it is built from Sources/Other\x, which leads through a link to pi2-peer'\''s folder' ".targets += [$shadow | .path = \"Sources/Other\\\\x\"]"
+fresh_tree
+tree_case "a target with a tab in its name" "has a control character in its name, path or sources" ".targets += [$shadow | .name = \"Sha\\tdow\"]"
+# Letter case, as SwiftPM matches a folder's entries (#1187's security read): a lone plugin gen beside Plugins/Gen is
+# built from the whole of Plugins, a link there included. (Only a disk that ignores letter case, as a Mac's does, could
+# read Plugins/gen as Plugins/Gen.)
+fresh_tree
+mkdir -p "$T/linked/app/Plugins/Gen"
+printf 'let x = 1\n' >"$T/linked/app/Plugins/Gen/plugin.swift"
+ln -s ../Sources/pi2-peer "$T/linked/app/Plugins/inner"
+tree_case "a lone plugin gen beside the folder Plugins/Gen, and a link in Plugins" "app/Plugins/inner is a symbolic link" ".targets += [$gen | .name = \"gen\"]"
+# A link in any folder SwiftPM builds targets from by default is refused, as under app/Sources, whichever target this
+# check makes of it (#1187's security read).
+for folder in Plugins Tests src; do
+	fresh_tree
+	mkdir -p "$T/linked/app/$folder/Some"
+	ln -s ../../Sources/pi2-peer "$T/linked/app/$folder/Some/inner"
+	tree_case "a link in app/$folder, no target named for its folder" "app/$folder/Some/inner is a symbolic link" "."
+done
+fresh_tree
+mkdir -p "$T/linked/app/Tests/Checks"
+jq '.targets += [{name: "Checks", type: "test", dependencies: [], exclude: [], resources: [], settings: []}]' "$T/good.json" >"$T/case.json"
+if run "$T/case.json" "$T/linked"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL a test target with no path and its folder in Tests was refused"; cat "$T/out"; fi
 # A link elsewhere in app/ that no target is built from is not refused: a build's own output has some.
 fresh_tree
 ln -s Sources/Other "$T/linked/app/Elsewhere"

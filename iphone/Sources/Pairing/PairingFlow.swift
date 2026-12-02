@@ -200,7 +200,11 @@ enum PairingFailure: Equatable, Sendable {
             // The relay's own word at the end of each, so that a refusal names itself (#1183): the first TestFlight build
             // was refused for `bundle-version`, which these words alone did not tell from a refused attestation.
             switch word {
-            case "token", "window-closed", "window-ended", "unknown-pairing":
+            case "unknown-pairing":
+                // The relay does not know the pairing this code names (#1199): most often one no iPhone joined within 15
+                // minutes, which the relay forgets; a new code from the Mac makes a new one, or the Mac says what to do.
+                "pi²'s relay doesn't know your Mac's pairing, so this code can't be used through it. On your Mac, open pi² › Settings › Devices: it says what to do, most often Pair an iPhone again for a new code (the relay says “\(word)”)."
+            case "token", "window-closed", "window-ended":
                 "The code was used already, has closed, or isn't this Mac's. On your Mac, start pairing again for a new code (the relay says “\(word)”)."
             case "attestation", "category", "bundle-version", "attest-key-taken":
                 "pi²'s relay couldn't confirm this is a genuine pi² for iPhone. Install it from TestFlight, then scan again (the relay says “\(word)”)."

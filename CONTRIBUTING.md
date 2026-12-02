@@ -13,6 +13,8 @@ Open an issue with:
 
 For a security problem, do not open an issue. See [SECURITY.md](SECURITY.md).
 
+For this repository's issues, see [Issue tiers](docs/issue-tiers.md) for how difficulty is recorded.
+
 ## Making a change
 
 An agent handed issues to finish on its own follows these steps too, with [docs/agents.md](docs/agents.md) for what is particular to working that way.
