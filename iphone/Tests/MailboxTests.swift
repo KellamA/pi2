@@ -299,8 +299,12 @@ struct MailboxTests {
     // MARK: - Through a relay
 
     /// A connection to `phone`'s Mac whose relay is `relay`, with the phone's mailbox joined and the waits short.
-    static func connection(_ phone: Phone, relay: MailboxRelay, mailbox: PhoneMailbox? = nil, leaveWithin: Duration = .seconds(10)) throws -> (RemoteConnection, PhoneMailbox) {
-        let connection = try ConnectionTests.relayed(phone.paired, relay: relay, leaveWithin: leaveWithin)
+    static func connection(
+        _ phone: Phone, relay: MailboxRelay, mailbox: PhoneMailbox? = nil, leaveWithin: Duration = .seconds(10), pushTokens: PushTokenSource? = nil,
+        activityTokens: ActivityTokenSource? = nil, relayOptions: RelayOptions? = nil
+    ) throws -> (RemoteConnection, PhoneMailbox) {
+        let connection = try ConnectionTests.relayed(
+            phone.paired, relay: relay, leaveWithin: leaveWithin, pushTokens: pushTokens, relayOptions: relayOptions, activityTokens: activityTokens)
         connection.backoff = RelayBackoff(first: 100, longest: 400)
         connection.mailboxSettle = .milliseconds(100)
         connection.mailboxRetry = .milliseconds(500)
@@ -495,6 +499,91 @@ struct MailboxTests {
         #expect(after.isEmpty, "sent after the leave: \(after)")
         #expect(relay.puts.withLock { $0.isEmpty })
         _ = await unpairing.value
+    }
+
+    // MARK: - The mailbox beside the push tokens (#1203, #1204)
+
+    /// The requests the phone sent the relay on each connection, by name, but pings and the hello and proof.
+    static func requests(_ relay: MailboxRelay) -> [Int: [String]] {
+        var byConnection: [Int: [String]] = [:]
+        for (text, connection) in relay.sent.withLock({ $0 }) {
+            guard let name = (try? JSON.parse(text))?.keys?.first, !["ping", "hello", "proof"].contains(name) else { continue }
+            byConnection[connection, default: []].append(name)
+        }
+        return byConnection
+    }
+
+    /// A phone with a device token, two running Live Activities and one ended, through `relay`.
+    static func tokens() -> (PushTokenSource, ActivityTokenSource) {
+        let activities = LiveActivityTokens()
+        let ended = ItemID.random().text
+        activities.give(String(repeating: "ab", count: 32), for: ended)
+        activities.end(ended)
+        activities.give(String(repeating: "cd", count: 32), for: ItemID.random().text)
+        activities.give(String(repeating: "ef", count: 32), for: ItemID.random().text)
+        return (
+            PushTokenSource(deviceToken: { Data(repeating: 0x5a, count: 32) }, environment: .development),
+            ActivityTokenSource(tokens: activities, environment: .development))
+    }
+
+    @Test func aReadyTakesTheMailboxFirstThenGivesTheTokensInTheirOrder() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id])
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: true))
+        relay.forPhone.withLock { $0.items = [try! Self.item(phone, body: Self.receipt(a.id, method: "abort"))] }
+        let (push, activities) = Self.tokens()
+        let (connection, _) = try Self.connection(phone, relay: relay, pushTokens: push, activityTokens: activities)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { Self.requests(relay)[1]?.count == 6 }, "\(Self.requests(relay))")
+        // The mailbox first (its take and its `took`), then #1204's order: the device token, the drop, the two tokens.
+        #expect(Self.requests(relay)[1] == ["take", "took", "token", "dropActivity", "activityToken", "activityToken"])
+        #expect(phone.outbox.items.isEmpty)
+
+        // A new socket: the same order again (the drop was taken, so it is not asked again).
+        relay.dropAll()
+        #expect(await Wait.until { Self.requests(relay)[2]?.count == 4 }, "\(Self.requests(relay))")
+        #expect(Self.requests(relay)[2] == ["take", "token", "activityToken", "activityToken"], "nothing to acknowledge, so no took")
+    }
+
+    /// A relay that never answers the token requests, while mail waits (#1241's reader): the take never waits behind them
+    /// at a ready, and a take asked for by `mail` waits behind one unanswered request at most, until the client takes the
+    /// socket for dead; the next socket takes first again. However many activities there are, the wait does not grow.
+    @Test func aRelayThatNeverAnswersTheTokensHoldsTheMailboxOneLimitAtMost() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        let b = try phone.outbox.add("abort", ["id": 2])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id, b.id])
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: true, holdTokens: true))
+        relay.forPhone.withLock { $0.items = [try! Self.item(phone, body: Self.receipt(a.id, method: "abort"))] }
+        var options = RelayOptions()
+        options.pingEvery = 200
+        options.answerWithin = 1_500
+        options.backoff = RelayBackoff(first: 100, longest: 200)
+        let (push, activities) = Self.tokens()
+        let (connection, _) = try Self.connection(phone, relay: relay, pushTokens: push, activityTokens: activities, relayOptions: options)
+        connection.start()
+        defer { connection.stop() }
+
+        // At the ready the mailbox goes first: the receipt is kept, then the token goes and is never answered.
+        #expect(await Wait.until { phone.outbox.items.map(\.id) == [b.id] })
+        #expect(await Wait.until { Self.requests(relay)[1] == ["take", "took", "token"] }, "\(Self.requests(relay))")
+
+        // Mail while the token waits for its answer: the take waits behind that one request, until the socket is taken for
+        // dead, and is the first request on the next socket.
+        relay.leave([try Self.item(phone, body: Self.receipt(b.id, method: "abort"))])
+        #expect(await Wait.until { phone.outbox.items.isEmpty }, "\(Self.requests(relay))")
+        let sockets = Self.requests(relay)
+        #expect(sockets.count >= 2)
+        for (number, names) in sockets.sorted(by: { $0.key < $1.key }) {
+            // Every socket begins with the take, and carries at most one of the giver's requests, the one never answered:
+            // the activities' requests behind it never pile up on a socket.
+            #expect(names.first == "take", "socket \(number): \(names)")
+            #expect(names.filter { ["token", "activityToken", "dropActivity"].contains($0) }.count <= 1, "socket \(number): \(names)")
+        }
     }
 
     @Test func nothingIsTakenOnceTheMacRevokedThePhoneNorWithNoMailboxJoined() async throws {

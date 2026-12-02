@@ -28,6 +28,8 @@ final class MailboxRelay: RelayConnector {
         var refusePuts: String?
         /// Never answers a `leave`.
         var holdLeave = false
+        /// Never answers `token`, `activityToken` or `dropActivity` (#1203, #1204).
+        var holdTokens = false
     }
 
     struct Put: Sendable {
@@ -78,6 +80,11 @@ final class MailboxRelay: RelayConnector {
         sayMail()
     }
 
+    /// Closes every socket from the relay's side, with no word: the client connects again.
+    func dropAll() {
+        for socket in sockets.withLock({ $0 }) { socket.close() }
+    }
+
     func sayMail() {
         for socket in sockets.withLock({ $0 }) { socket.say(#"{"mail":{}}"#) }
     }
@@ -122,8 +129,9 @@ final class MailboxSocket: RelaySocket {
             answer("ready", [("mac", .bool(script.macOnline)), ("mail", .integer(Int64(mail)))])
         case "ping":
             answer("pong", [])
-        case "token":
-            answer("ok", [("what", .string("token"))])
+        case "token", "activityToken", "dropActivity":
+            guard !script.holdTokens else { return }
+            answer("ok", [("what", .string(name))])
         case "take":
             relay.takes.withLock { $0 += 1 }
             let (stored, state) = relay.forPhone.withLock { ($0.items, $0.state) }
