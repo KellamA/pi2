@@ -9,7 +9,7 @@
      answered (docs/iphone.md section 7, PushRemoval); it needs no entitlement of its own, and now arrives because #682
      gives the App ID its Push Notifications capability (pi2.entitlements). fetch, which an app refresh task needs, for
      the store's sweep alone (#1208, `BackgroundSweep`): no network, no connection, nothing sealed read; iOS starts pi²
-     for it when it chooses, if Background App Refresh is on, and never when it is off.
+     for it when it chooses, if Background App Refresh is on, and never when it is off or in Low Power Mode.
      BGTaskSchedulerPermittedIdentifiers: the one background task pi² may schedule, that sweep (`dev.pi2.ios.sweep`,
      `BackgroundSweep.identifier`). Listing any identifier here also turns off the old background fetch callbacks,
      which pi² does not use.

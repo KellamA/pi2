@@ -4,8 +4,9 @@ import UIKit
 import os
 
 /// The store's sweep in the background (docs/iphone.md 3.6, #1208), so that a phone never opened again still wipes what
-/// it keeps of the Mac once seven days pass without it. The launch and every return to the foreground sweep already
-/// (`Pi2App.init`, `RootView`); this asks iOS to start pi² in the background to sweep as well.
+/// it keeps of the Mac once seven days pass without it. The launch, every return to the foreground and every unlock
+/// sweep already (`Pi2App.init`, `RootView`, `PhoneStore.sweepWhenUnlocked`); this asks iOS to start pi² in the
+/// background to sweep as well.
 ///
 /// - **Registered at launch**, before the launch ends, as iOS asks (`register()`, from `Pi2App.init`).
 /// - **Scheduled** each time pi² leaves the foreground, and again after each run: an app refresh task
@@ -13,54 +14,56 @@ import os
 ///   (`nextRun`), and none while it keeps nothing.
 /// - **The run** is the sweep the launch runs, which needs no cache key and no Face ID (`PhoneStore.sweep()`, then
 ///   `PhoneSurfaces.swept` for the widgets' file), and nothing else: no network, no connection, nothing sealed read.
-///   It sweeps only while the phone is unlocked: every file of the store is `NSFileProtectionComplete`, so while
-///   locked its manifest, which holds the dates, cannot be read, and a sweep could not tell an old store from one it
-///   failed to read. Locked, it asks again an hour later.
+///   (A launch iOS makes for the task runs all of `Pi2App.init` first, as any background launch does.)
+///
+/// **A locked phone.** The store guards itself (#1240): a store a locked launch could not read stays unread, and its
+/// `sweep()` reads it first and wipes nothing while it cannot, so `swept` is told of nothing and the widgets' file is
+/// left alone. The run then asks again an hour later (`retryWhileUnread`), since its manifest's dates, an empty store's
+/// while unread, say nothing of when the parts expire. A store read earlier in the same process (pi² was suspended, not
+/// ended) is swept on the dates it read, locked or not: removing a file needs no unlock, so the run wipes what is due
+/// rather than waiting. There is no lock check of the run's own: it would only hold back that second case.
 ///
 /// iOS promises no time: a request says only *not before*. A run may come hours or days later, or never: not with
-/// Background App Refresh off for pi² (or for the phone, or in Low Power Mode), nor when iOS judges the app little
-/// used, and not after the person force-quits pi² from the app switcher. Then what stays is what there was before: the
-/// sweep at the next launch, before Face ID.
+/// Background App Refresh off for pi² or for the phone, nor in Low Power Mode, nor when iOS judges the app little used,
+/// and not after the person force-quits pi² from the app switcher. Then what stays is what there was before: the sweep
+/// at the next launch, before Face ID, and at the next unlock while pi² still runs.
 @MainActor
 final class BackgroundSweep {
     /// The task's identifier, which `BGTaskSchedulerPermittedIdentifiers` in `iphone/Info.plist` lists.
     static let identifier = "dev.pi2.ios.sweep"
-    /// The soonest a run is asked for: iOS starts an app for a refresh no more often than this anyway.
+    /// The soonest a run is asked for. Not a limit iOS sets: a common value, and as iOS starts an app for a refresh when
+    /// it chooses, asking sooner gains nothing.
     static let soonest: TimeInterval = 15 * 60
-    /// How long a run that found the phone locked waits to try again.
-    static let retryWhileLocked: TimeInterval = 60 * 60
+    /// How long a run that found the store unread (the phone locked since the launch) waits to try again. Sooner would
+    /// mostly find it locked still; while pi² runs, the unlock itself sweeps (`PhoneStore.sweepWhenUnlocked`).
+    static let retryWhileUnread: TimeInterval = 60 * 60
 
     private let scheduler: any SweepScheduling
     private let store: PhoneStore
     private let swept: @MainActor (Set<StorePart>) -> Void
-    private let isUnlocked: @MainActor () -> Bool
     private let now: @MainActor () -> Date
     private let notifications: NotificationCenter
     private let log = Logger(subsystem: "dev.pi2.ios", category: "sweep")
     private var leaving: (any NSObjectProtocol)?
 
-    /// - Parameters:
-    ///   - swept: told what each run wiped, as the launch tells `PhoneSurfaces`.
-    ///   - isUnlocked: whether the store's files can be read now (`isProtectedDataAvailable`).
+    /// - Parameter swept: told what each run wiped, as the launch tells `PhoneSurfaces`.
     init(
         store: PhoneStore,
         swept: @escaping @MainActor (Set<StorePart>) -> Void,
         scheduler: any SweepScheduling = SystemSweepScheduler(),
-        isUnlocked: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
         now: @escaping @MainActor () -> Date = { Date() },
         notifications: NotificationCenter = .default
     ) {
         self.store = store
         self.swept = swept
         self.scheduler = scheduler
-        self.isUnlocked = isUnlocked
         self.now = now
         self.notifications = notifications
     }
 
-    /// Registers the task with iOS and follows pi² to the background, to schedule it there. Call it once, at launch:
-    /// iOS refuses a second registration of the same identifier. The scheduler keeps the handler, and with it this
-    /// object, for as long as the app runs.
+    /// Registers the task with iOS and follows pi² to the background, to schedule it there. Call it once, at launch,
+    /// before the launch ends: a second registration of the same identifier, or one after the launch, raises an
+    /// exception and ends the app. The scheduler keeps the handler, and with it this object, for as long as the app runs.
     @discardableResult
     func register() -> Bool {
         let registered = scheduler.register(Self.identifier) { run in self.run(run) }
@@ -71,8 +74,13 @@ final class BackgroundSweep {
         return registered
     }
 
-    /// Asks iOS for the next run, or takes back the one asked for while the store keeps nothing that could expire.
+    /// Asks iOS for the next run, or takes back the one asked for while the store keeps nothing that could expire. A
+    /// store not read yet is asked about again in `retryWhileUnread`.
     func schedule() {
+        guard store.isRead else {
+            submit(now().addingTimeInterval(Self.retryWhileUnread))
+            return
+        }
         guard let date = Self.nextRun(manifest: store.manifest, has: store.folder.has, now: now()) else {
             scheduler.cancel(Self.identifier)
             return
@@ -80,23 +88,17 @@ final class BackgroundSweep {
         submit(date)
     }
 
-    /// A run iOS started: the sweep, while the phone is unlocked, then the next run asked for.
+    /// A run iOS started: the sweep, then the next run asked for from what the sweep left.
     func run(_ run: any SweepRun) {
-        guard isUnlocked() else {
-            // The folder can be seen while locked, though not read: without it there is nothing to wait for.
-            guard store.folder.exists else { return run.completed(success: true) }
-            log.notice("The background sweep found the phone locked; it waits for another run.")
-            submit(now().addingTimeInterval(Self.retryWhileLocked))
-            run.completed(success: false)
-            return
-        }
         let parts = store.sweep()
         swept(parts)
         if !parts.isEmpty {
             log.notice("The background sweep wiped: \(parts.map(\.rawValue).sorted().joined(separator: ", "), privacy: .public)")
         }
+        let read = store.isRead
+        if !read { log.notice("The background sweep found the store unread, the phone locked: it asks again later.") }
         schedule()
-        run.completed(success: true)
+        run.completed(success: read)
     }
 
     /// When the next run is due: when the first part the store keeps would have gone seven days without the Mac (by
@@ -127,6 +129,7 @@ final class BackgroundSweep {
             try scheduler.submit(Self.identifier, earliest: date)
         } catch {
             // Background App Refresh off, or the simulator, which runs no background task: the launch sweeps still.
+            // (Whether Low Power Mode makes it fail too is not documented: either way no run comes while it is on.)
             log.notice("The background sweep could not be scheduled: \(error.localizedDescription, privacy: .public)")
         }
     }

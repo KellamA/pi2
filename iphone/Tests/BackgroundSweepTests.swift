@@ -95,7 +95,7 @@ struct BackgroundSweepTests {
         let store = keptStore(folder, clock)
         let scheduler = StandInScheduler()
         let center = NotificationCenter()
-        let sweep = BackgroundSweep(store: store, swept: { _ in }, scheduler: scheduler, isUnlocked: { true },
+        let sweep = BackgroundSweep(store: store, swept: { _ in }, scheduler: scheduler,
                                     now: { clock.date }, notifications: center)
         #expect(sweep.register())
         #expect(scheduler.registered == [BackgroundSweep.identifier])
@@ -114,7 +114,7 @@ struct BackgroundSweepTests {
         defer { try? folder.remove() }
         let scheduler = StandInScheduler()
         let sweep = BackgroundSweep(store: PhoneStore(folder: folder), swept: { _ in }, scheduler: scheduler,
-                                    isUnlocked: { true }, notifications: NotificationCenter())
+                                    notifications: NotificationCenter())
         sweep.schedule()
         #expect(scheduler.submitted.isEmpty)
         #expect(scheduler.cancelled == [BackgroundSweep.identifier], "one asked for before is taken back")
@@ -127,7 +127,7 @@ struct BackgroundSweepTests {
         let store = keptStore(folder, clock)
         let scheduler = StandInScheduler()
         scheduler.refusing = true
-        let sweep = BackgroundSweep(store: store, swept: { _ in }, scheduler: scheduler, isUnlocked: { true },
+        let sweep = BackgroundSweep(store: store, swept: { _ in }, scheduler: scheduler,
                                     now: { clock.date }, notifications: NotificationCenter())
         sweep.schedule()
         #expect(scheduler.submitted.isEmpty)
@@ -150,7 +150,7 @@ struct BackgroundSweepTests {
         let scheduler = StandInScheduler()
         var told: [Set<StorePart>] = []
         let sweep = BackgroundSweep(store: store, swept: { told.append($0) }, scheduler: scheduler,
-                                    isUnlocked: { true }, now: { clock.date }, notifications: NotificationCenter())
+                                    now: { clock.date }, notifications: NotificationCenter())
         sweep.register()
 
         // Before the seven days: nothing wiped, the run asked for again.
@@ -177,32 +177,98 @@ struct BackgroundSweepTests {
         #expect(scheduler.cancelled == [BackgroundSweep.identifier])
     }
 
-    @Test func aRunWhileLockedReadsAndWipesNothing() {
+    /// The phone as the store's reader sees it, for a launch while it is locked (as `StoreLockedTests` stands in).
+    final class Phone: @unchecked Sendable {
+        var locked = true
+        func read(_ url: URL) throws -> Data {
+            if locked { throw CocoaError(.fileReadNoPermission, userInfo: [NSUnderlyingErrorKey: POSIXError(.EPERM)]) }
+            return try Data(contentsOf: url)
+        }
+    }
+
+    @Test func aRunOnAStoreALockedLaunchCouldNotReadWipesNothing() async throws {
         let folder = folder()
         defer { try? folder.remove() }
         let clock = Clock()
-        let store = keptStore(folder, clock)
+        _ = keptStore(folder, clock)
+        let files = folder.names()
+        clock.advance(PhoneStore.keptWithoutMac + 60)
+
+        // iOS starts pi² for the task while the phone is locked: the launch cannot read the store.
+        let phone = Phone()
+        let store = PhoneStore(folder: StoreFolder(folder.url, reader: { [phone] in try phone.read($0) }),
+                               now: { clock.date }, protectedDataAvailable: { [phone] in !phone.locked })
+        #expect(!store.isRead)
+
+        // The widgets' file as a paired phone has it.
+        let session = try await AppCallsTests.replay()
+        let widgets = try AppCallsTests.Widgets()
+        let surfaces = PhoneSurfaces(session: session, widgets: widgets.publisher, paired: { true }, lastHeard: { nil })
+        #expect(await Wait.until { surfaces.movedToBackground(); return widgets.file.read() != nil })
+
+        let scheduler = StandInScheduler()
+        var told: [Set<StorePart>] = []
+        let sweep = BackgroundSweep(store: store, swept: { told.append($0); surfaces.swept($0) }, scheduler: scheduler,
+                                    now: { clock.date }, notifications: NotificationCenter())
+        sweep.register()
+
+        #expect(scheduler.start() == false, "nothing swept")
+        #expect(told == [[]])
+        #expect(folder.names() == files, "seven days past, but the dates cannot be read: nothing is wiped")
+        #expect(widgets.file.read() != nil, "nor the widgets' file")
+        #expect(scheduler.submitted.map(\.earliest) == [clock.date.addingTimeInterval(BackgroundSweep.retryWhileUnread)])
+        #expect(scheduler.cancelled.isEmpty)
+
+        // The next run that finds the phone unlocked reads the store, and wipes what the seven days left.
+        phone.locked = false
+        clock.advance(BackgroundSweep.retryWhileUnread)
+        #expect(scheduler.start() == true)
+        #expect(told.last == [.cache])
+        #expect(!folder.exists)
+        #expect(widgets.file.read() == nil)
+        #expect(scheduler.cancelled == [BackgroundSweep.identifier])
+    }
+
+    @Test func aRunWhileLockedSweepsAStoreReadBefore() {
+        let folder = folder()
+        defer { try? folder.remove() }
+        let clock = Clock()
+        _ = keptStore(folder, clock)
+        // Read while unlocked: pi² was then suspended, and the phone locked.
+        let phone = Phone()
+        phone.locked = false
+        let store = PhoneStore(folder: StoreFolder(folder.url, reader: { [phone] in try phone.read($0) }),
+                               now: { clock.date }, protectedDataAvailable: { [phone] in !phone.locked })
+        #expect(store.isRead)
+        phone.locked = true
         let scheduler = StandInScheduler()
         var told: [Set<StorePart>] = []
         let sweep = BackgroundSweep(store: store, swept: { told.append($0) }, scheduler: scheduler,
-                                    isUnlocked: { false }, now: { clock.date }, notifications: NotificationCenter())
+                                    now: { clock.date }, notifications: NotificationCenter())
         sweep.register()
-        clock.advance(PhoneStore.keptWithoutMac + 60)
 
-        #expect(scheduler.start() == false)
-        #expect(told.isEmpty)
-        #expect(folder.has(PhoneStore.cacheFile), "locked, the store's dates cannot be read: nothing is wiped")
-        #expect(scheduler.submitted.map(\.earliest) == [clock.date.addingTimeInterval(BackgroundSweep.retryWhileLocked)])
+        // Within the seven days: nothing, and the next run is for the cache's expiry, from the dates read.
+        clock.advance(86_400)
+        #expect(scheduler.start() == true)
+        #expect(folder.has(PhoneStore.cacheFile))
+        #expect(scheduler.submitted.last?.earliest == clock.date.addingTimeInterval(PhoneStore.keptWithoutMac - 86_400))
+
+        // Past them: wiped, locked as the phone is, since removing a file needs no unlock.
+        clock.advance(PhoneStore.keptWithoutMac)
+        #expect(scheduler.start() == true)
+        #expect(told.last == [.cache])
+        #expect(!folder.exists)
     }
 
-    @Test func aRunWhileLockedWithNoStoreAsksForNoOther() {
+    @Test func aRunWithNoStoreAsksForNoOther() {
         let folder = folder()
         let scheduler = StandInScheduler()
         let sweep = BackgroundSweep(store: PhoneStore(folder: folder), swept: { _ in }, scheduler: scheduler,
-                                    isUnlocked: { false }, notifications: NotificationCenter())
+                                    notifications: NotificationCenter())
         sweep.register()
         #expect(scheduler.start() == true)
         #expect(scheduler.submitted.isEmpty)
+        #expect(scheduler.cancelled == [BackgroundSweep.identifier])
     }
 
     // MARK: - When the next run is due
