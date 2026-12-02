@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import OSLog
 import Testing
 import UIKit
 @testable import pi2
@@ -469,6 +470,59 @@ struct StoreLockedTests {
         phone.failNext(2)
         #expect(broken.sweep() == Set(StorePart.allCases))
         #expect(!broken.cannotReadUnlocked && broken.lastWipe == .unreadable)
+    }
+
+    /// The Outbox's words while it keeps nothing (#1254, item 53): with the store there and unreadable with the phone
+    /// unlocked, why, and what pi² does about it; locked, or read and not opened yet, to open pi² with Face ID, as before.
+    @Test func theOutboxSaysWhyItKeepsNothing() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        let faceIDFirst = StoreError("Open pi² with Face ID first.")
+
+        phone.locked = true
+        let locked = launch()
+        #expect(!locked.isOpen && !locked.cannotReadUnlocked)
+        #expect(throws: faceIDFirst) { try Outbox(store: locked).add("abort", ["id": 9]) }
+
+        phone.locked = false
+        phone.failNext(2)
+        let store = launch()
+        #expect(!store.isOpen && store.cannotReadUnlocked)
+        #expect(throws: StoreError(Outbox.storeUnreadable)) { try Outbox(store: store).add("abort", ["id": 9]) }
+        #expect(Outbox.storeUnreadable.hasPrefix("pi² can't read what it keeps on this iPhone right now"))
+
+        // Read, and not opened yet: as before.
+        #expect(store.sweep().isEmpty)
+        #expect(store.isRead && !store.isOpen)
+        #expect(throws: faceIDFirst) { try Outbox(store: store).add("abort", ["id": 9]) }
+
+        store.open(key: key)
+        try Outbox(store: store).add("abort", ["id": 9])
+        #expect(store.outbox.count == 2, "open: kept, beside what the store held")
+        store.close()
+    }
+
+    /// A part that is there and does not read while the phone says it is unlocked is still taken as empty by
+    /// `open(key:)`, and the log names it, by its name alone (#1254, item 58).
+    @Test func aPartThatDoesNotReadUnlockedIsLoggedAsItIsOpened() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        let store = launch()
+        #expect(store.isRead)
+        let since = Date()
+
+        // The cache is the first part `open(key:)` reads.
+        phone.failNext(1)
+        store.open(key: key)
+        #expect(store.isOpen && store.cache.isEmpty && store.outbox.count == 1)
+        store.close()
+
+        let logs = try OSLogStore(scope: .currentProcessIdentifier)
+        let lines = try logs.getEntries(
+            at: logs.position(date: since),
+            matching: NSPredicate(format: "subsystem == %@ AND category == %@", "dev.pi2.ios", "store")
+        ).compactMap { ($0 as? OSLogEntryLog)?.composedMessage }
+        #expect(lines.contains("Parts of the store are there and could not be read with the phone unlocked, and are taken as empty: cache"))
     }
 
     /// The minute a store must stay unreadable before it is wiped is one unbroken spell unlocked, on a clock that does
