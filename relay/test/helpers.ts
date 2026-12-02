@@ -264,9 +264,9 @@ export async function openWindow(mac: Mac, client = mac.client, expires = Date.n
 export type Joining = { client: Client; key: Key; keyId: string; challenge: string };
 
 /** A phone with no slot says hello and is challenged. */
-export async function joinHello(pairing: string): Promise<Joining> {
+export async function joinHello(pairing: string, build = PHONE_BUILD): Promise<Joining> {
 	const client = await connect(pairing);
-	client.send({ hello: { v: 1, role: "device", pairing, build: PHONE_BUILD } });
+	client.send({ hello: { v: 1, role: "device", pairing, build } });
 	const { challenge } = await client.json();
 	return { client, key: await newKey(), keyId: newAttestKeyId(), challenge };
 }
