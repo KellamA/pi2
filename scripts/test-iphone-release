@@ -235,6 +235,8 @@ if [[ " $* " == *" archive "* ]]; then
 		unsigned) rm -f "$app/PlugIns/ShareExtension.appex/signed.json" ;;
 		no-plist) rm -f "$app/PlugIns/Widgets.appex/Info.plist" ;;
 		unreadable) mkdir -p "$app/Locked/Hidden.appex" && chmod 000 "$app/Locked" ;;
+		localized) mkdir -p "$app/en.lproj" && printf '"PI2PushEnvironment" = "development";\n' >"$app/en.lproj/InfoPlist.strings" ;;
+		localized-extension) printf 'bplist00' >"$app/PlugIns/Widgets.appex/InfoPlist.loctable" ;;
 	esac
 fi
 exit 0
@@ -1367,7 +1369,25 @@ PLIST_EDIT='if $target == "pi2" then del(.PI2PushEnvironment) elif $target == "S
 	AFTER_ARCHIVE=1 run "the app built with no push environment, and the share sheet with one" --build 42
 expect_status 1
 expect_err "pi2 (dev.pi2.ios): its built Info.plist has PI2PushEnvironment nothing, not \"production\""
-expect_err "ShareExtension (dev.pi2.ios.share): its built Info.plist has PI2PushEnvironment \"production\", not nothing"
+expect_err "ShareExtension (dev.pi2.ios.share): its built Info.plist has PI2PushEnvironment \"production\", and no extension may have one"
+expect_calls 1
+# An extension's Info.plist is not the owner's: one that names the setting too is refused, not taken as its file says.
+reset_repo
+plutil -insert PI2PushEnvironment -string '$(PI2_PUSH_ENVIRONMENT)' "$T/repo/iphone/Widgets/Info.plist"
+AFTER_ARCHIVE=1 run "an extension whose Info.plist names the push environment" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): its built Info.plist has PI2PushEnvironment \"production\", and no extension may have one"
+expect_calls 1
+reset_repo
+# A localization of an Info.plist (#1230, from #1251's security read): the app reads its keys unlocalized, but none may be
+# there, in the app or an extension, in any form.
+ARCHIVE_EDIT=localized AFTER_ARCHIVE=1 run "an archive whose app has an InfoPlist.strings" --build 42
+expect_status 1
+expect_err "the app holds en.lproj/InfoPlist.strings, a localization of an Info.plist"
+expect_calls 1
+ARCHIVE_EDIT=localized-extension AFTER_ARCHIVE=1 run "an archive whose widgets have an InfoPlist.loctable" --build 42
+expect_status 1
+expect_err "the app holds PlugIns/Widgets.appex/InfoPlist.loctable, a localization of an Info.plist"
 expect_calls 1
 ARCHIVE_EDIT=no-plist AFTER_ARCHIVE=1 run "an extension built with no Info.plist" --build 42
 expect_status 1

@@ -9,7 +9,9 @@ import Testing
 // at its Info.plist (`PI2PushEnvironment`) is the same check on a build.
 @Suite struct BuildInfoTests {
     @Test func thisBuildSaysTheEnvironmentItsConfigurationRegistersIn() {
-        let written = Bundle.main.object(forInfoDictionaryKey: PushEnvironment.key) as? String
+        let written = Bundle.main.infoDictionary?[PushEnvironment.key] as? String
+        // Nothing in the app localizes it either (#1230): the localized read answers the same.
+        #expect(Bundle.main.object(forInfoDictionaryKey: PushEnvironment.key) as? String == written)
         #if DEBUG
         #expect(written == "development")
         #expect(PushEnvironment.current == .development)
@@ -104,6 +106,47 @@ import Testing
                 "TARGET-RELEASE": ["isa": "XCBuildConfiguration", "name": "Release", "buildSettings": targetSettings],
             ] as [String: [String: Any]],
         ]
+    }
+
+    /// The push environment and the Keychain groups are read from the Info.plist as built, not from a localization of it
+    /// (#1230, from #1251's security read): an `InfoPlist.strings` answers `object(forInfoDictionaryKey:)` in the
+    /// Info.plist's place. Shown on a bundle made here, outside the app, so that nothing is added to what ships.
+    @Test func theValuesReadDoNotFollowALocalizedInfoPlist() throws {
+        let built = [
+            "PI2PushEnvironment": "development",
+            "PI2KeychainAccessGroup": "ABCDE12345.group.dev.pi2.ios",
+            "PI2KeychainOwnGroup": "ABCDE12345.dev.pi2.ios",
+        ]
+        let localized = [
+            "PI2PushEnvironment": "production",
+            "PI2KeychainAccessGroup": "ZZZZZ99999.group.dev.pi2.ios",
+            "PI2KeychainOwnGroup": "ZZZZZ99999.dev.pi2.ios",
+        ]
+        let folder = FileManager.default.temporaryDirectory.appending(path: "pi2-build-info-\(UUID().uuidString).bundle")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let bundle = try Self.madeBundle(at: folder, built: built, localized: localized)
+        // The localization is one the bundle answers with: what the old read took.
+        for (key, value) in localized {
+            #expect(bundle.object(forInfoDictionaryKey: key) as? String == value, "\(key)")
+        }
+        #expect(PushEnvironment.environment(in: bundle) == .development)
+        #expect(KeychainGroup.value("PI2KeychainAccessGroup", in: bundle) == "ABCDE12345.group.dev.pi2.ios")
+        #expect(KeychainGroup.value("PI2KeychainOwnGroup", in: bundle) == "ABCDE12345.dev.pi2.ios")
+    }
+
+    /// A bundle in `folder` with an Info.plist of `built` and an `en.lproj/InfoPlist.strings` of `localized`.
+    static func madeBundle(at folder: URL, built: [String: String], localized: [String: String]) throws -> Bundle {
+        let lproj = folder.appending(path: "en.lproj")
+        try FileManager.default.createDirectory(at: lproj, withIntermediateDirectories: true)
+        var info: [String: Any] = built
+        info["CFBundleIdentifier"] = "dev.pi2.test.\(UUID().uuidString)"
+        info["CFBundleDevelopmentRegion"] = "en"
+        info["CFBundlePackageType"] = "BNDL"
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: folder.appending(path: "Info.plist"))
+        let strings = localized.map { "\"\($0.key)\" = \"\($0.value)\";" }.joined(separator: "\n")
+        try Data(strings.utf8).write(to: lproj.appending(path: "InfoPlist.strings"))
+        return try #require(Bundle(url: folder))
     }
 
     @Test func siriTakesPiSquaredForTheApp() throws {
