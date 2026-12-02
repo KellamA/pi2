@@ -25,16 +25,19 @@
 // matched, spelt in pieces too); no workflow's own defaults:; and every script they run followed, as `follow` does, or
 // the test fails. No workflow may name a secret outside its jobs (its own env:, wherever it stands), which would give it
 // to every job. The job that runs the copy of KEY_HOLDER_COPIES has no env: of its own, nor its workflow, runs no git
-// command that writes, nor names git's folder, runs no program but those its entry lists, and sets no GIT_ name, before
-// that copy is read out of git's objects. Comments are told by the file's kind (commentLines): only `#` in shell, so
-// `//usr/bin/env` is a command, and only where the shell reads one, never inside a quoted string or a here-document; a
-// module's and a Swift file's every line is read, comments too; and a file run directly with no `#!` is shell, whatever
-// its name, as the shell that runs it reads it. A variable names a command or a script only where its script gives it
-// its value once, by a plain assignment at the top that runs before anything reads it, and names it nowhere else. The
-// step that removes the release's keys defines no function, runs only the commands on REMOVAL_COMMANDS, and no `exit`
-// but `exit 1`; its security and its rm -f run whatever came before, and its check that the keys are gone is as
-// REMOVAL_CHECK holds it. A bare `permissions:`, with nothing under it, counts as a token that can write. No job of
-// ci.yml or release.yml may wait longer than TIMEOUT_CEILINGS says.
+// command that writes, nor names git's folder, runs no program but those its entry lists and no function but those it
+// names, defined before they are called, runs no login or interactive shell, and sets no GIT_ name, HOME or
+// XDG_CONFIG_HOME, before that copy is read out of git's objects. Shell is read as bash and zsh both read it (readShell),
+// and refused where they, or this reader, could read it otherwise; a step's own shell is bash. Comments are told by the
+// file's kind (commentLines): only `#` in shell, so `//usr/bin/env` is a command, and only where the shell reads one,
+// never inside a quoted string or a here-document; a module's and a Swift file's every line is read, comments too. A
+// script run by its path is read as its `#!` line says, which is one of SHEBANGS, and one with none is refused. A
+// variable names what runs only where it is on NAMED_BY_VARIABLES, written in double quotes, and its script gives it
+// its value once, by a plain assignment at the top that runs before anything reads it, and names it nowhere else. A
+// block has no indentation indicator. The step that removes the release's keys has no env:, defines no function, runs
+// only the commands on REMOVAL_COMMANDS, and no `exit` but `exit 1`; its security and its rm -f run whatever came
+// before, and its check that the keys are gone is as REMOVAL_CHECK holds it. A bare `permissions:`, with nothing under
+// it, counts as a token that can write. No job of ci.yml or release.yml may wait longer than TIMEOUT_CEILINGS says.
 //
 // Still not caught, by this reading or the floor (the numbers are the items of #1160 left open):
 // - A module that works out a program's name or its arguments as it runs (`execFileSync(tool, args)` with `tool` built
@@ -55,8 +58,14 @@
 //   (a name spelt in pieces, as above); and git's folder or state changed before it is read by a program other than
 //   git, by a path its text does not spell (`.g""it`, an archive unpacked, a folder copied over the checkout).
 // - The changes job's git reached by a program its entry allows, in a way its text does not spell: curl or a
-//   redirection writing into git's folder by a path put together as it runs, or git's own configuration put where git
-//   looks for it (~/.gitconfig, a HOME or XDG_CONFIG_HOME of its own).
+//   redirection writing into git's folder by a path put together as it runs, or git's own configuration written into
+//   the runner's home (`printf '[core]…' >>"$HOME/.gitconfig"`), which is not refused by name. curl's held words take
+//   its other options from standard input (`--config -`), which the step's printf, allowed any words, gives: its output
+//   and address could come from there, and printf's `\056git` spells no `.git`.
+// - Shell read otherwise than bash and zsh read it, in a way this reader does not know: it was held to them by hand,
+//   form by form (the security read of #1196), not by trying every form in them; bash 3.2, on macOS, was the bash
+//   tried, not Ubuntu's bash 5. Code sh runs (dash on Ubuntu) is read as bash reads it but for `(( … ))` and `$'…'`,
+//   which are refused there; Ubuntu's dash was not tried.
 // - A name whose setter is given it put together as the script runs (`read "${p}X"`), which the search of the
 //   script's text for the name does not find; and a function or a trap of a caller that sources the script.
 // - The floor, main's test, still leaves out of a job's text every line starting `#`, and out of a module's the lines
