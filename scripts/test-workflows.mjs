@@ -24,13 +24,17 @@
 // BASH_ENV, ENV or NODE_OPTIONS, nor a shell script or the job's YAML that sets PATH (LOADS_CODE says how each is
 // matched, spelt in pieces too); no workflow's own defaults:; and every script they run followed, as `follow` does, or
 // the test fails. No workflow may name a secret outside its jobs (its own env:, wherever it stands), which would give it
-// to every job. The job that runs the copy of KEY_HOLDER_COPIES has no env: of its own, nor its workflow, and runs no
-// git command that writes, nor names git's folder, before that copy is read out of git's objects. Comments are told by
-// the file's kind (commentLines): only `#` in shell, so `//usr/bin/env` is a command; and a file run directly with no
-// `#!` is shell, whatever its name, as the shell that runs it reads it. The step that removes the release's keys defines
-// no function, runs only the commands on REMOVAL_COMMANDS, and no `exit` but `exit 1`. A bare `permissions:`, with
-// nothing under it, counts as a token that can write. No job of ci.yml or release.yml may wait longer than
-// TIMEOUT_CEILINGS says.
+// to every job. The job that runs the copy of KEY_HOLDER_COPIES has no env: of its own, nor its workflow, runs no git
+// command that writes, nor names git's folder, runs no program but those its entry lists, and sets no GIT_ name, before
+// that copy is read out of git's objects. Comments are told by the file's kind (commentLines): only `#` in shell, so
+// `//usr/bin/env` is a command, and only where the shell reads one, never inside a quoted string or a here-document; a
+// module's and a Swift file's every line is read, comments too; and a file run directly with no `#!` is shell, whatever
+// its name, as the shell that runs it reads it. A variable names a command or a script only where its script gives it
+// its value once, by a plain assignment at the top that runs before anything reads it, and names it nowhere else. The
+// step that removes the release's keys defines no function, runs only the commands on REMOVAL_COMMANDS, and no `exit`
+// but `exit 1`; its security and its rm -f run whatever came before, and its check that the keys are gone is as
+// REMOVAL_CHECK holds it. A bare `permissions:`, with nothing under it, counts as a token that can write. No job of
+// ci.yml or release.yml may wait longer than TIMEOUT_CEILINGS says.
 //
 // Still not caught, by this reading or the floor (the numbers are the items of #1160 left open):
 // - A module that works out a program's name or its arguments as it runs (`execFileSync(tool, args)` with `tool` built
@@ -45,30 +49,21 @@
 //   `"BA" + "SH_ENV"`). Other variables that make a program load code (DYLD_INSERT_LIBRARIES, LD_PRELOAD, ZDOTDIR,
 //   PERL5OPT, PYTHONSTARTUP), and a file a shell reads by itself (~/.zshenv, ~/.bashrc) written by an earlier step.
 // - 5: lines that name `ENV:`, `PATH:` or `for … ENV` only in text are refused too (`echo "ENV: production"`), and a
-//   shell line is read again without its quotes, which can only refuse more. Kept: narrowing them could let a real set
-//   through.
+//   shell line is read again without its quotes, which can only refuse more. Kept, by #1186 too: no real line is
+//   refused by them, and narrowing them could let a real set through.
 // - The copy of KEY_HOLDER_COPIES, if something not named in its step's words put a file in its place before it runs
 //   (a name spelt in pieces, as above); and git's folder or state changed before it is read by a program other than
 //   git, by a path its text does not spell (`.g""it`, an archive unpacked, a folder copied over the checkout).
-// - 13, in part: the search of a module for package tools (as main's did) still leaves out the lines it takes for
-//   comments, and a `/*` inside a template literal makes it take a later line starting `*` for one. The names of
-//   LOADS_CODE are looked for on every line of a module, comments too.
-// - A line of a shell script starting `#` inside a quoted string over several lines, which every reading takes for a
-//   comment: `echo "a` / `#"; npm install; echo "` / `"` hides `npm install` from all of them.
-// - The changes job's git run some way but by name or through a known wrapper: `python3 -c` or `node -e` code that
-//   runs `git replace`, `find -exec git …`, awk's `system("git …")`, or an allowed `git diff` given
-//   `GIT_EXTERNAL_DIFF=script` before it, which runs a script nothing follows.
-// - A variable given its one value on one branch only, where the environment gives it on the others, resolves to that
-//   value, as main's did. A name set some other way than a plain assignment counts as unresolved only for the ways
-//   `follow` lists, which are not all: missed are `time read` and `time printf -v`, `command -p` or `command --` before
-//   a setter, a name stuck to a clustered `-a` (`read -radry`), a sourced script's assignments (followed with names of
-//   its own, so they never reach its caller), zsh's own ways (`vared`, `zparseopts`), `{NAME}>file`, `wait -p` and
-//   arithmetic. Such a name keeps the one value a plain assignment gave it.
-// - The removal step ending with nothing removed by means of its own commands: `true || security …`,
-//   `true || rm -f …`, or its check that the keys are gone behind `if [ 1 = 2 ] && …`. Its commands are held by name
-//   and its `exit` to `exit 1`, not where they stand.
-// - 14: folders macOS links to the data volume, as read from one macOS version's /usr/share/firmlinks (DATA_FOLDERS);
-//   GitHub's macos-26 image was not read, and could link another.
+// - The changes job's git reached by a program its entry allows, in a way its text does not spell: curl or a
+//   redirection writing into git's folder by a path put together as it runs, or git's own configuration put where git
+//   looks for it (~/.gitconfig, a HOME or XDG_CONFIG_HOME of its own).
+// - A name whose setter is given it put together as the script runs (`read "${p}X"`), which the search of the
+//   script's text for the name does not find; and a function or a trap of a caller that sources the script.
+// - The floor, main's test, still leaves out of a job's text every line starting `#`, and out of a module's the lines
+//   it takes for comments, as main's did: the structured reading above reads those lines (#1186).
+// - 14: folders macOS links to the data volume, as read from /usr/share/firmlinks (DATA_FOLDERS): first from one
+//   version, then compared with macOS 27.2.1's, which links the same folders under SYSTEM_FOLDERS (#1186). GitHub's
+//   macos-26 image was not read, and could link another; reading it needs a run on it.
 // - A `cd` before a relative path: a script's paths are read from the folder its step runs in, not from where an
 //   earlier `cd` of the same script left it. The script's own folder from `$0` after a `cd` (or a `.` or `source`) is
 //   refused.
@@ -76,7 +71,9 @@
 //   `case` inside `$( … )` at a command's start or after a keyword, a `(` right after a word, among an array's
 //   elements too: zsh's glob qualifiers, extended globs, `=( … )`): zsh's other expansions, an alias, a command that
 //   runs only on some branch of an `if`.
-// - GitHub's own handling of the shapes refused here is inferred from YAML and the runner's parser, not tried.
+// - GitHub's own handling of the shapes refused here is inferred from YAML and the runner's parser, not tried. A bare
+//   `permissions:` is read from the schema of GitHub's workflow parser (actions/languageservices, workflow-v1.0.json),
+//   which has no empty value among its forms, so GitHub would refuse the workflow; that was not tried either (#1186).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
@@ -392,7 +389,8 @@ function readPermissions(body) {
 		}
 		add(line.replace(/\s#.*$/, ''));
 	}
-	// `permissions:` with nothing under it is YAML's null, not `{}`; what GitHub makes of it was not tried (#1160).
+	// `permissions:` with nothing under it is YAML's null, not `{}`. GitHub's workflow schema has no such form (#1186),
+	// so it would refuse the workflow; not tried, and counted as write whatever it does (#1160).
 	if (!entries) permissions['unreadable: permissions: with nothing under it'] = 'write';
 	return permissions;
 }
@@ -1386,8 +1384,9 @@ function follow(sources, readScript) {
 			const found = lines.filter(line => line.trim() === e.line).length;
 			if (found !== 1) state.faults.push(`${path}: the line excepted for ${e.why} is there ${found} times, not once: read the change, then update DYNAMIC_EXCEPTIONS`);
 		}
+		// Every line, comments too: a `/*` inside a string or a template literal would make a line of code starting `*` look
+		// like one (#1186), and no comment of a real module names a way to load by a name it does not spell.
 		lines.forEach((line, i) => {
-			if (/^\s*(\/\/|\/?\*)/.test(line)) return;
 			const where = `${path}:${i + 1}: ${line.trim().slice(0, 120)}`;
 			if (LOADS_BY_NAME.test(line)) state.faults.push(`${where}: a way to load a module, a binding or code by a name this check cannot read`);
 			for (const m of line.matchAll(DYNAMIC)) {
@@ -2683,8 +2682,9 @@ test('a module\'s imports are followed, and one whose path cannot be read fails'
 	assert.deepEqual(followed.faults, []);
 	assert.deepEqual([...followed.scripts.keys()].sort(), ['app/a.mjs', 'app/b.mjs', 'app/c.mjs', 'app/d.mjs', 'app/e.cjs', 'engine/f.ts']);
 	assert.deepEqual([...closure('app/a.mjs', followed.imports)].sort(), ['app/a.mjs', 'app/b.mjs', 'app/c.mjs', 'app/d.mjs', 'app/e.cjs', 'engine/f.ts']);
+	// A comment's line too, since one may be code that only looks like a comment (#1186).
 	const dynamic = follow([{ file: 'x', code: 'node dynamic.mjs', cwd: 'app', line: 1 }], path => files[path] ?? null).faults;
-	assert.deepEqual(dynamic.map(f => /^[^:]+:\d+/.exec(f)[0]), ['app/dynamic.mjs:1', 'app/dynamic.mjs:3']);
+	assert.deepEqual(dynamic.map(f => /^[^:]+:\d+/.exec(f)[0]), ['app/dynamic.mjs:1', 'app/dynamic.mjs:2', 'app/dynamic.mjs:3']);
 });
 
 test('a secret is seen in every form a workflow can name it', () => {
@@ -3059,17 +3059,19 @@ const RELEASE_CHECKS = {
 		const check = (code, where) => withScripts(code).forEach(tool => found.push(`${where}: ${tool.trim()}`));
 		for (const name of holdsKeys) check(release.get(name).code, `the job ${name}`);
 		// And in every script that job runs, and every one those run, found by following them: a shell or Swift script's
-		// text, and a module's where it, or any module run with it, can start a program.
+		// text, and a module's where it, or any module run with it, can start a program. A module's or a Swift file's every
+		// line, comments too: a `/*` inside a string or a template literal would make a line of code starting `*` look like
+		// one (#1186), and no comment of a real one names a package tool but as `npm ci --ignore-scripts`.
 		const followed = followKeyHolders(context);
 		for (const [path, { type, text }] of followed.scripts) {
-			if (type !== 'module') check(codeOf(text, type === 'swift'), path);
+			if (type !== 'module') check(type === 'swift' ? text : codeOf(text, false), path);
 		}
 		const modules = new Set();
 		for (const entry of followed.entries) {
 			const run = closure(entry, followed.imports);
 			if ([...run].some(path => STARTS_PROGRAMS.test(followed.scripts.get(path).text))) run.forEach(path => modules.add(path));
 		}
-		for (const path of modules) check(codeOf(followed.scripts.get(path).text, true), `${path} (run with a module that can start programs)`);
+		for (const path of modules) check(followed.scripts.get(path).text, `${path} (run with a module that can start programs)`);
 		assert.deepEqual(found, [], `a package tool where the keys are:\n${found.join('\n')}`);
 	},
 
@@ -3613,6 +3615,12 @@ const PLANTS = [
 		scripts: { 'app/release.sh': afterNotes(`${lines}\n$RUN3`), 'app/ok3.sh': () => 'true\n' },
 		expect: /^every script.*app\/release\.sh:\d+: \$RUN3: a command whose name this check cannot resolve/s,
 	})),
+
+	// #1186, 5 (13 of #1160, the rest of it): a /* inside a template literal, then a line of code starting *, which the
+	// readings of a module took for a comment.
+	{ what: 'release-notes.mjs runs npm install on a line starting *, after a /* inside a template literal', scripts: { 'app/release-notes.mjs': text => `import { execSync } from "node:child_process";\nconst pad = \`\n/* x\n\`\n* 0; execSync("npm install");\n${text}` }, expect: /^no install script runs in a job that holds the keys: .*app\/release-notes\.mjs .*: npm install/s },
+	{ what: 'release-notes.mjs loads a module by a name it works out, on a line starting *, after a /* inside a template literal', scripts: { 'app/release-notes.mjs': text => `const pad = \`\n/* x\n\`\n* 0, await import(process.env.X);\n${text}` }, expect: /^every script.*app\/release-notes\.mjs:4: .*an import or require whose path this check cannot read/s },
+	{ what: 'release-notes.mjs reaches child_process by createRequire, on a line starting *, after a /* inside a template literal', scripts: { 'app/release-notes.mjs': text => `import { createRequire } from "node:module";\nconst pad = \`\n/* x\n\`\n* createRequire(import.meta.url)("child_" + "process").execSync("npm i");\n${text}` }, expect: /^every script.*app\/release-notes\.mjs:5: .*by a name this check cannot read/s },
 
 	// #1186, 1: a line starting # inside a quoted string, or in a here-document's text, is no comment to the shell.
 	{ what: 'a step of the signing job runs npm install on a line starting # inside a quoted string', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |\n          echo "a\n          #"; npm install; echo "\n          "\n\n${line}`), expect: /^no install script runs in a job that holds the keys: .*the job release: npm install/s },
