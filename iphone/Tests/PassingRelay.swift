@@ -26,6 +26,9 @@ final class PassingRelay: RelayConnector {
     /// The `token` messages the phone sent (#1203), as their text, each answered `ok` as the relay does, with the number
     /// of the connection (from 1) that carried it.
     let tokens = Mutex<[(text: String, connection: Int)]>([])
+    /// The `activityToken` and `dropActivity` messages the phone sent (#1204), in order, as their text, each answered `ok`
+    /// as the relay does, with the number of the connection that carried it.
+    let activities = Mutex<[(text: String, connection: Int)]>([])
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[PassingSocket]>([])
 
@@ -76,6 +79,9 @@ final class PassingSocket: RelaySocket {
             } else if text.hasPrefix(#"{"token""#) {
                 relay.tokens.withLock { $0.append((text, number)) }
                 frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("token"))]))]))))
+            } else if let what = ["activityToken", "dropActivity"].first(where: { text.hasPrefix("{\"\($0)\"") }) {
+                relay.activities.withLock { $0.append((text, number)) }
+                frames.push(.text(JSON.text(.object([("ok", .object([("what", .string(what))]))]))))
             }
         case let .binary(bytes):
             guard case let .connected(testMac, late) = mac else { return }

@@ -21,6 +21,12 @@ import Synchronization
 /// Nothing is given while it has no token (`give(nil)`, which a giver already running reads before its next request),
 /// and nothing is taken back when it loses one: the relay drops the token with the phone's slot (`leave`, or the Mac's
 /// `removeDevice`).
+///
+/// It gives the Live Activities' tokens the same way (`give(activities:)`, #1204): each running activity's token at each
+/// `ready` and whenever it changes (`activityToken`), and `dropActivity` for each activity that ended, once the relay
+/// took it on any socket (`dropped` tells the connection). The device token goes first, then the drops, which make room
+/// among the relay's five, then the activities' tokens; a request that failed on a socket is not asked again on it.
+/// `give(activities: nil)` gives and drops none.
 final class RelayPath: Sendable {
     /// What the relay last said, for the connection's state.
     struct Status: Equatable, Sendable {
@@ -32,28 +38,75 @@ final class RelayPath: Sendable {
         var stopped: RelayStop?
     }
 
-    /// The push token the relay is to have, and where giving it stands on this connection.
+    /// One request of the giver's.
+    private enum Request {
+        case token(RelayPushToken)
+        case activity(ItemID, RelayActivityToken)
+        case drop(ItemID)
+
+        /// What a failure is remembered by, for the rest of the socket.
+        enum Key: Hashable {
+            case token
+            case activity(ItemID)
+            case drop(ItemID)
+        }
+
+        var key: Key {
+            switch self {
+            case .token: .token
+            case let .activity(id, _): .activity(id)
+            case let .drop(id): .drop(id)
+            }
+        }
+    }
+
+    /// The push tokens the relay is to have, and where giving them stands on this connection.
     private struct Giving {
         /// The token to give: the newest the connection handed in, nil while it has none.
         var token: RelayPushToken?
         /// The token the relay took on this socket, nil until one was.
         var given: RelayPushToken?
-        /// A giver is running: `give` and `ready` leave the newest token to it.
+        /// The Live Activities' tokens and ends to give (#1204): the newest the connection handed in, nil while none.
+        var activities: RelayActivities?
+        /// The activities' tokens the relay took on this socket.
+        var givenActivities: [ItemID: RelayActivityToken] = [:]
+        /// The ended activities whose tokens the relay dropped: done, on any socket.
+        var dropped: Set<ItemID> = []
+        /// What failed on this socket: asked again at the next `ready`, not before.
+        var failed: Set<Request.Key> = []
+        /// A giver is running: `give` and `ready` leave the newest tokens to it.
         var running = false
         /// Counts the sockets that came ready, so that a token taken on one socket is not counted as given on the next.
         var socket = 0
+
+        /// The next request due on this socket: the device token, then the drops, then the activities' tokens.
+        var next: Request? {
+            if let token, given != token, !failed.contains(.token) { return .token(token) }
+            guard let activities else { return nil }
+            if let id = activities.ended.first(where: { !dropped.contains($0) && !failed.contains(.drop($0)) }) { return .drop(id) }
+            let due = activities.tokens
+                .filter { id, token in givenActivities[id] != token && !dropped.contains(id) && !failed.contains(.activity(id)) }
+                .min { $0.key.text < $1.key.text }
+            return due.map { .activity($0.key, $0.value) }
+        }
     }
 
     let client: RelayClient
     private let state = Mutex<(status: Status, link: RelayChannelLink?, giving: Giving)>((Status(), nil, Giving()))
     private let changes: @Sendable (Status) -> Void
+    /// Told of each ended activity whose token the relay dropped (#1204).
+    private let dropped: @Sendable (ItemID) -> Void
     private static let log = Logger(subsystem: "dev.pi2.ios", category: "relay")
 
-    init(mac: PairedMac, keys: PairedKeys, build: RelayBuild, connector: any RelayConnector, options: RelayOptions, changed: @escaping @Sendable (Status) -> Void) throws {
+    init(
+        mac: PairedMac, keys: PairedKeys, build: RelayBuild, connector: any RelayConnector, options: RelayOptions,
+        changed: @escaping @Sendable (Status) -> Void, dropped: @escaping @Sendable (ItemID) -> Void = { _ in }
+    ) throws {
         client = try RelayClient(
             relay: mac.relay, role: .device(mac.pairing, mac.device), build: build,
             signer: try DeviceStatementSigner(keys.device).relaySigner, connector: connector, options: options)
         changes = changed
+        self.dropped = dropped
     }
 
     var status: Status { state.withLock { $0.status } }
@@ -81,9 +134,12 @@ final class RelayPath: Sendable {
                 state.status.ready = true
                 state.status.macOnline = macOnline
                 status = state.status
-                // A new socket: the relay is given the token again on it (it writes it only when it changed).
+                // A new socket: the relay is given the tokens again on it (it writes each only when it changed), and
+                // what failed on the last one is asked again.
                 state.giving.socket += 1
                 state.giving.given = nil
+                state.giving.givenActivities = [:]
+                state.giving.failed = []
             case let .macOnline(online):
                 state.status.macOnline = online
                 status = state.status
@@ -120,38 +176,68 @@ final class RelayPath: Sendable {
         giveIfDue()
     }
 
-    /// Starts the giver if the relay is ready and has not taken the newest token on this socket, and none runs.
+    /// The Live Activities' tokens and ends the relay is to have (nil: none to give or drop, #1204): given now if the
+    /// relay is ready, else at its next `ready`.
+    func give(activities: RelayActivities?) {
+        state.withLock { $0.giving.activities = activities }
+        giveIfDue()
+    }
+
+    /// Starts the giver if the relay is ready and something is due on this socket, and none runs.
     private func giveIfDue() {
         let start = state.withLock { state in
-            guard !state.giving.running, state.status.ready, let token = state.giving.token, state.giving.given != token else { return false }
+            guard !state.giving.running, state.status.ready, state.giving.next != nil else { return false }
             state.giving.running = true
             return true
         }
         guard start else { return }
         let client = client
         Task {
-            // One socket's failure is not tried again on that socket: its next `ready` tries again.
-            var failedOn: Int?
             while true {
-                let next: (token: RelayPushToken, socket: Int)? = self.state.withLock { state in
-                    guard state.status.ready, let token = state.giving.token, state.giving.given != token, state.giving.socket != failedOn else {
+                // Read afresh before each request: a `give(nil)` or `give(activities: nil)` meanwhile stops what it named.
+                let next: (request: Request, socket: Int)? = self.state.withLock { state in
+                    guard state.status.ready, let request = state.giving.next else {
                         state.giving.running = false
                         return nil
                     }
-                    return (token, state.giving.socket)
+                    return (request, state.giving.socket)
                 }
                 guard let next else { return }
                 do {
-                    try await client.setPushToken(next.token.apns, environment: next.token.environment)
-                    self.state.withLock { state in
-                        if state.giving.socket == next.socket { state.giving.given = next.token }
+                    switch next.request {
+                    case let .token(token):
+                        try await client.setPushToken(token.apns, environment: token.environment)
+                        self.state.withLock { state in
+                            if state.giving.socket == next.socket { state.giving.given = token }
+                        }
+                    case let .activity(id, token):
+                        try await client.setActivityToken(token.apns, environment: token.environment, for: id)
+                        self.state.withLock { state in
+                            if state.giving.socket == next.socket { state.giving.givenActivities[id] = token }
+                        }
+                    case let .drop(id):
+                        try await client.dropActivity(id)
+                        self.state.withLock { _ = $0.giving.dropped.insert(id) }
+                        self.dropped(id)
                     }
                 } catch {
-                    // The token itself is never logged (docs/iphone.md 5.3).
-                    Self.log.notice("the relay did not take the push token: \(Self.describe(error), privacy: .public)")
-                    failedOn = next.socket
+                    // No token, and no activity's id, is ever logged (docs/iphone.md 5.3).
+                    Self.log.notice("the relay did not take \(Self.describe(next.request), privacy: .public): \(Self.describe(error), privacy: .public)")
+                    // One socket's failure is not asked again on that socket: its next `ready` asks again.
+                    self.state.withLock { state in
+                        if state.giving.socket == next.socket { state.giving.failed.insert(next.request.key) }
+                    }
                 }
             }
+        }
+    }
+
+    /// Which request it was, in words that name no token and no activity.
+    private static func describe(_ request: Request) -> String {
+        switch request {
+        case .token: "the push token"
+        case .activity: "a Live Activity's token"
+        case .drop: "the drop of a Live Activity's token"
         }
     }
 

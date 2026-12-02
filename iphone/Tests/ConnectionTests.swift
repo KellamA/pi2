@@ -591,7 +591,7 @@ struct ConnectionTests {
     /// `pushTokens` gives (none unless given).
     static func relayed(
         _ paired: PairedPhone, relay: any RelayConnector, leaveWithin: Duration = .seconds(10), pushTokens: PushTokenSource? = nil,
-        relayOptions: RelayOptions? = nil
+        relayOptions: RelayOptions? = nil, activityTokens: ActivityTokenSource? = nil
     ) throws -> RemoteConnection {
         var routes = PairingTests.routes()
         routes.relayConnector = relay
@@ -601,7 +601,8 @@ struct ConnectionTests {
         record.relay = "wss://relay.example.dev/v1"
         return try RemoteConnection(
             record: record, keys: try #require(try paired.keys.keys()), keyStore: paired.keys, store: paired.store, routes: routes,
-            pushTokens: pushTokens ?? PushTokenSource(deviceToken: { nil }, environment: nil))
+            pushTokens: pushTokens ?? PushTokenSource(deviceToken: { nil }, environment: nil),
+            activityTokens: activityTokens ?? ActivityTokenSource(tokens: LiveActivityTokens(), environment: nil))
     }
 
     /// Whether the leave the relay was given carries a notice the Mac believes: the device key's, over the leave text for
@@ -922,6 +923,181 @@ struct ConnectionTests {
         connection.start()
         try await Task.sleep(for: .milliseconds(500))
         #expect(relay.connections.withLock { $0 } == connections, "and an unpaired connection does not start again")
+    }
+
+    // MARK: - The Live Activities' tokens for the relay (#1204)
+
+    static let activityToken = String(repeating: "ab", count: 32)
+    static let newActivityToken = String(repeating: "cd", count: 32)
+    static let otherActivityToken = String(repeating: "0f", count: 40)
+
+    static func activities(_ tokens: LiveActivityTokens, environment: RelayPushEnvironment? = .development) -> ActivityTokenSource {
+        ActivityTokenSource(tokens: tokens, environment: environment)
+    }
+
+    /// What each Live Activity message a relay was sent says, exactly (`activityToken <activity> <apns> <environment>` or
+    /// `dropActivity <activity>`; nil for one with any other member), with the connection that carried it.
+    static func said(_ messages: [(text: String, connection: Int)]) -> [(said: String?, connection: Int)] {
+        messages.map { message in
+            let object = (try? JSONSerialization.jsonObject(with: Data(message.text.utf8))) as? [String: Any]
+            guard object?.count == 1 else { return (nil, message.connection) }
+            if let fields = object?["activityToken"] as? [String: Any], fields.count == 3, let activity = fields["activity"] as? String,
+               let apns = fields["apns"] as? String, let environment = fields["environment"] as? String {
+                return ("activityToken \(activity) \(apns) \(environment)", message.connection)
+            }
+            if let fields = object?["dropActivity"] as? [String: Any], fields.count == 1, let activity = fields["activity"] as? String {
+                return ("dropActivity \(activity)", message.connection)
+            }
+            return (nil, message.connection)
+        }
+    }
+
+    @Test func onlyAnActivitysIdAndATokenTheRelayTakesAreHandedOn() {
+        let tokens = LiveActivityTokens()
+        tokens.give(Self.activityToken, for: "not an id")
+        tokens.give("AB" + String(Self.activityToken.dropFirst(2)), for: ItemID.random().text)
+        tokens.give("abc", for: ItemID.random().text)
+        #expect(tokens.tokens.isEmpty, "an id of 16 bytes, and lowercase hex of 32 to 100 bytes")
+        let id = ItemID.random()
+        tokens.end(id.text)
+        #expect(tokens.ended.isEmpty, "an activity never given a token here has nothing to drop")
+        tokens.give(Self.activityToken, for: id.text)
+        tokens.end(id.text)
+        tokens.give(Self.newActivityToken, for: id.text)
+        #expect(tokens.tokens.isEmpty && tokens.ended == [id], "a late token of an ended activity is left out")
+        for _ in 0..<(LiveActivityTokens.endedKept + 2) { tokens.drop(ItemID.random().text) }
+        #expect(tokens.ended.count == LiveActivityTokens.endedKept && !tokens.ended.contains(id), "the oldest ends go first")
+        // The app's own: nothing is handed on in the test host, which follows no activity.
+        #expect(ActivityTokenSource.shared.current()?.tokens.isEmpty != false)
+    }
+
+    @Test func theActivitiesTokensAreGivenAtEachReadyAndTheirEndsDropped() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let tokens = LiveActivityTokens()
+        let first = ItemID.random(), second = ItemID.random()
+        tokens.give(Self.activityToken, for: first.text)
+        let connection = try Self.relayed(paired, relay: relay, activityTokens: Self.activities(tokens))
+        connection.start()
+        defer { connection.stop() }
+        func said() -> [(said: String?, connection: Int)] { Self.said(relay.activities.withLock { $0 }) }
+        #expect(await Wait.until { relay.activities.withLock { $0.count } == 1 }, "given once the relay is ready")
+        #expect(said().map(\.said) == ["activityToken \(first.text) \(Self.activityToken) development"], "its id, its token and the environment")
+
+        // A second activity, and a new token for the first: each handed on at once, on the same socket.
+        tokens.give(Self.otherActivityToken, for: second.text)
+        #expect(await Wait.until { relay.activities.withLock { $0.count } == 2 })
+        tokens.give(Self.newActivityToken, for: first.text)
+        #expect(await Wait.until { relay.activities.withLock { $0.count } == 3 })
+        #expect(said().suffix(2).map(\.said) == [
+            "activityToken \(second.text) \(Self.otherActivityToken) development", "activityToken \(first.text) \(Self.newActivityToken) development",
+        ])
+        #expect(said().allSatisfy { $0.connection == 1 })
+
+        // A new socket: each running activity's token is given again on it.
+        relay.dropAll()
+        #expect(await Wait.until { relay.activities.withLock { $0.count } == 5 })
+        let again = said().suffix(2)
+        #expect(Set(again.compactMap(\.said)) == [
+            "activityToken \(first.text) \(Self.newActivityToken) development", "activityToken \(second.text) \(Self.otherActivityToken) development",
+        ])
+        #expect(again.allSatisfy { $0.connection == 2 })
+
+        // The first ends: the relay drops it, once, and it is forgotten.
+        tokens.end(first.text)
+        #expect(await Wait.until { relay.activities.withLock { $0.count } == 6 })
+        #expect(said().last?.said == "dropActivity \(first.text)")
+        #expect(await Wait.until { tokens.ended.isEmpty }, "forgotten once the relay took the drop")
+        relay.dropAll()
+        #expect(await Wait.until { relay.activities.withLock { $0.count } == 7 })
+        try await Task.sleep(for: .seconds(1))
+        #expect(said().suffix(2).map(\.said) == ["dropActivity \(first.text)", "activityToken \(second.text) \(Self.otherActivityToken) development"],
+                "on the next socket, the one running and nothing of the one that ended")
+        #expect(relay.tokens.withLock { $0.isEmpty }, "no device token was given: none was handed in")
+    }
+
+    @Test func noActivityTokenIsGivenWithABuildThatNamesNoEnvironment() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let tokens = LiveActivityTokens()
+        let id = ItemID.random()
+        tokens.give(Self.activityToken, for: id.text)
+        let connection = try Self.relayed(paired, relay: relay, activityTokens: Self.activities(tokens, environment: nil))
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { if case .connected(_, relayReachable: true) = connection.connection { true } else { false } }, "\(connection.connection)")
+        tokens.end(id.text)
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.activities.withLock { $0.isEmpty }, "neither given nor dropped")
+    }
+
+    @Test func noActivityTokenGoesOnTheLeavesConnectionWhenItComesReadyAfterTheTap() async throws {
+        // Unpair tapped as the session starts, before the relay is ready: the session's connection carries the leave, and
+        // its `ready`, which comes after the tap, gives no activity's token and drops none.
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let tokens = LiveActivityTokens()
+        let running = ItemID.random(), ended = ItemID.random()
+        tokens.give(Self.activityToken, for: running.text)
+        tokens.give(Self.otherActivityToken, for: ended.text)
+        tokens.end(ended.text)
+        let connection = try Self.relayed(paired, relay: relay, activityTokens: Self.activities(tokens))
+        connection.start()
+        #expect(await connection.unpairHere())
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(relay.activities.withLock { $0.isEmpty }, "nothing: \(Self.said(relay.activities.withLock { $0 }).map(\.said))")
+        #expect(relay.leaves.withLock { $0.count } == 1 && relay.connections.withLock { $0 } == 1, "one connection, one leave")
+    }
+
+    @Test func noActivityTokenGoesOnceThePhoneUnpairsNorForTheLeaveAlone() async throws {
+        // The session's connection was given the activity's token; once Unpair is tapped, a new token, a new activity and
+        // an end are not handed on: the leave takes them all off the relay.
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let tokens = LiveActivityTokens()
+        let first = ItemID.random()
+        tokens.give(Self.activityToken, for: first.text)
+        let connection = try Self.relayed(paired, relay: relay, activityTokens: Self.activities(tokens))
+        connection.start()
+        #expect(await Wait.until { relay.activities.withLock { $0.count } == 1 })
+        #expect(await connection.unpairHere())
+        tokens.give(Self.newActivityToken, for: first.text)
+        tokens.give(Self.otherActivityToken, for: ItemID.random().text)
+        tokens.end(first.text)
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.activities.withLock { $0.count } == 1 && relay.leaves.withLock { $0.count } == 1)
+
+        // A connection opened for the leave alone (the phone never started one) carries the leave and nothing else.
+        let again = try await Self.paired()
+        defer { again.mac.stop() }
+        let leaving = LyingRelay(.readyThenLeave)
+        let held = LiveActivityTokens()
+        held.give(Self.activityToken, for: ItemID.random().text)
+        held.drop(ItemID.random().text)
+        let unstarted = try Self.relayed(again, relay: leaving, activityTokens: Self.activities(held))
+        #expect(await unstarted.unpairHere())
+        #expect(leaving.leaves.withLock { $0.count } == 1 && leaving.activities.withLock { $0.isEmpty })
+    }
+
+    /// After the Mac's signed revocation nothing more of the Live Activities reaches the relay.
+    @Test func noActivityTokenGoesOnceTheMacRevokedThePhone() async throws {
+        let paired = try await Self.paired(TestMac.Rules(revokeWithLine: true))
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenSilent)
+        let tokens = LiveActivityTokens()
+        let id = ItemID.random()
+        let connection = try Self.relayed(paired, relay: relay, activityTokens: Self.activities(tokens))
+        connection.start()
+        #expect(await Wait.until { connection.connection == .notPaired })
+        let before = relay.activities.withLock { $0.count }
+        tokens.give(Self.activityToken, for: id.text)
+        tokens.end(id.text)
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.activities.withLock { $0.count } == before, "nothing more reaches the relay")
     }
 
     // MARK: - The Mac's addresses and the channel's life

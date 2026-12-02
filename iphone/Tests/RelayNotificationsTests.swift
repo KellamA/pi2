@@ -168,6 +168,64 @@ struct RelayNotificationsTests {
         #expect(gone != .sent && gone != .refused(.unavailable), "no token for a phone that left: \(gone)")
         #expect(await apple.taken()?.count == after?.count, "and nothing reaches Apple's stand-in")
     }
+
+    /// A Live Activity's token through the relay itself (#1204; docs/iphone.md 7, relay/README.md "Live Activities"): the
+    /// connection gives it as the relay comes ready, under the activity's id, and the Mac's push of the activity's numbers
+    /// is then sent to it: with the stand-in for Apple's service on, it comes out of it at the activity's token and
+    /// environment, as a Live Activity push with the numbers alone; without, the relay has no push key and answers
+    /// `unavailable`. Once the activity ends here, the relay drops its token, and the Mac's next push finds none.
+    @Test func anActivitysTokenReachesTheRelayAndTheMacsActivityPushGoesToIt() async throws {
+        let (mac, record, keys, store) = try await paired()
+        defer { mac.stop() }
+        let device = try #require(mac.state.withLock { $0.paired.first })
+        let phoneKeys = try #require(try keys.keys())
+        let activity = ItemID.random()
+        let apns = ConnectionTests.hex(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
+        let tokens = LiveActivityTokens()
+        tokens.give(apns, for: activity.text)
+        let apple = StandInApple(relay: try #require(Self.relay))
+        let before = await apple.taken()
+
+        let connection = try RemoteConnection(
+            record: record, keys: phoneKeys, keyStore: keys, store: store, routes: Self.routes(),
+            pushTokens: PushTokenSource(deviceToken: { nil }, environment: .development),
+            activityTokens: ActivityTokenSource(tokens: tokens, environment: .development))
+        connection.backoff = RelayBackoff(first: 100, longest: 500)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until(90) { connection.connection == .connected(.relay, relayReachable: true) })
+
+        // The numbers as the engine counts them, and pi² Remote passes them on.
+        let numbers = try #require(ActivityNumbers(working: 2, needs: 1, finished: 3, at: Int64((Date().timeIntervalSince1970 * 1000).rounded())))
+        let push = RelayPush.activity(device: device, activity: activity, event: .update, numbers: numbers)
+        let noToken = RelayPushAnswer.refused(try #require(RelayWhy(word: "no-token")))
+        // The token goes as the relay comes ready, a moment after the connection says so: asked until it holds one.
+        var answer: RelayPushAnswer?
+        for _ in 0..<100 {
+            answer = try await mac.push(push)
+            if answer != noToken { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if let before {
+            #expect(answer == .sent, "the relay sends it to the activity's token: \(String(describing: answer))")
+            let taken = await apple.taken() ?? []
+            #expect(taken.count == before.count + 1, "one push reaches Apple's stand-in")
+            let last = try #require(taken.last)
+            #expect(last.token == apns && last.environment == "development", "to the token and the environment the phone gave for the activity")
+            #expect(last.pushType == "liveactivity" && last.topic?.hasSuffix(".push-type.liveactivity") == true, "as a Live Activity push: \(String(describing: last.topic))")
+            #expect(last.numbers == [2, 1, 3, numbers.at], "the numbers alone")
+        } else {
+            #expect(answer == .refused(.unavailable), "with no push key, the relay holds the token and has no way to send: \(String(describing: answer))")
+        }
+
+        // The activity ends: the relay drops its token, and the Mac's next push finds none.
+        tokens.end(activity.text)
+        #expect(await Wait.until(30) { tokens.ended.isEmpty }, "the relay took the drop")
+        let after = await apple.taken()
+        let gone = try await mac.push(push)
+        #expect(gone == noToken, "no token for an activity that ended: \(gone)")
+        #expect(await apple.taken()?.count == after?.count, "and nothing reaches Apple's stand-in")
+    }
 }
 
 /// The local relay's stand-in for Apple's service (`relay/test/protocol/worker.ts`), read at `/pushes`: only with
@@ -177,6 +235,11 @@ struct StandInApple {
         let environment: String
         let token: String
         let sealed: Data?
+        /// `apns-topic` and `apns-push-type`, as posted.
+        var topic: String? = nil
+        var pushType: String? = nil
+        /// A Live Activity push's `content-state`: working, needs, finished and at, in that order, if it holds exactly those.
+        var numbers: [Int64]? = nil
     }
 
     let base: URL
@@ -195,9 +258,13 @@ struct StandInApple {
               case let .array(items)? = try? JSON.parse(data) else { return nil }
         return items.map { item in
             let payload = item["payload"]?.stringValue.flatMap { try? JSON.parse(Data($0.utf8)) }
+            let state = payload?["aps"]?["content-state"]
+            let numbers = ["working", "needs", "finished", "at"].compactMap { state?[$0]?.integerValue }
             return Taken(
                 environment: item["environment"]?.stringValue ?? "", token: item["token"]?.stringValue ?? "",
-                sealed: payload?["sealed"]?.stringValue.flatMap { Base64URL.decode($0) })
+                sealed: payload?["sealed"]?.stringValue.flatMap { Base64URL.decode($0) },
+                topic: item["headers"]?["apns-topic"]?.stringValue, pushType: item["headers"]?["apns-push-type"]?.stringValue,
+                numbers: state?.keys?.count == 4 && numbers.count == 4 ? numbers : nil)
         }
     }
 }
