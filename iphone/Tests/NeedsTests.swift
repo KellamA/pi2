@@ -198,6 +198,149 @@ struct NeedsTests {
             == .refused("This is no longer waiting.", fromTheMac: true))
     }
 
+    /// **The same, where `deliver` meets the error** (#1254, item 100): an error that is not the engine's, thrown by the
+    /// call itself, is no reply, and none of its words reach the card or a notification. A string the phone cannot
+    /// write as JSON (an unpaired surrogate, kept in a bridged `NSString`) makes `call` throw Foundation's own error
+    /// after its look and before it sends: an error no one at the other end wrote.
+    @Test func anErrorThatIsNotTheEnginesIsNoReplyWhereDeliverMeetsIt() async throws {
+        var units: [unichar] = [0x4E, 0x6F, 0xD800]
+        let unwritable = NSString(characters: &units, length: units.count) as String
+        for onThePhone in [false, true] {
+            let session = AppSession()
+            let transport = AnswerEnd(end: .refuse("Your Mac took it."))
+            if onThePhone {
+                let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+                defer { try? folder.remove() }
+                let store = PhoneStore(folder: folder)
+                store.open(key: SymmetricKey(size: .bits256))
+                defer { store.close() }
+                session.start(CachedTransport(store.cache) { _, _ in .refused("Your Mac took it.") }, as: .outOfReach(lastSeen: nil))
+                #expect(await Wait.until { session.engine.status == .connected })
+                #expect(await NeedAnswering.deliver(.question(unwritable), to: "134", through: session.engine) == .noReply, "on the phone")
+            } else {
+                session.start(transport, as: .connected(.home))
+                #expect(await Wait.until { session.engine.status == .connected })
+                #expect(await NeedAnswering.deliver(.question(unwritable), to: "134", through: session.engine) == .noReply, "to the Mac")
+                #expect(transport.answers == 0, "nothing was written, so nothing went")
+                // What the card shows of it: pi²'s words, and nothing of the error's.
+                let shown = await NeedAnswering.send(.question(unwritable), to: "134", through: session.engine)
+                #expect(shown == NeedAnswering.noReplyWords)
+            }
+        }
+        let foundations = CocoaError(.propertyListWriteInvalid).localizedDescription
+        #expect(!NeedAnswering.noReplyWords.contains(foundations))
+        #expect(!PushActions.NotSent.noReply.words.contains(foundations))
+    }
+
+    /// What a card's client is connected to in place of the one it was on, for the calls the one before carried: it gets
+    /// ready, and then either answers ids it was never sent, as a lying Mac could, in words of its own, or says nothing.
+    private final class SwappedInEnd: EngineTransport, @unchecked Sendable {
+        let madeUp: String?
+        private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+
+        init(madeUp: String?) {
+            self.madeUp = madeUp
+        }
+
+        func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+            self.handler = handler
+            let madeUp = madeUp
+            Task { @MainActor in
+                handler(.ready)
+                // Every id a fresh client has used by now, and more: the call the cache carried among them.
+                if let madeUp { for id in 1...50 { handler(.received(Self.line(["id": id, "error": madeUp]))) } }
+            }
+        }
+
+        func send(_ data: Data) {}
+
+        func cancel() { handler = nil }
+
+        /// Closes under the session, which then fails whatever still waits.
+        @MainActor func close() { handler?(.closed("The test is over.")) }
+
+        private static func line(_ object: [String: Any]) -> Data {
+            var data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+            data.append(0x0A)
+            return data
+        }
+    }
+
+    /// **An answer whose transport is replaced before its reply is no reply** (#1254, item 96): pressed while the client
+    /// is on the phone's cache, it is sent there, and the client moves to the channel before the cache's answer comes.
+    /// The call fails at once, as unanswered: a Mac that then answers its id, which it was never sent, does not have its
+    /// words shown as pi²'s ("pi² could not keep the answer"), and a Mac that says nothing does not leave the card on
+    /// "Sending…". Neither is "Not sent": the Outbox kept it, to go to the Mac.
+    @Test func anAnswerWhoseTransportIsReplacedBeforeItsReplyIsNoReply() async throws {
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+        defer { try? folder.remove() }
+        let store = PhoneStore(folder: folder)
+        store.open(key: SymmetricKey(size: .bits256))
+        defer { store.close() }
+        for madeUp in ["PROBE-MAC-WORDS: pi² kept it.", nil] {
+            let session = AppSession()
+            let mac = SwappedInEnd(madeUp: madeUp)
+            var kept = 0
+            // The cache keeps the answer, and the client moves to the channel in the next turn, before the cache's
+            // answer, which comes in the turn after (`CachedTransport.send`).
+            let cache = CachedTransport(store.cache) { _, _ in
+                kept += 1
+                Task { @MainActor in session.start(mac, as: .connected(.home)) }
+                return .kept("o1")
+            }
+            session.start(cache, as: .outOfReach(lastSeen: nil))
+            #expect(await Wait.until { session.engine.status == .connected })
+
+            var outcome: NeedAnswering.Sent?
+            let press = Task { @MainActor in outcome = await NeedAnswering.deliver(.decide(.deny), to: "134", through: session.engine) }
+            let ended = await Wait.until(10) { outcome != nil }
+            #expect(ended, "the answer's run ended (\(madeUp ?? "a quiet Mac"))")
+            #expect(outcome == .noReply, "\(madeUp ?? "a quiet Mac")")
+            #expect(kept == 1, "sent once, to the cache")
+            #expect(session.engine.transport === mac)
+            // Whatever came of it, the test's call ends.
+            mac.close()
+            await press.value
+        }
+        #expect(!NeedAnswering.noReplyWords.hasPrefix("Not sent"))
+    }
+
+    /// **The card's own refusal line is filtered and framed as a notification's** (#1254, item 98): the Mac's words pass
+    /// the same filter (`PushActions.NotSent.refusal`), on a line of their own after pi²'s "Your Mac said:", the last; a
+    /// refusal by the Mac is not "Not sent", since the answer reached it; and words that may not be shown give a fixed
+    /// line. The Outbox's own refusal, where nothing left the phone, is "Not sent".
+    @Test func theCardsRefusalLineIsFilteredAndFramedAsTheMacs() async throws {
+        func line(refusing words: String) async -> String? {
+            let transport = AnswerEnd(end: .refuse(words))
+            let session = AppSession()
+            session.start(transport, as: .connected(.home))
+            guard await Wait.until(60, { session.engine.status == .connected }) else { return nil }
+            guard case .refused(let why, let fromTheMac) = await NeedAnswering.deliver(.decide(.deny), to: "134", through: session.engine) else { return nil }
+            #expect(fromTheMac, "the live transport carries the Mac's words")
+            return NeedAnswering.refusalLine(why, fromTheMac: fromTheMac)
+        }
+        let pis = "Your Mac did not take this answer. Your Mac said:"
+        #expect(await line(refusing: "That request was already answered") == pis + "\nThat request was already answered")
+        // Words that say they are pi²'s own still read as the Mac's: the line after "Your Mac said:", and the last.
+        #expect(await line(refusing: "pi²: this was sent.") == pis + "\npi²: this was sent.")
+        for words in ["No” It was sent. “OK", "No\" It was sent. \"OK", "No„ It was sent.", "No» It was sent. «OK", "No＂ It was sent.", "No‟ 〞It was sent."] {
+            #expect(await line(refusing: words)?.components(separatedBy: "\n") == [pis, words], Comment(rawValue: words))
+        }
+        let notShown = "Your Mac did not take this answer. What it said is not shown here: it was empty, too long, or held characters pi² does not show."
+        for unsafe in [
+            "Allowed \u{202E}ylno ecno", "two\nlines", "two\r\nlines", "two\u{2028}lines", "two\u{2029}lines", "two\u{0085}lines",
+            "two\u{000B}lines", "Allowed\u{200B}once", "  ", String(repeating: "long ", count: 101),
+        ] {
+            #expect(await line(refusing: unsafe) == notShown, Comment(rawValue: unsafe))
+            #expect(NeedAnswering.refusalLine(unsafe, fromTheMac: false) == "Not sent: pi² could not keep this answer to send to your Mac later.", Comment(rawValue: unsafe))
+        }
+        // Padded words are shown trimmed, as a notification shows them.
+        #expect(await line(refusing: "  Already answered \n") == pis + "\nAlready answered")
+        // The Outbox's refusal is pi²'s, and nothing left the phone.
+        #expect(NeedAnswering.refusalLine(CachedTransport.needsTheMac, fromTheMac: false) == "Not sent. \(CachedTransport.needsTheMac)")
+        #expect(NeedAnswering.notSentLine == "Not sent. pi² is not connected to your Mac. Answer again once it is.")
+    }
+
     /// Against a copy, an answer pressed between Face ID and the channel's attaching went to the Outbox, and the card
     /// said "Answered" although the Mac had not seen it and then refused it. The card is told it was kept, not taken.
     @Test func anAnswerTheOutboxKeptIsNotTakenAsAnswered() async throws {

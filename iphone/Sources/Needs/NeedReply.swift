@@ -117,8 +117,32 @@ enum NeedAnswering {
     static let noReplyWords = "Your Mac did not say whether it took this answer. If this card is still here once pi² is connected to your Mac, answer it again."
     /// What the card says of an answer that never left the phone (`Sent.notSent`), after "Not sent.".
     static let notSentWords = "pi² is not connected to your Mac. Answer again once it is."
+    /// The card's whole line for an answer that never left the phone (`Sent.notSent`).
+    static let notSentLine = "Not sent. \(notSentWords)"
 
-    /// Nil when the engine took the answer or the Outbox kept it; otherwise why not, as the person reads it.
+    /// The card's whole line for a refusal (`Sent.refused`), through the same filter as a notification's
+    /// (`PushActions.NotSent.refusal`: trimmed, not empty, at most 500 bytes, and passing `ShownText`), so that no control,
+    /// invisible or direction-changing character from the other end reaches the card (#1254). The Mac's refusal is not
+    /// "Not sent": the answer reached it. Its words are framed as the Mac's, on a line of their own, the last, after pi²'s
+    /// "Your Mac said:", with no quotation marks a character in them could pose as the end of; `ShownText` refuses every
+    /// character that breaks a line, so nothing of theirs can pose as a line of pi²'s. The Outbox's own refusal
+    /// (`CachedTransport`), where nothing left the phone, is "Not sent", in pi²'s words.
+    static func refusalLine(_ why: String, fromTheMac: Bool) -> String {
+        switch PushActions.NotSent.refusal(why, fromTheMac: fromTheMac) {
+        case .notTaken(let words?):
+            "Your Mac did not take this answer. Your Mac said:\n\(words)"
+        case .notTaken(nil):
+            "Your Mac did not take this answer. What it said is not shown here: it was empty, too long, or held characters pi² does not show."
+        case .notKept(let words?):
+            "Not sent. \(words)"
+        default:
+            // `.notKept(nil)`: `refusal` gives nothing but `notTaken` (the Mac's) and `notKept` (the Outbox's).
+            "Not sent: pi² could not keep this answer to send to your Mac later."
+        }
+    }
+
+    /// Nil when the engine took the answer or the Outbox kept it; otherwise why not: a refusal's words as they came, which
+    /// the card shows only through `refusalLine`, or the card's fixed words.
     static func send(_ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>) async -> String? {
         switch await deliver(reply, to: id, through: engine) {
         case .taken, .kept, .held: nil
@@ -135,7 +159,14 @@ enum NeedAnswering {
     /// the call still goes to the Mac on the live channel (#1254). Only `CachedTransport` makes up refusals of its own;
     /// every other transport carries the Mac's words: the channel (`RecordingTransport` around `ChannelTransport`), the
     /// demo's engine, which stands in for the Mac, and a debug build's recorded session. `LockedTransport` never gets
-    /// ready, so an answer on it is `notSent`.
+    /// ready, but the client keeps the state of the transport before it until it closes, a moment later: an answer in
+    /// that moment passes `call`'s look, goes nowhere (`LockedTransport` sends nothing) and is `noReply`, the careful
+    /// side; once it has closed, an answer is `notSent`. A call on a new channel before it is ready passes that look the
+    /// same way, and goes as that transport sends it.
+    ///
+    /// A call still waiting when the client's transport is replaced (from the cache to the channel, say) fails at once,
+    /// as unanswered (`EngineSession.connect`), so it is `noReply`: never an answer the next transport gives under its
+    /// id, which it was never sent, and never a wait for it (#1254).
     static func deliver(_ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>) async -> Sent {
         let request = reply.request(for: id)
         // `call` refuses before it sends unless it has a transport and is connected: then, and only then, is it known

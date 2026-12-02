@@ -464,8 +464,17 @@ public final class EngineSession<Draft: MessageDraft> {
 
     // MARK: - Connection
 
-    /// Connects to the engine over `transport`.
+    /// Connects to the engine over `transport`. An answer is matched to its call by request id alone, so a call still
+    /// waiting when the transport is replaced fails here, as unanswered, as `retry` fails it when a connection goes: no
+    /// answer from the new transport can then settle a call the one before carried, and none waits on a transport that
+    /// will never answer it (#1254). The Mac app connects only once the session has let the last transport go (`retry`),
+    /// so it has nothing waiting here; the phone replaces its transport while one runs (`AppSession.start`).
     public func connect(_ transport: any EngineTransport) {
+        let waiting = pending.values
+        pending.removeAll()
+        for continuation in waiting {
+            continuation.resume(throwing: EngineError(message: "The connection changed before this was answered, so it may not have arrived.", unanswered: true))
+        }
         self.transport = transport
         buffer.removeAll()
         transport.start { [weak self, weak transport] event in

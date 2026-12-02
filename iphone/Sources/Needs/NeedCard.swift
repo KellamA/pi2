@@ -28,7 +28,8 @@ struct NeedCard: View {
     @State private var answered = false
     /// The answer was kept in the Outbox, the Mac out of reach or not attached yet: it has not seen it.
     @State private var kept = false
-    /// Why the engine did not take the answer, in its words, or that nothing left the phone (`Sent.notSent`).
+    /// The card's whole line for an answer not taken: the Mac's refusal framed as the Mac's, the Outbox's, or that nothing
+    /// left the phone (`Sent.notSent`), as `NeedAnswering.refusalLine` and `notSentLine` make it.
     @State private var problem: String?
     /// A start allowed past a limit that the engine held again, its limit having moved on since the card was drawn.
     @State private var heldAgain = false
@@ -523,7 +524,8 @@ struct NeedCard: View {
             .accessibilityElement(children: .combine)
         } else if let problem {
             Label {
-                Text("Not sent. \(problem)")
+                // Shown as it is, never read as Markdown or looked up as a localized key: part of it can be the Mac's.
+                Text(verbatim: problem)
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -544,10 +546,10 @@ struct NeedCard: View {
             let sent = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)
             sending = false
             switch sent {
-            case .refused(let why, _):
-                notSent(why)
+            case .refused(let why, let fromTheMac):
+                notTaken(NeedAnswering.refusalLine(why, fromTheMac: fromTheMac))
             case .notSent:
-                notSent(NeedAnswering.notSentWords)
+                notTaken(NeedAnswering.notSentLine)
             case .noReply:
                 noReply = true
                 UIAccessibility.post(notification: .announcement, argument: NeedAnswering.noReplyWords)
@@ -567,9 +569,9 @@ struct NeedCard: View {
         }
     }
 
-    private func notSent(_ why: String) {
-        problem = why
-        UIAccessibility.post(notification: .announcement, argument: "Not sent. \(why)")
+    private func notTaken(_ line: String) {
+        problem = line
+        UIAccessibility.post(notification: .announcement, argument: line)
     }
 
     private func holdAgain() {
