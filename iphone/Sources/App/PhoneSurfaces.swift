@@ -436,7 +436,8 @@ final class PhoneSurfaces {
         if let notifications { PushRemoval.pairingEnded(in: notifications) }
     }
 
-    /// The store's sweep at launch and at each return to the foreground: when it wiped the Mac's last state, so does this.
+    /// The store's sweep at launch and at each return to the foreground: when it wiped the Mac's last state, so does this;
+    /// a store wiped as one this build cannot read is reported with every part (#1254).
     func swept(_ parts: Set<StorePart>) {
         if parts.contains(.cache) { forgetTheMac() }
     }
