@@ -51,7 +51,7 @@ import { helperWant, INVISIBLE_NON_JOINERS, joiningType, KIND_KEPT, OWED_LONGEST
 import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.ts";
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
-import { NO_RELAY, PAIRING_NEEDS_ADDRESS } from "../src/devices.ts";
+import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
@@ -1724,21 +1724,32 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 		assert.ok(!told.some((event) => event.kind === "register" || event.kind === "openJoin"), "nothing registered and no window opened");
 		assert.equal(devicesEvent().pairingWindow, null);
 
-		// The relay turned on, with no address, while pi² Remote started: refused as the code is made, the window closed.
-		await deviceRequests["devices.set"]!({ relay: false }, client);
-		whileStarting = async () => {
-			whileStarting = null;
-			await deviceRequests["devices.set"]!({ relay: true }, client);
-		};
-		told.length = 0;
-		await assert.rejects(deviceRequests["devices.pairStart"]!({}, client), (error: Error) => error.message === PAIRING_NEEDS_ADDRESS);
-		assert.ok(!told.some((event) => event.kind === "openJoin"), "no window opened at pi² Remote");
-		assert.equal(devicesEvent().pairingWindow, null, "and none is left open");
+		// The relay turned on while pi² Remote started, with no address and with one: refused as the code is made, the
+		// window closed. With an address, the code would otherwise name that relay for an id made with the relay off,
+		// registered nowhere (#1182's read).
+		for (const address of [null, "wss://relay.example.dev/v1"]) {
+			// No pairing yet, as at a first pairing: pi² Remote makes its id with the relay off.
+			await harness.commit(async (tx) => {
+				const doc = await tx.doc(Devices);
+				doc.pairing = null;
+				doc.relay = address ?? "";
+				doc.remote.relay = false;
+			}, context);
+			await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+			whileStarting = async () => {
+				whileStarting = null;
+				await deviceRequests["devices.set"]!({ relay: true }, client);
+			};
+			told.length = 0;
+			await assert.rejects(deviceRequests["devices.pairStart"]!({}, client), (error: Error) => error.message === RELAY_SWITCHED, `turned on mid-start, address ${address}`);
+			assert.ok(!told.some((event) => event.kind === "openJoin"), "no window opened at pi² Remote");
+			assert.equal(devicesEvent().pairingWindow, null, "and none is left open");
+		}
 	} finally {
 		Object.assign(remoteHooks, saved);
 		await harness.close(context);
 	}
-	step("devices.pairStart with Reach through pi²'s relay off opens with no relay's address, and its code names no relay (NO_RELAY), an address set or not; with the relay on and no address it is refused in words that say what to do, also when the switch is turned on while pi² Remote starts (#1169)");
+	step("devices.pairStart with Reach through pi²'s relay off opens with no relay's address, and its code names no relay (NO_RELAY), an address set or not; with the relay on and no address it is refused in words that say what to do; the switch turned on while pi² Remote starts refuses the code, with an address or none (#1169)");
 }
 
 // ---- A pairing whose device cannot be saved: the phone is told, not left waiting (3.3 step 8)

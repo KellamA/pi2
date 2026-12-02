@@ -1139,6 +1139,60 @@ struct ConnectionTests {
         #expect(paired.mac.state.withLock { $0.links.count } == links, "no new connection to the Mac")
     }
 
+    /// The same over the relay (#1169, from #1182's read): away from home it is the only path, and `stop` stops the
+    /// relay's connection, which the attach waits on. The connection is kept open until the Mac has answered and the
+    /// session is ended there, then closed; nothing new goes on it.
+    @Test func aStopWhileTheFirstAttachWaitsOverTheRelayEndsTheSessionAtTheMac() async throws {
+        let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .milliseconds(1_500)))
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer())
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay, which has not answered it yet")
+        let sockets = relay.connections.withLock { $0 }
+        let channels = relay.fromPhone.withLock { $0.count }
+        connection.stop()
+
+        #expect(
+            await Wait.until(10) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
+            "the session the Mac opened once it answered is ended there, through the relay: \(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] })")
+        #expect(paired.mac.state.withLock { $0.attachedCount } == 1)
+        #expect(await Wait.until(5) { relay.closed.withLock { $0 } == relay.connections.withLock { $0 } }, "and the relay's connection is closed then")
+        try await Task.sleep(for: .milliseconds(1_500))
+        if case .outOfReach = connection.connection {} else {
+            Issue.record("the bar says \(connection.connection) over the session the person ended")
+        }
+        #expect(relay.connections.withLock { $0 } == sockets, "no new connection to the relay")
+        #expect(relay.fromPhone.withLock { $0.count } == channels, "nor a new channel through it")
+        #expect(paired.mac.state.withLock { $0.attaches.count } == 1, "nor another attach")
+    }
+
+    /// The same, the Mac never answering: the relay's connection is closed all the same, within the attach's limit of
+    /// ten seconds and a second, and nothing new goes on it meanwhile.
+    @Test func aStopWhileTheFirstAttachWaitsOverTheRelayIsBoundedWhenTheMacNeverAnswers() async throws {
+        let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .seconds(60)))
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer())
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay")
+        let sockets = relay.connections.withLock { $0 }
+        let channels = relay.fromPhone.withLock { $0.count }
+        let stoppedAt = ContinuousClock.now
+        connection.stop()
+
+        #expect(await Wait.until(20) { relay.closed.withLock { $0 } == relay.connections.withLock { $0 } }, "the relay's connection is closed")
+        let took = ContinuousClock.now - stoppedAt
+        #expect(took <= Attach.answerWithin + .seconds(3), "within the attach's limit: \(took)")
+        #expect(relay.connections.withLock { $0 } == sockets && relay.fromPhone.withLock { $0.count } == channels, "nothing new opened through it meanwhile")
+        #expect(paired.mac.state.withLock { [$0.attaches.count, $0.sessionEnds] as [Int] } == [1, 0], "no other attach, and no answer to end a session on")
+        if case .outOfReach = connection.connection {} else {
+            Issue.record("the bar says \(connection.connection) after the stop")
+        }
+    }
+
     /// The session ends (`stop`) while the connection's first attach is being signed, before it goes (#1169): it never
     /// goes, so the Mac opens nothing.
     @Test func aStopBeforeTheFirstAttachGoesSendsNoAttach() async throws {
