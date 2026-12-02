@@ -389,6 +389,8 @@ while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 12
 		/** Sends the signal once `ready` names a file that exists, and gives what the script left: the folder `folder()`
 		 * names, and how it ended. Whatever happens, the script and the stand-ins it started are stopped before it returns. */
 		const signalled = async (signal: NodeJS.Signals, environment: NodeJS.ProcessEnv, ready: string, folder: () => string, afterSignal = () => {}) => {
+			// A pid read below is one written during this try, never an earlier try's, whose process is gone and its id free.
+			rmSync(join(nodeStandIn, "pid"), { force: true });
 			putHelperBack(goodProfile);
 			const child = spawn(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { env: environment, stdio: "ignore" });
 			const ended = once(child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
@@ -413,6 +415,8 @@ while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 12
 						process.kill(pid, "SIGKILL");
 					} catch {}
 				}
+				// Killed once, and never again: its id is free from now on.
+				rmSync(join(nodeStandIn, "pid"), { force: true });
 				if (child.exitCode === null && child.signalCode === null) {
 					child.kill("SIGKILL");
 					await ended;
@@ -426,6 +430,7 @@ while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 12
 			assert.ok(!existsSync(dirname(left)), `${signal}: remote-helper.sh left its temporary folder, with the profile's copy, behind`);
 			assert.equal(code, status, `${signal}: remote-helper.sh ended with ${code ?? killedBy}, not ${status}`);
 			assert.ok(!existsSync(embedded), `${signal}: the profile was embedded`);
+			assert.ok(!existsSync(join(nodeStandIn, "pid")), `${signal}: the stand-in's pid, killed already, is left for a later try to kill again`);
 
 			for (const file of ["made", "go"]) rmSync(join(mktempStandIn, file), { force: true });
 			const early = await signalled(signal, withMktemp, join(mktempStandIn, "made"), () => readFileSync(join(mktempStandIn, "made"), "utf8").trim(), () => writeFileSync(join(mktempStandIn, "go"), ""));

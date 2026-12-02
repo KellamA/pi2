@@ -190,6 +190,9 @@ stop_pid() {
 	pkill -P "$pid" 2>/dev/null
 	kill "$pid" 2>/dev/null
 	limit=$(($(clock) + stop_seconds))
+	# Bash reaps a background child as soon as it ends, so kill -0 fails once it has, and the id is then free: one
+	# reused in those few seconds would be named here, as main's TERM and pkill -P already named it. Ids are handed out
+	# in turn, so that needs the pid space to wrap meanwhile; `jobs -p` would be the guard should it ever matter.
 	while kill -0 "$pid" 2>/dev/null && (($(clock) < limit)); do sleep 0.1; done
 	if kill -0 "$pid" 2>/dev/null; then
 		pkill -KILL -P "$pid" 2>/dev/null

@@ -17,7 +17,7 @@
  * name them at all; one that does was built with a development affordance outside that condition, which anyone could
  * switch on.
  */
-export const DEVELOPMENT_ONLY = ["PI2_SHOW", "PI2_HUB", "PI2_MENU", "PI2_TEST_COPY", "PI2_WINDOW_BEHIND", "PI2_WINDOW_ORIGIN", "PI2_DRAW_WHEN_HIDDEN", "relay-sample", "push-clock"] as const;
+export const DEVELOPMENT_ONLY = ["PI2_SHOW", "PI2_HUB", "PI2_MENU", "PI2_TEST_COPY", "PI2_WINDOW_BEHIND", "PI2_WINDOW_ORIGIN", "PI2_DRAW_WHEN_HIDDEN", "PI2_APPEARANCE", "relay-sample", "push-clock"] as const;
 
 /** One arm64 slice's code: where `__TEXT,__text` lies in the file. */
 export type CodeSection = { offset: number; size: number };
