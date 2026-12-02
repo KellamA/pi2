@@ -27,7 +27,10 @@ import { fileURLToPath } from "node:url";
  * The test-only switches, by name. A gate holds a run at a point while the file it names exists, having written
  * `<file>.started`, so that a test can kill the engine there: `PI2_BACKUP_GATE` a backup's copy (backup.ts),
  * `PI2_CARRY_SECRETS_GATE`, `PI2_CARRY_COMMIT_GATE` and `PI2_RESTORE_COMMIT_GATE` carrying over and its undoing
- * (carryover.ts), `PI2_DEMO_COMPACTION_GATE` the demo model's summary (providers.ts). `PI2_CARRY_NEVER` makes a data
+ * (carryover.ts), `PI2_DEMO_COMPACTION_GATE` the demo model's summary (providers.ts), `PI2_STOP_LOOK_GATE` a stop's
+ * look outside a command's group once its proof is in, before its last check of the time, and `PI2_STOP_PROOF_GATE`
+ * each step of that proof, for no longer than the step's time, writing each step's time into `<file>.started`
+ * (processes.ts). `PI2_CARRY_NEVER` makes a data
  * folder as an older version left it. The demo model's: a price (`PI2_DEMO_COST`, usage.ts), a model that cannot see
  * pictures (`PI2_DEMO_TEXT_MODEL`), a picture model on a stand-in server (`PI2_DEMO_PICTURES`) and its typing speed
  * (`PI2_DEMO_TOKENS_PER_SECOND`, all three providers.ts). `PI2_TEST_COPY` is a throwaway copy's suffix, which
@@ -97,7 +100,9 @@ export const TEST_SWITCHES = [
 	"PI2_PRESENT_DRAW_MS",
 	"PI2_REMOTE_STAND_IN",
 	"PI2_RESTORE_COMMIT_GATE",
+	"PI2_STOP_LOOK_GATE",
 	"PI2_STOP_LOOK_MS",
+	"PI2_STOP_PROOF_GATE",
 	"PI2_TEST_ALLOW_ADDRESS",
 	"PI2_TEST_COPY",
 	"PI2_UNPLACED_HANDLER",

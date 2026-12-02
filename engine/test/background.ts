@@ -164,6 +164,13 @@ const alive = (pid: number) => {
  * to be stopped cannot be met by its ending by itself.
  */
 const LONG = `sleep ${(2 * PATIENT_MS) / 1000}`;
+/**
+ * What the answer to a stop of `lingering()` may end with besides its own words: bash's notice that the `LONG` it waits
+ * for was ended by the stop's SIGTERM, which it prints when it sees that before the same SIGTERM ends bash itself. Which
+ * comes first is the scheduler's to say, and a loaded runner put the notice there once (#1166). It is output the command
+ * printed after the last read, so the stop gives it; nothing else may be there.
+ */
+const TERMINATED = `(?:\\nWhat it printed since you last read it:\\n/bin/bash: line \\d+: +\\d+ Terminated(?:: 15)? +${LONG}\\n)?`;
 /** The same for node, whose environment macOS lets another process read. */
 const LONG_WAIT = `setTimeout(() => {}, ${2 * PATIENT_MS})`;
 /** Every process a command here writes its number down for, so that none outlives the test whatever fails. */
@@ -330,7 +337,7 @@ try {
 	assert.equal(client.running().length, 1, "a command that only sleeps is not moved to the background");
 	const stopped = await client.background(a, { action: "stop", id: "bg-1" });
 	assert.equal(stopped.isError, false);
-	assert.match(stopped.text, /^Stopped bg-1 \(`echo early; .*`\) and everything it started, after \d+ (?:seconds?|minutes?|hours?(?: \d+ minutes?)?)\.$/, stopped.text);
+	assert.match(stopped.text, new RegExp(`^Stopped bg-1 \\(\`echo early; .*\`\\) and everything it started, after \\d+ (?:seconds?|minutes?|hours?(?: \\d+ minutes?)?)\\.${TERMINATED}$`), stopped.text);
 	assert.equal(stopped.details.status, "ended");
 	await client.until("stopped, with what it started", () => !alive(leader) && !alive(child));
 	await client.until("no longer listed", () => client.running().length === 0);
@@ -397,7 +404,7 @@ try {
 		// The answer that ran it is over (`tool` waits for it), and it is still running.
 		assert.ok(pids.every(alive) && client.running().some((each) => each.id === id), "it outlives its answer");
 		const stopped = await client.background(a, { action: "stop", id });
-		assert.match(stopped.text, new RegExp(`^Stopped ${id} \\(.*\\) and everything it started, after \\d+ (?:seconds?|minutes?|hours?(?: \\d+ minutes?)?)\\.$`), stopped.text);
+		assert.match(stopped.text, new RegExp(`^Stopped ${id} \\(.*\\) and everything it started, after \\d+ (?:seconds?|minutes?|hours?(?: \\d+ minutes?)?)\\.${TERMINATED}$`), stopped.text);
 		await client.until("stopped, with what it started", () => pids.every((pid) => !alive(pid)));
 		await until("a moved command's file is removed once it ends", () => !existsSync(runFile));
 		await logs(`background command ${id} of conversation ${a} reached its time limit in the foreground and was moved to the background`);
