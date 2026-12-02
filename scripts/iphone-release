@@ -306,6 +306,15 @@ at_least() { # <build> <minimum>: whether the build is at least the minimum
 	done
 	return 0
 }
+# Each is read in the one form it is written in today, and refused, saying why, if the file has it in any other: a
+# value the read passed over could be the one the relay or the engine uses (#1187's security read).
+named=$(grep -o '"MIN_BUILD_DEVICE"' "$root/relay/wrangler.jsonc" 2>/dev/null | wc -l | tr -d ' ')
+read_values=$(sed -n 's/^[[:space:]]*"MIN_BUILD_DEVICE"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$root/relay/wrangler.jsonc" 2>/dev/null | wc -l | tr -d ' ')
+[[ $named == "$read_values" ]] ||
+	die "relay/wrangler.jsonc names MIN_BUILD_DEVICE $named times, and this script reads $read_values of them: write each as \"MIN_BUILD_DEVICE\": \"<build>\" at the start of a line of its own, so that no environment's lowest build is passed over."
+named=$(grep -oE 'MINIMUM_PHONE_BUILD[[:space:]]*[:=]' "$root/engine/src/devices.ts" 2>/dev/null | wc -l | tr -d ' ')
+[[ $named == 1 ]] ||
+	die "engine/src/devices.ts gives MINIMUM_PHONE_BUILD a value $named times, not once, so this script cannot tell which the engine uses: write it once, as export const MINIMUM_PHONE_BUILD = \"<build>\";"
 relay_minimum=""
 while IFS= read -r value; do
 	[[ $value =~ $BUILD_NUMBER ]] ||

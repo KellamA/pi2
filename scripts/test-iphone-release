@@ -1131,6 +1131,22 @@ minimum_in engine/src/devices.ts 's/^export const MINIMUM_PHONE_BUILD = "1";$/ex
 run "the engine's lowest build written otherwise" --dry-run --build 42
 expect_status 1
 expect_err "could not read the lowest build the engine takes from a phone (MINIMUM_PHONE_BUILD in engine/src/devices.ts)"
+# Written in a form the read would pass over (#1187's security read): refused, saying why, rather than read lower.
+reset_repo
+minimum_in relay/wrangler.jsonc 's/(.*),\n\s*"MIN_BUILD_DEVICE": "1"/$1, "MIN_BUILD_DEVICE": "5"/s'
+run "the relay's lowest build on the line of another setting" --dry-run --build 42
+expect_status 1
+expect_err "relay/wrangler.jsonc names MIN_BUILD_DEVICE 2 times, and this script reads 1 of them"
+reset_repo
+minimum_in relay/wrangler.jsonc 's/(.*)"MIN_BUILD_DEVICE": "1"/$1"MIN_BUILD_DEVICE":\n\t\t\t\t\t"5"/s'
+run "the relay's lowest build on the next line" --dry-run --build 42
+expect_status 1
+expect_err "relay/wrangler.jsonc names MIN_BUILD_DEVICE 2 times, and this script reads 1 of them"
+reset_repo
+minimum_in engine/src/devices.ts 's/^export const MINIMUM_PHONE_BUILD = "1";$/\/*\nexport const MINIMUM_PHONE_BUILD = "1";\n*\/\nexport const MINIMUM_PHONE_BUILD = "5" as const;/m'
+run "the engine's lowest build written otherwise, beside a commented-out one" --dry-run --build 42
+expect_status 1
+expect_err "engine/src/devices.ts gives MINIMUM_PHONE_BUILD a value 2 times, not once"
 reset_repo
 minimum_in relay/wrangler.jsonc 's/"MIN_BUILD_DEVICE": "1"/"MIN_BUILD_DEVICE": "01"/g'
 run "the relay's lowest build not a build number" --dry-run --build 42
