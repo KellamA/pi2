@@ -327,13 +327,17 @@ at_least() { # <build> <minimum>: whether the build is at least the minimum
 grep -q '\\' "$root/relay/wrangler.jsonc" 2>/dev/null &&
 	die "relay/wrangler.jsonc has a backslash, which JSON reads as an escape, so that a name such as MIN_BUILD_DEVICE could be spelled where this script does not see it: write the file without one."
 while IFS= read -r escape; do
+	# `\u{…}` takes any number of leading zeros (#1230's security read: `\u{0000000049}` is I to Node and tsc), so they
+	# are dropped before the value is read; more than six digits left is past the last code point, and no character.
 	digits=${escape#\\u} digits=${digits#\{} digits=${digits%\}}
+	while [[ $digits == 0?* ]]; do digits=${digits#0}; done
+	[[ ${#digits} -le 6 ]] || continue
 	code=$((16#$digits))
 	if ((code == 36 || (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || code == 95 || (code >= 97 && code <= 122))); then
 		character=$(printf "\\$(printf '%03o' "$code")")
 		die "engine/src/devices.ts has the escape $escape, which TypeScript reads in a name as $character, so that MINIMUM_PHONE_BUILD could be spelled where this script does not see it: write the character itself."
 	fi
-done < <(grep -oE '\\u(\{[0-9A-Fa-f]{1,8}\}|[0-9A-Fa-f]{4})' "$root/engine/src/devices.ts" 2>/dev/null)
+done < <(grep -oE '\\u(\{[0-9A-Fa-f]+\}|[0-9A-Fa-f]{4})' "$root/engine/src/devices.ts" 2>/dev/null)
 named=$(grep -o '"MIN_BUILD_DEVICE"' "$root/relay/wrangler.jsonc" 2>/dev/null | wc -l | tr -d ' ')
 read_values=$(sed -n 's/^[[:space:]]*"MIN_BUILD_DEVICE"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$root/relay/wrangler.jsonc" 2>/dev/null | wc -l | tr -d ' ')
 [[ $named == "$read_values" ]] ||

@@ -1223,7 +1223,8 @@ for real in 'export const MINIMUM_PHONE_BUILD \/* the lowest *\/ = "9";' 'export
 	expect_err "1 in the form this script reads, 2 as a call's last argument"
 	expect_err "use it only as the last argument of a call"
 done
-for escape in '\\u0049' '\\u{49}' '\\u{0000049}'; do
+# Any number of leading zeros, as Node and tsc take them (#1230's security read): ten digits, and thirty.
+for escape in '\\u0049' '\\u{49}' '\\u{0000049}' '\\u{0000000049}' '\\u{000000000000000000000000000049}'; do
 	reset_repo
 	minimum_in engine/src/devices.ts "s/^export const MINIMUM_PHONE_BUILD = \"1\";\$/${decoy}export const MINIMUM_PHONE_BU${escape}LD = \"9\";/m"
 	run "the engine's lowest build under a name spelled with an escape, beside a decoy: ${escape#\\}" --dry-run --build 2
