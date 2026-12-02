@@ -577,13 +577,14 @@ final class RemoteConnection {
     /// Whether the session's relay path is ready to put an item in the Mac's mailbox, waiting up to `within` for it
     /// (#1254, item 63): a notification action's round asks it before it marks an item for the mailbox (`PushMailbox`),
     /// and then puts with no wait of its own. False at once, and at each look, once Unpair has started or the Mac has
-    /// revoked the phone, with no relay path, or one the relay stopped. It hands nothing out.
+    /// revoked the phone, with no relay path, or one the relay stopped. It hands nothing out. A cancelled task waits no
+    /// more: not ready, rather than look again every 50 ms until the deadline, its sleep no longer sleeping (#1254).
     func relayReady(within: Duration) async -> Bool {
         let deadline = ContinuousClock.now + within
         while true {
             guard !unpairing, !unpaired, let relay, relay.status.stopped == nil else { return false }
             if relay.status.ready { return true }
-            guard ContinuousClock.now < deadline else { return false }
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
             try? await Task.sleep(for: .milliseconds(50))
         }
     }
@@ -594,12 +595,12 @@ final class RemoteConnection {
     /// or the client refused the request before sending it. False when it went and is not known to be stored: refused,
     /// or its answer lost (the socket dropped, the client stopped with it on its way), so it may be in the mailbox (#1207).
     /// True when it is in the mailbox. The relay stores an item whether the Mac is connected or not, and the engine takes
-    /// it only once, by its nonce (4.3).
+    /// it only once, by its nonce (4.3). A cancelled task waits no more for the relay: nil, nothing having gone (#1254).
     func putInMailbox(_ item: Data, id: ItemID, presence: Bool, within: Duration) async -> Bool? {
         guard !unpairing, !unpaired, let relay, relay.status.stopped == nil else { return nil }
         let deadline = ContinuousClock.now + within
         while !relay.status.ready {
-            guard ContinuousClock.now < deadline else { return nil }
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
             try? await Task.sleep(for: .milliseconds(50))
         }
         switch await Self.put(item, id: id, presence: presence, on: relay) {

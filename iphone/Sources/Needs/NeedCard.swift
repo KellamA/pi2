@@ -19,6 +19,8 @@ struct NeedCard: View {
     var open: (() -> Void)? = nil
 
     @Environment(AppSession.self) private var session
+    /// The Outbox, while the store is open: where an answer the cache kept is looked for when its reply was lost (#1254).
+    @Environment(Outbox.self) private var outbox: Outbox?
     @Environment(\.openRoute) private var openRoute
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -543,7 +545,7 @@ struct NeedCard: View {
         heldAgain = false
         noReply = false
         Task {
-            let sent = await NeedAnswering.deliver(reply, to: need.id, through: session.engine)
+            let sent = await NeedAnswering.deliver(reply, to: need.id, through: session.engine, outbox: outbox)
             sending = false
             switch sent {
             case .refused(let why, let fromTheMac):

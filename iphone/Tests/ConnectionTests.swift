@@ -2081,6 +2081,68 @@ struct ConnectionTests {
         #expect(path.takes.withLock { $0 } == 1, "no take on the stopped path")
     }
 
+    /// A path stopped while it still says ready, its client's word of the stop not heard yet (#1254, item 109, from
+    /// #1280's read): a token given then, and a reader joined then, start neither the giver's request nor a take
+    /// (`giveIfDue`, `takeIfDue`). The reader is held before every event from the stop on, so the path stays ready.
+    @Test func aStoppedPathThatStillSaysReadyGivesNoTokenAndTakesNothing() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        var record = paired.record
+        record.relay = "wss://relay.example.dev/v1"
+        let relay = PassingRelay(.connected(paired.mac))
+        let path = try RelayPath(
+            mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay,
+            options: RelayOptions(), changed: { _ in })
+        let held = EventsHeld()
+        RelayPath.$beforeEachEvent.withValue({ await held.before($0) }) { path.start() }
+        defer {
+            held.release()
+            path.stop()
+        }
+        #expect(await Wait.until(10) { path.status.ready })
+        held.arm()
+        path.stop()
+        // No reader yet, so the giver waits for no take; then a reader, which owes a take.
+        path.give(try #require(RelayPushToken(deviceToken: Self.firstToken, environment: .development)))
+        path.read(with: NoMail())
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(path.status.ready && path.isStopped, "stopped, and still saying ready")
+        #expect(relay.tokens.withLock { $0.isEmpty }, "no token given on the stopped path")
+        #expect(path.takes.withLock { $0 } == 0, "no take on the stopped path")
+    }
+
+    /// The same for a taker already running when the path is stopped (#1254, item 109): its take, under way, ends with
+    /// the client's stop, and the take a reader joined meanwhile owes is not begun after the pause, the path stopped
+    /// though it still says ready.
+    @Test func aStoppedPathsRunningTakerBeginsNoOtherTake() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        var record = paired.record
+        record.relay = "wss://relay.example.dev/v1"
+        let relay = PassingRelay(.connected(paired.mac))
+        let path = try RelayPath(
+            mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay,
+            options: RelayOptions(), changed: { _ in })
+        let held = EventsHeld()
+        // A reader, so that a take begins at the `ready`; the relay in memory never answers it.
+        path.read(with: NoMail())
+        RelayPath.$beforeEachEvent.withValue({ await held.before($0) }) { path.start() }
+        defer {
+            held.release()
+            path.stop()
+        }
+        #expect(await Wait.until(10) { path.status.ready && path.takes.withLock { $0 } == 1 }, "ready, and a take under way")
+        // Another take owed, while the first runs.
+        path.read(with: NoMail())
+        held.arm()
+        path.stop()
+        // The first take ends with the stop, then the taker waits out its pause (two seconds after a take that kept
+        // nothing) before it looks again.
+        try await Task.sleep(for: RelayPath.takePause * 2 + .seconds(1))
+        #expect(path.status.ready && path.isStopped, "stopped, and still saying ready")
+        #expect(path.takes.withLock { $0 } == 1, "no take begun on the stopped path")
+    }
+
     /// The client's buffer overflows in the middle of a session over the relay, its words that the socket dropped and that
     /// it opens the next lost with the rest, as on a phone whose relay path falls behind (#1254, from #1274's read; with
     /// room for a few hundred events, not the 100,000 of `routes()`). The session goes on as after any drop of its channel
@@ -2391,6 +2453,25 @@ final class SecondReadyHold: Sendable {
             return state.holding
         }
         guard hold else { return }
+        _ = await Wait.untilAsync(30) { self.state.withLock { $0.released } }
+    }
+}
+
+/// The relay path's hook (`RelayPath.beforeEachEvent`) that, once armed, holds its reader before every event until
+/// `release()`: a path stopped then still says ready, its client's word of the stop not heard.
+final class EventsHeld: Sendable {
+    private let state = Mutex((armed: false, released: false))
+
+    func arm() {
+        state.withLock { $0.armed = true }
+    }
+
+    func release() {
+        state.withLock { $0.released = true }
+    }
+
+    func before(_ event: RelayEvent) async {
+        guard state.withLock({ $0.armed && !$0.released }) else { return }
         _ = await Wait.untilAsync(30) { self.state.withLock { $0.released } }
     }
 }

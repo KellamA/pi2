@@ -667,6 +667,35 @@ struct MailboxTests {
         #expect(await connection.relayReady(within: .seconds(10)) == false, "unpaired")
     }
 
+    /// A cancelled task's wait for the relay ends at once (#1254, item 106): its 50 ms sleep no longer sleeps once the
+    /// task is cancelled, so the wait would look again and again on the main actor until its deadline. `relayReady` then
+    /// answers not ready, and a put's own wait (`putInMailbox`) nil, nothing having gone to the relay.
+    @Test func aCancelledWaitForTheRelayEndsAtOnce() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let unreachable = try ConnectionTests.relayed(phone.paired, relay: UnreachableRelay())
+        unreachable.start()
+        defer { unreachable.stop() }
+        // There is a relay path to wait for: a wait that is not cancelled runs to its end.
+        let started = ContinuousClock.now
+        #expect(await unreachable.relayReady(within: .milliseconds(200)) == false)
+        #expect(ContinuousClock.now - started >= .milliseconds(200), "it waited")
+
+        let asked = ContinuousClock.now
+        let ready = Task { @MainActor in await unreachable.relayReady(within: .seconds(20)) }
+        ready.cancel()
+        #expect(await ready.value == false)
+        #expect(ContinuousClock.now - asked < .seconds(10), "relayReady did not wait for its deadline")
+
+        let putAsked = ContinuousClock.now
+        let put = Task { @MainActor in
+            await unreachable.putInMailbox(Data("item".utf8), id: ItemID.random(), presence: false, within: .seconds(20))
+        }
+        put.cancel()
+        #expect(await put.value == nil)
+        #expect(ContinuousClock.now - putAsked < .seconds(10), "putInMailbox did not wait for its deadline")
+    }
+
     /// An item handed to the mailbox that waited past its lifetime with no word from the Mac (its put unanswered, or
     /// refused by a relay that may lie) may have been stored and taken: it says so, not that it was not sent (item 30 of
     /// #1254). One never handed to the mailbox says it was not sent.

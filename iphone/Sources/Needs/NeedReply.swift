@@ -102,7 +102,8 @@ enum NeedAnswering {
         case held
         /// Refused, in the words of the engine's own error (`EngineError`, never another error's). `fromTheMac` is false
         /// when the call went to the phone's own cache (`CachedTransport`), whose refusals are the Outbox's, in pi²'s
-        /// words; true for every other transport, which carries the Mac's (#1254).
+        /// words; true for every other transport, which carries the Mac's (#1254). False too, in pi²'s words
+        /// (`unwritable`), for an answer the phone cannot write as a request, which `deliver` refuses before `call`.
         case refused(String, fromTheMac: Bool)
         /// No reply that says what came of it: the call went and the connection dropped or closed before an answer
         /// (`EngineError.unanswered`), or it failed on the phone with an error that is not the engine's. It may have
@@ -119,6 +120,10 @@ enum NeedAnswering {
     static let notSentWords = "pi² is not connected to your Mac. Answer again once it is."
     /// The card's whole line for an answer that never left the phone (`Sent.notSent`).
     static let notSentLine = "Not sent. \(notSentWords)"
+    /// Why an answer the phone cannot write as a request (text that is not valid Unicode, which no screen of pi²'s
+    /// makes) was not sent: pi²'s own refusal (`Sent.refused(_, fromTheMac: false)`), as the card shows it after "Not
+    /// sent." (#1254).
+    static let unwritable = "pi² could not write this answer to send it."
 
     /// The card's whole line for a refusal (`Sent.refused`), through the same filter as a notification's
     /// (`PushActions.NotSent.refusal`: trimmed, not empty, at most 500 bytes, and passing `ShownText`), so that no control,
@@ -166,17 +171,32 @@ enum NeedAnswering {
     ///
     /// A call still waiting when the client's transport is replaced (from the cache to the channel, say) fails at once,
     /// as unanswered (`EngineSession.connect`), so it is `noReply`: never an answer the next transport gives under its
-    /// id, which it was never sent, and never a wait for it (#1254).
-    static func deliver(_ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>) async -> Sent {
+    /// id, which it was never sent, and never a wait for it (#1254). Unless `outbox` holds it: the cache writes an answer
+    /// to the Outbox as it is sent, so one the cache was given has a new pending item in `outbox` with this very request,
+    /// which the Outbox sends; that is `kept`, as when the cache's answer comes (#1254, item 110). Without `outbox`, or
+    /// with no such item there, it stays `noReply`.
+    ///
+    /// An answer the phone cannot write as a request (`JSONSerialization` refuses it, as `call` would before it sends
+    /// anything) is refused here in pi²'s words (`unwritable`): nothing left the phone (#1254, item 111).
+    static func deliver(
+        _ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>, outbox: Outbox? = nil
+    ) async -> Sent {
         let request = reply.request(for: id)
         // `call` refuses before it sends unless it has a transport and is connected: then, and only then, is it known
         // that nothing left the phone. Nothing suspends between this look and `call`'s own.
         guard engine.transport != nil, engine.status == .connected else { return .notSent }
+        // `call` writes the request as this does, before it hands it to the transport; the id it gives is a number,
+        // which always writes. So what fails here would fail there, with nothing sent.
+        guard (try? JSONSerialization.data(withJSONObject: ["id": 0, "method": request.method, "params": request.params])) != nil
+        else { return .refused(unwritable, fromTheMac: false) }
         let onThePhone = engine.transport is CachedTransport
+        let before = onThePhone ? Set(outbox?.items.map(\.id) ?? []) : []
         do {
             return sent(try await engine.call(request.method, request.params))
         } catch {
-            return sent(failing: error, onThePhone: onThePhone)
+            let outcome = sent(failing: error, onThePhone: onThePhone)
+            guard outcome == .noReply, onThePhone, let outbox, outbox.holds(request, besides: before) else { return outcome }
+            return .kept
         }
     }
 
@@ -194,6 +214,19 @@ enum NeedAnswering {
         // `CachedTransport` answers with the Outbox's item, `{ "outbox": id }`; the engine never does.
         if result["outbox"]?.stringValue != nil { return .kept }
         return result["held"] == .bool(true) ? .held : .taken
+    }
+}
+
+extension Outbox {
+    /// Whether an item not among `besides` waits to be sent with exactly `request`: its method, and its parameters as
+    /// the Outbox writes them (`OutboxItem.params`, JSON with sorted keys), which an answer's are as they were given.
+    @MainActor
+    fileprivate func holds(_ request: (method: String, params: [String: Any]), besides: Set<String>) -> Bool {
+        guard let json = try? JSONSerialization.data(withJSONObject: request.params, options: [.sortedKeys]),
+              let params = String(data: json, encoding: .utf8) else { return false }
+        return items.contains { item in
+            !besides.contains(item.id) && item.isPending && item.method == request.method && item.params == params
+        }
     }
 }
 

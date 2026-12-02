@@ -239,7 +239,8 @@ final class PairingReads {
     }
 
     /// A check's hook, told of each read made again as it is set and as it ends, so that a test waits for that rather than
-    /// for a time (#1254). Nil outside the phone's tests, and not in a release build at all.
+    /// for a time (#1254). Nil outside the phone's tests, and not in a release build at all. A hook only records, and calls
+    /// nothing back: one that started a read from inside it would replace the read it is told of, which would still run.
     @ObservationIgnored var whenRetry: (@MainActor (Retry) -> Void)?
     #endif
 
