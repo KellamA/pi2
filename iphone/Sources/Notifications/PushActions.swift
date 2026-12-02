@@ -124,7 +124,8 @@ enum PushActions {
     /// first, which this does not wait past — the card is on screen either way, and Needs you says nothing was sent
     /// (`NotSent.cardTooLate`).
     static let cardLimit: Duration = .seconds(10)
-    /// How long the mailbox put waits for the relay to be ready (section 7: the connection is given four seconds).
+    /// How long a notification action's round waits for the relay to be ready before it marks an item for the mailbox
+    /// (`RemoteConnection.relayReady`, #1254); the put then waits no more (section 7: the connection is given four seconds).
     static let relayLimit: Duration = .seconds(4)
 
     /// Answers `response` when it carries a button that acts, on a notification `records` holds the record of, kept

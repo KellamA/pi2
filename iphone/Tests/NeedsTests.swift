@@ -198,13 +198,15 @@ struct NeedsTests {
             == .refused("This is no longer waiting.", fromTheMac: true))
     }
 
-    /// **The same, where `deliver` meets the error** (#1254, item 100): an error that is not the engine's, thrown by the
-    /// call itself, is no reply, and none of its words reach the card or a notification. A string the phone cannot
-    /// write as JSON (an unpaired surrogate, kept in a bridged `NSString`) makes `call` throw Foundation's own error
-    /// after its look and before it sends: an error no one at the other end wrote.
-    @Test func anErrorThatIsNotTheEnginesIsNoReplyWhereDeliverMeetsIt() async throws {
+    /// **An answer the phone cannot write is not sent, in pi²'s words** (#1254, items 100 and 111): a string the phone
+    /// cannot write as JSON (an unpaired surrogate, kept in a bridged `NSString`) would make `call` throw Foundation's own
+    /// error after its look and before it sends, an error no one at the other end wrote. `deliver` writes it first, as
+    /// `call` would, and refuses it there in pi²'s words: nothing left the phone, so the card says "Not sent", and none
+    /// of the error's words, nor the cache's, reach the card or a notification.
+    @Test func anAnswerThePhoneCannotWriteIsNotSentInPisWords() async throws {
         var units: [unichar] = [0x4E, 0x6F, 0xD800]
         let unwritable = NSString(characters: &units, length: units.count) as String
+        let notSent = NeedAnswering.Sent.refused(NeedAnswering.unwritable, fromTheMac: false)
         for onThePhone in [false, true] {
             let session = AppSession()
             let transport = AnswerEnd(end: .refuse("Your Mac took it."))
@@ -214,22 +216,29 @@ struct NeedsTests {
                 let store = PhoneStore(folder: folder)
                 store.open(key: SymmetricKey(size: .bits256))
                 defer { store.close() }
-                session.start(CachedTransport(store.cache) { _, _ in .refused("Your Mac took it.") }, as: .outOfReach(lastSeen: nil))
+                var written = 0
+                session.start(CachedTransport(store.cache) { _, _ in
+                    written += 1
+                    return .refused("Your Mac took it.")
+                }, as: .outOfReach(lastSeen: nil))
                 #expect(await Wait.until { session.engine.status == .connected })
-                #expect(await NeedAnswering.deliver(.question(unwritable), to: "134", through: session.engine) == .noReply, "on the phone")
+                #expect(await NeedAnswering.deliver(.question(unwritable), to: "134", through: session.engine) == notSent, "on the phone")
+                #expect(written == 0, "nothing reached the cache")
             } else {
                 session.start(transport, as: .connected(.home))
                 #expect(await Wait.until { session.engine.status == .connected })
-                #expect(await NeedAnswering.deliver(.question(unwritable), to: "134", through: session.engine) == .noReply, "to the Mac")
+                #expect(await NeedAnswering.deliver(.question(unwritable), to: "134", through: session.engine) == notSent, "to the Mac")
                 #expect(transport.answers == 0, "nothing was written, so nothing went")
-                // What the card shows of it: pi²'s words, and nothing of the error's.
-                let shown = await NeedAnswering.send(.question(unwritable), to: "134", through: session.engine)
-                #expect(shown == NeedAnswering.noReplyWords)
+                // The same text, written, goes.
+                #expect(await NeedAnswering.deliver(.question("No"), to: "134", through: session.engine) == .refused("Your Mac took it.", fromTheMac: true))
+                #expect(transport.answers == 1)
             }
         }
+        // What the card and a notification show of it: "Not sent", in pi²'s words, and nothing of the error's.
+        #expect(NeedAnswering.refusalLine(NeedAnswering.unwritable, fromTheMac: false) == "Not sent. pi² could not write this answer to send it.")
+        #expect(PushActions.NotSent.refusal(NeedAnswering.unwritable, fromTheMac: false) == .notKept(NeedAnswering.unwritable))
         let foundations = CocoaError(.propertyListWriteInvalid).localizedDescription
-        #expect(!NeedAnswering.noReplyWords.contains(foundations))
-        #expect(!PushActions.NotSent.noReply.words.contains(foundations))
+        #expect(!NeedAnswering.refusalLine(NeedAnswering.unwritable, fromTheMac: false).contains(foundations))
     }
 
     /// What a card's client is connected to in place of the one it was on, for the calls the one before carried: it gets
@@ -303,6 +312,64 @@ struct NeedsTests {
             await press.value
         }
         #expect(!NeedAnswering.noReplyWords.hasPrefix("Not sent"))
+    }
+
+    /// **An answer the Outbox kept, whose reply a change of transport lost, says it was kept** (#1254, item 110, from
+    /// #1279's read): the cache wrote it to the Outbox as it was sent, and the client moved to the channel before the
+    /// cache's answer came. The Outbox sends it, so the card says it was kept, as for any answer the Outbox keeps, and the
+    /// person is not led to answer again. It is read from the Outbox: without it, or with no new pending item there of
+    /// this very request, it is still no reply.
+    @Test func anAnswerTheOutboxKeptBeforeItsTransportWasReplacedIsKept() async throws {
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+        defer { try? folder.remove() }
+        let store = PhoneStore(folder: folder)
+        store.open(key: SymmetricKey(size: .bits256))
+        defer { store.close() }
+        let outbox = Outbox(store: store)
+        /// `reply` pressed on the cache, which writes `written` (by default the request itself) to the Outbox, then the
+        /// client moved to the channel before the cache's answer.
+        func press(
+            _ reply: NeedReply, writing written: (method: String, params: [String: Any])? = nil, keep: Bool = true, lookIn: Outbox?
+        ) async -> NeedAnswering.Sent? {
+            let session = AppSession()
+            let mac = SwappedInEnd(madeUp: nil)
+            defer { mac.close() }
+            let cache = CachedTransport(store.cache) { method, params in
+                Task { @MainActor in session.start(mac, as: .connected(.home)) }
+                guard keep else { return .kept("not-written") }
+                return outbox.write(written?.method ?? method, written?.params ?? params)
+            }
+            session.start(cache, as: .outOfReach(lastSeen: nil))
+            guard await Wait.until(60, { session.engine.status == .connected }) else { return nil }
+            return await NeedAnswering.deliver(reply, to: "134", through: session.engine, outbox: lookIn)
+        }
+        let replies: [NeedReply] = [
+            .decide(.deny), .answerInbox("Mention it"), .question("Everyone \"quoted\" / é"), .reach(allow: true),
+            .acceptRule(text: "Be brief.", binds: .orchestrator), .limit(start: false),
+        ]
+        for reply in replies {
+            #expect(await press(reply, lookIn: outbox) == .kept, "\(reply)")
+        }
+        #expect(outbox.items.count == replies.count && outbox.items.allSatisfy(\.isPending))
+
+        // Not looked for in the Outbox: no reply, as before.
+        #expect(await press(.decide(.once), lookIn: nil) == .noReply)
+        // Nothing new written, though the same answer waits there from before: no reply.
+        #expect(await press(.decide(.deny), keep: false, lookIn: outbox) == .noReply)
+        // Another answer to the same card written in its place: no reply.
+        #expect(await press(.decide(.always), writing: NeedReply.decide(.rule).request(for: "134"), lookIn: outbox) == .noReply)
+        // Written, then no longer waiting (removed by the person): no reply.
+        let session = AppSession()
+        let mac = SwappedInEnd(madeUp: nil)
+        defer { mac.close() }
+        session.start(CachedTransport(store.cache) { method, params in
+            Task { @MainActor in session.start(mac, as: .connected(.home)) }
+            let kept = outbox.write(method, params)
+            if case .kept(let id) = kept { try? outbox.remove(id) }
+            return kept
+        }, as: .outOfReach(lastSeen: nil))
+        #expect(await Wait.until { session.engine.status == .connected })
+        #expect(await NeedAnswering.deliver(.decide(.once), to: "134", through: session.engine, outbox: outbox) == .noReply)
     }
 
     /// **The card's own refusal line is filtered and framed as a notification's** (#1254, item 98): the Mac's words pass
