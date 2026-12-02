@@ -177,8 +177,26 @@ clock() { date +%s; }
 # How long a boot may take, on the clock: a new simulator's first boot takes a minute or two on a busy Mac, and four to
 # six on GitHub's runners (#1146). Past it the boot is given up, rather than wait for ever on a simulator that never
 # says it is booted. A boot started early, as test starts one before it builds, is given as long again from the moment
-# the run has nothing left to do but wait for it.
+# the run has nothing left to do but wait for it: a boot that hangs is given up five minutes after the build, not five
+# minutes after it started, so it costs the build's time as well before the run says so.
 boot_seconds=300
+
+# Stops a process of the script's own and its children, by their pids, never by a name: TERM, then KILL should it still
+# run $stop_seconds later on the clock, then the wait that reaps it, which so cannot hang on one that ignores TERM
+# (#1165's read). Its turns are a tenth of a second, apart from the boot's and the look's fifths.
+stop_seconds=5
+stop_pid() {
+	local pid=$1 limit
+	pkill -P "$pid" 2>/dev/null
+	kill "$pid" 2>/dev/null
+	limit=$(($(clock) + stop_seconds))
+	while kill -0 "$pid" 2>/dev/null && (($(clock) < limit)); do sleep 0.1; done
+	if kill -0 "$pid" 2>/dev/null; then
+		pkill -KILL -P "$pid" 2>/dev/null
+		kill -KILL "$pid" 2>/dev/null
+	fi
+	wait "$pid" 2>/dev/null
+}
 
 # The boot started and not yet waited for: the pid of its `xcrun simctl bootstatus -b`, which boots the simulator and
 # ends once it is booted.
@@ -193,9 +211,7 @@ start_boot() {
 # down: it goes on booting, and the next command finds it so.
 stop_boot() {
 	[[ -n $booting ]] || return 0
-	pkill -P "$booting" 2>/dev/null
-	kill "$booting" 2>/dev/null
-	wait "$booting" 2>/dev/null
+	stop_pid "$booting"
 	booting=
 }
 trap stop_boot EXIT
@@ -227,12 +243,11 @@ springboard() {
 	looking=$!
 	while kill -0 "$looking" 2>/dev/null && (($(clock) < deadline)); do sleep 0.2; done
 	if kill -0 "$looking" 2>/dev/null; then
-		pkill -P "$looking" 2>/dev/null
-		kill "$looking" 2>/dev/null
+		stop_pid "$looking"
 	else
 		awk '$3 == "com.apple.SpringBoard" && $1 ~ /^[0-9]+$/ { print $1 }' "$list"
+		wait "$looking" 2>/dev/null
 	fi
-	wait "$looking" 2>/dev/null
 	rm -f "$list"
 }
 
@@ -386,7 +401,7 @@ repeat_summary() {
 # xcodebuild <action> in <configuration>, for this simulator, with the options after them. ONLY_ACTIVE_ARCH=YES builds
 # the simulator's own architecture alone (arm64 on Apple silicon), as the project's Debug configuration does already:
 # its Release configuration leaves it at Xcode's default, NO, which for a simulator builds x86_64 as well, and that
-# second architecture was a third of CI's Release build (#1146) while proving nothing the first does not. Nothing in the
+# second architecture was half of CI's Release build (#1146) while proving nothing the first does not. Nothing in the
 # app or the targets it shares is written for one architecture, and what TestFlight is sent is built for iOS devices,
 # arm64 alone, by scripts/iphone-release.
 xcodebuild_for() {

@@ -10,7 +10,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { arm64Code, DEVELOPMENT_ONLY, movesOf, namedIn, smallStringWords } from "./release-executable.mts";
 import { checkedLine, entitlementFaults, helperEntitlements, parsePlist, type PlistDict, profileFaults, profilePayload } from "./remote-helper-signing.mts";
 
 const app = resolve(process.argv[2]!);
@@ -259,11 +260,14 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 		const env = { ...process.env, PATH: `${standIn}:${join(process.execPath, "..")}:${process.env.PATH}` };
 		const original = join(scratch, "to-sign.provisionprofile");
 		execFileSync("/usr/bin/ditto", [app, copy]);
-		const signWith = (profile: Buffer, environment: NodeJS.ProcessEnv = env) => {
+		const putHelperBack = (profile: Buffer) => {
 			rmSync(copyHelper, { recursive: true, force: true });
 			rmSync(join(standIn, "calls"), { force: true });
 			execFileSync("/usr/bin/ditto", [join(app, "Contents/Helpers/pi² Remote.app"), copyHelper]);
 			writeFileSync(original, profile);
+		};
+		const signWith = (profile: Buffer, environment: NodeJS.ProcessEnv = env) => {
+			putHelperBack(profile);
 			const result = spawnSync(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { encoding: "utf8", env: environment });
 			const calls = existsSync(join(standIn, "calls")) ? readFileSync(join(standIn, "calls"), "utf8") : "";
 			return { ...result, calls, signedWithEntitlements: calls.includes("--entitlements"), embedded: existsSync(embedded) };
@@ -364,32 +368,72 @@ esac
 
 		// #1148: a signal ends the script with its folder removed and the status the signal would give. zsh runs no EXIT
 		// trap for a signal, so without traps of their own the copy of the profile stayed behind. The stand-in check waits,
-		// as a slow one would, while the script is sent the signal.
+		// as a slow one would, while the script is sent the signal. #1168: and a signal while mktemp makes that folder, before
+		// the script has its name, which a stand-in mktemp holds open until it is told to go on: zsh then ended inside the
+		// command substitution and left the folder behind, empty.
+		const mktempStandIn = join(scratch, "stand-in-mktemp");
+		mkdirSync(mktempStandIn);
+		writeFileSync(
+			join(mktempStandIn, "mktemp"),
+			`#!/bin/sh
+folder="$(/usr/bin/mktemp "$@")" || exit
+echo "$folder" > '${mktempStandIn}/made'
+echo "$folder"
+exec >&-
+i=0
+while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
+`,
+			{ mode: 0o755 },
+		);
+		const withMktemp = { ...env, PATH: `${mktempStandIn}:${env.PATH}` };
+		/** Sends the signal once `ready` names a file that exists, and gives what the script left: the folder `folder()`
+		 * names, and how it ended. Whatever happens, the script and the stand-ins it started are stopped before it returns. */
+		const signalled = async (signal: NodeJS.Signals, environment: NodeJS.ProcessEnv, ready: string, folder: () => string, afterSignal = () => {}) => {
+			putHelperBack(goodProfile);
+			const child = spawn(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { env: environment, stdio: "ignore" });
+			const ended = once(child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
+			try {
+				// A hang guard, not a measure.
+				const giveUp = Date.now() + 120_000;
+				while (!existsSync(ready) && child.exitCode === null && Date.now() < giveUp) await new Promise((wake) => setTimeout(wake, 50));
+				assert.ok(existsSync(ready), `${signal}: the stand-in never started`);
+				const left = folder();
+				assert.ok(existsSync(left), `${signal}: the folder is not where the stand-in says`);
+				child.kill(signal);
+				afterSignal();
+				const [code, killedBy] = await ended;
+				return { left, code, killedBy };
+			} finally {
+				// The stand-in check's sleep 600 and the stand-in mktemp's wait end with the test, whatever failed first.
+				writeFileSync(join(mktempStandIn, "go"), "");
+				const pid = existsSync(join(nodeStandIn, "pid")) ? Number(readFileSync(join(nodeStandIn, "pid"), "utf8").trim()) : 0;
+				// An empty or unreadable file must not become process.kill(0), which is the test's whole process group.
+				if (Number.isSafeInteger(pid) && pid > 1) {
+					try {
+						process.kill(pid, "SIGKILL");
+					} catch {}
+				}
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill("SIGKILL");
+					await ended;
+				}
+			}
+		};
 		for (const [signal, status] of [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]] as const) {
 			writeFileSync(join(nodeStandIn, "mode"), "hang");
 			for (const file of ["given", "pid"]) rmSync(join(nodeStandIn, file), { force: true });
-			rmSync(copy, { recursive: true, force: true });
-			rmSync(join(standIn, "calls"), { force: true });
-			execFileSync("/usr/bin/ditto", [app, copy]);
-			writeFileSync(original, goodProfile);
-			const child = spawn(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { env: withNode, stdio: "ignore" });
-			const ended = once(child, "exit");
-			// A hang guard, not a measure: the stand-in writes its pid once it holds the profile's copy.
-			const giveUp = Date.now() + 120_000;
-			while (!existsSync(join(nodeStandIn, "pid")) && child.exitCode === null && Date.now() < giveUp) await new Promise((wake) => setTimeout(wake, 50));
-			assert.ok(existsSync(join(nodeStandIn, "pid")), `${signal}: the stand-in check never started`);
-			const given = readFileSync(join(nodeStandIn, "given"), "utf8").trim().slice(4);
-			assert.ok(existsSync(join(given, "profile")), `${signal}: the profile's copy is not where the check was given it`);
-			child.kill(signal);
-			const [code, killedBy] = await ended;
-			try {
-				process.kill(Number(readFileSync(join(nodeStandIn, "pid"), "utf8")), "SIGKILL");
-			} catch {}
-			assert.ok(!existsSync(given), `${signal}: remote-helper.sh left its temporary folder, with the profile's copy, behind`);
+			const { left, code, killedBy } = await signalled(signal, withNode, join(nodeStandIn, "pid"), () => join(readFileSync(join(nodeStandIn, "given"), "utf8").trim().slice(4), "profile"));
+			assert.ok(!existsSync(dirname(left)), `${signal}: remote-helper.sh left its temporary folder, with the profile's copy, behind`);
 			assert.equal(code, status, `${signal}: remote-helper.sh ended with ${code ?? killedBy}, not ${status}`);
 			assert.ok(!existsSync(embedded), `${signal}: the profile was embedded`);
+
+			for (const file of ["made", "go"]) rmSync(join(mktempStandIn, file), { force: true });
+			const early = await signalled(signal, withMktemp, join(mktempStandIn, "made"), () => readFileSync(join(mktempStandIn, "made"), "utf8").trim(), () => writeFileSync(join(mktempStandIn, "go"), ""));
+			assert.ok(!existsSync(early.left), `${signal} while mktemp runs: remote-helper.sh left its temporary folder behind`);
+			assert.equal(early.code, status, `${signal} while mktemp runs: remote-helper.sh ended with ${early.code ?? early.killedBy}, not ${status}`);
+			assert.ok(!existsSync(join(standIn, "calls")) && !existsSync(embedded), `${signal} while mktemp runs: remote-helper.sh went on to sign`);
 		}
-		console.log("ok  remote-helper.sh sent TERM, INT or HUP while the check runs removes its temporary folder and ends with 143, 130 or 129");
+		console.log("ok  remote-helper.sh sent TERM, INT or HUP while the check runs, or while mktemp makes its temporary folder, removes that folder and ends with 143, 130 or 129, signing nothing after it");
 
 		rmSync(join(standIn, "certificate"));
 		const noCertificate = signWith(madeUpProfile(certificate));
@@ -399,7 +443,55 @@ esac
 		console.log("ok  remote-helper.sh refuses a certificate it cannot read before it embeds the profile or signs with it");
 	}
 
+	// ---- What only a development build may name (#1168), in the app's executable as built and with each name put in
+
+	{
+		const executable = readFileSync(join(app, "Contents/MacOS/pi2"));
+		assert.deepEqual(namedIn(executable, DEVELOPMENT_ONLY), [], "the app's executable as built names what only a development build may");
+		const code = arm64Code(executable)[0]!;
+		/** The executable with `name` in its code: as the two words of a small string, built as the compiler builds them,
+		 * for one of 15 bytes or fewer, which Swift keeps nowhere as text; as its text for a longer one. */
+		const naming = (name: string, words: "both" | "second" = "both") => {
+			const changed = Buffer.from(executable);
+			if (Buffer.byteLength(name) > 15) Buffer.from(name).copy(changed, code.offset);
+			else {
+				const [first, second] = smallStringWords(name);
+				Buffer.concat([...(words === "second" ? [] : [movesOf(first, 0)]), movesOf(second, 1)]).copy(changed, code.offset);
+			}
+			return changed;
+		};
+		for (const name of DEVELOPMENT_ONLY) {
+			assert.deepEqual(namedIn(naming(name), DEVELOPMENT_ONLY), [name], `${name} put in the app's code is not found, or another is`);
+			if (Buffer.byteLength(name) <= 15) {
+				assert.ok(!naming(name).includes(name), `${name}: its small string's words hold its text`);
+				// The second word is only the length, the same for every small string as long.
+				assert.deepEqual(namedIn(naming(name, "second"), DEVELOPMENT_ONLY), [], `${name}: its length's word alone is taken for it`);
+			}
+		}
+		assert.deepEqual(namedIn(Buffer.from("#!/bin/sh\n# PI2_DRAW_WHEN_HIDDEN\n"), ["PI2_DRAW_WHEN_HIDDEN"]), ["PI2_DRAW_WHEN_HIDDEN"], "a long name is found as text in any file");
+		assert.throws(() => namedIn(Buffer.from("#!/bin/sh\n"), ["PI2_MENU"]), /not a 64-bit Mach-O/, "a file whose code cannot be read passes for one that names nothing short");
+		console.log(`ok  the app's executable names none of the ${DEVELOPMENT_ONLY.length} names only a development build may, and each put in its code is found: one of 15 bytes or fewer as the instructions that build its small string, which hold no text of it, and not by its length's word alone`);
+	}
+
 	// ---- Through the whole check, on copies of the build
+
+	{
+		// #1168: a release executable whose code builds relay-sample, the Devices page's development-only preference.
+		const copy = join(scratch, "development-name.app");
+		execFileSync("/usr/bin/ditto", [app, copy]);
+		const executable = join(copy, "Contents/MacOS/pi2");
+		const changed = readFileSync(executable);
+		const [first, second] = smallStringWords("relay-sample");
+		Buffer.concat([movesOf(first, 0), movesOf(second, 1)]).copy(changed, arm64Code(changed)[0]!.offset);
+		writeFileSync(executable, changed);
+		execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", copy], { stdio: "pipe" });
+		const result = spawnSync(process.execPath, [check, copy], { encoding: "utf8", timeout: 10 * 60_000 });
+		assert.ifError(result.error);
+		const output = result.stdout + result.stderr;
+		assert.equal(result.status, 1, output);
+		assert.match(output, /The app's executable names relay-sample, which only a development build may read/, output);
+		console.log("ok  an executable whose code builds relay-sample, a string too short to be kept as text, is rejected");
+	}
 
 	for (const fault of ["missing-module", "wrong-build"]) {
 		const copy = join(scratch, `${fault}.app`);

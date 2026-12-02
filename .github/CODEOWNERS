@@ -66,6 +66,8 @@
 # What catches build.sh undoing that signing (#675's security read A): a release build's helper checked, and that check's
 # own test. Weakening them with build.sh in one pull request would let either change through unreviewed.
 /app/check-release-build.mts @KellamA
+# The check's list of what only a development build may name, and how it finds a short one in the code (#1168).
+/app/release-executable.mts @KellamA
 /app/test-release-build.mts @KellamA
 # What a release build's helper may reach (#682, P14): its Keychain, through the provisioning profile the release signing
 # gives it. Nothing signs with this file yet; the change that does is #682's report, and until then a release build's
