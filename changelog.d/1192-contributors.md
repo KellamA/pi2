@@ -1,2 +1,0 @@
-### For contributors
-- The phone's test of a lock and Face ID while Unpair waits for the Mac (#1117) no longer fails on a slow runner: it took for granted that the Mac's revocation always comes within the wait, which a lock ends at its next look, 50 ms at most. It now holds in either order, and a new test holds the slower order every time: the relay told once, with the phone's own key, and the pairing ended once.
