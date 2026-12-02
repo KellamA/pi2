@@ -26,7 +26,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
-import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
+import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, pairUnkept, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
 import type { Client } from "../src/clients.ts";
 import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY, PRESENCE_KEY_ALREADY_WAITS, PRESENCE_KEY_CHANGED, PRESENCE_KEY_WAITS } from "../src/devices.ts";
 import { personOnly } from "../src/answers.ts";
@@ -334,6 +334,22 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	// Half a character, which a Swift string cannot hold (#881); a whole one of two halves stays.
 	assert.equal(shownName("Kim\uD800's \uDC00iPhone \u{1F4F1}", "iPhone"), "Kim's iPhone \u{1F4F1}");
 	assert.equal(shownName("\uDFFF\uD83D", "iPhone"), "iPhone");
+	// The Arabic letter mark, the line and paragraph separators and U+2060 to U+2064 too (#1254).
+	assert.equal(shownName("Kim\u061C's\u2028 i\u2029Pho\u2060\u2061\u2062\u2063\u2064ne", "iPhone"), "Kim's iPhone");
+	// Exactly what RemoteKit's ShownText refuses, read from its source (#1254): every character of the Basic Multilingual
+	// Plane but the halves is taken out of a name here if and only if RemoteKit refuses it, by its list or as a control.
+	const shownSource = readFileSync(new URL("../../app/Sources/RemoteKit/Identifiers.swift", import.meta.url), "utf8");
+	const shownCase = /case ((?:0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?, )*0x[0-9A-F]+(?:\.\.\.0x[0-9A-F]+)?): true/.exec(shownSource)?.[1];
+	assert.ok(shownCase !== undefined, "ShownText's list is found in Identifiers.swift");
+	const refusedRanges = shownCase.split(", ").map((item) => item.split("...").map((end) => Number.parseInt(end.slice(2), 16)));
+	const unlike: string[] = [];
+	for (let point = 0; point <= 0xffff; point++) {
+		if (point >= 0xd800 && point <= 0xdfff) continue;
+		const character = String.fromCharCode(point);
+		const refused = refusedRanges.some(([low, high = low]) => point >= low! && point <= high) || /\p{Cc}/u.test(character);
+		if (refused !== (shownName(`a${character}b`, "") === "ab")) unlike.push(point.toString(16));
+	}
+	assert.deepEqual(unlike, [], "the engine strips from a name exactly what RemoteKit refuses in one");
 	const proto = forDevice('{"id":1,"result":{"__proto__":{"polluted":1}}}')!;
 	assert.ok(proto.includes('"__proto__":{"polluted":1}') && ({} as { polluted?: number }).polluted === undefined, "a key __proto__ stays a key");
 	// A long run after a key's prefix: masked whole, at once, and nothing thrown (a greedy pattern overflowed V8's stack).
@@ -1911,17 +1927,20 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	process.env.PI2_APP_ATTEST_TEAM = "ABCDE12345";
 	const build = "20261202.1305";
 	const testFlight = { environment: "production", validationCategory: 2, bundleVersion: build };
-	const pairOnce = async (release: boolean, attest: Record<string, unknown>, phone = new Phone("Alex's iPhone", build)) => {
+	/** `mark`: the record's mark before the pairing; `takeBack`: pi² Remote takes the pairing back (`pairUnkept`) in place of the attach. */
+	const pairOnce = async (release: boolean, attest: Record<string, unknown>, phone = new Phone("Alex's iPhone", build), options: { mark?: (pairing: string) => Partial<DevicesState>; takeBack?: boolean } = {}): Promise<any> => {
 		const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "testflight-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		const pairing = b64url(randomBytes(16));
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Devices);
 			Object.assign(doc, { pairing, relay: "wss://relay.example/v1", macKeys: { identity: spki(p256().publicKey), channel: b64url(randomBytes(32)), record: spki(p256().publicKey), relay: spki(p256().publicKey), secureEnclave: false } });
 			doc.remote = { ...doc.remote, preview: true, on: true };
+			Object.assign(doc, options.mark?.(pairing) ?? {});
 		}, context);
 		await wireDevices({ harness, context, log: () => {}, release, names: { conversation: () => undefined, project: () => undefined } });
 		const told: any[] = [];
 		Object.assign(remoteHooks, { toHelper: (event: unknown) => told.push(event), ready: async () => ({ addresses: [] }), addresses: () => [], changed: () => {} });
+		const marked = () => ({ pairedOn: devicesState().pairedOn, pairedOnDevice: devicesState().pairedOnDevice });
 		const client = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
 		try {
 			const { payload } = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
@@ -1931,11 +1950,16 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 			const digits = String(createHmac("sha256", secret).update(Buffer.concat([Buffer.from("pi2-digits"), Buffer.from([0]), binding])).digest().readUInt32BE(0) % 1_000_000).padStart(6, "0");
 			await pairClaim({ claim: phone.claim(pairing, binding, challenge, attest), binding: b64url(binding), challenge: b64url(challenge), path: "relay" });
 			const { device } = (await deviceRequests["devices.pairConfirm"]!({ digits }, client)) as { device: string };
+			if (options.takeBack === true) {
+				const confirmed = marked();
+				await pairUnkept(device);
+				return { device, pairing, confirmed, takenBack: marked(), stored: devicesState().devices.find((one) => one.id === device) };
+			}
 			// And its first attach, naming the same build, on a channel of its own.
 			phone.id = device;
 			const attachBinding = randomBytes(32);
 			const attached = await checkAttach({ attach: phone.attach({ pairing, challenge: attachChallenge().challenge, binding: attachBinding }), binding: b64url(attachBinding), path: "relay" });
-			return { paired: told.find((event) => event.kind === "paired"), attached, stored: devicesState().devices.find((one) => one.id === device), pairing, pairedOn: devicesState().pairedOn };
+			return { paired: told.find((event) => event.kind === "paired"), attached, stored: devicesState().devices.find((one) => one.id === device), pairing, ...marked() };
 		} finally {
 			await harness.close(context);
 		}
@@ -1968,7 +1992,23 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	await assert.rejects(pairOnce(false, development, new Phone("Alex's iPhone", build, `${longest}9`)), /The claim's name, model, system or build is not one/, "and 129 bytes is refused");
 	// The commit that pairs a phone marks the pairing as one a phone was paired on (#1188).
 	assert.equal(long.pairedOn, long.pairing, "the pairing is marked as paired on");
-	step("a TestFlight build on iOS 27 (production, category 2, build 20261202.1305) pairs and attaches with a release engine and a development one, and so does an App Store build (4); category 1, 5, 6, 10 and none are refused by both, a development build (3) by a release engine, and a twelve-digit build by both; a system of 128 bytes pairs, 129 does not, and the commit that pairs marks the pairing (#1188)");
+	assert.equal(long.pairedOnDevice, long.stored?.id, "by the device paired (#1254)");
+	// A pairing pi² Remote could not keep, taken back (#887): the mark is put back as the pairing found it (#1254), so the
+	// pairing no phone stays paired on reads as pending again.
+	const older = b64url(randomBytes(16));
+	const before = `dev_${b64url(randomBytes(16))}`;
+	for (const [what, mark] of [
+		["no mark", () => ({})],
+		["a mark of an older pairing", () => ({ pairedOn: older, pairedOnDevice: before })],
+		["a mark of this pairing", (pairing: string) => ({ pairedOn: pairing, pairedOnDevice: before })],
+		["a mark of #1188's, with no device", () => ({ pairedOn: older })],
+	] as const) {
+		const unkept = await pairOnce(false, development, undefined, { mark, takeBack: true });
+		assert.deepEqual(unkept.confirmed, { pairedOn: unkept.pairing, pairedOnDevice: unkept.device }, `marked at the pairing: ${what}`);
+		assert.equal(unkept.stored, undefined, `the device taken back: ${what}`);
+		assert.deepEqual(unkept.takenBack, { pairedOn: undefined, pairedOnDevice: undefined, ...mark(unkept.pairing) }, `the mark put back: ${what}`);
+	}
+	step("a TestFlight build on iOS 27 (production, category 2, build 20261202.1305) pairs and attaches with a release engine and a development one, and so does an App Store build (4); category 1, 5, 6, 10 and none are refused by both, a development build (3) by a release engine, and a twelve-digit build by both; a system of 128 bytes pairs, 129 does not, and the commit that pairs marks the pairing with the device (#1188, #1254); a pairing pi² Remote takes back puts the mark back as it was (#1254)");
 }
 
 // ---- The same claim in a release-laid-out engine: refused, with both switches set and the copy's folders there (10)
@@ -3000,6 +3040,38 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	await from(earlier, [made("Alex's iPhone")]);
 	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "a phone paired: nothing pending, no line");
 	step("the Devices page is told a code may name a registration the relay has ended while the relay cannot be reached and the pending pairing is past nine minutes or of an earlier run; not while it is younger, the relay is reached or connecting, a phone was paired on it, the relay switch is off, or the relay has said it does not know it (#1188)");
+
+	// (15) A downgrade and back (#1254): this engine marked the record, then an engine that does not mark (0.8.15, which
+	// keeps the mark as it was) paired a phone, since revoked with nothing owed. The mark names an older pairing and the
+	// device that set it; a device after that one in the record may have been paired on this pairing, so it is judged as a
+	// record with no mark is, here a pairing of an earlier run with the relay out of reach.
+	const left = (name: string) => {
+		const device = made(name, true);
+		delete device.relayOwed;
+		return device;
+	};
+	const markedPhone = left("Marked iPhone");
+	const laterPhone = left("Later iPhone");
+	const olderPairing = b64url(randomBytes(16));
+	const downgraded = b64url(randomBytes(16));
+	const markedSo = async (devices: Device[], mark: Partial<DevicesState>) => {
+		await from(downgraded, devices);
+		await edit((doc) => {
+			delete doc.pairedOn;
+			delete doc.pairedOnDevice;
+			Object.assign(doc, mark);
+		});
+	};
+	first = hereWord("down", { why: "the connection to the relay was lost", retryAt: Date.now() + 30_000 });
+	await markedSo([markedPhone, laterPhone], { pairedOn: olderPairing, pairedOnDevice: markedPhone.id });
+	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "a phone paired after the marked one, by an engine that does not mark: may have been paired on, no line");
+	await markedSo([markedPhone], { pairedOn: olderPairing, pairedOnDevice: markedPhone.id });
+	assert.equal(devicesEvent().pairingMayHaveEnded, true, "none after it: the mark names another pairing, the line");
+	await markedSo([laterPhone, markedPhone], { pairedOn: olderPairing, pairedOnDevice: markedPhone.id });
+	assert.equal(devicesEvent().pairingMayHaveEnded, true, "a phone before the marked one was paired before it: the line");
+	await markedSo([markedPhone, laterPhone], { pairedOn: downgraded, pairedOnDevice: markedPhone.id });
+	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "a mark of this pairing: no line");
+	step("after a downgrade and back, a phone paired after the marked one by an engine that does not mark counts as perhaps paired on the pairing now set, though the mark names an older one; one before it does not (#1254)");
 
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);

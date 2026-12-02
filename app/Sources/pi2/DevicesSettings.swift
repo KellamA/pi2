@@ -718,7 +718,8 @@ struct DevicesSettings: View {
         if startAgainOffered == "unregistered" { return (Theme.warn, "Not connected: this Mac’s pairing is registered at no relay. · \(host)") }
         if running && state?.pairing != nil { return (Theme.ok, "Registered at the relay · \(host)") }
         if running { return (Theme.warn, "Registering at the relay… · \(host)") }
-        if store.active.isEmpty { return (Theme.tx3, "Connects once an iPhone is paired · \(host)") }
+        // Said so that it reads rightly beside #1188's warning that the relay cannot be reached (#1254).
+        if store.active.isEmpty { return (Theme.tx3, "Not connected: pi² Remote connects to the relay while a pairing code is open or an iPhone is paired · \(host)") }
         return (Theme.warn, "pi² Remote is not running, so the relay cannot reach this Mac · \(host)")
     }
 

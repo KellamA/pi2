@@ -92,13 +92,14 @@ public enum PublicKeys {
 }
 
 /// Texts the person is shown: a Mac's name, a device's name, model and system. They may hold no control character and
-/// none of the invisible or direction-changing formatting characters (U+200B to U+200F, U+202A to U+202E, U+2066 to
-/// U+2069, U+FEFF), with which one name could pass for another, as when the Mac offers to replace a device by its name.
+/// none of the invisible, line-breaking or direction-changing formatting characters (U+061C, U+200B to U+200F, U+2028,
+/// U+2029, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069, U+FEFF), with which one name could pass for another,
+/// as when the Mac offers to replace a device by its name. The engine strips the same from a name (`NOT_SHOWN`).
 public enum ShownText {
 	public static func isShowable(_ text: String) -> Bool {
 		!text.unicodeScalars.contains { scalar in
 			switch scalar.value {
-			case 0x200B...0x200F, 0x202A...0x202E, 0x2066...0x2069, 0xFEFF: true
+			case 0x061C, 0x200B...0x200F, 0x2028, 0x2029, 0x202A...0x202E, 0x2060...0x2064, 0x2066...0x2069, 0xFEFF: true
 			default: scalar.properties.generalCategory == .control
 			}
 		}

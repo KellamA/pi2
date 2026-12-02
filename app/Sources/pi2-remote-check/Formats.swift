@@ -38,6 +38,10 @@ enum Formats {
 		Check.that(DeviceID("dav_" + Base64URL.encode(Bytes.random(16))) == nil, "a device's id without dev_ is refused")
 		Check.that(ShownText.isShowable("Alex’s iPhone") && !ShownText.isShowable("Alex\u{202E}enohPi") && !ShownText.isShowable("a\u{7}"),
 			"a name with a direction-changing or control character is not shown")
+		let hidden: [Unicode.Scalar] = ["\u{61C}", "\u{2028}", "\u{2029}", "\u{2060}", "\u{2061}", "\u{2062}", "\u{2063}", "\u{2064}"]
+		Check.that(hidden.allSatisfy { !ShownText.isShowable("Alex\($0)s iPhone") }
+			&& ["\u{61B}", "\u{2027}", "\u{2065}"].allSatisfy { ShownText.isShowable("Alex\($0)s iPhone") },
+			"a name with the Arabic letter mark, a line or paragraph separator, or U+2060 to U+2064 is not shown (#1254), and its neighbours are")
 		Check.that(SessionID("") == nil && SessionID("a b") == nil && SessionID(String(repeating: "a", count: 65)) == nil, "session ids are kept to their form")
 		let key = P256.Signing.PrivateKey().publicKey
 		Check.that(PublicKeys.signingKey(fromBase64URL: PublicKeys.text(key)) != nil, "an SPKI key reads")
