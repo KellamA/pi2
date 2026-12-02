@@ -1102,8 +1102,11 @@ rm -rf -- "$data/test-copy-control"
 rmdir -- "$data"
 ln -s "$T" "$data"
 
+# The three Node checks print their own lines; this one names the check that failed, since a run that dies part way
+# (of a write into a pipe its reader has left, say) ends without a FAIL line of its own (#1260).
 for test in test-test-copy-send.mjs test-test-copy-drive.mjs test-test-copy-forward.mjs; do
 	if ! node "$(dirname -- "$script")/$test"; then
+		echo "FAIL: $test"
 		failures=$((failures + 1))
 	fi
 done
@@ -1129,6 +1132,7 @@ rm -rf -- "$support/pi2" "$support/pi2-dev"
 
 if ! swiftc -D PI2_DEVELOPMENT "$sources/ProjectCopyView.swift" "$(dirname -- "$script")/test-test-copy-project.swift" -o "$T/check-project-view" ||
 	! PI2_SHOW='project:Demo project#now' PI2_HUB=conversation-folded "$T/check-project-view"; then
+	echo "FAIL: test-test-copy-project.swift (the project page a copy shows a recorded request on)"
 	failures=$((failures + 1))
 fi
 
