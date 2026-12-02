@@ -534,16 +534,25 @@ say "checking what the archive was signed with…"
 app_bundle="$archive/Products/Applications/pi2.app"
 signed_problems=""
 add_signed_problem() { signed_problems+="${signed_problems:+$'\n'}$1"; }
-for folder in PlugIns Extensions; do
-	[[ -d $app_bundle/$folder ]] || continue
-	for bundle in "$app_bundle/$folder"/*; do
-		[[ -e $bundle ]] || continue
-		case "$folder/${bundle##*/}" in
-			PlugIns/NotificationService.appex | PlugIns/Widgets.appex | PlugIns/ShareExtension.appex) ;;
-			*) add_signed_problem "the app holds $folder/${bundle##*/}, which is not one of its three extensions" ;;
-		esac
+# Anything in the folders a bundle is embedded in, and any app, extension or XPC service anywhere in the app, nested in
+# another bundle too (#1167, from #1153's security read): each would be signed and uploaded with the app, unread.
+while IFS= read -r bundle; do
+	case $bundle in
+		PlugIns/NotificationService.appex | PlugIns/Widgets.appex | PlugIns/ShareExtension.appex) ;;
+		*) add_signed_problem "the app holds $bundle, which is not one of its three extensions" ;;
+	esac
+done < <({
+	for folder in PlugIns Extensions Watch AppClips; do
+		[[ -d $app_bundle/$folder ]] || continue
+		for bundle in "$app_bundle/$folder"/* "$app_bundle/$folder"/.*; do
+			[[ -e $bundle || -L $bundle ]] || continue
+			[[ ${bundle##*/} != . && ${bundle##*/} != .. ]] || continue
+			echo "$folder/${bundle##*/}"
+		done
 	done
-done
+	find "$app_bundle" -mindepth 1 \( -iname '*.app' -o -iname '*.appex' -o -iname '*.xpc' \) 2>/dev/null |
+		while IFS= read -r bundle; do echo "${bundle#"$app_bundle"/}"; done
+} | awk '!seen[$0]++')
 for entry in "${TARGETS[@]}"; do
 	IFS='|' read -r target _ id entitlements _ <<<"$entry"
 	if [[ $target == pi2 ]]; then bundle=$app_bundle; else bundle="$app_bundle/PlugIns/$target.appex"; fi

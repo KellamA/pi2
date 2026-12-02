@@ -204,6 +204,10 @@ if [[ " $* " == *" archive "* ]]; then
 	done
 	case ${ARCHIVE_EDIT:-} in
 		extra) mkdir -p "$app/PlugIns/Extra.appex" ;;
+		watch) mkdir -p "$app/Watch/Companion.app" ;;
+		appclip) mkdir -p "$app/AppClips/Clip.app" ;;
+		xpc) mkdir -p "$app/Frameworks/Kit.framework/XPCServices/Helper.xpc" ;;
+		nested) mkdir -p "$app/PlugIns/Widgets.appex/Inner.appex" ;;
 		missing) rm -rf "$app/PlugIns/Widgets.appex" ;;
 		unsigned) rm -f "$app/PlugIns/ShareExtension.appex/signed.json" ;;
 	esac
@@ -944,6 +948,24 @@ expect_err "pi2 (dev.pi2.ios): aps-environment is signed as \"sandbox\", not dev
 ARCHIVE_EDIT=extra AFTER_ARCHIVE=1 run "an archive with a fourth extension" --build 42
 expect_status 1
 expect_err "the app holds PlugIns/Extra.appex, which is not one of its three extensions"
+expect_calls 1
+# Bundles anywhere else in the app (#1167, from #1153's security read): a watch app, an App Clip, an XPC service in a
+# framework, an extension inside an extension. Each would be signed and uploaded with the app, unread.
+ARCHIVE_EDIT=watch AFTER_ARCHIVE=1 run "an archive with a watch app" --build 42
+expect_status 1
+expect_err "the app holds Watch/Companion.app, which is not one of its three extensions"
+expect_calls 1
+ARCHIVE_EDIT=appclip AFTER_ARCHIVE=1 run "an archive with an App Clip" --build 42
+expect_status 1
+expect_err "the app holds AppClips/Clip.app, which is not one of its three extensions"
+expect_calls 1
+ARCHIVE_EDIT=xpc AFTER_ARCHIVE=1 run "an archive with an XPC service in a framework" --build 42
+expect_status 1
+expect_err "the app holds Frameworks/Kit.framework/XPCServices/Helper.xpc, which is not one of its three extensions"
+expect_calls 1
+ARCHIVE_EDIT=nested AFTER_ARCHIVE=1 run "an archive with an extension inside the widgets" --build 42
+expect_status 1
+expect_err "the app holds PlugIns/Widgets.appex/Inner.appex, which is not one of its three extensions"
 expect_calls 1
 ARCHIVE_EDIT=missing AFTER_ARCHIVE=1 run "an archive without the widgets" --build 42
 expect_status 1
