@@ -1,5 +1,7 @@
 import Foundation
 import LocalAuthentication
+import RemoteKit
+import SwiftUI
 import Testing
 import UIKit
 @testable import pi2
@@ -102,15 +104,22 @@ struct FirstUnlockTests {
         let registration: RemoteNotificationRegistration
         let registered = Count()
         var registrations: Int { registered.value }
-        var inFront = false
+        /// What iOS says: whether pi² is in front, and, when set, whether protected data is available whatever the
+        /// Keychain does (#1254); unset, it says so once the phone was unlocked.
+        let says: Says
         var followed = 0
 
         final class Count {
             var value = 0
         }
 
+        final class Says {
+            var inFront = false
+            var unlocked: Bool?
+        }
+
         /// A phone that was paired (or not), then restarted, and is not unlocked yet; pi² as iOS launches it then.
-        init(paired: Bool, refusal: FirstUnlockKeychain.Refusal = .interactionNotAllowed) throws {
+        init(paired: Bool, refusal: FirstUnlockKeychain.Refusal = .interactionNotAllowed, record: PairingRecord = FirstUnlockTests.record) throws {
             let standIn = FirstUnlockKeychain()
             keychain = standIn
             let keyring = PhoneKeyring(keys: PhoneKeys(keychain: standIn, secureEnclave: false), faceID: faceID, attester: NoAttester())
@@ -118,7 +127,7 @@ struct FirstUnlockTests {
             if paired {
                 _ = try keyring.keys.makeDeviceKey()
                 _ = try keyring.makePairingKeys()
-                try KeychainPairingStore(keys: keyring.keys).save(FirstUnlockTests.record)
+                try KeychainPairingStore(keys: keyring.keys).save(record)
             }
             let widgets = try AppCallsTests.Widgets()
             self.widgets = widgets
@@ -129,9 +138,10 @@ struct FirstUnlockTests {
             let notice = PushNotice(
                 id: "AAAAAAAAAAAAAAAAAAAAAA", at: 0, kind: .approval, title: "Forge needs approval", subtitle: nil, body: "bash: ls",
                 whole: true, need: "n-1", projectId: "p-1", conversationId: nil)
-            try inbox.keep(notice, pairing: paired ? FirstUnlockTests.pairing : FirstUnlockTests.endedPairing)
+            let now = PushNoticePairing.of(pairing: record.pairing, device: record.device)
+            try inbox.keep(notice, pairing: paired ? now : FirstUnlockTests.endedPairing)
             notifications.shown = [
-                ("now", [PushUserInfo.pairing: FirstUnlockTests.pairing]), ("ended", [PushUserInfo.pairing: FirstUnlockTests.endedPairing]),
+                ("now", [PushUserInfo.pairing: now]), ("ended", [PushUserInfo.pairing: FirstUnlockTests.endedPairing]),
                 ("placeholder", [:]),
             ]
 
@@ -139,12 +149,15 @@ struct FirstUnlockTests {
             standIn.refusal = refusal
             standIn.unlockedOnce = false
             deletedAtRestart = standIn.deleted
-            let available: @MainActor () -> Bool = { standIn.unlockedOnce }
+            let says = Says()
+            self.says = says
+            let available: @MainActor () -> Bool = { says.unlocked ?? standIn.unlockedOnce }
             let store = PhoneStore(folder: StoreFolder(try AppCallsTests.folder("store")), protectedDataAvailable: available)
             self.store = store
             let link = PhoneLink(
                 session: AppSession(), keyring: keyring, store: store, pairingStore: KeychainPairingStore(keys: keyring.keys),
-                protectedDataAvailable: available, center: center)
+                protectedDataAvailable: available, center: center,
+                pairingReads: PairingReads(inFront: { says.inFront }, again: .milliseconds(20)))
             self.link = link
             let pairing: @MainActor () -> String? = { [weak link] in
                 guard let link, link.paired, let record = link.record else { return nil }
@@ -161,12 +174,10 @@ struct FirstUnlockTests {
 
         /// `Pi2App.init`'s `Launch.start(link)` and `registration.followPairing(link)`, then UIKit's launch.
         func launch() {
-            let late = Launch.Late(
-                followPairing: { [registration, weak self] link in
-                    self?.followed += 1
-                    registration.followPairing(link)
-                },
-                inFront: { [weak self] in self?.inFront ?? false })
+            let late = Launch.Late(followPairing: { [registration, weak self] link in
+                self?.followed += 1
+                registration.followPairing(link)
+            })
             Launch.start(link, read: link.readPairing(), then: late)
             registration.followPairing(link)
             registration.applicationDidLaunch()
@@ -246,6 +257,7 @@ struct FirstUnlockTests {
         #expect(phone.link.session.connection == .connecting)
         #expect(RootView.screen(for: phone.link.session.connection) == .projects, "not the first screen")
         #expect(!phone.link.isOpenForIntents, "an intent does not go on as with nothing paired")
+        #expect(!RootView.isOpen(phone.link), "nor a route from a widget, a notification or a Live Activity (#1254)")
         #expect(phone.widgets.file.read() != nil && phone.widgets.reloads == 0, "the widgets' file stays")
         await phone.surfaces.sweepEndedPairings()
         phone.surfaces.movedToForeground()
@@ -262,7 +274,7 @@ struct FirstUnlockTests {
         #expect(phone.link.session.macName == "Test Mac")
         #expect(phone.link.session.connection == .outOfReach(lastSeen: nil))
         #expect(RootView.screen(for: phone.link.session.connection) == .projects)
-        #expect(!phone.link.isOpenForIntents, "behind Face ID now")
+        #expect(!phone.link.isOpenForIntents && !RootView.isOpen(phone.link), "behind Face ID now")
         #expect(phone.followed == 1 && phone.registrations == 1, "pushes registered for by the pairing known now")
         await phone.settle()
         #expect(phone.widgets.file.read() != nil && phone.widgets.reloads == 0, "the widgets' file still stays")
@@ -278,27 +290,169 @@ struct FirstUnlockTests {
         #expect(phone.followed == 1)
     }
 
-    /// pi² came to the front before the record read (iOS's notice of the unlock did not reach it): the lock screen's own
-    /// ask at launch has passed, so Face ID is asked then.
-    @Test func faceIDIsAskedIfPiIsInFrontWhenThePairingReads() async throws {
-        let phone = try Phone(paired: true)
-        phone.faceID.outcomes = [.cancelled]
-        phone.launch()
-        await phone.settle()
-        #expect(phone.faceID.checks == 0)
-        phone.inFront = true
-        phone.unlock(saying: UIApplication.didBecomeActiveNotification)
-        #expect(phone.link.paired)
-        #expect(await Wait.until { phone.faceID.checks == 1 && phone.keyring.session.state == .locked })
+    /// The presence gate as SwiftUI drives it (`PresenceGateModifier`): the scene's phase as it changes, and the gate's
+    /// `isOn` (the link's `paired`) as the view draws it, each heard in the order a test gives. The view is not drawn
+    /// here: what the order of the two is on a phone, only a phone shows.
+    @MainActor
+    final class Gate {
+        let link: PhoneLink
+        var asking = PresenceAsking()
+        private(set) var phase: ScenePhase = .background
+        /// `isOn` as the view last drew it, which may lag the link's.
+        private(set) var isOn = false
+
+        init(_ link: PhoneLink) {
+            self.link = link
+        }
+
+        /// `onChange(of: phase)`, with `isOn` as last drawn.
+        func phase(_ phase: ScenePhase) {
+            self.phase = phase
+            asking.phaseChanged(to: phase, isOn: isOn, session: link.keyring.session)
+        }
+
+        /// The view draws again with the link's `paired`: `onChange(of: isOn)` if it changed.
+        func draw() {
+            guard link.paired != isOn else { return }
+            isOn = link.paired
+            asking.turned(on: isOn, in: phase, session: link.keyring.session)
+        }
+
+        /// Face ID's own sheet: pi² inactive while it shows, active again once it is gone.
+        func faceIDSheet() {
+            phase(.inactive)
+            phase(.active)
+        }
     }
 
-    @Test func faceIDIsLeftToTheLockScreenIfPiIsNotInFront() async throws {
+    /// pi² came to the front before the record read (iOS's notice of the unlock did not reach it, and the read was made at
+    /// `didBecomeActive`): the lock screen's ask at the foreground has passed, so the gate asks as it turns on, once, and
+    /// not again when Face ID's own sheet goes after a cancel (#1254).
+    @Test func faceIDIsAskedOnceIfPiIsInFrontWhenThePairingReads() async throws {
+        let phone = try Phone(paired: true)
+        phone.faceID.outcomes = [.cancelled, .cancelled]
+        let gate = Gate(phone.link)
+        gate.phase(.background)
+        phone.launch()
+        await phone.settle()
+        gate.draw()
+        gate.phase(.inactive)
+        gate.phase(.active)
+        await phone.settle()
+        #expect(phone.faceID.checks == 0, "nothing to ask while the pairing is not known")
+
+        phone.says.inFront = true
+        phone.unlock(saying: UIApplication.didBecomeActiveNotification)
+        #expect(phone.link.paired)
+        gate.draw()
+        #expect(await Wait.until { phone.faceID.checks == 1 && phone.keyring.session.state == .locked })
+        gate.faceIDSheet()
+        await phone.settle()
+        #expect(phone.faceID.checks == 1, "a cancel is not followed by a second ask")
+        #expect(phone.keyring.session.state == .locked, "the lock screen, with its own button")
+
+        // The next return to the foreground asks, as any does.
+        gate.phase(.background)
+        gate.phase(.inactive)
+        gate.phase(.active)
+        #expect(await Wait.until { phone.faceID.checks == 2 })
+    }
+
+    /// The record read as pi² was on its way to the front (`willEnterForeground`) or in the background: Face ID is asked
+    /// once, as pi² is in front with the gate on, whichever of the phase and the gate's turning on the view hears first.
+    @Test func faceIDIsAskedOnceWhicheverTheViewHearsFirst() async throws {
+        // The phase first, the gate drawn on after it.
+        let first = try Phone(paired: true)
+        first.faceID.outcomes = [.cancelled]
+        let gate = Gate(first.link)
+        first.launch()
+        gate.phase(.background)
+        first.unlock(saying: UIApplication.willEnterForegroundNotification)
+        #expect(first.link.paired)
+        gate.phase(.inactive)
+        gate.phase(.active)
+        await first.settle()
+        #expect(first.faceID.checks == 0, "the gate was still drawn off")
+        gate.draw()
+        #expect(await Wait.until { first.faceID.checks == 1 && first.keyring.session.state == .locked })
+        gate.faceIDSheet()
+        await first.settle()
+        #expect(first.faceID.checks == 1)
+
+        // The gate drawn on first, in the background: nothing is asked until pi² is in front.
+        let second = try Phone(paired: true)
+        second.faceID.outcomes = [.cancelled]
+        let other = Gate(second.link)
+        second.launch()
+        other.phase(.background)
+        second.unlock()
+        other.draw()
+        await second.settle()
+        #expect(second.faceID.checks == 0, "left to the foreground")
+        other.phase(.inactive)
+        other.phase(.active)
+        #expect(await Wait.until { second.faceID.checks == 1 && second.keyring.session.state == .locked })
+        other.faceIDSheet()
+        await second.settle()
+        #expect(second.faceID.checks == 1)
+    }
+
+    // MARK: - A Keychain that says locked with the phone unlocked (#1254)
+
+    /// The Keychain keeps refusing the record as locked while iOS says the phone is unlocked: the reads made in front are
+    /// counted and made again a moment apart up to `PairingReads.limit`, then the projects list says so. Nothing is
+    /// decided meanwhile, and the record that reads at last goes on as at any late read.
+    @Test func aKeychainThatSaysLockedWithThePhoneUnlockedIsToldAfterTheLimit() async throws {
         let phone = try Phone(paired: true)
         phone.launch()
-        phone.unlock()
-        #expect(phone.link.paired)
         await phone.settle()
-        #expect(phone.faceID.checks == 0)
+        phone.says.unlocked = true
+
+        // In the background: read at the unlock, not counted, not read again by itself.
+        phone.center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(phone.link.pairingReads.refusedInFront == 0)
+        #expect(!RootView.saysPairingUnread(phone.link))
+
+        // In front: read again a moment apart, up to the limit, then the person is told, and it stops reading by itself.
+        phone.says.inFront = true
+        phone.center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        #expect(await Wait.until { phone.link.pairingReads.stuck })
+        #expect(RootView.saysPairingUnread(phone.link))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(phone.link.pairingReads.refusedInFront == PairingReads.limit)
+
+        // Still closed: nothing said unpaired, cleared, removed or registered.
+        #expect(!phone.link.pairingKnown && !phone.link.paired && phone.link.session.connection == .connecting)
+        #expect(RootView.screen(for: phone.link.session.connection) == .projects)
+        #expect(!RootView.isOpen(phone.link) && !phone.link.isOpenForIntents)
+        #expect(phone.deletedSinceRestart == 0)
+        #expect(phone.widgets.file.read() != nil && phone.widgets.reloads == 0)
+        #expect(phone.registrations == 0 && phone.followed == 0)
+        await phone.surfaces.sweepEndedPairings()
+        #expect(phone.shown.count == 3 && phone.noticesKept == 1)
+
+        // The Keychain reads at last, as pi² comes back: the launch goes on, and the notice goes.
+        phone.keychain.unlockedOnce = true
+        phone.center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        #expect(phone.link.pairingKnown && phone.link.paired)
+        #expect(!RootView.saysPairingUnread(phone.link) && phone.link.pairingReads.refusedInFront == 0)
+        #expect(phone.followed == 1 && phone.registrations == 1)
+        #expect(PairingUnreadNotice.words.contains("Nothing has been removed"))
+    }
+
+    /// A lag between iOS saying the phone is unlocked and the Keychain reading, in front: the read made again a moment
+    /// later finds the record, with no notice of iOS's and nothing said to the person.
+    @Test func aMomentsLagIsReadPastByItself() async throws {
+        let phone = try Phone(paired: true)
+        phone.launch()
+        phone.says.unlocked = true
+        phone.says.inFront = true
+        phone.center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        #expect(phone.link.pairingReads.refusedInFront == 1)
+        phone.keychain.unlockedOnce = true
+        #expect(await Wait.until { phone.link.paired })
+        #expect(!phone.link.pairingReads.stuck && phone.link.pairingReads.refusedInFront == 0)
     }
 
     @Test func aPhoneThatSaysNotFoundBeforeItsFirstUnlockIsStillPaired() async throws {
@@ -330,6 +484,7 @@ struct FirstUnlockTests {
         #expect(phone.link.pairingKnown && !phone.link.paired)
         #expect(RootView.screen(for: phone.link.session.connection) == .firstScreen)
         #expect(phone.link.isOpenForIntents, "an intent says nothing is paired")
+        #expect(RootView.isOpen(phone.link))
         #expect(phone.followed == 1 && phone.registrations == 0)
         // The widgets' file of a pairing that ended while pi² was not running goes, as at any launch with nothing paired.
         #expect(await Wait.until { phone.widgets.file.read() == nil })
@@ -337,6 +492,71 @@ struct FirstUnlockTests {
         await phone.surfaces.sweepEndedPairings()
         #expect(phone.shown == ["placeholder"])
         #expect(phone.noticesKept == 0, "the ended pairing's notice goes")
+    }
+
+    /// A late read in front that finds nothing paired sweeps what ended pairings left at once (#1254): the sweep pi²'s
+    /// coming to the foreground asked for waited for the pairing, and does not wait for the next foreground.
+    @Test func aLateReadThatFindsNothingPairedSweepsAtOnce() async throws {
+        let phone = try Phone(paired: false)
+        phone.launch()
+        await phone.settle()
+        phone.surfaces.movedToForeground()
+        await phone.settle()
+        #expect(phone.shown.count == 3 && phone.noticesKept == 1, "nothing goes while it is not known")
+
+        phone.says.inFront = true
+        phone.unlock(saying: UIApplication.didBecomeActiveNotification)
+        #expect(phone.link.pairingKnown && !phone.link.paired)
+        #expect(await Wait.until { phone.shown == ["placeholder"] && phone.noticesKept == 0 })
+    }
+
+    // MARK: - A notification's button (#1254)
+
+    /// The gate `PhoneSurfaces(link:)` gives a notification's button (`PushActions.run`'s `isOpen`), run as the app makes
+    /// it: while the pairing is not known, nothing is answered (no pairing reads, so no record is found); paired and
+    /// locked, the button waits for Face ID and says it did not come in time; once Face ID opens the session during the
+    /// wait, the button goes on to its card.
+    @Test func aNotificationButtonGoesOnlyUnderTheSessionFaceIDOpened() async throws {
+        let mac = TestMac()
+        defer { mac.stop() }
+        let paired = try Paired(device: .random(), pairing: mac.pairing, name: mac.name, addresses: ["127.0.0.1:9"], homeKey: .random())
+        let record = PairingRecord(payload: try mac.payload(relay: PairingTests.noRelay, addresses: []), paired: paired, at: Date())
+        let phone = try Phone(paired: true, record: record)
+        let records = PushNoticeMemory()
+        let surfaces = PhoneSurfaces(
+            link: phone.link, records: records, notifications: StandInCentre(), activityControl: AppCallsTests.StandInActivities(),
+            activitiesFile: nil, buttonWaits: (faceID: .milliseconds(1500), card: .zero))
+        let pairing = PushNoticePairing.of(pairing: record.pairing, device: record.device)
+        func button() throws -> PushResponse {
+            let token = try #require(PushNoticeToken.make())
+            try records.keep(PushNoticeRecord(
+                pairing: pairing, item: "item", need: "n-1", kind: "approval", whole: true, projectId: "p-1", conversationId: nil, kept: Date()),
+                as: token)
+            return PushResponse(action: "deny", userInfo: [PushUserInfo.notice: token, PushUserInfo.need: "n-1", PushUserInfo.kind: "approval"], reply: nil)
+        }
+
+        // Not known yet: no pairing reads, so no record is found, and nothing is answered.
+        phone.launch()
+        surfaces.pushTapped(try button())
+        #expect(surfaces.notificationNotSent == .notChecked)
+        #expect(surfaces.pendingRoute == .needs())
+
+        // Paired and locked: the button waits for Face ID, which does not come.
+        phone.unlock()
+        #expect(phone.link.paired && phone.keyring.session.state == .locked)
+        surfaces.pushTapped(try button())
+        #expect(surfaces.notificationNotSent == nil)
+        #expect(surfaces.pendingRoute == .needs(project: "p-1", need: "n-1"))
+        #expect(await Wait.until { surfaces.notificationNotSent == .faceIDTooLate })
+
+        // Face ID opens the session while the button waits: it goes on, to a card this test's Mac never lists, and is
+        // not said to have come too late.
+        surfaces.pushTapped(try button())
+        #expect(surfaces.notificationNotSent == nil)
+        await phone.keyring.session.open()
+        #expect(phone.keyring.session.state == .open && phone.link.isOpenForIntents)
+        #expect(!(await Wait.until(4) { surfaces.notificationNotSent == .faceIDTooLate }))
+        phone.keyring.session.end(.lockButton)
     }
 
     // MARK: - A launch that knows at once

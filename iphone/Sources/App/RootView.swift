@@ -59,10 +59,14 @@ struct RootView: View {
             #endif
     }
 
-    /// Whether the screens are shown: nothing paired, or a session Face ID opened.
-    private var isOpen: Bool {
-        guard let link, link.paired else { return true }
-        return link.keyring.session.state == .open
+    private var isOpen: Bool { Self.isOpen(link) }
+
+    /// Whether a route from outside (a widget, a notification, a Live Activity) may be opened now: with no link (the
+    /// previews), with nothing paired, or in a session Face ID opened; not while it is not known yet whether a Mac is
+    /// paired (#1246). The same check as an intent's and a notification button's (`PhoneLink.isOpenForIntents`, #1254).
+    static func isOpen(_ link: PhoneLink?) -> Bool {
+        guard let link else { return true }
+        return link.isOpenForIntents
     }
 
     /// Opens the route a widget, a notification or a Live Activity asked for, once the screens are shown and the projects
@@ -107,6 +111,12 @@ struct RootView: View {
         }
     }
 
+    /// Whether the projects list says that the pairing cannot be read (#1254): the Keychain kept refusing it with the phone
+    /// unlocked and pi² in front, past `PairingReads.limit`, and it has not read since.
+    static func saysPairingUnread(_ link: PhoneLink) -> Bool {
+        !link.pairingKnown && link.pairingReads.stuck
+    }
+
     @ViewBuilder private var content: some View {
         switch Self.screen(for: session.connection) {
         case .firstScreen:
@@ -134,9 +144,38 @@ struct RootView: View {
                     ConnectionProblemNotice(problem: problem, tryAgain: { link.tryAgain() })
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
+                } else if let link, Self.saysPairingUnread(link) {
+                    PairingUnreadNotice()
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
                 }
             }
             .demoBar()
         }
+    }
+}
+
+/// Under the projects list while the pairing with the Mac cannot be read though the phone is unlocked (#1254,
+/// `PairingReads`): what happened, that nothing was removed, and what to do. It goes once the pairing reads.
+struct PairingUnreadNotice: View {
+    static let title = "pi² can't read its pairing yet"
+    static let words = "Your iPhone is unlocked, but it still won't let pi² read its pairing with your Mac. Nothing has been removed, and pi² tries again each time you come back to it. If this doesn't clear, restart your iPhone, unlock it, and open pi² again."
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(Self.title, systemImage: "lock.trianglebadge.exclamationmark")
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(Self.words)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.orange.opacity(0.55)))
+        .accessibilityElement(children: .combine)
     }
 }
