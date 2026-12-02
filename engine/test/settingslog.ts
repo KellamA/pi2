@@ -1,7 +1,8 @@
 // What engine.log keeps of the person's changes to an agent's settings (#1155, src/settingslog.ts): a line for each save
 // that changes something, naming the agent and the settings that changed, with the values before and after only for the
-// settings that decide its reach, and never the text the person wrote. A real engine on a throwaway data folder, driven
-// over its socket as the app drives it; a save from a paired device is checked in engine/test/devices.ts.
+// settings that decide its reach, and never the text the person wrote. Also the line the carry-over writes for each
+// agent it makes (#1215), which says the carry-over made it. A real engine on a throwaway data folder, driven over its
+// socket as the app drives it; a save from a paired device is checked in engine/test/devices.ts.
 
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
@@ -240,6 +241,33 @@ try {
 	assert.equal(bare(await next(askerRuns, from)), `[pi2-engine] agent ${askerRuns}: settings changed by the person, answering an approval: allowed commands: +echo`);
 	await client.until("the run over", () => client.conversations.get(asking)?.state?.busy === false);
 	step("an approval answered rule: the allowed command it keeps is said, and only that it was answered in an approval");
+
+	// ---- An agent the carry-over makes (#1215): the copy of a template, made as a conversation is carried into the
+	// project of its folder. One line, saying the carry-over made it, never the person, and nothing of its text.
+
+	/** Waits for the next line after `from` that says the carry-over made an agent, and answers it. */
+	const nextCarried = (since: number) =>
+		until("a line saying the carry-over made an agent", () => logged.slice(since).split("\n").find((line) => line.includes(": made by the carry-over: ")));
+	const CARRIED_TEXT = "Never write this line, or the launch on 2033-06-03, into engine.log";
+	from = logged.length;
+	const courier = (await client.call("agents.save", { agent: { name: "Courier", access: "read", cwd: work, instructions: CARRIED_TEXT, computer: { enabled: true, apps: ["com.example.notes"] } } })).id as string;
+	await next(courier, from);
+	from = logged.length;
+	const carriedConversation = (await client.call("conversation.create", { agentId: courier })).id as number;
+	const carriedLine = await nextCarried(from);
+	assert.match(
+		carriedLine,
+		/agent \S+: made by the carry-over: access: none → read; computer use: off → on; computer apps: \+com\.example\.notes; name: changed; instructions: changed; folder: changed$/,
+	);
+	// The agent it made is the project's copy of the template, and it runs the conversation it was carried for.
+	const carriedId = /agent (\S+): made by the carry-over: /.exec(carriedLine)![1]!;
+	const agentsNow = () => client.events.agents?.agents as { id: string; template?: { id: string } }[] | undefined;
+	await client.until("the agent the carry-over made", () => agentsNow()?.find((agent) => agent.id === carriedId));
+	assert.equal(agentsNow()?.find((agent) => agent.id === carriedId)?.template?.id, courier, "the copy of the template");
+	await client.until("the conversation's agent", () => (client.events.library?.conversations as { id: number; runsAs?: string }[] | undefined)?.find((row) => row.id === carriedConversation && row.runsAs === carriedId));
+	for (const text of [CARRIED_TEXT, "2033-06-03"]) assert.ok(!logged.includes(text), `engine.log holds nothing of what the person wrote: ${text}`);
+	await client.call("conversation.archive", { id: carriedConversation });
+	step("an agent the carry-over made: a line saying so, with what it may reach, and none of its text");
 } finally {
 	client.close();
 	await stop(engine);
