@@ -186,9 +186,12 @@ final class RemoteNotificationRegistration {
         self.deviceToken = deviceToken
     }
 
+    /// iOS could not register: a token it gave before is let go, as no longer known to reach this phone, and the relay is
+    /// told to drop the one it holds (`dropToken`, which the connection sends for a token taken away while paired, #1254).
     func didFailToRegister(_ error: any Error) {
         guard registered, isPaired else { return }
         log.error("Could not register for remote notifications (code \((error as NSError).code)).")
+        if deviceToken != nil { deviceToken = nil }
     }
 }
 

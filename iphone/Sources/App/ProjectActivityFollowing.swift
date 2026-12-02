@@ -114,7 +114,8 @@ final class SystemProjectActivities: ProjectActivityControl {
 /// The relay and the Mac are told of each activity that runs (#1204; docs/iphone.md 7, docs/iphone-app.md, "The Live
 /// Activity"). Each activity's push token, as iOS gives it and whenever it changes, goes to `LiveActivityTokens`, which
 /// the connection hands to the relay (`activityToken`), and each activity that ends is dropped there (`dropActivity`):
-/// only while a Mac is paired, never in the demo, where no activity asks iOS for a token at all. The Mac is told which
+/// only while a Mac is paired, never in the demo, where no activity asks iOS for a token at all, nor does one of a pairing
+/// made with the relay off (#1254). The Mac is told which
 /// project each activity follows (`pushes.follow { projectId, activity, on }`) so that its pushes reach it: what runs on
 /// the phone and what the Mac follows are brought in line (`tellTheMac`) as each one starts or ends, and at each new
 /// session with the Mac, a launch's first among them, from the Mac's own list (`pushes.set` with nothing, which only
@@ -353,8 +354,8 @@ final class ProjectActivityFollowing {
     }
 
     /// Whether an activity started now asks iOS for its push token: not in the demo, whose activities the relay never
-    /// updates.
-    private var asksForTokens: Bool { session.connection != .demo }
+    /// updates, nor for a pairing made with the Mac's relay switch off, which has no relay to give it to (#1254).
+    private var asksForTokens: Bool { session.connection != .demo && !session.pairedWithoutRelay }
 
     /// The client's transport while a request sent now reaches the paired Mac: connected to it, the client's transport
     /// ready. Nil in the demo, out of reach, unpaired, and once the connection is unpairing, which ends the session first.

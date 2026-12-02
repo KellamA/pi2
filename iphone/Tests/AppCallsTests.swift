@@ -291,11 +291,20 @@ struct AppCallsTests {
         withObservationTracking { _ = registration.deviceToken } onChange: { changes.withLock { $0 += 1 } }
         registration.didRegister(deviceToken: first)
         #expect(changes.withLock { $0 } == 1, "the same token is not a change")
-        registration.didFailToRegister(NSError(domain: "TestRegistration", code: 1))
-        #expect(registration.deviceToken == first, "a failure supplies no new token")
         registration.didRegister(deviceToken: second)
         #expect(registration.deviceToken == second)
         #expect(changes.withLock { $0 } == 2)
+
+        // A failure lets the token go, so that the connection has the relay drop it (#1254); the next token is taken.
+        withObservationTracking { _ = registration.deviceToken } onChange: { changes.withLock { $0 += 1 } }
+        registration.didFailToRegister(NSError(domain: "TestRegistration", code: 1))
+        #expect(registration.deviceToken == nil, "a failure lets the token go")
+        #expect(changes.withLock { $0 } == 3)
+        withObservationTracking { _ = registration.deviceToken } onChange: { changes.withLock { $0 += 1 } }
+        registration.didFailToRegister(NSError(domain: "TestRegistration", code: 1))
+        #expect(changes.withLock { $0 } == 3, "none to let go: no change")
+        registration.didRegister(deviceToken: second)
+        #expect(registration.deviceToken == second && changes.withLock { $0 } == 4)
     }
 
     @Test func finishingPairingRegistersAndAsksOnceBeforeFaceID() async throws {
@@ -870,6 +879,27 @@ struct AppCallsTests {
         try await Task.sleep(for: .milliseconds(300))
         #expect(tokens.tokens.isEmpty && tokens.ended.isEmpty)
         #expect(mac.requests.isEmpty)
+    }
+
+    @Test func aPairingWithTheRelayOffAsksForNoActivityToken() async throws {
+        // A pairing made with the Mac's relay switch off has no relay to give a Live Activity's push token to (#1254, from
+        // #1257's read): iOS is not asked for one, when the switch starts an activity nor when the foreground starts one
+        // again.
+        let session = try await Self.replay()
+        session.pairedWithoutRelay = true
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        let following = Self.following(session, control, mac, tokens)
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+        await following.turnOn(project)
+        #expect(control.askedForTokens == [false], "no push token asked of iOS")
+        control.endOutside(project.id)
+        await following.reconcile()
+        #expect(control.askedForTokens == [false, false], "nor for the one started again")
+        // The same Mac paired with the relay on asks again.
+        session.pairedWithoutRelay = false
+        await following.turnOff(project.id)
+        await following.turnOn(project)
+        #expect(control.askedForTokens == [false, false, true])
     }
 
     @Test func theMacIsToldAsEachStartsAndEndsAndAtEachNewSession() async throws {

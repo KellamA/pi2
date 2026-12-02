@@ -171,6 +171,18 @@ struct SettingsTests {
         #expect(away.contains("pair it again on the Mac"))
     }
 
+    @Test func aPairingWithTheRelayOffIsNotSaidToMissTheRelay() {
+        // Paired with the Mac's relay switch off (#1254, from #1257's read): no "relay unreachable", and no promise that
+        // the relay tells the Mac of an unpairing.
+        #expect(SettingsPhoneSection.reached(.connected(.home, relayReachable: false), withoutRelay: true) == "At home only")
+        #expect(SettingsPhoneSection.reached(.connected(.direct, relayReachable: false), withoutRelay: true) == "Direct only")
+        #expect(SettingsPhoneSection.reached(.connected(.home, relayReachable: false)) == "At home · relay unreachable", "a relay that does not answer, as before")
+        let away = SettingsPhoneSection.unpairMessage(macName: "Studio", attached: false, withoutRelay: true)
+        #expect(!away.contains("hears of it through") && away.contains("revoke it there"), "\(away)")
+        #expect(away.contains("pair it again on the Mac"))
+        #expect(SettingsPhoneSection.unpairMessage(macName: "Studio", attached: true, withoutRelay: true).contains("Studio is told now"))
+    }
+
     // MARK: - What a phone may send (docs/iphone.md 4.2)
 
     @Test func everyChangeTheseScreensSendIsOneAPhoneMaySend() throws {

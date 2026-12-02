@@ -146,6 +146,9 @@ final class RemoteConnection {
     /// the relay channel is dropped, and `carry` has not yet gone on with the new one. Nil outside the phone's tests,
     /// and not in a release build at all.
     @ObservationIgnored var whenMoved: (@MainActor () -> Void)?
+    /// A check's hook, given to each relay path this makes (`RelayPath.whenDropEnds`): called when a drop has decided to
+    /// stop a path kept for a stop's socket alone, before it is stopped (#1254).
+    @ObservationIgnored var whenRelayDropEnds: (@Sendable () async -> Void)?
     #endif
 
     /// A connection for the pairing kept in `store` with the keys kept in `keyStore`, or nil when none is paired (or
@@ -193,12 +196,11 @@ final class RemoteConnection {
         if relay == nil, let lingering {
             // A stop's relay connection, still open for an attach's answer: taken back rather than a second one opened,
             // which the relay would take for this phone's new socket in place of that one. Its holds stay: the next
-            // session's channel waits on it until they end (#1188). One a drop stopped meanwhile is not taken back.
+            // session's channel waits on it until they end (#1188). One a drop stopped meanwhile, or is stopping, is not
+            // taken back: the path decides that under its own lock, so a drop at this very moment cannot stop it after it
+            // was taken (#1254).
             self.lingering = nil
-            if !lingering.isStopped {
-                lingering.holdThisSocketOnly(false)
-                relay = lingering
-            }
+            if lingering.takeBack() { relay = lingering }
         }
         if relay == nil {
             relayWasReady = false
@@ -277,7 +279,7 @@ final class RemoteConnection {
                 lingering = relay
                 // Kept open for this socket alone: a relay that drops it is not dialled again with a hello the device key
                 // signs for nothing (#1188).
-                relay.holdThisSocketOnly(true)
+                relay.holdThisSocketOnly()
             } else {
                 relay.stop()
             }
@@ -295,6 +297,11 @@ final class RemoteConnection {
 
     /// The hold's limit passed, or nothing is left for it to wait for: once no hold is left on its relay path, a path
     /// that is lingering (not taken back for the next session) is stopped.
+    ///
+    /// The `isHeld` check can find no other hold today, and no test runs it (#1254): a path holds two only if a second
+    /// stop finds an attach or a channel of the next session on it while the first's hold lasts, and the next session's
+    /// channel waits for every hold on its path to end first (`attempts`). It is kept so that this stays right if that
+    /// wait ever goes: each stop's hold must never close the path under another's (#1188).
     private func end(_ hold: RelayHold) {
         guard let index = holds.firstIndex(where: { $0 === hold }) else { return }
         holds.remove(at: index)
@@ -428,11 +435,15 @@ final class RemoteConnection {
     /// of the placeholder would only look up a name no resolver answers (#1188).
     private func relayPath(changed: @escaping @Sendable (RelayPath.Status) -> Void) -> RelayPath? {
         guard !mac.namesNoRelay else { return nil }
-        return try? RelayPath(
+        let path = try? RelayPath(
             mac: mac, keys: keys, build: RelayBuild(build) ?? RelayBuild("1")!, connector: routes.relayConnector, options: routes.relayOptions,
             itemMemory: mailbox?.itemMemory ?? RelayItemMemory(), changed: changed,
             dropped: { [weak self] id in Task { @MainActor in self?.activityDropped(id) } },
             tokenDropped: { [weak self] in Task { @MainActor in self?.tokenDropped() } })
+        #if DEBUG
+        path?.whenDropEnds.withLock { $0 = whenRelayDropEnds }
+        #endif
+        return path
     }
 
     // MARK: - The mailbox (#1207)

@@ -122,6 +122,15 @@ enum ProtocolTest {
 		let push = Data([4]) + Bytes.random(695)
 		Check.equal(try await macClient.push(.sealed(device: device, kind: .alert, sealed: push, collapse: Bytes.random(32))), .refused(.unavailable), "a sealed push, with no push key: unavailable")
 		Check.equal(try await macClient.push(.sealed(device: DeviceID.random(), kind: .background, sealed: push, collapse: nil)), .refused(.unknownDevice), "to a device that is not the pairing's: unknown-device")
+		// The phone takes its token back, as when iOS took it away (#1188, #1254): the relay holds none until it gives one
+		// again, and a second drop, with none held, is answered all the same.
+		try await phoneClient.dropToken()
+		Check.equal(try await macClient.push(.sealed(device: device, kind: .alert, sealed: push, collapse: nil)), .refused(RelayWhy(word: "no-token")!), "a sealed push once the phone dropped its token: no-token")
+		try await phoneClient.dropToken()
+		print("ok   a drop with no token held is answered")
+		await Check.throwsError("a dropToken from the Mac", .wrongEnd) { try await macClient.dropToken() }
+		try await phoneClient.setPushToken(String(repeating: "c0", count: 32), environment: .development)
+		Check.equal(try await macClient.push(.sealed(device: device, kind: .alert, sealed: push, collapse: nil)), .refused(.unavailable), "given again, the token is used again: unavailable")
 		let pushNow = SystemRelayClock().now()
 		let activity = ItemID.random()
 		Check.equal(try await macClient.push(.activity(device: device, activity: activity, event: .update, numbers: ActivityNumbers(working: 1, needs: 0, finished: 0, at: pushNow)!)), .refused(RelayWhy(word: "no-token")!), "a Live Activity with no token: no-token")
