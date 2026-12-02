@@ -338,12 +338,15 @@ enum RelayPathWords {
 ///
 /// `off`, `unavailable`, `another-relay` and `unregistered` (a pairing only starting again mends, #917), `no-pairing`,
 /// `unknown-pairing` (the relay does not know this Mac's pairing, #1199: the next code makes a new one with no phone
-/// paired, else starting again is offered), `connecting`, `ready`, `down`, `busy` (down past a limit), `stopped`, `another` (ready, and the relay's word of
+/// paired, else starting again is offered) and `unknown-pairing-kept` (the same, as if something were kept with it), `connecting`, `ready`, `down`, `busy` (down past a limit), `stopped`, `another` (ready, and the relay's word of
 /// another Mac) and `unknown` (a state this version does not know, with a member it cannot read). Each
 /// is JSON as pi² Remote sends it, read by the same decoder as the engine's. See docs/development.md, "Choosing what a
 /// copy shows".
 @MainActor
 enum RelaySample {
+    /// `unknown-pairing-kept`: as `unknown-pairing`, the pairing holding something to keep (a revocation owed to the
+    /// relay, with no phone paired), so that the page's offer to start again can be pictured without pairing a phone.
+    static let keepsPairing = UserDefaults.standard.string(forKey: "relay-sample") == "unknown-pairing-kept"
     static let asked: DevicesEvent.RelayPath? = {
         guard let name = UserDefaults.standard.string(forKey: "relay-sample") else { return nil }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -358,7 +361,7 @@ enum RelaySample {
         case "down": #"{"available":false,"state":"down","why":"the connection to the relay was lost","retryAt":"# + "\(now + 40_000)}"
         case "busy": #"{"available":false,"state":"down","why":"the relay says this Mac is past a limit, until "# + "\(now + 1_800_000)\",\"retryAt\":\(now + 1_800_000)}"
         case "stopped": #"{"available":false,"state":"stopped","why":"the relay refused, saying update-required","refused":"update-required"}"#
-        case "unknown-pairing": #"{"available":false,"state":"stopped","why":"the relay refused, saying unknown-pairing","refused":"unknown-pairing","registered":"here"}"#
+        case "unknown-pairing", "unknown-pairing-kept": #"{"available":false,"state":"stopped","why":"the relay refused, saying unknown-pairing","refused":"unknown-pairing","registered":"here"}"#
         case "another": #"{"available":true,"state":"ready","anotherMacAt":"# + "\(now - 180_000)}"
         case "unknown": #"{"available":false,"state":"resting","why":"the relay asked this Mac to rest","retryAt":"soon"}"#
         default: nil
@@ -382,6 +385,7 @@ enum PushClockSample {
 // A release build has no stand-ins: a preference anyone could set must not make the page say what pi² Remote did not.
 @MainActor
 enum RelaySample {
+    static let keepsPairing = false
     static let asked: DevicesEvent.RelayPath? = nil
 }
 
@@ -736,7 +740,7 @@ struct DevicesSettings: View {
     private var unknownAtRelay: DevicesEvent.UnknownAtRelay? {
         if let sample = RelaySample.asked {
             guard sample.state == .stopped, let word = sample.refused, ["unknown-pairing", "deleted"].contains(word), sample.registered == "here" else { return nil }
-            return DevicesEvent.UnknownAtRelay(word: word, renews: store.active.isEmpty)
+            return DevicesEvent.UnknownAtRelay(word: word, renews: store.active.isEmpty && !RelaySample.keepsPairing)
         }
         return state?.unknownAtRelay
     }
