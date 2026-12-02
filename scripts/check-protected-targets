@@ -18,7 +18,8 @@
 # And (#1123): no other target may be built from a protected folder through a link, nor a protected folder be a link;
 # app/ may hold no version-specific manifest (Package@swift-X.swift), which SwiftPM would read in place of
 # app/Package.swift on a toolchain of that version, so that a build could read a manifest this check never saw; and
-# nothing may depend on pi2-peer or its check, nor on PeerKit but those two.
+# nothing may depend on pi2-peer or its check, nor on PeerKit but those two. A target with no path is read from the
+# folder SwiftPM gives it, a plugin's and a test's included (#1187).
 #
 #   scripts/check-protected-targets                  reads `swift package dump-package` of app/
 #   scripts/check-protected-targets --dump FILE      reads FILE instead (scripts/test-check-protected-targets)
@@ -132,20 +133,48 @@ done
 
 protected_names=$(printf '%s\n' "${TARGETS[@]}" | cut -d'|' -f1 | jq -R . | jq -s .)
 
+# The folder SwiftPM builds a target with no path from, as its PackageBuilder finds it (#1187, from #1184's security read):
+# a plugin's in Plugins, a test's in the first of Tests, Sources, Source, src and srcs that app/ has, and any other's in
+# the first of Sources, Source, src and srcs; there, the folder of its name, or, if there is none and it is the only
+# target of its kind, the whole of that folder (tools 5.9 and later). Each kind's first choice when app/ has none.
+first_folder() {
+	local folder
+	for folder in "$@"; do
+		[[ -d $root/app/$folder ]] && { printf '%s' "$folder"; return; }
+	done
+	printf '%s' "$1"
+}
+sources_folder=$(first_folder Sources Source src srcs)
+tests_folder=$(first_folder Tests Sources Source src srcs)
+plugins_folder=$(first_folder Plugins)
+defaults='{}'
+while IFS=$'\t' read -r name kind count; do
+	case $kind in
+		test) folder=$tests_folder ;;
+		plugin) folder=$plugins_folder ;;
+		*) folder=$sources_folder ;;
+	esac
+	[[ $count == 1 && ! -d $root/app/$folder/$name ]] || folder="$folder/$name"
+	defaults=$(jq -c --arg name "$name" --arg folder "$folder" '. + {($name): $folder}' <<<"$defaults")
+done < <(jq -r 'def kind: if .type == "test" or .type == "plugin" then .type else "other" end;
+	[.targets[] | kind] as $kinds
+	| .targets[] | select(.path == null and .type != "binary") | kind as $kind
+	| [.name, $kind, ([$kinds[] | select(. == $kind)] | length)] | @tsv' "$dump")
+
 # No other target may be built from a protected folder, from inside one, or from a folder that holds one: its path, or
 # each of its sources, read as the file system would, `.`, `..` and repeated slashes resolved and letter case ignored,
 # since a Mac's disk does not tell Sources/peerkit from Sources/PeerKit (#1090). Nor may another target take a
 # protected target's name in other letters: its program would be the same file on that disk.
 while IFS=$'\t' read -r name problem; do
 	fail "$name: $problem"
-done < <(jq -r --argjson names "$protected_names" '
+done < <(jq -r --argjson names "$protected_names" --argjson defaults "$defaults" '
 	def norm: ascii_downcase | split("/") | reduce .[] as $p ([];
 		if $p == "" or $p == "." then . elif $p == ".." then (if length > 0 and .[-1] != ".." then .[:-1] else . + [".."] end)
 		else . + [$p] end);
 	def under($a; $b): ($a | length) >= ($b | length) and $a[:($b | length)] == $b;
 	($names | map({name: ., folder: ("Sources/" + . | norm)})) as $protected
 	| .targets[] | select(.name as $n | $names | index($n) | not)
-	| .name as $name | (.path // ("Sources/" + .name)) as $path
+	| .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path
 	| ((if (.sources // []) | length > 0 then [.sources[] | $path + "/" + .] else [$path] end)[] as $part
 		| ($part | norm) as $entry
 		| $protected[]
@@ -200,9 +229,9 @@ if app_dir=$(cd -P -- "$root/app" 2>/dev/null && pwd -P); then
 				fail "$name: it is built from $part, which leads through a link to the folder that holds $owner's"
 			fi
 		done
-	done < <(jq -r --argjson names "$protected_names" '
+	done < <(jq -r --argjson names "$protected_names" --argjson defaults "$defaults" '
 		.targets[] | select(.name as $n | $names | index($n) | not)
-		| .name as $name | (.path // ("Sources/" + .name)) as $path
+		| .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path
 		| (if (.sources // []) | length > 0 then [.sources[] | $path + "/" + .] else [$path] end)[] | [$name, .] | @tsv' "$dump")
 fi
 
@@ -215,7 +244,7 @@ while IFS= read -r link; do
 	fail "${link#"$root"/} is a symbolic link, and none may be under app/Sources or in a folder a target is built from: SwiftPM follows it, so a target would be built from wherever it leads"
 done < <({
 	find "$root/app/Sources" -type l 2>/dev/null
-	jq -r '.targets[] | .name as $name | (.path // ((if .type == "test" then "Tests/" else "Sources/" end) + .name)) as $path
+	jq -r --argjson defaults "$defaults" '.targets[] | .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path
 		| if (.sources // []) | length > 0 then (.sources[] | $path + "/" + .) else $path end' "$dump" |
 		while IFS= read -r part; do
 			[[ -e $root/app/$part || -L $root/app/$part ]] && find "$root/app/$part" -type l 2>/dev/null

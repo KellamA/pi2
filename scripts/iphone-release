@@ -42,8 +42,10 @@
 # --version defaults to the project's MARKETING_VERSION; --build defaults to the UTC minute as two numbers,
 # `YYYYMMDD.HHMM` with the second written as a number (20261202.1305, and 20261202.5 at 00:05), since TestFlight refuses
 # a build number it already has for that version. A build number must be one the relay, RemoteKit and the engine all
-# read (#1183): one to three numbers of at most nine digits, no leading zero. The build is what App Attest attests and
-# what the phone names to them, so one they cannot read refuses every pairing; a twelve-digit build did. --root is for
+# read (#1183): one to three numbers of at most nine digits, no leading zero; and no lower than the lowest the relay and
+# the engine take from a phone, read from relay/wrangler.jsonc and engine/src/devices.ts (#1187). The build is what App
+# Attest attests and what the phone names to them, so one they cannot read refuses every pairing; a twelve-digit build
+# did. --root is for
 # scripts/test-iphone-release, which runs a copy of this script in a stand-in checkout; a person does not need it.
 
 set -uo pipefail
@@ -289,9 +291,40 @@ if ! [[ $build =~ $BUILD_NUMBER ]]; then
 	fi
 	die "--build $build is not a build number pi² can pair with: $why. Use one to three numbers of at most nine digits, with no leading zero, such as 42 or 20261202.1305."
 fi
-# And at least 1, the lowest the relay (MIN_BUILD_DEVICE) and the engine (MINIMUM_PHONE_BUILD) take today.
-[[ $build != 0 && $build != 0.* ]] ||
-	die "--build $build is below 1, the lowest build the relay and the engine take from a phone."
+# And at least the lowest build the relay and the engine take from a phone (#1187): the relay's MIN_BUILD_DEVICE, in
+# every environment relay/wrangler.jsonc gives, and the engine's MINIMUM_PHONE_BUILD (engine/src/devices.ts), read from
+# this checkout as the upload is made, so that raising either holds the next upload to it. Compared as the relay's
+# compareBuilds and the engine's buildAtLeast compare: number by number, a missing one as 0. Both files are the owner's.
+at_least() { # <build> <minimum>: whether the build is at least the minimum
+	local -a a b
+	local i x y
+	IFS=. read -r -a a <<<"$1"
+	IFS=. read -r -a b <<<"$2"
+	for ((i = 0; i < 3; i++)); do
+		x=$((10#${a[i]:-0})) y=$((10#${b[i]:-0}))
+		((x == y)) || { ((x > y)); return; }
+	done
+	return 0
+}
+relay_minimum=""
+while IFS= read -r value; do
+	[[ $value =~ $BUILD_NUMBER ]] ||
+		die "the relay's lowest build, $value (MIN_BUILD_DEVICE in relay/wrangler.jsonc), is not a build number, so the build number cannot be checked against it."
+	[[ -n $relay_minimum ]] && at_least "$relay_minimum" "$value" || relay_minimum=$value
+done < <(sed -n 's/^[[:space:]]*"MIN_BUILD_DEVICE"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$root/relay/wrangler.jsonc" 2>/dev/null)
+[[ -n $relay_minimum ]] ||
+	die "could not read the lowest build the relay takes from a phone (MIN_BUILD_DEVICE in relay/wrangler.jsonc), so the build number cannot be checked against it."
+engine_minimum=$(sed -n 's/^export const MINIMUM_PHONE_BUILD = "\([^"]*\)";$/\1/p' "$root/engine/src/devices.ts" 2>/dev/null)
+[[ -n $engine_minimum && $engine_minimum != *$'\n'* ]] ||
+	die "could not read the lowest build the engine takes from a phone (MINIMUM_PHONE_BUILD in engine/src/devices.ts), so the build number cannot be checked against it."
+[[ $engine_minimum =~ $BUILD_NUMBER ]] ||
+	die "the engine's lowest build, $engine_minimum (MINIMUM_PHONE_BUILD in engine/src/devices.ts), is not a build number, so the build number cannot be checked against it."
+below=""
+at_least "$build" "$relay_minimum" || below="the relay takes $relay_minimum at least (MIN_BUILD_DEVICE in relay/wrangler.jsonc)"
+at_least "$build" "$engine_minimum" ||
+	below+="${below:+, }the engine takes $engine_minimum at least (MINIMUM_PHONE_BUILD in engine/src/devices.ts)"
+[[ -z $below ]] ||
+	die "--build $build is below the lowest build pi² can pair with: $below. Use a higher one."
 
 archive="$release/pi2-$version-$build.xcarchive"
 exports="$release/pi2-$version-$build-export"
@@ -340,7 +373,10 @@ settings() {
 # which the read shows with no triple bound; and for any condition but an SDK's and a configuration's, the two the read
 # is known to resolve for this archive (#1167, from #1153's security read). A conditional form of a setting the script
 # checks, for an SDK or a configuration, is one the read resolves for this archive only; refused too, so that what is
-# checked is written once.
+# checked is written once. And any value that names a setting not on REFERABLE below nor one of the project's own
+# `PI2_` settings (#1187, from #1184's security read): Xcode derives many of its settings from the architecture or the
+# triple through others (`$(SWIFT_TARGET_TRIPLE)`, `$(PER_ARCH_OBJECT_FILE_DIR)`, `$(CURRENT_VARIANT)`), and no list of
+# those could be complete, so only names known to be the same for every architecture are taken.
 # And a configuration file (.xcconfig) the project is based on: its later edits would sit outside
 # iphone/pi2.xcodeproj/, which the owner reviews. The project has none of these; each is the owner's to add, here too.
 CHECKED_SETTINGS='["CONFIGURATION", "PRODUCT_TYPE", "PRODUCT_BUNDLE_IDENTIFIER", "CODE_SIGN_ENTITLEMENTS", "INFOPLIST_FILE",
@@ -350,10 +386,15 @@ CHECKED_SETTINGS='["CONFIGURATION", "PRODUCT_TYPE", "PRODUCT_BUNDLE_IDENTIFIER",
 	"CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION", "INFOPLIST_PREPROCESS", "AppIdentifierPrefix", "TeamIdentifierPrefix",
 	"SWIFT_ACTIVE_COMPILATION_CONDITIONS", "OTHER_SWIFT_FLAGS", "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption",
 	"INFOPLIST_KEY_ITSEncryptionExportComplianceCode", "PROJECT_DIR", "PROJECT_FILE_PATH", "SRCROOT", "SOURCE_ROOT"]'
+# The settings of Xcode's a value in the project file may name (#1187): each the same for every architecture, variant and
+# triple, as is any default of Xcode's for them that `$(inherited)` brings in. The project's own settings are named
+# `PI2_`, which Xcode defines none of, and their values are read in turn. A name to add here is the owner's to review.
+REFERABLE='["inherited", "TARGET_NAME", "PRODUCT_NAME", "PROJECT_NAME", "CONFIGURATION", "SRCROOT", "SOURCE_ROOT",
+	"PROJECT_DIR", "PROJECT_FILE_PATH", "BUILT_PRODUCTS_DIR", "BUNDLE_EXECUTABLE_FOLDER_PATH", "TEST_HOST"]'
 plutil -convert json -o "$temporary/project.json" "$project/project.pbxproj" 2>/dev/null ||
 	die "could not read $project/project.pbxproj as a property list, so nothing is archived."
 # shellcheck disable=SC2016 # jq's variables, not the shell's
-written=$(jq -r --argjson checked "$CHECKED_SETTINGS" '
+written=$(jq -r --argjson checked "$CHECKED_SETTINGS" --argjson referable "$REFERABLE" '
 	.objects as $o | $o[.rootObject] as $root
 	| ([{name: "the project", list: $root.buildConfigurationList}]
 		+ [($root.targets // [])[] | $o[.] | {name: "target \(.name)", list: .buildConfigurationList}]) as $owners
@@ -375,6 +416,10 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" '
 		  (($c.buildSettings // {}) | to_entries[]
 			| ([.key, (.value | if type == "array" then (.[] | tostring) else tostring end)]) as $texts
 			| (.value | if type == "array" then map(tostring) | join(" ") else tostring end) as $shown
+			# What each `$` names, where it names one plainly, or what follows it; less what may be named (#1187).
+			| ([$texts[] | split("$")[1:][]
+				| if test("^[({]\\s*[A-Za-z0-9_]+\\s*[:)}]") then capture("^[({]\\s*(?<n>[A-Za-z0-9_]+)").n else "$" + (.[:24] | sub("\\s[\\s\\S]*$"; "")) end
+				| select(. as $n | ($referable | index($n)) or ($n | test("^PI2_[A-Za-z0-9_]*$")) | not)] | unique) as $unknown
 			| def names($macros): $texts | any(test("\\$[({]\\s*(" + $macros + ")\\s*(:[^)}]*)?[)}]"));
 			  if names("CURRENT_ARCH|arch") then
 				"\($where): \(.key) names the architecture (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
@@ -383,9 +428,14 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" '
 			  # The other spellings of a reference (the security read of #1181): Xcode still takes the deprecated `$NAME`, and
 			  # a name built from parts (`$(CURRENT_$(X)ARCH)`, `$($(NAME))`), so the scans above would miss the architecture
 			  # or the triple named either way; the read resolves both to nothing while a build compiled them in. Refused
-			  # whatever the name: the project has neither, and only `$(NAME)` and `${NAME}` with a plain name are read here.
-			  elif $texts | any(test("\\$[A-Za-z_]") or test("\\$[({]\\s*[A-Za-z0-9_]*\\$")) then
+			  # whatever the name: the project has neither, and only `$(NAME)` and `${NAME}` with a plain name are read here. A
+			  # `$` anywhere before the name'\''s end (its `:` or closing bracket) builds it from parts, whatever comes before
+			  # it, `$(PI2.$(X))` too (#1187, from #1184'\''s security read), so that this does not rest on Xcode'\''s rules for names.
+			  elif $texts | any(test("\\$[A-Za-z_]") or test("\\$[({][^:)}]*\\$")) then
 				"\($where): \(.key) names a setting without brackets, or by a name built from parts (\($shown)), which Xcode'\''s read of the settings may not resolve as the archive would: write $(NAME) with a plain name"
+			  # Every other reference: a name on REFERABLE or one of the project'\''s own, and nothing else after a `$` (#1187).
+			  elif $unknown | length > 0 then
+				"\($where): \(.key) names \($unknown | join(", ")) (\($shown)), which this script does not know to be the same for every architecture, so Xcode'\''s read of the settings may not resolve it as the archive would: name only the project'\''s own PI2_ settings and the ones scripts/iphone-release lists (REFERABLE)"
 			  else empty end)),
 	($o[] | select(.isa == "PBXFileReference")
 		| select(((((.path // "") + " " + (.name // "")) | ascii_downcase | test("\\.xcconfig( |$)"))

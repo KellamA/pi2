@@ -2,7 +2,8 @@
 # Checks scripts/iphone-release in a stand-in checkout with a stand-in xcodebuild first on the PATH: nothing is built,
 # signed or uploaded, and no Apple account, team, key or profile is needed (#682).
 #
-# The stand-in checkout holds copies of this checkout's iPhone project, Info.plist files and entitlements files, so that
+# The stand-in checkout holds copies of this checkout's iPhone project, Info.plist files and entitlements files, and of
+# the relay's settings and the engine's devices.ts, where the script reads the lowest build each takes (#1187), so that
 # the script's checks of them are checks of the real ones; each case that needs a broken one breaks a copy. The stand-in
 # xcodebuild writes down every call it is given, keeps the export options plist of an `-exportArchive` call, and can
 # fail on purpose (FAIL_MODE=archive, export or settings), as Xcode would.
@@ -57,6 +58,9 @@ LOG=$T/log
 export LOG
 
 mkdir -p "$T/bin" "$T/tmp" "$T/real/NotificationService" "$T/real/Widgets" "$T/real/ShareExtension"
+# The relay's and the engine's lowest build for a phone, which the script reads (#1187), as this checkout has them.
+cp "$checkout/relay/wrangler.jsonc" "$T/real/wrangler.jsonc"
+cp "$checkout/engine/src/devices.ts" "$T/real/devices.ts"
 cp -R "$checkout/iphone/pi2.xcodeproj" "$T/real/pi2.xcodeproj"
 rm -rf "$T/real/pi2.xcodeproj/xcuserdata" "$T/real/pi2.xcodeproj/project.xcworkspace/xcuserdata"
 cp "$checkout/iphone/Info.plist" "$T/real/Info.plist"
@@ -77,8 +81,10 @@ V=$(sed -n 's/^[[:space:]]*MARKETING_VERSION = \(.*\);$/\1/p' "$checkout/iphone/
 reset_repo() {
 	rm -rf "${T:?}/repo"
 	mkdir -p "$T/repo/scripts" "$T/repo/iphone/NotificationService" \
-		"$T/repo/iphone/Widgets" "$T/repo/iphone/ShareExtension"
+		"$T/repo/iphone/Widgets" "$T/repo/iphone/ShareExtension" "$T/repo/relay" "$T/repo/engine/src"
 	cp "$script" "$T/repo/scripts/iphone-release"
+	cp "$T/real/wrangler.jsonc" "$T/repo/relay/wrangler.jsonc"
+	cp "$T/real/devices.ts" "$T/repo/engine/src/devices.ts"
 	cp -R "$T/real/pi2.xcodeproj" "$T/repo/iphone/pi2.xcodeproj"
 	# Xcode resolves the project's local package, ../app, before it answers; the stand-in does not need it.
 	[[ -z $REAL_XCODEBUILD ]] || ln -s "$checkout/app" "$T/repo/app"
@@ -652,16 +658,57 @@ expect_err "target ShareExtension (Release): PI2_B names a setting without brack
 expect_err "target ShareExtension (Release): PI2_C names a setting without brackets, or by a name built from parts"
 expect_err "target pi2 (Release): PI2_D names a setting without brackets, or by a name built from parts"
 expect_settings_calls 2
-# Names that only begin like the triple's are not it, and an SDK and a configuration together are conditions it reads.
+# The inner `$` after any character but the name's end (#1187, from #1184's security read): a dot, a hyphen, a space.
+reset_repo
+release_setting project 'PI2_FLAG_arm64 = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2.$(PER_ARCH_OBJECT_FILE_DIR:file))";'
+release_setting Widgets 'PI2_A = "$(PI2-$(CURRENT_VARIANT))";'
+release_setting ShareExtension 'PI2_B = "${PI2 $(PI2_X)}";'
+run "a name built from parts after a dot, a hyphen or a space" --dry-run
+expect_status 1
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names a setting without brackets, or by a name built from parts (\$(PI2.\$(PER_ARCH_OBJECT_FILE_DIR:file)))"
+expect_err "target Widgets (Release): PI2_A names a setting without brackets, or by a name built from parts"
+expect_err "target ShareExtension (Release): PI2_B names a setting without brackets, or by a name built from parts"
+expect_settings_calls 2
+# A setting Xcode derives from the architecture or the triple through another (#1187, from #1184's security read):
+# refused as any name is that the script does not list, wherever in the value it is, after an operator too.
+reset_repo
+release_setting project 'OTHER_SWIFT_FLAGS = "-D PI2_$(SWIFT_TARGET_TRIPLE)";'
+release_setting Widgets 'PI2_A = "$(PER_ARCH_OBJECT_FILE_DIR)";'
+release_setting Widgets 'PI2_B = "$(CURRENT_VARIANT) ${LD_DEPENDENCY_INFO_FILE}";'
+release_setting ShareExtension 'PI2_C = "$(PI2_X:default=$(LLVM_TARGET_TRIPLE_SUFFIX))";'
+release_setting pi2 'PI2_D = "$(PI2.X) $( TARGET_NAME )";'
+run "settings derived from the architecture or the triple, and names the script does not list" --dry-run
+expect_status 1
+expect_err "the project (Release): OTHER_SWIFT_FLAGS names SWIFT_TARGET_TRIPLE (-D PI2_\$(SWIFT_TARGET_TRIPLE)), which this script does not know to be the same for every architecture"
+expect_err "target Widgets (Release): PI2_A names PER_ARCH_OBJECT_FILE_DIR ("
+expect_err "target Widgets (Release): PI2_B names CURRENT_VARIANT, LD_DEPENDENCY_INFO_FILE ("
+expect_err "target ShareExtension (Release): PI2_C names LLVM_TARGET_TRIPLE_SUFFIX ("
+expect_err "target pi2 (Release): PI2_D names \$(PI2.X) (\$(PI2.X) \$( TARGET_NAME ))"
+expect_err "name only the project's own PI2_ settings and the ones scripts/iphone-release lists (REFERABLE)"
+expect_settings_calls 2
+# What may be named: the project's own PI2_ settings and the names the script lists, with an operator or spaces, in
+# either bracket.
+reset_repo
+release_setting pi2 'PI2_NOTE = "$(inherited) $(TARGET_NAME:c99extidentifier) ${PRODUCT_NAME} $( SRCROOT )/x $(PI2_APP_ATTEST_ENVIRONMENT)";'
+release_setting Widgets 'PI2_PATHS = ("$(inherited)", "$(BUILT_PRODUCTS_DIR)/$(CONFIGURATION)", "$(PI2_NOTE:default=$(PROJECT_DIR))");'
+run "names the script lists, and the project's own" --dry-run
+expect_status 0
+# Names that only begin like the triple's are not it, nor names that only contain the architecture's: refused as names
+# the script does not list, not as the triple or the architecture.
 reset_repo
 release_setting pi2 'PI2_TRIPLE_NOTE = "$(CURRENT_SLICE_NAME) $(CURRENT_TARGET_TRIPLES)";'
-release_setting pi2 '"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphoneos*][config=Release]" = AppIcon;'
-run "names that only begin like the triple's, and a setting for an SDK and a configuration" --dry-run
-expect_status 0
-# A setting whose name only contains the word is not one.
+release_setting Widgets 'PI2_ARCHIVE_NOTE = "$(ARCHS) $(CURRENT_ARCHIVE) $(archive)";'
+run "names that only begin like the triple's or contain the architecture's" --dry-run
+expect_status 1
+expect_err "target pi2 (Release): PI2_TRIPLE_NOTE names CURRENT_SLICE_NAME, CURRENT_TARGET_TRIPLES ("
+expect_err "target Widgets (Release): PI2_ARCHIVE_NOTE names ARCHS, CURRENT_ARCHIVE, archive ("
+expect_no_err "names the target triple"
+expect_no_err "names the architecture"
+# An SDK and a configuration together are conditions it reads.
 reset_repo
-release_setting pi2 'PI2_ARCHIVE_NOTE = "$(ARCHS) $(CURRENT_ARCHIVE) $(archive)";'
-run "settings whose names only begin like the architecture's" --dry-run
+release_setting pi2 '"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphoneos*][config=Release]" = AppIcon;'
+run "a setting for an SDK and a configuration" --dry-run
 expect_status 0
 # A conditional form of a setting it does not check, for an SDK, is Xcode's to resolve, and taken.
 reset_repo
@@ -1018,8 +1065,62 @@ EOF
 for low in 0 0.5; do
 	run "a build number below the minimum: $low" --dry-run --build "$low"
 	expect_status 1
-	expect_err "--build $low is below 1, the lowest build the relay and the engine take from a phone."
+	expect_err "--build $low is below the lowest build pi² can pair with: the relay takes 1 at least (MIN_BUILD_DEVICE in relay/wrangler.jsonc), the engine takes 1 at least (MINIMUM_PHONE_BUILD in engine/src/devices.ts)."
 done
+
+# The lowest build, read from the relay's settings and the engine's (#1187) as the checkout has them: raising either
+# raises what the script takes. The relay's highest over its environments.
+case_name="the lowest build, as this checkout has it"
+[[ $(grep -cE '^[[:space:]]*"MIN_BUILD_DEVICE"[[:space:]]*:' "$checkout/relay/wrangler.jsonc") -ge 2 ]] ||
+	fail "relay/wrangler.jsonc names MIN_BUILD_DEVICE in fewer than its two environments, where the script reads it"
+grep -qE '^export const MINIMUM_PHONE_BUILD = "[^"]*";$' "$checkout/engine/src/devices.ts" ||
+	fail "engine/src/devices.ts no longer has MINIMUM_PHONE_BUILD where the script reads it"
+minimum_in() { # <file> <perl substitution>: changes the stand-in's copy, read whole
+	local before
+	before=$(cksum <"$T/repo/$1")
+	perl -0pi -e "$2" "$T/repo/$1"
+	[[ $(cksum <"$T/repo/$1") != "$before" ]] || { echo "test-iphone-release: minimum_in $1 changed nothing" >&2; exit 1; }
+}
+reset_repo
+# The last environment's alone (production's).
+minimum_in relay/wrangler.jsonc 's/(.*)"MIN_BUILD_DEVICE": "1"/$1"MIN_BUILD_DEVICE": "20261202.1400"/s'
+grep -qF '"MIN_BUILD_DEVICE": "1"' "$T/repo/relay/wrangler.jsonc" || fail "the case raised every environment, not one"
+run "a build below the relay's lowest, in one of its environments" --dry-run --build 20261202.1305
+expect_status 1
+expect_err "--build 20261202.1305 is below the lowest build pi² can pair with: the relay takes 20261202.1400 at least (MIN_BUILD_DEVICE in relay/wrangler.jsonc). Use a higher one."
+expect_settings_calls 0
+for taken in 20261202.1400 20261202.1400.0 20261203; do
+	run "a build at or above the relay's lowest: $taken" --dry-run --build "$taken"
+	expect_status 0
+done
+minimum_in relay/wrangler.jsonc 's/"MIN_BUILD_DEVICE": "1"/"MIN_BUILD_DEVICE": "20261202.1500"/g'
+run "the relay's highest of its environments" --dry-run --build 20261202.1400
+expect_status 1
+expect_err "the relay takes 20261202.1500 at least"
+reset_repo
+minimum_in engine/src/devices.ts 's/^export const MINIMUM_PHONE_BUILD = "1";$/export const MINIMUM_PHONE_BUILD = "2.1";/m'
+run "a build below the engine's lowest" --dry-run --build 2.0.9
+expect_status 1
+expect_err "--build 2.0.9 is below the lowest build pi² can pair with: the engine takes 2.1 at least (MINIMUM_PHONE_BUILD in engine/src/devices.ts)."
+expect_no_err "the relay takes"
+run "a build at the engine's lowest" --dry-run --build 2.1
+expect_status 0
+reset_repo
+rm "$T/repo/relay/wrangler.jsonc"
+run "no relay settings to read the lowest build from" --dry-run --build 42
+expect_status 1
+expect_err "could not read the lowest build the relay takes from a phone (MIN_BUILD_DEVICE in relay/wrangler.jsonc)"
+reset_repo
+minimum_in engine/src/devices.ts 's/^export const MINIMUM_PHONE_BUILD = "1";$/export const MINIMUM_PHONE_BUILD: string = "1";/m'
+run "the engine's lowest build written otherwise" --dry-run --build 42
+expect_status 1
+expect_err "could not read the lowest build the engine takes from a phone (MINIMUM_PHONE_BUILD in engine/src/devices.ts)"
+reset_repo
+minimum_in relay/wrangler.jsonc 's/"MIN_BUILD_DEVICE": "1"/"MIN_BUILD_DEVICE": "01"/g'
+run "the relay's lowest build not a build number" --dry-run --build 42
+expect_status 1
+expect_err "the relay's lowest build, 01 (MIN_BUILD_DEVICE in relay/wrangler.jsonc), is not a build number"
+reset_repo
 
 # --- an export up to App Store Connect, with stand-ins --------------------------------------------------------------
 reset_repo
