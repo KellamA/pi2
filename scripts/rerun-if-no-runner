@@ -80,7 +80,7 @@ if ! gh api "$run_path" | jq -e --argjson attempt "$attempt" '.status == "comple
 	echo 'The attempt changed during review: leaving the run alone.'
 	exit 0
 fi
-if $dry; then
+if [[ $dry == true ]]; then
 	echo "Would rerun $count checks that no hosted runner took (--dry-run)."
 	exit 0
 fi
