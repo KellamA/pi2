@@ -40,6 +40,10 @@ enum OutboxDelivery: Equatable, Sendable {
     /// new Face ID key waiting): it stays waiting, as it was, for another way or a later round, and this round goes on
     /// with the next.
     case notCarried(String)
+    /// As `notCarried`, and nothing else would go now either (the relay not ready within its wait): the round stops here,
+    /// so that no other item is marked for the mailbox and kept waiting a while of its own (#1254). It stays waiting, as
+    /// it was.
+    case notReady(String)
 }
 
 /// The courier over a connected session: each item is the engine's own request, sent through the client as any other

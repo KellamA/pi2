@@ -19,8 +19,9 @@ import RemoteKit
 //   acknowledged; a failure that could pass later (the store closed, the record key not readable) acknowledges nothing,
 //   and the relay hands the items over again.
 // - **Putting** (`MailboxCourier`, through `Outbox.send`): a request item signed by the device key and the session's
-//   presence key, sealed for the Mac's record key (`RequestItem`, `SealedItem.seal`), put with its Outbox item's id,
-//   which is the request's nonce: the engine takes it once, however often it is put.
+//   presence key, padded (`MailboxPadding`), sealed for the Mac's record key (`RequestItem`, `SealedItem.seal`), put
+//   with its Outbox item's id, which is the request's nonce: the engine takes it once, however often it is put. What was
+//   sealed is kept for the launch (`MailboxSealed`), so a put again sends the same bytes and asks no new signature.
 //
 // What the relay sees: `take`, the items it handed over, `took` with their ids, and `put { to: "mac", id, item,
 // presence? }`, the item sealed. Nothing of an item's content, kind or project is outside the seal.
@@ -92,6 +93,8 @@ final class PhoneMailbox {
     private(set) var isClosed = false
     /// Called when what waits in the Outbox may have changed: what the connection puts in the mailbox follows it.
     var outboxChanged: (@MainActor () -> Void)?
+    /// What `MailboxCourier` sealed for the items still pending, for a put again (#1254).
+    let sealed = MailboxSealed()
 
     private let recordKey: @MainActor () throws -> P256.KeyAgreement.PrivateKey?
     let now: @MainActor () -> Date
@@ -112,6 +115,7 @@ final class PhoneMailbox {
     func close() {
         isClosed = true
         outboxChanged = nil
+        sealed.keepOnly([])
     }
 
     /// The reader `RelayPath` hands takes to, for the pairing `mac` names.
@@ -152,6 +156,7 @@ final class PhoneMailbox {
             Task { @MainActor in
                 guard let self, !self.isClosed else { return }
                 self.follow()
+                self.sealed.keepOnly(Set(self.outbox.items.filter(\.isPending).map(\.id)))
                 self.outboxChanged?()
             }
         }
@@ -272,6 +277,54 @@ struct MacReceipt: Equatable, Sendable {
 
 // MARK: - Putting
 
+/// The sizes of what the phone puts in the Mac's mailbox, sealed (#1254; docs/iphone.md 5.3): 1, 2, 4, 8 or 16 KB, the
+/// smallest that holds the item, as a sealed push is padded to one of three sizes (section 7). The relay then learns
+/// which of five sizes an item is, not its length to the byte: a stop, an answer and a short message are all 1 KB.
+enum MailboxPadding {
+    static let sizes = [1_024, 2_048, 4_096, 8_192, SealedItem.maxLength]
+
+    /// `plaintext`, a request item as `RequestItem.plaintext` writes it (one JSON object, no white space), with spaces
+    /// before its closing brace, so that once sealed (`RelayLimits.minItem` more: HPKE's encapsulated key and tag) it is
+    /// one of `sizes`. The spaces are JSON's own white space, inside the seal: every reader of the item passes over them
+    /// (RemoteKit's `JSON.parse`, in `SealedItem.openRequest`, which pi² Remote opens it with and writes again compact
+    /// for the engine), and they are covered by the seal's tag, so no one without the keys can change them. As it was when
+    /// it is not an object, or too long for the largest size.
+    static func padded(_ plaintext: Data) -> Data {
+        let sealed = plaintext.count + RelayLimits.minItem
+        guard plaintext.last == UInt8(ascii: "}"), let size = sizes.first(where: { $0 >= sealed }) else { return plaintext }
+        var out = Data(plaintext.dropLast())
+        out.append(Data(repeating: UInt8(ascii: " "), count: size - sealed))
+        out.append(UInt8(ascii: "}"))
+        return out
+    }
+}
+
+/// What `MailboxCourier` sealed for each Outbox item still pending, kept for the launch (#1254): a put again (after the
+/// relay did not answer, refused, or was not ready) sends the same bytes, made at the same `at`, and asks no new presence
+/// signature. In Face ID's fallback mode (4.3, `PresenceSession.Mode.checkPerConnection`) each presence signature asks
+/// Face ID, and a retry the person did nothing for must not ask again. Kept only while the presence key is the one that
+/// signed it; forgotten once the item is no longer pending, and when the mailbox closes. The item's own lifetime, from
+/// before `at`, ends before the Mac would refuse it as old.
+@MainActor
+final class MailboxSealed {
+    private var kept: [String: (item: Data, presenceKey: Data)] = [:]
+
+    /// The item sealed before for the Outbox item `id`, when `presenceKey` signed it.
+    func item(for id: String, presenceKey: Data) -> Data? {
+        guard let found = kept[id], found.presenceKey == presenceKey else { return nil }
+        return found.item
+    }
+
+    func keep(_ item: Data, for id: String, presenceKey: Data) {
+        kept[id] = (item, presenceKey)
+    }
+
+    /// Forgets what was sealed for any other item than `ids`.
+    func keepOnly(_ ids: Set<String>) {
+        kept = kept.filter { ids.contains($0.key) }
+    }
+}
+
 /// What became of a `put` at the relay.
 enum MailboxPut: Equatable, Sendable {
     /// In the Mac's mailbox (stored now, or before under the same id).
@@ -286,7 +339,8 @@ enum MailboxPut: Equatable, Sendable {
 /// engine's request, signed by the device key and the session's presence key and sealed for the Mac's record key with
 /// the phone's, put under the Outbox item's id, which is its nonce. It carries an item handed to the mailbox before, and
 /// a new one only while the Mac is out of reach (`macAway`); nothing while it is closed (`isOpen`) or while a new Face
-/// ID key waits to be accepted on the Mac, which signs nothing the Mac takes (#891).
+/// ID key waits to be accepted on the Mac, which signs nothing the Mac takes (#891). An item is padded before it is
+/// sealed (`MailboxPadding`), and what was sealed is put again as it was (`sealed`, #1254).
 @MainActor
 struct MailboxCourier: OutboxCourier {
     let mac: PairedMac
@@ -298,6 +352,8 @@ struct MailboxCourier: OutboxCourier {
     let macAway: @MainActor () -> Bool
     let put: @MainActor (_ item: Data, _ id: ItemID, _ presence: Bool) async -> MailboxPut
     var now: @MainActor () -> Date = { Date() }
+    /// What was sealed for an item before, put again as it was (the mailbox's, `PhoneMailbox.sealed`); nil keeps none.
+    var sealed: MailboxSealed? = nil
 
     static let relayDidNotTake = "pi²'s relay did not take it, so it waits on this iPhone and goes when pi² can reach the relay or your Mac."
     static let tooLong = "Too long to wait in the relay's mailbox: it goes once your Mac can be reached."
@@ -314,7 +370,39 @@ struct MailboxCourier: OutboxCourier {
         guard isOpen() else { return .notCarried(Self.relayDidNotTake) }
         guard let id = ItemID(item.id), let params = try? JSON.parse(Data(item.params.utf8)),
               let writerKey = try? recordKey() else { return .notCarried(Self.cannotSign) }
+        guard let presenceDER = try? keys.presence.presencePublicKeyDER() else { return .notCarried(Self.cannotSign) }
         let sealed: Data
+        if let before = self.sealed?.item(for: item.id, presenceKey: presenceDER) {
+            // Sealed before, by the same presence key: the same bytes again, with no new signature (#1254).
+            sealed = before
+        } else {
+            switch await seal(item, id: id, params: params, writerKey: writerKey, presenceDER: presenceDER) {
+            case .success(let made):
+                sealed = made
+                self.sealed?.keep(made, for: item.id, presenceKey: presenceDER)
+            case .failure(let why):
+                return .notCarried(why.words)
+            }
+        }
+        // Checked again after the signature, which may have waited: a pairing that began ending meanwhile puts nothing.
+        guard isOpen() else { return .notCarried(Self.relayDidNotTake) }
+        switch await put(sealed, id, item.widens) {
+        case .stored: return .inMailbox
+        case .notSent: return .notCarried(Self.relayDidNotTake)
+        case .unknown: return .unreachable(Self.relayDidNotTake)
+        }
+    }
+
+    /// Why an item was not sealed, in the words the Outbox keeps.
+    private struct NotSealed: Error {
+        let words: String
+    }
+
+    /// The request item for `item`, signed by the device key and the session's presence key, padded and sealed for the
+    /// Mac.
+    private func seal(
+        _ item: OutboxItem, id: ItemID, params: JSONValue, writerKey: P256.KeyAgreement.PrivateKey, presenceDER: Data
+    ) async -> Result<Data, NotSealed> {
         do {
             // The presence signature is the session's, made asynchronously (4.3): the item is made first with throwaway
             // keys for the exact text, then with the device key's signature and the session's, at the same `at`, so that
@@ -326,27 +414,22 @@ struct MailboxCourier: OutboxCourier {
                 deviceKey: throwaway, presenceKey: throwaway)
             // HPKE's encapsulated key and tag around it: what the mailbox takes, at most (5.3). The signatures are of
             // one length, so the draft's size is the item's.
-            guard draft.plaintext.count + RelayLimits.minItem <= SealedItem.maxLength else { return .notCarried(Self.tooLong) }
+            guard draft.plaintext.count + RelayLimits.minItem <= SealedItem.maxLength else { return .failure(NotSealed(words: Self.tooLong)) }
             let text = Data(draft.statement.text.utf8)
             let signature = try await keys.presence.signPresence(text)
-            guard let der = try keys.presence.presencePublicKeyDER(),
-                  let presenceKey = PublicKeys.signingKey(fromBase64URL: Base64URL.encode(der)) else { return .notCarried(Self.cannotSign) }
+            guard let presenceKey = PublicKeys.signingKey(fromBase64URL: Base64URL.encode(presenceDER)) else {
+                return .failure(NotSealed(words: Self.cannotSign))
+            }
             let signed = try RequestItem.make(
                 method: item.method, params: params, pairing: mac.pairing, device: mac.device, id: id, at: at,
                 deviceKey: DeviceStatementSigner(keys.device),
                 presenceKey: Presigned(text: text, signature: signature, publicKey: presenceKey))
-            sealed = try SealedItem.seal(
-                signed.plaintext, to: ItemAddress(pairing: mac.pairing, reader: .mac, id: id),
-                readerKey: mac.recordKey, writerKey: writerKey)
+            // Padded inside the seal, so that the relay learns one of five sizes, not the length (#1254).
+            return .success(try SealedItem.seal(
+                MailboxPadding.padded(signed.plaintext), to: ItemAddress(pairing: mac.pairing, reader: .mac, id: id),
+                readerKey: mac.recordKey, writerKey: writerKey))
         } catch {
-            return .notCarried(Self.cannotSign)
-        }
-        // Checked again after the signature, which may have waited: a pairing that began ending meanwhile puts nothing.
-        guard isOpen() else { return .notCarried(Self.relayDidNotTake) }
-        switch await put(sealed, id, item.widens) {
-        case .stored: return .inMailbox
-        case .notSent: return .notCarried(Self.relayDidNotTake)
-        case .unknown: return .unreachable(Self.relayDidNotTake)
+            return .failure(NotSealed(words: Self.cannotSign))
         }
     }
 }

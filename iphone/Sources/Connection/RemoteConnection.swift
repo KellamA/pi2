@@ -548,7 +548,7 @@ final class RemoteConnection {
             isOpen: { [weak self] in self?.mailboxOpen ?? false },
             macAway: { [weak self] in self?.macAway ?? false },
             put: { [weak self] item, id, presence in await self?.putForOutbox(item, id: id, presence: presence) ?? .notSent },
-            now: mailbox.now)
+            now: mailbox.now, sealed: mailbox.sealed)
     }
 
     /// One Outbox item, sealed, into the Mac's mailbox on the session's relay path.

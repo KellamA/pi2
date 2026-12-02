@@ -119,9 +119,11 @@ enum PushActions {
             // no copy of that list, so every such answer goes with the presence mark and an hour's life, never a
             // day's: shorter than it might be for three switches, never longer than the engine allows (#1077).
             if reply == .switchApproval(.once) { try? outbox.widen(item.id) }
-            let report = await outbox.send(through: mailbox)
+            await outbox.send(through: mailbox)
             let line = "Your answer to \(agent ?? "your Mac") is not sent yet. pi² will send it when it can reach your Mac."
-            if report.inMailbox.contains(item.id) {
+            // Where the answer stands now, not what this round did with it: the connection's own round may have put it
+            // in the mailbox first, or the channel taken it, and this round then had nothing to hand over (#1254).
+            if Self.wentFromThePhone(item.id, in: outbox) {
                 await takeAway([need.id])
             } else if let tell {
                 // Not even the mailbox: said once (section 7, step 5), and the Outbox entry stays, to go when a
@@ -135,6 +137,14 @@ enum PushActions {
             break
         }
         return nil
+    }
+
+    /// Whether the Outbox's item `id` left the phone for the Mac: waiting in the mailbox, or no longer in the Outbox
+    /// (taken: by the channel, or by the Mac's receipt). One the Outbox still sends, or that was not sent, did not.
+    static func wentFromThePhone(_ id: String, in outbox: Outbox) -> Bool {
+        guard let item = outbox.items.first(where: { $0.id == id }) else { return true }
+        if case .inMailbox = item.state { return true }
+        return false
     }
 
     /// Polls `condition` every fiftieth of a second until it holds or `limit` is past.

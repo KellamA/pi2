@@ -347,13 +347,14 @@ struct MailboxTests {
         #expect(put.map(\.text) == [stop.id])
 
         // Nothing left the phone (the relay not ready, no keys, a new Face ID key waiting): no mark, and the channel takes it.
-        for courier in [
-            PushMailbox(ends: { ends }, put: { _, _, _ in throw PushMailbox.NotSent() }),
-            PushMailbox(ends: { nil }, put: { _, _, _ in Issue.record("put with no keys") }),
+        // The relay not ready stops the round (#1254); the rest go on to the next.
+        for (courier, stops) in [
+            (PushMailbox(ends: { ends }, put: { _, _, _ in throw PushMailbox.NotSent() }), true),
+            (PushMailbox(ends: { nil }, put: { _, _, _ in Issue.record("put with no keys") }), false),
         ] {
             let message = try phone.outbox.add("submit", ["id": 2, "text": "not yet"])
             let report = await phone.outbox.send(through: courier)
-            #expect(report.stopped == nil && report.inMailbox.isEmpty)
+            #expect(report.stopped == (stops ? PushMailbox.unreachable : nil) && report.inMailbox.isEmpty)
             let item = try #require(phone.outbox.items.first { $0.id == message.id })
             #expect(item.mailbox == nil && item.state == .waiting && item.tries == 0)
             #expect(engine.carries(item))
@@ -376,6 +377,216 @@ struct MailboxTests {
         _ = await outbox.send(through: courier)
         #expect(outbox.items.map(\.id) == [a.id])
         #expect(outbox.items.first?.state == .notSent(Self.noLongerWaiting), "the Mac's word is not undone by the round")
+    }
+
+    // MARK: - What the phone puts, and when (#1254)
+
+    /// `MailboxCourier` for `phone`'s pairing and software keys, as the connection makes it, with the Mac away.
+    static func courier(
+        _ phone: Phone, sealed: MailboxSealed? = nil, put: @escaping @MainActor (Data, ItemID, Bool) async -> MailboxPut
+    ) -> MailboxCourier {
+        let software = phone.software
+        let clock = phone.clock
+        return MailboxCourier(
+            mac: phone.mac, keys: software.paired, recordKey: { software.record }, isOpen: { true }, macAway: { true }, put: put,
+            now: { clock.date }, sealed: sealed)
+    }
+
+    /// The request item `put` holds, opened as pi² Remote opens it.
+    static func opened(_ phone: Phone, _ item: Data, id: ItemID) throws -> RequestItem {
+        let software = phone.software
+        return try SealedItem.openRequest(
+            item, at: ItemAddress(pairing: phone.pairing, reader: .mac, id: id), readerKey: phone.paired.mac.recordKey, writer: phone.device,
+            writerRecordKey: software.record.publicKey, deviceKey: software.device.publicKey, presenceKey: software.softwarePresence.key.publicKey)
+    }
+
+    /// What goes into the Mac's mailbox is padded inside the seal to 1, 2, 4, 8 or 16 KB (item 23 of #1254), by both
+    /// couriers that put there: a stop, an answer and a short message are the same size to the relay, and every one
+    /// still opens and verifies as the engine's request.
+    @Test func whatThePhonePutsIsPaddedToOneOfFiveSizes() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        var puts: [(item: Data, id: ItemID)] = []
+        let courier = Self.courier(phone) { item, id, _ in
+            puts.append((item, id))
+            return .stored
+        }
+        let written = [
+            try phone.outbox.add("abort", ["id": 1]),
+            try phone.outbox.add("inbox.decide", ["id": "a-1", "decision": "once"]),
+            try phone.outbox.add("submit", ["id": 1, "text": "Yes"]),
+            try phone.outbox.add("submit", ["id": 1, "text": String(repeating: "a", count: 1_500)]),
+            try phone.outbox.add("submit", ["id": 1, "text": String(repeating: "a", count: 4_000)]),
+        ]
+        #expect(await phone.outbox.send(through: courier).inMailbox == written.map(\.id))
+        #expect(puts.map(\.item.count) == [1_024, 1_024, 1_024, 4_096, 16_384])
+        for (put, item) in zip(puts, written) {
+            let request = try Self.opened(phone, put.item, id: put.id)
+            #expect(request.method == item.method)
+            #expect(JSON.text(request.params) == JSON.text(try JSON.parse(Data(item.params.utf8))))
+        }
+
+        // A notification action's courier pads the same way.
+        let software = phone.software
+        let ends = PushMailbox.Ends(
+            pairing: phone.pairing, device: phone.device, macRecordKey: phone.paired.mac.recordKey.publicKey, recordKey: software.record,
+            deviceKey: software.device, presence: software.softwarePresence)
+        var pushed: [(item: Data, id: ItemID)] = []
+        let answer = try phone.outbox.add("inbox.decide", ["id": "a-2", "decision": "deny"])
+        #expect(await phone.outbox.send(through: PushMailbox(ends: { ends }, put: { item, id, _ in pushed.append((item, id)) })).inMailbox == [answer.id])
+        let handed = try #require(pushed.first)
+        #expect(handed.item.count == 1_024)
+        #expect(try Self.opened(phone, handed.item, id: handed.id).method == "inbox.decide")
+
+        // At the edges: what fills a size exactly stays as it is; a byte more goes to the next.
+        let fits = Data("{\"a\":\"\(String(repeating: "x", count: 1_024 - RelayLimits.minItem - 8))\"}".utf8)
+        #expect(fits.count + RelayLimits.minItem == 1_024 && MailboxPadding.padded(fits) == fits)
+        let over = Data("{\"a\":\"\(String(repeating: "x", count: 1_024 - RelayLimits.minItem - 7))\"}".utf8)
+        #expect(MailboxPadding.padded(over).count + RelayLimits.minItem == 2_048)
+        #expect(try JSON.parse(MailboxPadding.padded(over)) == JSON.parse(over))
+    }
+
+    /// A put again, after the relay did not answer or was not ready, sends the bytes sealed the first time and asks no
+    /// new presence signature (item 25 of #1254): in Face ID's fallback mode each signature is a Face ID prompt, and a
+    /// retry the person did nothing for must not raise one. Through the connection, whose relay refuses every put and
+    /// whose rounds try again every half second.
+    @Test func aPutAgainSendsWhatWasSealedAndAsksNoNewSignature() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        phone.paired.mac.stop()
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, refusePuts: "mailbox-full"))
+        let (connection, mailbox) = try Self.connection(phone, relay: relay)
+        let stop = try phone.outbox.add("abort", ["id": 1])
+        connection.start()
+        defer { connection.stop() }
+        let putTexts = { relay.sent.withLock { $0.map(\.text).filter { $0.hasPrefix(#"{"put""#) } } }
+        #expect(await Wait.until(90) { putTexts().count >= 3 }, "\(connection.connection)")
+        let presence = phone.software.softwarePresence
+        let requests = presence.signed.withLock { $0 }.filter { String(decoding: $0, as: UTF8.self).contains(#""kind":"request""#) }
+        #expect(requests.count == 1, "one presence signature for \(putTexts().count) puts")
+        #expect(Set(putTexts()).count == 1, "the same put each time")
+        #expect(phone.outbox.items.first?.mailbox == true && phone.outbox.items.first?.isPending == true)
+
+        // Kept only while the presence key is the one that signed it, and only while the item is pending.
+        let der = try #require(try presence.presencePublicKeyDER())
+        #expect(mailbox.sealed.item(for: stop.id, presenceKey: der) != nil)
+        #expect(mailbox.sealed.item(for: stop.id, presenceKey: Data(der.reversed())) == nil)
+        _ = phone.outbox.receipt(for: stop.id, taken: true)
+        #expect(await Wait.until { mailbox.sealed.item(for: stop.id, presenceKey: der) == nil })
+    }
+
+    /// A round for the mailbox waits for the round ahead of it a while at most, then stops having handed nothing over
+    /// (item 26 of #1254): a channel's round that hangs no longer holds the mailbox's rounds and a notification action's.
+    /// The channel's round itself waits as long as it takes.
+    @Test func aRoundForTheMailboxWaitsForTheRoundAheadAWhileAtMost() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let outbox = Outbox(store: phone.store, now: { phone.clock.date }, roundWait: .milliseconds(300))
+        let a = try outbox.add("abort", ["id": 1])
+        let b = try outbox.add("abort", ["id": 2])
+        let hanging = HeldCourier(mailbox: false)
+        let channelRound = Task { await outbox.send(through: hanging) }
+        #expect(await Wait.until { hanging.handed == [a.id] })
+
+        // The mailbox's round gives up after its wait, having handed nothing over, and says why.
+        let mailbox = Courier(.inMailbox, mailbox: true)
+        let ended = Ended()
+        let mailboxRound = Task {
+            let report = await outbox.send(through: mailbox)
+            ended.yes = true
+            return report
+        }
+        let waited = await Wait.until(3) { ended.yes }
+        hanging.held = false
+        #expect(waited, "the mailbox's round still waits for the channel's")
+        let report = await mailboxRound.value
+        #expect(report.stopped == Outbox.busy && report.inMailbox.isEmpty && mailbox.handed.isEmpty)
+        _ = await channelRound.value
+        #expect(hanging.handed == [a.id, b.id] && outbox.items.isEmpty, "the channel's round went on once let go")
+
+        // A channel's round waits for one that holds the Outbox past that wait, and goes after it.
+        let c = try outbox.add("abort", ["id": 3])
+        let slow = HeldCourier(mailbox: true)
+        let held = Task { await outbox.send(through: slow) }
+        #expect(await Wait.until { !slow.handed.isEmpty })
+        let channel = ChannelCourier()
+        let after = Task { await outbox.send(through: channel) }
+        try await Task.sleep(for: .milliseconds(800))
+        #expect(channel.handed.isEmpty)
+        slow.outcome = .notCarried(MailboxCourier.tooLong)
+        slow.held = false
+        _ = await held.value
+        #expect(await after.value.taken == [c.id])
+        #expect(outbox.items.isEmpty)
+    }
+
+    @MainActor
+    final class Ended {
+        var yes = false
+    }
+
+    /// A courier that holds each item until the test lets it go.
+    @MainActor
+    final class HeldCourier: OutboxCourier {
+        let putsInMailbox: Bool
+        var held = true
+        var outcome = OutboxDelivery.taken
+        private(set) var handed: [String] = []
+
+        init(mailbox: Bool) { putsInMailbox = mailbox }
+
+        func carries(_ item: OutboxItem) -> Bool { true }
+
+        func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+            handed.append(item.id)
+            while held { try? await Task.sleep(for: .milliseconds(20)) }
+            return outcome
+        }
+    }
+
+    /// A notification action's round stops at the first put the relay was not ready for (item 29 of #1254): no other item
+    /// is marked for the mailbox and kept waiting a while of its own, which iOS may cut short, leaving it marked though
+    /// nothing of it left the phone.
+    @Test func aNotificationActionsRoundStopsAtTheFirstPutTheRelayWasNotReadyFor() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let software = phone.software
+        let ends = PushMailbox.Ends(
+            pairing: phone.pairing, device: phone.device, macRecordKey: phone.paired.mac.recordKey.publicKey, recordKey: software.record,
+            deviceKey: software.device, presence: software.softwarePresence)
+        let items = try (1...3).map { try phone.outbox.add("abort", ["id": $0]) }
+        var tried: [ItemID] = []
+        let notReady = PushMailbox(ends: { ends }, put: { _, id, _ in
+            tried.append(id)
+            throw PushMailbox.NotSent()
+        })
+        let report = await phone.outbox.send(through: notReady)
+        #expect(report.stopped == PushMailbox.unreachable && report.inMailbox.isEmpty)
+        #expect(tried.map(\.text) == [items[0].id], "one wait for the relay, not one for each item")
+        #expect(phone.outbox.items.allSatisfy { $0.mailbox == nil && $0.state == .waiting && $0.tries == 0 })
+    }
+
+    /// An item handed to the mailbox that waited past its lifetime with no word from the Mac (its put unanswered, or
+    /// refused by a relay that may lie) may have been stored and taken: it says so, not that it was not sent (item 30 of
+    /// #1254). One never handed to the mailbox says it was not sent.
+    @Test func aMailboxItemThatExpiresWaitingSaysTheMacDidNotSay() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let marked = try phone.outbox.add("abort", ["id": 1])
+        #expect(await phone.outbox.send(through: Courier(.unreachable(MailboxCourier.relayDidNotTake), mailbox: true)).stopped != nil)
+        let never = try phone.outbox.add("abort", ["id": 2])
+        #expect(phone.outbox.items.map(\.mailbox) == [true, nil])
+        phone.clock.advance(86_400 + 1)
+        phone.outbox.expire()
+        #expect(phone.outbox.items.first { $0.id == marked.id }?.state == .notSent(OutboxItem.unsaid))
+        #expect(phone.outbox.items.first { $0.id == never.id }?.state == .notSent(never.tooLate))
+
+        // The same when a round finds it expired.
+        let later = try phone.outbox.add("abort", ["id": 3])
+        #expect(await phone.outbox.send(through: Courier(.unreachable(MailboxCourier.relayDidNotTake), mailbox: true)).stopped != nil)
+        phone.clock.advance(86_400 + 1)
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).notSent == [later.id])
+        #expect(phone.outbox.items.first { $0.id == later.id }?.state == .notSent(OutboxItem.unsaid))
     }
 
     // MARK: - Through a relay

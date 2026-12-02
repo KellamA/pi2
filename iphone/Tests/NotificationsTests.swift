@@ -510,6 +510,40 @@ struct NotificationsTests {
         #expect(said.first?.contains("not sent yet") == true)
     }
 
+    /// The connection's own round may put the answer in the mailbox before the action's round has its turn (item 27 of
+    /// #1254): the action's round then hands nothing over, but the answer is in the mailbox, so the notification goes
+    /// and nothing is said. What counts is where the answer stands, not what this round did.
+    @Test func anAnswerAnotherRoundPutFirstTakesTheNotificationAway() async throws {
+        let (engine, outbox, _) = try awaySession(
+            needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])])
+        // The connection's round is under way, on something written before, and goes on to what is written meanwhile.
+        let earlier = try outbox.add("abort", ["id": 5])
+        let connections = MailboxTests.HeldCourier(mailbox: true)
+        connections.outcome = .inMailbox
+        let round = Task { await outbox.send(through: connections) }
+        #expect(await Wait.until { connections.handed == [earlier.id] })
+
+        let put = Mutex<[ItemID]>([])
+        let taken = Mutex<Set<String>>([])
+        let said = Mutex<[String]>([])
+        let ends = mailboxEnds(presence: SoftwarePresenceKey())
+        let courier = PushMailbox(ends: { ends.ends }, put: { _, id, _ in put.withLock { $0.append(id) } })
+        async let answering: PushActions.NotSent? = PushActions.run(
+            response(.allowOnce), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
+            takeAway: { needs in taken.withLock { $0 = needs } }, tell: { words in said.withLock { $0.append(words) } },
+            faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(await Wait.until { outbox.items.count == 2 })
+        connections.held = false
+        _ = await round.value
+        _ = await answering
+        let answer = try #require(outbox.items.last)
+        #expect(connections.handed == [earlier.id, answer.id], "the connection's round put the answer")
+        #expect(put.withLock { $0.isEmpty }, "and the action's round had nothing to put")
+        #expect(isInMailbox(answer))
+        #expect(taken.withLock { $0 } == ["n1"], "the notification went")
+        #expect(said.withLock { $0.isEmpty }, "nothing said of an answer in the mailbox: \(said.withLock { $0 })")
+    }
+
     /// A tap and **Open** answer nothing, even with a card waiting and a session open.
     @Test func aTapAndOpenAnswerNothing() async throws {
         let transport = CardTransport(needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])])
