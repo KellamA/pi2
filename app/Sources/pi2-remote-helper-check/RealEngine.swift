@@ -580,14 +580,21 @@ enum RealEngine {
 
 	/// A new Face ID key the person accepts while pi² Remote is away (#891's security read): the engine's `presenceKey`
 	/// event is lost, and pi² Remote takes the key from the engine's `start` when it is started again. First Reach from an
-	/// iPhone turned off, the key accepted, Reach turned on again; then pi² Remote killed and the next key accepted before
-	/// the engine starts it again (a second, by its restart's wait). Each time an attach under the new key gets a session,
-	/// one under the old key none.
+	/// iPhone turned off, the key accepted, Reach turned on again; then pi² Remote killed and the next key accepted right
+	/// after, before the engine starts it again. Each time an attach under the new key gets a session, one under the old key
+	/// none. Every wait is for what stays true once it happened (#1185): a new pi² Remote process listening, never the
+	/// second or so pi² Remote is away.
 	static func acceptedWhileAway(app: App, engine: Child, home: URL, port: UInt16) {
 		Check.section("a new Face ID key accepted while pi² Remote is away is on its list once it starts again (#891)")
 		guard let (payload, device, keys) = pairPhone(app: app, port: port) else { return Check.expect(false, "a phone paired for the keys accepted while pi² Remote is away") }
+		// Stops at the first sight. A `for … where !condition()` goes on asking all 600 times, with no wait once it
+		// holds, and the last answer alone counted: on a slow runner that last answer came after pi² Remote was back,
+		// and "the engine sees pi² Remote gone" failed though the engine had said so (#1185).
 		func until(_ what: String, _ condition: () -> Bool) -> Bool {
-			for _ in 0 ..< 600 where !condition() { usleep(100_000) }
+			for _ in 0 ..< 600 {
+				if condition() { return true }
+				usleep(100_000)
+			}
 			let held = condition()
 			if !held { Check.expect(false, what) }
 			return held
@@ -614,16 +621,45 @@ enum RealEngine {
 		noSessionUnder(keys.presence, port: again, "an attach under the old key gets no session")
 		sessionUnder(first, port: again, "after Reach on, an attach under the key accepted while it was off gets a session")
 
-		// pi² Remote killed, the next key accepted before the engine starts it again.
+		// pi² Remote killed, the next key accepted right after, before the engine starts it again. The engine waits a
+		// second before that start, and twice as long after each run that did not last (`restartWait` in remote.ts): two
+		// kills first make the wait four seconds or more, so that the key is surely accepted while no pi² Remote runs.
+		// What shows it afterwards: remote.log, where pi² Remote says each `presenceKey` event it takes, has no line for
+		// this one, so the key came from the engine's `start` alone.
+		func killRemote() -> (pid: pid_t, listened: Int)? {
+			guard let remote = children(of: engine.pid).first(where: { $0.command.contains("pi² Remote") }) else {
+				Check.expect(false, "pi² Remote runs")
+				return nil
+			}
+			let listened = listening(home).count
+			kill(remote.pid, SIGKILL)
+			return (remote.pid, listened)
+		}
+		/// The engine's new pi² Remote after `killed`: another process under the engine, said hello and listening anew.
+		func startedAgain(_ killed: (pid: pid_t, listened: Int), _ what: String) -> UInt16? {
+			let started = until(what) {
+				helperRunning(app) == true && listening(home).count > killed.listened
+					&& children(of: engine.pid).contains { $0.command.contains("pi² Remote") && $0.pid != killed.pid }
+			}
+			return started ? listening(home).port : nil
+		}
+		var latest = again
+		for time in ["once", "twice"] {
+			guard let killed = killRemote(), let port = startedAgain(killed, "the engine starts pi² Remote again after it is killed \(time)") else { return }
+			latest = port
+		}
 		let second = P256.Signing.PrivateKey()
-		if case let .refused(refusal)? = offer(second, port: again, payload: payload, device: device, keys: keys) { Check.expect(refusal.reason == .presence, "the next new key waits on the Mac") }
-		guard let remote = children(of: engine.pid).first(where: { $0.command.contains("pi² Remote") }) else { return Check.expect(false, "pi² Remote runs") }
-		let restarted = listening(home).count
-		kill(remote.pid, SIGKILL)
-		guard until("the engine sees pi² Remote gone", { helperRunning(app) == false }) else { return }
-		guard case .success = app.call("devices.acceptPresenceKey", .object([("device", .string(device.text))])) else { return Check.expect(false, "the key is accepted on the Mac while pi² Remote is gone") }
-		guard until("the engine starts pi² Remote again", { helperRunning(app) == true && listening(home).count > restarted }), let third = listening(home).port else { return }
-		Check.expect(Flows.keptPresenceKey(home, device) == .some(second.publicKey.derRepresentation), "the key accepted while pi² Remote was gone is on its list, from the engine's start")
+		if case let .refused(refusal)? = offer(second, port: latest, payload: payload, device: device, keys: keys) { Check.expect(refusal.reason == .presence, "the next new key waits on the Mac") }
+		let told = "device \(device.text)'s new Face ID key, accepted on the Mac"
+		func toldInLog() -> Int { ((try? String(contentsOf: home.appendingPathComponent("remote.log"), encoding: .utf8)) ?? "").components(separatedBy: told).count - 1 }
+		let toldBefore = toldInLog()
+		guard let killed = killRemote() else { return }
+		guard case .success = app.call("devices.acceptPresenceKey", .object([("device", .string(device.text))])) else { return Check.expect(false, "the key is accepted on the Mac right after pi² Remote is killed") }
+		guard let third = startedAgain(killed, "the engine starts pi² Remote again after it is killed a third time") else { return }
+		Check.expect(Flows.keptPresenceKey(home, device) == .some(second.publicKey.derRepresentation), "the key accepted right after pi² Remote was killed is on the new pi² Remote's list")
+		Check.expect(
+			toldInLog() == toldBefore, "and it came from the engine's start alone: it was accepted while no pi² Remote ran, its presenceKey event lost",
+			"remote.log says pi² Remote took that event: the key was accepted after the engine started pi² Remote again, despite the restart's wait")
 		noSessionUnder(first, port: third, "an attach under the key before it gets no session")
 		noSessionUnder(keys.presence, port: third, "nor one under the first key")
 		sessionUnder(second, port: third, "after the restart, an attach under the key accepted while pi² Remote was gone gets a session")
@@ -643,12 +679,19 @@ enum RealEngine {
 		Check.section("an offer's refusals through the real engine, each told the phone by its reason (#891)")
 		let started = listening(home).count
 		guard case .success = app.call("devices.set", .object([("on", .bool(false))])) else { Check.expect(false, "Reach turned off before the offer's refusals"); return port }
-		for _ in 0 ..< 600 where helperRunning(app) != false { usleep(100_000) }
+		// Each wait stops at the first sight, as `until` in `acceptedWhileAway` does: a `where` would go on asking (#1185).
+		for _ in 0 ..< 600 {
+			if helperRunning(app) == false { break }
+			usleep(100_000)
+		}
 		guard case .success = app.call("devices.set", .object([("on", .bool(true)), ("preview", .bool(true)), ("relay", .bool(false)), ("relayAddress", .string("ws://127.0.0.1:9/v1"))])) else {
 			Check.expect(false, "Reach turned on again before the offer's refusals")
 			return port
 		}
-		for _ in 0 ..< 600 where !(helperRunning(app) == true && listening(home).count > started) { usleep(100_000) }
+		for _ in 0 ..< 600 {
+			if helperRunning(app) == true && listening(home).count > started { break }
+			usleep(100_000)
+		}
 		guard listening(home).count > started, let port = listening(home).port else { Check.expect(false, "pi² Remote starts again for the offer's refusals"); return port }
 		guard let (payload, device, keys) = pairPhone(app: app, port: port) else { Check.expect(false, "a phone paired for the offer's refusals"); return port }
 		func told(_ line: ControlLine?, _ reason: Refusal.Reason, _ what: String) {
