@@ -85,9 +85,10 @@ final class PhoneSurfaces {
     /// dismissed, or once what pi² keeps of the Mac is wiped.
     private(set) var sharesNotSent: [ShareDraft] = []
 
-    /// Why the last notification button pressed sent nothing, when the person would otherwise think it answered: the
-    /// notification could not be checked, with no record of it from the service extension (#1084), or Face ID did not
-    /// open pi² within `PushActions.faceIDLimit` (#1077). Needs you says so, and sets it back once it is left.
+    /// Why the last notification button pressed sent nothing, or what it sent was not taken, when the person would
+    /// otherwise think it answered: the notification could not be checked, with no record of it from the service extension
+    /// (#1084), or any other end `PushActions.NotSent` names (Face ID or the card too late, pi² locked again, a button the
+    /// card does not take, the engine's refusal; #1077, #1254). Needs you says so, and sets it back once it is left.
     var notificationNotSent: PushActions.NotSent?
 
     /// The last connection seen, so that what happens on a change (the demo starting) happens once.
@@ -345,7 +346,8 @@ final class PhoneSurfaces {
             notificationNotSent = nil
         }
         Task {
-            // Face ID that did not open pi² in time: the choice was not sent, and Needs you says so (#1077).
+            // A button that ended with nothing sent or nothing taken (Face ID too late, #1077; the rest, #1254): Needs you
+            // says why.
             if let notSent = await answer(response) { notificationNotSent = notSent }
         }
     }

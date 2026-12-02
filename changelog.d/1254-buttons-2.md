@@ -1,0 +1,2 @@
+### Fixed
+- A notification's button on iPhone that ended with nothing sent now always says why on Needs you, where before it said nothing in several cases: pi² locked again before the answer went, a reply sent with nothing typed, Allow once on a call or Allow on a request partly hidden from the phone (which only your Mac can allow), a button that no longer fits its card, and an answer your Mac refused, shown in your Mac's own words when they can be shown safely.
