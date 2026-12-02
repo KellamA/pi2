@@ -193,11 +193,11 @@ struct StoreOutboxTests {
     @Test func versionsTheBuildCannotReadAreWiped() throws {
         let folder = folder()
         defer { try? folder.remove() }
-        #expect(StoreMigrations.plan(nil, folder: folder) == .fresh)
+        #expect(StoreMigrations.plan(nil, names: try #require(folder.listing())) == .fresh)
         try StoreManifest(version: StoreMigrations.current).write(folder)
-        #expect(StoreMigrations.plan(StoreManifest.read(folder), folder: folder) == .upToDate)
+        #expect(StoreMigrations.plan(StoreManifest.read(folder), names: try #require(folder.listing())) == .upToDate)
         // Version 1 kept its dates in milliseconds since 1970, which this build would misread (#838).
-        #expect(StoreMigrations.plan(StoreManifest(version: 1), folder: folder) == .discard("The store's version 1 has no way to this build's 2."))
+        #expect(StoreMigrations.plan(StoreManifest(version: 1), names: try #require(folder.listing())) == .discard("The store's version 1 has no way to this build's 2."))
 
         // Written by a newer build: wiped as the store opens.
         try StoreManifest(version: StoreMigrations.current + 1).write(folder)
