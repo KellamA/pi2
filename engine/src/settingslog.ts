@@ -2,7 +2,8 @@
 // paired device (`agents.save`), Allow everything turned on or off, an allowed command added or removed (in an agent's
 // settings, or by an approval answered "rule"), the memory switch; and the other ways the person makes or changes an
 // agent (#1190): a duplicate, an agent added to a project, Update from template, and a removed project agent put back.
-// An agent the carry-over makes has one too, saying the carry-over made it and not the person (#1215).
+// An agent the carry-over makes has one too, saying the carry-over made it and not the person (#1215); so does the
+// orchestrator `projects.create` makes with its project (#1224).
 // The agents document keeps only its latest revision and `pi2.changes` only the changes agents make through tools, so
 // without this line nothing could say later whether, or when, an agent was allowed to act without asking.
 //
