@@ -1024,20 +1024,29 @@ struct ConnectionTests {
     }
 
     /// After the Mac's signed revocation nothing more reaches the relay, a new token from iOS included: `unpair` tells its
-    /// relay connections to give none and stops them, and an unpaired connection does not start again. (The stop alone
-    /// keeps this true; the `give(nil)` before it is not what this test shows.)
+    /// relay connections to give none and stops them, and an unpaired connection does not start again. The stop is what
+    /// this test shows (#1254): the relay drops the session's socket after the revocation, and a relay path left running
+    /// would connect again, signing a hello with the device key of a pairing that ended, and give the token it held at its
+    /// `ready`. (`give(nil)` and the end of the token's observation keep the new token from going as well; the count of
+    /// connections tells the stop from them.)
     @Test func noTokenIsGivenOnceTheMacRevokedThePhone() async throws {
-        let paired = try await Self.paired(TestMac.Rules(revokeWithLine: true))
-        defer { paired.mac.stop() }
         let relay = LyingRelay(.readyThenSilent)
+        var rules = TestMac.Rules(revokeWithLine: true)
+        // The revocation comes once the relay has the token: its connection is up when it does.
+        rules.revokeWhen = { relay.tokens.withLock { !$0.isEmpty } }
+        let paired = try await Self.paired(rules)
+        defer { paired.mac.stop() }
         let token = TestDeviceToken(Self.firstToken)
         let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(token))
         connection.start()
         #expect(await Wait.until { connection.connection == .notPaired })
         let before = relay.tokens.withLock { $0.count }
         let connections = relay.connections.withLock { $0 }
+        #expect(before == 1 && connections == 1, "the token went on the session's connection before the revocation")
         token.data = Self.secondToken
-        try await Task.sleep(for: .seconds(1))
+        relay.dropAll()
+        // Past the client's first wait before it connects again (a second at most).
+        try await Task.sleep(for: .seconds(2))
         #expect(relay.tokens.withLock { $0.count } == before && relay.connections.withLock { $0 } == connections, "nothing more reaches the relay")
         connection.start()
         try await Task.sleep(for: .milliseconds(500))
@@ -1918,9 +1927,15 @@ struct ConnectionTests {
     /// decided to stop that connection when the next session would take it back. The two are decided under one lock, so
     /// the next session is not handed a connection that is then stopped under it, which would leave it no relay until the
     /// next lock: it opens a new one, and reaches the Mac through it.
+    ///
+    /// The session ends while its attach is being signed, as in `aRelayConnectionKeptForAStopIsNotDialledAgainWhenItDrops`
+    /// (#1254, from #1268's read): the stop's hold then outlasts the drop, and the path is still kept when pi² opens again.
+    /// An attach already sent would fail as the drop closes its link, and its hold's end could stop the path first, which
+    /// left the next session a new connection with the fix out too, in 8 runs of 20.
     @Test func aDropAsPiOpensAgainLeavesTheNextSessionANewRelayConnection() async throws {
-        let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .seconds(2)))
+        let paired = try await Self.paired()
         defer { paired.mac.stop() }
+        let presence = try #require(paired.keys.software?.softwarePresence)
         let relay = PassingRelay(.connected(paired.mac))
         let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer())
         // pi² opens again between the drop's decision and the stop it decided.
@@ -1929,10 +1944,14 @@ struct ConnectionTests {
             await connection?.start()
             reopened.withLock { $0 = true }
         }
+        let signed = presence.begun.withLock { $0 }
+        presence.signDelay.withLock { $0 = .seconds(4) }
         connection.start()
         defer { connection.stop() }
-        #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay")
+        #expect(await Wait.until(30) { presence.begun.withLock { $0 } > signed }, "the attach over the relay is being signed")
         connection.stop()
+        // The next session's attach is signed at once.
+        presence.signDelay.withLock { $0 = .zero }
         relay.dropAll()
         #expect(await Wait.until(10) { reopened.withLock { $0 } }, "pi² opened again as the drop ended the kept connection")
         #expect(

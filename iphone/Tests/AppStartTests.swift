@@ -486,6 +486,8 @@ struct AppStartTests {
         #expect(notTold.mac == phone.mac.name)
         let words = PairingDoneScreen.notToldWords(notTold)
         #expect(words.contains(phone.mac.name) && words.contains("revoke it in pi² › Settings › Devices"), "\(words)")
+        // True of a pairing made with the relay off too, which has no relay to tell (#1254): no relay said to be tried.
+        #expect(words.contains("if that pairing used it") && !words.contains("or pi²'s relay"), "\(words)")
     }
 
     @Test func unpairingWithNoConnectionYetStillTellsTheRelay() async throws {

@@ -7,6 +7,7 @@ import RemoteKit
 import SwiftUI
 import Synchronization
 import Testing
+import UIKit
 @testable import pi2
 
 /// The calls `App/` makes for the parts built as units (#901, `App/PhoneSurfaces.swift`): the widgets' file kept in step
@@ -305,6 +306,42 @@ struct AppCallsTests {
         #expect(changes.withLock { $0 } == 3, "none to let go: no change")
         registration.didRegister(deviceToken: second)
         #expect(registration.deviceToken == second && changes.withLock { $0 } == 4)
+    }
+
+    @Test func aFailedRegistrationIsMadeAgainAtTheNextForegroundOnce() async throws {
+        // A registration iOS answers with a failure, after a token or not (#1254, from #1268's read): made again at the next
+        // return to the foreground, once, so that a passing failure does not leave pushes off for the life of the process.
+        var registrations = 0
+        let center = NotificationCenter()
+        let registration = RemoteNotificationRegistration(register: { registrations += 1 }, center: center)
+        let link = try Self.registrationLink()
+        link.startPaired(Self.registrationRecord)
+        registration.followPairing(link)
+        registration.applicationDidLaunch()
+        #expect(registrations == 1)
+        func foreground() async {
+            center.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            // The observer runs on the main queue.
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        await foreground()
+        #expect(registrations == 1, "no failure: not registered again")
+
+        registration.didRegister(deviceToken: Data([1]))
+        registration.didFailToRegister(NSError(domain: "TestRegistration", code: 1))
+        #expect(registration.deviceToken == nil && registrations == 1, "not again at once")
+        await foreground()
+        #expect(await Wait.until { registrations == 2 }, "again at the next foreground")
+        await foreground()
+        #expect(registrations == 2, "once: not at every foreground after")
+        registration.didRegister(deviceToken: Data([2]))
+        #expect(registration.deviceToken == Data([2]))
+
+        // A failure with no token before, then the pairing ends before the foreground: nothing is registered for it.
+        registration.didFailToRegister(NSError(domain: "TestRegistration", code: 1))
+        registration.pairingEnded()
+        await foreground()
+        #expect(registrations == 2, "no pairing: nothing registered")
     }
 
     @Test func finishingPairingRegistersAndAsksOnceBeforeFaceID() async throws {

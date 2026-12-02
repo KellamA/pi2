@@ -44,9 +44,11 @@ enum ProtocolTest {
 		print("ok   registered a pairing")
 
 		// The Mac pings every second and takes its socket for dead after 8 seconds without a word, so that pongs that did
-		// not come would show within the test (below).
+		// not come would show within the test (below). Its sockets can send a message in place of the client's next one, for
+		// what the client itself never sends (the relay's own refusals, below).
+		let macConnector = SwappingConnector(connector)
 		let macClient = try RelayClient(
-			relay: url, role: .mac(pairing), build: mac, signer: RelaySigner(relayKey), connector: connector, options: options(pingEvery: 1_000, quietAfter: 8_000))
+			relay: url, role: .mac(pairing), build: mac, signer: RelaySigner(relayKey), connector: macConnector, options: options(pingEvery: 1_000, quietAfter: 8_000))
 		let macEvents = Inbox(macClient.events)
 		await macClient.start()
 		let ready = try await macEvents.next("the Mac's ready") { if case let .macReady(ready) = $0 { ready } else { nil } }
@@ -128,7 +130,7 @@ enum ProtocolTest {
 		Check.equal(try await macClient.push(.sealed(device: device, kind: .alert, sealed: push, collapse: nil)), .refused(RelayWhy(word: "no-token")!), "a sealed push once the phone dropped its token: no-token")
 		try await phoneClient.dropToken()
 		print("ok   a drop with no token held is answered")
-		await Check.throwsError("a dropToken from the Mac", .wrongEnd) { try await macClient.dropToken() }
+		await Check.throwsError("a dropToken from the Mac, which its client does not send", .wrongEnd) { try await macClient.dropToken() }
 		try await phoneClient.setPushToken(String(repeating: "c0", count: 32), environment: .development)
 		Check.equal(try await macClient.push(.sealed(device: device, kind: .alert, sealed: push, collapse: nil)), .refused(.unavailable), "given again, the token is used again: unavailable")
 		let pushNow = SystemRelayClock().now()
@@ -244,9 +246,24 @@ enum ProtocolTest {
 		await redirected.start()
 		Check.equal(try await redirectedEvents.next("stopped") { (event: RelayEvent) -> RelayStop? in if case let .stopped(why) = event { why } else { nil } }, RelayStop.http(302), "a redirect is not followed")
 
+		// A dropToken from the Mac, past its client's own check (#1254): sent on the Mac's socket in place of a closeJoin,
+		// it is refused by the relay itself, `malformed`, which closes the socket and stops the client. Last, since the Mac's
+		// client goes with it; another connects to delete the pairing.
+		macConnector.swapNext(#"{"closeJoin""#, for: #"{"dropToken":{}}"#)
+		do {
+			try await macClient.closeJoin()
+			Check.that(false, "a dropToken from the Mac is not answered ok")
+		} catch {}
+		Check.that(macConnector.swapped, "the dropToken went on the Mac's socket")
+		Check.equal(try await macEvents.next("stopped") { (event: RelayEvent) -> RelayStop? in if case let .stopped(why) = event { why } else { nil } }, RelayStop.refused(.malformed), "the relay refuses a dropToken from the Mac: malformed")
+		let macAgain = try RelayClient(relay: url, role: .mac(pairing), build: mac, signer: RelaySigner(relayKey), connector: connector, options: options())
+		let againEvents = Inbox(macAgain.events)
+		await macAgain.start()
+		_ = try await againEvents.next("the Mac's ready again") { if case .macReady = $0 { true } else { nil } }
+
 		// Deleting the pairing.
-		try await macClient.deletePairing()
-		Check.equal(try await macEvents.next("stopped") { (event: RelayEvent) -> RelayStop? in if case let .stopped(why) = event { why } else { nil } }, RelayStop.refused(.deleted), "the Mac's client stops once its pairing is deleted")
+		try await macAgain.deletePairing()
+		Check.equal(try await againEvents.next("stopped") { (event: RelayEvent) -> RelayStop? in if case let .stopped(why) = event { why } else { nil } }, RelayStop.refused(.deleted), "the Mac's client stops once its pairing is deleted")
 		let late = try RelayClient(relay: url, role: .mac(pairing), build: mac, signer: RelaySigner(relayKey), connector: connector, options: options())
 		let lateEvents = Inbox(late.events)
 		await late.start()
@@ -268,6 +285,55 @@ final class TrackingConnector: RelayConnector {
 	}
 
 	func kill() { last.withLock { $0 }?.close() }
+}
+
+/// The system's connector, whose sockets send one given message in place of the client's next message that begins with
+/// a given text: for a message the client never sends, so that the relay's own refusal of it is seen.
+final class SwappingConnector: RelayConnector {
+	private let inner: any RelayConnector
+	private let swap = Locked<(prefix: String, text: String)?>(nil)
+	private let done = Locked(false)
+
+	init(_ inner: any RelayConnector) { self.inner = inner }
+
+	/// The next message beginning `prefix`, on whichever socket, goes as `text` instead.
+	func swapNext(_ prefix: String, for text: String) {
+		done.withLock { $0 = false }
+		swap.withLock { $0 = (prefix, text) }
+	}
+
+	/// Whether the swap was made.
+	var swapped: Bool { done.withLock { $0 } }
+
+	func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
+		SwappingSocket(try await inner.connect(to: url, pairing: pairing), connector: self)
+	}
+
+	fileprivate func swapped(_ frame: RelayFrame) -> RelayFrame {
+		guard case let .text(text) = frame else { return frame }
+		let replacement: String? = swap.withLock { swap in
+			guard let pending = swap, text.hasPrefix(pending.prefix) else { return nil }
+			swap = nil
+			return pending.text
+		}
+		guard let replacement else { return frame }
+		done.withLock { $0 = true }
+		return .text(replacement)
+	}
+}
+
+final class SwappingSocket: RelaySocket {
+	private let inner: any RelaySocket
+	private let connector: SwappingConnector
+
+	init(_ inner: any RelaySocket, connector: SwappingConnector) {
+		self.inner = inner
+		self.connector = connector
+	}
+
+	func send(_ frame: RelayFrame) async throws { try await inner.send(connector.swapped(frame)) }
+	func receive() async throws -> RelayFrame { try await inner.receive() }
+	func close() { inner.close() }
 }
 
 /// A connection as a web page's would be, with an `Origin`, which the relay must refuse.

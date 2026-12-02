@@ -58,7 +58,7 @@ struct SettingsPhoneSection: View {
         } header: {
             Text("This iPhone")
         } footer: {
-            Text(footer)
+            Text(Self.footer(paired: paired, withoutRelay: withoutRelay))
         }
         .task(id: phase) {
             // Read again on return to the foreground: the person may have changed them in iOS's Settings meanwhile.
@@ -83,9 +83,13 @@ struct SettingsPhoneSection: View {
         #endif
     }
 
-    private var footer: String {
+    /// The section's footer. A pairing made with the relay off has nothing to tell the Mac of an unpairing but the Mac
+    /// itself, so it says the Mac is told only while it can be reached (#1254).
+    static func footer(paired: Bool, withoutRelay: Bool) -> String {
         var words = "Face ID opens pi² on this iPhone, and nothing is asked after, as you chose. pi² locks itself a minute after you leave it and when the iPhone locks."
-        if paired {
+        if paired, withoutRelay {
+            words += " Unpairing deletes what pi² keeps here, and tells your Mac only if it can be reached then, since this iPhone was paired without pi²’s relay; a lost iPhone is cut off on the Mac (Settings › Devices › Revoke) or by erasing it with Find My."
+        } else if paired {
             words += " Unpairing deletes what pi² keeps here and tells your Mac; a lost iPhone is cut off on the Mac (Settings › Devices › Revoke) or by erasing it with Find My."
         } else {
             words += " A lost iPhone is cut off on the Mac (Settings › Devices › Revoke) or by erasing it with Find My."
