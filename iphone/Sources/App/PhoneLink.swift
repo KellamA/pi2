@@ -274,7 +274,8 @@ final class PhoneLink {
         // Opened after the wait above, with the key of the session that starts the connection: a session that ended
         // during it closed the store, and one opened after that found this call opening and left its start to it.
         if let key = try? keyring.session.cacheKey() {
-            store.open(key: key)
+            let noticePairing = record.map { PushNoticePairing.of(pairing: $0.pairing, device: $0.device) }
+            store.open(key: key, noticePairing: noticePairing, pushInbox: PushInbox.shared)
             step(.storeOpened)
         }
         session.macName = connection.macName

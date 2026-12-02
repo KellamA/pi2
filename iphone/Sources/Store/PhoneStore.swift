@@ -8,9 +8,10 @@ import os
 ///
 /// | File | What | Sealed | Kept |
 /// |---|---|---|---|
-/// | `manifest.json` | the version, when the Mac was last heard from, when the Outbox last changed, the highest state number shown | no: dates and a number | while paired |
+/// | `manifest.json` | the version, dates for expiry, the highest state number shown | no: dates and a number | while paired |
 /// | `cache.sealed` | the last state the Mac sent, and its newest conversations (`StateCache`) | with the cache key | until 7 days without the Mac |
 /// | `outbox.sealed` | what the person wrote that the Mac has not taken (`OutboxItem`) | with the cache key | until taken, removed, or 7 days untouched |
+/// | `notices.sealed` | what the notification extension kept for the current pairing (`PushInbox.Entry`) | with the cache key | newest 200, up to 7 days old |
 ///
 /// **The cache key behind the session.** The sealed parts open only with the cache key (`StoreSeal`), which `Keys/`
 /// reads under the authentication context Face ID evaluated for the session: `open(key:)` when the session opens,
@@ -30,6 +31,7 @@ final class PhoneStore {
 
     static let cacheFile = "cache.sealed"
     static let outboxFile = "outbox.sealed"
+    static let noticesFile = "notices.sealed"
 
     /// Why the store was wiped.
     enum Wipe: String, Sendable {
@@ -58,6 +60,8 @@ final class PhoneStore {
     @ObservationIgnored private(set) var cache = StateCache()
     /// What the person wrote that the Mac has not taken, oldest first. Empty while closed.
     private(set) var outbox: [OutboxItem] = []
+    /// Notices from the extension, oldest first. Empty while closed. Not a source of notification action authority.
+    private(set) var notices: [PushInbox.Entry] = []
     /// Why the store was last wiped, while this launch lasts, for a screen that says so.
     private(set) var lastWipe: Wipe?
 
@@ -103,19 +107,23 @@ final class PhoneStore {
     }
 
     /// Wipes what has gone seven days without the Mac: the cache once the Mac has not been heard from for seven days,
-    /// and the Outbox once it has not changed for seven days. Needs no key, so the session's owner calls it at every
+    /// the notices once their newest is seven days old, and the Outbox once it has not changed for seven days.
+    /// Needs no key, so the session's owner calls it at every
     /// launch and every return to the foreground, before Face ID. Returns what it wiped.
     @discardableResult
     func sweep() -> Set<StorePart> {
         let limit = now().addingTimeInterval(-Self.keptWithoutMac)
         let hasCache = folder.has(Self.cacheFile) || !cache.isEmpty
         let hasOutbox = folder.has(Self.outboxFile) || !outbox.isEmpty
+        let hasNotices = folder.has(Self.noticesFile) || !notices.isEmpty
         var wiped: Set<StorePart> = []
-        // A part with no date was never written by a session that heard the Mac: it has nothing to wait for.
+        // A part with no date has nothing to wait for.
         if hasCache, (manifest.lastHeard ?? .distantPast) < limit { wiped.insert(.cache) }
         if hasOutbox, (manifest.outboxChangedAt ?? .distantPast) < limit { wiped.insert(.outbox) }
+        if hasNotices, (manifest.newestNoticeAt ?? .distantPast) < limit { wiped.insert(.notices) }
         guard !wiped.isEmpty else { return [] }
-        if (!hasCache || wiped.contains(.cache)) && (!hasOutbox || wiped.contains(.outbox)) {
+        if (!hasCache || wiped.contains(.cache)) && (!hasOutbox || wiped.contains(.outbox))
+            && (!hasNotices || wiped.contains(.notices)) {
             // Nothing would be left: the whole store goes, its folder too.
             wipe(.expired)
             return wiped
@@ -135,6 +143,12 @@ final class PhoneStore {
             try? manifest.write(folder)
             log.notice("The Outbox was wiped: seven days untouched.")
         }
+        if wiped.contains(.notices) {
+            notices = []
+            try? folder.remove(Self.noticesFile)
+            manifest.newestNoticeAt = nil
+            try? manifest.write(folder)
+        }
         return wiped
     }
 
@@ -146,10 +160,10 @@ final class PhoneStore {
         var unreadable: Set<StorePart> = []
     }
 
-    /// Opens the store with the session's cache key: reads the cache and the Outbox. A part sealed with another key
-    /// (the cache key is made anew when Face ID is enrolled again) cannot be read and is wiped, and said so.
+    /// Opens the store with the session's cache key and folds in what the extension kept for the current pairing.
+    /// A part sealed with another key (made anew when Face ID is enrolled again) cannot be read and is wiped.
     @discardableResult
-    func open(key: SymmetricKey) -> Opened {
+    func open(key: SymmetricKey, noticePairing: String? = nil, pushInbox: PushInbox? = nil) -> Opened {
         sweep()
         self.key = key
         isOpen = true
@@ -175,6 +189,14 @@ final class PhoneStore {
                 manifest.outboxChangedAt = nil
             }
         }
+        notices = []
+        if let noticePairing {
+            do {
+                try openNotices(pairing: noticePairing, inbox: pushInbox, key: key, opened: &opened)
+            } catch {
+                log.error("The store could not merge the notification inbox.")
+            }
+        }
         if !opened.unreadable.isEmpty {
             lastWipe = .unreadable
             try? manifest.write(folder)
@@ -190,6 +212,68 @@ final class PhoneStore {
         isOpen = false
         cache = StateCache()
         outbox = []
+        notices = []
+    }
+
+    // MARK: - Notices
+
+    private func openNotices(pairing: String, inbox: PushInbox?, key: SymmetricKey, opened: inout Opened) throws {
+        let date = now()
+        if folder.has(Self.noticesFile) {
+            // If protected data is unavailable, leave both copies alone and try at the next open.
+            guard let data = folder.read(Self.noticesFile) else { return }
+            let saved: [PushInbox.Entry]?
+            do {
+                let bytes = try StoreSeal.open(data, part: StorePart.notices.rawValue, version: manifest.version, key: key)
+                saved = try Self.decoder.decode([PushInbox.Entry].self, from: bytes)
+            } catch {
+                opened.unreadable.insert(.notices)
+                saved = nil
+            }
+            if let saved {
+                notices = Self.mergeNotices(saved, pairing: pairing, at: date)
+                if notices != saved { try writeNotices(notices, key: key, at: date) }
+            } else {
+                try folder.remove(Self.noticesFile)
+                manifest.newestNoticeAt = nil
+            }
+        }
+        try inbox?.take(pairing: pairing) { incoming in
+            let merged = Self.mergeNotices(notices + incoming, pairing: pairing, at: date)
+            if merged != notices { try writeNotices(merged, key: key, at: date) }
+            notices = merged
+        }
+    }
+
+    private static func noticeDate(_ notice: PushInbox.Entry) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(notice.at) / 1_000)
+    }
+
+    private static func mergeNotices(_ entries: [PushInbox.Entry], pairing: String, at date: Date) -> [PushInbox.Entry] {
+        let limit = date.addingTimeInterval(-keptWithoutMac)
+        var byItem: [String: PushInbox.Entry] = [:]
+        for entry in entries where entry.pairing == pairing && noticeDate(entry) >= limit {
+            // A retry may include items already written. Keep the newest copy, preferring the one already stored on ties.
+            if let previous = byItem[entry.item], previous.at >= entry.at { continue }
+            byItem[entry.item] = entry
+        }
+        return Array(byItem.values.sorted { ($0.at, $0.item) < ($1.at, $1.item) }.suffix(PushInbox.limit))
+    }
+
+    private func writeNotices(_ entries: [PushInbox.Entry], key: SymmetricKey, at date: Date) throws {
+        if let newest = entries.last {
+            let data = try StoreSeal.seal(Self.encoder.encode(entries), part: StorePart.notices.rawValue, version: manifest.version, key: key)
+            // Write the expiry date first. If interrupted, the store still has its old file and the inbox can retry.
+            var next = manifest
+            next.newestNoticeAt = min(Self.noticeDate(newest), date)
+            try next.write(folder)
+            manifest = next
+            try folder.write(data, as: Self.noticesFile)
+        } else {
+            try folder.remove(Self.noticesFile)
+            manifest.newestNoticeAt = nil
+            try manifest.write(folder)
+        }
     }
 
     // MARK: - The cache
@@ -287,6 +371,7 @@ final class PhoneStore {
         cacheDirty = false
         cache = StateCache()
         outbox = []
+        notices = []
         manifest = StoreManifest()
         lastWipe = reason
         do {
@@ -321,4 +406,5 @@ final class PhoneStore {
 enum StorePart: String, CaseIterable, Sendable {
     case cache
     case outbox
+    case notices
 }

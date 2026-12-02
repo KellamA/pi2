@@ -390,8 +390,8 @@ struct WorkTab: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(longLine).fixedSize(horizontal: false, vertical: true).lineLimit(4)
                     ViewThatFits(in: .horizontal) {
-                        Text("Waiting · Nobody has it · needs a cloud model · \(unbroken.prefix(80))").fixedSize()
-                        Text("Waiting · Nobody · cloud model").fixedSize()
+                        Text("Waiting · Nobody has it · Tier 2 · \(unbroken.prefix(80))").fixedSize()
+                        Text("Waiting · Nobody · Tier 2").fixedSize()
                     }
                     HStack { Button("Release") {}; Button("Resume") {}; Spacer(minLength: 8); Button("Close") {} }
                 }

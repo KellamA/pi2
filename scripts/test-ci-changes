@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks scripts/ci-changes, which decides which of CI's jobs a change needs (#245, #871, #1034), in two parts:
+# Checks scripts/ci-changes, which decides which of CI's jobs a change needs (#245, #871, #1034), in three parts:
 #
 # - Its decisions: each case makes a throwaway repository with a main branch and a change merged into it as CI's merge
 #   commit is (or a push to main), runs a copy of the script there, and compares the iphone, engine, app and relay it
@@ -9,6 +9,8 @@
 # - What the phone's build reaches outside iphone/, in this checkout: every link under iphone/, every ../ path in the
 #   Xcode project, and, for its local package, the manifest, the resolved versions and the folders of the targets the
 #   project links and their dependencies must all be in the phone's list, so that a change to them runs its job.
+# - What the engine's browser test reaches in engine/test/, in this checkout, which must run the App job that runs the
+#   test (#1217), and the reading of it in trees made here (#1235).
 #
 # Needs bash and git; touches nothing outside a temporary folder, and runs on Linux as on a Mac.
 #
@@ -167,6 +169,13 @@ decide "a phone file and the relay" $PR "true false false true" "" "put iphone/S
 decide "one engine test" $PR "false true false false" "" "put engine/test/wipe.ts"
 # ...but the browser test (#1113) starts the probe, which App (build) builds and runs, so it needs that job as well.
 decide "the engine's browser test" $PR "false true true false" "" "put engine/test/browser.ts"
+# ...and so does what it imports from engine/test/ (#1217): the file below, checked against this checkout's imports at
+# the end. In any letter case, which the runner's disk ignores; a folder in another case is on no list, and runs all.
+decide "the browser test's stand-ins" $PR "false true true false" "" "put engine/test/patience.ts"
+decide "the browser test in another case" $PR "false true true false" "" "put engine/test/Browser.ts"
+decide "the browser test's stand-ins in another case" $PR "false true true false" "" "put engine/test/PATIENCE.TS"
+decide "the browser test in a folder in another case" $PR "false true true true" "" "put engine/Test/browser.ts"
+decide "an engine test and the browser test's stand-ins" $PR "false true true false" "" "put engine/test/wipe.ts; put engine/test/patience.ts"
 decide "two engine tests" $PR "false true false false" "" "put engine/test/wipe.ts; put engine/test/load-script.ts"
 decide "an engine test and the app" $PR "false true true false" "" "put engine/test/wipe.ts; put app/Sources/PaneKit/Pane.swift"
 decide "an engine test and a RemoteKit file" $PR "true true true true" "" "put engine/test/wipe.ts; put app/Sources/RemoteKit/Frames.swift"
@@ -353,6 +362,136 @@ while IFS= read -r value; do
 	[[ $seen != " " ]] || fail "found no product of $package that $project links"
 done < <(grep -oE 'relativePath = "?[^";]*"?;' "$project")
 ((packages > 0)) || fail "found no local package in $project"
+
+# What the browser test reaches in engine/test/ (#1217, #1235): every file it imports or reads there, and every one
+# those do, must run the App job, which runs the test. Paths into engine/src/ or engine/scripts/ run every job, and
+# into app/ the App job, so only engine/test/ is followed.
+
+# A path without its . and .. parts; nothing, and status 1, when it climbs above the top of the checkout.
+normal() { # <path>
+	local part out= parts
+	IFS=/ read -r -a parts <<<"$1"
+	for part in ${parts[@]+"${parts[@]}"}; do
+		case $part in
+		'' | .) ;;
+		..)
+			[[ -n $out ]] || return 1
+			if [[ $out == */* ]]; then out=${out%/*}; else out=; fi
+			;;
+		*) out=${out:+$out/}$part ;;
+		esac
+	done
+	printf '%s\n' "$out"
+}
+
+# reach <top>: what engine/test/browser.ts reaches in engine/test/ under <top>. Sets `reached`, each file it reaches
+# there but itself, and `unread`, what this cannot follow, each naming its file. Each file is read as one line, so an
+# import split over several lines is seen too, and each path is resolved from the folder of the file that names it.
+# Followed: every path in quotes starting ./ or ../ (from, import(), require(), new URL("./…", import.meta.url));
+# new URL("…", import.meta.url) with any plain path; and join(…) or resolve(…) of import.meta.dirname and plain
+# strings. Any other use of a file's own place (import.meta.dirname, .url or .filename, __dirname, __filename) builds a
+# path some way this does not follow, and is unread. A path into engine/test/ must be a file there. Not seen: a path
+# given from the folder the test runs in ("test/x.json"), or one put together from variables without the file's place.
+reach() {
+	local top=$1 file folder text path call part rel uses followed
+	local todo=(engine/test/browser.ts) seen=" " found
+	reached=() unread=()
+	while ((${#todo[@]})); do
+		file=${todo[0]}
+		todo=("${todo[@]:1}")
+		[[ $seen == *" $file "* ]] && continue
+		seen+="$file "
+		[[ $file == engine/test/browser.ts ]] || reached+=("$file")
+		[[ -f $top/$file ]] || { unread+=("$file: not there"); continue; }
+		folder=${file%/*}
+		text=$(tr '\n' ' ' <"$top/$file")
+		found=()
+		while IFS= read -r path; do
+			[[ -z $path ]] || found+=("$folder/$path")
+		done < <(grep -oE "[\"'\`][.]{1,2}/[^\"'\`]*[\"'\`]" <<<"$text" | sed -E 's/^.//; s/.$//')
+		followed=0
+		while IFS= read -r path; do
+			[[ -n $path ]] || continue
+			followed=$((followed + 1))
+			found+=("$folder/$path")
+		done < <(grep -oE "new URL\([[:space:]]*[\"'][^\"']*[\"'][[:space:]]*,[[:space:]]*import[.]meta[.]url[[:space:]]*\)" <<<"$text" |
+			sed -E "s/^new URL\([[:space:]]*[\"']//; s/[\"'][[:space:]]*,.*\$//")
+		while IFS= read -r call; do
+			[[ -n $call ]] || continue
+			followed=$((followed + 1))
+			rel=.
+			while IFS= read -r part; do rel+="/$part"; done < <(grep -oE '"[^"]*"' <<<"${call#*dirname}" | sed -E 's/^"//; s/"$//')
+			found+=("$folder/$rel")
+		done < <(grep -oE "(join|resolve)\([[:space:]]*import[.]meta[.]dirname([[:space:]]*,[[:space:]]*\"[^\"]*\")*[[:space:]]*\)" <<<"$text")
+		uses=$(grep -oE "import[.]meta[.](dirname|url|filename)|__dirname|__filename" <<<"$text" | wc -l)
+		if ((uses > followed)); then
+			unread+=("$file: builds a path from its own place in a way this check does not follow ($((uses)) uses, $followed followed): write a path it reads as join(import.meta.dirname, \"…\") with plain strings, or new URL(\"…\", import.meta.url)")
+		fi
+		for path in ${found[@]+"${found[@]}"}; do
+			path=$(normal "$path") || { unread+=("$file: a path that climbs out of the checkout"); continue; }
+			case $path in
+			engine/test | engine/test/*)
+				if [[ -f $top/$path ]]; then
+					todo+=("$path")
+				elif [[ -d $top/$path ]]; then
+					unread+=("$file: reads the folder $path, whose files this check cannot tell")
+				else
+					unread+=("$file: reaches $path, which is not there")
+				fi
+				;;
+			esac
+		done
+	done
+}
+
+# The reading itself, in trees made here: an import over several lines, a file in a subfolder, a file read by its path.
+# reaches <name> "<files it must reach>" <what unread must hold, or -> <path> <text> [<path> <text>...]
+reaches() {
+	local name=$1 wanted=$2 said=$3 top got
+	shift 3
+	top=$(mktemp -d "$T/reach.XXXXXX")
+	while (($#)); do
+		mkdir -p "$top/$(dirname -- "$1")"
+		printf '%b' "$2" >"$top/$1"
+		shift 2
+	done
+	reach "$top"
+	got=$(printf '%s\n' ${reached[@]+"${reached[@]}"} | sort | tr '\n' ' ')
+	# shellcheck disable=SC2086 # the files, one a word
+	wanted=$(printf '%s\n' $wanted | sort | tr '\n' ' ')
+	[[ $got == "$wanted" ]] || fail "reach, $name: reached '$got', wanted '$wanted'"
+	if [[ $said == - ]]; then
+		((${#unread[@]} == 0)) || fail "reach, $name: could not follow ${unread[*]}"
+	else
+		[[ " ${unread[*]-} " == *"$said"* ]] || fail "reach, $name: said '${unread[*]-}', which does not hold '$said'"
+	fi
+}
+b=engine/test/browser.ts
+reaches "an import on one line" "engine/test/a.ts" - $b 'import { x } from "./a.ts";\n' engine/test/a.ts ''
+reaches "an import over several lines" "engine/test/a.ts" - $b 'import {\n\tx,\n\ty,\n} from\n\t"./a.ts";\n' engine/test/a.ts ''
+reaches "import() over several lines" "engine/test/a.ts" - $b 'const m = await import(\n\t"./a.ts"\n);\n' engine/test/a.ts ''
+reaches "what an import imports" "engine/test/a.ts engine/test/b.ts" - $b 'import "./a.ts";\n' engine/test/a.ts "import { y } from './b.ts';\n" engine/test/b.ts ''
+reaches "a subfolder's imports, from the subfolder" "engine/test/sub/a.ts engine/test/sub/b.ts engine/test/c.ts" - \
+	$b 'import "./sub/a.ts";\n' engine/test/sub/a.ts 'import "./b.ts";\nimport "../c.ts";\n' engine/test/sub/b.ts '' engine/test/b.ts '' engine/test/c.ts ''
+reaches "a subfolder's import that is not there" "engine/test/sub/a.ts" "engine/test/sub/a.ts: reaches engine/test/sub/b.ts, which is not there" \
+	$b 'import "./sub/a.ts";\n' engine/test/sub/a.ts 'import "./b.ts";\n' engine/test/b.ts ''
+reaches "a file read by join" "engine/test/fixtures/x.json" - $b 'readFileSync(join(import.meta.dirname, "fixtures",\n\t"x.json"));\n' engine/test/fixtures/x.json '{}'
+reaches "a file read by new URL" "engine/test/x.json engine/test/y.json" - \
+	$b 'readFileSync(new URL("x.json", import.meta.url));\nreadFileSync(new URL("./y.json", import.meta.url));\n' engine/test/x.json '' engine/test/y.json ''
+reaches "paths outside engine/test" "" - \
+	$b 'import "../src/x.ts";\nconst p = join(import.meta.dirname, "..", "..", "app", ".build");\n' engine/src/x.ts ''
+reaches "a path built from a variable" "" "$b: builds a path from its own place in a way this check does not follow (1 uses, 0 followed)" $b 'const p = join(import.meta.dirname, name);\n'
+reaches "a folder of engine/test" "" "$b: reads the folder engine/test/fixtures" $b 'readdirSync(join(import.meta.dirname, "fixtures"));\n' engine/test/fixtures/x.json ''
+reaches "an import that is not there" "" "$b: reaches engine/test/gone.ts, which is not there" $b 'import "./gone.ts";\n'
+reaches "a path out of the checkout" "" "$b: a path that climbs out of the checkout" $b 'import "../../../../x.ts";\n'
+
+# And in this checkout: each file it reaches must run the App job.
+reach "$root"
+for problem in ${unread[@]+"${unread[@]}"}; do fail "what the browser test reaches: $problem"; done
+for file in ${reached[@]+"${reached[@]}"}; do
+	decide "$file, which the browser test reaches" $PR "false true true false" "" "put $file"
+done
+((${#reached[@]} > 0)) || fail "found no file of engine/test/ the browser test reaches (patience.ts)"
 
 if ((failures)); then
 	echo "test-ci-changes: $failures failed" >&2

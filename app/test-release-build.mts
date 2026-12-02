@@ -295,6 +295,10 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 		// without its main part (23.6 to 24.1) prints nothing and exits 0; remote-helper.sh must take that, or any line
 		// but the check's own, as a refusal. It also records where the profile it is given lies, and can rewrite the
 		// original once the real check has read what it was given: what is embedded must be the bytes that were checked.
+		// Its `hang`, a slow check, waits as the stand-in mktemp below does: until `go`, its folder gone with the test's
+		// scratch, or two minutes. A stand-in that writes its pid only after a failed try has killed the script, too late
+		// to be killed by it, so ends by itself rather than sleeping on (#1217). Two minutes by the clock, not by counting
+		// its sleeps, which on a loaded runner each take longer than they ask (#1235).
 		const nodeStandIn = join(scratch, "stand-in-node");
 		mkdirSync(nodeStandIn);
 		const rightLine = checkedLine(new Date("2044-11-26T00:00:00Z"), 2, { team: true, certificate: true });
@@ -317,7 +321,7 @@ case "$mode" in
   twice) echo '${rightLine}'; echo '${rightLine}'; exit 0 ;;
   trailing) echo '${rightLine} and more'; exit 0 ;;
   nul) printf '%s\\000and more\\n' '${rightLine}'; exit 0 ;;
-  hang) echo $$ > '${nodeStandIn}/pid'; exec sleep 600 ;;
+  hang) echo $$ > '${nodeStandIn}/pid'; end=$(($(/bin/date +%s) + 120)); while [ ! -e '${nodeStandIn}/go' ] && [ -d '${nodeStandIn}' ] && [ "$(/bin/date +%s)" -lt "$end" ]; do sleep 0.1; done; exit 1 ;;
   failing) echo '${rightLine}'; exit 1 ;;
   rewrite) "$real" "$@"; status=$?; printf 'not the profile that was checked' > '${original}'; exit $status ;;
   *) exec "$real" "$@" ;;
@@ -380,8 +384,8 @@ folder="$(/usr/bin/mktemp "$@")" || exit
 echo "$folder" > '${mktempStandIn}/made'
 echo "$folder"
 exec >&-
-i=0
-while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
+end=$(($(/bin/date +%s) + 120))
+while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ "$(/bin/date +%s)" -lt "$end" ]; do sleep 0.1; done
 `,
 			{ mode: 0o755 },
 		);
@@ -391,6 +395,7 @@ while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 12
 		const signalled = async (signal: NodeJS.Signals, environment: NodeJS.ProcessEnv, ready: string, folder: () => string, afterSignal = () => {}) => {
 			// A pid read below is one written during this try, never an earlier try's, whose process is gone and its id free.
 			rmSync(join(nodeStandIn, "pid"), { force: true });
+			rmSync(join(nodeStandIn, "go"), { force: true });
 			putHelperBack(goodProfile);
 			const child = spawn(remoteHelper, ["sign", copy, `Developer ID Application: Made Up (${TEAM})`, original], { env: environment, stdio: "ignore" });
 			const ended = once(child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
@@ -406,7 +411,9 @@ while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 12
 				const [code, killedBy] = await ended;
 				return { left, code, killedBy };
 			} finally {
-				// The stand-in check's sleep 600 and the stand-in mktemp's wait end with the test, whatever failed first.
+				// The stand-in check's wait and the stand-in mktemp's end with the test, whatever failed first: by the pid below
+				// if the check wrote it in time, by `go` if it writes it later.
+				writeFileSync(join(nodeStandIn, "go"), "");
 				writeFileSync(join(mktempStandIn, "go"), "");
 				const pid = existsSync(join(nodeStandIn, "pid")) ? Number(readFileSync(join(nodeStandIn, "pid"), "utf8").trim()) : 0;
 				// An empty or unreadable file must not become process.kill(0), which is the test's whole process group.

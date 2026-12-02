@@ -21,7 +21,7 @@ enum WorkRequests {
     }
 
     /// One action of the state table (docs/projects.md, 3.11) on a piece: `release`, `resume`, `classify` (with
-    /// `class`), `close` (with `as`), `reopen`, `edit` (with `title` and `text`) or `note` (with `text`), as the Mac's
+    /// `tier`), `close` (with `as`), `reopen`, `edit` (with `title` and `text`) or `note` (with `text`), as the Mac's
     /// buttons send it (`ProjectWorkTab.send`: `work.act`).
     static func act(_ engine: EngineSession<MessageField>, project: String, item: Int, _ action: String,
                     _ extra: [String: Any] = [:]) async -> String? {
