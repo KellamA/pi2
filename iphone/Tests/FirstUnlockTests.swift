@@ -169,7 +169,8 @@ struct FirstUnlockTests {
                 lastHeard: { [weak store] in store?.lastHeard }, pushInbox: inbox, pairing: pairing, notifications: notifications,
                 activityControl: AppCallsTests.StandInActivities(), activitiesFile: nil)
             registration = RemoteNotificationRegistration(
-                register: { [registered] in registered.value += 1 }, unregister: {}, needsPermission: { false }, requestPermission: {})
+                register: { [registered] in registered.value += 1 }, unregister: {}, needsPermission: { false }, requestPermission: {},
+                center: NotificationCenter())
         }
 
         /// `Pi2App.init`'s `Launch.start(link)` and `registration.followPairing(link)`, then UIKit's launch.
@@ -500,11 +501,13 @@ struct FirstUnlockTests {
         phone.launch()
         phone.says.unlocked = false
         phone.says.inFront = true
+        var retries: [PairingReads.Retry] = []
+        phone.link.pairingReads.whenRetry = { retries.append($0) }
         for _ in 0..<PairingReads.limit {
             phone.center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
         }
-        // Ten times the gap between the reads made again, had any been made.
-        try await Task.sleep(for: .milliseconds(200))
+        // None is set to be read again, which a read made again could only follow: so none can come after.
+        #expect(retries.isEmpty, "no read made again is due")
         #expect(phone.link.pairingReads.refusedInFront == 0)
         #expect(!phone.link.pairingReads.stuck && !RootView.saysPairingUnread(phone.link))
         #expect(!phone.link.pairingKnown && phone.link.session.connection == .connecting)
@@ -526,13 +529,16 @@ struct FirstUnlockTests {
         phone.launch()
         phone.says.unlocked = true
         phone.says.inFront = true
+        var retries: [PairingReads.Retry] = []
+        phone.link.pairingReads.whenRetry = { retries.append($0) }
         phone.center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
-        #expect(phone.link.pairingReads.refusedInFront == 1, "a read made again is due")
+        #expect(phone.link.pairingReads.refusedInFront == 1 && retries == [.due], "a read made again is due")
 
         // pi² leaves the front before it is due, and the Keychain would read now.
         phone.says.inFront = false
         phone.keychain.unlockedOnce = true
-        try await Task.sleep(for: .milliseconds(200))
+        #expect(await Wait.until { retries.count == 2 }, "the read made again falls due")
+        #expect(retries == [.due, .dropped], "and is not made")
         #expect(!phone.link.pairingKnown && !phone.link.paired, "not read while pi² is not in front")
         #expect(phone.followed == 0 && phone.registrations == 0)
 
