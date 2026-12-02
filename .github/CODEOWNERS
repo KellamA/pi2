@@ -92,6 +92,11 @@
 # A configuration file under iphone/ (#1123): none is there, and scripts/iphone-release refuses a project based on one,
 # but if one is ever added its later edits would change what the project signs with from outside its folder.
 /iphone/**/*.xcconfig @KellamA
+# What holds the project's push environment, the service the phone tells the relay its token is from, to development in
+# Debug and production in Release, set by the project alone and in no conditional form (#1230, from #1226's security
+# read): the one check of it a pull request runs, since scripts/iphone-release, which holds a Release build to
+# production too, runs only at an upload. A weakened test would let a changed setting through.
+/iphone/Tests/BuildInfoTests.swift @KellamA
 
 # What decides who the person is on the phone, or holds or moves its keys (#1090, from #712's security reads): where
 # every key is made and kept and Face ID gates it, what the phone checks of the scanned code and the Mac at pairing,
