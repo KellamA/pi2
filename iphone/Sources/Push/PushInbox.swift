@@ -214,10 +214,9 @@ struct PushInbox: Sendable {
     static let protectionClass: Int32 = 2
 
     /// The class `keep` gives a notice's file: `protectionClass` on a phone, and none on the simulator. The simulator's
-    /// kernel is the Mac's, which holds a file of class B set this way closed (`EPERM`) once it is closed, and has no
-    /// unlock to open it again, so a notice kept so there would never be read. There the file keeps the class it is made
-    /// with (C), as it did when `Data.write` was asked for `completeUnlessOpen`, which the simulator's Foundation does
-    /// not set.
+    /// files are the Mac's, which holds a file of class B set this way closed (`EPERM`) while the Mac is locked, so a
+    /// simulator on a locked Mac could not read its own inbox. There the file keeps the class it is made with (C), as it
+    /// did when `Data.write` was asked for `completeUnlessOpen`, which the simulator's Foundation does not set.
     static let keptClass: Int32? = {
         #if targetEnvironment(simulator)
         nil
