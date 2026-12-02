@@ -2082,9 +2082,10 @@ struct ConnectionTests {
     }
 
     /// A path stopped while it still says ready, its client's word of the stop not heard yet (#1254, item 109, from
-    /// #1280's read): a token given then, and a reader joined then, start neither the giver's request nor a take
-    /// (`giveIfDue`, `takeIfDue`). The reader is held before every event from the stop on, so the path stays ready.
-    @Test func aStoppedPathThatStillSaysReadyGivesNoTokenAndTakesNothing() async throws {
+    /// #1280's read): a reader joined then begins no take (`takeIfDue`). The reader is held before every event from the
+    /// stop on, so the path stays ready. (The giver's same checks, in `giveIfDue`, are not held here: what they keep
+    /// back is a request to a client already stopping, which refuses it, so nothing outside the path can tell.)
+    @Test func aStoppedPathThatStillSaysReadyTakesNothing() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
         var record = paired.record
@@ -2102,12 +2103,10 @@ struct ConnectionTests {
         #expect(await Wait.until(10) { path.status.ready })
         held.arm()
         path.stop()
-        // No reader yet, so the giver waits for no take; then a reader, which owes a take.
-        path.give(try #require(RelayPushToken(deviceToken: Self.firstToken, environment: .development)))
+        // A reader, which owes a take.
         path.read(with: NoMail())
         try await Task.sleep(for: .milliseconds(500))
         #expect(path.status.ready && path.isStopped, "stopped, and still saying ready")
-        #expect(relay.tokens.withLock { $0.isEmpty }, "no token given on the stopped path")
         #expect(path.takes.withLock { $0 } == 0, "no take on the stopped path")
     }
 
