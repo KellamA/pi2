@@ -162,16 +162,25 @@ else
 		iphone/Sources/Connection/Attach.swift) need engine app relay ;;
 		iphone/*) ;;
 
-		# ---- The engine's tests alone (#1034). The Engine job runs them (`npm run test:macos`), and neither other
-		# macOS job reads engine/test/: the App job and the protocol test run engine/src/main.ts, and install the
-		# engine's packages, but no test file.
+		# ---- The engine's tests alone (#1034). The Engine job runs them all (`npm run test:macos`). The protocol test
+		# reads none of engine/test/: it runs engine/src/main.ts and installs the engine's packages. The App job does
+		# the same, and runs one test file besides, the browser test (#1113), with the stand-ins it imports.
 		#
-		# The one exception is the browser test (#1113): it needs the probe, which the App job builds and runs, and
-		# reads it at app/.build/debug/pi2-browser-probe, so a change to it runs that job too. The other way round is
-		# not needed: app/Sources/BrowserKit/ and app/Sources/pi2-browser-probe/ are under app/ below, which already
-		# needs the App job, and no other macOS job's steps read them.
-		engine/test/browser.ts) need engine app ;;
-		engine/test/*) need engine ;;
+		# So the browser test, and patience.ts, which it imports from engine/test/ (#1217), run the App job too: the
+		# test needs the probe, which that job builds and runs, and reads it at app/.build/debug/pi2-browser-probe.
+		# What either imports from engine/src/ or engine/scripts/ is under engine/* below, which runs every job.
+		# scripts/test-ci-changes checks that every file of engine/test/ the browser test reaches is on this line. The
+		# other way round is not needed: app/Sources/BrowserKit/ and app/Sources/pi2-browser-probe/ are under app/
+		# below, which already needs the App job, and no other macOS job's steps read them. Matched in any letter case,
+		# as the phone's list is: engine/test/Browser.ts is browser.ts on the runner's disk. The folder is matched as
+		# written, so an engine/ or test/ in another case is on no list and runs every job.
+		engine/test/*)
+			shopt -s nocasematch
+			case $file in
+			engine/test/browser.ts | engine/test/patience.ts) need engine app ;;
+			*) need engine ;;
+			esac
+			shopt -u nocasematch ;;
 		# The rest of the engine: the Engine job type-checks and tests it; the App job runs it
 		# (pi2-remote-helper-check --engine ../engine/src/main.ts) and build.sh copies engine/src, package.json,
 		# package-lock.json and runs engine/scripts/patch-dependencies.ts into the release bundle; the protocol test
