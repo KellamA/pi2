@@ -81,19 +81,30 @@ struct PushInbox: Sendable {
     }
 
     /// The notices kept under `pairing`, the pairing of now, oldest first, for the app to merge into its store,
-    /// unlocked. Every one read is removed, those of another pairing or of none too, unshown (#1128).
-    func take(pairing: String) throws -> [Entry] {
+    /// unlocked. Remove the files only after the merge succeeds, so a failed store write can be retried. Notices
+    /// of another pairing or of none are removed unshown (#1128).
+    @discardableResult
+    func take(pairing: String, merging: ([Entry]) throws -> Void = { _ in }) throws -> [Entry] {
         let manager = FileManager.default
         guard manager.fileExists(atPath: folder.path) else { return [] }
         var entries: [Entry] = []
+        var files: [URL] = []
         for name in try manager.contentsOfDirectory(atPath: folder.path) where name.hasSuffix(".json") {
             let file = folder.appending(path: name)
-            if let entry = try? JSONDecoder().decode(Entry.self, from: Data(contentsOf: file)), entry.pairing == pairing {
+            // A file that could not be read (for example, if the phone locked) has not been taken.
+            guard let data = try? Data(contentsOf: file) else { continue }
+            if let entry = try? JSONDecoder().decode(Entry.self, from: data), entry.pairing == pairing {
                 entries.append(entry)
             }
-            try manager.removeItem(at: file)
+            files.append(file)
         }
-        return entries.sorted { ($0.at, $0.item) < ($1.at, $1.item) }
+        entries.sort { ($0.at, $0.item) < ($1.at, $1.item) }
+        try merging(entries)
+        for file in files {
+            do { try manager.removeItem(at: file) }
+            catch CocoaError.fileNoSuchFile { continue } // The extension can forget a file as the pairing ends.
+        }
+        return entries
     }
 
     /// Removes the notices of every pairing but `pairing` (any, with none now), and those that name none: as pi² comes

@@ -13,6 +13,8 @@ struct StoreManifest: Codable, Equatable, Sendable {
     var lastHeard: Date?
     /// When the Outbox last changed, so that an Outbox untouched for seven days goes with the cache, without its key.
     var outboxChangedAt: Date?
+    /// The date of the newest notice kept, so an expired notices file can go without opening it.
+    var newestNoticeAt: Date?
     /// The highest number of a Mac's state the phone has shown (5.3, RemoteKit's `StateNumbers.shown`): a state with a
     /// lower one is refused, so a relay cannot hand back an old one, after a restart too.
     var shownState: Int64?
