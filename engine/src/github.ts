@@ -52,6 +52,8 @@ import {
 	type WorkAction,
 	type WorkItem,
 	type WorkState,
+	type WorkTier,
+	WORK_TIERS,
 	Work,
 	workNews,
 	workNewsText,
@@ -203,7 +205,7 @@ export function parseRepository(value: string): Repository | undefined {
 	return match === null ? undefined : { owner: match[1]!, name: match[2]!.replace(/\.git$/, "") };
 }
 
-// ---- The labels of scripts/issue (docs/issue-classes.md)
+// ---- The labels of scripts/issue (docs/issue-tiers.md)
 
 const STATUS_LABELS: Record<string, { color: string; description: string }> = {
 	"in progress": { color: "fbca04", description: "Being worked on now" },
@@ -211,14 +213,16 @@ const STATUS_LABELS: Record<string, { color: string; description: string }> = {
 	blocked: { color: "b60205", description: "Cannot go on until something else changes" },
 	backlog: { color: "ededed", description: "Not started; a candidate for later" },
 };
-const CLASS_LABELS: Record<string, { color: string; description: string }> = {
-	"local model": { color: "0e8a16", description: "A model on this Mac can do it" },
-	"cloud model": { color: "1d76db", description: "It needs a cloud model" },
+const TIER_LABELS = {
+	"tier 1": { color: "b60205", description: "Difficulty tier 1 (hardest)" },
+	"tier 2": { color: "d93f0b", description: "Difficulty tier 2" },
+	"tier 3": { color: "fbca04", description: "Difficulty tier 3" },
+	"tier 4": { color: "0e8a16", description: "Difficulty tier 4 (easiest)" },
 };
 /** The label scripts/issue puts on the issues agents open, file and take: the tool does the same (#604). */
 const AGENT_LABEL: Record<string, { color: string; description: string }> = { agent: { color: "5319e7", description: "Opened by an agent session" } };
 const STATUS_OF: Partial<Record<WorkState, string>> = { open: "backlog", in_progress: "in progress", waiting: "waiting", blocked: "blocked" };
-const classLabel = (value: WorkItem["class"]) => (value === "local" ? "local model" : value === "cloud" ? "cloud model" : null);
+const tierLabel = (tier: WorkTier) => `tier ${tier}` as const;
 
 // ---- What GitHub answers
 
@@ -459,7 +463,7 @@ export function issueItem(issue: GhIssue, intents: Record<string, Intent>): Work
 		title: issue.title,
 		text: plain(issue.body ?? ""),
 		state,
-		class: labels.includes("local model") ? "local" : labels.includes("cloud model") ? "cloud" : null,
+		tier: WORK_TIERS.find((tier) => labels.includes(tierLabel(tier))) ?? null,
 		takenBy: held ? holderOf(holding(standing(comments))) : null,
 		notes: comments
 			.filter((comment) => !BOOKKEEPING.has(comment.role ?? "") && !(comment.role === undefined && comment.text.startsWith("**Done.**")))
@@ -974,7 +978,7 @@ async function ensureLabels(project: Project): Promise<void> {
 	if (labelled.has(name)) return;
 	const cwd = folderOf(project);
 	const have = new Set(json<{ name: string }[]>(await gh(["label", "list", "--repo", name, "--limit", "200", "--json", "name"], cwd)).map((label) => label.name));
-	for (const [label, { color, description }] of Object.entries({ ...AGENT_LABEL, ...STATUS_LABELS, ...CLASS_LABELS })) {
+	for (const [label, { color, description }] of Object.entries({ ...AGENT_LABEL, ...STATUS_LABELS, ...TIER_LABELS })) {
 		if (!have.has(label)) await gh(["label", "create", label, "--repo", name, "--color", color, "--description", description, "--force"], cwd);
 	}
 	labelled.add(name);
@@ -1016,19 +1020,19 @@ async function recordGithub(tx: Tx, project: Project, by: Who, call: Call | unde
 }
 
 /**
- * The labels to add and take off for an issue to read as `state` and `cls`, from those it has, and `extra` added. A
+ * The labels to add and take off for an issue to read as `state` and `tier`, from those it has, and `extra` added. A
  * closed state has no status label, so finishing or closing takes it off (#604).
  */
-function labelChange(have: string[], state: WorkState | null, cls: WorkItem["class"] | undefined, extra: string[] = []): { add: string[]; remove: string[] } {
+function labelChange(have: string[], state: WorkState | null, tier: WorkItem["tier"] | undefined, extra: string[] = []): { add: string[]; remove: string[] } {
 	const want = new Set<string>(extra);
 	const drop = new Set<string>();
 	if (state !== null) {
 		const status = STATUS_OF[state];
 		for (const label of Object.keys(STATUS_LABELS)) (label === status ? want : drop).add(label);
 	}
-	if (cls !== undefined) {
-		const label = classLabel(cls);
-		for (const one of Object.keys(CLASS_LABELS)) (one === label ? want : drop).add(one);
+	if (tier !== undefined) {
+		const label = tier === null ? null : tierLabel(tier);
+		for (const one of Object.keys(TIER_LABELS)) (one === label ? want : drop).add(one);
 	}
 	return { add: [...want].filter((label) => !have.includes(label)), remove: [...drop].filter((label) => have.includes(label)) };
 }
@@ -1084,11 +1088,11 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	const text = typeof args.text === "string" ? args.text : undefined;
 	const comment = async (key: string, role: string, said: string, extra: Record<string, unknown> = {}) =>
 		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra });
-	const labels = async (state: WorkState | null, cls?: WorkItem["class"], extra: string[] = []) => {
+	const labels = async (state: WorkState | null, tier?: WorkItem["tier"], extra: string[] = []) => {
 		const now = await viewIssue(project, number!);
-		const change = labelChange((now.labels ?? []).map((label) => label.name), state, cls, extra);
+		const change = labelChange((now.labels ?? []).map((label) => label.name), state, tier, extra);
 		if (change.add.length === 0 && change.remove.length === 0) return;
-		await write(project, step(`labels:${state}:${cls}`), "issue.labels", { ...base, number, ...change, summary: `labelling #${number}` });
+		await write(project, step(`labels:${state}:${tier}`), "issue.labels", { ...base, number, ...change, summary: `labelling #${number}` });
 	};
 	/** "Worker, in conversation 146", or "the person": who did it, as the tool's one-line comments say. */
 	const whoDid = by.kind === "agent" ? `${names(by.agentId)}, in conversation ${by.conversationId}` : "the person";
@@ -1098,7 +1102,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	switch (action) {
 		case "file": {
 			// An agent's issue carries the `agent` label, as scripts/issue's do (#604).
-			const labelsOf = ["backlog", ...(by.kind === "agent" ? ["agent"] : []), ...(after.class === null ? [] : [classLabel(after.class)!])];
+			const labelsOf = ["backlog", ...(by.kind === "agent" ? ["agent"] : []), ...(after.tier === null ? [] : [tierLabel(after.tier)])];
 			const made = (await write(project, step("create"), "issue.create", { ...base, title: publicText(after.title), body: compose(project, by, after.text, step("create")), labels: labelsOf, summary: `filing “${short(after.title)}”` })) as { number: number };
 			number = made.number;
 			break;
@@ -1211,7 +1215,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			break;
 		}
 		case "classify":
-			await labels(null, after.class);
+			await labels(null, after.tier);
 			break;
 	}
 

@@ -72,7 +72,7 @@ struct WorkTests {
         let event = try json("""
             {"projects": {"p-1": {"state": "ok", "readAt": \(ms - 180_000), "reading": true, "error": null,
               "issues": [
-                {"id": 7, "title": "Open one", "text": "", "state": "open", "class": "local", "takenBy": null, "notes": [], "updatedAt": \(ms - 60_000)},
+                {"id": 7, "title": "Open one", "text": "", "state": "open", "tier": 4, "takenBy": null, "notes": [], "updatedAt": \(ms - 60_000)},
                 {"id": 8, "title": "Newer open one", "text": "", "state": "open", "takenBy": null, "notes": [], "updatedAt": \(ms - 1000)},
                 {"id": 9, "title": "Held", "state": "in_progress", "takenBy": {"agentId": "forge", "conversationId": 21}, "notes": [], "updatedAt": \(ms)},
                 {"id": 3, "title": "Closed", "state": "done", "takenBy": null, "notes": [], "result": "Shipped.", "updatedAt": \(ms), "partial": true}],
@@ -112,7 +112,8 @@ struct WorkTests {
 
         #expect(listing.unknown.map(\.summary) == ["merging pull request #12"])
         #expect(try #require(listing.item(3)).partial)
-        #expect(try #require(listing.item(7)).modelClass == "local")
+        #expect(try #require(listing.item(7)).tier == 4)
+        #expect(try #require(listing.item(7)).tierLabel == "Tier 4")
     }
 
     @Test func gitHubOutOfReachKeepsTheLastReadAndSaysWhy() throws {
@@ -201,7 +202,7 @@ struct WorkTests {
 
         #expect(await WorkRequests.create(engine, project: "p-1", title: "File it", text: "Why") == "Refused for the test.")
         #expect(await WorkRequests.act(engine, project: "p-1", item: 3, "close", ["as": "dropped"]) == "Refused for the test.")
-        #expect(await WorkRequests.act(engine, project: "p-1", item: 3, "classify", ["class": NSNull()]) == "Refused for the test.")
+        #expect(await WorkRequests.act(engine, project: "p-1", item: 3, "classify", WorkItemScreen.tierParameters(nil)) == "Refused for the test.")
         #expect(await WorkRequests.assign(engine, project: "p-1", item: 1, agent: "atlas") == .refused("Refused for the test."))
         #expect(await WorkRequests.refresh(engine, project: "p-1") == "Refused for the test.")
         #expect(await WorkRequests.show(engine, project: "p-1", number: 600) == "Refused for the test.")
@@ -215,7 +216,7 @@ struct WorkTests {
         #expect(sent[1].params["id"] as? Int == 3)
         #expect(sent[1].params["action"] as? String == "close")
         #expect(sent[1].params["as"] as? String == "dropped")
-        #expect(sent[2].params["class"] is NSNull)
+        #expect(sent[2].params["tier"] is NSNull)
         #expect(sent[3].params["action"] as? String == "assign")
         #expect(sent[3].params["agentId"] as? String == "atlas")
         // No folder of its own: the engine gives the same default an agent's `assign` gets, as from the Mac's Give.
@@ -309,13 +310,13 @@ struct WorkTests {
 
         // The person's actions, each from the states the table allows.
         #expect(await WorkRequests.act(engine, project: project.id, item: filed.id, "note", ["text": "Friday at ten."]) == nil)
-        #expect(await WorkRequests.act(engine, project: project.id, item: filed.id, "classify", ["class": "cloud"]) == nil)
+        #expect(await WorkRequests.act(engine, project: project.id, item: filed.id, "classify", WorkItemScreen.tierParameters(2)) == nil)
         #expect(await WorkRequests.act(engine, project: project.id, item: filed.id, "resume") == "#\(filed.id) is open. Take or assign it first.")
         #expect(await WorkRequests.act(engine, project: project.id, item: filed.id, "close", ["as": "dropped"]) == nil)
         #expect(try await eventually { engine.workListing(project).item(filed.id)?.state == "dropped" })
         let dropped = try #require(engine.workListing(project).item(filed.id))
         #expect(dropped.notes.map(\.text) == ["Friday at ten."] && dropped.notes.first?.agentId == nil)
-        #expect(dropped.modelClass == "cloud")
+        #expect(dropped.tierLabel == "Tier 2")
         #expect(await WorkRequests.act(engine, project: project.id, item: filed.id, "close", ["as": "done"]) == "#\(filed.id) is dropped. Reopen it first.")
         #expect(await WorkRequests.act(engine, project: project.id, item: filed.id, "reopen") == nil)
         #expect(await WorkRequests.act(engine, project: project.id, item: 999, "note", ["text": "x"]) == "Unknown work item: #999")
@@ -338,6 +339,21 @@ struct WorkTests {
         _ = try await engine.call("projects.watch", ["projectId": project.id, "tabs": ["work"]])
         #expect(transport.world.unanswered.isEmpty)
         #expect(DemoScript.answeredTwice.isEmpty)
+    }
+
+    @Test func difficultyTierReadingAndActions() throws {
+        for tier in 1...4 {
+            let item = try #require(WorkPiece(.object(["id": .number(1), "title": .string("Example"), "tier": .number(Double(tier))])))
+            #expect(item.tierLabel == "Tier \(tier)")
+            #expect(WorkItemScreen.tierParameters(item.tier)["tier"] as? Int == tier)
+        }
+        let oldItem: [String: JSONValue] = ["id": .number(1), "title": .string("Old issue"), "class": .string("cloud")]
+        #expect(try #require(WorkPiece(.object(oldItem))).tierLabel == "No tier")
+        for invalid in [JSONValue.null, .number(0), .number(5), .number(2.5), .string("2"), .bool(true)] {
+            let item = try #require(WorkPiece(.object(oldItem.merging(["tier": invalid]) { _, new in new })))
+            #expect(item.tierLabel == "No tier")
+            #expect(WorkItemScreen.tierParameters(item.tier)["tier"] is NSNull)
+        }
     }
 
     @Test func wordsReadAsTheMacs() {

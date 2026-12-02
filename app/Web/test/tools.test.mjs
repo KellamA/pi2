@@ -303,6 +303,15 @@ test("a command's non-zero exit that is not a failure is said quietly, and one t
 	assert.equal(T.describe(call("bash", grep), "failed", { text: "<harness>\n[error] Command exited with code 1\n</harness>", isError: true }, null).exit, "");
 });
 
+test("work cards show the numeric tier sent and the engine's answer", () => {
+	const args = { action: "classify", id: 7, tier: 3 };
+	const answer = "Classified #7 “Check the list”: tier 3.";
+	const sections = T.detailFor(call("work", args), "done", { text: answer }, null);
+	assert.deepEqual(sections.map((section) => section.label), ["Input", "Output"]);
+	assert.deepEqual(JSON.parse(sections[0].text), args);
+	assert.equal(sections[1].text ?? sections[1].output, answer);
+});
+
 test("scheduling: one-line summaries, what a row opens to, and the approval card", () => {
 	const args = { title: "Morning  news\nbrief", prompt: " Sum up the news. ", repeat: "daily", time: "07:00" };
 	const made = { text: "Scheduled …", details: { id: "s1", title: "Morning news brief", when: "every day at 07:00" } };

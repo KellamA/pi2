@@ -199,7 +199,7 @@ enum DemoNeeds {
             var items = projects[project] as? [[String: Any]] ?? []
             number = (items.compactMap { ($0["id"] as? NSNumber)?.intValue }.max() ?? 0) + 1
             items.append([
-                "id": number, "title": title, "text": arguments["text"] as? String ?? "", "state": "open", "class": NSNull(),
+                "id": number, "title": title, "text": arguments["text"] as? String ?? "", "state": "open", "tier": NSNull(),
                 "takenBy": NSNull(), "notes": [Any](), "result": NSNull(),
                 "filedBy": ["kind": "agent", "agentId": need["agentId"] ?? NSNull(), "conversationId": need["conversationId"] ?? NSNull()],
                 "createdAt": world.now, "updatedAt": world.now, "closedAt": NSNull(),
@@ -207,7 +207,7 @@ enum DemoNeeds {
             projects[project] = items
             event["projects"] = projects
         }
-        return "Filed #\(number) “\(title)”, not classified."
+        return "Filed #\(number) “\(title)”, no tier."
     }
 
     /// The asking conversation is told the answer, as a message the demo model answers.
