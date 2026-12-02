@@ -11,8 +11,8 @@
 // its report said, cut off between two projects' commits (the engine killed there) and finished by the next start,
 // which makes no second copy; stopped between its commits and the copying of the variables' values, which the next
 // start finishes; `settings.json`'s switch written for the versions before; what the last version reads (the library,
-// the agents and the notes) as it was, but for the fields it does not read and the project agents. A second start writes
-// nothing. Then conversations made later, a fork, a deleted project's, and one left in no project carried at the next
+// the agents and the notes) as it was, but for the fields it does not read and the project agents, and the line each
+// agent made says in `engine.log` (#1215). A second start writes nothing. Then conversations made later, a fork, a deleted project's, and one left in no project carried at the next
 // start. Then the owner's case, a folder where the switch was turned on and off again and carrying over ran long ago: a
 // fresh copy is made, settings.json's switch written, and nothing changes but a stray and a sub-chat made with the switch
 // off, which is given its project's copy. A copy that fails once its folder is made, and one an engine is killed in the
@@ -496,6 +496,16 @@ try {
 		if (row.chat) assert.equal(row.projectId, null, "a chat is in no project");
 	}
 	step("the run did what the report said: its projects, copies, orchestrators, notes and conversations, and nothing else");
+
+	// Each agent the carry-over made has its line in engine.log (#1215): a project's copy of a template, and a project's
+	// default orchestrator, saying the carry-over made it with what it may reach, and never the person.
+	const carryLines = readFileSync(logPath, "utf8").split("\n").filter((line) => line.includes(": made by the carry-over: "));
+	const carryLineIds = carryLines.map((line) => /agent (\S+): made by the carry-over: /.exec(line)![1]!);
+	for (const agent of client.events.agents.agents.filter((each: any) => each.projectId !== undefined)) {
+		assert.ok(carryLineIds.includes(agent.id), `a line saying the carry-over made ${agent.id}`);
+	}
+	for (const line of carryLines) assert.match(line, /\[pi2-engine\] agent \S+: made by the carry-over: \S/, "each with the settings it was made with");
+	step("every agent the carry-over made, a copy or a default orchestrator, says so in a line of its own");
 
 	// ---- What the last version with the switch reads, as it was
 
