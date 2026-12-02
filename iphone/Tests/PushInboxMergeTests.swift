@@ -436,11 +436,13 @@ struct PushInboxMergeTests {
     }
 
     /// A notice's file is of the class `completeUnlessOpen` (B), set with `fcntl` on the file made (#1254). On a phone
-    /// `keep` sets it; on the simulator it sets none, since the simulator's files are the Mac's, which holds a file of
-    /// class B closed while the Mac is locked (`EPERM`), so a simulator on a locked Mac could not read its own inbox.
-    /// Shown here with the write `keep` makes: given the class, the file either opens and is of class B (the Mac
-    /// unlocked, or a phone), or does not open, with `EPERM` (the Mac locked); given none, it keeps the class it was made
-    /// with (C on the simulator) and opens. Both sides were seen on the simulator, on a Mac locked and unlocked.
+    /// `keep` sets it; on the simulator it sets none (`keptClass` is nil), since the simulator's files are the Mac's,
+    /// which holds a file of class B closed while the Mac is locked (`EPERM`), so a simulator on a locked Mac could not
+    /// read its own inbox. With the write `keep` makes, the simulator is held only to what held on every Mac it ran on:
+    /// given the class, the write does not throw, and the file then either opens or is refused with `EPERM`; given none,
+    /// it opens. What class a Mac's volume then reports is the Mac's: seen were a file that opened and read back as B (a
+    /// Mac unlocked), one refused with `EPERM` (a Mac locked), and, on a GitHub-hosted runner (a virtual machine), one
+    /// that opened and did not read back as B. So the class read back is checked on a phone only, which no CI runs.
     @Test func aKeptNoticeIsCompleteUnlessOpen() throws {
         let files = Files()
         defer { files.cleanUp() }
@@ -458,19 +460,27 @@ struct PushInboxMergeTests {
 
         try PushInbox.write(Data("{}".utf8), as: "none", in: directory, protection: nil)
         let plain = openat(directory, "none", O_RDONLY | O_CLOEXEC)
-        #expect(plain >= 0)
+        let plainFailure = errno
+        #expect(plain >= 0, "given no class, the file opens (errno \(plainFailure))")
         if plain >= 0 {
-            #expect(fcntl(plain, F_GETPROTECTIONCLASS) != PushInbox.protectionClass)
+            #if !targetEnvironment(simulator)
+            let plainClass = fcntl(plain, F_GETPROTECTIONCLASS)
+            #expect(plainClass != PushInbox.protectionClass, "given no class, not B (read \(plainClass))")
+            #endif
             close(plain)
         }
 
         try PushInbox.write(Data("{}".utf8), as: "b", in: directory, protection: PushInbox.protectionClass)
         let protected = openat(directory, "b", O_RDONLY | O_CLOEXEC)
+        let protectedFailure = errno
         if protected >= 0 {
-            defer { close(protected) }
-            #expect(fcntl(protected, F_GETPROTECTIONCLASS) == PushInbox.protectionClass, "opened: of class B")
+            #if !targetEnvironment(simulator)
+            let protectedClass = fcntl(protected, F_GETPROTECTIONCLASS)
+            #expect(protectedClass == PushInbox.protectionClass, "opened: of class B (read \(protectedClass))")
+            #endif
+            close(protected)
         } else {
-            #expect(errno == EPERM, "not opened: only as a protected file is refused")
+            #expect(protectedFailure == EPERM, "not opened: only as a protected file is refused (errno \(protectedFailure))")
         }
     }
 
