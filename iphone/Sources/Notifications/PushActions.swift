@@ -150,8 +150,10 @@ enum PushActions {
     }
 
     /// Whether the Outbox's item `id` left the phone for the Mac: waiting in the mailbox, or no longer in the Outbox
-    /// (taken: by the channel, or by the Mac's receipt). One the Outbox still sends, or that was not sent, did not.
+    /// (taken: by the channel, or by the Mac's receipt). One the Outbox still sends, or that was not sent, did not; nor
+    /// is anything known while the store is closed (the phone locked during the round), which empties it in memory.
     static func wentFromThePhone(_ id: String, in outbox: Outbox) -> Bool {
+        guard outbox.store.isOpen else { return false }
         guard let item = outbox.items.first(where: { $0.id == id }) else { return true }
         if case .inMailbox = item.state { return true }
         return false

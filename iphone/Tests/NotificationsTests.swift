@@ -586,6 +586,27 @@ struct NotificationsTests {
         #expect(said.withLock { $0.isEmpty }, "nothing said of an answer in the mailbox: \(said.withLock { $0 })")
     }
 
+    /// The phone locked while the action's round still runs (its put waiting for the relay): the store closes and empties
+    /// its Outbox in memory, but the answer never left the phone, so the notification stays and the person is told it is
+    /// not sent yet (#1254's security read of item 27). An item the closed store no longer lists is not one delivered.
+    @Test func anAnswerWhoseStoreClosedDuringTheRoundIsSaidNotSent() async throws {
+        let (engine, outbox, store) = try awaySession(
+            needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])])
+        let ends = mailboxEnds(presence: SoftwarePresenceKey())
+        let courier = PushMailbox(ends: { ends.ends }, put: { _, _, _ in
+            store.close()
+            throw PushMailbox.NotSent()
+        })
+        var taken: Set<String> = []
+        var said: [String] = []
+        await PushActions.run(
+            response(.allowOnce), session: engine, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
+            takeAway: { taken = $0 }, tell: { said.append($0) }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(!store.isOpen && outbox.items.isEmpty, "the closed store lists nothing")
+        #expect(taken.isEmpty, "the notification stays")
+        #expect(said.count == 1 && said.first?.contains("not sent yet") == true, "\(said)")
+    }
+
     /// A tap and **Open** answer nothing, even with a card waiting and a session open.
     @Test func aTapAndOpenAnswerNothing() async throws {
         let transport = CardTransport(needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])])
