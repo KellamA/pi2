@@ -1490,6 +1490,13 @@ struct ConnectionTests {
         }
         #expect(opened == 1 && ends == 0, "one session, and none ended: \(opened) opened, \(ends) ended")
         #expect(resumed <= 1, "resumed once at most, by the move: \(resumed)")
+        // That resume is the move, so the session is at the Mac's address: one over the relay, after a socket dropped, is not
+        // what this test lets through (#1254).
+        if resumed == 1 {
+            #expect(
+                await Wait.until { if case .connected(.direct, _) = connection.connection { true } else { false } },
+                "the one resume is the move to the Mac's address: \(connection.connection)")
+        }
         if resumed == 0, case .connected(.direct, _) = connection.connection {
             #expect(relay.fromPhone.withLock { $0 }.allSatisfy { $0 == 1 }, "the relay's channel carried the handshake's first message alone: no attach, no bye")
         }
@@ -1980,6 +1987,131 @@ struct ConnectionTests {
         #expect(await Wait.until(10) { relay.connections.withLock { $0 } == 2 && path.status.ready }, "and the next socket is ready")
     }
 
+    /// A relay connection kept for a stop's last words (#1188) whose drop the client could not report, the client's word
+    /// that it opens the next socket lost too, so that the next socket's `ready` is the first the path hears of it (#1254,
+    /// from #1274's read). That `ready` is taken for the drop, which stops the kept path as a reported drop does; the path
+    /// is then not marked ready on the next socket, where it would give the tokens again with its client stopping.
+    @Test func aKeptConnectionWhoseDropWentUnreportedIsNotMadeReadyAgain() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        var record = paired.record
+        record.relay = "wss://relay.example.dev/v1"
+        let relay = FloodingRelay(flood: 8, held: true)
+        var options = RelayOptions()
+        options.eventBuffer = 2
+        options.backoff = RelayBackoff(first: 100, longest: 200)
+        let linkOpen = Mutex(false)
+        let statuses = Mutex<[RelayPath.Status]>([])
+        // The reader is held at the first ready, the test's link open, while the relay floods the client's buffer of 2
+        // behind it: the client closes that socket and asks for the next, and its words of both, `disconnected` and
+        // `connecting`, find no room.
+        let path = try RelayPath(
+            mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay, options: options,
+            changed: { status in
+                let first = statuses.withLock { statuses in
+                    statuses.append(status)
+                    return statuses.count == 1
+                }
+                guard first else { return }
+                let end = Date().addingTimeInterval(10)
+                while !linkOpen.withLock({ $0 }), Date() < end { usleep(5_000) }
+                relay.floodNow()
+                while relay.connections.withLock({ $0 }) < 2, Date() < end { usleep(5_000) }
+            })
+        path.holdThisSocketOnly()
+        path.start()
+        defer { path.stop() }
+        #expect(await Wait.until(10) { path.status.ready })
+        let link = try await path.openLink(within: .seconds(5))
+        linkOpen.withLock { $0 = true }
+        // The reader takes the two messages the buffer held; only then does the next socket come ready, with room for its
+        // word.
+        for _ in 0..<2 { #expect(try await link.inbox.next(within: .seconds(10)) != nil) }
+        relay.letTheNextIn()
+        #expect(await Wait.until(10) { path.isStopped }, "the drop no one reported stopped the kept path")
+        #expect(await Wait.until(10) { link.inbox.isFinished }, "and closed the channel on it")
+        // What the path says after the drop is its client's stop, not a ready on a path already stopped.
+        #expect(await Wait.until(10) { statuses.withLock { $0.count } >= 3 })
+        #expect(
+            statuses.withLock { $0.prefix(3).map(\.ready) } == [true, false, false],
+            "ready, the drop, the stop: \(statuses.withLock { $0.map(\.ready) })")
+        #expect(!path.status.ready)
+        #expect(relay.connections.withLock { $0 } == 2, "the client stopped there")
+    }
+
+    /// The client's buffer overflows in the middle of a session over the relay, its words that the socket dropped and that
+    /// it opens the next lost with the rest, as on a phone whose relay path falls behind (#1254, from #1274's read; with
+    /// room for a few hundred events, not the 100,000 of `routes()`). The session goes on as after any drop of its channel
+    /// (iphone-app.md, "Moving between paths mid-session"): resumed over the next socket, with every line once, and the
+    /// tokens given again once on it, none twice on one socket.
+    @Test func anOverflowMidSessionResumesItWithEveryLineAndTokenOnce() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        // Room for every event the attach brings, so that the only overflow is the one made below.
+        let hold = OverflowHold(relay, room: Self.overflowRoom)
+        var routes = ConnectionTests.routes()
+        routes.relayConnector = hold
+        routes.relayOptions.eventBuffer = Self.overflowRoom
+        routes.relayOptions.backoff = RelayBackoff(first: 100, longest: 200)
+        // No address and no Bonjour: the session is on the relay, and stays there.
+        var record = paired.record
+        record.addresses = []
+        record.relay = "wss://relay.example.dev/v1"
+        let token = TestDeviceToken(Self.firstToken)
+        let activities = LiveActivityTokens()
+        let activity = ItemID.random()
+        activities.give(Self.activityToken, for: activity.text)
+        let connection = try RemoteConnection(
+            record: record, keys: try #require(try paired.keys.keys()), keyStore: paired.keys, store: paired.store, routes: routes,
+            pushTokens: Self.tokens(token), activityTokens: Self.activities(activities))
+        connection.backoff = RelayBackoff(first: 100, longest: 400)
+        let app = AppSession()
+        let transport = connection.transport()
+        app.start(transport, as: .connecting)
+        RelayPath.$beforeEachEvent.withValue({ await hold.before($0) }) { connection.start() }
+        defer { connection.stop() }
+        #expect(await Wait.until { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
+        #expect(await Wait.until { !app.engine.projects.isEmpty && Int(transport.received) == paired.mac.sentInSession })
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 && relay.activities.withLock { $0.count } == 1 })
+        let before = transport.received
+        #expect(hold.eventsBeforeHold < Self.overflowRoom, "all the attach brought fit in the room: \(hold.eventsBeforeHold) events")
+
+        // The reader held, the Mac sends more than the client holds for it.
+        hold.hold()
+        for n in 0..<(Self.overflowRoom + 50) { paired.mac.sendEvent(#"{"event":"pi2-test","n":\#(n)}"#) }
+        #expect(await Wait.until(30) { relay.connections.withLock { $0 } == 2 }, "the client gave up the flooded socket and opened the next")
+        #expect(relay.closed.withLock { $0 } == 1 && relay.dropped.withLock { $0 } == 0, "closed by the client, for its buffer")
+        #expect(hold.lostTheirWord, "its words of the drop and of the next socket were lost")
+
+        // The session, resumed on the next socket.
+        #expect(
+            await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 2 && connection.connection == .connected(.relay, relayReachable: true) },
+            "resumed over the relay: \(connection.connection)")
+        let attaches = paired.mac.state.withLock { $0.attaches }
+        #expect(attaches.map { $0.session != nil } == [false, true], "the one session, resumed")
+        #expect(paired.mac.state.withLock { $0.sessionEnds } == 0)
+        #expect(connection.transport() === transport, "the same session, so the same transport")
+        #expect(
+            await Wait.until(30) { Int(transport.received) == paired.mac.sentInSession },
+            "every line the Mac sent came: \(transport.received) of \(paired.mac.sentInSession)")
+        #expect(Int(transport.received - before) >= Self.overflowRoom + 50, "the lines sent in the overflow among them")
+
+        // The tokens: once on each socket.
+        #expect(await Wait.until(30) { relay.tokens.withLock { $0.count } == 2 && relay.activities.withLock { $0.count } == 2 })
+        try await Task.sleep(for: .seconds(1))
+        #expect(Self.given(relay.tokens.withLock { $0 }).map(\.connection) == [1, 2], "the device token once on each socket")
+        #expect(Self.said(relay.activities.withLock { $0 }).map(\.connection) == [1, 2], "the activity's token once on each socket")
+        #expect(Int(transport.received) == paired.mac.sentInSession, "and no line twice")
+        #expect(paired.mac.state.withLock { $0.attaches.count } == 2)
+        #expect(relay.connections.withLock { $0 } == 2)
+        #expect(try Self.presenceSignedOncePerChannel(paired) == nil)
+    }
+
+    /// The relay client's room in `anOverflowMidSession…`: more events than the attach brings (the recorded session's
+    /// lines and the channel's own), so that nothing overflows but what the test floods.
+    static let overflowRoom = 2_000
+
     /// The relay drops a connection kept for a stop just as pi² opens again (#1254, from #1257's read): the drop has
     /// decided to stop that connection when the next session would take it back. The two are decided under one lock, so
     /// the next session is not handed a connection that is then stopped under it, which would leave it no relay until the
@@ -2053,14 +2185,21 @@ struct ConnectionTests {
 
 /// A relay in memory whose first socket, once ready, sends `flood` channel messages at once (#1273): more than a client
 /// with a small event buffer holds for a reader that is busy, so that the client closes that socket and opens another.
+///
+/// `held` (#1254): the first socket floods only at `floodNow()`, and every later one answers its hello only once
+/// `letTheNextIn()` was called, each at the test's word.
 final class FloodingRelay: RelayConnector {
     let flood: Int
+    let held: Bool
     let connections = Mutex(0)
     /// How many of its sockets the client closed.
     let closed = Mutex(0)
+    /// With `held`: the first socket, for `floodNow`; a later one whose hello waits; and whether hellos are answered.
+    fileprivate let gate = Mutex<(first: FloodingSocket?, waiting: FloodingSocket?, open: Bool)>((nil, nil, false))
 
-    init(flood: Int) {
+    init(flood: Int, held: Bool = false) {
         self.flood = flood
+        self.held = held
     }
 
     func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
@@ -2068,28 +2207,59 @@ final class FloodingRelay: RelayConnector {
             count += 1
             return count
         }
-        return FloodingSocket(relay: self, flood: number == 1 ? flood : 0)
+        let socket = FloodingSocket(relay: self, flood: number == 1 && !held ? flood : 0, helloWaits: held && number > 1)
+        if number == 1 { gate.withLock { $0.first = socket } }
+        return socket
+    }
+
+    /// The first socket's flood, now (`held`).
+    func floodNow() {
+        gate.withLock { $0.first }?.pushFlood(flood)
+    }
+
+    /// Answers the hello of a later socket, now or as it comes (`held`).
+    func letTheNextIn() {
+        let waiting = gate.withLock { gate in
+            gate.open = true
+            defer { gate.waiting = nil }
+            return gate.waiting
+        }
+        waiting?.challenge()
     }
 }
 
 final class FloodingSocket: RelaySocket {
     private let relay: FloodingRelay
     private let flood: Int
+    private let helloWaits: Bool
     private let frames = Inbox<RelayFrame>()
 
-    init(relay: FloodingRelay, flood: Int) {
+    init(relay: FloodingRelay, flood: Int, helloWaits: Bool = false) {
         self.relay = relay
         self.flood = flood
+        self.helloWaits = helloWaits
+    }
+
+    fileprivate func challenge() {
+        frames.push(.text(JSON.text(.object([("challenge", .string(Base64URL.encode(Bytes.random(32))))]))))
+    }
+
+    fileprivate func pushFlood(_ count: Int) {
+        for index in 0..<count { frames.push(.binary(Data([UInt8(index), 1, 2, 3]))) }
     }
 
     func send(_ frame: RelayFrame) async throws {
         guard !frames.isFinished else { throw RelaySocketClosed() }
         guard case let .text(text) = frame else { return }
         if text.hasPrefix(#"{"hello""#) {
-            frames.push(.text(JSON.text(.object([("challenge", .string(Base64URL.encode(Bytes.random(32))))]))))
+            let now = !helloWaits || relay.gate.withLock { gate in
+                if !gate.open { gate.waiting = self }
+                return gate.open
+            }
+            if now { challenge() }
         } else if text.hasPrefix(#"{"proof""#) {
             frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
-            for index in 0..<flood { frames.push(.binary(Data([UInt8(index), 1, 2, 3]))) }
+            pushFlood(flood)
         } else if text.hasPrefix(#"{"ping""#) {
             frames.push(.text(JSON.text(.object([("pong", .object([]))]))))
         }
@@ -2103,6 +2273,61 @@ final class FloodingSocket: RelaySocket {
     func close() {
         if !frames.isFinished { relay.closed.withLock { $0 += 1 } }
         frames.finish()
+    }
+}
+
+/// The relay in memory, with the relay path's reader held from `hold()` on (`RelayPath.beforeEachEvent`), as a busy
+/// phone's can be (#1254): at the client's next event, until the client has given up that socket and asks for the next;
+/// and that next socket opened only once the reader has come to every event the client's buffer (`room`) held. So the
+/// client's words that the socket dropped and that it opens the next one find no room, and the next socket's `ready` does.
+final class OverflowHold: RelayConnector {
+    let relay: PassingRelay
+    let room: Int
+    /// The events the reader came to before `hold()`; from it on, how many, and whether the client asked for a socket
+    /// and said it dropped one or opens one.
+    private let state = Mutex((holding: false, before: 0, seen: 0, asked: false, heard: false))
+
+    init(_ relay: PassingRelay, room: Int) {
+        self.relay = relay
+        self.room = room
+    }
+
+    func hold() {
+        state.withLock { $0.holding = true }
+    }
+
+    var eventsBeforeHold: Int { state.withLock { $0.before } }
+    /// Whether the reader came to neither the client's `disconnected` nor its `connecting` from `hold()` on.
+    var lostTheirWord: Bool { state.withLock { !$0.heard } }
+
+    func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
+        let holding = state.withLock { state in
+            if state.holding { state.asked = true }
+            return state.holding
+        }
+        if holding {
+            // The event the reader was held at, then every one the buffer held, at most `room`.
+            _ = await Wait.untilAsync(30) { self.state.withLock { $0.seen > self.room } }
+        }
+        return try await relay.connect(to: url, pairing: pairing)
+    }
+
+    /// The relay path's hook: holds the reader at the first event from `hold()` on.
+    func before(_ event: RelayEvent) async {
+        let first = state.withLock { state in
+            guard state.holding else {
+                state.before += 1
+                return false
+            }
+            state.seen += 1
+            switch event {
+            case .disconnected, .connecting: state.heard = true
+            default: break
+            }
+            return state.seen == 1
+        }
+        guard first else { return }
+        _ = await Wait.untilAsync(30) { self.state.withLock { $0.asked } }
     }
 }
 
