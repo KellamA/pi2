@@ -211,7 +211,11 @@ const sameWords = (a: readonly string[], b: readonly string[]) => a.length === b
  * folder inside a worktree pi² made is kept as the same folder of the repository's main checkout (rules.ts, `ruleFolder`).
  */
 export async function addCommandRule(agentId: string, folder: string, words: string[]): Promise<CommandRule> {
-	return (await addRule(agentId, folder, words)).rule;
+	const { rule, added } = await addRule(agentId, folder, words);
+	// An approval answered "rule" keeps an allowed command as `rules.add` does, and says so the same way (#1155, #1190).
+	// Who answered is not known here (the hook that keeps it is given no connection), so the line says the app.
+	if (added) log(settingsLine(agentId, [`allowed commands: ${listChange([], [rule], ruleKey, ruleShown)}`], changedBy(undefined)));
+	return rule;
 }
 
 /** `addCommandRule`, also saying whether the rule is new: one the agent had already changes nothing. */
@@ -268,15 +272,16 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 		if (was !== on) log(settingsLine(id, [`Allow everything: ${was ? "on" : "off"} → ${on ? "on" : "off"}`], changedBy(client)));
 		return {};
 	},
-	"agents.duplicate": async (params) => {
+	"agents.duplicate": async (params, client) => {
 		const sourceId = text(params, "id");
 		const source = agents[sourceId];
 		if (source === undefined) throw new Error(`Unknown agent: ${sourceId}`);
 		// A project agent's copy is in the same project (docs/projects.md, 4.2): not its orchestrator, nor made from its template.
-		const { id } = await saveAgent(
+		const { id, before, after } = await saveAgentAsWas(
 			{ ...structuredClone(source), id: undefined, name: `${source.name} copy` },
 			{ copiedRules: structuredClone(source.commandRules ?? []), ...(source.projectId === undefined ? {} : { project: source.projectId }) },
 		);
+		logChanged(id, before, after, client);
 		for (const feature of host.features) await feature.agentDuplicated?.(sourceId, id);
 		return { id };
 	},

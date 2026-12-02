@@ -513,8 +513,10 @@ export const knowledge: Feature = (host, engine) => {
 					record(agents, id).enabled = on;
 					return before;
 				});
-				// What the person changed of an agent's settings, said in engine.log (#1155, settingslog.ts).
-				if (was !== on) engine.log(settingsLine(id, [`memory: ${was ? "on" : "off"} → ${on ? "on" : "off"}`], changedBy(connection as Client | undefined)));
+				// What the person changed of an agent's settings, said in engine.log (#1155, settingslog.ts). A request from the
+				// app or a paired device says it here; a feature applying another of the person's requests gives no connection
+				// and writes one line for everything it changed itself (`agents.updateFromTemplate`, #1190).
+				if (was !== on && connection !== undefined) engine.log(settingsLine(id, [`memory: ${was ? "on" : "off"} → ${on ? "on" : "off"}`], changedBy(connection as Client | undefined)));
 				return {};
 			},
 			// A project id replaces agentId or chat, never changes either of those notebooks.
