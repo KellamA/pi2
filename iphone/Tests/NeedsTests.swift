@@ -1,4 +1,5 @@
 import CryptoKit
+import EngineKit
 import Foundation
 import PiModels
 import SwiftUI
@@ -94,6 +95,109 @@ struct NeedsTests {
         #expect(refused != nil)
     }
 
+    /// The other end of a card's client (#1254): ready, or never; an answer (`needs.answer`, `inbox.decide`,
+    /// `inbox.answer`) refused in the given words, or given no reply, cut on its way or closed under it. Anything else the
+    /// session asks is answered, so that it is the answer that goes unanswered. `answers` counts the answers sent.
+    private final class AnswerEnd: EngineTransport, @unchecked Sendable {
+        enum End { case refuse(String), cut, close }
+        let ready: Bool
+        let end: End
+        private(set) var answers = 0
+        private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+
+        init(ready: Bool = true, end: End) {
+            self.ready = ready
+            self.end = end
+        }
+
+        func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+            self.handler = handler
+            if ready { Task { @MainActor in handler(.ready) } }
+        }
+
+        func send(_ data: Data) {
+            guard let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let id = request["id"] as? Int, let method = request["method"] as? String else { return }
+            let answer = ["needs.answer", "inbox.decide", "inbox.answer"].contains(method)
+            if answer { answers += 1 }
+            let end = end
+            Task { @MainActor [weak self] in
+                guard let handler = self?.handler else { return }
+                guard answer else { return handler(.received(Self.line(["id": id, "result": [String: Any]()]))) }
+                switch end {
+                case .refuse(let words): handler(.received(Self.line(["id": id, "error": words])))
+                case .cut: handler(.cut([id]))
+                case .close: handler(.closed("The test's connection closed."))
+                }
+            }
+        }
+
+        func cancel() { handler = nil }
+
+        private static func line(_ object: [String: Any]) -> Data {
+            var data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+            data.append(0x0A)
+            return data
+        }
+    }
+
+    /// **The card's buttons read no reply as no reply** (#1254, item 82): an answer cut on its way, or whose connection
+    /// closed before an answer, may have reached the Mac and been taken, so the card says the Mac did not say, never
+    /// "Not sent" in the client's words. And an answer whose client was not connected at all never left the phone, so
+    /// the card says it was not sent (item 83).
+    @Test func anAnswerFromTheCardWithNoReplyIsNotSaidToHaveFailed() async throws {
+        for end in [AnswerEnd.End.cut, .close] {
+            let transport = AnswerEnd(end: end)
+            let session = AppSession()
+            session.start(transport, as: .connected(.home))
+            #expect(await Wait.until { session.engine.status == .connected })
+            #expect(await NeedAnswering.deliver(.decide(.deny), to: "134", through: session.engine) == .noReply, "\(end)")
+            #expect(transport.answers == 1, "sent once")
+        }
+        #expect(NeedAnswering.noReplyWords
+            == "Your Mac did not say whether it took this answer. If this card is still here once pi² is connected to your Mac, answer it again.")
+
+        // Never connected: nothing left the phone, and the card says so.
+        let never = AnswerEnd(ready: false, end: .cut)
+        let waiting = AppSession()
+        waiting.start(never, as: .connecting)
+        #expect(await NeedAnswering.deliver(.decide(.deny), to: "134", through: waiting.engine) == .notSent)
+        #expect(await NeedAnswering.send(.decide(.deny), to: "134", through: waiting.engine) == NeedAnswering.notSentWords)
+        #expect(never.answers == 0, "nothing left the phone")
+        // No client at all, the same.
+        #expect(await NeedAnswering.deliver(.decide(.deny), to: "134", through: AppSession().engine) == .notSent)
+        #expect(NeedAnswering.notSentWords == "pi² is not connected to your Mac. Answer again once it is.")
+    }
+
+    /// **Only the engine's own error is a refusal in its words** (#1254, item 89): the Mac's on any transport but the
+    /// phone's cache, the Outbox's on that. An error thrown on the phone that is not the engine's, whatever it says, is
+    /// no reply, in pi²'s own words, never the Mac's.
+    @Test func onlyTheEnginesOwnErrorIsARefusalInItsWords() async throws {
+        struct LocalFailure: LocalizedError {
+            var errorDescription: String? { "Your Mac took it." }
+        }
+        #expect(NeedAnswering.sent(failing: LocalFailure(), onThePhone: false) == .noReply)
+        #expect(NeedAnswering.sent(failing: LocalFailure(), onThePhone: true) == .noReply)
+        #expect(NeedAnswering.sent(failing: CocoaError(.coderInvalidValue), onThePhone: false) == .noReply)
+        #expect(NeedAnswering.sent(failing: EngineError(message: "Already answered"), onThePhone: false)
+            == .refused("Already answered", fromTheMac: true))
+        #expect(NeedAnswering.sent(failing: EngineError(message: "Needs the Mac"), onThePhone: true)
+            == .refused("Needs the Mac", fromTheMac: false))
+        #expect(NeedAnswering.sent(failing: EngineError(message: "Dropped", unanswered: true), onThePhone: false) == .noReply)
+        #expect(NeedAnswering.sent(failing: EngineError(message: "Cut", cut: true), onThePhone: false) == .noReply)
+        // A local failure says pi²'s words, on the card and from a notification.
+        #expect(!NeedAnswering.noReplyWords.contains("Your Mac took it."))
+        #expect(!PushActions.NotSent.noReply.words.contains("Your Mac took it."))
+
+        // A refusal on a live transport is the Mac's, in its words.
+        let transport = AnswerEnd(end: .refuse("This is no longer waiting."))
+        let session = AppSession()
+        session.start(transport, as: .connected(.home))
+        #expect(await Wait.until { session.engine.status == .connected })
+        #expect(await NeedAnswering.deliver(.decide(.deny), to: "134", through: session.engine)
+            == .refused("This is no longer waiting.", fromTheMac: true))
+    }
+
     /// Against a copy, an answer pressed between Face ID and the channel's attaching went to the Outbox, and the card
     /// said "Answered" although the Mac had not seen it and then refused it. The card is told it was kept, not taken.
     @Test func anAnswerTheOutboxKeptIsNotTakenAsAnswered() async throws {
@@ -117,7 +221,7 @@ struct NeedsTests {
         let alone = AppSession()
         alone.start(CachedTransport(store.cache), as: .outOfReach(lastSeen: nil))
         while alone.engine.status != .connected, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(await NeedAnswering.deliver(.decide(.deny), to: "134", through: alone.engine) == .refused(CachedTransport.needsTheMac))
+        #expect(await NeedAnswering.deliver(.decide(.deny), to: "134", through: alone.engine) == .refused(CachedTransport.needsTheMac, fromTheMac: false))
         store.close()
     }
 

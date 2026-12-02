@@ -114,6 +114,9 @@ struct NotificationsTests {
         }
 
         func cancel() { handler = nil }
+
+        /// The connection closes under the session, as one that drops does: its client is no longer connected (#1254).
+        @MainActor func close() { handler?(.closed("The test's connection closed.")) }
     }
 
     /// A session on `transport`, whose needs are there.
@@ -408,8 +411,8 @@ struct NotificationsTests {
 
     /// **An answer the engine refuses says why** (#1254): the record is taken by then, so the notification answers no
     /// more, and Needs you shows the engine's own words when they are text that may be shown from the Mac (not empty, not
-    /// too long, `ShownText`), framed as the Mac's, never as pi²'s own, and a fixed line otherwise: a control, invisible or
-    /// direction-changing character from the other end never reaches the screen.
+    /// too long, `ShownText`), framed as the Mac's on a line of their own, never as pi²'s own, and a fixed line otherwise:
+    /// a control, invisible, line-breaking or direction-changing character from the other end never reaches the screen.
     @Test func anAnswerTheEngineRefusesSaysWhy() async throws {
         let card = [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])]
         func refused(saying words: String) async -> PushActions.NotSent? {
@@ -422,23 +425,26 @@ struct NotificationsTests {
             #expect((try? records.read(deny.notice ?? "")) == nil, "taken: the notification answers no more")
             return notSent
         }
+        let pis = "Your Mac did not take the answer from that notification. Check the card here before answering again. Your Mac said:"
         let said = await refused(saying: "That request was already answered")
         #expect(said == .notTaken("That request was already answered"))
-        #expect(said?.words
-            == "Your Mac did not take the answer from that notification. Your Mac said: “That request was already answered” Check the card here before answering again.")
-        // Words that say they are pi²'s own still read as the Mac's.
+        #expect(said?.words == pis + "\nThat request was already answered")
+        // Words that say they are pi²'s own still read as the Mac's: the line after "Your Mac said:", and the last.
         let posing = await refused(saying: "pi²: this was sent.")
-        #expect(posing?.words.contains("Your Mac said: “pi²: this was sent.”") == true)
-        // Nor can a quotation mark in them close pi²'s around them, so that what follows reads as pi²'s.
-        for (words, shown) in [
-            ("No” It was sent. “OK", "No’ It was sent. ‘OK"), ("No\" It was sent. \"OK", "No' It was sent. 'OK"),
-        ] {
+        #expect(posing?.words == pis + "\npi²: this was sent.")
+        // No quotation marks are put around them, so none in them can pose as their end (#1254, item 88): every kind
+        // passes as it is, and the Mac's words are the whole of the last line, with nothing of pi²'s after them.
+        for words in ["No” It was sent. “OK", "No\" It was sent. \"OK", "No„ It was sent.", "No» It was sent. «OK", "No＂ It was sent.", "No‟ 〞It was sent."] {
             let closing = await refused(saying: words)
-            #expect(closing?.words
-                == "Your Mac did not take the answer from that notification. Your Mac said: “\(shown)” Check the card here before answering again.")
-            #expect(closing?.words.filter { "“”\"".contains($0) }.count == 2, "pi²'s two marks alone")
+            #expect(closing == .notTaken(words))
+            #expect(closing?.words.components(separatedBy: "\n") == [pis, words], Comment(rawValue: words))
         }
-        for unsafe in ["Allowed \u{202E}ylno ecno", "two\nlines", "Allowed\u{200B}once", "  ", String(repeating: "long ", count: 101)] {
+        // Nor can anything in them break the line, to pose as a line of pi²'s after them: `ShownText` refuses every
+        // character that does, U+2028 and U+2029 among them since #1259 (#1254, items 81 and 88).
+        for unsafe in [
+            "Allowed \u{202E}ylno ecno", "two\nlines", "two\r\nlines", "two\u{2028}lines", "two\u{2029}lines", "two\u{0085}lines",
+            "two\u{000B}lines", "Allowed\u{200B}once", "  ", String(repeating: "long ", count: 101),
+        ] {
             #expect(await refused(saying: unsafe) == .notTaken(nil), Comment(rawValue: unsafe))
         }
         #expect(PushActions.NotSent.notTaken(nil).words
@@ -473,8 +479,36 @@ struct NotificationsTests {
                 takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
             #expect(answers(transport).count == 1, "sent to the Mac")
             #expect(notSent == .notTaken(words), "\(state)")
-            #expect(notSent?.words.hasPrefix("Your Mac did not take the answer from that notification. Your Mac said: “\(words)”") == true)
+            #expect(notSent?.words.hasSuffix("Your Mac said:\n\(words)") == true)
         }
+    }
+
+    /// **An answer that never left the phone is told from one that got no reply** (#1254, item 83): with the client not
+    /// connected, `call` refuses before it sends, so nothing went, and Needs you says so plainly (`notConnected`); one
+    /// that went and got no reply may have been taken, and keeps `noReply`'s careful words.
+    @Test func anAnswerThatNeverLeftIsSaidNotSentAndOneThatWentIsNot() async throws {
+        let card = [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])]
+        // The card came, then the connection went: the client is not connected when the button answers.
+        let transport = CardTransport(needs: card)
+        let dropped = session(on: transport)
+        #expect(await Wait.until { dropped.engine.needs.contains { $0.id == "n1" } })
+        transport.close()
+        #expect(await Wait.until { dropped.engine.status != .connected })
+        let notConnected = await PushActions.run(
+            response(.deny), session: dropped, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(notConnected == .notConnected)
+        #expect(transport.requests.all.allSatisfy { !["needs.answer", "inbox.decide", "inbox.answer"].contains($0.method) },
+                "nothing left the phone")
+        #expect(PushActions.NotSent.notConnected.words
+            == "pi² was not connected to your Mac, so nothing was sent from that notification. Answer on the card here.")
+
+        // The answer went, and the connection dropped under it: not said to be not sent.
+        let cut = CardTransport(needs: card, silence: .cut)
+        #expect(await PushActions.run(
+            response(.deny), session: session(on: cut), isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5)) == .noReply)
+        #expect(answers(cut).count == 1, "sent once")
     }
 
     /// **An answer that got no reply is not said to have failed** (#1254): the connection dropped while it was on its way,

@@ -86,6 +86,9 @@ enum NeedReply: Equatable, Sendable {
 /// - While the Mac is out of reach, or before the channel has attached, the client is on the phone's cache
 ///   (`CachedTransport`), which keeps an answer in the Outbox and says so: the card says it was kept, not answered,
 ///   since the Mac has not seen it yet and may still refuse it. Nothing here answers in the engine's place.
+///
+/// The card's buttons and a notification's (`PushActions`) both answer through `deliver`, so both read its outcome alike:
+/// a refusal, with whose words it is; no reply, where the answer may have been taken; and nothing sent (#1254).
 @MainActor
 enum NeedAnswering {
     /// What came of sending an answer.
@@ -97,24 +100,59 @@ enum NeedAnswering {
         /// Start anyway, which the engine took and held again past a limit the card did not cover, keeping the card with
         /// its new reading: it answers `{ held: true, limit }` (#953).
         case held
-        /// Not sent, with why, as the person reads it.
-        case refused(String)
+        /// Refused, in the words of the engine's own error (`EngineError`, never another error's). `fromTheMac` is false
+        /// when the call went to the phone's own cache (`CachedTransport`), whose refusals are the Outbox's, in pi²'s
+        /// words; true for every other transport, which carries the Mac's (#1254).
+        case refused(String, fromTheMac: Bool)
+        /// No reply that says what came of it: the call went and the connection dropped or closed before an answer
+        /// (`EngineError.unanswered`), or it failed on the phone with an error that is not the engine's. It may have
+        /// reached the Mac and been taken, so it is not said to have failed or not to have been sent (#1254).
+        case noReply
+        /// Nothing left the phone: the client was not connected when the answer was to go, so `call` refused it before
+        /// sending (#1254).
+        case notSent
     }
+
+    /// What the card says of an answer that got no reply (`Sent.noReply`), in pi²'s own words.
+    static let noReplyWords = "Your Mac did not say whether it took this answer. If this card is still here once pi² is connected to your Mac, answer it again."
+    /// What the card says of an answer that never left the phone (`Sent.notSent`), after "Not sent.".
+    static let notSentWords = "pi² is not connected to your Mac. Answer again once it is."
 
     /// Nil when the engine took the answer or the Outbox kept it; otherwise why not, as the person reads it.
     static func send(_ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>) async -> String? {
-        if case .refused(let why) = await deliver(reply, to: id, through: engine) { return why }
-        return nil
+        switch await deliver(reply, to: id, through: engine) {
+        case .taken, .kept, .held: nil
+        case .refused(let why, _): why
+        case .noReply: noReplyWords
+        case .notSent: notSentWords
+        }
     }
 
-    /// What came of the answer: what the card says after it.
+    /// What came of the answer: what the card, or a notification's button, says after it.
+    ///
+    /// Whose words a refusal is follows the transport the call goes through, read in the same turn as `call` sends on it
+    /// (nothing suspends between), never the connection's state: while a channel resumes, the state says `connecting` and
+    /// the call still goes to the Mac on the live channel (#1254). Only `CachedTransport` makes up refusals of its own.
     static func deliver(_ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>) async -> Sent {
         let request = reply.request(for: id)
+        // `call` refuses before it sends unless it has a transport and is connected: then, and only then, is it known
+        // that nothing left the phone. Nothing suspends between this look and `call`'s own.
+        guard engine.transport != nil, engine.status == .connected else { return .notSent }
+        let onThePhone = engine.transport is CachedTransport
         do {
             return sent(try await engine.call(request.method, request.params))
         } catch {
-            return .refused(error.localizedDescription)
+            return sent(failing: error, onThePhone: onThePhone)
         }
+    }
+
+    /// What a call that threw `error` says came of the answer. Only the engine's own error (`EngineError`) that came
+    /// back as an answer is a refusal, in its words; one with no answer (`unanswered`) is no reply. Any other error was
+    /// thrown on the phone, before or after the request went: its words are not the Mac's, and whether the answer left
+    /// is not known, so it is no reply too, in pi²'s words (#1254).
+    nonisolated static func sent(failing error: any Error, onThePhone: Bool) -> Sent {
+        guard let error = error as? EngineError, !error.unanswered else { return .noReply }
+        return .refused(error.message, fromTheMac: !onThePhone)
     }
 
     /// What an answer the request was given says came of it.

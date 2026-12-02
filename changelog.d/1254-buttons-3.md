@@ -1,0 +1,2 @@
+### Fixed
+- On iPhone, an answer from a card in Needs you that got no reply from your Mac (the connection dropped on its way) is no longer shown as not sent: the card says your Mac did not say whether it took it, as a notification's button already did. An answer that never left the phone, because pi² was not connected at all, now says so plainly, from a card or a notification. When your Mac refuses an answer from a notification, its own words now follow "Your Mac said:" on a line of their own, instead of inside quotation marks.
