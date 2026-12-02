@@ -65,6 +65,12 @@ export type DevicesState = {
 	remote: RemoteSwitches;
 	macKeys: MacKeys | null; // public halves, as pi² Remote reported them
 	devices: Device[];
+	/**
+	 * The pairing a phone was last paired on, set in the commit that pairs it (#1188): that pairing is then no longer
+	 * pending at the relay, which added the phone, and its fifteen minutes there do not apply (`pairedOnPairing`). Absent
+	 * from a record no engine with the mark has paired a phone in.
+	 */
+	pairedOn?: string;
 };
 
 /** The document `pi2.devices`. Everything off until the person turns the preview and remote access on (decision 19). */
@@ -267,6 +273,7 @@ function devicesProblem(value: unknown): string | null {
 		return "the Mac's keys in it are not ones";
 	}
 	if (!Array.isArray(value.devices)) return "its devices are not a list";
+	if (value.pairedOn !== undefined && !isText(value.pairedOn)) return "the pairing it was last paired on is not one";
 	for (const device of value.devices) {
 		const fine =
 			isObject(device) &&
@@ -1531,6 +1538,11 @@ export function devicesEvent(notice?: Notice) {
 		 * itself (`renews`: nothing to keep) or the person must start again; absent while there is no such word.
 		 */
 		...(unknownAtRelayNow() === null ? {} : { unknownAtRelay: { word: unknownAtRelayNow()!, renews: nothingToKeep(state) } }),
+		/**
+		 * The relay cannot be reached and this Mac's pairing, pending there, may have ended (#1188, `pairingMayHaveEnded`): a
+		 * code made now pairs at home, and through the relay only if it still knows the pairing. Absent otherwise.
+		 */
+		...(pairingMayHaveEnded() ? { pairingMayHaveEnded: true as const } : {}),
 		/** The relay refused a Live Activity push for this Mac's clock, until one of its own goes unanswered (#915). */
 		...(pushClockWrong ? { pushClock: true as const } : {}),
 		devices: state.devices,
@@ -1837,6 +1849,19 @@ function nothingToKeep(doc: Readonly<DevicesState>): boolean {
 	return saving === 0 && !doc.devices.some((device) => device.revokedAt === null || device.relayOwed === true);
 }
 
+/**
+ * Whether a phone was paired on the record's pairing (#1188): the record's mark (`pairedOn`), set in the commit that
+ * pairs one. A record with no mark at all was last written by an engine from before it, which may have paired a phone on
+ * this pairing unmarked: for such a record the comparison the mark replaced stays as the fallback, a device paired at or
+ * after `registeredAt` (the registration's wall-clock time, when this engine registered the pairing), or, with no such
+ * time, any device on record, revoked ones included, which may have been paired on it.
+ */
+function pairedOnPairing(doc: Readonly<DevicesState>, registeredAt: number | null): boolean {
+	if (doc.pairing === null) return false;
+	if (doc.pairedOn !== undefined) return doc.pairedOn === doc.pairing;
+	return registeredAt === null ? doc.devices.length > 0 : doc.devices.some((device) => device.pairedAt >= registeredAt);
+}
+
 /** The relay's word that it does not know this Mac's pairing, while it holds for the pairing, address and switches now set. */
 function unknownAtRelayNow(): string | null {
 	const heard = unknownAtRelay;
@@ -1884,10 +1909,9 @@ async function renewalDue(pairing: string, word: Record<string, unknown>): Promi
 	if (said() !== null) return said();
 	// Not once a phone was paired on it, since revoked (else there would be something to keep): the relay added the phone,
 	// so the pairing is no longer pending there and its fifteen minutes do not apply; it is judged as a pairing of unknown
-	// age, on the relay's word alone (#1220's security read, suggestion 3). Every device paired on it was paired after it
-	// was registered.
+	// age, on the relay's word alone (#1220's security read, suggestion 3; the record's mark since #1188).
 	const ours = registeredThisRun;
-	const mine = ours?.pairing === pairing && !state.devices.some((device) => device.pairedAt >= ours.at) ? ours : null;
+	const mine = ours?.pairing === pairing && !pairedOnPairing(state, ours.at) ? ours : null;
 	if (mine !== null) {
 		const age = Math.max(Date.now() - mine.at, performance.now() - mine.since);
 		if (age < PENDING_FRESH_MS) return null;
@@ -1900,6 +1924,40 @@ async function renewalDue(pairing: string, word: Record<string, unknown>): Promi
 	}
 	if (word.state === "connecting") await remoteHooks.relayWord(RELAY_VERDICT_WAIT_MS, true);
 	return said();
+}
+
+/** Says the Devices page's line again once a pairing this engine registered passes PENDING_FRESH_MS (`pairingMayHaveEnded`). */
+let lapseTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Whether a code made now may name a registration the relay has ended (#1188, #1220's second security read, 4), which
+ * the Devices page then says: a pairing at the relay now set with nothing to keep and no phone ever paired on it, so
+ * still pending there, whose fifteen minutes run from its registration, that this engine registered more than
+ * PENDING_FRESH_MS ago or that an earlier run did (its age is not known here), while pi² Remote's latest word about the
+ * address is that the relay cannot be reached (any state but `ready`, and `connecting`, which is on its way to one of
+ * them). `renewalDue` registers such a pairing anew only while the relay answers this Mac, since a registration then
+ * would fail and leave no code, so a code still opens on it: it pairs on this Mac's network, and through the relay only
+ * if the relay still knows the pairing. Once the relay is reached, the next code registers anew or the relay's word
+ * that it does not know the pairing (`unknownAtRelay`) has a line of its own.
+ */
+function pairingMayHaveEnded(): boolean {
+	const pairing = state.pairing;
+	if (pairing === null || !remoteOn() || !state.remote.relay || state.relay === "" || unknownAtRelayNow() !== null || !nothingToKeep(state)) return false;
+	const ours = registeredThisRun?.pairing === pairing ? registeredThisRun : null;
+	if (pairedOnPairing(state, ours?.at ?? null)) return false;
+	const word = remoteHooks.lastRelayWord();
+	if (word === null || word.registered !== "here" || word.state === "ready" || word.state === "connecting") return false;
+	if (ours === null) return true;
+	const age = Math.max(Date.now() - ours.at, performance.now() - ours.since);
+	if (age >= PENDING_FRESH_MS) return true;
+	if (lapseTimer === null) {
+		lapseTimer = setTimeout(() => {
+			lapseTimer = null;
+			announce();
+		}, PENDING_FRESH_MS - age + 1_000);
+		lapseTimer.unref();
+	}
+	return false;
 }
 
 /**
@@ -2038,7 +2096,8 @@ async function checkClaim(open: PairingWindow, params: Params): Promise<Claim> {
 	if (!exactly(claim, ["v", "device", "attestation", "keyId", "signed", "signature"]) || claim.v !== 2) throw new Error("The claim is not a pair line.");
 	const device = claim.device;
 	if (!exactly(device, ["name", "model", "system", "build", "deviceKey", "presenceKey", "channelKey", "recordKey"])) throw new Error("The claim does not describe a device.");
-	if (!plainText(device.name, 128) || !plainText(device.model, 64) || !plainText(device.system, 64) || !buildText(device.build)) {
+	// As the phone cuts them (`KeyNeeds.swift`): the name and the system 128 bytes, the model 64 (#1188).
+	if (!plainText(device.name, 128) || !plainText(device.model, 64) || !plainText(device.system, 128) || !buildText(device.build)) {
 		throw new Error("The claim's name, model, system or build is not one.");
 	}
 	const deviceKey = p256Key(device.deviceKey);
@@ -2156,6 +2215,8 @@ async function pairConfirm(params: Params): Promise<{ device: string }> {
 		await change((doc) => {
 			if (replaced !== null) for (const old of doc.devices) if (old.id === replaced) forget(old, now);
 			doc.devices.push(device);
+			// The pairing is no longer pending at the relay once a phone pairs on it (#1188): marked, not judged by clocks.
+			if (doc.pairing !== null) doc.pairedOn = doc.pairing;
 		});
 	} catch (error) {
 		// Nothing was stored: the phone waiting on its pairing channel is told so, rather than left without an answer.
@@ -2257,8 +2318,8 @@ const ASK_AGAIN_MS = 60_000;
 
 /**
  * Has pi² Remote say where this Mac's pairing is registered beside the relay's address now set, when the engine holds a
- * pairing and has no word about this address (#1199's second part): after the relay's address or a switch changed
- * (`devices.set`), or when the Devices page opens (`devices.watch`). With no phone paired pi² Remote is not running,
+ * pairing and has no word about this address (#1199's second part): after the relay's address changed or a switch was
+ * turned on, which the person alone can do (`devices.set`, #1188), or when the Devices page opens (`devices.watch`). With no phone paired pi² Remote is not running,
  * and the page would otherwise offer a code that `pairStart` refuses (another relay, none) and not offer starting again
  * until that refusal. pi² Remote is started quiet for it, as `devices.startAgain` starts it, kept wanted while its word
  * is awaited (and, for a pairing registered here with nothing to keep, the relay's answer to this Mac, so that a pairing
@@ -2917,6 +2978,7 @@ export const deviceRequests: Record<string, (params: Params, client: Client) => 
 		const address = params.relayAddress;
 		const relay = typeof address === "string" ? relayAddress(address) : null;
 		if (address !== undefined && relay === null) throw new Error("The relay's address is wss://host/path, with no user name or password.");
+		const before = { relay: state.relay, remote: { ...state.remote } };
 		await change((doc) => {
 			for (const key of switches) if (typeof params[key] === "boolean") doc.remote[key] = params[key] as boolean;
 			if (relay !== null) doc.relay = relay;
@@ -2926,8 +2988,11 @@ export const deviceRequests: Record<string, (params: Params, client: Client) => 
 			for (const device of state.devices) remoteHooks.closeSessions(device.id, "Reach from an iPhone was turned off.");
 		}
 		remoteHooks.toHelper({ kind: "settings", relay: state.relay, switches: state.remote });
-		// A new address or switch with a pairing held: where it is registered beside the address now set (#1199).
-		askRelayWord();
+		// A new address or a switch turned on with a pairing held: where it is registered beside the address now set
+		// (#1199). Only for a change only the person can make (`FOR_THE_PERSON_SETTINGS`): a request that changes nothing, or
+		// only turns a switch off, which any connection to the engine's socket may send, starts no pi² Remote (#1188, #1220's
+		// second security read).
+		if (state.relay !== before.relay || switches.some((key) => state.remote[key] && !before.remote[key])) askRelayWord();
 		return devicesEvent();
 	},
 	"devices.pairStart": async () => pairStart(),

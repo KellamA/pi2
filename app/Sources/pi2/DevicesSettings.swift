@@ -172,6 +172,10 @@ struct DevicesEvent: Decodable, Equatable {
     /// The relay refused this Mac's Live Activity pushes because its clock seems wrong, and no activity push has gone
     /// unanswered since (`pushClock`, #915): the page says so with its other relay lines, and says nothing when absent.
     var pushClock: Bool?
+    /// The relay cannot be reached, and this Mac's pairing, which no iPhone has joined, may have ended there: it was
+    /// registered more than nine minutes ago or before the engine started, and the relay forgets such a pairing after 15
+    /// minutes (`pairingMayHaveEnded`, #1188). A code made now pairs on this Mac's network; absent otherwise.
+    var pairingMayHaveEnded: Bool?
     var devices: [PairedDevice]?
     var sessions: [Session]?
     var pairingWindow: Window?
@@ -822,6 +826,15 @@ struct DevicesSettings: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
             }
         }
+        // #1188: a code made while the relay cannot be reached may name a pairing it has forgotten.
+        if store.remoteOn, switches.relay, state?.pairingMayHaveEnded == true {
+            Label {
+                Text("pi²’s relay cannot be reached, and it may have forgotten this Mac’s pairing: it forgets one no iPhone joined within 15 minutes. A pairing code made now may not work through the relay; pairing with the iPhone on this Mac’s network still works. Once the relay is reached again, the next code makes a new pairing if one is needed.")
+                    .font(.callout)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
+            }
+        }
         // 3.4: the relay's word, said as such, with what to do about it.
         if store.remoteOn, let at = relayPath?.anotherMacAt {
             Label {
@@ -926,13 +939,11 @@ struct DevicesSettings: View {
                         }
                     }
                 }
-                .disabled(Self.forgetRequest == nil)
                 Spacer()
             }
         } footer: {
-            Text(Self.forgetRequest == nil
-                ? "Deletes this Mac’s pairing at pi²’s relay, now that no device is paired. This version of pi² cannot do it yet."
-                : "Deletes this Mac’s pairing at pi²’s relay, now that no device is paired. Pairing an iPhone again makes a new one.").formFooter()
+            // Shown only once `forgetRequest` names a request (the body's condition), so only the words for that (#1188).
+            Text("Deletes this Mac’s pairing at pi²’s relay, now that no device is paired. Pairing an iPhone again makes a new one.").formFooter()
         }
     }
 
