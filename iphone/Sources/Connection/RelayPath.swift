@@ -36,6 +36,10 @@ import Synchronization
 /// connected again when the relay drops its socket: what it was kept for went with that socket, and a new one would only
 /// sign a hello for nothing. It is stopped instead.
 ///
+/// A drop the client could not report, its events past `RelayOptions.eventBuffer` dropped unread (remotekit.md), is taken
+/// for one as soon as the client says it opens the next socket or has it ready (#1273): the channel on the socket that
+/// went is closed, and nothing is sent as if it were still up.
+///
 /// It takes the phone's mailbox (`read(with:)`, #1207; docs/iphone.md 5.3): at each `ready` and whenever the relay says
 /// there is mail, one take at a time, through RemoteKit's acknowledged `take`, whose closure hands what came to the
 /// reader (`PhoneMailbox`), remembers what it kept, and names what it is done with for `took`. `mail` and `ready`'s
@@ -206,6 +210,14 @@ final class RelayPath: Sendable {
     }
 
     private func handle(_ event: RelayEvent) {
+        // A new socket, being opened or ready, while the one before is still taken for up: that socket went, and its
+        // `disconnected` was lost, as the client drops the events past `RelayOptions.eventBuffer` that this end has not read
+        // yet, that one among them (remotekit.md). It is handled as dropped first, so that no channel stays on it, no
+        // request is sent as if it were up, and a socket kept for a stop's last words ends there (#1273).
+        if Self.opensASocket(event), state.withLock({ $0.status.ready }) {
+            Self.log.notice("a relay connection went without a word of its drop (events this end had not read were dropped)")
+            handle(.disconnected(.overflow, retryAt: 0))
+        }
         var status: Status?
         var closing: RelayChannelLink?
         var endsHere = false
@@ -261,6 +273,14 @@ final class RelayPath: Sendable {
         switch event {
         case .deviceReady, .mail: takeIfDue()
         default: break
+        }
+    }
+
+    /// Whether the client says a new socket is being opened, or is ready: either means the socket before is gone.
+    private static func opensASocket(_ event: RelayEvent) -> Bool {
+        switch event {
+        case .connecting, .deviceReady: true
+        default: false
         }
     }
 
