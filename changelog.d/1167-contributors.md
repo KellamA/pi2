@@ -1,0 +1,3 @@
+### For contributors
+- `scripts/iphone-release` also refuses a setting for one target triple (`[__normalized_unversioned_triple=…]`) or for any condition but `[sdk=…]` and `[config=…]`, and a value that names the triple (`$(CURRENT_SLICE_UNVERSIONED)`, `$(CURRENT_TARGET_TRIPLE…)`). After the archive it holds each bundle's built `Info.plist` (the export declaration and the Keychain groups) to its reviewed file, and refuses any bundle in the app but the three extensions, in `Watch/`, `AppClips/` or nested in another. It takes the upload's values out of the environment before it runs any program, and never exports its own names for them.
+- `scripts/check-protected-targets` refuses any symbolic link under `app/Sources` or in a folder a target is built from.
