@@ -1,3 +1,4 @@
+
 import EngineKit
 import Foundation
 import PiModels
@@ -11,6 +12,18 @@ protocol OutboxCourier {
     /// An item can be handed over again after the app stopped mid-send: its id and its request id are the same each
     /// time, so the Mac takes it once.
     func deliver(_ item: OutboxItem) async -> OutboxDelivery
+    /// Whether it puts items in the relay's mailbox (#1207): the Outbox then marks each item it hands it as one that goes
+    /// only through the mailbox from then on (`OutboxItem.mailbox`), before it is handed over.
+    var putsInMailbox: Bool { get }
+    /// Whether it carries `item` now: one the Outbox passes over waits, as it is, for a courier that does, and the round
+    /// goes on with the next. By default, every item but one handed to the mailbox before, which goes only that way.
+    func carries(_ item: OutboxItem) -> Bool
+}
+
+extension OutboxCourier {
+    var putsInMailbox: Bool { false }
+
+    func carries(_ item: OutboxItem) -> Bool { item.mailbox != true }
 }
 
 /// What came of handing an item to the Mac.
@@ -23,11 +36,16 @@ enum OutboxDelivery: Equatable, Sendable {
     case inMailbox
     /// No answer: not reached, or the connection went before the Mac answered. It stays, to go again with the same id.
     case unreachable(String)
+    /// This courier did not carry it, and nothing of it left the phone (too long for the mailbox, the relay not ready, a
+    /// new Face ID key waiting): it stays waiting, as it was, for another way or a later round, and this round goes on
+    /// with the next.
+    case notCarried(String)
 }
 
 /// The courier over a connected session: each item is the engine's own request, sent through the client as any other
 /// (`EngineSession.call`), on whatever channel the session is on. Once the channel has attached, `AppSession` sends the
-/// Outbox through it before anything new: `await outbox.send(through: EngineOutboxCourier(engine))`.
+/// Outbox through it before anything new: `await outbox.send(through: EngineOutboxCourier(engine))`. An item handed to
+/// the mailbox before is not for it (`carries`): its receipt says what became of it.
 @MainActor
 struct EngineOutboxCourier<Draft: MessageDraft>: OutboxCourier {
     let engine: EngineSession<Draft>

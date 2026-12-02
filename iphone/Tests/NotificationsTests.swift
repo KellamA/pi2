@@ -485,7 +485,7 @@ struct NotificationsTests {
         #expect(outbox.items.first?.isPending == true)
         #expect(taken.isEmpty, "the notification stays")
         #expect(said.count == 1)
-        #expect(await courier.deliver(try #require(outbox.items.first)) == .unreachable(PushMailbox.keyWaits))
+        #expect(await courier.deliver(try #require(outbox.items.first)) == .notCarried(PushMailbox.keyWaits), "nothing left the phone")
 
         // Accepted on the Mac: it goes.
         presence.waiting.withLock { $0 = false }
