@@ -25,6 +25,7 @@ import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { DEVELOPMENT_ONLY, namedIn } from "./release-executable.mts";
 import { entitlementFaults, HELPER_ID, parsePlist, type PlistDict, profileFaults } from "./remote-helper-signing.mts";
 
 /** How long the engine may take to listen, and the app to start it: far more than either takes, so only a hang fails. */
@@ -34,12 +35,6 @@ const ANSWER_MS = 2 * 60_000;
 const STOP_MS = 2 * 60_000;
 const BUNDLE_ID = "dev.pi2.app";
 const inCI = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
-/**
- * The variables only a development build reads (docs/development.md). A release build leaves out the code that reads
- * them at compile time (`PI2_DEVELOPMENT`), so its executable does not name them at all; one that does was built with
- * a development affordance outside that condition, which anyone could switch on.
- */
-const DEVELOPMENT_ONLY = ["PI2_SHOW", "PI2_HUB", "PI2_MENU", "PI2_TEST_COPY", "PI2_WINDOW_BEHIND", "PI2_WINDOW_ORIGIN", "PI2_DRAW_WHEN_HIDDEN"];
 /**
  * Settings › Devices, which a release build has as a development build does (#1158), behind the iPhone preview: from
  * #679 until then it was inside PI2_DEVELOPMENT, out of every release build. A release executable must name the
@@ -234,7 +229,12 @@ function checkBundle(app: string): Build {
 	}
 	if (engineBuild !== build) fail(`The engine's BUILD file says ${engineBuild}, but the app is ${build}.`);
 	const executable = readFileSync(join(app, "Contents", "MacOS", "pi2"));
-	const named = DEVELOPMENT_ONLY.filter((name) => executable.includes(name));
+	let named: string[] = [];
+	try {
+		named = namedIn(executable, DEVELOPMENT_ONLY);
+	} catch (error) {
+		fail(`The app's executable could not be read for what only a development build may name: ${error instanceof Error ? error.message : String(error)}.`);
+	}
 	if (named.length > 0) {
 		fail(`The app's executable names ${named.join(", ")}, which only a development build may read. Keep the code that reads ${named.length === 1 ? "it" : "them"} inside #if PI2_DEVELOPMENT.`);
 	}

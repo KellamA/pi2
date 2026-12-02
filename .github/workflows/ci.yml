@@ -366,8 +366,9 @@ jobs:
     # As the engine's job, by CI_MAC_RUNNER on attempt 1 only, and only when the first job found the runner free and
     # gave it this job, the longer one, rather than the Engine job (docs/ci-runner.md, #1041).
     runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'app' && vars.CI_MAC_RUNNER != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER || 'macos-26' }}"
-    # Five more than before pi² Remote's check (#675), which runs an engine and waits out a session's resume window, and
-    # five again for pi2-presented-check (#979), about four minutes, which with it once had the job cancelled at 25.
+    # 20, then 25 for pi² Remote's check (#675), which runs an engine and waits out a session's resume window, and 30 for
+    # pi2-presented-check (#979), about four minutes. 45 since #1145, when on GitHub's runners the job ended within a
+    # minute or two of 30: a stopgap while its time is brought down (#1146), as the iPhone job's is.
     timeout-minutes: 45
     steps:
       # Pinned by commit (v7), as the engine's job is, and for the same reason: a moved tag cannot change what a job on
