@@ -253,7 +253,8 @@ final class PhoneStore {
                 manifest.newestNoticeAt = nil
             }
         }
-        try inbox?.take(pairing: pairing) { incoming in
+        // Unlocked: the store opens only in a session Face ID opened.
+        try inbox?.take(pairing: pairing, unlocked: true) { incoming in
             let merged = Self.mergeNotices(notices + incoming, pairing: pairing, at: date)
             if merged != notices { try writeNotices(merged, key: key, at: date) }
             notices = merged
