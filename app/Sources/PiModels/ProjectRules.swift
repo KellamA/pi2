@@ -92,6 +92,14 @@ public struct NeedItem: Decodable, Equatable, Identifiable, Sendable {
         public let reason: String
     }
 
+    /// The presentation a `present` question is about (#946): the conversation that keeps it, as the app names it, the
+    /// presentation's id and the version asked about.
+    public struct Presentation: Decodable, Equatable, Sendable {
+        public let conversationId: Int
+        public let presentation: String
+        public let version: Int
+    }
+
     public let id: String
     /// Null for an approval or question of a conversation in no project.
     public let projectId: String?
@@ -133,6 +141,9 @@ public struct NeedItem: Decodable, Equatable, Identifiable, Sendable {
     /// absent when nothing was hidden, and a value of the wrong type fails the item's decoding, as every other field
     /// does.
     public let partHidden: Bool?
+    /// A decision a `present` call put (#946): what it is about, for its pictures on the card. Absent for every other
+    /// need, a `needs_you` decision among them.
+    public let presentation: Presentation?
 
     /// Whether the engine marked this approval's call as shown in part: the safe side is hidden.
     public var isPartlyHidden: Bool { partHidden == true }

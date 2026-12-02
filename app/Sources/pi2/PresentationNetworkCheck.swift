@@ -22,7 +22,7 @@ enum PresentationNetworkCheck {
         var beforeWrite: (() async -> Void)?
         let feed = PresentationFeed(
             list: { [] }, updates: { AsyncStream { $0.finish() } },
-            picture: { _, _ in throw NoPage() }, page: { _ in throw NoPage() }, files: { _, _ in fatalError("No live page in this check") },
+            picture: { _, _ in throw NoPage() }, page: { _, _ in throw NoPage() }, files: { _, _ in fatalError("No live page in this check") },
             setNetwork: { version, allow in
                 await beforeWrite?()
                 writes.append(version)

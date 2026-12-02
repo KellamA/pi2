@@ -1,0 +1,86 @@
+#!/bin/bash
+# Runs the presentation window's bar check in a throwaway copy, and fails unless every bar fits (#1212, from #946).
+#
+# A development build started with PI2_SHOW=presentation:bar-check lays the window's bar out, unseen, at the window's
+# smallest width and at its default width, for a page with the network on and off, a picture and an older version, and
+# writes whether every one of pi²'s own parts of the bar lies inside the window to presentation-bar-check.txt in its
+# data folder, with a picture of each bar beside it (PresentationBarCheck in app/Sources/pi2/PresentationWindowLaunch.swift).
+# This starts a copy with it through scripts/test-copy, which keeps the rules of CONTRIBUTING.md's "Testing safely",
+# waits for the file, prints it, copies it and the pictures out, and stops the copy, its data folder with it.
+#
+#   scripts/presentation-bar-check [<suffix>] [--pictures <folder>]
+#
+# Build first (./app/build.sh). The suffix is the copy's, test-bar-check-<this script's pid> unless given; the folder is
+# app/build/presentation-bar-check in this checkout unless given. Exits 0 when all fit, 1 when one did not or the check
+# gave no answer in time, 2 for a wrong argument.
+
+set -uo pipefail
+
+ROOT=$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)
+TEST_COPY="$ROOT/scripts/test-copy"
+# Generous: under the load of other builds a copy can take minutes to start (test-copy's own limit is 180 s), and the
+# check itself about ten seconds once the app has its engine.
+LIMIT=240
+
+usage() { echo "usage: scripts/presentation-bar-check [<suffix>] [--pictures <folder>]" >&2; exit 2; }
+
+suffix=""
+pictures="$ROOT/app/build/presentation-bar-check"
+while (($# > 0)); do
+	case $1 in
+		--pictures)
+			[[ $# -ge 2 && -n $2 ]] || usage
+			pictures=$2
+			shift 2
+			;;
+		-h | --help) usage ;;
+		-*) usage ;;
+		*)
+			[[ -z $suffix ]] || usage
+			suffix=$1
+			shift
+			;;
+	esac
+done
+suffix=${suffix:-test-bar-check-$$}
+
+# test-copy checks the suffix and refuses one in use; the data folder is the one it gives every copy.
+data="$HOME/Library/Application Support/pi2-$suffix"
+result="$data/presentation-bar-check.txt"
+
+started=0
+finish() {
+	local status=$?
+	if ((started)); then "$TEST_COPY" stop "$suffix" >/dev/null || echo "presentation-bar-check: the copy $suffix did not stop cleanly; run scripts/test-copy stop $suffix" >&2; fi
+	exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+
+"$TEST_COPY" start "$suffix" --show presentation:bar-check >/dev/null || { echo "presentation-bar-check: the copy did not start" >&2; exit 1; }
+started=1
+
+waited=0
+until [[ -f $result && ! -L $result ]]; do
+	if ((waited >= LIMIT)); then
+		echo "presentation-bar-check: no answer from the copy after $LIMIT s (its app.log is in $data until it stops)" >&2
+		tail -n 20 "$data/app.log" >&2 2>/dev/null || true
+		exit 1
+	fi
+	sleep 1
+	waited=$((waited + 1))
+done
+
+mkdir -p -- "$pictures" || exit 1
+cp -- "$result" "$pictures/" || exit 1
+for picture in "$data"/presentation-bar-*.png; do
+	[[ -f $picture && ! -L $picture ]] && cp -- "$picture" "$pictures/"
+done
+
+cat -- "$result"
+if [[ $(tail -n 1 -- "$result") == "all fit" ]]; then
+	echo "presentation-bar-check: all fit; the bars are pictured in $pictures"
+	exit 0
+fi
+echo "presentation-bar-check: not every bar fits; see the lines above and the pictures in $pictures" >&2
+exit 1
