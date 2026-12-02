@@ -6,6 +6,7 @@ import { dirname, join, sep } from "node:path";
 import { AgentDoc, type ConversationId, defineDoc, defineTool, section, type Tx } from "@earendil-works/pi-durable";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { isChat } from "./chat.ts";
+import type { Client } from "./clients.ts";
 import type { Feature } from "./features.ts";
 import {
 	addProjectNote,
@@ -18,6 +19,7 @@ import {
 	removeProjectNote,
 } from "./projectnotes.ts";
 import { inProject, projectOf } from "./projects.ts";
+import { changedBy, settingsLine } from "./settingslog.ts";
 import { runsAs } from "./state.ts";
 
 // ---- Project instructions
@@ -501,11 +503,18 @@ export const knowledge: Feature = (host, engine) => {
 		},
 		greeting: () => [event()],
 		handlers: {
-			"memory.setEnabled": async (params) => {
+			"memory.setEnabled": async (params, connection) => {
 				if (params.chat !== undefined) throw new Error("Chat mode's memory is turned on and off with chat.set { memory }");
 				const id = known(params);
 				if (typeof params.enabled !== "boolean") throw new Error("enabled must be true or false");
-				await change(({ agents }) => void (record(agents, id).enabled = params.enabled as boolean));
+				const on = params.enabled;
+				const was = await change(({ agents }) => {
+					const before = agents[id]?.enabled === true;
+					record(agents, id).enabled = on;
+					return before;
+				});
+				// What the person changed of an agent's settings, said in engine.log (#1155, settingslog.ts).
+				if (was !== on) engine.log(settingsLine(id, [`memory: ${was ? "on" : "off"} → ${on ? "on" : "off"}`], changedBy(connection as Client | undefined)));
 				return {};
 			},
 			// A project id replaces agentId or chat, never changes either of those notebooks.

@@ -3111,6 +3111,17 @@ try {
 		assert.equal((await ask(method, params)).error, ONLY_ON_THE_MAC, method);
 	}
 	assert.deepEqual((await ask("agents.allowEverything", { id: "forge", on: false })).result, {}, "turning it off is the device's too");
+	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
+	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.
+	const forgeInstructions = app.events.agents?.agents?.find((agent: any) => agent.id === "forge")?.instructions;
+	assert.equal(typeof forgeInstructions, "string", "Forge's instructions, to put back");
+	const savedFrom = engineLog.length;
+	const phoneInstructions = "Instructions typed on the phone, not for the log";
+	assert.deepEqual((await ask("agents.save", { agent: { id: "forge", name: "Forge", instructions: phoneInstructions } })).result, { id: "forge" });
+	const savedLine = await until("the save from the phone in engine.log", () => engineLog.slice(savedFrom).split("\n").find((line) => line.includes("[pi2-engine] agent forge: ")));
+	assert.ok(savedLine.endsWith(`agent forge: settings changed by the person from the paired device ${phone.id}: instructions: changed`), savedLine);
+	assert.ok(!engineLog.includes(phoneInstructions) && !engineLog.slice(savedFrom).includes("Alex's iPhone"), "neither the text nor the device's name");
+	await app.call("agents.save", { agent: { id: "forge", name: "Forge", instructions: forgeInstructions } });
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);
 	assert.match((await app.notice("widening", widened)).text, /^Alex's iPhone: usage\.setBudget/, "the Mac is told of a request that widens");

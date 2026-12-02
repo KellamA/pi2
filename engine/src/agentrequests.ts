@@ -9,16 +9,19 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Harness, Tx } from "@earendil-works/pi-durable";
 import { validateBrowser } from "./browser.ts";
 import { validateToolsOff, validateToolsOn } from "./builtins.ts";
+import type { Client } from "./clients.ts";
 import { validateCompactionTokens } from "./compaction.ts";
 import { validateComputer } from "./computer.ts";
 import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
+import { copy } from "./reach.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
 import { validateScheduleSettings } from "./selfschedule.ts";
+import { changedBy, listChange, ruleKey, ruleShown, settingsChanged, settingsLine } from "./settingslog.ts";
 import { ACCESS_LEVELS, type AgentProfile, Agents, type ModelRef } from "./state.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
 import { inRepository, madeWorktrees } from "./worktrees.ts";
@@ -65,6 +68,12 @@ function validateIdList(input: unknown, what: string): string[] {
 
 // Saving and duplicating share validation and defaults; the app never assembles a copy.
 export async function saveAgent(given: Partial<AgentProfile> | undefined, options: AgentSaveOptions = {}): Promise<{ id: string }> {
+	const { id } = await saveAgentAsWas(given, options);
+	return { id };
+}
+
+/** `saveAgent`, also giving the agent as stored before the save (undefined for a new one) and after, for the log (#1155). */
+async function saveAgentAsWas(given: Partial<AgentProfile> | undefined, options: AgentSaveOptions = {}): Promise<{ id: string; before: AgentProfile | undefined; after: AgentProfile }> {
 	const copiedRules = options.copiedRules;
 	let input = given;
 	let name = typeof input?.name === "string" ? input.name.trim() : "";
@@ -129,6 +138,9 @@ export async function saveAgent(given: Partial<AgentProfile> | undefined, option
 	if (agent.worktree === true && (agent.cwd === null || !(await inRepository(agent.cwd)))) {
 		throw new Error("To give each conversation its own worktree, choose a folder in a git repository for the agent");
 	}
+	// As stored in the commit that saved it, before and after: a commit may run its function again, so the last run's.
+	let before: AgentProfile | undefined;
+	let after = agent;
 	// In the caller's commit when it gives one (a change an agent makes through a tool, recorded with it: changes.ts).
 	const write = async (tx: Tx) => {
 		const doc = await tx.doc(Agents);
@@ -155,6 +167,7 @@ export async function saveAgent(given: Partial<AgentProfile> | undefined, option
 		const everything = doc.agents[id]?.allowEverything === true;
 		// Nor what marks a project agent (docs/projects.md, 3.3): kept as stored, whatever is sent, or as the engine sets it.
 		const stored = doc.agents[id];
+		before = copy(stored);
 		const marks = JSON.parse(
 			JSON.stringify({
 				projectId: stored === undefined ? project : stored.projectId,
@@ -175,11 +188,18 @@ export async function saveAgent(given: Partial<AgentProfile> | undefined, option
 			...(everything ? { allowEverything: true as const } : {}),
 			...marks,
 		};
+		after = copy(doc.agents[id]);
 	};
 	if (options.tx !== undefined) await write(options.tx);
 	else await harness.commit(write, context);
 	// The agent's conversations pick up what it may now do at their next message; see syncTools.
-	return { id };
+	return { id, before, after };
+}
+
+/** Say in engine.log what the person changed of an agent's settings, by name, and nothing when nothing did (#1155). */
+function logChanged(id: string, before: AgentProfile | undefined, after: AgentProfile, client: Client | undefined): void {
+	const line = settingsLine(id, settingsChanged(before, after), changedBy(client), before === undefined);
+	if (line !== null) log(line);
 }
 
 // ---- Rules for an agent's shell commands (rules.ts). They live on the agent, so deleting it deletes them.
@@ -191,17 +211,24 @@ const sameWords = (a: readonly string[], b: readonly string[]) => a.length === b
  * folder inside a worktree pi² made is kept as the same folder of the repository's main checkout (rules.ts, `ruleFolder`).
  */
 export async function addCommandRule(agentId: string, folder: string, words: string[]): Promise<CommandRule> {
+	return (await addRule(agentId, folder, words)).rule;
+}
+
+/** `addCommandRule`, also saying whether the rule is new: one the agent had already changes nothing. */
+async function addRule(agentId: string, folder: string, words: string[]): Promise<{ rule: CommandRule; added: boolean }> {
 	const refused = ruleRefusal(words);
 	if (refused !== undefined) throw new Error(refused);
 	const rule: CommandRule = { folder: ruleFolder(folder, await madeWorktrees(harness, context)), words: [...words], createdAt: Date.now() };
+	let added = false;
 	await harness.commit(async (tx) => {
 		const agent = (await tx.doc(Agents)).agents[agentId];
 		if (agent === undefined) throw new Error(`Unknown agent: ${agentId}`);
 		const rules: CommandRule[] = JSON.parse(JSON.stringify(agent.commandRules ?? []));
-		if (rules.some((other) => sameFolder(other.folder, rule.folder) && sameWords(other.words, rule.words))) return;
+		added = !rules.some((other) => sameFolder(other.folder, rule.folder) && sameWords(other.words, rule.words));
+		if (!added) return;
 		agent.commandRules = [...rules, rule];
 	}, context);
-	return rule;
+	return { rule, added };
 }
 
 async function removeCommandRule(agentId: string, folder: string, words: string[]): Promise<void> {
@@ -215,23 +242,30 @@ async function removeCommandRule(agentId: string, folder: string, words: string[
 	}, context);
 }
 
-export const agentRequests: Record<string, (params: Params) => Promise<unknown>> = {
-	"agents.save": async (params) => saveAgent(params.agent as Partial<AgentProfile> | undefined),
+export const agentRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {
+	"agents.save": async (params, client) => {
+		const { id, before, after } = await saveAgentAsWas(params.agent as Partial<AgentProfile> | undefined);
+		logChanged(id, before, after, client);
+		return { id };
+	},
 	/**
 	 * Allow everything on or off for an agent (#294). The app asks the person to confirm before it turns it on. Its
 	 * conversations take the change at their next message (`takeSwitch`).
 	 */
-	"agents.allowEverything": async (params) => {
+	"agents.allowEverything": async (params, client) => {
 		const id = text(params, "id");
 		if (typeof params.on !== "boolean") throw new Error("on must be true or false");
 		const on = params.on;
+		let was = false;
 		await harness.commit(async (tx) => {
 			const agent = (await tx.doc(Agents)).agents[id];
 			if (agent === undefined) throw new Error(`Unknown agent: ${id}`);
+			was = agent.allowEverything === true;
 			if (on) agent.allowEverything = true;
 			else delete agent.allowEverything;
 		}, context);
-		log("agent", id, on ? "now allows everything" : "no longer allows everything");
+		// Turned to what it already was: nothing changed, and nothing is said.
+		if (was !== on) log(settingsLine(id, [`Allow everything: ${was ? "on" : "off"} → ${on ? "on" : "off"}`], changedBy(client)));
 		return {};
 	},
 	"agents.duplicate": async (params) => {
@@ -263,17 +297,21 @@ export const agentRequests: Record<string, (params: Params) => Promise<unknown>>
 		return {};
 	},
 	/** A rule typed in an agent's settings: `command` is its words, such as "npm test". */
-	"rules.add": async (params) => {
+	"rules.add": async (params, client) => {
 		const agentId = text(params, "agentId");
 		if (agents[agentId] === undefined) throw new Error(`Unknown agent: ${agentId}`);
 		const folder = text(params, "folder");
 		if (!isAbsolute(folder) || !(existsSync(folder) && statSync(folder).isDirectory())) throw new Error(`Not a folder: ${folder}`);
-		return { rule: await addCommandRule(agentId, folder, wordsOf(text(params, "command"))) };
+		const { rule, added } = await addRule(agentId, folder, wordsOf(text(params, "command")));
+		if (added) log(settingsLine(agentId, [`allowed commands: ${listChange([], [rule], ruleKey, ruleShown)}`], changedBy(client)));
+		return { rule };
 	},
-	"rules.remove": async (params) => {
+	"rules.remove": async (params, client) => {
 		const words = params.words;
 		if (!Array.isArray(words) || words.some((word) => typeof word !== "string")) throw new Error("words must be a list of words");
-		await removeCommandRule(text(params, "agentId"), text(params, "folder"), words as string[]);
+		const [agentId, folder] = [text(params, "agentId"), text(params, "folder")];
+		await removeCommandRule(agentId, folder, words as string[]);
+		log(settingsLine(agentId, [`allowed commands: ${listChange([{ folder, words: words as string[] }], [], ruleKey, ruleShown)}`], changedBy(client)));
 		return {};
 	},
 };
