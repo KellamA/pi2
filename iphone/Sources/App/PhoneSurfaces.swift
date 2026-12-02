@@ -19,6 +19,9 @@ import RemoteKit
 /// The followed projects' Live Activities (`activities`) are brought in line as the app comes to the foreground and as
 /// the Mac's numbers change while it is in front, and all ended when the pairing ends; a tap on one opens its hub.
 ///
+/// In the demo mode (#1210) the widgets are written with the demo's own numbers (`DemoSurfaces`) and a project's Live
+/// Activity counts them as the Mac's are counted, and they are taken away again when the demo is left.
+///
 /// It follows the session's state itself (`withObservationTracking`), not a view, so that it keeps the widgets in step
 /// while iOS has pi² running in the background with no scene, as for a Shortcut. What is written for an extension goes
 /// in the app group's container, which an unsigned build does not have (#682): there each write does nothing.
@@ -116,11 +119,13 @@ final class PhoneSurfaces {
             guard let session else { throw EngineError(message: "pi² is closing.", unanswered: true) }
             _ = try await session.engine.call(method, params)
         }, keep: keep)
-        // The numbers' time: now while connected, the last time the Mac was heard from out of reach.
+        // The numbers' time: now while connected, the last time the Mac was heard from out of reach, and the demo's own
+        // while the demo is on (#1210), which has no Mac to wait for.
         let heardAt: @MainActor () -> Date? = { [weak session] in
             switch session?.connection {
             case .connected: Date()
             case .outOfReach: lastHeard()
+            case .demo: DemoSurfaces.numbersAt
             default: nil
             }
         }
@@ -196,10 +201,20 @@ final class PhoneSurfaces {
         let before = lastConnection
         lastConnection = seen.connection
         if seen.connection == .demo, before != .demo {
-            // The demo's values are not the Mac's.
+            // The Mac's values are not the demo's: the file goes, and the demo's own numbers are written below.
             widgets.clear()
         }
-        if before == .demo, seen.connection != .demo { notificationsBack() }
+        if before == .demo, seen.connection != .demo {
+            // The demo is left: its numbers go with it, so do the Live Activities a project's switch turned on there, and
+            // the app's own notifications come back.
+            widgets.clear()
+            notificationsBack()
+            Task { await activities.endAll() }
+        }
+        // A launch with nothing paired and no demo (#1210): the widgets' file a demo left, or one a pairing that ended
+        // while pi² was not running left, would be drawn for up to the seven days a snapshot is kept. With no Mac there
+        // is nothing of one to show, so the file goes.
+        if before == nil, !seen.paired, seen.connection != .demo { widgets.clear() }
         followNeeds(seen)
         if inForeground, seen.paired, !activities.followed.isEmpty { Task { await activities.reconcile() } }
         if let snapshot = widgetsSnapshot(seen) { widgets.update(snapshot) }
@@ -213,9 +228,11 @@ final class PhoneSurfaces {
 
     // MARK: - Widgets
 
-    /// The widgets' snapshot of what the client holds, while a Mac is paired and the session is connected or out of reach;
-    /// nil otherwise (the demo, before pairing, while reaching for the Mac, or out of reach with nothing ever heard).
+    /// The widgets' snapshot of what the client holds, while a Mac is paired and the session is connected or out of reach,
+    /// or the demo's while the demo is on (#1210); nil otherwise (before pairing, while reaching for the Mac, or out of
+    /// reach with nothing ever heard).
     private func widgetsSnapshot(_ seen: Seen) -> WidgetsSnapshot? {
+        if seen.connection == .demo { return DemoSurfaces.widgets(session.engine, macName: session.macName) }
         guard seen.paired else { return nil }
         let heardAt: Date
         switch seen.connection {
