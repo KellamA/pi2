@@ -87,6 +87,15 @@ enum Formats {
 		Check.equal(RelayOutgoing.token(apns: apns, environment: .production).text, #"{"token":{"apns":"\#(apns)","environment":"production"}}"#, "token")
 
 		Check.that(RelayBuild("1") != nil && RelayBuild("0.12.300") != nil, "builds the relay takes")
+		// The phone's build numbers as scripts/iphone-release makes them (YYYYMMDD.HHMM, the minute as a number) and takes
+		// them with --build; and those it refuses, the twelve-digit one the first TestFlight build had among them (#1183).
+		// scripts/test-iphone-release runs the same cases through the relay's and the engine's rules.
+		for text in ["42", "1.0.0", "20261202.1305", "20261202.5", "20261202.0", "999999999.999999999.999999999"] {
+			Check.that(RelayBuild(text) != nil, "a build the upload makes: \(text)")
+		}
+		for text in ["202612011814", "20261202.1234567890", "20261202.0005", "01", "1.2.3.4", "v7", "1.", "1 "] {
+			Check.that(RelayBuild(text) == nil, "a build the upload refuses: \(text.debugDescription)")
+		}
 		for text in ["", "1.", ".1", "01", "1.2.3.4", "1234567890", "1a", "+1", " 1"] {
 			Check.that(RelayBuild(text) == nil, "a build the relay refuses: \(text.debugDescription)")
 		}

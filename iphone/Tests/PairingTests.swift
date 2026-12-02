@@ -319,6 +319,14 @@ struct PairingTests {
         #expect(Set(words).count == words.count)
         #expect(words.allSatisfy { !$0.isEmpty && $0.hasSuffix(".") })
     }
+
+    /// Every refusal of the relay's ends with the relay's own word, so that the next one names itself (#1183): the first
+    /// TestFlight build was refused for `bundle-version`, which the words alone did not tell from a refused attestation.
+    @Test func aRelayRefusalNamesTheRelaysWord() {
+        for word in ["token", "window-closed", "attestation", "category", "bundle-version", "attest-key-taken", "update-required", "busy", "http-429", "something-new"] {
+            #expect(PairingFailure.relayRefused(word).words.hasSuffix(" (the relay says “\(word)”)."), "\(word)")
+        }
+    }
 }
 
 @MainActor
