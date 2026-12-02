@@ -18,8 +18,8 @@ import Observation
 ///   four seconds more for a notification action's wait for the relay, or, in Face ID's fallback mode, a Face ID prompt
 ///   of a `MailboxCourier` round, which has no limit of its own.
 /// - **The mailbox** (#1207): an item a mailbox courier is handed is marked as one that goes only that way from then
-///   on (`OutboxItem.mailbox`), before it goes; its place is then `inMailbox` until the Mac's receipt (`receipt`) says
-///   whether it took it.
+///   on (`OutboxItem.mailbox`), before it goes and after the courier's wait for the relay (`readyToPut`, #1254); its
+///   place is then `inMailbox` until the Mac's receipt (`receipt`) says whether it took it.
 /// - **Late**: an item the Mac has not taken within its lifetime (a day; an hour for one that widens reach, 4.3) is not
 ///   sent, and says so: that it was not sent, or, for one handed to the mailbox, that the Mac did not say whether it
 ///   took it (`OutboxItem.expired`).
@@ -159,13 +159,22 @@ final class Outbox {
         var handed: Set<String> = []
         let mailbox = courier.putsInMailbox
         // Read afresh each time: the person may add or remove items while one is on its way.
-        while let next = items.first(where: { $0.isPending && !handed.contains($0.id) && courier.carries($0) }) {
-            handed.insert(next.id)
-            if next.isExpired(at: now()) {
-                guard update(next.id, { $0.state = .notSent($0.expired) }) else { break }
-                report.notSent.append(next.id)
+        while let found = items.first(where: { $0.isPending && !handed.contains($0.id) && courier.carries($0) }) {
+            handed.insert(found.id)
+            if found.isExpired(at: now()) {
+                guard update(found.id, { $0.state = .notSent($0.expired) }) else { break }
+                report.notSent.append(found.id)
                 continue
             }
+            // For the mailbox, its wait for the relay comes before the mark, so that an item iOS cuts pi² off from during
+            // that wait is not left the mailbox's with nothing of it gone (#1254, item 63). Not ready: nothing is marked,
+            // and nothing else would go now either.
+            if mailbox, let why = await courier.readyToPut() {
+                report.stopped = why
+                return report
+            }
+            // Read again after that wait: the person may have removed it, a receipt settled it, or the store closed.
+            guard let next = items.first(where: { $0.id == found.id && $0.isPending && courier.carries($0) }) else { continue }
             let wasMailbox = next.mailbox
             // Kept as handed over before it goes, so that if the app stops now it is sent again with the same id, and,
             // for the mailbox, only through the mailbox.

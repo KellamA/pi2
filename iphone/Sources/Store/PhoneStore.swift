@@ -56,8 +56,12 @@ import UIKit
 /// first sighting is forgotten whenever the phone is seen locked (a read that finds protected data unavailable, or
 /// `protectedDataWillBecomeUnavailable`), as it is unlocked (`protectedDataDidBecomeAvailable`), and when a read
 /// succeeds. Meanwhile pi² goes on without its store, and says why: `cannotReadUnlocked` is true, for a screen to
-/// read, and the log says so at the first sighting (#1254). iOS tells a process nothing when it is resumed, so a
-/// sighting made just before the process was suspended is not forgotten for the suspension alone (#1254, item 37).
+/// read, and the log says so at the first sighting (#1254). A sighting made just before the process was suspended is not
+/// forgotten for the suspension alone (#1254, items 37 and 57): a resumed process comes back through a path of its own
+/// (the foreground's `sweep()`, a background push's handler, the app refresh task's), but none says whether the phone
+/// locked meanwhile, and the notices of a lock and an unlock that came meanwhile are not delivered to it; forgetting the
+/// sighting at every resume would start the minute again at each visit, and a store that truly cannot be read would
+/// almost never be wiped.
 ///
 /// **A store read, then the phone locked.** `open(key:)` reads every sealed part before it takes any: one that is there
 /// and cannot be read with the phone locked (looked at after the reads) leaves the store closed, so an empty cache or

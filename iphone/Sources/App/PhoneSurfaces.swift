@@ -476,10 +476,14 @@ extension PushMailbox {
                     pairing: mac.pairing, device: mac.device, macRecordKey: mac.recordKey, recordKey: recordKey,
                     deviceKey: deviceKey, presence: link.keyring.session)
             },
+            // The one wait for the relay, before the Outbox marks the item (#1254, item 63); the put then waits no more.
+            ready: { [weak link] in
+                await link?.connection?.relayReady(within: PushActions.relayLimit) ?? false
+            },
             put: { [weak link] item, id, presence in
                 // Nil: nothing went to the relay (no connection, or its relay not ready), so the item keeps no mark;
                 // false: it may have reached the relay, its answer lost (#1207).
-                guard let link, let answer = await link.connection?.putInMailbox(item, id: id, presence: presence, within: PushActions.relayLimit)
+                guard let link, let answer = await link.connection?.putInMailbox(item, id: id, presence: presence, within: .zero)
                 else { throw PushMailbox.NotSent() }
                 guard answer else { throw RemoteKitError("mailbox", PushMailbox.unreachable) }
             })
