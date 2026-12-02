@@ -230,7 +230,9 @@ try {
 	// ---- The look's limit is one deadline for all of it, and nothing is signalled past it (#1166). Its two gates hold it
 	// where a busy Mac could: each step of the proof, as a `ps` or `lsof` held up until cut off at the time it was given
 	// (PI2_STOP_PROOF_GATE), and the look once its proof is in, before its last check of the time (PI2_STOP_LOOK_GATE).
-	const LIMIT_MS = 5_000;
+	// Twice the usual limit: the listing before the proof must fit in it, and it took more than five seconds at a load
+	// average of 120. The steps held by the gate take the rest, so this is how long the first of these two steps takes.
+	const LIMIT_MS = 10_000;
 	const proofGate = join(scratch, "proof-gate");
 	const lookGate = join(scratch, "look-gate");
 	const unfinishedAnswer = (bg: string) =>
@@ -252,6 +254,7 @@ try {
 		const { bg, leader, outside } = await withChild("shared");
 		const answer = await client.background(z, { action: "stop", id: bg });
 		assert.match(answer.text, unfinishedAnswer(bg), answer.text);
+		assert.ok(existsSync(`${proofGate}.started`), `the listing before the proof used all of the ${LIMIT_MS} ms limit, so neither step of the proof was reached`);
 		const given = readFileSync(`${proofGate}.started`, "utf8").trim().split("\n").map((line) => line.split(" "));
 		assert.deepEqual(given.map(([name]) => name), ["file", "lines"], `both steps of the proof were held: ${JSON.stringify(given)}`);
 		const [file, lines] = given.map(([, ms]) => Number(ms)) as [number, number];
