@@ -332,8 +332,6 @@ final class PresentationWindowModel {
         guard wanted != pageKey else { return }
         dropPage()
         pageKey = wanted
-        let source = files[key] ?? CachedPresentedFiles(feed.files(key.version, key.item))
-        files[key] = source
         let before = ending
         Task { [weak self] in
             // The page shown before is ended first, its process gone and its place given back.
@@ -348,6 +346,8 @@ final class PresentationWindowModel {
                 return
             }
             guard self.pageKey == wanted else { return }
+            let source = self.files[key] ?? CachedPresentedFiles(self.feed.files(key.version, key.item))
+            self.files[key] = source
             // Every presented page's process has a place, the app's drawings' and windows' together; none without one.
             guard let place = PresentedProcesses.shared.take() else {
                 self.pageProblem = PresentedProcesses.shared.refusal
