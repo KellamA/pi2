@@ -90,6 +90,56 @@ struct PushInboxMergeTests {
         #expect(written > firstDate && abs(written.timeIntervalSince(files.date)) < 0.01, "the next open writes the newest notice's date")
     }
 
+    /// A phone locked or unlocked, for a store whose reader fails as a locked phone's does (the simulator enforces no
+    /// file protection, #1240).
+    private final class Lock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var on = false
+        var locked: Bool {
+            get { lock.withLock { on } }
+            set { lock.withLock { on = newValue } }
+        }
+    }
+
+    @Test func aStoreThatDidNotOpenOrReadItsNoticesTakesNothingFromTheInbox() throws {
+        let files = Files()
+        defer { files.cleanUp() }
+        let phone = Lock()
+        let folder = StoreFolder(files.folder.url, reader: { url in
+            if phone.locked { throw CocoaError(.fileReadNoPermission, userInfo: [NSUnderlyingErrorKey: POSIXError(.EPERM)]) }
+            return try Data(contentsOf: url)
+        })
+        func launch() -> PhoneStore { PhoneStore(folder: folder, now: { files.date }, protectedDataAvailable: { !phone.locked }) }
+        let first = files.notice(1)
+        try files.inbox.keep(first, pairing: files.pairing)
+        let store = launch()
+        store.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+        store.close()
+
+        // A launch while locked: the store is unread and does not open, and the notice stays in the extension's file.
+        let second = files.notice(2)
+        try files.inbox.keep(second, pairing: files.pairing)
+        phone.locked = true
+        let lockedLaunch = launch()
+        lockedLaunch.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+        #expect(!lockedLaunch.isOpen && files.has(second))
+
+        // Read, then locked again before Face ID: the sealed notices cannot be read, so the inbox is not taken either.
+        phone.locked = false
+        let read = launch()
+        #expect(read.isRead)
+        phone.locked = true
+        read.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+        #expect(read.notices.isEmpty && files.has(second))
+        read.close()
+
+        // Unlocked: taken once, kept with the first.
+        phone.locked = false
+        read.open(key: files.key, noticePairing: files.pairing, pushInbox: files.inbox)
+        #expect(read.notices.map(\.item) == [first.id, second.id] && !files.has(second))
+        read.close()
+    }
+
     @Test func failedWriteLeavesTheInboxForTheNextOpenToTakeOnce() throws {
         let files = Files()
         defer { files.cleanUp() }

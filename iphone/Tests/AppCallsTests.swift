@@ -67,7 +67,7 @@ struct AppCallsTests {
         #expect(widgets.file.read() == nil)
     }
 
-    @Test func nothingIsWrittenBeforePairingNorInTheDemo() async throws {
+    @Test func nothingIsWrittenBeforePairingAndTheDemoBringsItsOwnNumbers() async throws {
         let session = try await Self.replay()
         let widgets = try Widgets()
         let surfaces = PhoneSurfaces(session: session, widgets: widgets.publisher, paired: { false }, lastHeard: { nil })
@@ -75,13 +75,23 @@ struct AppCallsTests {
         surfaces.movedToBackground()
         #expect(widgets.file.read() == nil, "not paired")
 
-        // Paired, then the demo: its values are not the Mac's, and the file goes.
+        // Paired, then the demo: the Mac's numbers go, and the demo's own are written in their place (#1210).
         let paired = try await Self.replay()
         let file = try Widgets()
         let following = PhoneSurfaces(session: paired, widgets: file.publisher, paired: { true }, lastHeard: { nil })
         #expect(await Wait.until { following.movedToBackground(); return file.file.read() != nil })
+        #expect(file.file.read()?.macName == "Recorded Mac", "the Mac's")
+
+        // The demo stands in for a Mac of its own (its numbers, its name): they are written where the Mac's were.
+        paired.macName = nil
         paired.connection = .demo
-        #expect(await Wait.until { file.file.read() == nil })
+        #expect(await Wait.until { following.movedToBackground(); return file.file.read()?.macName == DemoTransport.macName })
+        #expect(file.file.read()?.needs.count == paired.engine.needs.count)
+        #expect((file.file.read()?.heardAt.timeIntervalSinceNow ?? -1_000) > -60, "dated now")
+
+        // The demo left: nothing of it stays where a Mac's numbers go.
+        paired.connection = .notPaired
+        #expect(await Wait.until { following.movedToBackground(); return file.file.read() == nil })
     }
 
     @Test func outOfReachTheWidgetsSayWhenTheMacWasLastHeard() async throws {
@@ -629,6 +639,42 @@ struct AppCallsTests {
     @Test func theSwitchsWordsAreTheContracts() {
         #expect(ProjectLiveActivitySection.line.contains("can read these three numbers; never the project’s name"))
         #expect(ProjectActivityRefusal.notAllowed.words == "Live Activities are off for pi². Turn them on in Settings › pi² › Live Activities.")
+    }
+
+    /// The switch follows a project wherever its numbers are: a paired Mac's, which may be out of reach, and the demo's
+    /// own (#1210). With no Mac paired and no demo there is nothing for it to follow.
+    @Test func theSwitchCanBeTurnedInTheDemoToo() {
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .connected(.home)))
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .outOfReach(lastSeen: nil)))
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .connecting))
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .demo), "the demo's own numbers are there to follow")
+        #expect(!ProjectLiveActivitySection.available(allowed: true, connection: .notPaired), "nothing to follow")
+        #expect(!ProjectLiveActivitySection.available(allowed: false, connection: .demo), "iOS has pi²'s Live Activities off")
+    }
+
+    /// Launched with no Mac paired and no demo, the widgets' file goes: a demo's numbers, or a pairing that ended while
+    /// pi² was not running, would otherwise be drawn for up to the seven days a snapshot is kept (#1210). Launched with a
+    /// Mac paired, the Mac's last numbers stay until it is reached.
+    @Test func aLaunchWithNothingPairedTakesWhatADemoLeftOutOfTheWidgets() throws {
+        func snapshot(_ macName: String) -> WidgetsSnapshot {
+            WidgetsSnapshot(needs: [], activity: [], projects: [], agents: [], usage: nil, limits: nil, heardAt: Date(), macName: macName)
+        }
+        func folder(_ name: String) throws -> WidgetsFile { WidgetsFile(folder: try Self.folder(name)) }
+
+        let demo = try folder("widgets-demo-left")
+        try demo.write(snapshot(DemoTransport.macName))
+        #expect(demo.read()?.macName == DemoTransport.macName)
+        let none = AppSession()
+        let surfaces = PhoneSurfaces(session: none, widgets: WidgetsPublisher(file: demo, reload: {}), paired: { false }, lastHeard: { nil })
+        #expect(surfaces.session.connection == .notPaired)
+        #expect(demo.read() == nil, "the demo's numbers go")
+
+        let mac = try folder("widgets-mac-kept")
+        try mac.write(snapshot("Recorded Mac"))
+        let paired = AppSession(connection: .connecting)
+        let other = PhoneSurfaces(session: paired, widgets: WidgetsPublisher(file: mac, reload: {}), paired: { true }, lastHeard: { nil })
+        #expect(other.session.connection == .connecting)
+        #expect(mac.read()?.macName == "Recorded Mac", "the Mac's last numbers stay until it is reached")
     }
 
     // MARK: - The Outbox (#692)
