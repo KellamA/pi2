@@ -44,8 +44,9 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     var state: State
     /// How many times it was handed to the Mac with no answer.
     var tries: Int
-    /// Handed to the relay's mailbox at least once (#1207): set before the first `put`, never taken back once a put may
-    /// have reached the relay. From then on it goes only through the mailbox, never on the channel: the engine takes a
+    /// Handed to the relay's mailbox at least once (#1207), by either courier that puts there (`MailboxCourier`, and
+    /// `PushMailbox` for a notification action's round): set before the first `put`, never taken back once a put may
+    /// have reached the relay; taken back only when the courier says nothing of it left the phone (`notCarried`). From then on it goes only through the mailbox, never on the channel: the engine takes a
     /// mailbox item once, by its nonce (this id, 4.3), but a request on the channel carries no nonce, so the same item by
     /// both ways could be run twice (a Stop twice would stop a later run). Nil in items kept before it existed.
     var mailbox: Bool? = nil

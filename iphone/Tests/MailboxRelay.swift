@@ -30,6 +30,10 @@ final class MailboxRelay: RelayConnector {
         var holdLeave = false
         /// Never answers `token`, `activityToken` or `dropActivity` (#1203, #1204).
         var holdTokens = false
+        /// Stores every `put` and never answers it, as a relay whose answer is lost.
+        var holdPuts = false
+        /// Hands this item in the state's slot at every take, whatever `took` said.
+        var everyTakeState: RelayStateItem?
     }
 
     struct Put: Sendable {
@@ -44,7 +48,12 @@ final class MailboxRelay: RelayConnector {
     }
 
     let script: Mutex<Script>
+    /// The Mac the phone's channel bytes go to, as `PassingRelay` passes them; nil to pass none (the Mac away, or reached
+    /// on the home path).
+    let mac: TestMac?
     let connections = Mutex(0)
+    /// How many sockets the phone's client closed.
+    let closed = Mutex(0)
     /// What waits for the phone.
     let forPhone = Mutex<(items: [RelayMailItem], state: RelayStateItem?)>(([], nil))
     /// What the phone put in the Mac's mailbox, in order.
@@ -57,8 +66,9 @@ final class MailboxRelay: RelayConnector {
     let sent = Mutex<[(text: String, connection: Int)]>([])
     private let sockets = Mutex<[MailboxSocket]>([])
 
-    init(_ script: Script = Script()) {
+    init(_ script: Script = Script(), mac: TestMac? = nil) {
         self.script = Mutex(script)
+        self.mac = mac
     }
 
     func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
@@ -82,7 +92,7 @@ final class MailboxRelay: RelayConnector {
 
     /// Closes every socket from the relay's side, with no word: the client connects again.
     func dropAll() {
-        for socket in sockets.withLock({ $0 }) { socket.close() }
+        for socket in sockets.withLock({ $0 }) { socket.drop() }
     }
 
     func sayMail() {
@@ -100,6 +110,8 @@ final class MailboxSocket: RelaySocket {
     private let number: Int
     private let frames = Inbox<RelayFrame>()
     private let closing = Mutex<String?>(nil)
+    /// The Mac's end of the channel the phone's bytes go to now.
+    private let channel = Mutex<RelayedLink?>(nil)
 
     init(_ relay: MailboxRelay, number: Int) {
         self.relay = relay
@@ -117,6 +129,20 @@ final class MailboxSocket: RelaySocket {
 
     func send(_ frame: RelayFrame) async throws {
         guard !frames.isFinished else { throw RelaySocketClosed() }
+        if case let .binary(bytes) = frame {
+            // As `PassingSocket`: a handshake's first message begins a new channel to the test Mac.
+            guard let testMac = relay.mac else { return }
+            let (link, fresh): (RelayedLink, Bool) = channel.withLock { channel in
+                if bytes.count != ChannelHandshake.connectionFirstMessageLength, let link = channel { return (link, false) }
+                channel?.close()
+                let link = RelayedLink(toPhone: frames, late: .zero)
+                channel = link
+                return (link, true)
+            }
+            link.inbox.push(bytes)
+            if fresh { Task { await testMac.serve(link) } }
+            return
+        }
         guard case let .text(text) = frame else { return }
         relay.sent.withLock { $0.append((text, number)) }
         let script = relay.script.withLock { $0 }
@@ -142,10 +168,10 @@ final class MailboxSocket: RelaySocket {
             for item in items {
                 answer("item", [("from", .string("mac")), ("id", .string(item.id.text)), ("item", .string(Base64URL.encode(item.item))), ("presence", .bool(item.presence))])
             }
-            if let state {
+            if let state = script.everyTakeState ?? state {
                 answer("state", [("id", .string(state.id.text)), ("item", .string(Base64URL.encode(state.item)))])
             }
-            answer("taken", [("count", .integer(Int64(items.count + (state == nil ? 0 : 1))))])
+            answer("taken", [("count", .integer(Int64(items.count + ((script.everyTakeState ?? state) == nil ? 0 : 1))))])
             if script.mailAfterEveryTake { say(#"{"mail":{}}"#) }
         case "took":
             let ids = (body["ids"].flatMap { value -> [String]? in
@@ -171,6 +197,7 @@ final class MailboxSocket: RelaySocket {
                     text: text, to: body["to"]?.stringValue ?? "", id: id, item: body["item"]?.stringValue.flatMap { Base64URL.decode($0) } ?? Data(),
                     presence: body["presence"]?.boolValue ?? false, fields: fields))
             }
+            if script.holdPuts { return }
             if exists {
                 answer("refused", [("what", .string("put")), ("why", .string("exists"))])
             } else {
@@ -197,7 +224,15 @@ final class MailboxSocket: RelaySocket {
         throw RelaySocketClosed(code: 1008, reason: closing.withLock { $0 })
     }
 
-    func close() {
+    /// The relay's side going: not counted in `closed`.
+    func drop() {
         frames.finish()
+        channel.withLock { $0 }?.close()
+    }
+
+    func close() {
+        if !frames.isFinished { relay.closed.withLock { $0 += 1 } }
+        frames.finish()
+        channel.withLock { $0 }?.close()
     }
 }

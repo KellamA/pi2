@@ -490,19 +490,7 @@ final class RemoteConnection {
     /// One Outbox item, sealed, into the Mac's mailbox on the session's relay path.
     private func putForOutbox(_ item: Data, id: ItemID, presence: Bool) async -> MailboxPut {
         guard mailboxOpen, let relay else { return .notSent }
-        do {
-            switch try await relay.client.put(item, id: id, to: .mac, presence: presence) {
-            case .stored, .alreadyThere: return .stored
-            }
-        } catch let error as RelayClientError {
-            switch error {
-            // Refused before anything was sent.
-            case .notConnected, .stopped, .invalid, .wrongEnd: return .notSent
-            default: return .unknown
-            }
-        } catch {
-            return .unknown
-        }
+        return await Self.put(item, id: id, presence: presence, on: relay)
     }
 
     /// The person's word after a problem: try again now.
@@ -512,23 +500,41 @@ final class RemoteConnection {
     }
 
     /// Puts a sealed item in the Mac's mailbox through the relay (docs/iphone.md 5.3), waiting up to `within` for the
-    /// relay connection to be ready, as a notification action's answer goes while the Mac is away (#691; the Outbox's
-    /// own relay courier is #692's). Nil when there is no relay path to put it through, or it did not come ready;
-    /// false when the relay would not take it; true when it is in the mailbox. The relay stores an item whether the
-    /// Mac is connected or not, and the engine takes it only once, by its nonce (4.3).
+    /// relay connection to be ready, as a notification action's answer goes while the Mac is away (#691; `PushMailbox`).
+    /// Nil when nothing went to the relay: no relay path to put it through, it did not come ready, the pairing is ending,
+    /// or the client refused the request before sending it. False when it went and is not known to be stored: refused,
+    /// or its answer lost (the socket dropped, the client stopped with it on its way), so it may be in the mailbox (#1207).
+    /// True when it is in the mailbox. The relay stores an item whether the Mac is connected or not, and the engine takes
+    /// it only once, by its nonce (4.3).
     func putInMailbox(_ item: Data, id: ItemID, presence: Bool, within: Duration) async -> Bool? {
-        guard let relay, relay.status.stopped == nil else { return nil }
+        guard !unpairing, !unpaired, let relay, relay.status.stopped == nil else { return nil }
         let deadline = ContinuousClock.now + within
         while !relay.status.ready {
             guard ContinuousClock.now < deadline else { return nil }
             try? await Task.sleep(for: .milliseconds(50))
         }
+        switch await Self.put(item, id: id, presence: presence, on: relay) {
+        case .stored: return true
+        case .notSent: return nil
+        case .unknown: return false
+        }
+    }
+
+    /// One sealed item into the Mac's mailbox on `relay`, and what became of it. Only a refusal the client makes before
+    /// anything is sent is `notSent`; a request that went and came back with no answer, or the client stopped with it on
+    /// its way (`stopped`, which the client gives for both), is `unknown`: it may be stored.
+    private static func put(_ item: Data, id: ItemID, presence: Bool, on relay: RelayPath) async -> MailboxPut {
         do {
             switch try await relay.client.put(item, id: id, to: .mac, presence: presence) {
-            case .stored, .alreadyThere: return true
+            case .stored, .alreadyThere: return .stored
+            }
+        } catch let error as RelayClientError {
+            switch error {
+            case .notConnected, .invalid, .wrongEnd: return .notSent
+            default: return .unknown
             }
         } catch {
-            return false
+            return .unknown
         }
     }
 

@@ -12,7 +12,8 @@ import RemoteKit
 // - **Taking** (`PhoneMailbox.keep`, run by `RelayPath` inside RemoteKit's acknowledged `take`): each item must open
 //   with this phone's record key and verify against the Mac's identity key, for this pairing, this device and its own id
 //   (`SealedItem.openMacItem`). One that does not is dropped and counted, never shown, and acknowledged, since it never
-//   will open. A genuine item older than 25 hours is refused as stale (the relay keeps an item a day; the item memory
+//   will open. A genuine item older than 25 hours, or dated more than an hour ahead, is refused as stale; the state's
+//   slot takes a state alone (the relay keeps an item a day; the item memory
 //   closes a replay for 25 hours, the age limit after). A receipt settles its Outbox item (`Outbox.receipt`); a state is
 //   held to the highest number shown (`PhoneStore.takeState`). Only what was kept, or certainly not genuine, is
 //   acknowledged; a failure that could pass later (the store closed, the record key not readable) acknowledges nothing,
@@ -29,7 +30,8 @@ import RemoteKit
 struct MailboxKept: Sendable, Equatable {
     var done: Set<ItemID> = []
     var remember: [RelayMailItem] = []
-    /// Something genuine and new was kept: a receipt, a state, or an item of a kind this build does not act on.
+    /// Something genuine changed what the phone holds: a receipt settled an Outbox item, or a state's number rose. Only
+    /// that lets the next take come soon (`RelayPath`): a relay handing over old genuine items cannot reset the pause.
     var genuine = false
 }
 
@@ -75,6 +77,8 @@ final class PhoneMailbox {
     /// A Mac item older than this is refused (remotekit.md: "refuse the Mac's items older than about a day"): the relay
     /// keeps one a day at most, and an hour is left for the clocks.
     static let oldest: TimeInterval = 25 * 3_600
+    /// A Mac item dated further ahead of this phone's clock than this is refused, as a push is (docs/iphone.md 7).
+    static let ahead: TimeInterval = 3_600
 
     let store: PhoneStore
     let outbox: Outbox
@@ -177,7 +181,9 @@ final class PhoneMailbox {
             kept.remember.append(item)
         }
         if let state = taken.state {
-            if let opened = Self.open(state.item, id: state.id, key: key, mac: mac) {
+            // The state's slot holds a state and nothing else: another item there was moved by the relay, which could
+            // otherwise hand the same genuine receipt in it at every take, past the item memory.
+            if let opened = Self.open(state.item, id: state.id, key: key, mac: mac), opened.kind == "state" {
                 if try keepOpened(opened, at: date) { kept.genuine = true }
             } else {
                 counts.dropped += 1
@@ -191,10 +197,14 @@ final class PhoneMailbox {
         return kept
     }
 
-    /// An item opened and verified, kept as its kind says. True when it was genuine and new.
+    /// An item opened and verified, kept as its kind says. True when it changed something: a receipt that settled an
+    /// item the Outbox held, a state whose number rose. What changed nothing (a receipt for an item gone, the same state
+    /// again, a kind not acted on) is acknowledged all the same, but does not count as new for the take's pause.
     private func keepOpened(_ item: MacItem, at date: Date) throws -> Bool {
         let at = Date(timeIntervalSince1970: TimeInterval(item.at) / 1000)
-        guard date.timeIntervalSince(at) <= Self.oldest else {
+        // Older than a day and an hour, or dated more than an hour ahead of this phone's clock, as the push path refuses
+        // a push (docs/iphone.md 7): the 25 hours the item memory covers then mean what they say.
+        guard date.timeIntervalSince(at) <= Self.oldest, at.timeIntervalSince(date) <= Self.ahead else {
             counts.stale += 1
             return false
         }
@@ -202,25 +212,27 @@ final class PhoneMailbox {
         case "receipt":
             guard let receipt = MacReceipt(item.body) else {
                 counts.unread += 1
-                return true
+                return false
             }
+            let settles = outbox.items.contains { $0.id == receipt.nonce }
             // Kept on disk before it is acknowledged: a store that cannot be written acknowledges nothing.
             guard outbox.receipt(for: receipt.nonce, taken: receipt.taken, why: receipt.why) else { throw MailboxNotNow.notKept }
             counts.receipts += 1
-            return true
+            return settles
         case "state":
             // Its number, which only a state has and every state has, must not be older than one shown (5.3). The Mac
             // writes none to a phone's mailbox yet, and no form of its body is set: it is not shown.
+            let shown = store.manifest.shownState
             guard let number = item.number, store.takeState(number: number) else {
                 counts.stale += 1
                 return false
             }
             counts.states += 1
-            return true
+            return shown.map { number > $0 } ?? true
         default:
             // A kind this build does not act on (a revocation is acted on only from the channel's signed line, 3.6).
             counts.unread += 1
-            return true
+            return false
         }
     }
 

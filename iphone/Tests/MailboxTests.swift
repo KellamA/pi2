@@ -155,6 +155,10 @@ struct MailboxTests {
         #expect(phone.outbox.items.first?.state == .notSent(Self.noLongerWaiting))
         #expect(phone.outbox.items.last?.state == .notSent("Your Mac did not take this."))
         #expect(mailbox.counts == PhoneMailbox.Counts(receipts: 4))
+        // A receipt for an item the Outbox no longer holds changes nothing: kept and acknowledged, but nothing new.
+        let gone = try Self.item(phone, body: Self.receipt(a.id))
+        let again = try mailbox.keep(RelayTaken(items: [gone], state: nil, repeats: 0), mac: phone.mac)
+        #expect(again.done == [gone.id] && !again.genuine)
 
         // On disk before it was acknowledged: what the store wrote is what the Outbox shows.
         #expect(phone.store.outbox == phone.outbox.items)
@@ -234,12 +238,43 @@ struct MailboxTests {
         let refused = try mailbox.keep(RelayTaken(items: [], state: three, repeats: 0), mac: phone.mac)
         #expect(refused.done == [three.id] && !refused.genuine)
         #expect(phone.store.manifest.shownState == 7, "a relay cannot hand back an older state")
-        #expect(try mailbox.keep(RelayTaken(items: [], state: try Self.state(phone, number: 7), repeats: 0), mac: phone.mac).genuine)
+        let again = try mailbox.keep(RelayTaken(items: [], state: try Self.state(phone, number: 7), repeats: 0), mac: phone.mac)
+        #expect(!again.genuine, "the same state again is nothing new: it does not hasten the next take")
         #expect(mailbox.counts.states == 2 && mailbox.counts.stale == 2)
         // A state not signed by the Mac is dropped and moves nothing.
         let forged = try Self.item(phone, kind: "state", number: 99, body: .object([]), identity: P256.Signing.PrivateKey())
         _ = try mailbox.keep(RelayTaken(items: [], state: RelayStateItem(id: forged.id, item: forged.item), repeats: 0), mac: phone.mac)
         #expect(phone.store.manifest.shownState == 7 && mailbox.counts.dropped == 1)
+    }
+
+    @Test func aMacItemDatedMoreThanAnHourAheadIsRefused() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id])
+        let mailbox = phone.mailbox()
+        let receipt = Self.receipt(a.id, method: "abort")
+        // Two hours ahead of the phone's clock: refused, as a push dated so is (docs/iphone.md 7).
+        let ahead = try Self.item(phone, body: receipt, at: phone.clock.date.addingTimeInterval(PhoneMailbox.ahead + 3_600))
+        #expect(try mailbox.keep(RelayTaken(items: [ahead], state: nil, repeats: 0), mac: phone.mac).done == [ahead.id])
+        #expect(phone.outbox.items.map(\.id) == [a.id] && mailbox.counts.stale == 1)
+        // Half an hour ahead, a Mac's clock a little fast: taken.
+        let soon = try Self.item(phone, body: receipt, at: phone.clock.date.addingTimeInterval(1_800))
+        #expect(try mailbox.keep(RelayTaken(items: [soon], state: nil, repeats: 0), mac: phone.mac).genuine)
+        #expect(phone.outbox.items.isEmpty)
+    }
+
+    @Test func theStatesSlotTakesAStateAlone() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id])
+        let mailbox = phone.mailbox()
+        // A genuine receipt the relay moved into the state's slot: dropped as moved, and the item as it was.
+        let moved = try Self.item(phone, body: Self.receipt(a.id, method: "abort"))
+        let kept = try mailbox.keep(RelayTaken(items: [], state: RelayStateItem(id: moved.id, item: moved.item), repeats: 0), mac: phone.mac)
+        #expect(kept.done == [moved.id] && !kept.genuine)
+        #expect(phone.outbox.items.map(\.id) == [a.id] && mailbox.counts.dropped == 1 && mailbox.counts.receipts == 0)
     }
 
     @Test func aReceiptIsReadStrictly() {
@@ -282,6 +317,53 @@ struct MailboxTests {
         #expect(report.stopped == nil && report.inMailbox.isEmpty)
         #expect(phone.outbox.items.last?.mailbox == nil && phone.outbox.items.last?.state == .waiting && phone.outbox.items.last?.tries == 0)
         #expect(await phone.outbox.send(through: channel).taken == [b.id], "and goes on the channel")
+    }
+
+    /// A notification action's courier (`PushMailbox`, #691) marks what it puts as the mailbox's alone, as `MailboxCourier`
+    /// does: a put whose answer was lost may be stored at the relay, and the item must not go on the channel too.
+    @Test func aNotificationActionsPutIsMarkedAndNeverGoesOnTheChannel() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let software = phone.software
+        let ends = PushMailbox.Ends(
+            pairing: phone.pairing, device: phone.device, macRecordKey: phone.paired.mac.recordKey.publicKey, recordKey: software.record,
+            deviceKey: software.device, presence: software.softwarePresence)
+        let channel = ChannelCourier()
+        let engine = EngineOutboxCourier(AppSession().engine)
+
+        // The relay stored it and its answer was lost: the item waits, marked, and the channel's courier does not take it.
+        let stop = try phone.outbox.add("abort", ["id": 1])
+        let lost = PushMailbox(ends: { ends }, put: { _, _, _ in throw RemoteKitError("mailbox", PushMailbox.unreachable) })
+        #expect(await phone.outbox.send(through: lost).stopped != nil)
+        let waiting = try #require(phone.outbox.items.first)
+        #expect(waiting.id == stop.id && waiting.state == .waiting && waiting.tries == 1)
+        #expect(waiting.mailbox == true, "marked for the mailbox alone")
+        #expect(!engine.carries(waiting))
+        #expect(await phone.outbox.send(through: channel).taken.isEmpty && channel.handed.isEmpty)
+        // It goes again through the mailbox, under the same id.
+        var put: [ItemID] = []
+        let stores = PushMailbox(ends: { ends }, put: { _, id, _ in put.append(id) })
+        #expect(await phone.outbox.send(through: stores).inMailbox == [stop.id])
+        #expect(put.map(\.text) == [stop.id])
+
+        // Nothing left the phone (the relay not ready, no keys, a new Face ID key waiting): no mark, and the channel takes it.
+        for courier in [
+            PushMailbox(ends: { ends }, put: { _, _, _ in throw PushMailbox.NotSent() }),
+            PushMailbox(ends: { nil }, put: { _, _, _ in Issue.record("put with no keys") }),
+        ] {
+            let message = try phone.outbox.add("submit", ["id": 2, "text": "not yet"])
+            let report = await phone.outbox.send(through: courier)
+            #expect(report.stopped == nil && report.inMailbox.isEmpty)
+            let item = try #require(phone.outbox.items.first { $0.id == message.id })
+            #expect(item.mailbox == nil && item.state == .waiting && item.tries == 0)
+            #expect(engine.carries(item))
+            #expect(await phone.outbox.send(through: channel).taken == [message.id])
+        }
+        software.softwarePresence.waiting.withLock { $0 = true }
+        defer { software.softwarePresence.waiting.withLock { $0 = false } }
+        let answer = try phone.outbox.add("abort", ["id": 3])
+        #expect(await phone.outbox.send(through: stores).inMailbox.isEmpty)
+        #expect(phone.outbox.items.first { $0.id == answer.id }?.mailbox == nil)
     }
 
     @Test func aReceiptThatCameWhileItsItemWasOnItsWayStands() async throws {
@@ -435,6 +517,63 @@ struct MailboxTests {
         #expect((2...5).contains(takes), "\(takes) takes")
         #expect(mailbox.counts.dropped >= (takes - 1) * 3 && mailbox.counts.receipts == 0)
         #expect(relay.connections.withLock { $0 } == 1)
+    }
+
+    /// An old genuine receipt handed in the state's slot at every take, with `mail` after each: it changes nothing, so it
+    /// does not bring the pause back to a second.
+    @Test func anOldReceiptInTheStatesSlotCannotHastenTheTakes() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let old = try Self.item(phone, body: Self.receipt(ItemID.random().text, method: "abort"))
+        let relay = MailboxRelay(MailboxRelay.Script(
+            macOnline: true, mailAfterEveryTake: true, everyTakeState: RelayStateItem(id: old.id, item: old.item)))
+        let (connection, mailbox) = try Self.connection(phone, relay: relay)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { relay.takes.withLock { $0 } >= 1 })
+        try await Task.sleep(for: .seconds(6))
+        let takes = relay.takes.withLock { $0 }
+        #expect((2...5).contains(takes), "\(takes) takes")
+        #expect(mailbox.counts.dropped >= takes - 1 && mailbox.counts.receipts == 0)
+    }
+
+    /// A put on its way when the phone stops its own relay connection comes back `stopped`, which says nothing of whether
+    /// it was stored: the item keeps its mark.
+    @Test func aPutCutOffByTheConnectionsStopKeepsItsMark() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        phone.paired.mac.stop()
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, holdPuts: true))
+        let (connection, _) = try Self.connection(phone, relay: relay)
+        let item = try phone.outbox.add("abort", ["id": 1])
+        connection.start()
+        #expect(await Wait.until(90) { relay.puts.withLock { $0.count } == 1 }, "\(connection.connection)")
+        #expect(phone.outbox.items.first?.state == .sending && phone.outbox.items.first?.mailbox == true)
+        // The session ends with the put unanswered; the store stays open here, so a wrong revert would be written.
+        connection.stop()
+        #expect(await Wait.until { phone.outbox.items.first?.state != .sending })
+        let after = try #require(phone.outbox.items.first)
+        #expect(after.id == item.id && after.state == .waiting)
+        #expect(after.mailbox == true, "it may be stored: it goes only through the mailbox")
+    }
+
+    /// The session's end stops the mailbox being read, also on a relay connection kept open for an attach's answer.
+    @Test func theMailboxIsNotReadOnceTheSessionEnded() async throws {
+        let phone = try await Self.phone(TestMac.Rules(attachAnswerAfter: .seconds(4)))
+        defer { phone.end() }
+        // The Mac answers only over the relay, and slowly: the stop comes while its attach waits for the answer.
+        phone.paired.mac.stop()
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: true), mac: phone.paired.mac)
+        let (connection, _) = try Self.connection(phone, relay: relay)
+        connection.start()
+        #expect(await Wait.until { relay.takes.withLock { $0 } >= 1 })
+        #expect(await Wait.until(30) { phone.paired.mac.state.withLock { $0.attaches.count } >= 1 })
+        connection.stop()
+        let takes = relay.takes.withLock { $0 }
+        relay.leave([MailboxSocket.garbage()])
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.closed.withLock { $0 } == 0, "the relay connection is still open, for the attach's answer")
+        #expect(relay.takes.withLock { $0 } == takes, "and takes nothing more")
     }
 
     @Test func aRelayThatLiesCannotLoseAnItemNorShowAnOlderState() async throws {
