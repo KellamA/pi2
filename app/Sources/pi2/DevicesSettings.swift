@@ -612,7 +612,7 @@ struct DevicesSettings: View {
                 Toggle("Reach through pi²’s relay", isOn: binding(\.relay, "relay"))
                 Text(switches.relay
                     ? "From any network, with notifications while pi² is closed on the iPhone. Encrypted end to end: the relay cannot read what it passes."
-                    : "Off: home and private networks only, and no notifications while pi² is closed on the iPhone.")
+                    : "Off: home and private networks only, and no notifications while pi² is closed on the iPhone. An iPhone pairs on this Mac’s network, with no relay’s address; to use a relay later, pair it again with the relay on.")
                     .font(.caption).foregroundStyle(Theme.tx2)
                 if switches.relay || (switches.on && relayPath != nil) { relayState }
             }
@@ -675,7 +675,7 @@ struct DevicesSettings: View {
         let address = state?.relay ?? ""
         let host = URL(string: address)?.host() ?? address
         let running = state?.helper?.running == true
-        if address.isEmpty && switches.relay { return (Theme.tx3, "No relay’s address yet: an iPhone cannot pair through one.") }
+        if address.isEmpty && switches.relay { return (Theme.tx3, "No relay’s address yet: type it below to pair through one, or turn the relay off to pair on this Mac’s network alone.") }
         if !switches.on { return (Theme.tx3, "Not connected while Reach from an iPhone is off · \(host)") }
         if let relayPath {
             let line = RelayPathWords.line(relayPath, paired: !store.active.isEmpty, now: now)
@@ -699,6 +699,8 @@ struct DevicesSettings: View {
     /// Why no pairing code can be made now, as the engine would refuse one (#1013): a code names the pairing with the
     /// relay's address now set, and the phone tries that relay at once. Nil when one can, or pi² Remote has not said.
     private var pairBlocked: String? {
+        // As the engine's pairStart refuses (#1169): with the relay off, a code names no relay and needs no address.
+        if switches.relay && state?.relay == "" { return "Type the relay’s address first, or turn the relay off" }
         if pairingRegistered == "another-relay" {
             return switches.relay ? "Start again at this relay first" : "This Mac’s pairing belongs to another relay: set its address back"
         }
@@ -716,7 +718,8 @@ struct DevicesSettings: View {
     /// What starting again is offered for (#917): `another-relay` or `unregistered`, with remote access and the relay on;
     /// as long as a pairing code would be refused for it, whether or not pi² Remote runs.
     private var startAgainOffered: String? {
-        guard store.remoteOn, switches.relay else { return nil }
+        // Not with no address to start again at (#1169): the page asks for the address first, as the engine does.
+        guard store.remoteOn, switches.relay, state?.relay != "" else { return nil }
         return pairingRegistered == "another-relay" ? "another-relay" : pairingRegistered == "none" ? "unregistered" : nil
     }
 

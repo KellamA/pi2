@@ -17,6 +17,8 @@ final class PassingRelay: RelayConnector {
 
     let mac: Mac
     let connections = Mutex(0)
+    /// How many of those the phone's client closed.
+    let closed = Mutex(0)
     /// How many messages the phone sent on each channel through it, in the order the channels began.
     let fromPhone = Mutex<[Int]>([])
 
@@ -78,6 +80,7 @@ final class PassingSocket: RelaySocket {
     }
 
     func close() {
+        if !frames.isFinished { relay.closed.withLock { $0 += 1 } }
         frames.finish()
         channel.withLock { $0 }?.close()
     }

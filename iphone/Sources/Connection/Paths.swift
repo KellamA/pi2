@@ -39,8 +39,10 @@ struct Paths: Sendable {
     /// `session` to resume, the count `received` being the phone's at the moment of the attach. One round: the caller
     /// tries it again while it still wants the move, which is also how the addresses a `device` event brings are picked up.
     ///
-    /// A channel the Mac answers with a new session instead of the one to resume is dropped: that session is not the one
-    /// over the relay, and the phone would hold two at the engine.
+    /// A channel the Mac answers with a new session instead of the one to resume is not kept: that session is not the one
+    /// over the relay, and the phone would hold two at the engine. It is ended there with `sessionEnd` and closed, not
+    /// dropped, so that the Mac does not keep it for its resume window (#1169): the Mac opens one when the session named
+    /// is gone, as it is when the person's stop ended it over the relay before this attach came.
     ///
     /// **A round cancelled** (the person stopped the session, or the channel it was for ended; #1139) sends no attach it
     /// has not sent yet: the channel is dropped with nothing on it for the Mac to resume. One already sent is answered
@@ -62,7 +64,7 @@ struct Paths: Sendable {
             }
             // The attach is made in a task of its own, which the round's cancellation does not reach, and told of it: it
             // goes only if the round was not cancelled by the moment it is signed, and once sent its answer is awaited.
-            let stopped = MoveStopped()
+            let stopped = AttachStopped()
             let mac = mac, keys = keys, build = build, now = now
             let attaching = Task {
                 try await Attach.attach(
@@ -77,7 +79,11 @@ struct Paths: Sendable {
             switch outcome {
             case let .attached(attached, channel):
                 guard attached.resume, attached.session == session else {
-                    channel.drop()
+                    // A new session, not the one to resume: the Mac had ended that one (the person's stop, whose
+                    // `sessionEnd` over the relay came first), or no longer had it. Nobody here wants it, so it is ended
+                    // there, after the answer, rather than dropped and kept by the Mac for its resume window (#1169).
+                    try? channel.send(.sessionEnd)
+                    channel.close()
                     return .unavailable
                 }
                 return .moved(channel, attached, named: named)
@@ -108,8 +114,9 @@ struct Paths: Sendable {
     }
 }
 
-/// Whether a move's round was cancelled, as its attach asks just before it goes (#1139).
-private final class MoveStopped: Sendable {
+/// Whether an attach's round was cancelled, as the attach asks just before it goes: a move's (#1139), or the
+/// connection's own (#1169).
+final class AttachStopped: Sendable {
     private let value = Mutex(false)
 
     var isSet: Bool { value.withLock { $0 } }

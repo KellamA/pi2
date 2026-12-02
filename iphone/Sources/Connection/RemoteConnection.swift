@@ -47,6 +47,14 @@ final class RemoteConnection {
     @ObservationIgnored private let build: String
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var relay: RelayPath?
+    /// The relay path a stop left open while an attach sent over it waits for the Mac's answer (#1169): stopped once that
+    /// attach is answered and a session the Mac opened on it ended, or at the answer's limit, whichever comes first.
+    @ObservationIgnored private var lingering: RelayPath?
+    /// What the lingering relay path still waits for: an attach's answer, a channel's last lines to be sent.
+    @ObservationIgnored private var lingerHolds = 0
+    /// The attach of this connection's own that waits over the relay, by its round's stop flag: what a stop keeps the relay
+    /// path open for.
+    @ObservationIgnored private var attachOnRelay: AttachStopped?
     @ObservationIgnored private var runner: Task<Void, Never>?
     @ObservationIgnored private var channel: OpenChannel?
     /// The session moving to another path (5.8): the channel it is on, the channel it was resumed on, and how many of
@@ -109,6 +117,12 @@ final class RemoteConnection {
     func start() {
         guard runner == nil, !unpaired, !unpairing else { return }
         problem = nil
+        if relay == nil, let lingering {
+            // A stop's relay connection, still open for an attach's answer: taken back rather than a second one opened.
+            self.lingering = nil
+            lingerHolds = 0
+            relay = lingering
+        }
         if relay == nil {
             relay = relayPath(changed: { [weak self] status in Task { @MainActor in self?.relayChanged(status) } })
             relay?.start()
@@ -118,13 +132,19 @@ final class RemoteConnection {
     }
 
     /// Ends the session (4.5): says so on the channel (`sessionEnd`), closes it and the relay's connection, and tries no
-    /// more until `start`.
+    /// more until `start`. An attach not yet sent never goes; one waiting for the Mac's answer, a move's or the
+    /// connection's own, is answered, and a session the Mac opened or resumed on it ended there (#1139, #1169), the relay's
+    /// connection kept open for it if it went over the relay, for the answer's limit at most.
     func stop() {
         runner?.cancel()
         runner = nil
+        // A channel over the relay sends its `sessionEnd` through the relay's connection: that is stopped only once the
+        // channel's writer has sent it (#1169, from #1182's second read), not as soon as it is queued.
+        var draining: OpenChannel?
         if let channel {
             try? channel.send(.sessionEnd)
             channel.close()
+            if channel.path == .relay { draining = channel }
         }
         channel = nil
         // A move landing (5.8): the Mac has resumed the session on the channel it moved to, and the relay channel is
@@ -135,9 +155,57 @@ final class RemoteConnection {
         }
         session = nil
         current?.end("The session ended.")
-        relay?.stop()
+        // An attach sent over the relay that waits for the Mac's answer reads it through the relay's connection, and ends
+        // there the session the Mac opened on it (#1169); a channel over the relay sends its `sessionEnd` through it. The
+        // connection stays open until both are done, at most for the answer's limit and a second, and nothing else goes
+        // on it, the run being cancelled.
+        let holds = (attachOnRelay != nil ? 1 : 0) + (draining != nil ? 1 : 0)
+        if let relay, holds > 0 {
+            linger(relay, holds: holds)
+            if let draining {
+                Task { [weak self] in
+                    await draining.sent()
+                    self?.release(relay)
+                }
+            }
+        } else {
+            relay?.stop()
+        }
         relay = nil
         if !unpaired { connection = .outOfReach(lastSeen: lastSeen) }
+    }
+
+    private func linger(_ relay: RelayPath, holds: Int) {
+        lingering?.stop()
+        lingering = relay
+        lingerHolds = holds
+        // A second beyond the attach's own limit, which runs from before the stop.
+        let limit = Attach.answerWithin + .seconds(1)
+        Task { [weak self] in
+            try? await Task.sleep(for: limit)
+            self?.endLinger(relay)
+        }
+    }
+
+    private func endLinger(_ relay: RelayPath) {
+        guard lingering === relay else { return }
+        lingering = nil
+        lingerHolds = 0
+        relay.stop()
+    }
+
+    /// One thing the lingering relay path waited for is done: stopped once none is left.
+    private func release(_ relay: RelayPath) {
+        guard lingering === relay else { return }
+        lingerHolds -= 1
+        if lingerHolds <= 0 { endLinger(relay) }
+    }
+
+    /// The round's attach is answered, or gave up: a relay connection kept open for it is stopped now.
+    private func attachAnswered(_ stopped: AttachStopped) {
+        guard attachOnRelay === stopped else { return }
+        attachOnRelay = nil
+        if let lingering { release(lingering) }
     }
 
     /// "Unpair this iPhone" from the phone's side, and the first step of pairing again (3.3, 3.6): the session ends, the
@@ -283,11 +351,40 @@ final class RemoteConnection {
                     return
                 }
                 let resume = session.flatMap { session in current.map { Attach.Resume(session: session, received: $0.received) } }
-                let outcome = try await Attach.attach(proved, mac: mac, keys: keys, resume: resume, build: build, now: now)
+                // As a move's attach (#1139), and for the same reason (#1169): made in a task of its own, which `stop`'s
+                // cancellation does not reach, and told of it. Stopped before it goes, it never goes, and the channel is
+                // dropped with nothing on it; once sent, its answer is awaited, so that a session the Mac opened or resumed
+                // on it is ended there, rather than left for its resume window when the channel goes.
+                let stopped = AttachStopped()
+                let attaching = Task { [mac = self.mac, keys = self.keys, build = self.build, now = self.now] in
+                    try await Attach.attach(proved, mac: mac, keys: keys, resume: resume, build: build, now: now, going: { !stopped.isSet })
+                }
+                if proved.channel.path == .relay { attachOnRelay = stopped }
+                let outcome: Attach.Outcome
+                do {
+                    outcome = try await withTaskCancellationHandler {
+                        try await attaching.value
+                    } onCancel: {
+                        stopped.set()
+                    }
+                } catch {
+                    attachAnswered(stopped)
+                    throw error
+                }
                 guard !Task.isCancelled else {
-                    if case let .attached(_, channel) = outcome { channel.close() }
+                    // Stopped as the Mac answered: `sessionEnd` now, after the answer, since pi² Remote closes a channel that
+                    // sends a line while its attach waits for the engine.
+                    if case let .attached(_, channel) = outcome {
+                        log.notice("the session was stopped while its attach waited; it is ended at the Mac too")
+                        try? channel.send(.sessionEnd)
+                        channel.close()
+                        // Sent, not only queued, before a relay kept open for it is stopped (#1182's second read).
+                        await channel.sent()
+                    }
+                    attachAnswered(stopped)
                     return
                 }
+                attachAnswered(stopped)
                 switch outcome {
                 case let .attached(attached, channel):
                     failures = 0
@@ -324,7 +421,8 @@ final class RemoteConnection {
             } catch let failure as Attach.Failure {
                 switch failure {
                 case let .presence(error):
-                    stopTrying(.faceID(error))
+                    // Not after a stop: a signature that failed as the session ended marks no stopped connection.
+                    if !Task.isCancelled { stopTrying(.faceID(error)) }
                     return
                 case .macNotProved:
                     problem = .macNotProved
@@ -609,6 +707,8 @@ final class RemoteConnection {
         channel = nil
         relay?.stop()
         relay = nil
+        lingering?.stop()
+        lingering = nil
         forgetSession("This iPhone was revoked on the Mac.")
         try? await keyStore.wipe()
         try? store.delete()

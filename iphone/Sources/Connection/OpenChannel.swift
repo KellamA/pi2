@@ -25,13 +25,15 @@ final class OpenChannel: Sendable {
     /// How long a closed channel's writer has to send what was queued before the link is closed under it: only for a
     /// link whose sends never finish.
     static let drainWithin: Duration = .seconds(10)
+    /// The writer: done once the queue is finished and all of it has gone, or a send failed.
+    private let writer: Task<Void, Never>
 
     private init(channel: Channel, link: any MessageLink, path: AppSession.Path) {
         self.channel = channel
         self.link = link
         self.path = path
         let outgoing = outgoing
-        Task {
+        writer = Task {
             while let message = await outgoing.next() {
                 guard (try? await link.send(message)) != nil else { break }
             }
@@ -87,6 +89,13 @@ final class OpenChannel: Sendable {
             try? await Task.sleep(for: Self.drainWithin)
             link.close()
         }
+    }
+
+    /// Waits until the writer has sent all that was queued before `close` (or `drop`), and closed the link: what may close
+    /// the link's carrier under it (the relay's connection, #1169) waits for this first. Bounded by `drainWithin` after
+    /// `close`, and by the carrier's own end.
+    func sent() async {
+        await writer.value
     }
 
     /// Closes the link at once, without `bye`: after the channel failed, or the Mac's word was not believed. Once
