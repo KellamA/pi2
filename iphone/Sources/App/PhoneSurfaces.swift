@@ -68,6 +68,11 @@ final class PhoneSurfaces {
     /// opens once Face ID has opened the session, then sets back to nil.
     var pendingRoute: Route?
 
+    /// The share sheet's drafts that were not sent, with why, for the Outbox to show beside what it could not send
+    /// itself (#702, #1209): read after each round and as the app comes to the foreground, and empty once each is
+    /// dismissed, or once what pi² keeps of the Mac is wiped.
+    private(set) var sharesNotSent: [ShareDraft] = []
+
     /// Why the last notification button pressed sent nothing, when the person would otherwise think it answered: the
     /// notification could not be checked, with no record of it from the service extension (#1084), or Face ID did not
     /// open pi² within `PushActions.faceIDLimit` (#1077). Needs you says so, and sets it back once it is left.
@@ -252,6 +257,8 @@ final class PhoneSurfaces {
     @discardableResult
     func pickUpShares(through sender: AppShareSender? = nil, now: Date = Date()) async -> SharePickup.Report? {
         guard let share, shareWay() != .none else { return nil }
+        // Whatever the round does, what it marked not sent shows beside the Outbox's own (#1209).
+        defer { sharesNotSent = share.notSent }
         let drafts = share.all()
         guard !drafts.isEmpty else { return nil }
         let report = await SharePickup.run(share, through: sender ?? shareSender, now: now)
@@ -266,6 +273,12 @@ final class PhoneSurfaces {
         return report
     }
 
+    /// Forgets a share the person has seen was not sent, and why: the Outbox keeps showing it until they say so (#1209).
+    func dismissNotSentShare(_ id: String) {
+        share?.remove(id)
+        sharesNotSent = share?.notSent ?? []
+    }
+
     // MARK: - Notifications (#690)
 
     /// A notification's tap or button: its card's screen, once Face ID has opened the session; a button then answers
@@ -273,7 +286,8 @@ final class PhoneSurfaces {
     /// the notification names; with none, all of Needs you, and nothing is answered (#1084).
     func pushTapped(_ response: PushResponse) {
         let record = PushNoticeCheck.record(for: response, in: noticeRecords, pairing: pairing(), now: Date())
-        pendingRoute = response.route(record)
+        // The card the record names is the card the tap opens at, not just its project's Needs you (#1209).
+        pendingRoute = response.route(record).at(need: record?.need)
         // A button that would answer, on a notification with no record that offers it: nothing is sent, and the person
         // is told so on Needs you, rather than left to think they answered (what they typed stays on the phone).
         if let action = response.action, action != .open, record.map({ PushNoticeCheck.offers(action, $0) }) != true {
@@ -339,6 +353,7 @@ final class PhoneSurfaces {
     func forgetTheMac() {
         widgets.clear()
         share?.wipe()
+        sharesNotSent = []
         sharedList = nil
     }
 
@@ -413,11 +428,11 @@ extension PushMailbox {
 }
 
 extension WidgetsLink {
-    /// The app's screen for a widget's link (docs/iphone-app.md, "The widgets"). `.needs` carries the card too, which the
-    /// Needs screen does not scroll to yet.
+    /// The app's screen for a widget's link (docs/iphone-app.md, "The widgets"). `.needs` names the card it counts, and
+    /// the screen opens at it (#1209).
     var route: Route {
         switch self {
-        case .needs(let project, _): .needs(project: project)
+        case .needs(let project, let need): .needs(project: project, need: need)
         case .conversation(let id): .conversation(id)
         case .dashboard(let project): .dashboard(project: project)
         case .usage: .usage

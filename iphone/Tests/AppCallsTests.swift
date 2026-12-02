@@ -106,7 +106,8 @@ struct AppCallsTests {
     @Test func aWidgetsLinkOpensItsRoute() throws {
         let links: [(WidgetsLink, Route)] = [
             (.needs(), .needs()),
-            (.needs(project: "p-1", need: "n-2"), .needs(project: "p-1")),
+            (.needs(project: "p-1", need: "n-2"), .needs(project: "p-1", need: "n-2")),
+            (.needs(project: "p-1"), .needs(project: "p-1")),
             (.conversation(139), .conversation(139)),
             (.dashboard(), .dashboard()),
             (.dashboard(project: "p-1"), .dashboard(project: "p-1")),
@@ -116,6 +117,12 @@ struct AppCallsTests {
             #expect(link.route == route)
             #expect(PhoneSurfaces.route(for: link.url) == route, "\(link.url)")
         }
+        // A tap opens Needs you at the card it named, not at the top of the list (#1209).
+        #expect(WidgetsLink.needs(project: "p-1", need: "n-2").route == .needs(project: "p-1", need: "n-2"))
+        #expect(Route.needs(project: "p-1").at(need: "n-2") == .needs(project: "p-1", need: "n-2"))
+        #expect(Route.needs(project: "p-1").at(need: nil) == .needs(project: "p-1"))
+        #expect(Route.needs(project: "p-1").at(need: "") == .needs(project: "p-1"))
+        #expect(Route.conversation(9).at(need: "n-2") == .conversation(9), "a notice's conversation is not a card")
         #expect(PhoneSurfaces.route(for: try #require(URL(string: "https://example.com/needs"))) == nil)
         #expect(PhoneSurfaces.route(for: try #require(URL(string: "pi2-widget://elsewhere"))) == nil)
     }
@@ -200,6 +207,28 @@ struct AppCallsTests {
         #expect(await locked.deliver(draft) == .unreachable(AppShareSender.locked))
     }
 
+    @Test func aShareThatWasNotSentIsShownBesideTheOutboxUntilItIsDismissed() async throws {
+        let drop = ShareDrop(folder: try Self.folder("share"))
+        let draft = ShareDraft(writtenAt: Date(), destination: Self.orchestrator, text: "Look at this", attachments: [])
+        try drop.add(draft)
+        let surfaces = PhoneSurfaces(
+            session: AppSession(), widgets: try Widgets().publisher, share: drop, paired: { true }, lastHeard: { nil },
+            shareWay: { .channel })
+        // Nothing was marked not sent yet.
+        #expect(surfaces.sharesNotSent.isEmpty)
+        let refused = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "No such conversation.") }, keep: { _, _ in })
+        let report = try #require(await surfaces.pickUpShares(through: refused))
+        #expect(report.notSent == [draft.id])
+        #expect(drop.notSent.map(\.id) == [draft.id])
+        #expect(surfaces.sharesNotSent.map(\.id) == [draft.id], "shown beside the Outbox's own until the person removes it")
+        #expect(surfaces.sharesNotSent.first?.state == .notSent("No such conversation."))
+        #expect(RootView.outboxShows([], sharesNotSent: surfaces.sharesNotSent.count), "the line under the projects list shows it")
+
+        surfaces.dismissNotSentShare(draft.id)
+        #expect(surfaces.sharesNotSent.isEmpty)
+        #expect(drop.notSent.isEmpty, "removed from the shared folder too")
+    }
+
     @Test func forgettingTheMacWipesTheShareFolder() throws {
         let drop = ShareDrop(folder: try Self.folder("share"))
         try drop.add(ShareDraft(writtenAt: Date(), destination: Self.orchestrator, text: "Hi", attachments: []))
@@ -249,7 +278,7 @@ struct AppCallsTests {
             session: AppSession(), widgets: try Widgets().publisher, paired: { false }, lastHeard: { nil }, noticeRecords: records,
             pairing: { Self.pairing })
         surfaces.pushTapped(PushResponse(action: "open", userInfo: try Self.recorded(["need": "n-1", "kind": "rule", "projectId": "p-2"], in: records), reply: nil))
-        #expect(surfaces.pendingRoute == .needs(project: "p-2"))
+        #expect(surfaces.pendingRoute == .needs(project: "p-2", need: "n-1"), "the card the notification named (#1209)")
         surfaces.pushTapped(PushResponse(action: "open", userInfo: ["need": "n-1", "kind": "rule", "projectId": "p-3"], reply: nil))
         #expect(surfaces.pendingRoute == .needs(), "a notification the extension did not record opens all of Needs you")
         #expect(surfaces.notificationNotSent == nil, "Open sends nothing anyway: nothing to say")
@@ -377,7 +406,7 @@ struct AppCallsTests {
             pairing: { Self.pairing }, answer: { _ in .faceIDTooLate })
         let recorded = try Self.recorded(["need": "n-1", "kind": "approval", "projectId": "p-1"], in: records)
         surfaces.pushTapped(PushResponse(action: "deny", userInfo: recorded, reply: nil))
-        #expect(surfaces.pendingRoute == .needs(project: "p-1"))
+        #expect(surfaces.pendingRoute == .needs(project: "p-1", need: "n-1"))
         #expect(await Wait.until { surfaces.notificationNotSent == .faceIDTooLate })
     }
 
@@ -504,6 +533,8 @@ struct AppCallsTests {
         #expect(RootView.outboxShows(outbox.items), "not sent, saying why")
         try outbox.remove(item.id)
         #expect(!RootView.outboxShows(outbox.items))
+        #expect(RootView.outboxShows(outbox.items, sharesNotSent: 1), "a share that did not go shows the line too (#1209)")
+        #expect(!RootView.outboxShows([], sharesNotSent: 0))
     }
 
     /// The Outbox's line under the projects list and its screen's cards, drawn with `ImageRenderer` into

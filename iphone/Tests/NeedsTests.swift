@@ -339,6 +339,17 @@ struct NeedsTests {
         #expect(source.shown(in: "p-3").isEmpty)
     }
 
+    /// A tap on a widget or a notification opens the screen at the card it named, once that card is drawn (#1209): not
+    /// before its project's list has come, and not at one that was answered or withdrawn in the meantime.
+    @Test func theScreenOpensAtTheCardItWasNamed() {
+        let ids = ["e", "b", "c"]
+        #expect(NeedsView.card("b", among: ids) == "b")
+        #expect(NeedsView.card(nil, among: ids) == nil, "nothing named a card: the top of the list")
+        #expect(NeedsView.card("", among: ids) == nil)
+        #expect(NeedsView.card("gone", among: ids) == nil, "answered or withdrawn since: nothing to open at")
+        #expect(NeedsView.card("b", among: []) == nil, "the Mac's cards have not come yet")
+    }
+
     @Test func anApprovalFindsItsInboxItemAndOtherKindsDoNot() throws {
         let item = try inboxItem("""
         {"id":"7","kind":"approval","conversationId":9,"callId":"c","tool":"bash","arguments":{"command":"ls"},"question":null,
