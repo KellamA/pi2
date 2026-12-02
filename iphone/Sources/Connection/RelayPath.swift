@@ -40,7 +40,8 @@ import Synchronization
 ///
 /// A drop the client could not report, its events past `RelayOptions.eventBuffer` dropped unread (remotekit.md), is taken
 /// for one as soon as the client says it opens the next socket or has it ready (#1273): the channel on the socket that
-/// went is closed, and nothing is sent as if it were still up.
+/// went is closed, and nothing is sent as if it were still up. A path kept for a stop's last words ends there, and is not
+/// marked ready on the next socket (#1254). Its reason is not known, and the log says so.
 ///
 /// It takes the phone's mailbox (`read(with:)`, #1207; docs/iphone.md 5.3): at each `ready` and whenever the relay says
 /// there is mail, one take at a time, through RemoteKit's acknowledged `take`, whose closure hands what came to the
@@ -173,6 +174,10 @@ final class RelayPath: Sendable {
     /// test opens the next session there, where a take-back once raced the drop (#1254). Nil outside the phone's tests,
     /// and not in a release build at all.
     let whenDropEnds = Mutex<(@Sendable () async -> Void)?>(nil)
+    /// A check's hook, awaited before each of the client's events is handled: a test holds the reader there, so that the
+    /// client's buffer fills and its notice of a drop is lost in the middle of a session (#1254). Read by the path's reader
+    /// from the task that started the path; nil outside the phone's tests, and not in a release build at all.
+    @TaskLocal static var beforeEachEvent: (@Sendable (RelayEvent) async -> Void)? = nil
     #endif
 
     init(
@@ -198,7 +203,15 @@ final class RelayPath: Sendable {
         let client = client
         Task {
             await client.start()
-            for await event in client.events { await self.handle(event) }
+            #if DEBUG
+            let hold = Self.beforeEachEvent
+            #endif
+            for await event in client.events {
+                #if DEBUG
+                if let hold { await hold(event) }
+                #endif
+                await self.handle(event)
+            }
         }
     }
 
@@ -226,14 +239,19 @@ final class RelayPath: Sendable {
         }
     }
 
-    private func handle(_ event: RelayEvent) async {
+    /// `reasonUnknown`: a drop the client never reported, whose reason no one here knows (#1254).
+    private func handle(_ event: RelayEvent, reasonUnknown: Bool = false) async {
         // A new socket, being opened or ready, while the one before is still taken for up: that socket went, and its
         // `disconnected` was lost, as the client drops the events past `RelayOptions.eventBuffer` that this end has not read
         // yet, that one among them (remotekit.md). It is handled as dropped first, so that no channel stays on it, no
         // request is sent as if it were up, and a socket kept for a stop's last words ends there (#1273).
         if Self.opensASocket(event), state.withLock({ $0.status.ready }) {
             Self.log.notice("a relay connection went without a word of its drop (events this end had not read were dropped)")
-            await handle(.disconnected(.overflow, retryAt: 0))
+            // `.lost` and `retryAt` are read by nothing here: the log line says the reason is unknown (#1254).
+            await handle(.disconnected(.lost, retryAt: 0), reasonUnknown: true)
+            // A path kept for a stop's last words was stopped by that drop (#1188): the next socket's `ready` does not mark
+            // it ready again, nor give the tokens on it, before its client has stopped (#1254).
+            if isStopped { return }
         }
         var status: Status?
         var closing: RelayChannelLink?
@@ -262,7 +280,7 @@ final class RelayPath: Sendable {
             case let .data(_, bytes):
                 state.link?.inbox.push(bytes)
             case let .disconnected(drop, _):
-                Self.log.notice("relay connection dropped: \(String(describing: drop), privacy: .public)")
+                Self.log.notice("relay connection dropped: \(reasonUnknown ? "reason unknown" : String(describing: drop), privacy: .public)")
                 state.status.ready = false
                 closing = state.link
                 state.link = nil
