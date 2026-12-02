@@ -15,7 +15,14 @@ import RemoteKit
 enum PushEnvironment {
     /// This build's, or nil when its Info.plist names neither (a build made without the project's setting): the phone
     /// then gives the relay no token, rather than one the relay would send to the wrong service.
-    static let current: RelayPushEnvironment? = environment(from: Bundle.main.object(forInfoDictionaryKey: key) as? String)
+    static let current: RelayPushEnvironment? = environment(in: .main)
+
+    /// A bundle's, read from its Info.plist as built (`infoDictionary`), never from a localization of it: an
+    /// `InfoPlist.strings` the bundle held would answer `object(forInfoDictionaryKey:)` in its place, and a file in any
+    /// folder of iphone/Sources is copied into the app with no change to the project (#1230, from #1251's security read).
+    static func environment(in bundle: Bundle) -> RelayPushEnvironment? {
+        environment(from: bundle.infoDictionary?[key] as? String)
+    }
 
     /// The key in the app's Info.plist, `$(PI2_PUSH_ENVIRONMENT)` as written in `iphone/Info.plist`.
     static let key = "PI2PushEnvironment"

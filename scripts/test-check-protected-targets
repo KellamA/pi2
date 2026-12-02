@@ -169,6 +169,17 @@ expect_refused "a product named pi2-peer in other letters" "the product PI2-Peer
 expect_refused "a product named pi2-peer, built from nothing" "built from nothing, not pi2-peer alone" ".products += [{name: \"pi2-peer\", settings: [], targets: [], type: {executable: null}}]"
 expect_refused "RemoteKit's product built from another target besides" "the product RemoteKit has the name of the protected target RemoteKit, but is built from RemoteKit, Shadow" ".targets += [$shadow] | (.products[] | select(.name == \"RemoteKit\")).targets += [\"Shadow\"]"
 expect_refused "RemoteKit's product twice" "there are 2 products named RemoteKit" ".products += [{name: \"remotekit\", settings: [], targets: [\"RemoteKit\"], type: {library: [\"automatic\"]}}]"
+# A character outside ASCII (#1230, from #1251's security read): a Mac's disk folds the long s (U+017F) onto s and the
+# Kelvin sign (U+212A) onto k, which neither the text comparisons here nor SwiftPM's check of overlapping sources do, so
+# each of these built from a protected folder, or wrote a protected program, unseen. The reader's cases first.
+expect_refused "a target built from PeerKit's folder, its path with a long s" "the target Shadow has a character outside ASCII" ".targets += [$shadow | .path = \"\u017Fources/PeerKit\"]"
+expect_refused "a target built from the folder that holds them all, with a long s" "the target Shadow has a character outside ASCII" ".targets += [$shadow | .path = \"\u017Fources\"]"
+expect_refused "a target built from pi2-peer-check's folder, its path with the Kelvin sign" "the target Shadow has a character outside ASCII" ".targets += [$shadow | .path = \"Sources/pi2-peer-chec\u212A\"]"
+expect_refused "a target named pi2-peer-check with the Kelvin sign" "the target pi2-peer-chec<U+212A> has a character outside ASCII" ".targets += [$shadow | .name = \"pi2-peer-chec\u212A\"]"
+expect_refused "a target whose sources name a file with a long s" "the target Shadow has a character outside ASCII" ".targets += [$shadow | .sources = [\"main.swift\", \"../pi2-peer/main.\u017Fwift\"]]"
+expect_refused "a target whose excludes hold é" "the target Shadow has a character outside ASCII" ".targets += [$shadow | .exclude = [\"caf\u00e9\"]]"
+expect_refused "a target whose resources hold the Kelvin sign" "the target Shadow has a character outside ASCII" ".targets += [$shadow | .resources = [{rule: {process: {}}, path: \"\u212Ait\"}]]"
+expect_refused "a product named pi2-peer-check with the Kelvin sign" "the product pi2-peer-chec<U+212A> has a character outside ASCII" ".targets += [$shadow] | .products += [{name: \"pi2-peer-chec\u212A\", settings: [], targets: [\"Shadow\"], type: {executable: null}}]"
 expect_refused "a target with pi2-peer's name in other letters" "Pi2-Peer: it has pi2-peer's name in other letters" ".targets += [$shadow | .name = \"Pi2-Peer\" | .path = \"Sources/Pi2PeerShadow\"]"
 expect_refused "a target built from PeerKit's folder through .." "it is built from Sources/Shadow/../PeerKit, which is PeerKit's" ".targets += [$shadow | .path = \"Sources/Shadow/../PeerKit\"]"
 expect_refused "a target built from PeerKit's folder in other letters" "it is built from Sources/peerkit, which is PeerKit's" ".targets += [$shadow | .path = \"Sources/peerkit\"]"
@@ -278,12 +289,25 @@ ln -s ../Sources/pi2-peer "$T/linked/app/Plugins/inner"
 tree_case "a lone plugin gen beside the folder Plugins/Gen, and a link in Plugins" "app/Plugins/inner is a symbolic link" ".targets += [$gen | .name = \"gen\"]"
 # A link in any folder SwiftPM builds targets from by default is refused, as under app/Sources, whichever target this
 # check makes of it (#1187's security read).
-for folder in Plugins Tests src; do
+for folder in Plugins Tests src Snippets; do
 	fresh_tree
 	mkdir -p "$T/linked/app/$folder/Some"
 	ln -s ../../Sources/pi2-peer "$T/linked/app/$folder/Some/inner"
 	tree_case "a link in app/$folder, no target named for its folder" "app/$folder/Some/inner is a symbolic link" "."
 done
+# Snippets (#1230, from #1221's security read): SwiftPM builds every Swift file in app/Snippets into a program on a plain
+# `swift build`, following a link to a file, so a link there to one of pi2-peer's files would compile it unreviewed.
+fresh_tree
+mkdir -p "$T/linked/app/Snippets"
+ln -s ../Sources/pi2-peer/main.swift "$T/linked/app/Snippets/peer.swift"
+tree_case "a link in app/Snippets to a file of pi2-peer's" "app/Snippets/peer.swift is a symbolic link" "."
+# A folder's entry named like one of jq's options is an entry (#1230, from #1221's security read): a lone test target
+# --seq with no path, and its folder in Sources, which is where it is built from in a package with no Tests folder; read
+# as the option, the entry would be lost, and the target taken to be built from the whole of Sources.
+fresh_tree
+mkdir -p "$T/linked/app/Sources/--seq" "$T/linked/app/Sources/-n"
+jq '.targets += [{name: "--seq", type: "test", dependencies: [], exclude: [], resources: [], settings: []}]' "$T/good.json" >"$T/case.json"
+if run "$T/case.json" "$T/linked"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL a test target --seq with its folder in Sources was refused"; cat "$T/out"; fi
 fresh_tree
 mkdir -p "$T/linked/app/Tests/Checks"
 jq '.targets += [{name: "Checks", type: "test", dependencies: [], exclude: [], resources: [], settings: []}]' "$T/good.json" >"$T/case.json"
