@@ -33,6 +33,10 @@ enum PushActions {
         case notChecked
         /// Face ID did not open pi² within `faceIDLimit` of the press (#1077).
         case faceIDTooLate
+        /// Face ID opened pi², but the card's need was not there within `cardLimit` after it (#1254): the Mac out of
+        /// reach with none of it kept, slow to list it, or the need already answered elsewhere. Told apart from
+        /// `faceIDTooLate`, which would send the person to Face ID for what Face ID did not hold up.
+        case cardTooLate
 
         var words: String {
             switch self {
@@ -40,13 +44,16 @@ enum PushActions {
                 "That notification could not be checked, so nothing was sent from it. Read the card here before answering it."
             case .faceIDTooLate:
                 "Face ID did not open pi² in time, so nothing was sent from that notification. Answer on the card here."
+            case .cardTooLate:
+                "pi² did not get that notification's card in time, so nothing was sent from it. If it still needs you, answer it on its card when it shows here."
             }
         }
     }
 
     /// How long it waits for the card's need once a session is open: the greeting on an attached channel, or the
     /// store's last state, is there within seconds; a Mac that cannot be reached takes the connection's own backoff
-    /// first, which this does not wait past — the card is on screen either way.
+    /// first, which this does not wait past — the card is on screen either way, and Needs you says nothing was sent
+    /// (`NotSent.cardTooLate`).
     static let cardLimit: Duration = .seconds(10)
     /// How long the mailbox put waits for the relay to be ready (section 7: the connection is given four seconds).
     static let relayLimit: Duration = .seconds(4)
@@ -54,7 +61,9 @@ enum PushActions {
     /// Answers `response` when it carries a button that acts, on a notification `records` holds the record of, kept
     /// under the pairing `pairing` says is the one now (`PushNoticePairing`, #1122); a tap and **Open** answer nothing,
     /// and nor does anything without a record (`records` nil included) or a record of another pairing. Gives
-    /// `.faceIDTooLate` when the record offered the button but Face ID did not open pi² in time; nil otherwise.
+    /// `.faceIDTooLate` when the record offered the button but Face ID did not open pi² in time, `.cardTooLate` when
+    /// Face ID did but the card's need was not there in time after it (each wait says which ran out, #1254); nil
+    /// otherwise.
     @discardableResult
     static func run(
         _ response: PushResponse, session: AppSession, isOpen: @MainActor () -> Bool,
@@ -80,9 +89,10 @@ enum PushActions {
         let open = await wait(faceIDWithin ?? faceIDLimit, isOpen)
         guard open else { return .faceIDTooLate }
         // The card, whole: the need is in the engine's list, live or from the store's last state. The route is
-        // already on it; this is the card's own data to answer from.
+        // already on it; this is the card's own data to answer from. Its own wait, with its own outcome: Face ID is
+        // past, and a card that does not come is not said to be Face ID's doing.
         let card = await wait(cardWithin ?? cardLimit) { session.engine.needs.contains { $0.id == needID } }
-        guard card, let need = session.engine.needs.first(where: { $0.id == needID }) else { return nil }
+        guard card, let need = session.engine.needs.first(where: { $0.id == needID }) else { return .cardTooLate }
         let inbox = session.engine.inbox.first { $0.id == need.id && $0.kind == need.kind }
         guard let reply = PushReply.reply(for: response, of: need, inbox: inbox) else { return nil }
         // Allow once acts only after the card has shown the whole call (4.5): the notification offered it only when
