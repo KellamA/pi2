@@ -21,6 +21,12 @@
 # nothing may depend on pi2-peer or its check, nor on PeerKit but those two. A target with no path is read from the
 # folder SwiftPM gives it, a plugin's and a test's included (#1187).
 #
+# Names and paths are compared as text, letter case folded in ASCII alone: é composed and decomposed, which a Mac's disk
+# takes as one name, are two here, and so are a letter the disk folds onto an ASCII one (the Kelvin sign, U+212A, for K)
+# and that letter. That is not how SwiftPM and the disk read them, but it fails safe: every protected name is ASCII, so
+# such a path reaches a protected folder only by the disk's folding, and SwiftPM then finds the protected target's files
+# in a second target and refuses the package for its overlapping sources (seen with Swift 6.4 and the Kelvin sign, #1230).
+#
 #   scripts/check-protected-targets                  reads `swift package dump-package` of app/
 #   scripts/check-protected-targets --dump FILE      reads FILE instead (scripts/test-check-protected-targets)
 #   scripts/check-protected-targets --root DIR       looks for @_spi(Vectors) under DIR instead of the checkout
@@ -164,7 +170,8 @@ entries() { # <folder>: the names of its entries, as a JSON list
 		[[ ${entry##*/} != . && ${entry##*/} != .. ]] || continue
 		found+=("${entry##*/}")
 	done
-	jq -cn '$ARGS.positional' --args ${found[@]+"${found[@]}"}
+	# `--` after --args, so that an entry named like an option (`--seq`, `-n`) is an entry, not an option (#1230).
+	jq -cn '$ARGS.positional' --args -- ${found[@]+"${found[@]}"}
 }
 defaults=$(jq -c --arg sources "$sources_folder" --arg tests "$tests_folder" --arg plugins "$plugins_folder" \
 	--argjson in_sources "$(entries "$sources_folder")" --argjson in_tests "$(entries "$tests_folder")" \
@@ -259,12 +266,14 @@ fi
 # too, so a target whose plain folder held a link to pi2-peer's would be built from pi2-peer's sources; and a link
 # inside a protected folder that led out of it would put what it is built from outside the owner's paths. There is
 # none today. The same in every folder SwiftPM builds a target with no path from (Plugins, Tests, Source, src, srcs
-# besides Sources), whatever this check makes of which target a link there would reach (#1187's security read). A link
-# elsewhere in app/ that no target is built from (a build's output has some) is not this check's.
+# besides Sources), whatever this check makes of which target a link there would reach (#1187's security read); and in
+# Snippets, every Swift file of which SwiftPM builds into a program of its own on a plain `swift build`, following a
+# link to a file (#1230, from #1221's security read). A link elsewhere in app/ that no target is built from (a build's
+# output has some) is not this check's.
 while IFS= read -r link; do
-	fail "${link#"$root"/} is a symbolic link, and none may be under app/Sources, another folder SwiftPM builds targets from by default, or a folder a target is built from: SwiftPM follows it, so a target would be built from wherever it leads"
+	fail "${link#"$root"/} is a symbolic link, and none may be under app/Sources, another folder SwiftPM builds targets or snippets from by default, or a folder a target is built from: SwiftPM follows it, so a target would be built from wherever it leads"
 done < <({
-	for folder in Sources Source src srcs Tests Plugins; do
+	for folder in Sources Source src srcs Tests Plugins Snippets; do
 		find "$root/app/$folder" -type l 2>/dev/null
 	done
 	jq -j --argjson defaults "$defaults" '.targets[] | .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path

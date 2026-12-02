@@ -278,12 +278,25 @@ ln -s ../Sources/pi2-peer "$T/linked/app/Plugins/inner"
 tree_case "a lone plugin gen beside the folder Plugins/Gen, and a link in Plugins" "app/Plugins/inner is a symbolic link" ".targets += [$gen | .name = \"gen\"]"
 # A link in any folder SwiftPM builds targets from by default is refused, as under app/Sources, whichever target this
 # check makes of it (#1187's security read).
-for folder in Plugins Tests src; do
+for folder in Plugins Tests src Snippets; do
 	fresh_tree
 	mkdir -p "$T/linked/app/$folder/Some"
 	ln -s ../../Sources/pi2-peer "$T/linked/app/$folder/Some/inner"
 	tree_case "a link in app/$folder, no target named for its folder" "app/$folder/Some/inner is a symbolic link" "."
 done
+# Snippets (#1230, from #1221's security read): SwiftPM builds every Swift file in app/Snippets into a program on a plain
+# `swift build`, following a link to a file, so a link there to one of pi2-peer's files would compile it unreviewed.
+fresh_tree
+mkdir -p "$T/linked/app/Snippets"
+ln -s ../Sources/pi2-peer/main.swift "$T/linked/app/Snippets/peer.swift"
+tree_case "a link in app/Snippets to a file of pi2-peer's" "app/Snippets/peer.swift is a symbolic link" "."
+# A folder's entry named like one of jq's options is an entry (#1230, from #1221's security read): a lone test target
+# --seq with no path, and its folder in Sources, which is where it is built from in a package with no Tests folder; read
+# as the option, the entry would be lost, and the target taken to be built from the whole of Sources.
+fresh_tree
+mkdir -p "$T/linked/app/Sources/--seq" "$T/linked/app/Sources/-n"
+jq '.targets += [{name: "--seq", type: "test", dependencies: [], exclude: [], resources: [], settings: []}]' "$T/good.json" >"$T/case.json"
+if run "$T/case.json" "$T/linked"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL a test target --seq with its folder in Sources was refused"; cat "$T/out"; fi
 fresh_tree
 mkdir -p "$T/linked/app/Tests/Checks"
 jq '.targets += [{name: "Checks", type: "test", dependencies: [], exclude: [], resources: [], settings: []}]' "$T/good.json" >"$T/case.json"

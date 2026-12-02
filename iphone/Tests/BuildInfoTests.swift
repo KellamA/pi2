@@ -47,13 +47,63 @@ import Testing
         }
         #expect(byName == ["Debug": "development", "Release": "production"])
         // No target, and no conditional form (`[sdk=…]`, `[arch=…]`), says otherwise for one build.
+        #expect(try Self.pushEnvironmentElsewhere(in: project) == [])
+    }
+
+    /// What the check above finds, in project files made here: every other setting of the push environment, a name
+    /// written after a space or a tab among them, which Xcode reads as the same setting (#1230, from #1226's read).
+    @Test func aPushEnvironmentSetElsewhereIsFound() throws {
+        #expect(try Self.pushEnvironmentElsewhere(in: Self.madeProject()) == [])
+        let cases: [(target: Bool, key: String)] = [
+            (true, "PI2_PUSH_ENVIRONMENT"),
+            (false, "PI2_PUSH_ENVIRONMENT[sdk=iphoneos*]"),
+            (false, " PI2_PUSH_ENVIRONMENT[sdk=iphoneos*]"),
+            (false, "\tPI2_PUSH_ENVIRONMENT[arch=arm64]"),
+            (true, " PI2_PUSH_ENVIRONMENT"),
+            (false, "\n PI2_PUSH_ENVIRONMENT "),
+        ]
+        for (target, key) in cases {
+            let found = try Self.pushEnvironmentElsewhere(in: Self.madeProject(target: target, key: key))
+            #expect(!found.isEmpty, "\(key.debugDescription) in \(target ? "a target" : "the project")")
+        }
+    }
+
+    /// Each setting of the push environment but the project's own plain one, as "key in configuration": a target's, or
+    /// a conditional form anywhere. The name is read after any space before it, as Xcode reads it.
+    static func pushEnvironmentElsewhere(in project: [String: Any]) throws -> [String] {
+        let objects = try #require(project["objects"] as? [String: [String: Any]])
+        let rootID = try #require(project["rootObject"] as? String)
+        let listID = try #require(objects[rootID]?["buildConfigurationList"] as? String)
+        let projectConfigurations = try #require(objects[listID]?["buildConfigurations"] as? [String])
+        var found: [String] = []
         for (id, object) in objects where object["isa"] as? String == "XCBuildConfiguration" {
             let settings = object["buildSettings"] as? [String: Any] ?? [:]
-            for key in settings.keys where key.hasPrefix("PI2_PUSH_ENVIRONMENT") {
-                #expect(projectConfigurations.contains(id), "\(key) is set in \(id), not the project's")
-                #expect(key == "PI2_PUSH_ENVIRONMENT", "\(key) in \(id)")
+            for key in settings.keys where key.drop(while: \.isWhitespace).hasPrefix("PI2_PUSH_ENVIRONMENT") {
+                if !projectConfigurations.contains(id) || key != "PI2_PUSH_ENVIRONMENT" {
+                    found.append("\(key.debugDescription) in \(id)")
+                }
             }
         }
+        return found.sorted()
+    }
+
+    /// A project file's objects as `pushEnvironmentElsewhere` reads them: the project's Release configuration with the
+    /// plain setting, and a target's Release configuration, with `key` added to one of the two.
+    static func madeProject(target: Bool = false, key: String? = nil) -> [String: Any] {
+        var projectSettings: [String: Any] = ["PI2_PUSH_ENVIRONMENT": "production"]
+        var targetSettings: [String: Any] = ["PRODUCT_NAME": "pi2"]
+        if let key {
+            if target { targetSettings[key] = "development" } else { projectSettings[key] = "development" }
+        }
+        return [
+            "rootObject": "ROOT",
+            "objects": [
+                "ROOT": ["isa": "PBXProject", "buildConfigurationList": "LIST"],
+                "LIST": ["isa": "XCConfigurationList", "buildConfigurations": ["PROJECT-RELEASE"]],
+                "PROJECT-RELEASE": ["isa": "XCBuildConfiguration", "name": "Release", "buildSettings": projectSettings],
+                "TARGET-RELEASE": ["isa": "XCBuildConfiguration", "name": "Release", "buildSettings": targetSettings],
+            ] as [String: [String: Any]],
+        ]
     }
 
     @Test func siriTakesPiSquaredForTheApp() throws {

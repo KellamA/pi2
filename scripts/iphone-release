@@ -28,9 +28,10 @@
 # Info.plist, by the team's automatic signing and nothing else, as a Release build (#1090). The Debug configuration
 # says nothing of what is uploaded, so it is not what is checked. What that read cannot show it reads from the project
 # file itself, and refuses: a setting for one architecture, a conditional form of a setting it checks, and a
-# configuration file (.xcconfig) the project is based on (#1123). Once the archive is made, and before anything is
-# uploaded, it reads the entitlements each of the four was signed with (`codesign -d --entitlements`) and refuses any
-# that are not its reviewed file's.
+# configuration file (.xcconfig) the project is based on (#1123). It holds the push environment the phone gives the
+# relay with its token, PI2_PUSH_ENVIRONMENT, to production, as it holds App Attest's (#1230). Once the archive is made,
+# and before anything is uploaded, it reads the entitlements each of the four was signed with (`codesign -d
+# --entitlements`) and refuses any that are not its reviewed file's, and reads each one's built Info.plist.
 #
 # Nothing the script runs, Xcode and codesign among them, is given the upload's values in its environment: they are taken
 # out of it before the first program runs, and Xcode is given the key by its arguments alone, so the package manifests,
@@ -214,6 +215,15 @@ value=$(plutil -extract PI2KeychainAccessGroup raw "$root/iphone/NotificationSer
 	die "NotificationService/Info.plist has no PI2KeychainAccessGroup, so the extension cannot read the record key"
 [[ $value == "$shared_group" ]] ||
 	die "NotificationService/Info.plist's PI2KeychainAccessGroup is $value, not $shared_group, the group the entitlements share"
+# The push environment (#1202, #1230): which of Apple's two push services the phone's token is from, which the phone
+# gives the relay beside it. The app's Info.plist names it by the project's setting alone, which the Release check below
+# holds to production, the service a TestFlight build's distribution-signed token is from; a value written in here would
+# pass that check by.
+push_setting='$(PI2_PUSH_ENVIRONMENT)'
+value=$(plutil -extract PI2PushEnvironment raw -expect string "$plist" 2>/dev/null) ||
+	die "$plist has no PI2PushEnvironment string, so the phone would give the relay no push environment with its token"
+[[ $value == "$push_setting" ]] ||
+	die "$plist's PI2PushEnvironment is $value, not $push_setting, the setting this script holds to production in a Release build"
 
 # A TestFlight build should be a commit, so that what is tested can be found again. A folder that is not a checkout (a
 # copy made for a test) is not a refusal: there is nothing to trace it to.
@@ -307,14 +317,33 @@ at_least() { # <build> <minimum>: whether the build is at least the minimum
 	return 0
 }
 # Each is read in the one form it is written in today, and refused, saying why, if the file has it in any other: a
-# value the read passed over could be the one the relay or the engine uses (#1187's security read).
+# value the read passed over could be the one the relay or the engine uses (#1187's security read). The reads are of the
+# text, as bash has no JSONC or TypeScript parser, so what could spell either name otherwise is refused outright
+# (#1230, from #1221's security read): any backslash in the relay's settings, where JSON reads `\u0045` in a key as E;
+# and in the engine's file, any `\u` escape of a letter, digit, `_` or `$`, which TypeScript reads in a name as that
+# character, and any place the name is written but its one definition and a use as a call's last argument, so that a
+# second definition written with a comment before its `=` or the `=` on the next line, beside a decoy of the plain form
+# in a template string, is refused rather than passed over.
+grep -q '\\' "$root/relay/wrangler.jsonc" 2>/dev/null &&
+	die "relay/wrangler.jsonc has a backslash, which JSON reads as an escape, so that a name such as MIN_BUILD_DEVICE could be spelled where this script does not see it: write the file without one."
+while IFS= read -r escape; do
+	digits=${escape#\\u} digits=${digits#\{} digits=${digits%\}}
+	code=$((16#$digits))
+	if ((code == 36 || (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || code == 95 || (code >= 97 && code <= 122))); then
+		character=$(printf "\\$(printf '%03o' "$code")")
+		die "engine/src/devices.ts has the escape $escape, which TypeScript reads in a name as $character, so that MINIMUM_PHONE_BUILD could be spelled where this script does not see it: write the character itself."
+	fi
+done < <(grep -oE '\\u(\{[0-9A-Fa-f]{1,8}\}|[0-9A-Fa-f]{4})' "$root/engine/src/devices.ts" 2>/dev/null)
 named=$(grep -o '"MIN_BUILD_DEVICE"' "$root/relay/wrangler.jsonc" 2>/dev/null | wc -l | tr -d ' ')
 read_values=$(sed -n 's/^[[:space:]]*"MIN_BUILD_DEVICE"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$root/relay/wrangler.jsonc" 2>/dev/null | wc -l | tr -d ' ')
 [[ $named == "$read_values" ]] ||
 	die "relay/wrangler.jsonc names MIN_BUILD_DEVICE $named times, and this script reads $read_values of them: write each as \"MIN_BUILD_DEVICE\": \"<build>\" at the start of a line of its own, so that no environment's lowest build is passed over."
-named=$(grep -oE 'MINIMUM_PHONE_BUILD[[:space:]]*[:=]' "$root/engine/src/devices.ts" 2>/dev/null | wc -l | tr -d ' ')
-[[ $named == 1 ]] ||
-	die "engine/src/devices.ts gives MINIMUM_PHONE_BUILD a value $named times, not once, so this script cannot tell which the engine uses: write it once, as export const MINIMUM_PHONE_BUILD = \"<build>\";"
+named=$(grep -o 'MINIMUM_PHONE_BUILD' "$root/engine/src/devices.ts" 2>/dev/null | wc -l | tr -d ' ')
+defined=$(grep -cE '^export const MINIMUM_PHONE_BUILD = "[^"]*";$' "$root/engine/src/devices.ts" 2>/dev/null)
+used=$(grep -oE '[(,][[:space:]]*MINIMUM_PHONE_BUILD[[:space:]]*\)' "$root/engine/src/devices.ts" 2>/dev/null | wc -l | tr -d ' ')
+if [[ $defined -ge 1 && $named != $((defined + used)) || $defined -gt 1 ]]; then
+	die "engine/src/devices.ts names MINIMUM_PHONE_BUILD $named times: $defined in the form this script reads, $used as a call's last argument, and $((named - defined - used)) otherwise, so this script cannot tell which value the engine uses. Write it once, as export const MINIMUM_PHONE_BUILD = \"<build>\"; at the start of a line, and use it only as the last argument of a call, such as buildAtLeast(build, MINIMUM_PHONE_BUILD)."
+fi
 relay_minimum=""
 while IFS= read -r value; do
 	[[ $value =~ $BUILD_NUMBER ]] ||
@@ -390,7 +419,7 @@ settings() {
 # iphone/pi2.xcodeproj/, which the owner reviews. The project has none of these; each is the owner's to add, here too.
 CHECKED_SETTINGS='["CONFIGURATION", "PRODUCT_TYPE", "PRODUCT_BUNDLE_IDENTIFIER", "CODE_SIGN_ENTITLEMENTS", "INFOPLIST_FILE",
 	"CODE_SIGN_STYLE", "DEVELOPMENT_TEAM", "CODE_SIGNING_ALLOWED", "PROVISIONING_PROFILE_SPECIFIER", "PROVISIONING_PROFILE",
-	"OTHER_CODE_SIGN_FLAGS", "PI2_APP_ATTEST_ENVIRONMENT", "CODE_SIGN_IDENTITY", "CODE_SIGN_ENTITLEMENTS_CONTENTS",
+	"OTHER_CODE_SIGN_FLAGS", "PI2_APP_ATTEST_ENVIRONMENT", "PI2_PUSH_ENVIRONMENT", "CODE_SIGN_IDENTITY", "CODE_SIGN_ENTITLEMENTS_CONTENTS",
 	"CODE_SIGN_INJECT_BASE_ENTITLEMENTS", "ENTITLEMENTS_DESTINATION", "ENTITLEMENTS_DONT_REMOVE_GET_TASK_ALLOW",
 	"CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION", "INFOPLIST_PREPROCESS", "AppIdentifierPrefix", "TeamIdentifierPrefix",
 	"SWIFT_ACTIVE_COMPILATION_CONDITIONS", "OTHER_SWIFT_FLAGS", "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption",
@@ -498,6 +527,10 @@ problems=$(jq -nr --slurpfile scheme "$temporary/scheme.json" --slurpfile all "$
 		differs($e; $s; "PROVISIONING_PROFILE"; ""),
 		differs($e; $s; "OTHER_CODE_SIGN_FLAGS"; ""),
 		differs($e; $s; "PI2_APP_ATTEST_ENVIRONMENT"; "production"),
+		# The push service the token of the phone is from, which the app'\''s Info.plist names by this setting (#1230): a
+		# TestFlight build is signed with the distribution profile, whose tokens are production'\''s, and a phone that named
+		# the other would have every push refused by Apple.
+		differs($e; $s; "PI2_PUSH_ENVIRONMENT"; "production"),
 		# The export declaration is read from iphone/Info.plist above (#1106); a build setting would be written over it
 		# in the Info.plist the target is built with (#1123).
 		differs($e; $s; "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption"; ""),
@@ -714,9 +747,11 @@ for entry in "${TARGETS[@]}"; do
 	while IFS= read -r line; do
 		[[ -z $line ]] || add_signed_problem "$line"
 	done <<<"$found"
-	# Its Info.plist as built (#1167, from #1153's security read): the export declaration and the Keychain groups, which
-	# the checks before the archive read from the source files, as the archive has them, whatever wrote them there. Each
-	# of the four keys is the reviewed Info.plist's, with the team's prefix written in, or absent where that file has none.
+	# Its Info.plist as built (#1167, from #1153's security read): the export declaration, the Keychain groups and the
+	# push environment (#1230), which the checks before the archive read from the source files and the settings, as the
+	# archive has them, whatever wrote them there. Each of the five keys is the reviewed Info.plist's, with the team's
+	# prefix and the push environment the Release configuration must have, production, written in, or absent where that
+	# file has none: the app's PI2PushEnvironment is production, and no extension has one.
 	if ! plutil -convert json -o "$temporary/built-$target.json" "$bundle/Info.plist" 2>/dev/null; then
 		add_signed_problem "$target ($id): its built Info.plist could not be read"
 		continue
@@ -727,9 +762,11 @@ for entry in "${TARGETS[@]}"; do
 	found=$(jq -nr --slurpfile built "$temporary/built-$target.json" --slurpfile source "$temporary/source-$target.json" \
 		--arg target "$target" --arg id "$id" --arg team "$team" --arg file "$info_plist" '
 		($built[0]) as $built | ($source[0]) as $source
-		| def expand: if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; "\($team).") else . end;
+		| def expand: if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; "\($team).")
+				| gsub("\\$\\(PI2_PUSH_ENVIRONMENT\\)"; "production") else . end;
 		  def shown: if . == null then "nothing" else tojson | if length > 200 then .[:200] + "…" else . end end;
-		  ["ITSAppUsesNonExemptEncryption", "ITSEncryptionExportComplianceCode", "PI2KeychainOwnGroup", "PI2KeychainAccessGroup"][]
+		  ["ITSAppUsesNonExemptEncryption", "ITSEncryptionExportComplianceCode", "PI2KeychainOwnGroup", "PI2KeychainAccessGroup",
+			"PI2PushEnvironment"][]
 		| ($source[.] | expand) as $want | $built[.] as $got
 		| select($got != $want)
 		| "\($target) (\($id)): its built Info.plist has \(.) \($got | shown), not \($want | shown) as \($file) says"
