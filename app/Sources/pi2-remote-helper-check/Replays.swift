@@ -40,7 +40,10 @@ enum Replays {
 		keptAlive.append((remote, engine))
 		let callers = Callers()
 		queue.sync {
+			// countedPeer is a development build's alone, as KeyFiles is in Pushes.run (#1170).
+			#if DEBUG || PI2_DEVELOPMENT
 			remote.countedPeer = { peer in callers.next.isEmpty ? peer : callers.next.removeFirst() }
+			#endif
 			link.start()
 		}
 		guard let mac = Flows.hello(engine, pairing: PairingID.random()) else { return Check.expect(false, "pi² Remote in this process says hello") }

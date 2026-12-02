@@ -142,8 +142,10 @@ public struct RelayDevicePresence: Equatable, Sendable {
 public struct RelayMacReady: Equatable, Sendable {
 	/// The listed devices, and whether each is connected.
 	public let devices: [RelayDevicePresence]
-	/// Devices the relay says left while the Mac was away (3.6), each with what its phone signed for the Mac. Its word
-	/// alone, a hostile relay can name any device, until `RelayLeft.verified` has checked one.
+	/// Devices the relay says left (3.6) and the Mac has not removed since, each with what its phone signed for the Mac:
+	/// the relay lists a notice in every `ready` until the Mac removes its device (#1085), whether or not it was passed on
+	/// in a `left` before. Its word alone, a hostile relay can name any device, any number of times, until
+	/// `RelayLeft.verified` has checked one.
 	public let left: [RelayLeft]
 	/// Whether the pairing is still pending: no device added yet, deleted 15 minutes after it was registered.
 	public let pending: Bool

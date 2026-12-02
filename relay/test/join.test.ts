@@ -253,6 +253,31 @@ describe("join", () => {
 		await joining.client.refused("window-ended");
 	});
 
+	it("ends an alarm whose pairing was deleted while it closed the window, keeping and setting nothing (#1140)", async () => {
+		const mac = await register();
+		await standInVerifier(mac.pairing);
+		const token = await openWindow(mac);
+		const joining = await joinHello(mac.pairing);
+		sendJoin(mac.pairing, joining, token);
+		await joined(joining);
+		expect(Object.keys(await mac.client.json())).toEqual(["joined"]);
+		vi.setSystemTime(Date.now() + 5 * 60 * 1000);
+		const outcome = await runInDurableObject(pairingObject(mac.pairing), async (instance: Pairing, state) => {
+			const inside = instance as unknown as { deletePairing(): Promise<void> };
+			// Untying the joined phone's key waits on another object, and the pairing is deleted meanwhile.
+			const untie = async () => inside.deletePairing();
+			instance.keyObject = (() => ({ tie: async () => true, retie: async () => true, untie })) as unknown as Pairing["keyObject"];
+			const ran = await instance.alarm().then(
+				() => "done",
+				(error: unknown) => `threw: ${error}`,
+			);
+			return { ran, alarm: await state.storage.getAlarm(), kept: [...(await state.storage.list()).keys()] };
+		});
+		expect(outcome).toEqual({ ran: "done", alarm: null, kept: [] });
+		await joining.client.refused("window-ended");
+		await mac.client.refused("deleted");
+	});
+
 	it("makes a joined phone a listed device when the Mac adds it with the same device key", async () => {
 		const mac = await register();
 		await standInVerifier(mac.pairing);

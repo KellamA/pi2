@@ -33,6 +33,7 @@ import { DAY, HOUR, Mailbox } from "./mailbox.ts";
 import {
 	type ActivityPush,
 	type AddDevice,
+	ADDRESS_HEADER,
 	compareBuilds,
 	deviceIdBytes,
 	type Hello,
@@ -57,6 +58,14 @@ const PROVE_WITHIN = 10 * 1000;
  * message, or proved itself, is ever closed to make room for one that has not (#1085).
  */
 const MAX_WAITING = 64;
+/**
+ * Connections waiting to prove themselves from one address, at most (#1140): the Worker's name for it, an IPv4 address,
+ * an IPv6 address's /48, a tunnelling range (`ADDRESS_HEADER`). Past it a newcomer from that address is refused, so that
+ * holding the pairing's `MAX_WAITING` takes eight addresses at once, not a rate of connections from one or two. Eight
+ * holds a whole household's ends coming back at once from one network: the Mac, its five phones and a phone joining,
+ * with one to spare; and an honest end proves itself in a round trip or two, so its place is soon free again.
+ */
+const MAX_WAITING_FROM_ONE = 8;
 /**
  * How long a connection has to send its first message (`hello` or `register`) before it may be closed to make room for
  * a newcomer when `MAX_WAITING` wait. An end sends it as soon as its socket opens, one round trip after the relay took
@@ -156,6 +165,11 @@ type Attachment = {
 	kind: "hello" | "register" | "mac?" | "device?" | "join?" | "register?" | "mac" | "device" | "joined";
 	/** The pairing the Worker named for it. */
 	pairing: string;
+	/**
+	 * The Worker's name for its address (`ADDRESS_HEADER`), for `MAX_WAITING_FROM_ONE`: kept while it waits, and dropped
+	 * once it is ready (`readied`).
+	 */
+	address?: string;
 	challenge?: string;
 	device?: string;
 	relayKey?: string;
@@ -248,35 +262,49 @@ export class Pairing extends DurableObject<Env> {
 	async fetch(request: Request): Promise<Response> {
 		const route = request.headers.get(ROUTE_HEADER);
 		const pairing = request.headers.get(PAIRING_HEADER);
-		if ((route !== "hello" && route !== "register") || pairing === null) return new Response(null, { status: 400 });
+		const address = request.headers.get(ADDRESS_HEADER);
+		if ((route !== "hello" && route !== "register") || pairing === null || address === null) return new Response(null, { status: 400 });
 		const now = Date.now();
 
-		// Room for a newcomer is made only by closing sockets that have not sent their first message within FIRST_WITHIN,
-		// oldest first; if none has, the newcomer is refused. A socket that said its hello and is proving itself, or one
-		// that proved itself, never gives up its place to one that has not (#1085), whoever opens however many.
+		// A newcomer needs room among its own address's waiting sockets (#1140), then among the pairing's. Room is made only
+		// by closing sockets that have not sent their first message within FIRST_WITHIN, oldest first; if none has, the
+		// newcomer is refused. A socket that said its hello and is proving itself, or one that proved itself, never gives up
+		// its place to one that has not (#1085), whoever opens however many.
 		const [client, server] = Object.values(new WebSocketPair());
-		const waiting = this.sockets().filter(([, attachment]) => !isReady(attachment));
-		if (waiting.length >= MAX_WAITING) {
-			let room = MAX_WAITING - waiting.length;
-			for (const [ws, attachment] of waiting.sort(([, a], [, b]) => a.at - b.at)) {
-				if (room > 0) break;
-				if (!saidNothing(attachment) || now - attachment.at < FIRST_WITHIN) continue;
-				this.refuse(ws, "timeout");
-				room += 1;
-			}
-			if (room <= 0) {
-				// Taken outside hibernation, only to be told why and closed: it never counts among the pairing's sockets.
-				server.accept();
-				send(server, { refused: { why: "too-many" } });
-				server.close(CLOSE["too-many"], "too-many");
-				return new Response(null, { status: 101, webSocket: client });
-			}
+		const waiting = () => this.sockets().filter(([, attachment]) => !isReady(attachment));
+		const room =
+			this.makeRoom(
+				waiting().filter(([, attachment]) => attachment.address === address),
+				MAX_WAITING_FROM_ONE,
+				now,
+			) && this.makeRoom(waiting(), MAX_WAITING, now);
+		if (!room) {
+			// Taken outside hibernation, only to be told why and closed: it never counts among the pairing's sockets.
+			server.accept();
+			send(server, { refused: { why: "too-many" } });
+			server.close(CLOSE["too-many"], "too-many");
+			return new Response(null, { status: 101, webSocket: client });
 		}
 
 		this.ctx.acceptWebSocket(server);
-		server.serializeAttachment({ at: now, kind: route, pairing } satisfies Attachment);
+		server.serializeAttachment({ at: now, kind: route, pairing, address } satisfies Attachment);
 		await this.schedule(now + PROVE_WITHIN);
 		return new Response(null, { status: 101, webSocket: client });
+	}
+
+	/**
+	 * Whether one more socket fits beside `waiting` under `most`, after closing as many of them as that needs that have
+	 * said nothing for FIRST_WITHIN, oldest first, and no other.
+	 */
+	private makeRoom(waiting: [WebSocket, Attachment][], most: number, now: number): boolean {
+		let room = most - waiting.length;
+		for (const [ws, attachment] of waiting.sort(([, a], [, b]) => a.at - b.at)) {
+			if (room > 0) break;
+			if (!saidNothing(attachment) || now - attachment.at < FIRST_WITHIN) continue;
+			this.refuse(ws, "timeout");
+			room += 1;
+		}
+		return room > 0;
 	}
 
 	async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -357,7 +385,12 @@ export class Pairing extends DurableObject<Env> {
 			else await this.schedule();
 			return;
 		}
-		if (meta.window !== null && meta.window.expires <= now) await this.closeWindow();
+		if (meta.window !== null && meta.window.expires <= now) {
+			await this.closeWindow();
+			// Untying the window's slots waits on other objects, and the pairing may have been deleted meanwhile (#1140), as the
+			// proofs and the leave check too: then it keeps nothing, and the record taken above is no longer its own.
+			if (this.meta !== meta) return;
+		}
 		// Only what changed is written: an alarm that finds nothing to do writes nothing but the next alarm.
 		let changed = this.sockets().some(([, attachment]) => isReady(attachment)) && this.touch(now);
 		if ((meta.pendingUntil !== null && meta.pendingUntil <= now) || now - meta.lastSeen >= IDLE_FOR) {
@@ -471,7 +504,7 @@ export class Pairing extends DurableObject<Env> {
 			if (this.macAlive(now)) return this.anotherMac(ws);
 			const old = this.mac();
 			if (old !== null) this.refuse(old, "replaced");
-			ws.serializeAttachment({ ...attachment, kind: "mac", seen: now } satisfies Attachment);
+			ws.serializeAttachment(readied(attachment, { kind: "mac", seen: now }));
 			if (this.touch(now)) await this.save();
 			send(ws, {
 				ready: {
@@ -498,7 +531,7 @@ export class Pairing extends DurableObject<Env> {
 		if (this.devices[id]?.listed !== true) return this.refuse(ws, "not-listed");
 		const old = this.deviceSocket(id);
 		if (old !== null) this.refuse(old, "replaced");
-		ws.serializeAttachment({ ...attachment, kind: "device" } satisfies Attachment);
+		ws.serializeAttachment(readied(attachment, { kind: "device" }));
 		if (this.touch(now)) await this.save();
 		const mac = this.mac();
 		send(ws, { ready: { mac: mac !== null, mail: this.mailbox.count(id) } });
@@ -540,7 +573,7 @@ export class Pairing extends DurableObject<Env> {
 		still.joins += 1;
 		this.devices[device] = { key: join.deviceKey, listed: false, attestKeyIds: [join.keyId], macKeyId: null, token: null };
 		await this.save();
-		ws.serializeAttachment({ ...attachment, kind: "joined", device } satisfies Attachment);
+		ws.serializeAttachment(readied(attachment, { kind: "joined", device }));
 		send(ws, { joined: { device } });
 		const mac = this.mac();
 		if (mac !== null) send(mac, { joined: { device, deviceKey: join.deviceKey, keyId: join.keyId } });
@@ -1148,6 +1181,11 @@ export class Pairing extends DurableObject<Env> {
 
 function isReady(attachment: Attachment): boolean {
 	return attachment.kind === "mac" || attachment.kind === "device" || attachment.kind === "joined";
+}
+
+/** A socket that proved itself: what it was, without its address, which only a waiting socket keeps. */
+function readied({ address: _, ...attachment }: Attachment, ready: Partial<Attachment> & { kind: "mac" | "device" | "joined" }): Attachment {
+	return { ...attachment, ...ready };
 }
 
 /** A socket that has not sent its first message yet. */
