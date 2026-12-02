@@ -379,6 +379,14 @@ final class PhoneStore {
             log.notice("The store was not opened: the phone has locked since it was read.")
             return Opened()
         }
+        // With the phone saying it is unlocked, a part that is there and did not read is taken as empty, as before. A phone
+        // just locked that still says unlocked (the lag #1246 allows for) makes that wrong, so the log names each such
+        // part, by its name alone (#1254, item 58).
+        let found: [(StorePart, StoreFolder.Loaded)] = [(.cache, cacheFound), (.outbox, outboxFound), (.notices, noticesFound)]
+        let unread = found.filter { $0.1 == .unreadable }.map(\.0.rawValue)
+        if !unread.isEmpty {
+            log.error("Parts of the store are there and could not be read with the phone unlocked, and are taken as empty: \(unread.joined(separator: ", "), privacy: .public)")
+        }
         self.key = key
         isOpen = true
         var opened = Opened()

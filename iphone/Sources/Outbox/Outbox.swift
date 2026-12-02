@@ -31,6 +31,10 @@ final class Outbox {
     static let roundWait: Duration = .seconds(10)
     /// Why a round for the mailbox stopped before it began: another held the Outbox for `roundWait`.
     static let busy = "Something else is on its way to your Mac, so this waits on this iPhone for now."
+    /// Why nothing is kept while the store is there and cannot be read with the phone unlocked
+    /// (`PhoneStore.cannotReadUnlocked`, #1254): the store is read again at each return to the foreground (`sweep()`),
+    /// and wiped once it has stayed unreadable for `PhoneStore.unreadableWait` with the phone unlocked unbroken.
+    static let storeUnreadable = "pi² can't read what it keeps on this iPhone right now, so this wasn't kept. It tries again each time you come back to it. If it still can't a minute after its first try, with your iPhone unlocked all that time, it starts again empty."
 
     /// What came of one round of sending.
     struct Report: Equatable, Sendable {
@@ -81,7 +85,9 @@ final class Outbox {
     /// Adds the request to the Outbox and keeps it on disk at once.
     @discardableResult
     func add(_ method: String, _ params: [String: Any]) throws -> OutboxItem {
-        guard store.isOpen else { throw StoreError("Open pi² with Face ID first.") }
+        guard store.isOpen else {
+            throw StoreError(store.cannotReadUnlocked ? Self.storeUnreadable : "Open pi² with Face ID first.")
+        }
         guard items.count < Self.limit else {
             throw StoreError("The Outbox is full: \(Self.limit) things wait for your Mac. Remove one, or wait until your Mac can be reached.")
         }
