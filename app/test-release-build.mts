@@ -297,7 +297,8 @@ if [ -n "$entitlements" ]; then cp "$entitlements" "${standIn}/entitlements"; fi
 		// original once the real check has read what it was given: what is embedded must be the bytes that were checked.
 		// Its `hang`, a slow check, waits as the stand-in mktemp below does: until `go`, its folder gone with the test's
 		// scratch, or two minutes. A stand-in that writes its pid only after a failed try has killed the script, too late
-		// to be killed by it, so ends by itself rather than sleeping on (#1217).
+		// to be killed by it, so ends by itself rather than sleeping on (#1217). Two minutes by the clock, not by counting
+		// its sleeps, which on a loaded runner each take longer than they ask (#1235).
 		const nodeStandIn = join(scratch, "stand-in-node");
 		mkdirSync(nodeStandIn);
 		const rightLine = checkedLine(new Date("2044-11-26T00:00:00Z"), 2, { team: true, certificate: true });
@@ -320,7 +321,7 @@ case "$mode" in
   twice) echo '${rightLine}'; echo '${rightLine}'; exit 0 ;;
   trailing) echo '${rightLine} and more'; exit 0 ;;
   nul) printf '%s\\000and more\\n' '${rightLine}'; exit 0 ;;
-  hang) echo $$ > '${nodeStandIn}/pid'; i=0; while [ ! -e '${nodeStandIn}/go' ] && [ -d '${nodeStandIn}' ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done; exit 1 ;;
+  hang) echo $$ > '${nodeStandIn}/pid'; end=$(($(/bin/date +%s) + 120)); while [ ! -e '${nodeStandIn}/go' ] && [ -d '${nodeStandIn}' ] && [ "$(/bin/date +%s)" -lt "$end" ]; do sleep 0.1; done; exit 1 ;;
   failing) echo '${rightLine}'; exit 1 ;;
   rewrite) "$real" "$@"; status=$?; printf 'not the profile that was checked' > '${original}'; exit $status ;;
   *) exec "$real" "$@" ;;
@@ -383,8 +384,8 @@ folder="$(/usr/bin/mktemp "$@")" || exit
 echo "$folder" > '${mktempStandIn}/made'
 echo "$folder"
 exec >&-
-i=0
-while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
+end=$(($(/bin/date +%s) + 120))
+while [ ! -e '${mktempStandIn}/go' ] && [ -d '${mktempStandIn}' ] && [ "$(/bin/date +%s)" -lt "$end" ]; do sleep 0.1; done
 `,
 			{ mode: 0o755 },
 		);

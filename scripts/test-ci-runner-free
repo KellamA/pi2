@@ -1,7 +1,7 @@
 #!/bin/bash
-# Checks scripts/ci-runner-free, which decides which of a run's macOS jobs goes to the owner's runner (#1041): what it
-# makes of GitHub's answer about the runners, and of what the change needs. Every case is an answer written here, so it
-# touches no network and no GitHub, and it runs on Linux as on a Mac.
+# Checks scripts/ci-runner-free, which decides which of a run's macOS jobs goes to the owner's runner (#1041, #1235):
+# what it makes of GitHub's answer about the runners, and of what the change needs. Every case is an answer written
+# here, so it touches no network and no GitHub, and it runs on Linux as on a Mac.
 #
 #   scripts/test-ci-runner-free
 
@@ -20,12 +20,18 @@ one() { # <status> <busy> [<label>]
 		"$1" "$2" "${3:-pi2-mini}"
 }
 
-# ask <name> <answer> <label> <app> <engine> <word or ->, with what the reason line must hold.
-ask() {
-	local name=$1 answer=$2 label=$3 app=$4 engine=$5 wanted=$6 said=${7:-}
-	local out status log
+# decide <name> <answer> <label> <more> "<app> <engine> <relay> <iphone>" <word or -> [<what the lines must hold>...]
+decide() {
+	local name=$1 answer=$2 label=$3 more=$4 needs=$5 wanted=$6
+	shift 6
+	local out status log lines said app engine relay iphone
+	read -r app engine relay iphone <<<"$needs"
+	[[ $app != - ]] || app=''
+	[[ $engine != - ]] || engine=''
+	[[ $relay != - ]] || relay=''
+	[[ $iphone != - ]] || iphone=''
 	[[ $wanted != - ]] || wanted=''
-	out=$(printf '%s' "$answer" | "$script" "$label" "$app" "$engine" 2>"$T/log")
+	out=$(printf '%s' "$answer" | "$script" "$label" "$more" "$app" "$engine" "$relay" "$iphone" 2>"$T/log")
 	status=$?
 	log=$(cat "$T/log")
 	if [[ $status != 0 ]]; then
@@ -34,15 +40,19 @@ ask() {
 	if [[ $out != "$wanted" ]]; then
 		fail "$name: answered '$out', wanted '$wanted'"
 	fi
-	if [[ -n ${said:-} && $log != *"$said"* ]]; then
-		fail "$name: said '$log', which does not hold '$said'"
-	fi
+	for said in "$@"; do
+		[[ $log == *"$said"* ]] || fail "$name: said '$log', which does not hold '$said'"
+	done
 	# Nothing of the answer but whether a runner is online, offline or busy: no field, no value, no marker.
 	if [[ $log == *'{'* || $log == *'"'* || $log == *'SECRET-MARKER'* ]]; then
 		fail "$name: its line holds something of the answer: $log"
 	fi
-	if (($(wc -l <<<"$log") > 1)); then
-		fail "$name: its line is more than one line: $log"
+	# One line for each runner asked about: one when a job goes there or both variables name one runner, else two at most.
+	lines=$(wc -l <<<"$log")
+	if [[ -n $out || -z $label || -z $more || $label == "$more" ]]; then
+		((lines == 1)) || fail "$name: said $lines lines, not one: $log"
+	else
+		((lines <= 2)) || fail "$name: said $lines lines, more than two: $log"
 	fi
 }
 
@@ -52,42 +62,71 @@ nolabel='{"total_count":2,"runners":[{"id":7,"name":"pi2-mini","status":"online"
 two='{"total_count":2,"runners":[{"id":7,"name":"pi2-mini","status":"online","busy":false,"labels":[{"id":2,"name":"pi2-mini"}]},{"id":8,"name":"pi2-mini-2","status":"online","busy":false,"labels":[{"id":4,"name":"pi2-mini"}]}]}'
 # Two runners, one of them with the label: the other one is not a second.
 beside='{"total_count":2,"runners":[{"id":7,"name":"pi2-mini","status":"online","busy":false,"labels":[{"id":2,"name":"pi2-mini"}]},{"id":8,"name":"macos","status":"online","busy":false,"labels":[{"id":5,"name":"macos-26"}]}]}'
+# Two runners with labels of their own, one free and one busy, for the two variables naming different runners.
+pair='{"total_count":2,"runners":[{"id":7,"name":"pi2-mini","status":"online","busy":false,"labels":[{"id":2,"name":"pi2-mini"}]},{"id":8,"name":"other","status":"online","busy":true,"labels":[{"id":3,"name":"other"}]}]}'
 
 # A token in the answer, which no line of the log and no output may hold.
 marked='{"total_count":1,"runners":[{"id":7,"name":"pi2-mini","status":"online","busy":false,"token":"SECRET-MARKER","labels":[{"id":2,"name":"pi2-mini"}]}]}'
 
-# Free, and what the change needs: the App job first, since it is the longer one; the Engine job when there is no App
-# job; nothing when there is neither.
-ask "online and idle, both needed" "$(one online false)" pi2-mini true true app "is free"
-ask "online and idle, both needed and the answer marked" "$marked" pi2-mini true true app "is free"
-ask "online and idle, only the App job" "$(one online false)" pi2-mini true false app "is free"
-ask "online and idle, only the Engine job" "$(one online false)" pi2-mini false true engine "is free"
-ask "online and idle, an App output that is missing" "$(one online false)" pi2-mini '' true app "is free"
-ask "online and idle, neither job" "$(one online false)" pi2-mini false false - "neither macOS job"
+free=$(one online false)
+
+# ---- CI_MAC_RUNNER_MORE unset: the App and Engine jobs as before #1235, whatever the other two need.
+decide "online and idle, both needed" "$free" pi2-mini '' "true true true true" app "is free" "the App job"
+decide "online and idle, both needed and the answer marked" "$marked" pi2-mini '' "true true true true" app "is free"
+decide "online and idle, only the App job" "$free" pi2-mini '' "true false false false" app "is free"
+decide "online and idle, only the Engine job" "$free" pi2-mini '' "false true true true" engine "is free" "the Engine job"
+decide "online and idle, an App output that is missing" "$free" pi2-mini '' "- true false false" app "is free"
+decide "online and idle, neither job" "$free" pi2-mini '' "false false true true" - "is free, but the change needs none of the App and Engine jobs"
 # A need that is not "false" is a job that runs, as the jobs' own conditions read it.
-ask "online and idle, needs that are not false" "$(one online false)" pi2-mini maybe yes app "is free"
-ask "two runners, one with the label" "$beside" pi2-mini true true app "is free"
+decide "online and idle, needs that are not false" "$free" pi2-mini '' "maybe yes yes yes" app "is free"
+decide "two runners, one with the label" "$beside" pi2-mini '' "true true true true" app "is free"
 
-# Not free, for every reason, and every one of them answers nothing.
-ask "busy" "$busy" pi2-mini true true - "busy"
-ask "offline" "$offline" pi2-mini true true - "offline"
-ask "no such label" "$nolabel" pi2-mini true true - "No runner carries the label"
-ask "two runners with the label" "$two" pi2-mini true true - "Two or more runners"
+# ---- CI_MAC_RUNNER_MORE set, to the same runner: one job of the run, in the order of first call.
+decide "more: everything needed, the iPhone job first" "$free" pi2-mini pi2-mini "true true true true" iphone "is free" "the iPhone job"
+decide "more: the iPhone job and the Engine job" "$free" pi2-mini pi2-mini "false true false true" iphone "the iPhone job"
+decide "more: no iPhone job, the App job next" "$free" pi2-mini pi2-mini "true true true false" app "the App job"
+decide "more: the Engine job before the protocol test" "$free" pi2-mini pi2-mini "false true true false" engine "the Engine job"
+decide "more: the protocol test alone" "$free" pi2-mini pi2-mini "false false true false" relay "the relay's protocol test"
+decide "more: a missing iPhone output is a job that runs" "$free" pi2-mini pi2-mini "true true true -" iphone "the iPhone job"
+decide "more: none of the four" "$free" pi2-mini pi2-mini "false false false false" - "is free, but the change needs none of the macOS jobs"
+decide "more: busy" "$busy" pi2-mini pi2-mini "true true true true" - "busy"
+decide "more: offline" "$offline" pi2-mini pi2-mini "true true true true" - "offline"
+decide "more: the answer marked" "$marked" pi2-mini pi2-mini "true true true true" iphone "is free"
+
+# ---- CI_MAC_RUNNER_MORE alone: only its two jobs may go, the App and Engine jobs never.
+decide "more alone: the iPhone job" "$free" '' pi2-mini "true true true true" iphone "the iPhone job"
+decide "more alone: the protocol test" "$free" '' pi2-mini "true true true false" relay "the relay's protocol test"
+decide "more alone: neither of its jobs" "$free" '' pi2-mini "true true false false" - "is free, but the change needs none of the iPhone job and the relay's protocol test"
+decide "more alone: busy" "$busy" '' pi2-mini "true true true true" - "busy"
+
+# ---- The two variables naming different runners: each job to its own, still one job of the run at most.
+decide "two runners: the free one's job" "$pair" pi2-mini other "true true true true" app "The runner pi2-mini is free" "the App job"
+decide "two runners: the free one's job, the other's first" "$pair" other pi2-mini "true true true true" iphone "The runner pi2-mini is free" "the iPhone job"
+decide "two runners: the free one's jobs not needed" "$pair" pi2-mini other "false false true true" - "The runner pi2-mini is free, but" "The runner other is busy"
+decide "two runners: neither carried" "$nolabel" pi2-mini-x pi2-mini-y "true true true true" - "label pi2-mini-x" "label pi2-mini-y"
+
+# ---- Not free, for every reason, and every one of them answers nothing.
+decide "busy" "$busy" pi2-mini '' "true true true true" - "busy"
+decide "offline" "$offline" pi2-mini '' "true true true true" - "offline"
+decide "no such label" "$nolabel" pi2-mini '' "true true true true" - "No runner carries the label"
+decide "two runners with the label" "$two" pi2-mini '' "true true true true" - "Two or more runners"
+decide "two runners with the label, more" "$two" pi2-mini pi2-mini "true true true true" - "Two or more runners"
 # The label is the runner's, not a part of it: pi2-mini-2 does not carry pi2-mini's label.
-ask "a label that is a prefix of a name" "$two" pi2-mini-3 true true - "No runner carries the label"
+decide "a label that is a prefix of a name" "$two" pi2-mini-3 '' "true true true true" - "No runner carries the label"
 # Anything but the documented fields is not free.
-ask "no status" '{"runners":[{"name":"pi2-mini","busy":false,"labels":[{"name":"pi2-mini"}]}]}' pi2-mini true true - "offline"
-ask "a busy that is not false" '{"runners":[{"name":"pi2-mini","status":"online","busy":"false","labels":[{"name":"pi2-mini"}]}]}' pi2-mini true true - "busy"
-ask "a label of another shape" '{"runners":[{"name":"pi2-mini","status":"online","busy":false,"labels":["pi2-mini"]}]}' pi2-mini true true - "No runner carries the label"
-ask "not JSON" 'this is not JSON' pi2-mini true true - "cannot be read"
-ask "an empty answer" '' pi2-mini true true - "cannot be read"
-ask "a JSON answer without runners" '{"total_count":0}' pi2-mini true true - "cannot be read"
-ask "runners that are not a list" '{"runners":{"name":"pi2-mini"}}' pi2-mini true true - "cannot be read"
-ask "no label at all" "$(one online false)" '' true true - "No runner label"
+decide "no status" '{"runners":[{"name":"pi2-mini","busy":false,"labels":[{"name":"pi2-mini"}]}]}' pi2-mini pi2-mini "true true true true" - "offline"
+decide "a busy that is not false" '{"runners":[{"name":"pi2-mini","status":"online","busy":"false","labels":[{"name":"pi2-mini"}]}]}' pi2-mini pi2-mini "true true true true" - "busy"
+decide "a label of another shape" '{"runners":[{"name":"pi2-mini","status":"online","busy":false,"labels":["pi2-mini"]}]}' pi2-mini pi2-mini "true true true true" - "No runner carries the label"
+decide "not JSON" 'this is not JSON' pi2-mini pi2-mini "true true true true" - "cannot be read"
+decide "an empty answer" '' pi2-mini pi2-mini "true true true true" - "cannot be read"
+decide "a JSON answer without runners" '{"total_count":0}' pi2-mini pi2-mini "true true true true" - "cannot be read"
+decide "runners that are not a list" '{"runners":{"name":"pi2-mini"}}' pi2-mini pi2-mini "true true true true" - "cannot be read"
+decide "no label at all" "$free" '' '' "true true true true" - "No runner label"
 
-# What it refuses: a call with the wrong number of arguments.
-"$script" pi2-mini true </dev/null >/dev/null 2>&1 && fail "two arguments: exited 0"
-"$script" pi2-mini true true extra </dev/null >/dev/null 2>&1 && fail "four arguments: exited 0"
+# What it refuses: a call with the wrong number of arguments, the three of before #1235 among them.
+"$script" pi2-mini true true </dev/null >/dev/null 2>&1 && fail "three arguments: exited 0"
+"$script" pi2-mini pi2-mini true true true </dev/null >/dev/null 2>&1 && fail "five arguments: exited 0"
+"$script" pi2-mini pi2-mini true true true true extra </dev/null >/dev/null 2>&1 && fail "seven arguments: exited 0"
 
 if ((failures)); then
 	echo "test-ci-runner-free: $failures failed" >&2
