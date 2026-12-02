@@ -130,7 +130,40 @@ enum ProjectActivities {
     /// come: the first soon after the start, a new one whenever iOS changes it. The app hands each to the relay with the
     /// activity's id (`relayID(of:)`), and tells the Mac which project that id follows (docs/iphone-app.md).
     static func pushTokens(of activity: Running) -> AsyncMapSequence<Activity<ProjectActivityAttributes>.PushTokenUpdates, String> {
-        activity.pushTokenUpdates.map { $0.map { String(format: "%02x", $0) }.joined() }
+        activity.pushTokenUpdates.map { hex($0) }
+    }
+
+    /// A push token as the relay takes it: lowercase hexadecimal.
+    nonisolated static func hex(_ token: Data) -> String {
+        token.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Follows an activity for the app (#1204): `token` with the push token it holds already, if any, then with each new
+    /// one iOS gives it (`pushTokens(of:)`); `ended` once, when it ends, whoever ended it: the person (dismissed from the
+    /// Lock Screen), the app, iOS (after eight hours), or the relay's end push. Nothing is said of it after that.
+    static func watch(_ activity: Running, token: @escaping @MainActor (String) -> Void, ended: @escaping @MainActor () -> Void) {
+        if !isOver(activity.activityState), let current = activity.pushToken { token(hex(current)) }
+        let tokens = Task {
+            for await next in pushTokens(of: activity) {
+                guard !Task.isCancelled else { return }
+                token(next)
+            }
+        }
+        Task {
+            if !isOver(activity.activityState) {
+                for await state in activity.activityStateUpdates where isOver(state) { break }
+            }
+            tokens.cancel()
+            ended()
+        }
+    }
+
+    /// Whether an activity in this state has ended: its token is good for nothing from then on.
+    nonisolated static func isOver(_ state: ActivityState) -> Bool {
+        switch state {
+        case .ended, .dismissed: true
+        default: false
+        }
     }
 
     /// The activity's id as the relay and the Mac know it: the 16 bytes of the UUID iOS gave it, in base64url without

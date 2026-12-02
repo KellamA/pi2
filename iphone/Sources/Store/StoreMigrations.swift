@@ -27,6 +27,8 @@ enum StoreMigrations {
     /// unsealed; a step that needs the sealed parts runs when the store is next opened with its key.
     static let steps: [Int: @Sendable (StoreFolder) throws -> Void] = [:]
 
+    /// The plan for the manifest found, nil when there is none it can read. A manifest that is there and cannot be read
+    /// while the phone is locked gets no plan at all: the store waits until it can read it (`PhoneStore`, #1240).
     static func plan(_ manifest: StoreManifest?, folder: StoreFolder) -> Plan {
         guard let manifest else {
             return folder.names().isEmpty ? .fresh : .discard("The store has no manifest it can read.")

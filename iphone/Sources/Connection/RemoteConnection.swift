@@ -30,6 +30,11 @@ import RemoteKit
 ///   every relay connection it holds (the session's, which may carry the leave, and one an earlier stop left open) is
 ///   told to give none, even at a `ready` to come; and never on the relay connection opened for a leave alone. A token
 ///   request already on the wire when that happens is not called back.
+/// - It hands the relay path the Live Activities' tokens the same way (#1204; docs/iphone.md 7): each running activity's
+///   token and each ended activity to drop, as `activityTokens` reads them, from the first `start` on and at each change;
+///   the relay path gives them at each `ready`, and says when the relay dropped one, which `activityTokens` then forgets.
+///   Under the same rules as the device token: none once the phone is unpaired or unpairing, nor on the leave's
+///   connection. At the end of a pairing nothing is dropped: the relay forgets the activities with the phone's slot.
 /// - It reads the phone's mailbox at the relay and puts the Outbox in the Mac's (#1207; docs/iphone.md 5.3, section 7
 ///   step 4), once `App/` has joined the store and the Outbox to it (`mailbox`): the session's relay path takes the
 ///   mailbox at each `ready` and on `mail`; and while the Mac is out of reach (the last attempt failed, and the relay
@@ -64,8 +69,13 @@ final class RemoteConnection {
     @ObservationIgnored private let pushTokens: PushTokenSource
     /// The push token as last read, which the session's relay path is handed; nil while there is none to give.
     @ObservationIgnored private var pushToken: RelayPushToken?
-    /// The token is followed (from the first `start`), until the phone is unpaired or unpairing.
+    /// The token is followed (from the first `start`), until the phone is unpaired or unpairing; the Live Activities'
+    /// tokens with it.
     @ObservationIgnored private var followsPushToken = false
+    /// Where the Live Activities' tokens are read from, for the relay (#1204).
+    @ObservationIgnored private let activityTokens: ActivityTokenSource
+    /// The Live Activities' tokens and ends as last read, which the session's relay path is handed; nil while none.
+    @ObservationIgnored private var relayActivities: RelayActivities?
     @ObservationIgnored private var relay: RelayPath?
     /// The phone's mailbox at the relay (#1207), which `App/` joins once the connection is made: the store and the
     /// Outbox it keeps into. Nil: nothing is taken from the mailbox or put in it.
@@ -134,12 +144,21 @@ final class RemoteConnection {
 
     /// A connection for the pairing kept in `store` with the keys kept in `keyStore`, or nil when none is paired (or
     /// what is kept does not read, which counts as none: nothing half kept is used).
-    static func paired(keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(), build: String = PhoneDescription.bundleBuild, now: @escaping @Sendable () -> Date = { Date() }, pushTokens: PushTokenSource = .registration) async -> RemoteConnection? {
+    static func paired(
+        keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(), build: String = PhoneDescription.bundleBuild,
+        now: @escaping @Sendable () -> Date = { Date() }, pushTokens: PushTokenSource = .registration, activityTokens: ActivityTokenSource = .shared
+    ) async -> RemoteConnection? {
         guard let record = try? store.load(), let keys = try? await keyStore.pairedKeys() else { return nil }
-        return try? RemoteConnection(record: record, keys: keys, keyStore: keyStore, store: store, routes: routes, build: build, now: now, pushTokens: pushTokens)
+        return try? RemoteConnection(
+            record: record, keys: keys, keyStore: keyStore, store: store, routes: routes, build: build, now: now, pushTokens: pushTokens,
+            activityTokens: activityTokens)
     }
 
-    init(record: PairingRecord, keys: PairedKeys, keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(), build: String = PhoneDescription.bundleBuild, now: @escaping @Sendable () -> Date = { Date() }, pushTokens: PushTokenSource = .registration) throws {
+    init(
+        record: PairingRecord, keys: PairedKeys, keyStore: any PairingKeySource, store: any PairingStore, routes: Routes = Routes(),
+        build: String = PhoneDescription.bundleBuild, now: @escaping @Sendable () -> Date = { Date() }, pushTokens: PushTokenSource = .registration,
+        activityTokens: ActivityTokenSource = .shared
+    ) throws {
         mac = try record.mac()
         macName = record.macName
         self.keys = keys
@@ -149,6 +168,7 @@ final class RemoteConnection {
         self.build = build
         self.now = now
         self.pushTokens = pushTokens
+        self.activityTokens = activityTokens
     }
 
     /// The engine's lines for the session being attached or kept: the same transport until the session is lost, then
@@ -178,9 +198,11 @@ final class RemoteConnection {
         relay?.read(with: mailboxReader())
         if followsPushToken {
             relay?.give(pushToken)
+            relay?.give(activities: relayActivities)
         } else {
             followsPushToken = true
             followPushToken()
+            followActivityTokens()
         }
         reachFailed = false
         connection = lastSeen.map { .outOfReach(lastSeen: $0) } ?? .connecting
@@ -281,9 +303,12 @@ final class RemoteConnection {
         guard !unpaired else { return true }
         unpairing = true
         // No relay connection of a pairing being ended hands the push token over again (#1203): neither the session's,
-        // which may carry the leave and come ready (again) while it waits, nor one an earlier stop left open.
+        // which may carry the leave and come ready (again) while it waits, nor one an earlier stop left open. Nor a Live
+        // Activity's token, given or dropped (#1204): the leave takes them all off the relay with the phone's slot.
         relay?.give(nil)
         lingering?.give(nil)
+        relay?.give(activities: nil)
+        lingering?.give(activities: nil)
         // Nor takes or acknowledges its mailbox, nor puts anything in the Mac's (#1207): a take under way keeps nothing.
         relay?.read(with: nil)
         lingering?.read(with: nil)
@@ -320,12 +345,30 @@ final class RemoteConnection {
         relay?.give(pushToken)
     }
 
-    /// The phone's own connection to the relay, as this device, not started, remembering the mailbox items taken on the
-    /// ones before.
+    /// Reads the Live Activities' tokens and ends and hands them to the session's relay path, then again at each change,
+    /// as `followPushToken` does the device token, and under the same rules (#1204).
+    private func followActivityTokens() {
+        relayActivities = withObservationTracking {
+            activityTokens.current()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followActivityTokens() }
+        }
+        relay?.give(activities: relayActivities)
+    }
+
+    /// The relay dropped an ended activity's token: it is forgotten, and not dropped again.
+    private func activityDropped(_ id: ItemID) {
+        activityTokens.dropped(id)
+    }
+
+    /// The phone's own connection to the relay, as this device, not started: given nothing until it is handed the tokens
+    /// (the leave's connection never is), telling this connection of each activity's token the relay dropped, and
+    /// remembering the mailbox items taken on the ones before (#1207).
     private func relayPath(changed: @escaping @Sendable (RelayPath.Status) -> Void) -> RelayPath? {
         try? RelayPath(
             mac: mac, keys: keys, build: RelayBuild(build) ?? RelayBuild("1")!, connector: routes.relayConnector, options: routes.relayOptions,
-            itemMemory: mailbox?.itemMemory ?? RelayItemMemory(), changed: changed)
+            itemMemory: mailbox?.itemMemory ?? RelayItemMemory(), changed: changed,
+            dropped: { [weak self] id in Task { @MainActor in self?.activityDropped(id) } })
     }
 
     // MARK: - The mailbox (#1207)
@@ -925,6 +968,8 @@ final class RemoteConnection {
         channel = nil
         relay?.give(nil)
         lingering?.give(nil)
+        relay?.give(activities: nil)
+        lingering?.give(activities: nil)
         relay?.read(with: nil)
         lingering?.read(with: nil)
         mailbox?.close()

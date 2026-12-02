@@ -26,9 +26,31 @@ struct StoreManifest: Codable, Equatable, Sendable {
         self.shownState = shownState
     }
 
+    /// What the folder holds in the manifest's place.
+    enum Found: Equatable, Sendable {
+        /// A manifest, of whatever version (`StoreMigrations` decides what it is to this build).
+        case manifest(StoreManifest)
+        /// No manifest file.
+        case none
+        /// A file that was read and is not a manifest: not a store this build reads.
+        case notAManifest
+        /// A file that is there and could not be read: while the phone is locked, or before its first unlock (#1240).
+        case cannotRead
+    }
+
+    static func find(_ folder: StoreFolder) -> Found {
+        switch folder.load(file) {
+        case .missing: return .none
+        case .unreadable: return .cannotRead
+        case .data(let data):
+            guard let manifest = try? decoder.decode(StoreManifest.self, from: data) else { return .notAManifest }
+            return .manifest(manifest)
+        }
+    }
+
+    /// The manifest, or nil when there is none it can read.
     static func read(_ folder: StoreFolder) -> StoreManifest? {
-        guard let data = folder.read(file) else { return nil }
-        return try? decoder.decode(StoreManifest.self, from: data)
+        if case .manifest(let manifest) = find(folder) { manifest } else { nil }
     }
 
     func write(_ folder: StoreFolder) throws {
