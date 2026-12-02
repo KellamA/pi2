@@ -154,8 +154,8 @@ struct WorkItemRow: View {
             }
         } else if item.holderAgentId != nil {
             WorkHolder(agent: holder, agentId: item.holderAgentId)
-        } else if let modelClass = item.modelClass {
-            Text("\(modelClass) model")
+        } else if item.tier != nil {
+            Text(item.tierLabel)
         } else {
             WorkAgo(date: item.updatedAt)
         }
@@ -165,7 +165,7 @@ struct WorkItemRow: View {
         var words = ["\(noun.capitalized) #\(item.id)", item.title, WorkState.name(item.state)]
         if let pending { words.append(pending) }
         else if let id = item.holderAgentId { words.append("\(holder?.name ?? id) has it") }
-        else if let modelClass = item.modelClass { words.append("needs a \(modelClass) model") }
+        else if item.tier != nil { words.append(item.tierLabel) }
         return words.joined(separator: ", ")
     }
 }

@@ -16,7 +16,7 @@ usage() {
 	cat <<'EOF'
 Usage: scripts/issue <command> [arguments]
 
-  start "Title" [-b body] [-l label]... [--model local|cloud]
+  start "Title" [-b body] [-l label]... [--tier <1-4>]
                                            Open an issue for work you are starting
   take N                                   Pick up an existing issue (or resume a paused one)
   note N "text"                            Add a progress note
@@ -24,14 +24,13 @@ Usage: scripts/issue <command> [arguments]
   block N "why"                            Mark it blocked (keeps it open)
   done N "summary"                         Close it as finished, with a summary
   drop N "why"                             Close it as not going ahead
-  idea "Title" [-b body] [-l label]... [--model local|cloud]
+  idea "Title" [-b body] [-l label]... [--tier <1-4>]
                                            File something for later in the backlog
-  classify N local|cloud                   Say which model the issue needs: put the label
-                                           "local model" or "cloud model" on it, and take the
-                                           other one off
+  classify N <1-4>                         Set the issue's difficulty tier, replacing
+                                           any other tier label
   skip "why"                               Go ahead without an issue (GitHub unreachable,
                                            or the person said not to track this)
-  list                                     Show open issues by status, with each one's class
+  list                                     Show open issues by status, with each one's tier
   audit [--since DATE]                     List what is wrong on the board; exits 1 if anything
                                            is (changes nothing). DATE limits the check for a
                                            missing Done summary to issues closed since then.
@@ -40,11 +39,10 @@ A text can be given as --body-file FILE instead, for a long one that should not
 pass through the shell: in place of -b for start and idea, and in place of the
 text for note, wait, block, done and drop. Give a text or a file, not both.
 
-A class says which kind of model an issue needs, "local model" or "cloud model"
-(see docs/issue-classes.md). Only the agent that hands out the work sets one,
-with classify or with --model on start and idea; both are refused in a linked git
-worktree, where an agent doing the work runs. audit reports an open issue with no
-class, and one with both.
+Difficulty tiers run from 1 (hardest) to 4 (easiest); see docs/issue-tiers.md.
+Only the agent that hands out the work sets them, with classify or --tier on
+start and idea. Both are refused in a linked git worktree. audit reports open
+issues with no tier label or more than one.
 EOF
 }
 
@@ -56,19 +54,27 @@ clean() { local s=${1-} t='~'; printf '%s' "${s//"$HOME"/$t}"; }
 branch() { git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown"; }
 
 STATUS_LABELS=("in progress" "waiting" "blocked" "backlog")
-CLASS_LABELS=("local model" "cloud model")
+TIER_LABELS=("tier 1" "tier 2" "tier 3" "tier 4")
 
 ensure_labels() {
 	local stamp
-	stamp="$(git rev-parse --git-common-dir)/pi2-issue-labels"
+	stamp="$(git rev-parse --git-common-dir)/pi2-issue-labels-tiers"
 	[[ -f $stamp ]] && return
-	gh label create "agent" --color 5319e7 --description "Opened by an agent session" --force >/dev/null
-	gh label create "in progress" --color fbca04 --description "Being worked on now" --force >/dev/null
-	gh label create "waiting" --color c5def5 --description "Waiting on a decision or review" --force >/dev/null
-	gh label create "blocked" --color b60205 --description "Cannot go on until something else changes" --force >/dev/null
-	gh label create "backlog" --color ededed --description "Not started; a candidate for later" --force >/dev/null
-	gh label create "local model" --color 0e8a16 --description "A model on this Mac can do it" --force >/dev/null
-	gh label create "cloud model" --color 1d76db --description "It needs a cloud model" --force >/dev/null
+	gh label create "agent" --color 5319e7 --description "Opened by an agent session" --force >/dev/null || return
+	gh label create "in progress" --color fbca04 --description "Being worked on now" --force >/dev/null || return
+	gh label create "waiting" --color c5def5 --description "Waiting on a decision or review" --force >/dev/null || return
+	gh label create "blocked" --color b60205 --description "Cannot go on until something else changes" --force >/dev/null || return
+	gh label create "backlog" --color ededed --description "Not started; a candidate for later" --force >/dev/null || return
+	# The project's existing tier descriptions can name its own criteria.
+	local existing label i
+	existing=$(gh label list --limit 1000 --json name -q '.[].name') || return
+	local colors=(b60205 d93f0b fbca04 0e8a16)
+	local descriptions=("Difficulty tier 1 (hardest)" "Difficulty tier 2" "Difficulty tier 3" "Difficulty tier 4 (easiest)")
+	for i in "${!TIER_LABELS[@]}"; do
+		label=${TIER_LABELS[i]}
+		grep -qxF "$label" <<<"$existing" ||
+			gh label create "$label" --color "${colors[i]}" --description "${descriptions[i]}" >/dev/null || return
+	done
 	touch "$stamp"
 }
 
@@ -89,24 +95,20 @@ AUDIT_SINCE=2026-11-17T04:00:00Z
 
 need_number() { [[ ${1-} =~ ^[0-9]+$ ]] || die "expected an issue number, got '${1-}'"; }
 
-# The label for a class, in $class: local or cloud. Anything else is an error.
-# What the two classes mean is in docs/issue-classes.md.
-class_label() {
-	case ${1-} in
-		local) class="local model" ;;
-		cloud) class="cloud model" ;;
-		*) die "expected a class, local or cloud, got '${1-}'" ;;
-	esac
+# Set $tier_label after checking the given number.
+read_tier() {
+	[[ ${1-} =~ ^[1-4]$ ]] || die "expected a tier from 1 to 4, got '${1-}'"
+	tier_label="tier $1"
 }
 
-# Replace whichever class label the issue has with the given one.
-set_class() {
-	local n=$1 class=$2 args=() l
+# Replace any other tier label; legacy class labels are left alone.
+set_tier() {
+	local n=$1 tier_label=$2 args=() l
 	ensure_labels
-	for l in "${CLASS_LABELS[@]}"; do
-		[[ $l == "$class" ]] || args+=(--remove-label "$l")
+	for l in "${TIER_LABELS[@]}"; do
+		[[ $l == "$tier_label" ]] || args+=(--remove-label "$l")
 	done
-	args+=(--add-label "$class")
+	args+=(--add-label "$tier_label")
 	gh issue edit "$n" "${args[@]}" >/dev/null
 }
 
@@ -130,25 +132,8 @@ linked_worktree() {
 # refused there, before anything is asked of GitHub.
 only_orchestrator() {
 	if linked_worktree; then
-		die "Only the agent that hands out the work classifies issues. Say in your report which class you think it needs."
+		die "Only the agent that hands out the work classifies issues. Say in your report which tier you think it needs."
 	fi
-}
-
-# --model on start and idea, looked for before anything is asked of GitHub, so a
-# linked worktree is refused with nothing sent. create turns it into a label.
-check_model() {
-	while (($#)); do
-		case $1 in
-			--model)
-				[[ $# -ge 2 ]] || die "--model needs a class, local or cloud"
-				only_orchestrator
-				class_label "$2"
-				shift 2
-				;;
-			-b|--body|--body-file|-l|--label) shift 2 || break ;;
-			*) shift ;;
-		esac
-	done
 }
 
 # A long text goes in a file given with --body-file rather than in the command,
@@ -184,13 +169,23 @@ create() {
 	local status=$1; shift
 	local title=${1-}; shift || true
 	[[ -n $title ]] || die "a title is required"
-	local body="" body_file="" labels=(agent "$status")
+	local body="" body_file="" tier_label="" labels=(agent "$status")
 	while (($#)); do
 		case $1 in
 			-b|--body) body=$2; shift 2 ;;
 			--body-file) body_file=${2-}; shift 2 || die "--body-file needs a file name" ;;
-			-l|--label) labels+=("$2"); shift 2 ;;
-			--model) class_label "${2-}"; labels+=("$class"); shift 2 ;;
+			-l|--label)
+				[[ $# -ge 2 ]] || die "$1 needs a label"
+				if [[ $2 =~ (^|,)[[:space:]]*[Tt][Ii][Ee][Rr]\ [1-4][[:space:]]*(,|$) ]]; then
+					die "set the difficulty with --tier, not --label"
+				fi
+				labels+=("$2"); shift 2
+				;;
+			--tier)
+				only_orchestrator
+				[[ -z $tier_label ]] || die "one --tier at most"
+				read_tier "${2-}"; labels+=("$tier_label"); shift 2
+				;;
 			*) die "unknown option $1" ;;
 		esac
 	done
@@ -212,20 +207,17 @@ create() {
 	local l
 	for l in "${labels[@]}"; do args+=(--label "$l"); done
 	[[ $status == "in progress" ]] && args+=(--assignee @me)
+	ensure_labels || return
 	gh issue create "${args[@]}"
 }
 
 cmd=${1-}; shift || true
 case $cmd in
 	start)
-		check_model "$@"
-		ensure_labels
 		url=$(create "in progress" "$@")
 		echo "[pi2-issue] opened #${url##*/} $url"
 		;;
 	idea)
-		check_model "$@"
-		ensure_labels
 		url=$(create "backlog" "$@")
 		echo "[pi2-issue] filed #${url##*/} $url"
 		;;
@@ -286,25 +278,25 @@ case $cmd in
 		;;
 	classify)
 		need_number "${1-}"
-		class_label "${2-}"
+		read_tier "${2-}"
 		only_orchestrator
-		set_class "$1" "$class"
-		echo "[pi2-issue] classified #$1 ($class)"
+		set_tier "$1" "$tier_label"
+		echo "[pi2-issue] classified #$1 ($tier_label)"
 		;;
 	list)
 		for status in "in progress" "waiting" "blocked" "backlog"; do
 			echo "== $status"
 			gh issue list --label "$status" --state open --limit 50 --json number,title,labels -q '
-				def klass: [.labels[].name | select(. == "local model" or . == "cloud model")]
-					| if length == 0 then "(no class)" else map("(" + . + ")") | join(" ") end;
-				.[] | "  #\(.number)  \(.title)  \(klass)"'
+				def tiers: [.labels[].name | select(test("^tier [1-4]$"))]
+					| if length == 0 then "(no tier)" else map("(" + . + ")") | join(" ") end;
+				.[] | "  #\(.number)  \(.title)  \(tiers)"'
 		done
 		echo "== other open"
 		gh issue list --state open --limit 50 --json number,title,labels -q '
-			def klass: [.labels[].name | select(. == "local model" or . == "cloud model")]
-				| if length == 0 then "(no class)" else map("(" + . + ")") | join(" ") end;
+			def tiers: [.labels[].name | select(test("^tier [1-4]$"))]
+				| if length == 0 then "(no tier)" else map("(" + . + ")") | join(" ") end;
 			.[] | select([.labels[].name] | any(. == "in progress" or . == "waiting" or . == "blocked" or . == "backlog") | not) |
-				"  #\(.number)  \(.title)  \(klass)"'
+				"  #\(.number)  \(.title)  \(tiers)"'
 		;;
 	audit)
 		since=$AUDIT_SINCE
@@ -322,10 +314,10 @@ case $cmd in
 		# One line per problem, "<number>\t<what is wrong>", in order of number.
 		problems=$(jq -r '
 			def status: [.labels[].name | select(. == "in progress" or . == "waiting" or . == "blocked" or . == "backlog")];
-			def klass: [.labels[].name | select(. == "local model" or . == "cloud model")];
+			def tiers: [.labels[].name | select(test("^tier [1-4]$"))];
 			sort_by(.number)[] |
 			(status) as $s |
-			(klass) as $k |
+			(tiers) as $t |
 			if .state == "CLOSED" then
 				if ($s | length) > 0 then "\(.number)\tclosed, but still labelled \($s | map("\"\(.)\"") | join(" and "))" else empty end
 			else
@@ -334,8 +326,8 @@ case $cmd in
 				elif $s[0] == "in progress" and (.updatedAt | fromdateiso8601) < (now - 86400) then
 					"\(.number)\tin progress, but nothing has happened on it since \(.updatedAt)"
 				else empty end ),
-				( if ($k | length) == 0 then "\(.number)\topen with no class label"
-				elif ($k | length) > 1 then "\(.number)\topen with \($k | length) class labels: \($k | join(", "))"
+				( if ($t | length) == 0 then "\(.number)\topen with no tier label"
+				elif ($t | length) > 1 then "\(.number)\topen with \($t | length) tier labels: \($t | join(", "))"
 				else empty end )
 			end' <<<"$issues")
 		# Closed as completed by agent work since $since: it should carry the

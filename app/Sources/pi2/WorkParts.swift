@@ -70,7 +70,7 @@ struct WorkFacts: View {
     }
 }
 
-/// Where it is, who holds it, where it is worked on, and what class of model it needs, on one line: the state is said
+/// Where it is, who holds it, where it is worked on, and its difficulty tier, on one line: the state is said
 /// here too, since a waiting or blocked piece has a holder who is not working on it. A change on its way shows here at
 /// once (`pending`), before the engine answers. In a narrow board the line says less rather than cut off what it says.
 struct WorkStatusLine: View {
@@ -111,11 +111,7 @@ struct WorkStatusLine: View {
                 Text(full ? "Nobody has it" : "Nobody").foregroundStyle(Theme.tx3)
             }
             Text("·").foregroundStyle(Theme.tx3)
-            switch piece.modelClass {
-            case "local": Text(full ? "needs a local model" : "local model").foregroundStyle(Theme.tx3)
-            case "cloud": Text(full ? "needs a cloud model" : "cloud model").foregroundStyle(Theme.tx3)
-            default: Text("not classified").foregroundStyle(Theme.tx3)
-            }
+            Text(piece.tierLabel).foregroundStyle(Theme.tx3)
             if full {
                 Text("·").foregroundStyle(Theme.tx3)
                 WorkAgo(date: piece.updatedAt).foregroundStyle(Theme.tx3)
@@ -189,16 +185,17 @@ struct WorkActions: View {
                     .help("Carry on with this \(noun): it goes back to in progress")
             }
             Menu {
-                Button("Local model") { act("classify", ["class": "local"]) }
-                Button("Cloud model") { act("classify", ["class": "cloud"]) }
-                Button("Not classified") { act("classify", ["class": NSNull()]) }
+                ForEach(1...4, id: \.self) { tier in
+                    Button("Tier \(tier)") { act("classify", ["tier": tier]) }
+                }
+                Button("No tier") { act("classify", ["tier": NSNull()]) }
             } label: {
                 Text("Classify")
             }
             .menuStyle(.button)
             .controlSize(.small)
             .fixedSize()
-            .help("Say what class of model this \(noun) needs")
+            .help("Set the difficulty tier for this \(noun) needs")
             .accessibilityLabel("Classify \(noun) #\(piece.id)")
             // Closing work is the final action, so it sits apart from the ones taken while the work carries on.
             Spacer(minLength: 8)

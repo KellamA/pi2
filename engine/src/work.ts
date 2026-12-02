@@ -23,12 +23,15 @@ import { branchSlug, removeWorktree, repoOf, subChatBranch, subChatFolder, workt
 
 export type WorkState = "open" | "in_progress" | "waiting" | "blocked" | "done" | "dropped";
 export type WorkAction = "file" | "take" | "assign" | "release" | "wait" | "block" | "resume" | "finish" | "close" | "reopen" | "note" | "edit" | "classify";
+export const WORK_TIERS = [1, 2, 3, 4] as const;
+export type WorkTier = (typeof WORK_TIERS)[number];
+export const isWorkTier = (value: unknown): value is WorkTier => WORK_TIERS.some((tier) => tier === value);
 export type WorkItem = {
 	id: number;
 	title: string;
 	text: string;
 	state: WorkState;
-	class: "local" | "cloud" | null;
+	tier: WorkTier | null;
 	takenBy: { agentId: string; conversationId: number } | null;
 	notes: { at: number; by: Who; text: string }[];
 	result: string | null;
@@ -167,6 +170,11 @@ const table: Record<WorkAction, Row> = {
 
 const pullActions: string[] = ["pull_request", "update_pull_request", "review", "merge", "send_back"] satisfies PullAction[];
 const retained = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+
+// A list saved by an older pi² has `class` instead of `tier`. Neither model class implies a tier.
+function readItem({ class: _oldClass, ...item }: WorkItem & { class?: unknown }): WorkItem {
+	return isWorkTier(item.tier) ? item : { ...item, tier: null };
+}
 const conversationId = (id: number): ConversationId => id as unknown as ConversationId;
 const numberId = (id: unknown): number => {
 	if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw new Error("id must be a work item's positive whole number");
@@ -335,11 +343,11 @@ export function workTransition(before: WorkItem | null, id: number, action: Work
 	const row = table[action];
 	const text = stringOf(args, "text");
 	const item: WorkItem = before === null
-		? { id, title: workTitle(stringOf(args, "title")), text: workText(text) ?? "", state: "open", class: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: at, updatedAt: at, closedAt: null }
-		: retained(before);
-	if (action === "classify" || (action === "file" && args.class !== undefined)) {
-		if (args.class !== null && args.class !== "local" && args.class !== "cloud") throw new Error("class must be local, cloud, or null");
-		item.class = args.class;
+		? { id, title: workTitle(stringOf(args, "title")), text: workText(text) ?? "", state: "open", tier: null, takenBy: null, notes: [], result: null, filedBy: by, createdAt: at, updatedAt: at, closedAt: null }
+		: readItem(retained(before));
+	if (action === "classify" || (action === "file" && args.tier !== undefined)) {
+		if (args.tier !== null && !isWorkTier(args.tier)) throw new Error("tier must be 1, 2, 3, 4, or null");
+		item.tier = args.tier;
 	}
 	if (row.to === "as") {
 		if (args.as !== "done" && args.as !== "dropped") throw new Error("as must be done or dropped");
@@ -398,10 +406,9 @@ const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const holderWords = (item: WorkItem, name: (id: string) => string) =>
 	item.takenBy === null ? "nobody" : `${name(item.takenBy.agentId)}, sub-chat ${item.takenBy.conversationId}`;
 
-/** One line for a piece of work: its number, state, class, who has it and in which sub-chat, when it last changed, and its title. */
+/** One line for a piece of work: its number, state, tier, who has it and in which sub-chat, when it last changed, and its title. */
 function itemLine(item: WorkItem, name: (id: string) => string): string {
-	const modelClass = item.class === null ? "not classified" : `${item.class} model`;
-	return `#${item.id} ${STATE_WORDS[item.state]} · ${modelClass} · ${holderWords(item, name)} · changed ${when(item.updatedAt)} · ${oneLine(item.title)}`;
+	return `#${item.id} ${STATE_WORDS[item.state]} · ${tierWords(item)} · ${holderWords(item, name)} · changed ${when(item.updatedAt)} · ${oneLine(item.title)}`;
 }
 
 /** One line for a pull request: its number, state and draft, its checks and its review, each in a word, and its title. */
@@ -517,7 +524,7 @@ function showAnswer(item: WorkItem, name: (id: string) => string): string {
 	return lines.join("\n");
 }
 
-const classWords = (item: WorkItem) => (item.class === null ? "not classified" : `${item.class} model`);
+const tierWords = (item: WorkItem) => isWorkTier(item.tier) ? `tier ${item.tier}` : "no tier";
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -535,7 +542,7 @@ export function actedAnswer(action: Exclude<WorkAction, "assign">, item: WorkIte
 	const noted = typeof given === "string" && given.trim() !== "";
 	switch (action) {
 		case "file":
-			return [`Filed ${named}, ${classWords(item)}.`, ...(item.url === undefined ? [] : [`Its page: ${item.url}`])].join("\n");
+			return [`Filed ${named}, ${tierWords(item)}.`, ...(item.url === undefined ? [] : [`Its page: ${item.url}`])].join("\n");
 		case "take":
 			return `Took ${named}: ${standing}.`;
 		case "release":
@@ -558,7 +565,7 @@ export function actedAnswer(action: Exclude<WorkAction, "assign">, item: WorkIte
 			return parts.length === 0 ? `Nothing to edit in ${named}: give a title or a text.` : `Edited ${named}: its ${parts.join(" and ")}.`;
 		}
 		case "classify":
-			return `Classified ${named}: ${classWords(item)}.`;
+			return `Classified ${named}: ${tierWords(item)}.`;
 	}
 }
 
@@ -607,18 +614,18 @@ function backendFor(engine: Engine, project: Project, writing: Write = {}): Work
 function localWorkBackend(engine: Engine, { call, launch, confirmedSwitch }: Write): WorkBackend {
 	const stored = async () => (await engine.harness().snapshot(Work, engine.context()))?.projects ?? {};
 	return {
-		list: async (project, { states }) => Object.values((await stored())[project.id]?.items ?? {}).filter((item) => states === undefined || states.includes(item.state)),
+		list: async (project, { states }) => Object.values((await stored())[project.id]?.items ?? {}).map(readItem).filter((item) => states === undefined || states.includes(item.state)),
 		show: async (project, id) => {
 			const item = (await stored())[project.id]?.items[String(id)];
 			if (item === undefined) throw unknownItem(id);
-			return item;
+			return readItem(item);
 		},
 		apply: async (project, action, id, by, args) => {
 			const commit = async (tx: Tx) => {
 				const receipt = call === undefined ? undefined : await tx.doc(WorkCall, call.api.taskId);
 				if (receipt?.call === call?.api.callId && receipt !== undefined) {
 					if (receipt.refused !== undefined) return { refused: receipt.refused };
-					if (receipt.item !== null) return retained(receipt.item);
+					if (receipt.item !== null) return readItem(retained(receipt.item));
 				}
 				const { project: current, agents } = await checkWriterIn(tx, project.id, by, action, confirmedSwitch, false);
 				const doc = await tx.doc(Work);
@@ -723,7 +730,7 @@ export const work: Feature = (host, engine) => {
 	let current: WorkDoc = { projects: {} };
 	let last = "";
 	let reads = 0;
-	const event = () => ({ event: "work", projects: Object.fromEntries(Object.entries(current.projects).map(([id, list]) => [id, Object.values(list.items)])) });
+	const event = () => ({ event: "work", projects: Object.fromEntries(Object.entries(current.projects).map(([id, list]) => [id, Object.values(list.items).map(readItem)])) });
 	const reload = async () => {
 		const seq = ++reads;
 		const stored = await engine.harness().snapshot(Work, engine.context());
@@ -979,7 +986,7 @@ export const work: Feature = (host, engine) => {
 			title: opt(str({ description: "Work title for file or edit; sub-chat title for assign; pull request title for pull_request, or a new one for update_pull_request" })),
 			states: opt(arr(str(), { description: "States to list; defaults to open, in_progress, waiting and blocked. On GitHub, open also lists the open pull requests, and merged and closed list those pull requests, newest first, 30 at a time" })),
 			cursor: opt(str({ description: "list: where the merged and closed pull requests go on, from the previous list's answer; keep its states" })),
-			class: opt(str({ description: "local or cloud, for file or classify" })),
+			tier: opt(int({ description: "Difficulty tier (1 hardest to 4 easiest), for file or classify by the orchestrator" })),
 			agent: opt(str({ description: "Project agent to assign the work to" })),
 			task: opt(str({ description: "What to tell the assigned agent beyond the work's own text" })),
 			as: opt(str({ description: "done or dropped, for close" })),
@@ -999,7 +1006,7 @@ export const work: Feature = (host, engine) => {
 				const meta = host.meta(api.conversationId);
 				const project = inProject(number);
 				const agentId = runsAs(meta, engine.agents());
-				const classGiven = args.class !== undefined;
+				const tierGiven = args.tier !== undefined;
 				const receipt = await api.snapshot(WorkCall, api.taskId, context);
 				if (receipt?.call === api.callId && receipt.refused !== undefined) throw new Error(receipt.refused);
 				if (receipt?.call === api.callId && receipt.text !== undefined) return { output: toolText(receipt.text), ...(receipt.change === undefined ? {} : { details: { change: receipt.change } }) };
@@ -1025,9 +1032,9 @@ export const work: Feature = (host, engine) => {
 					}
 					if (action === "show") return { output: toolText(showAnswer(await backendFor(engine, project).show(project, numberId(id)), names)) };
 					const by: Who = { kind: "agent", agentId, conversationId: number };
-					// Only the orchestrator classifies (docs/issue-classes.md): another agent's item is filed unclassed (#604).
-					if (action === "file" && args.class !== undefined && !orchestrates(project, by)) delete args.class;
-					if (args.class !== undefined && args.class !== "local" && args.class !== "cloud") throw new Error("class must be local or cloud");
+					// Only the orchestrator sets a tier (docs/issue-tiers.md): a worker files without one (#604).
+					if (action === "file" && args.tier !== undefined && !orchestrates(project, by)) delete args.tier;
+					if (args.tier !== undefined && !isWorkTier(args.tier)) throw new Error("tier must be 1, 2, 3, or 4");
 					// An assigned sub-chat that takes its own work is told it is its already, with no error (#604).
 					if (action === "take") {
 						const now = await backendFor(engine, project).show(project, numberId(id));
@@ -1041,8 +1048,8 @@ export const work: Feature = (host, engine) => {
 				const recorded: { change?: number } = change === undefined ? {} : { change };
 				if (action !== "assign") {
 					const by: Who = { kind: "agent", agentId: agentId ?? "", conversationId: number };
-					const unclassed = action === "file" && classGiven && project !== undefined && agentId !== undefined && !orchestrates(project, by);
-					const said = unclassed ? "\nFiled without a class: only the orchestrator classifies work, and it will." : "";
+					const withoutTier = action === "file" && tierGiven && project !== undefined && agentId !== undefined && !orchestrates(project, by);
+					const said = withoutTier ? "\nFiled without a tier: only the orchestrator sets tiers." : "";
 					const answer = actedAnswer(actionOf(action) as Exclude<WorkAction, "assign">, item, by, args, (id) => host.agent(id)?.name ?? id);
 					return { output: toolText(`${answer}${said}`), details: { id: item.id, state: item.state, ...recorded } };
 				}
@@ -1090,16 +1097,16 @@ export const work: Feature = (host, engine) => {
 				const items = await backendFor(engine, project).list(project, { states: filtered(params.states) });
 				return { items, readAt: project.repository === null || github === undefined ? null : github.readAt(project) };
 			},
-			"work.create": async ({ projectId: id, title, text, class: modelClass }) => {
-				const item = await mutate(getProject(projectId(id), true), whoPerson, "file", null, { title, text, class: modelClass });
+			"work.create": async ({ projectId: id, title, text, tier }) => {
+				const item = await mutate(getProject(projectId(id), true), whoPerson, "file", null, { title, text, tier });
 				return { id: item.id };
 			},
-			"work.act": async ({ projectId: project, id, action: given, text, title, class: modelClass, agentId, task, as, confirmLimit, worktree, from }) => {
+			"work.act": async ({ projectId: project, id, action: given, text, title, tier, agentId, task, as, confirmLimit, worktree, from }) => {
 				const action = actionOf(given);
 				if (action === "file") throw new Error("Use work.create to file work.");
 				let note: string | undefined;
 				// No `worktree` from the app's Give to: the same default an agent's `assign` gets (#596).
-				const item = await mutate(getProject(projectId(project), true), whoPerson, action, numberId(id), { text, title, class: modelClass, agentId, task, as, confirmLimit, ...(worktree === undefined ? {} : { worktree }), ...(from === undefined ? {} : { from }) }, undefined, (value) => { note = value; });
+				const item = await mutate(getProject(projectId(project), true), whoPerson, action, numberId(id), { text, title, tier, agentId, task, as, confirmLimit, ...(worktree === undefined ? {} : { worktree }), ...(from === undefined ? {} : { from }) }, undefined, (value) => { note = value; });
 				if (action !== "assign") return { item };
 				await followAssignment(item);
 				return { item, conversation: item.takenBy!.conversationId, ...(note === undefined ? {} : { note }) };
