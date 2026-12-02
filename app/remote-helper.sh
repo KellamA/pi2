@@ -61,6 +61,27 @@ expand_entitlements() {
   plutil -lint -s "$out"
 }
 
+# A folder of the script's own (mktemp -d: mode 700), WORK, for sign with an identity and for entitlements, removed
+# however the script ends, by a signal too; the trap keeps the exit status. zsh runs no EXIT trap when a signal ends it,
+# so each of HUP, INT and TERM ends it by exit instead (end_on_signals), with the status the signal would have given,
+# and the EXIT trap then runs (#1148). zsh runs such a trap only once the command in the foreground has finished: a
+# signal during a codesign ends the script once that codesign is done, signed or not, still with that status.
+#
+# While mktemp makes the folder, a signal is only noted (note_signals): zsh would otherwise end at once, inside the
+# command substitution, before WORK names the folder mktemp made, and leave it behind (#1168). end_on_signals then ends
+# the script with it. A SIGKILL, which nothing can catch, still leaves the folder, as does a signal that ends mktemp
+# itself between making it and naming it.
+WORK=
+CAUGHT=
+trap '[[ -z $WORK ]] || rm -rf -- "$WORK"' EXIT
+note_signals() {
+  trap 'CAUGHT=129' HUP; trap 'CAUGHT=130' INT; trap 'CAUGHT=143' TERM
+}
+end_on_signals() {
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  [[ -z $CAUGHT ]] || exit $CAUGHT
+}
+
 [[ $# -ge 2 ]] || usage
 MODE=$1
 APP=$2
@@ -108,12 +129,9 @@ PLIST
     command -v node >/dev/null || refuse "node is needed to check pi² Remote's provisioning profile (remote-helper-signing.mts)"
     [[ "$(node -p process.version)" =~ '^v([0-9]+)\.' ]] && (( match[1] >= NODE_LEAST )) \
       || refuse "pi² Remote's provisioning profile is checked with Node $NODE_LEAST or later, and the node on PATH is older"
-    # A folder of the script's own (mktemp -d: mode 700), removed however it ends; the trap keeps the exit status. zsh
-    # runs no EXIT trap when a signal ends it, so each of these ends it by exit instead, with the status the signal would
-    # have given, and the EXIT trap then runs (#1148).
+    note_signals
     WORK="$(mktemp -d)"
-    trap 'rm -rf "$WORK"' EXIT
-    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    end_on_signals
     # The profile is read once, into that folder: the copy is what is checked and what is embedded, so that the file
     # given cannot change between the two (#1134).
     cp "$PROFILE" "$WORK/profile"
@@ -151,9 +169,9 @@ PLIST
     ;;
   entitlements)
     [[ $# -eq 2 ]] || usage
+    note_signals
     WORK="$(mktemp -d)"
-    trap 'rm -rf "$WORK"' EXIT
-    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    end_on_signals
     expand_entitlements "$2" "$WORK/remote.entitlements"
     cat "$WORK/remote.entitlements"
     ;;
