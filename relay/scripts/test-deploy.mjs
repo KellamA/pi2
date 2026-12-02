@@ -3,7 +3,7 @@
 // builds both deployments as dry runs, and checks each refusal: a configuration that turns something on, a binding
 // or a build step the relay does not have, a secret among the variables, production in neither of its two shapes (on
 // workers.dev, as committed, or on one custom domain) or a mixture of them, a workers.dev address in the top level,
-// production taking App Attest's development environment or other categories, source maps uploaded, an `unsafe` block
+// production taking App Attest's development environment, other categories or another app's bundle id, source maps uploaded, an `unsafe` block
 // of `false` or `null` values, a deploy with no token. That a `.env` file planted in relay/ is not read by Wrangler (it
 // could send the token elsewhere). And what a real deploy shows of Wrangler's output (deploy-output.mjs), on Wrangler's
 // own lines and through deploy.mjs with a stand-in Wrangler: the version, its errors, its status, never the account's
@@ -155,6 +155,15 @@ const domain = '{ "pattern": "relay.example.com", "custom_domain": true }';
 /** Production moved to a domain, as docs/relay.md's pull request for one does: a route, and workers.dev off. */
 const withDomain = production('"workers_dev": true,', `"workers_dev": false,\n\t\t\t"routes": [${domain}],`);
 
+test("the bundle id deploy.mjs holds production to is pi² for iPhone's, the app target's in its Xcode project (#1140)", () => {
+	const script = readFileSync(join(relay, "scripts/deploy.mjs"), "utf8");
+	const held = /const PRODUCTION_ATTEST = \{ APP_ATTEST_BUNDLE_ID: "([^"]+)"/.exec(script)?.[1];
+	assert.equal(held, "dev.pi2.ios");
+	// The app target's two configurations, Debug and Release, and no other target has it: each extension's is longer.
+	const project = readFileSync(join(relay, "../iphone/pi2.xcodeproj/project.pbxproj"), "utf8");
+	assert.equal(project.split(`PRODUCT_BUNDLE_IDENTIFIER = ${held};`).length - 1, 2);
+});
+
 test("production on one custom domain, with workers.dev off, builds as a dry run and says so", () => {
 	const run = deploy(["production", "--dry-run"], withDomain);
 	assert.equal(run.status, 0, run.output);
@@ -179,6 +188,9 @@ const productionRefusals = [
 	["App Attest's development environment as well", production('"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development,production",'), /APP_ATTEST_ENVIRONMENTS is not "production"/],
 	["App Attest's development environment alone", production('"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development",'), /APP_ATTEST_ENVIRONMENTS is not "production"/],
 	["every App Attest category", production('"APP_ATTEST_CATEGORIES": "2,4,none",', '"APP_ATTEST_CATEGORIES": "1,2,3,4,5,6,10,none",'), /APP_ATTEST_CATEGORIES is not "2,4,none"/],
+	// #1140: another app of the team, which the relay would then take for pi² for iPhone.
+	["another app's bundle id", production('"APP_ATTEST_BUNDLE_ID": "dev.pi2.ios",', '"APP_ATTEST_BUNDLE_ID": "dev.pi2.ios.widgets",'), /APP_ATTEST_BUNDLE_ID is not "dev\.pi2\.ios"/],
+	["another app's bundle id, on a domain", (text) => withDomain(production('"APP_ATTEST_BUNDLE_ID": "dev.pi2.ios",', '"APP_ATTEST_BUNDLE_ID": "dev.example.other",')(text)), /APP_ATTEST_BUNDLE_ID is not "dev\.pi2\.ios"/],
 	["source maps uploaded", (text) => withDomain(replace(text, '"upload_source_maps": false,', '"upload_source_maps": true,')), /source maps would be uploaded/],
 	["source maps uploaded, on workers.dev", (text) => replace(text, '"upload_source_maps": false,', '"upload_source_maps": true,'), /source maps would be uploaded/],
 	["App Attest's development environment, on a domain", (text) => withDomain(replace(text, '"APP_ATTEST_ENVIRONMENTS": "production",', '"APP_ATTEST_ENVIRONMENTS": "development,production",')), /APP_ATTEST_ENVIRONMENTS is not "production"/],

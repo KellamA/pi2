@@ -14,6 +14,12 @@ import { MAILBOX } from "./mailbox.ts";
 /** The headers the Worker gives a pairing's object, made afresh: the object sees nothing else of the client's request. */
 export const ROUTE_HEADER = "Pi2-Route";
 export const PAIRING_HEADER = "Pi2-Pairing";
+/**
+ * The name of the connection's address as the Worker counted it today (addresses.ts, `addressNames`): an IPv6 address's
+ * block's, else its group's. A keyed hash, never the address; set by the Worker alone, for the waiting sockets' cap for
+ * each address (pairing.ts, `MAX_WAITING_FROM_ONE`).
+ */
+export const ADDRESS_HEADER = "Pi2-Address";
 
 /**
  * What an end signs to prove itself (`proof`) or to leave (`leave`): the UTF-8 bytes of `pi2-relay-v1`, then, each after
@@ -120,7 +126,10 @@ export type Token = { type: "token"; apns: string; environment: "development" | 
  * notice"), which names the Mac's identity key, so the relay cannot check it and passes it on in `left` as it came.
  */
 export type Leave = { type: "leave"; signature: string; at: number; notice: string };
-/** A device that left, as the Mac is told it, now or at its next `ready`: what the phone gave for the Mac to check. */
+/**
+ * A device that left, as the Mac is told it, now and in each `ready` until it removes the device (#1085): what the phone
+ * gave for the Mac to check.
+ */
 export type Left = { device: string; at: number; notice: string };
 /** The Mac's request for a push to one of its devices (apns.ts): `sealed` is the sealed bytes' base64url, as sent. */
 export type Push = { type: "push"; device: string; kind: PushKind; sealed: string; collapse: string | null };

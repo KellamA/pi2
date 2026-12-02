@@ -116,6 +116,9 @@ enum Owed {
 		let (kit, lee) = (DeviceID.random(), DeviceID.random())
 		relay.fillsList = false
 		relay.alsoListed = [kit, robinID]
+		// Both left too, the relay says, keeping each notice until the Mac removes the device (#1085): owed and listed as
+		// left, each is asked once, as what is owed, never again as a leave (#1098's read).
+		relay.leftInReady = [kit, lee]
 		let kitTries = Locked(0)
 		relay.answersRemove = { device in
 			// Kit's first removal is refused, as a relay that is busy refuses: it stays owed.
@@ -138,7 +141,7 @@ enum Owed {
 		Check.expect(first == [lee.text], "Lee's removal, which the relay answered, is told to the engine: remote.relayRemoved { device }", first.joined(separator: ", "))
 		Check.expect(engine.relayRemovals(from: 0, count: 2, within: 2) == [lee.text] && engine.quiet(for: 0.1), "Kit's, which the relay refused, is not, and nothing else is sent")
 		let asked = relay.removesAsked
-		Check.expect(asked.map(\.device) == [kit.text, lee.text] && asked.map(\.ok) == [false, true], "at the relay's ready: removeDevice for Kit (refused) and Lee (removed), each once", asked.map { "\($0.device) \($0.ok)" }.joined(separator: ", "))
+		Check.expect(asked.map(\.device) == [kit.text, lee.text] && asked.map(\.ok) == [false, true], "at the relay's ready: removeDevice for Kit (refused) and Lee (removed), each once, though its ready also says both left", asked.map { "\($0.device) \($0.ok)" }.joined(separator: ", "))
 		Check.expect(!asked.contains { $0.device == robinID.text }, "and never for Robin, on pi² Remote's own list, whatever start named")
 
 		// The relay goes away and comes back: what it refused is asked again at its next ready.

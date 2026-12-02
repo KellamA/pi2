@@ -108,7 +108,15 @@ enum Pushes {
 		let folder = home.appendingPathComponent("pushes", isDirectory: true)
 		try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 		Log.shared.open(folder: folder)
+		// KeyFiles is compiled into pi² Remote only with PI2_DEVELOPMENT, which it has in a debug build or from build.sh's
+		// `-Xswiftc -DPI2_DEVELOPMENT`: the same condition here, so that the whole package builds with `-c release` too
+		// (#1170). main.swift stops a check built without it before any of this runs.
+		#if DEBUG || PI2_DEVELOPMENT
 		let keys = try! KeyFiles(folder: folder).macKeys()
+		#else
+		let keys: MacKeys
+		fatalError("pi2-remote-helper-check checks a development build")
+		#endif
 		reading()
 		sealing(keys: keys)
 		collapse(keys: keys)

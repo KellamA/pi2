@@ -14,7 +14,7 @@ import { Address, type Admission, addressCounted, addressNames } from "./address
 import { base64url, random } from "./bytes.ts";
 import { AttestKey } from "./claims.ts";
 import { Pairing } from "./pairing.ts";
-import { isPairingId, PAIRING_HEADER, ROUTE_HEADER } from "./protocol.ts";
+import { ADDRESS_HEADER, isPairingId, PAIRING_HEADER, ROUTE_HEADER } from "./protocol.ts";
 import { type Env, readSettings } from "./settings.ts";
 
 export { Address, AttestKey, Pairing };
@@ -59,15 +59,23 @@ export default {
 			return tooMany(admission.until, now);
 		}
 
-		if (named !== null) return env.PAIRINGS.get(env.PAIRINGS.idFromName(named)).fetch(forward("hello", named));
+		// The pairing's object is told the address's name, the one its widest count goes by (an IPv6 address's block, else
+		// its group), for its cap on the sockets one address keeps waiting there (#1140).
+		const address = names.block ?? names.group;
+		if (named !== null) return env.PAIRINGS.get(env.PAIRINGS.idFromName(named)).fetch(forward("hello", named, address));
 		const pairing = base64url(random(16));
-		return env.PAIRINGS.get(env.PAIRINGS.idFromName(pairing)).fetch(forward("register", pairing));
+		return env.PAIRINGS.get(env.PAIRINGS.idFromName(pairing)).fetch(forward("register", pairing, address));
 	},
 } satisfies ExportedHandler<Env>;
 
-/** A request for the object made afresh, carrying nothing of the client's but that it asks for a WebSocket. */
-function forward(route: "hello" | "register", pairing: string): Request {
-	return new Request("https://pairing.invalid/v1", { headers: { Upgrade: "websocket", [ROUTE_HEADER]: route, [PAIRING_HEADER]: pairing } });
+/**
+ * A request for the object made afresh, carrying nothing of the client's but that it asks for a WebSocket: so a client
+ * cannot name a pairing's route or address of its own.
+ */
+function forward(route: "hello" | "register", pairing: string, address: string): Request {
+	return new Request("https://pairing.invalid/v1", {
+		headers: { Upgrade: "websocket", [ROUTE_HEADER]: route, [PAIRING_HEADER]: pairing, [ADDRESS_HEADER]: address },
+	});
 }
 
 /**
