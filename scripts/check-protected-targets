@@ -21,11 +21,13 @@
 # nothing may depend on pi2-peer or its check, nor on PeerKit but those two. A target with no path is read from the
 # folder SwiftPM gives it, a plugin's and a test's included (#1187).
 #
-# Names and paths are compared as text, letter case folded in ASCII alone: é composed and decomposed, which a Mac's disk
-# takes as one name, are two here, and so are a letter the disk folds onto an ASCII one (the Kelvin sign, U+212A, for K)
-# and that letter. That is not how SwiftPM and the disk read them, but it fails safe: every protected name is ASCII, so
-# such a path reaches a protected folder only by the disk's folding, and SwiftPM then finds the protected target's files
-# in a second target and refuses the package for its overlapping sources (seen with Swift 6.4 and the Kelvin sign, #1230).
+# Names and paths are compared as text, letter case folded in ASCII alone, which is not how a Mac's disk reads them: it
+# takes é composed and decomposed as one name, and folds some other letters onto ASCII ones, the long s (U+017F) onto s
+# and the Kelvin sign (U+212A) onto k, which Swift's own comparison, and so SwiftPM's check of overlapping sources, does
+# not do for the long s or a lower-case k (#1251's security read: `ſources/PeerKit` and a target named pi2-peer-chec
+# with the Kelvin sign both built). So a target's name, path, sources, excludes and resources, and a product's name, may
+# hold no character outside ASCII at all, which every protected name and folder, and everything app/Package.swift names,
+# keeps to (#1230).
 #
 #   scripts/check-protected-targets                  reads `swift package dump-package` of app/
 #   scripts/check-protected-targets --dump FILE      reads FILE instead (scripts/test-check-protected-targets)
@@ -145,6 +147,21 @@ protected_names=$(printf '%s\n' "${TARGETS[@]}" | cut -d'|' -f1 | jq -R . | jq -
 while IFS= read -r name; do
 	fail "the target $name has a control character in its name, path or sources, which this check does not read: name it plainly"
 done < <(jq -r '.targets[] | select([.name, .path, (.sources // [])[]] | map(strings) | any(test("[[:cntrl:]]"))) | .name | @json' "$dump")
+
+# Nor a character outside ASCII (#1230, from #1251's security read), which the disk may fold onto an ASCII one that the
+# comparisons here take for another: `ſources/PeerKit` is Sources/PeerKit on a Mac's disk. Shown with each such character
+# as U+ and its number, since it may look like the letter it folds to.
+non_ascii='def hex: [recurse(if . >= 16 then (. / 16 | floor) else empty end) | . % 16] | reverse
+		| map("0123456789ABCDEF"[.:. + 1]) | join("") | if length < 4 then ("0" * (4 - length)) + . else . end;
+	def shown: [explode[] | if . < 128 then [.] | implode else "<U+\(hex)>" end] | join("");
+	def outside: test("[^[:ascii:]]");'
+while IFS= read -r name; do
+	fail "the target $name has a character outside ASCII in its name, path, sources, excludes or resources, which a Mac's disk may read as another letter: name it in ASCII"
+done < <(jq -r "$non_ascii"' .targets[] | select([.name, .path, (.sources // [])[], (.exclude // [])[], ((.resources // [])[] | .path? // empty)]
+	| map(strings) | any(outside)) | .name | strings | shown' "$dump")
+while IFS= read -r name; do
+	fail "the product $name has a character outside ASCII in its name, which a Mac's disk may read as another letter: name it in ASCII"
+done < <(jq -r "$non_ascii"' (.products // [])[] | .name | strings | select(outside) | shown' "$dump")
 
 # The folder SwiftPM builds a target with no path from, as its PackageBuilder finds it (#1187, from #1184's security read):
 # a plugin's in Plugins, a test's in the first of Tests, Sources, Source, src and srcs that app/ has, and any other's in
