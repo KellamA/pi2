@@ -592,7 +592,10 @@ function exactly(value: unknown, required: readonly string[], optional: readonly
 const plainText = (value: unknown, max: number): value is string =>
 	typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= max && !/[\u0000-\u001f\u007f]/.test(value);
 
-/** A build number, as CFBundleVersion has it: numbers and dots. */
+/**
+ * A build number, as CFBundleVersion has it: numbers and dots. scripts/test-iphone-release reads this line, and holds
+ * the build numbers the upload makes to it (#1183).
+ */
 const buildText = (value: unknown): value is string => typeof value === "string" && /^[0-9]{1,9}(\.[0-9]{1,9}){0,3}$/.test(value);
 
 /** Whether build `a` is at least `b`, part by part. */
@@ -1664,12 +1667,14 @@ const standInVerify: Verify = async (attestation, expected) => {
 };
 
 /**
- * Apple's launch validation category (`apple_validation_category_01`) a claim's attestation must carry: 1, an app the
- * system distributed (the App Store, TestFlight), in every engine; 3, a build signed for development, only in a
- * development engine. Anything else, and none at all (a system before iOS 27, which pi² for iPhone does not run on),
- * is refused.
+ * Apple's launch validation category (`apple_validation_category_01`) a claim's attestation must carry, as Apple's
+ * "Validating apps that connect to your server" and xnu's `CS_VALIDATION_CATEGORY_*` (osfmk/kern/cs_blobs.h) number
+ * them: 2, an app TestFlight distributed, and 4, one the App Store did, in every engine; 3, a build signed for
+ * development, only in a development engine. 1 is an operating system executable, never pi² for iPhone (Apple's own
+ * sample attestation carries it, #1183). Anything else is refused, and so is none at all: a system before iOS 27,
+ * which adds none, is not taken (#1183 says what taking one would need).
  */
-const takenCategories = () => (release ? [1] : [1, 3]);
+const takenCategories = () => (release ? [2, 4] : [2, 3, 4]);
 /** App Attest's environments, named: a release engine takes production keys alone; a development engine both. */
 const takenEnvironments = (): AppAttestEnvironment[] => (release ? ["production"] : ["production", "development"]);
 
@@ -1899,7 +1904,8 @@ async function checkClaim(open: PairingWindow, params: Params): Promise<Claim> {
 			throw new Error(`App Attest: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		if (attested.validationCategory === null || !takenCategories().includes(attested.validationCategory)) {
-			throw new Error(`App Attest: the app was not launched as a ${release ? "distributed" : "distributed or development"} build of pi² for iPhone.`);
+			const category = attested.validationCategory === null ? "none, which a system before iOS 27 gives" : String(attested.validationCategory);
+			throw new Error(`App Attest: the app was not launched as a ${release ? "TestFlight or App Store" : "TestFlight, App Store or development"} build of pi² for iPhone (Apple's launch category: ${category}).`);
 		}
 		if (attested.bundleVersion === null || !sameText(attested.bundleVersion, device.build as string)) throw new Error("App Attest: the app's build is not the one the claim names.");
 	}

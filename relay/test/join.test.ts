@@ -10,6 +10,7 @@ import { sha256 } from "../src/crypto.ts";
 import { judge } from "../src/join.ts";
 import type { Pairing } from "../src/pairing.ts";
 import { readSettings, type Settings } from "../src/settings.ts";
+import wrangler from "../wrangler.jsonc?raw";
 import {
 	addPhone,
 	attested,
@@ -153,6 +154,42 @@ describe("join", () => {
 		const old = await joinHello(mac.pairing);
 		sendJoin(mac.pairing, old, token);
 		await old.client.refused("bundle-version");
+	});
+
+	it("takes what a TestFlight build on iOS 27 sends, under the production relay's own settings, and refuses the twelve-digit build (#1183)", async () => {
+		// The production deployment's variables as wrangler.jsonc has them (its secrets are the test deployment's).
+		const vars = /"production":\s*\{[^]*?"vars":\s*(\{[^{}]*\})/.exec(wrangler)?.[1];
+		expect(vars).toBeDefined();
+		const production = readSettings({ ...env, ...JSON.parse(vars!) })!;
+		expect(production).not.toBeNull();
+		expect(production.categories).toEqual({ values: [2, 4], none: true });
+		expect(production.environments).toEqual(["production"]);
+		// TestFlight (2) and the App Store (4), with the build the upload makes: YYYYMMDD.HHMM, the minute as a number.
+		expect(judge(production, 2, "20261202.1305")).toBeNull();
+		expect(judge(production, 2, "20261202.5")).toBeNull();
+		expect(judge(production, 4, "20261202.1305")).toBeNull();
+		// An iOS before 27 gives neither.
+		expect(judge(production, null, null)).toBeNull();
+		// An operating system executable (1), a development build (3), Developer ID (6): not pi² for iPhone from TestFlight.
+		for (const category of [1, 3, 5, 6, 10]) expect(judge(production, category, "20261202.1305")).toBe("category");
+		// The first TestFlight build's number, twelve digits, which readBuild does not read: what refused the owner's first
+		// pairing, and a number with a leading zero.
+		expect(judge(production, 2, "202612011814")).toBe("bundle-version");
+		expect(judge(production, 2, "20261202.0005")).toBe("bundle-version");
+
+		// The same through a join: the phone's hello names the new build, and App Attest says category 2 and that build.
+		const mac = await register();
+		let answer = attested(2, "20261202.1305");
+		await standInVerifier(mac.pairing, () => answer);
+		const token = await openWindow(mac);
+		const testFlight = await joinHello(mac.pairing, "20261202.1305");
+		sendJoin(mac.pairing, testFlight, token);
+		await joined(testFlight);
+		answer = attested(2, "202612011814");
+		const twelve = await joinHello(mac.pairing, "1");
+		sendJoin(mac.pairing, twelve, token);
+		await twelve.client.refused("bundle-version");
+		// (The test deployment takes category 1 too, for Apple's sample: the join's refusal of it is `judge`'s, above.)
 	});
 
 	it("judges Apple's category and bundle version as the deployment's settings say", () => {

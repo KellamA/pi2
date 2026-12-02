@@ -103,7 +103,11 @@ struct PhoneDescription: Sendable, Equatable {
     var system: String
     var build: String
 
-    /// The build's own number, `CFBundleVersion`, if it is digits and dots, as the engine and the relay take it.
+    /// The build's own number, `CFBundleVersion`, as the engine and the relay take it: App Attest attests it, and the
+    /// engine pairs only a claim naming the attested build. The "1" below is only what a build no upload makes would
+    /// say: `scripts/iphone-release` refuses, before it archives, a build number the relay, RemoteKit or the engine
+    /// cannot read (#1183), as the twelve-digit one of the first TestFlight build was, which named itself "1" here and
+    /// so could not pair. A build from Xcode has `CURRENT_PROJECT_VERSION`, 1.
     static var bundleBuild: String {
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return RelayBuild(build) == nil ? "1" : build
