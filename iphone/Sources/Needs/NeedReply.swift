@@ -132,7 +132,10 @@ enum NeedAnswering {
     ///
     /// Whose words a refusal is follows the transport the call goes through, read in the same turn as `call` sends on it
     /// (nothing suspends between), never the connection's state: while a channel resumes, the state says `connecting` and
-    /// the call still goes to the Mac on the live channel (#1254). Only `CachedTransport` makes up refusals of its own.
+    /// the call still goes to the Mac on the live channel (#1254). Only `CachedTransport` makes up refusals of its own;
+    /// every other transport carries the Mac's words: the channel (`RecordingTransport` around `ChannelTransport`), the
+    /// demo's engine, which stands in for the Mac, and a debug build's recorded session. `LockedTransport` never gets
+    /// ready, so an answer on it is `notSent`.
     static func deliver(_ reply: NeedReply, to id: String, through engine: EngineSession<MessageField>) async -> Sent {
         let request = reply.request(for: id)
         // `call` refuses before it sends unless it has a transport and is connected: then, and only then, is it known
