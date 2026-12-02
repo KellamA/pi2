@@ -268,6 +268,21 @@ try {
 		step("the two steps of a stop's proof share the look's one limit: the second is given only what the first left");
 	}
 	{
+		// The same command, through the same gate let go at once: its proof finds the child and it is stopped. So the look
+		// held below reaches its last check with that child proved, and only that check keeps it from being signalled. The
+		// engine says nothing of a proof while the look is held, so this run stands for that one.
+		writeFileSync(lookGate, "");
+		const found = await withChild("let-go");
+		const answering = client.background(z, { action: "stop", id: found.bg });
+		answering.catch(() => {});
+		await until("the look held with its proof in", () => existsSync(`${lookGate}.started`));
+		rmSync(lookGate);
+		rmSync(`${lookGate}.started`);
+		const answer = await answering;
+		assert.match(answer.text, new RegExp(`^Stopped ${found.bg} \\(.*\\) and everything it started, after \\d+ seconds?\\. That included 1 process it had started outside its process group\\.$`), answer.text);
+		await until("the command and the child its proof found stopped", () => !alive(found.leader) && !alive(found.outside), { patience: AFTER_GRACE_MS });
+	}
+	{
 		// Every query meets its own limit, but the look is held once its proof is in until past its deadline.
 		writeFileSync(lookGate, "");
 		const { bg, leader, outside } = await withChild("held");
@@ -287,7 +302,7 @@ try {
 			"engine.log says the look ran out of time",
 		);
 		process.kill(outside, "SIGKILL");
-		step("a look whose proof is in but whose time ran out before its signals signals nothing outside the group");
+		step("a look whose proof found the child but whose time ran out before its signals signals nothing outside the group");
 	}
 	console.log("PASS");
 	passed = true;

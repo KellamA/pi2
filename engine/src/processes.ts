@@ -417,8 +417,9 @@ async function lookGate(): Promise<void> {
  * The whole look has `limitMs`, far less than the two minutes `stopLeftOver` waits for its proof: a stop's answer and
  * what is said of its end wait for it. It is one deadline for every query, each given what is left of it when it starts,
  * the two steps of the proof included, and ended with SIGKILL when that runs out, which `ps` and `lsof` cannot put off
- * as they could SIGTERM. A look that has run out of time signals nothing (`unfinished`): the stop is then of the group
- * alone, as it was before there was this look.
+ * as they could SIGTERM. So the answer comes in about `limitMs`: a query the kernel holds past SIGKILL, the 1 ms floor
+ * of `left()` and the time a loaded Mac takes to start a program can stretch it, never the signals. A look that has run
+ * out of time signals nothing (`unfinished`): the stop is then of the group alone, as it was before there was this look.
  *
  * On macOS only: elsewhere `ps -E` and `lsof` are not what this reads, and a stop reaches the group alone, as before.
  */
