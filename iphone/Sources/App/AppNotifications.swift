@@ -79,6 +79,10 @@ extension PushResponse {
 
 /// The paired app's APNs registration. The opaque device token is read and observed as `deviceToken` on the main
 /// actor (e.g. with `withObservationTracking`). It lives in process memory only and is never logged or backed up.
+///
+/// A registration iOS answers with a failure lets go the token it gave before, and is made again at the next return to
+/// the foreground, once for each (#1254): a passing failure costs pushes until the person next opens pi², not until the
+/// process ends.
 @MainActor
 @Observable
 final class RemoteNotificationRegistration {
@@ -92,6 +96,8 @@ final class RemoteNotificationRegistration {
     @ObservationIgnored private var askAfterPairing = true
     @ObservationIgnored private var permission: Task<Void, Never>?
     @ObservationIgnored private var pairingGeneration = 0
+    /// iOS answered the registration with a failure: it is made again at the next return to the foreground.
+    @ObservationIgnored private var registerAgain = false
     @ObservationIgnored private let register: () -> Void
     @ObservationIgnored private let unregister: () -> Void
     @ObservationIgnored private let needsPermission: () async -> Bool
@@ -110,12 +116,25 @@ final class RemoteNotificationRegistration {
         },
         requestPermission: @escaping @MainActor () async throws -> Void = {
             _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
-        }
+        },
+        center: NotificationCenter = .default
     ) {
         self.register = register
         self.unregister = unregister
         self.needsPermission = needsPermission
         self.requestPermission = requestPermission
+        // Kept by the centre for the life of the process, as the one shared registration is; a test's own centre goes with it.
+        _ = center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cameToForeground() }
+        }
+    }
+
+    /// pi² came to the foreground: a registration iOS refused is made again, once.
+    private func cameToForeground() {
+        guard registerAgain, registered, isPaired else { return }
+        registerAgain = false
+        log.notice("Registering for remote notifications again after a failure.")
+        register()
     }
 
     /// Called after Launch has chosen a real pairing or a non-paired mode. A restored pairing registers again without
@@ -176,6 +195,7 @@ final class RemoteNotificationRegistration {
         askAfterPairing = true
         askingPermission = false
         registered = false
+        registerAgain = false
         unregister()
         if deviceToken != nil { deviceToken = nil }
     }
@@ -186,9 +206,13 @@ final class RemoteNotificationRegistration {
         self.deviceToken = deviceToken
     }
 
+    /// iOS could not register: a token it gave before is let go, as no longer known to reach this phone, and the relay is
+    /// told to drop the one it holds (`dropToken`, which the connection sends for a token taken away while paired, #1254).
     func didFailToRegister(_ error: any Error) {
         guard registered, isPaired else { return }
         log.error("Could not register for remote notifications (code \((error as NSError).code)).")
+        if deviceToken != nil { deviceToken = nil }
+        registerAgain = true
     }
 }
 

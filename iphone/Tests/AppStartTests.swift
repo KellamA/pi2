@@ -486,6 +486,8 @@ struct AppStartTests {
         #expect(notTold.mac == phone.mac.name)
         let words = PairingDoneScreen.notToldWords(notTold)
         #expect(words.contains(phone.mac.name) && words.contains("revoke it in pi² › Settings › Devices"), "\(words)")
+        // True of a pairing made with the relay off too, which has no relay to tell (#1254): no relay said to be tried.
+        #expect(words.contains("if that pairing used it") && !words.contains("or pi²'s relay"), "\(words)")
     }
 
     @Test func unpairingWithNoConnectionYetStillTellsTheRelay() async throws {
@@ -512,7 +514,9 @@ struct AppStartTests {
         let endings: [PhoneLink.Ending] = [.revoked, .unpaired, .unpairedUntold, .keysGone]
         #expect(Set(endings.map(\.title)).count == endings.count && Set(endings.map(\.words)).count == endings.count)
         let untold = PhoneLink.Ending.unpairedUntold.words
-        #expect(untold.contains("neither your Mac nor pi²'s relay") && untold.contains("revoke it in pi² › Settings › Devices"), "\(untold)")
+        #expect(untold.contains("your Mac could not be reached") && untold.contains("revoke it in pi² › Settings › Devices"), "\(untold)")
+        // True of a pairing made with the relay off too, which had no relay to reach (#1254).
+        #expect(untold.contains("if this iPhone used it") && !untold.contains("neither"), "\(untold)")
     }
 
     @Test func locksAndUnlocksAddNoWatchOfTheConnection() async throws {

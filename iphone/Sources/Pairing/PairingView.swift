@@ -233,10 +233,11 @@ struct PairingDoneScreen: View {
     var notTold: PairingFlow.NotTold?
     let next: () -> Void
 
-    /// What the paired screen says of a replaced pairing whose relay was not told.
+    /// What the paired screen says of a replaced pairing whose relay was not told. True of a pairing made with the Mac's
+    /// relay switch off too, which has no relay to tell, so nothing told its Mac (#1254).
     static func notToldWords(_ notTold: PairingFlow.NotTold) -> String {
         let old = notTold.mac ?? "the Mac this iPhone was paired with before"
-        return "pi² couldn't tell \(old) or pi²'s relay that this iPhone left, so \(old) still lists this iPhone. On \(old), revoke it in pi² › Settings › Devices."
+        return "pi² couldn't tell \(old) that this iPhone left, so \(old) still lists this iPhone, and pi²'s relay, if that pairing used it, still keeps its place. On \(old), revoke it in pi² › Settings › Devices."
     }
 
     var body: some View {

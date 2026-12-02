@@ -168,7 +168,9 @@ extension PhoneLink.Ending {
         switch self {
         case .revoked: "It was revoked on the Mac, in pi² › Settings › Devices, so everything pi² kept here was deleted. To use it again, pair it again."
         case .unpaired: "Its keys and everything pi² kept here were deleted."
-        case .unpairedUntold: "Its keys and everything pi² kept here were deleted, but neither your Mac nor pi²'s relay could be reached to be told, so your Mac still lists this iPhone and the relay still keeps its place. On your Mac, revoke it in pi² › Settings › Devices."
+        // A pairing made with the Mac's relay switch off has no relay to tell, and is ended by now, so the words hold for a
+        // pairing with a relay and one without (#1254).
+        case .unpairedUntold: "Its keys and everything pi² kept here were deleted, but your Mac could not be reached to be told, so it still lists this iPhone, and pi²'s relay, if this iPhone used it, still keeps its place. On your Mac, revoke it in pi² › Settings › Devices."
         case .keysGone: "They are deleted when the passcode is turned off, so this iPhone can no longer reach your Mac. Pair it again."
         }
     }

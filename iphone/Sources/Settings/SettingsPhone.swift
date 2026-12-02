@@ -24,6 +24,10 @@ struct SettingsPhoneSection: View {
     /// build's replay).
     private var paired: Bool { link?.paired == true }
 
+    /// The pairing was made with the Mac's relay switch off (#1188): no relay is reached for it, which is the person's
+    /// choice, not a relay out of reach (#1254).
+    private var withoutRelay: Bool { link?.session.pairedWithoutRelay == true }
+
     var body: some View {
         Section {
             LabeledContent("Paired with") {
@@ -39,7 +43,7 @@ struct SettingsPhoneSection: View {
                 .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
             }
             .accessibilityElement(children: .combine)
-            LabeledContent("Reached", value: Self.reached(connection))
+            LabeledContent("Reached", value: Self.reached(connection, withoutRelay: withoutRelay))
             LabeledContent("Face ID", value: "Asked to open pi²")
             if let link, paired {
                 PresenceLockButton(session: link.keyring.session)
@@ -54,7 +58,7 @@ struct SettingsPhoneSection: View {
         } header: {
             Text("This iPhone")
         } footer: {
-            Text(footer)
+            Text(Self.footer(paired: paired, withoutRelay: withoutRelay))
         }
         .task(id: phase) {
             // Read again on return to the foreground: the person may have changed them in iOS's Settings meanwhile.
@@ -67,7 +71,7 @@ struct SettingsPhoneSection: View {
             Button("Unpair", role: .destructive, action: unpair)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(Self.unpairMessage(macName: macName, attached: Self.isAttached(connection)))
+            Text(Self.unpairMessage(macName: macName, attached: Self.isAttached(connection), withoutRelay: withoutRelay))
         }
         #if DEBUG
         .task(id: Self.isAttached(connection)) {
@@ -79,9 +83,13 @@ struct SettingsPhoneSection: View {
         #endif
     }
 
-    private var footer: String {
+    /// The section's footer. A pairing made with the relay off has nothing to tell the Mac of an unpairing but the Mac
+    /// itself, so it says the Mac is told only while it can be reached (#1254).
+    static func footer(paired: Bool, withoutRelay: Bool) -> String {
         var words = "Face ID opens pi² on this iPhone, and nothing is asked after, as you chose. pi² locks itself a minute after you leave it and when the iPhone locks."
-        if paired {
+        if paired, withoutRelay {
+            words += " Unpairing deletes what pi² keeps here, and tells your Mac only if it can be reached then, since this iPhone was paired without pi²’s relay; a lost iPhone is cut off on the Mac (Settings › Devices › Revoke) or by erasing it with Find My."
+        } else if paired {
             words += " Unpairing deletes what pi² keeps here and tells your Mac; a lost iPhone is cut off on the Mac (Settings › Devices › Revoke) or by erasing it with Find My."
         } else {
             words += " A lost iPhone is cut off on the Mac (Settings › Devices › Revoke) or by erasing it with Find My."
@@ -150,11 +158,15 @@ struct SettingsPhoneSection: View {
         }
     }
 
-    static func reached(_ connection: AppSession.Connection) -> String {
+    /// How the Mac is reached. `withoutRelay`: a pairing made with the relay off, which reaches the Mac only where a
+    /// network does, as the connection bar says it ("at home only"), rather than a relay that cannot be reached (#1254).
+    static func reached(_ connection: AppSession.Connection, withoutRelay: Bool = false) -> String {
         switch connection {
         case .notPaired: "Not paired"
         case .demo: "No network: canned data"
         case .connecting: "Reaching…"
+        case .connected(.home, _) where withoutRelay: "At home only"
+        case .connected(.direct, _) where withoutRelay: "Direct only"
         case .connected(.home, let relay): relay ? "At home" : "At home · relay unreachable"
         case .connected(.relay, _): "Through pi²’s relay"
         case .connected(.direct, let relay): relay ? "Direct" : "Direct · relay unreachable"
@@ -163,12 +175,17 @@ struct SettingsPhoneSection: View {
         }
     }
 
-    /// What the confirmation says: what goes, and whether the Mac hears of it now or only from the relay.
-    static func unpairMessage(macName: String?, attached: Bool) -> String {
+    /// What the confirmation says: what goes, and whether the Mac hears of it now, only from the relay, or, for a pairing
+    /// made with the relay off, which has none to tell it, not until it is revoked there (#1254).
+    static func unpairMessage(macName: String?, attached: Bool, withoutRelay: Bool = false) -> String {
         let mac = macName ?? "your Mac"
-        let told = attached
-            ? "\(mac) is told now, and stops taking anything from this iPhone."
-            : "\(mac) cannot be reached now: it hears of it through pi²’s relay when it next connects, and until then still lists this iPhone."
+        let told = if attached {
+            "\(mac) is told now, and stops taking anything from this iPhone."
+        } else if withoutRelay {
+            "\(mac) cannot be reached now, and this iPhone was paired without pi²’s relay, so nothing can tell it: it still lists this iPhone until you revoke it there in pi² › Settings › Devices."
+        } else {
+            "\(mac) cannot be reached now: it hears of it through pi²’s relay when it next connects, and until then still lists this iPhone."
+        }
         return "pi² here forgets \(mac): this iPhone’s keys, what it kept of your projects, and anything still waiting to be sent. \(told) To use pi² here again, pair it again on the Mac."
     }
 }
