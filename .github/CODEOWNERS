@@ -115,8 +115,9 @@
 /iphone/Tests/NotificationsTests.swift @KellamA
 /iphone/Tests/TestMac.swift @KellamA
 /iphone/Tests/RemoteStandIns.swift @KellamA
-# The same through a relay (#1123): pairing and pushes over the relay's suites, and the two stand-in relays they and
-# ConnectionTests use, one that lies and one that passes everything on.
+# The same through a relay (#1123): pairing and pushes over the relay's suites, and the two stand-in relays, one that
+# lies and one that passes everything on, which ConnectionTests and AppStartTests use (the relay's suites do not;
+# AppStartTests is not the owner's).
 /iphone/Tests/RelayPairingTests.swift @KellamA
 /iphone/Tests/RelayNotificationsTests.swift @KellamA
 /iphone/Tests/LyingRelay.swift @KellamA
@@ -126,6 +127,8 @@
 /iphone/Sources/Intents/ @KellamA
 /iphone/Tests/IntentsTests.swift @KellamA
 # The store's seal on disk (#1123): the cache and the Outbox, sealed with the cache key that only a Face ID session reads.
+# This holds how a part is sealed, not whether it is: PhoneStore.swift, beside it and not the owner's, decides which
+# parts go through the seal at all (#1167), and adding it would make every change to the store wait for the owner.
 /iphone/Sources/Store/StoreSeal.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,

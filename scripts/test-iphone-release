@@ -61,6 +61,8 @@ cp -R "$checkout/iphone/pi2.xcodeproj" "$T/real/pi2.xcodeproj"
 rm -rf "$T/real/pi2.xcodeproj/xcuserdata" "$T/real/pi2.xcodeproj/project.xcworkspace/xcuserdata"
 cp "$checkout/iphone/Info.plist" "$T/real/Info.plist"
 cp "$checkout/iphone/NotificationService/Info.plist" "$T/real/NotificationService/Info.plist"
+cp "$checkout/iphone/Widgets/Info.plist" "$T/real/Widgets/Info.plist"
+cp "$checkout/iphone/ShareExtension/Info.plist" "$T/real/ShareExtension/Info.plist"
 cp "$checkout/iphone/pi2.entitlements" "$T/real/pi2.entitlements"
 cp "$checkout/iphone/NotificationService/NotificationService.entitlements" "$T/real/NotificationService/NotificationService.entitlements"
 cp "$checkout/iphone/Widgets/Widgets.entitlements" "$T/real/Widgets/Widgets.entitlements"
@@ -82,6 +84,8 @@ reset_repo() {
 	[[ -z $REAL_XCODEBUILD ]] || ln -s "$checkout/app" "$T/repo/app"
 	cp "$T/real/Info.plist" "$T/repo/iphone/Info.plist"
 	cp "$T/real/NotificationService/Info.plist" "$T/repo/iphone/NotificationService/Info.plist"
+	cp "$T/real/Widgets/Info.plist" "$T/repo/iphone/Widgets/Info.plist"
+	cp "$T/real/ShareExtension/Info.plist" "$T/repo/iphone/ShareExtension/Info.plist"
 	cp "$T/real/pi2.entitlements" "$T/repo/iphone/pi2.entitlements"
 	cp "$T/real/NotificationService/NotificationService.entitlements" "$T/repo/iphone/NotificationService/NotificationService.entitlements"
 	cp "$T/real/Widgets/Widgets.entitlements" "$T/repo/iphone/Widgets/Widgets.entitlements"
@@ -121,7 +125,8 @@ cat >"$T/bin/xcodebuild" <<'EOF'
 { printf 'xcodebuild'; printf ' %q' "$@"; echo; } >>"$LOG"
 here=$(dirname "$LOG")
 # The upload's values, and the other keys the owner's folder may set, must not reach Xcode (#1123): their names only.
-compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$)' >>"$here/leaked"
+# Nor the script's own names for the values (#1167).
+compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$|team$|key_id$|issuer$|key$)' | sed 's/^/xcodebuild: /' >>"$here/leaked"
 
 # -showBuildSettings: what Xcode would build with, as JSON.
 if [[ " $* " == *" -showBuildSettings "* ]]; then
@@ -193,11 +198,11 @@ if [[ " $* " == *" archive "* ]]; then
 	app="$archive_path/Products/Applications/pi2.app"
 	[[ $archive_path == */*.xcarchive ]] || { echo "stand-in xcodebuild: archive where?" >&2; exit 64; }
 	rm -rf "$archive_path"
-	for entry in "pi2|dev.pi2.ios|pi2.entitlements" \
-		"NotificationService|dev.pi2.ios.notifications|NotificationService/NotificationService.entitlements" \
-		"Widgets|dev.pi2.ios.widgets|Widgets/Widgets.entitlements" \
-		"ShareExtension|dev.pi2.ios.share|ShareExtension/ShareExtension.entitlements"; do
-		IFS='|' read -r target id file <<<"$entry"
+	for entry in "pi2|dev.pi2.ios|pi2.entitlements|Info.plist" \
+		"NotificationService|dev.pi2.ios.notifications|NotificationService/NotificationService.entitlements|NotificationService/Info.plist" \
+		"Widgets|dev.pi2.ios.widgets|Widgets/Widgets.entitlements|Widgets/Info.plist" \
+		"ShareExtension|dev.pi2.ios.share|ShareExtension/ShareExtension.entitlements|ShareExtension/Info.plist"; do
+		IFS='|' read -r target id file info <<<"$entry"
 		if [[ $target == pi2 ]]; then bundle=$app; else bundle="$app/PlugIns/$target.appex"; fi
 		mkdir -p "$bundle"
 		plutil -convert json -o - "$(dirname "$project")/$file" | jq --arg team "$team" --arg id "$id" --arg target "$target" '
@@ -205,22 +210,46 @@ if [[ " $* " == *" archive "* ]]; then
 				| gsub("\\$\\(PI2_APP_ATTEST_ENVIRONMENT\\)"; "production") else . end)
 			+ {"application-identifier": "\($team).\($id)", "com.apple.developer.team-identifier": $team, "get-task-allow": true}
 			| '"${SIGNED_EDIT:-.}" >"$bundle/signed.json" || exit 70
+		# Its Info.plist as Xcode builds it: the target's, with the team's prefix written in. PLIST_EDIT changes it.
+		plutil -convert json -o - "$(dirname "$project")/$info" | jq --arg team "$team" --arg target "$target" '
+			walk(if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; $team + ".") else . end)
+			| '"${PLIST_EDIT:-.}" >"$bundle/Info.json" || exit 70
+		plutil -convert binary1 -o "$bundle/Info.plist" "$bundle/Info.json" && rm "$bundle/Info.json" || exit 70
 	done
 	case ${ARCHIVE_EDIT:-} in
 		extra) mkdir -p "$app/PlugIns/Extra.appex" ;;
+		watch) mkdir -p "$app/Watch/Companion.app" ;;
+		appclip) mkdir -p "$app/AppClips/Clip.app" ;;
+		xpc) mkdir -p "$app/Frameworks/Kit.framework/XPCServices/Helper.xpc" ;;
+		nested) mkdir -p "$app/PlugIns/Widgets.appex/Inner.appex" ;;
 		missing) rm -rf "$app/PlugIns/Widgets.appex" ;;
 		unsigned) rm -f "$app/PlugIns/ShareExtension.appex/signed.json" ;;
+		no-plist) rm -f "$app/PlugIns/Widgets.appex/Info.plist" ;;
+		unreadable) mkdir -p "$app/Locked/Hidden.appex" && chmod 000 "$app/Locked" ;;
 	esac
 fi
 exit 0
 EOF
 chmod +x "$T/bin/xcodebuild"
 
+# Every other program the script runs, wrapped (#1167, from #1153's security read): each notes the names of any of the
+# upload's values in its environment, and of the script's own four for them, which must be none from the script's
+# first line, then runs the real one.
+for tool in git plutil jq grep stat sed head tail date mktemp awk find rm mkdir dirname basename cat sort tr cksum; do
+	real=$(command -v "$tool") || continue
+	printf '%s\n' '#!/bin/bash' \
+		'for name in $(compgen -e); do' \
+		'	case $name in PI2_ASC_* | PI2_TEAM_ID | CLOUDFLARE_* | APNS_* | team | key_id | issuer | key) echo "'"$tool"': $name" >>"${LOG%/*}/leaked" ;; esac' \
+		'done' \
+		"exec '$real' \"\$@\"" >"$T/bin/$tool"
+	chmod +x "$T/bin/$tool"
+done
+
 # codesign -d --entitlements - --xml <bundle>: what the stand-in archive signed it with.
 cat >"$T/bin/codesign" <<'EOF'
 #!/bin/bash
 { printf 'codesign'; printf ' %q' "$@"; echo; } >>"$LOG"
-compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$)' >>"$(dirname "$LOG")/leaked"
+compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$|team$|key_id$|issuer$|key$)' | sed 's/^/codesign: /' >>"$(dirname "$LOG")/leaked"
 bundle=${*: -1}
 [[ " $* " == *" -d --entitlements - --xml "* && -f $bundle/signed.json ]] ||
 	{ echo "$bundle: code object is not signed at all" >&2; exit 1; }
@@ -243,8 +272,9 @@ fail() {
 }
 
 # invoke <log> <out> <err> <arguments...>: the copy in the stand-in checkout, with the credentials the owner's
-# environment gives it, made-up values of the other names the owner's keys folder may set (#1123), the stand-ins first
-# on the PATH, and a temporary folder of its own.
+# environment gives it, made-up values of the other names the owner's keys folder may set (#1123) and of the script's
+# own names for the values, exported as a caller's shell might (#1167), the stand-ins first on the PATH, and a
+# temporary folder of its own.
 invoke() {
 	local log=$1 out=$2 err=$3
 	shift 3
@@ -253,6 +283,7 @@ invoke() {
 		PI2_TEAM_ID="${TEAM-ABCDE12345}" PI2_ASC_KEY_ID="${KEY_ID-ABC1234567}" \
 		PI2_ASC_ISSUER_ID="${ISSUER-11111111-2222-3333-4444-555555555555}" PI2_ASC_KEY_PATH="${KEY-$T/AuthKey_ABC1234567.p8}" \
 		PI2_ASC_MADE_UP=made-up CLOUDFLARE_MADE_UP=made-up APNS_MADE_UP=made-up \
+		team=made-up key_id=made-up issuer=made-up key=made-up \
 		"$T/repo/scripts/iphone-release" "$@") >"$out" 2>"$err"
 }
 # run <description> <arguments...>: one case. A dry run that refuses is run again as an upload, which must refuse with
@@ -279,7 +310,7 @@ run() {
 		calls=$(grep '^xcodebuild' "$LOG" | grep -vc -- ' -showBuildSettings') || true
 		[[ $calls == 0 ]] || fail "$calls archive or export calls before refusing"
 	fi
-	[[ ! -s $T/leaked ]] || fail "Xcode or codesign was given $(sort -u "$T/leaked" | tr '\n' ' ')in its environment"
+	[[ ! -s $T/leaked ]] || fail "a program the script ran was given one of the upload's values in its environment: $(sort -u "$T/leaked" | tr '\n' ' ')"
 	return 0
 }
 expect_status() { [[ $status == "$1" ]] || fail "exit $status, expected $1"; }
@@ -576,6 +607,57 @@ expect_err "target Widgets (Release): PI2_A names the architecture (\${CURRENT_A
 expect_err "target Widgets (Release): PI2_B names the architecture (\$(arch))"
 expect_err "target ShareExtension (Release): PI2_C names the architecture (-D \${PI2_FLAG_\${arch}})"
 expect_err "target ShareExtension (Release): PI2_D names the architecture (\$(CURRENT_ARCH:lower))"
+# The target triple, by a condition or inside a value (#1167, from #1153's security read): the read shows each with no
+# triple bound. Refused by the project file's text, as the architecture is; and any condition the script does not know.
+reset_repo
+release_setting project '"PI2_X[__normalized_unversioned_triple=arm64-apple-ios]" = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_X)";'
+release_setting Widgets '"PI2_E[__platform_filter=ios]" = DEBUG;'
+release_setting Widgets '"PI2_G[target=Widgets][sdk=iphoneos*]" = DEBUG;'
+run "settings for one target triple, or for a condition the script does not know" --dry-run
+expect_status 1
+expect_err "the project (Release): PI2_X[__normalized_unversioned_triple=arm64-apple-ios] is set for one target triple, which Xcode's read of the settings does not show"
+expect_err "target Widgets (Release): PI2_E[__platform_filter=ios] is set for a condition this script does not know"
+expect_err "target Widgets (Release): PI2_G[target=Widgets][sdk=iphoneos*] is set for a condition this script does not know"
+expect_settings_calls 2
+reset_repo
+release_setting project 'PI2_FLAG_arm64_apple_ios = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_FLAG_$(CURRENT_SLICE_UNVERSIONED))";'
+release_setting Widgets 'PI2_B = "${CURRENT_TARGET_TRIPLE}";'
+release_setting Widgets 'PI2_C = "$(CURRENT_TARGET_TRIPLE_UNVERSIONED:lower)";'
+release_setting ShareExtension 'PI2_D = "-D $(CURRENT_SLICE)";'
+run "the target triple named in a value" --dry-run
+expect_status 1
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names the target triple (\$(PI2_FLAG_\$(CURRENT_SLICE_UNVERSIONED))), which Xcode's read of the settings does not resolve as the archive would"
+expect_err "target Widgets (Release): PI2_B names the target triple (\${CURRENT_TARGET_TRIPLE})"
+expect_err "target Widgets (Release): PI2_C names the target triple (\$(CURRENT_TARGET_TRIPLE_UNVERSIONED:lower))"
+expect_err "target ShareExtension (Release): PI2_D names the target triple (-D \$(CURRENT_SLICE))"
+expect_settings_calls 2
+# The other spellings of a reference (#1181's security read): Xcode still takes the deprecated `$NAME`, inside another
+# reference too, and a name built from parts; its read resolves each to nothing while a build compiled each in. Any
+# value of the kind is refused, whatever the name.
+reset_repo
+release_setting project 'PI2_FLAG_arm64 = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_FLAG_$CURRENT_ARCH)";'
+release_setting Widgets 'PI2_A = "$(PI2_FLAG_$(CURRENT_$(PI2_NOTHING)ARCH))";'
+release_setting Widgets 'PI2_NAME = CURRENT_ARCH;'
+release_setting ShareExtension 'PI2_B = "$(PI2_FLAG_$($(PI2_NAME)))";'
+release_setting ShareExtension 'PI2_C = "-D $CURRENT_TARGET_TRIPLE";'
+release_setting pi2 'PI2_D = "${PI2_FLAG_${CONFIGURATION}}";'
+run "references spelled without brackets or with a name built from parts" --dry-run
+expect_status 1
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names a setting without brackets, or by a name built from parts (\$(PI2_FLAG_\$CURRENT_ARCH)), which Xcode's read of the settings may not resolve as the archive would"
+expect_err "target Widgets (Release): PI2_A names a setting without brackets, or by a name built from parts"
+expect_err "target ShareExtension (Release): PI2_B names a setting without brackets, or by a name built from parts"
+expect_err "target ShareExtension (Release): PI2_C names a setting without brackets, or by a name built from parts"
+expect_err "target pi2 (Release): PI2_D names a setting without brackets, or by a name built from parts"
+expect_settings_calls 2
+# Names that only begin like the triple's are not it, and an SDK and a configuration together are conditions it reads.
+reset_repo
+release_setting pi2 'PI2_TRIPLE_NOTE = "$(CURRENT_SLICE_NAME) $(CURRENT_TARGET_TRIPLES)";'
+release_setting pi2 '"ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphoneos*][config=Release]" = AppIcon;'
+run "names that only begin like the triple's, and a setting for an SDK and a configuration" --dry-run
+expect_status 0
 # A setting whose name only contains the word is not one.
 reset_repo
 release_setting pi2 'PI2_ARCHIVE_NOTE = "$(ARCHS) $(CURRENT_ARCHIVE) $(archive)";'
@@ -1016,6 +1098,58 @@ expect_err "pi2 (dev.pi2.ios): aps-environment is signed as \"sandbox\", not dev
 ARCHIVE_EDIT=extra AFTER_ARCHIVE=1 run "an archive with a fourth extension" --build 42
 expect_status 1
 expect_err "the app holds PlugIns/Extra.appex, which is not one of its three extensions"
+expect_calls 1
+# Bundles anywhere else in the app (#1167, from #1153's security read): a watch app, an App Clip, an XPC service in a
+# framework, an extension inside an extension. Each would be signed and uploaded with the app, unread.
+ARCHIVE_EDIT=watch AFTER_ARCHIVE=1 run "an archive with a watch app" --build 42
+expect_status 1
+expect_err "the app holds Watch/Companion.app, which is not one of its three extensions"
+expect_calls 1
+ARCHIVE_EDIT=appclip AFTER_ARCHIVE=1 run "an archive with an App Clip" --build 42
+expect_status 1
+expect_err "the app holds AppClips/Clip.app, which is not one of its three extensions"
+expect_calls 1
+ARCHIVE_EDIT=xpc AFTER_ARCHIVE=1 run "an archive with an XPC service in a framework" --build 42
+expect_status 1
+expect_err "the app holds Frameworks/Kit.framework/XPCServices/Helper.xpc, which is not one of its three extensions"
+expect_calls 1
+ARCHIVE_EDIT=nested AFTER_ARCHIVE=1 run "an archive with an extension inside the widgets" --build 42
+expect_status 1
+expect_err "the app holds PlugIns/Widgets.appex/Inner.appex, which is not one of its three extensions"
+expect_calls 1
+# The archive's own Info.plist files (#1167, from #1153's security read): the export declaration and the Keychain
+# groups as they were built, whatever wrote them, held to each target's reviewed Info.plist with the team's prefix.
+PLIST_EDIT='if $target == "pi2" then .ITSAppUsesNonExemptEncryption = true else . end' \
+	AFTER_ARCHIVE=1 run "the app built declaring non-exempt encryption" --build 42
+expect_status 1
+expect_err "the archive is not signed as reviewed"
+expect_err "pi2 (dev.pi2.ios): its built Info.plist has ITSAppUsesNonExemptEncryption true, not false as Info.plist says"
+expect_calls 1
+PLIST_EDIT='if $target == "NotificationService" then .PI2KeychainAccessGroup = "ABCDE12345.dev.pi2.ios" else . end' \
+	AFTER_ARCHIVE=1 run "the extension built naming the app's own Keychain group" --build 42
+expect_status 1
+expect_err "NotificationService (dev.pi2.ios.notifications): its built Info.plist has PI2KeychainAccessGroup \"ABCDE12345.dev.pi2.ios\", not \"ABCDE12345.group.dev.pi2.ios\" as NotificationService/Info.plist says"
+expect_calls 1
+PLIST_EDIT='if $target == "Widgets" then .ITSEncryptionExportComplianceCode = "ABC123" elif $target == "pi2" then del(.PI2KeychainOwnGroup) else . end' \
+	AFTER_ARCHIVE=1 run "a compliance code built into the widgets, and the app's own group left out" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): its built Info.plist has ITSEncryptionExportComplianceCode \"ABC123\", not nothing as Widgets/Info.plist says"
+expect_err "pi2 (dev.pi2.ios): its built Info.plist has PI2KeychainOwnGroup nothing, not \"ABCDE12345.dev.pi2.ios\" as Info.plist says"
+expect_calls 1
+ARCHIVE_EDIT=no-plist AFTER_ARCHIVE=1 run "an extension built with no Info.plist" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): its built Info.plist could not be read"
+expect_calls 1
+# Other keys Xcode writes are not this check's.
+PLIST_EDIT='.CFBundleVersion = "42" | .DTPlatformName = "iphoneos"' run "Info.plist files built with Xcode's own keys" --build 42
+expect_status 0
+expect_calls 2
+# A folder in the app that cannot be read hides what it holds from the listing (#1181's security read): refused.
+ARCHIVE_EDIT=unreadable AFTER_ARCHIVE=1 run "an archive with a folder that cannot be read" --build 42
+chmod 700 "$T/repo/iphone/build/release/pi2-$V-42.xcarchive/Products/Applications/pi2.app/Locked" 2>/dev/null
+expect_status 1
+expect_err "could not list every bundle in the app"
+expect_err "Locked"
 expect_calls 1
 ARCHIVE_EDIT=missing AFTER_ARCHIVE=1 run "an archive without the widgets" --build 42
 expect_status 1

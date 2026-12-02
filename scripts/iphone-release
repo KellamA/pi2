@@ -32,8 +32,9 @@
 # uploaded, it reads the entitlements each of the four was signed with (`codesign -d --entitlements`) and refuses any
 # that are not its reviewed file's.
 #
-# Neither Xcode nor codesign is given the upload's values in its environment: Xcode is given the key by its arguments
-# alone, so the package manifests, plugins and build scripts an archive runs never see them (#1123).
+# Nothing the script runs, Xcode and codesign among them, is given the upload's values in its environment: they are taken
+# out of it before the first program runs, and Xcode is given the key by its arguments alone, so the package manifests,
+# plugins and build scripts an archive runs never see them (#1123, #1167).
 #
 # --dry-run checks everything that can be checked without signing or uploading, says what it would run, and stops
 # there: nothing is archived, signed or uploaded. Run it first, every time.
@@ -47,6 +48,18 @@
 
 set -uo pipefail
 export LC_ALL=C
+
+# The upload's values, read into the script's own variables before it runs any program, and taken out of the
+# environment at once, with the other keys the owner's folder may set beside them (#1123): nothing the script runs, git
+# and plutil as much as Xcode, is handed them, and Xcode is given the key by its arguments alone. The script's own names
+# are kept out of it too, in case the caller's shell exported one of them (#1167, from #1153's security read).
+team=${PI2_TEAM_ID:-} key_id=${PI2_ASC_KEY_ID:-} issuer=${PI2_ASC_ISSUER_ID:-} key=${PI2_ASC_KEY_PATH:-}
+declare +x team key_id issuer key
+while IFS= read -r name; do
+	case $name in
+		PI2_ASC_* | PI2_TEAM_ID | CLOUDFLARE_* | APNS_*) unset "$name" ;;
+	esac
+done < <(compgen -e)
 
 # What the export is: an App Store Connect upload, which is what TestFlight is served from (Xcode 15.3's name for
 # `app-store`). The version and build number are the ones given on the command line, not ones Xcode makes up.
@@ -215,17 +228,12 @@ fi
 # The credentials. Read here, printed never.
 
 missing=""
-for name in PI2_TEAM_ID PI2_ASC_KEY_ID PI2_ASC_ISSUER_ID PI2_ASC_KEY_PATH; do
-	case $name in
-		PI2_TEAM_ID) [[ -n ${PI2_TEAM_ID:-} ]] || missing="$missing $name" ;;
-		PI2_ASC_KEY_ID) [[ -n ${PI2_ASC_KEY_ID:-} ]] || missing="$missing $name" ;;
-		PI2_ASC_ISSUER_ID) [[ -n ${PI2_ASC_ISSUER_ID:-} ]] || missing="$missing $name" ;;
-		PI2_ASC_KEY_PATH) [[ -n ${PI2_ASC_KEY_PATH:-} ]] || missing="$missing $name" ;;
-	esac
-done
+[[ -n $team ]] || missing="$missing PI2_TEAM_ID"
+[[ -n $key_id ]] || missing="$missing PI2_ASC_KEY_ID"
+[[ -n $issuer ]] || missing="$missing PI2_ASC_ISSUER_ID"
+[[ -n $key ]] || missing="$missing PI2_ASC_KEY_PATH"
 [[ -z $missing ]] || die "set$missing in the environment: they are the owner's, and docs/releasing.md, The iPhone app and TestFlight, says where each comes from."
 
-team=$PI2_TEAM_ID key_id=$PI2_ASC_KEY_ID issuer=$PI2_ASC_ISSUER_ID key=$PI2_ASC_KEY_PATH
 [[ $team =~ ^[A-Z0-9]{10}$ ]] || die "PI2_TEAM_ID is not a team id: ten capital letters or digits."
 [[ $key_id =~ ^[A-Z0-9]{10}$ ]] || die "PI2_ASC_KEY_ID is not a key id: ten capital letters or digits."
 [[ $issuer =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] ||
@@ -245,14 +253,6 @@ if mode=$(stat -f '%Lp' "$key" 2>/dev/null) && [[ -n $mode ]]; then
 	fi
 fi
 
-# From here on nothing needs the values in the environment: they are read above, and Xcode is given the key by its
-# arguments. Taken out, so that nothing Xcode runs for the settings read or the archive (a package's manifest or
-# plugin, a build or scheme script) is handed them; with the other keys the owner's folder may set beside them (#1123).
-while IFS= read -r name; do
-	case $name in
-		PI2_ASC_* | PI2_TEAM_ID | CLOUDFLARE_* | APNS_*) unset "$name" ;;
-	esac
-done < <(compgen -e)
 # A configuration file named in the environment is layered by xcodebuild over every target's settings, from wherever it
 # is: refused, as a project based on one is (#1123).
 [[ -z ${XCODE_XCCONFIG_FILE:-} ]] ||
@@ -335,8 +335,12 @@ settings() {
 # setting the script checks can name another by `$(…)`. The same for a setting made for one build variant (`[variant=…]`),
 # which the read does not resolve either, and for any value that names the architecture as a setting
 # (`$(CURRENT_ARCH)`, `${arch}`, inside another reference too), which the read answers with no architecture while the
-# archive answers arm64 (#1123's security read). A conditional form of a setting the script checks, for an SDK or
-# a configuration, is one the read resolves for this archive only; refused too, so that what is checked is written once.
+# archive answers arm64 (#1123's security read). The same for the target triple, by a condition
+# (`[__normalized_unversioned_triple=…]`) or inside a value (`$(CURRENT_SLICE_UNVERSIONED)`, `$(CURRENT_TARGET_TRIPLE…)`),
+# which the read shows with no triple bound; and for any condition but an SDK's and a configuration's, the two the read
+# is known to resolve for this archive (#1167, from #1153's security read). A conditional form of a setting the script
+# checks, for an SDK or a configuration, is one the read resolves for this archive only; refused too, so that what is
+# checked is written once.
 # And a configuration file (.xcconfig) the project is based on: its later edits would sit outside
 # iphone/pi2.xcodeproj/, which the owner reviews. The project has none of these; each is the owner's to add, here too.
 CHECKED_SETTINGS='["CONFIGURATION", "PRODUCT_TYPE", "PRODUCT_BUNDLE_IDENTIFIER", "CODE_SIGN_ENTITLEMENTS", "INFOPLIST_FILE",
@@ -360,14 +364,29 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" '
 			| "\($where): it is based on a configuration file (\(.)), whose later edits would not be the owner'\''s to review"),
 		  (($c.buildSettings // {}) | keys[] | select(test("\\[")) | . as $k
 			| (capture("^\\s*(?<name>[^\\[\\s]*)").name) as $name
-			| if test("\\[\\s*arch\\s*=") then "\($where): \($k) is set for one architecture, which Xcode'\''s read of the settings does not show"
-			  elif test("\\[\\s*variant\\s*=") then "\($where): \($k) is set for one build variant, which Xcode'\''s read of the settings does not show"
+			| [scan("\\[([^=\\]]*)=") | .[0] | gsub("^\\s+|\\s+$"; "")] as $conditions
+			| if $conditions | index("arch") then "\($where): \($k) is set for one architecture, which Xcode'\''s read of the settings does not show"
+			  elif $conditions | index("variant") then "\($where): \($k) is set for one build variant, which Xcode'\''s read of the settings does not show"
+			  elif $conditions | index("__normalized_unversioned_triple") then "\($where): \($k) is set for one target triple, which Xcode'\''s read of the settings does not show"
+			  elif [$conditions[] | select(. != "sdk" and . != "config")] | length > 0
+				then "\($where): \($k) is set for a condition this script does not know, which Xcode'\''s read of the settings may not resolve as the archive would: only [sdk=…] and [config=…] are read"
 			  elif ($checked | index($name)) then "\($where): \($k) is a conditional form of \($name), which this script checks: set it plainly"
 			  else empty end),
 		  (($c.buildSettings // {}) | to_entries[]
-			| select([.key, (.value | if type == "array" then (.[] | tostring) else tostring end)]
-				| any(test("\\$[({]\\s*(CURRENT_ARCH|arch)\\s*(:[^)}]*)?[)}]")))
-			| "\($where): \(.key) names the architecture (\(.value | if type == "array" then map(tostring) | join(" ") else tostring end)), which Xcode'\''s read of the settings does not resolve as the archive would")),
+			| ([.key, (.value | if type == "array" then (.[] | tostring) else tostring end)]) as $texts
+			| (.value | if type == "array" then map(tostring) | join(" ") else tostring end) as $shown
+			| def names($macros): $texts | any(test("\\$[({]\\s*(" + $macros + ")\\s*(:[^)}]*)?[)}]"));
+			  if names("CURRENT_ARCH|arch") then
+				"\($where): \(.key) names the architecture (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
+			  elif names("CURRENT_SLICE|CURRENT_SLICE_UNVERSIONED|CURRENT_TARGET_TRIPLE|CURRENT_TARGET_TRIPLE_UNVERSIONED") then
+				"\($where): \(.key) names the target triple (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
+			  # The other spellings of a reference (the security read of #1181): Xcode still takes the deprecated `$NAME`, and
+			  # a name built from parts (`$(CURRENT_$(X)ARCH)`, `$($(NAME))`), so the scans above would miss the architecture
+			  # or the triple named either way; the read resolves both to nothing while a build compiled them in. Refused
+			  # whatever the name: the project has neither, and only `$(NAME)` and `${NAME}` with a plain name are read here.
+			  elif $texts | any(test("\\$[A-Za-z_]") or test("\\$[({]\\s*[A-Za-z0-9_]*\\$")) then
+				"\($where): \(.key) names a setting without brackets, or by a name built from parts (\($shown)), which Xcode'\''s read of the settings may not resolve as the archive would: write $(NAME) with a plain name"
+			  else empty end)),
 	($o[] | select(.isa == "PBXFileReference")
 		| select(((((.path // "") + " " + (.name // "")) | ascii_downcase | test("\\.xcconfig( |$)"))
 			or ([.lastKnownFileType, .explicitFileType] | index("text.xcconfig") != null)))
@@ -559,18 +578,32 @@ say "checking what the archive was signed with…"
 app_bundle="$archive/Products/Applications/pi2.app"
 signed_problems=""
 add_signed_problem() { signed_problems+="${signed_problems:+$'\n'}$1"; }
-for folder in PlugIns Extensions; do
-	[[ -d $app_bundle/$folder ]] || continue
-	for bundle in "$app_bundle/$folder"/*; do
-		[[ -e $bundle ]] || continue
-		case "$folder/${bundle##*/}" in
-			PlugIns/NotificationService.appex | PlugIns/Widgets.appex | PlugIns/ShareExtension.appex) ;;
-			*) add_signed_problem "the app holds $folder/${bundle##*/}, which is not one of its three extensions" ;;
-		esac
+# Anything in the folders a bundle is embedded in, and any app, extension or XPC service anywhere in the app, nested in
+# another bundle too (#1167, from #1153's security read): each would be signed and uploaded with the app, unread. A
+# listing that fails, such as on a folder that cannot be read, would hide what that folder holds: refused (#1181's read).
+if ! find "$app_bundle" -mindepth 1 \( -iname '*.app' -o -iname '*.appex' -o -iname '*.xpc' \) \
+	>"$temporary/bundles" 2>"$temporary/bundles.err"; then
+	why=$(head -n 3 "$temporary/bundles.err" | while IFS= read -r line; do printf '%s; ' "${line//"$app_bundle"\//}"; done)
+	add_signed_problem "could not list every bundle in the app, so what it holds is not known: ${why:-find failed}"
+fi
+while IFS= read -r bundle; do
+	case $bundle in
+		PlugIns/NotificationService.appex | PlugIns/Widgets.appex | PlugIns/ShareExtension.appex) ;;
+		*) add_signed_problem "the app holds $bundle, which is not one of its three extensions" ;;
+	esac
+done < <({
+	for folder in PlugIns Extensions Watch AppClips; do
+		[[ -d $app_bundle/$folder ]] || continue
+		for bundle in "$app_bundle/$folder"/* "$app_bundle/$folder"/.*; do
+			[[ -e $bundle || -L $bundle ]] || continue
+			[[ ${bundle##*/} != . && ${bundle##*/} != .. ]] || continue
+			echo "$folder/${bundle##*/}"
+		done
 	done
-done
+	while IFS= read -r bundle; do echo "${bundle#"$app_bundle"/}"; done <"$temporary/bundles"
+} | awk '!seen[$0]++')
 for entry in "${TARGETS[@]}"; do
-	IFS='|' read -r target _ id entitlements _ <<<"$entry"
+	IFS='|' read -r target _ id entitlements info_plist <<<"$entry"
 	if [[ $target == pi2 ]]; then bundle=$app_bundle; else bundle="$app_bundle/PlugIns/$target.appex"; fi
 	if [[ ! -d $bundle ]]; then
 		add_signed_problem "$target ($id): the archive has no ${bundle#"$archive/"}"
@@ -604,6 +637,29 @@ for entry in "${TARGETS[@]}"; do
 		  (if ($signed | has("get-task-allow")) and ($signed["get-task-allow"] | type) != "boolean"
 			then "\($target) (\($id)): get-task-allow is signed as \($signed["get-task-allow"] | shown), not true or false" else empty end)
 	') || die "could not compare what the archive was signed with. Nothing was uploaded."
+	while IFS= read -r line; do
+		[[ -z $line ]] || add_signed_problem "$line"
+	done <<<"$found"
+	# Its Info.plist as built (#1167, from #1153's security read): the export declaration and the Keychain groups, which
+	# the checks before the archive read from the source files, as the archive has them, whatever wrote them there. Each
+	# of the four keys is the reviewed Info.plist's, with the team's prefix written in, or absent where that file has none.
+	if ! plutil -convert json -o "$temporary/built-$target.json" "$bundle/Info.plist" 2>/dev/null; then
+		add_signed_problem "$target ($id): its built Info.plist could not be read"
+		continue
+	fi
+	plutil -convert json -o "$temporary/source-$target.json" "$root/iphone/$info_plist" 2>/dev/null ||
+		die "could not read $root/iphone/$info_plist. Nothing was uploaded."
+	# shellcheck disable=SC2016 # jq's variables, not the shell's
+	found=$(jq -nr --slurpfile built "$temporary/built-$target.json" --slurpfile source "$temporary/source-$target.json" \
+		--arg target "$target" --arg id "$id" --arg team "$team" --arg file "$info_plist" '
+		($built[0]) as $built | ($source[0]) as $source
+		| def expand: if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; "\($team).") else . end;
+		  def shown: if . == null then "nothing" else tojson | if length > 200 then .[:200] + "…" else . end end;
+		  ["ITSAppUsesNonExemptEncryption", "ITSEncryptionExportComplianceCode", "PI2KeychainOwnGroup", "PI2KeychainAccessGroup"][]
+		| ($source[.] | expand) as $want | $built[.] as $got
+		| select($got != $want)
+		| "\($target) (\($id)): its built Info.plist has \(.) \($got | shown), not \($want | shown) as \($file) says"
+	') || die "could not compare the archive's Info.plist files. Nothing was uploaded."
 	while IFS= read -r line; do
 		[[ -z $line ]] || add_signed_problem "$line"
 	done <<<"$found"

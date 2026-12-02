@@ -224,11 +224,27 @@ fresh_tree
 mv "$T/linked/app/Sources/PeerKit" "$T/linked/app/Sources/Other/Kit"
 ln -s Other/Kit "$T/linked/app/Sources/PeerKit"
 tree_case "PeerKit's folder itself a link" "PeerKit: its folder, app/Sources/PeerKit, is reached through a link" "."
-# A link that leads elsewhere is not refused.
+# A link inside another target's folder, whose own path is plain (#1153's security read, #1167): SwiftPM follows it,
+# and builds that target from what it leads to. Refused as any link under app/Sources is, wherever it leads; and so is
+# one in the folder of a target outside app/Sources.
+fresh_tree
+mkdir -p "$T/linked/app/Sources/Shadow"
+ln -s ../pi2-peer "$T/linked/app/Sources/Shadow/inner"
+tree_case "a link inside another target's plain folder, to pi2-peer's" "app/Sources/Shadow/inner is a symbolic link" ".targets += [$shadow]"
+fresh_tree
+ln -s ../Other "$T/linked/app/Sources/PeerKit/Out"
+tree_case "a link inside PeerKit's folder that leads out of it" "app/Sources/PeerKit/Out is a symbolic link" "."
 fresh_tree
 ln -s Other "$T/linked/app/Sources/Elsewhere"
-jq ".targets += [$shadow | .path = \"Sources/Elsewhere\"]" "$T/good.json" >"$T/case.json"
-if run "$T/case.json" "$T/linked"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL a link to an unprotected folder was refused"; cat "$T/out"; fi
+tree_case "a link under app/Sources that no target is built from, to an unprotected folder" "app/Sources/Elsewhere is a symbolic link" "."
+fresh_tree
+mkdir -p "$T/linked/app/Tests/Shadow"
+ln -s ../../Sources/pi2-peer "$T/linked/app/Tests/Shadow/inner"
+tree_case "a link inside the folder of a target outside app/Sources" "app/Tests/Shadow/inner is a symbolic link" ".targets += [$shadow | .path = \"Tests/Shadow\"]"
+# A link elsewhere in app/ that no target is built from is not refused: a build's own output has some.
+fresh_tree
+ln -s Sources/Other "$T/linked/app/Elsewhere"
+if run "$T/good.json" "$T/linked"; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL a link outside app/Sources that no target uses was refused"; cat "$T/out"; fi
 
 # A version-specific manifest in app/ (#1123), which SwiftPM would read in place of Package.swift on that toolchain.
 for manifest in Package@swift-6.1.swift Package@swift-6.swift package@SWIFT-5.10.0.swift; do
