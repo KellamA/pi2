@@ -69,6 +69,9 @@ final class PhoneSurfaces {
     @ObservationIgnored private let known: @MainActor () -> Bool
     /// Whether the launch's look at the widgets' file is done: once the pairing is known (`changed`).
     @ObservationIgnored private var launchChecked = false
+    /// Whether a sweep of ended pairings was asked for while the pairing was not known (#1254): it runs once it is, so that
+    /// a late read in front does not leave an ended pairing's notifications up until the next return to the foreground.
+    @ObservationIgnored private var sweepWaits = false
     /// When the phone last heard from its Mac (`PhoneStore.lastHeard`), for the widgets' "Updated" while out of reach.
     @ObservationIgnored private let lastHeard: @MainActor () -> Date?
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "surfaces")
@@ -141,9 +144,16 @@ final class PhoneSurfaces {
         follow()
     }
 
-    /// The app's own: made with the link's pairing, store and Outbox.
-    convenience init(link: PhoneLink) {
-        let records = PushNoticeKeychain.shared
+    /// The app's own: made with the link's pairing, store and Outbox. The parameters after `link` are iOS's and the
+    /// extension's parts, which a test stands in for (`FirstUnlockTests`, #1254), and how long a notification's button
+    /// waits for Face ID and for its card (`PushActions.run`).
+    convenience init(
+        link: PhoneLink, records: (any PushNoticeRecords)? = PushNoticeKeychain.shared,
+        notifications: (any NotificationCentre)? = SystemNotificationCentre(),
+        activityControl: any ProjectActivityControl = SystemProjectActivities(),
+        activitiesFile: URL? = ProjectActivityFollowing.standardFile,
+        buttonWaits: (faceID: Duration?, card: Duration?) = (nil, nil)
+    ) {
         // The pairing kept on the phone, as the extension reads it for each push (the same item, `KeyItem.macRecord`).
         let pairing: @MainActor () -> String? = { [weak link] in
             guard let link, link.paired, let record = link.record else { return nil }
@@ -171,13 +181,16 @@ final class PhoneSurfaces {
                     isOpen: { [weak link] in
                         // A tap is answered only under the session Face ID opened (4.5); with no Mac paired there
                         // is nothing to answer, and the demo asks no Face ID. Not while it is not known yet (#1246).
-                        guard let link else { return false }
-                        return (link.pairingKnown && !link.paired) || link.keyring.session.state == .open
+                        // The intents' check, and the root's for a route from outside (#1254).
+                        link?.isOpenForIntents ?? false
                     },
                     outbox: link.outbox, mailbox: PushMailbox.forLink(link), records: records, pairing: pairing,
-                    takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) })
+                    takeAway: { needs in await PushRemoval.takeAway(needs: needs, records: records) },
+                    faceIDWithin: buttonWaits.faceID, cardWithin: buttonWaits.card)
             },
-            notifications: SystemNotificationCentre()
+            notifications: notifications,
+            activityControl: activityControl,
+            activitiesFile: activitiesFile
         )
     }
 
@@ -229,6 +242,10 @@ final class PhoneSurfaces {
         if !launchChecked, seen.known {
             launchChecked = true
             if !seen.paired, seen.connection != .demo { widgets.clear() }
+        }
+        if sweepWaits, seen.known {
+            sweepWaits = false
+            Task { await sweepEndedPairings() }
         }
         followNeeds(seen)
         if inForeground, seen.paired, !activities.followed.isEmpty { Task { await activities.reconcile() } }
@@ -362,10 +379,15 @@ final class PhoneSurfaces {
     /// What is left of an ended pairing, as pi² comes to the foreground (#1128): a notification the service extension
     /// handed iOS just after the end took the rest away (having read the keys before they went), and its notice in the
     /// extension's file, both named by their pairing. Nothing while a Mac is paired whose pairing does not read: nothing
-    /// is known to have ended, nor while it is not known yet whether a Mac is paired (before the first unlock, #1246).
+    /// is known to have ended, nor while it is not known yet whether a Mac is paired (before the first unlock, #1246): that
+    /// sweep waits, and runs as soon as the pairing reads (#1254).
     func sweepEndedPairings() async {
+        guard known() else {
+            sweepWaits = true
+            return
+        }
         let now = pairing()
-        guard known(), now != nil || !paired() else { return }
+        guard now != nil || !paired() else { return }
         if let notifications { await PushRemoval.sweep(keeping: now, in: notifications) }
         do {
             try pushInbox?.forgetOthers(than: now)

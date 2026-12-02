@@ -1,7 +1,10 @@
 
 import CryptoKit
 import Foundation
+import Observation
+import os
 import RemoteKit
+import UIKit
 
 // Where `Keys/` meets pairing, the connection and RemoteKit (#680): `PhoneKeyring` as a `PairingKeySource`, the device
 // key as RemoteKit's `StatementSigner`, the presence session's asynchronous signature in an attach, App Attest's
@@ -192,6 +195,69 @@ extension PairingStore {
                 if tries >= 2 { return .notPaired }
             }
         }
+    }
+}
+
+/// A launch's reads of the pairing record while it waits for it (#1246), with a way out of "not known yet" (#1254).
+///
+/// The Keychain says `errSecInteractionNotAllowed` (`KeysError.phoneLocked`) before the phone's first unlock, and
+/// `PairingStore.read` takes that for "not known yet" whatever iOS says of protected data, since a lock the phone does not
+/// say yet must not be taken for "nothing paired". A Keychain that kept saying so with the phone unlocked would leave pi²
+/// on an empty projects list for good. So a read made in front, with protected data available, that still cannot tell is
+/// counted and logged, and read again `again` later while pi² stays in front; at `limit` such reads the person is told
+/// (`stuck`), and the record is read again only as before: at the unlock and as pi² comes to the foreground. It still
+/// fails closed: nothing is decided from a pairing that did not read, so nothing is cleared, removed or registered.
+@MainActor
+@Observable
+final class PairingReads {
+    /// How many reads made in front, with protected data available, may find the record not known yet before the person
+    /// is told: the first as pi² comes to the front, then three more `again` apart, past any moment's lag between iOS
+    /// saying the phone is unlocked and the Keychain reading.
+    static let limit = 4
+    /// How long after such a read the record is read again, while pi² stays in front and the limit is not reached.
+    static let again: Duration = .seconds(2)
+
+    /// The reads made in front with protected data available that could not tell, since the record last read.
+    private(set) var refusedInFront = 0
+    /// Whether the person is told that the pairing cannot be read: the limit was reached and the record has not read since.
+    var stuck: Bool { refusedInFront >= Self.limit }
+
+    @ObservationIgnored private let inFront: @MainActor () -> Bool
+    @ObservationIgnored private let wait: Duration
+    @ObservationIgnored private var retry: Task<Void, Never>?
+    @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "link")
+
+    init(inFront: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }, again: Duration = PairingReads.again) {
+        self.inFront = inFront
+        wait = again
+    }
+
+    /// Reads the record from `store`. One that cannot tell, read in front with protected data available, is counted, and
+    /// `readAgain` is called `again` later while the count is below the limit.
+    func read(_ store: any PairingStore, protectedDataAvailable: () -> Bool, readAgain: @escaping @MainActor () -> Void) -> PairingRead {
+        let read = store.read(protectedDataAvailable: protectedDataAvailable)
+        retry?.cancel()
+        retry = nil
+        guard read == .notKnownYet else {
+            refusedInFront = 0
+            return read
+        }
+        // Only what the Keychain answered while iOS said unlocked and pi² was in front, the person looking at it, counts.
+        guard inFront(), protectedDataAvailable() else { return read }
+        refusedInFront += 1
+        let count = refusedInFront
+        if count < Self.limit {
+            log.error("The Keychain says the phone is locked while iOS says it is unlocked: the pairing is not read (\(count, privacy: .public) of \(Self.limit, privacy: .public)).")
+            let wait = wait
+            retry = Task { [weak self] in
+                try? await Task.sleep(for: wait)
+                guard !Task.isCancelled, self != nil else { return }
+                readAgain()
+            }
+        } else if count == Self.limit {
+            log.fault("The pairing still cannot be read with the phone unlocked: the person is told. Nothing is removed.")
+        }
+        return read
     }
 }
 

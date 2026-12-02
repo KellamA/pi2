@@ -16,9 +16,7 @@ struct PresenceGateModifier: ViewModifier {
     let isOn: Bool
 
     @Environment(\.scenePhase) private var phase
-    /// Whether pi² was in the background (or not yet shown) since Face ID was last asked: only then does coming to the
-    /// foreground ask. Face ID's own sheet makes the app inactive and active again, which must not ask a second time.
-    @State private var fromBackground = true
+    @State private var asking = PresenceAsking()
 
     private var showsContent: Bool { !isOn || session.state == .open }
 
@@ -33,23 +31,56 @@ struct PresenceGateModifier: ViewModifier {
             }
         }
         .onChange(of: phase, initial: true) { _, phase in
-            guard isOn else { return }
-            switch phase {
-            case .background:
-                fromBackground = true
-                session.movedToBackground()
-            case .active:
-                session.cameToForeground()
-                if fromBackground {
-                    fromBackground = false
-                    if session.state == .locked { Task { await session.open() } }
-                }
-            default:
-                break
-            }
+            asking.phaseChanged(to: phase, isOn: isOn, session: session)
+        }
+        // A pairing that reads only after launch (#1246), or one just made: the gate turns on with pi² perhaps in front
+        // already, past the moment the foreground asks.
+        .onChange(of: isOn) { _, isOn in
+            asking.turned(on: isOn, in: phase, session: session)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
             if isOn { session.phoneWillLock() }
         }
+    }
+}
+
+/// When the gate asks Face ID by itself: once each time pi² comes to the foreground with no open session (and at launch),
+/// and once when the gate turns on (a pairing that read late, #1246, or one just made) while pi² is in front, or at the
+/// next foreground if it is not. Face ID's own sheet makes the app inactive and active again, which never asks a second
+/// time, after a cancel included; and whichever of the scene's phase and the gate's turning on the view hears first, the
+/// ask is made once (#1254). The gate is the one place that asks at a late read: `Launch` does not.
+@MainActor
+struct PresenceAsking {
+    /// Whether pi² was in the background, or not yet in front with the gate on, since Face ID was last asked: only then
+    /// does coming to the foreground ask.
+    private(set) var fromBackground = true
+
+    /// The scene's phase changed (and at the view's first appearance), with the gate on or off.
+    mutating func phaseChanged(to phase: ScenePhase, isOn: Bool, session: PresenceSession) {
+        guard isOn else { return }
+        switch phase {
+        case .background:
+            fromBackground = true
+            session.movedToBackground()
+        case .active:
+            session.cameToForeground()
+            askIfBack(session)
+        default:
+            break
+        }
+    }
+
+    /// The gate turned on or off. On, in front: as a return to the foreground, which asks once. On, not in front: the next
+    /// foreground asks.
+    mutating func turned(on isOn: Bool, in phase: ScenePhase, session: PresenceSession) {
+        guard isOn else { return }
+        fromBackground = true
+        if phase == .active { askIfBack(session) }
+    }
+
+    private mutating func askIfBack(_ session: PresenceSession) {
+        guard fromBackground else { return }
+        fromBackground = false
+        if session.state == .locked { Task { await session.open() } }
     }
 }

@@ -59,6 +59,8 @@ final class PhoneLink {
     let outbox: Outbox
     let pairingStore: any PairingStore
     let routes: Routes
+    /// The reads of the record while the launch waits for it, and whether the person is told it cannot be read (#1254).
+    let pairingReads: PairingReads
 
     /// Whether a Mac is paired, as far as this launch goes: the presence gate is on, and the first screen off, while it is.
     private(set) var paired = false
@@ -125,8 +127,9 @@ final class PhoneLink {
         session: AppSession, keyring: PhoneKeyring, store: PhoneStore, pairingStore: (any PairingStore)? = nil, routes: Routes = Launch.routes,
         phone: @escaping @MainActor () -> PhoneDescription = { PhoneDescription.current() },
         protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
-        center: NotificationCenter = .default
+        center: NotificationCenter = .default, pairingReads: PairingReads? = nil
     ) {
+        self.pairingReads = pairingReads ?? PairingReads()
         self.session = session
         self.keyring = keyring
         self.store = store
@@ -147,7 +150,7 @@ final class PhoneLink {
 
     /// The pairing kept on this phone, or none, or not known yet (#1246): what `Launch` asks to choose the root.
     func readPairing() -> PairingRead {
-        pairingStore.read(protectedDataAvailable: protectedDataAvailable)
+        pairingReads.read(pairingStore, protectedDataAvailable: protectedDataAvailable, readAgain: { [weak self] in self?.readPairingAgain() })
     }
 
     /// For Shortcuts (`IntentSessions.register`): whether an intent may go on without opening pi² for Face ID. True
