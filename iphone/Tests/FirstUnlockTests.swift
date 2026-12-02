@@ -640,13 +640,17 @@ struct FirstUnlockTests {
         #expect(surfaces.pendingRoute == .needs(project: "p-1", need: "n-1"))
         #expect(await Wait.until { surfaces.notificationNotSent == .faceIDTooLate })
 
-        // Face ID opens the session while the button waits: it goes on, to a card this test's Mac never lists, and is
-        // not said to have come too late.
-        surfaces.pushTapped(try button())
-        #expect(surfaces.notificationNotSent == nil)
+        // Face ID opens the session while the button waits: it goes on, past Face ID, to a card this test's Mac never
+        // lists, and what it says names the card, not Face ID (#1254). Its wait for Face ID is a minute, so the session
+        // opens within it however slow the run; what ends the button is its own wait for the card.
+        let patient = PhoneSurfaces(
+            link: phone.link, records: records, notifications: StandInCentre(), activityControl: AppCallsTests.StandInActivities(),
+            activitiesFile: nil, buttonWaits: (faceID: .seconds(60), card: .zero))
+        patient.pushTapped(try button())
+        #expect(patient.notificationNotSent == nil)
         await phone.keyring.session.open()
         #expect(phone.keyring.session.state == .open && phone.link.isOpenForIntents)
-        #expect(!(await Wait.until(4) { surfaces.notificationNotSent == .faceIDTooLate }))
+        #expect(await Wait.until { patient.notificationNotSent == .cardTooLate }, "past Face ID, the card's wait ran out")
         phone.keyring.session.end(.lockButton)
 
         // The pairing turns "not known yet" while a button waits at the gate, with its record found: the gate stays shut,

@@ -288,6 +288,48 @@ struct NotificationsTests {
         #expect(answers(transport).isEmpty)
     }
 
+    /// **Each wait says which of the two ran out** (#1254): the wait for Face ID and the wait for the card end in
+    /// outcomes of their own, so that Needs you names what held the button up. A card that does not come once Face ID
+    /// has opened pi² is the card's (`cardTooLate`), also when Face ID came part way through its own wait; a Face ID that
+    /// does not come is Face ID's (`faceIDTooLate`), whether the card was there or not. None of them sends anything or
+    /// takes the record: the card answers it. Each wait that must not run out is a minute long, so nothing here hangs on
+    /// how fast the run is.
+    @Test func eachWaitSaysWhichOfTheTwoRanOut() async throws {
+        let transport = CardTransport(needs: [needJSON("other", kind: "approval")])
+        let engine = session(on: transport)
+
+        // The card's side: pi² is open at once, and the card never comes.
+        let atOnce = response(.deny)
+        #expect(await PushActions.run(
+            atOnce, session: engine, isOpen: { true }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .seconds(60), cardWithin: .milliseconds(300)) == .cardTooLate)
+        #expect(try records.read(try #require(atOnce.notice)) != nil, "not taken: the card answers it")
+
+        // Face ID's side: it opens pi² part way through its wait, and the button goes on past it to the card's wait,
+        // which is the one that runs out, and the one named.
+        let open = Mutex(false)
+        let later = response(.deny)
+        async let run: PushActions.NotSent? = PushActions.run(
+            later, session: engine, isOpen: { open.withLock { $0 } }, outbox: nil, mailbox: nil, records: records,
+            takeAway: { _ in }, faceIDWithin: .seconds(60), cardWithin: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(300))
+        open.withLock { $0 = true }
+        #expect(await run == .cardTooLate, "Face ID opened pi²: it did not hold the button up")
+        #expect(try records.read(try #require(later.notice)) != nil)
+
+        // Face ID that never comes is Face ID's, with the card there or not: the button never reached the card's wait.
+        let withCard = CardTransport(needs: [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])])
+        for each in [engine, session(on: withCard)] {
+            #expect(await PushActions.run(
+                response(.deny), session: each, isOpen: { false }, outbox: nil, mailbox: nil, records: records,
+                takeAway: { _ in }, faceIDWithin: .milliseconds(300), cardWithin: .seconds(60)) == .faceIDTooLate)
+        }
+        #expect(answers(transport).isEmpty && answers(withCard).isEmpty)
+        #expect(PushActions.NotSent.cardTooLate.words
+            == "pi² did not get that notification's card in time, so nothing was sent from it. If it still needs you, answer it on its card when it shows here.")
+        #expect(PushActions.cardLimit == .seconds(10))
+    }
+
     /// **Allow once acts only after the card has shown the whole call** (4.5): on a call partly hidden from the phone
     /// it sends nothing, where Deny still does — a harmful end cut off after a harmless start is never allowed unseen.
     @Test func allowOnceActsOnlyOnACallTheCardShowsWhole() async throws {
