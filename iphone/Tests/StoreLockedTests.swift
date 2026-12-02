@@ -46,10 +46,17 @@ struct StoreLockedTests {
         var parts: [Set<StorePart>] = []
     }
 
+    /// The wall clock and the system's uptime, which time moves together and a change of the clock moves apart.
     @MainActor
     final class Clock {
         var date = Date(timeIntervalSince1970: 1_790_000_000)
-        func advance(_ seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
+        var uptime: TimeInterval = 1_000
+        func advance(_ seconds: TimeInterval) {
+            date = date.addingTimeInterval(seconds)
+            uptime += seconds
+        }
+        /// The clock set forward or back: the uptime does not move.
+        func set(by seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
     }
 
     let phone = Phone()
@@ -67,7 +74,9 @@ struct StoreLockedTests {
 
     /// The store as a launch makes it, on this phone.
     func launch() -> PhoneStore {
-        PhoneStore(folder: folder, now: { [clock] in clock.date }, protectedDataAvailable: { [phone] in !phone.locked })
+        PhoneStore(
+            folder: folder, now: { [clock] in clock.date }, protectedDataAvailable: { [phone] in !phone.locked },
+            uptime: { [clock] in clock.uptime })
     }
 
     func line(_ object: [String: Any]) -> Data {
@@ -300,6 +309,136 @@ struct StoreLockedTests {
         surfaces.swept(swept)
         #expect(widgets.file.read() == nil)
         #expect(store.sweep().isEmpty, "reported once")
+    }
+
+    /// A store wiped as unreadable inside `open(key:)` (Face ID given more than a minute after a launch that found it
+    /// unreadable, no sweep between) is reported as it happens (#1254): the widgets' file and the share sheet's drafts
+    /// of before the wipe go then, and what is made after it (the Mac's state written to the widgets, a new draft) is not
+    /// cleared by a later sweep.
+    @Test func aWipeInOpenIsReportedAsItHappensAndNeverAgain() async throws {
+        defer { cleanUp() }
+        _ = try fill()
+        let widgets = try AppCallsTests.Widgets()
+        let snapshot = WidgetsSnapshot(
+            needs: [], activity: [], projects: [], agents: [], usage: nil, limits: nil, heardAt: Date(), macName: "Test Mac")
+        try widgets.file.write(snapshot)
+        let drop = ShareDrop(folder: try AppCallsTests.folder("share"))
+        defer { drop.wipe() }
+        let destination = AppCallsTests.orchestrator
+        let before = ShareDraft(writtenAt: Date(), destination: destination, text: "Shared before", attachments: [])
+        try drop.add(before)
+        let surfaces = PhoneSurfaces(
+            session: AppSession(), widgets: widgets.publisher, share: drop, paired: { true }, lastHeard: { nil },
+            shareWay: { .none }, keep: { _, _ in })
+
+        // The launch, as `Pi2App.init` makes it: the store unreadable with the phone unlocked, not wiped yet (two reads
+        // for the store's own read, two for the sweep's).
+        phone.failNext(4)
+        let store = launch()
+        surfaces.swept(store.sweep())
+        store.sweepWhenUnlocked(center: NotificationCenter()) { [surfaces] in surfaces.swept($0) }
+        #expect(!store.isRead && widgets.file.read() != nil)
+
+        // Face ID a minute later: the read in `open` wipes it, and the wipe is reported then.
+        clock.advance(PhoneStore.unreadableWait + 1)
+        phone.failNext(2)
+        store.open(key: key, noticePairing: pairing)
+        #expect(store.lastWipe == .unreadable && store.isOpen)
+        #expect(widgets.file.read() == nil, "the widgets' file of before the wipe goes at the wipe")
+        #expect(drop.all().isEmpty, "and so do the drafts of before it")
+
+        // The session goes on: the Mac's state comes and is kept, the widgets are written, something is shared.
+        store.take(lines: line(["event": "projects", "projects": [["id": "p-1", "name": "A project"]]]))
+        store.saveNow()
+        try widgets.file.write(snapshot)
+        let after = ShareDraft(writtenAt: Date(), destination: destination, text: "Shared after", attachments: [])
+        try drop.add(after)
+
+        // The next return to the foreground: nothing more is reported, and nothing made after the wipe goes.
+        clock.advance(600)
+        let swept = store.sweep()
+        #expect(swept.isEmpty)
+        surfaces.swept(swept)
+        #expect(widgets.file.read() != nil)
+        #expect(drop.all().map(\.id) == [after.id])
+        #expect(store.folder.has(PhoneStore.cacheFile))
+        store.close()
+    }
+
+    /// The minute a store must stay unreadable before it is wiped is one unbroken spell unlocked, on a clock that does
+    /// not jump (#1254): a sighting just after one lock and another just after a lock an hour later wipe nothing, nor
+    /// does a clock set forward; a whole minute unlocked and unreadable does.
+    @Test func theMinuteUnreadableIsOneSpellUnlockedOnAClockThatDoesNotJump() async throws {
+        defer { cleanUp() }
+        _ = try fill()
+
+        // A sighting, then the phone seen locked by a read: forgotten.
+        phone.failNext(2)
+        let store = launch()
+        #expect(!store.isRead)
+        phone.locked = true
+        clock.advance(3_600)
+        #expect(store.sweep().isEmpty)
+        phone.locked = false
+        phone.failNext(2)
+        #expect(store.sweep().isEmpty)
+        #expect(!store.isRead && store.lastWipe == nil, "a single sighting after the lock")
+
+        // A lock no read saw, said by iOS: forgotten too. So is one at an unlock.
+        let center = NotificationCenter()
+        store.sweepWhenUnlocked(center: center) { _ in }
+        await Self.deliver(UIApplication.protectedDataWillBecomeUnavailableNotification, on: center)
+        clock.advance(3_600)
+        phone.failNext(2)
+        #expect(store.sweep().isEmpty)
+        #expect(store.lastWipe == nil)
+        clock.advance(3_600)
+        phone.failNext(2)
+        await Self.deliver(UIApplication.protectedDataDidBecomeAvailableNotification, on: center)
+        phone.failNext(2)
+        #expect(store.sweep().isEmpty)
+        #expect(store.lastWipe == nil, "the unlock began the spell again")
+
+        // The clock set an hour forward: the uptime has not moved.
+        clock.set(by: 3_600)
+        phone.failNext(2)
+        #expect(store.sweep().isEmpty)
+        #expect(store.lastWipe == nil && store.folder.exists)
+
+        // A read that succeeds forgets it as well.
+        #expect(store.sweep().isEmpty)
+        #expect(store.isRead && store.lastWipe == nil)
+
+        // A whole minute unlocked and unreadable: wiped.
+        phone.failNext(2)
+        let broken = launch()
+        clock.advance(30)
+        phone.failNext(2)
+        #expect(broken.sweep().isEmpty && broken.lastWipe == nil)
+        clock.advance(PhoneStore.unreadableWait - 30)
+        phone.failNext(2)
+        #expect(broken.sweep() == Set(StorePart.allCases))
+        #expect(broken.lastWipe == .unreadable && !broken.folder.exists)
+    }
+
+    /// Posts `name` on `center` and waits until the observers on the main queue have had it: a second notice posted
+    /// after it is had after it.
+    static func deliver(_ name: Notification.Name, on center: NotificationCenter) async {
+        final class Had: @unchecked Sendable {
+            private let lock = NSLock()
+            private var had = false
+            var value: Bool {
+                get { lock.withLock { had } }
+                set { lock.withLock { had = newValue } }
+            }
+        }
+        let had = Had()
+        let marker = Notification.Name("pi2.test.delivered")
+        let observer = center.addObserver(forName: marker, object: nil, queue: .main) { _ in had.value = true }
+        defer { center.removeObserver(observer) }
+        center.post(name: name, object: nil)
+        center.post(name: marker, object: nil)
+        #expect(await Wait.until { had.value })
     }
 
     /// What `Pi2App.init` has done at each unlock since #1240 (`store.sweepWhenUnlocked { surfaces.swept($0) }`), made
