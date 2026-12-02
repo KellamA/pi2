@@ -1040,10 +1040,11 @@ extension DemoTests {
         #expect(started.finished == 0)
         #expect(abs(started.date.timeIntervalSinceNow) < 60, "dated now, since the demo's state is the demo's own")
 
-        // The demo left: the widgets go back to saying to open pi², and nothing of the demo's stays in the file.
+        // The demo left: the widgets go back to saying to open pi², nothing of the demo's stays in the file, and the
+        // Live Activity turned on in the demo ends with it, its follow list the demo's.
         session.connection = .notPaired
         #expect(try await eventually { surfaces.movedToBackground(); return file.read() == nil })
-        await surfaces.activities.turnOff(project.id)
-        #expect(control.running.isEmpty)
+        #expect(try await eventually { control.calls.last == "endAll" && control.running.isEmpty }, "the demo's Live Activity ends with the demo")
+        #expect(!surfaces.activities.isOn(project.id))
     }
 }

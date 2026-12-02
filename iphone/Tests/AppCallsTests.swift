@@ -498,6 +498,17 @@ struct AppCallsTests {
         #expect(ProjectActivityRefusal.notAllowed.words == "Live Activities are off for pi². Turn them on in Settings › pi² › Live Activities.")
     }
 
+    /// The switch follows a project wherever its numbers are: a paired Mac's, which may be out of reach, and the demo's
+    /// own (#1210). With no Mac paired and no demo there is nothing for it to follow.
+    @Test func theSwitchCanBeTurnedInTheDemoToo() {
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .connected(.home)))
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .outOfReach(lastSeen: nil)))
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .connecting))
+        #expect(ProjectLiveActivitySection.available(allowed: true, connection: .demo), "the demo's own numbers are there to follow")
+        #expect(!ProjectLiveActivitySection.available(allowed: true, connection: .notPaired), "nothing to follow")
+        #expect(!ProjectLiveActivitySection.available(allowed: false, connection: .demo), "iOS has pi²'s Live Activities off")
+    }
+
     // MARK: - The Outbox (#692)
 
     @Test func theOutboxIsARouteAndItsLineShowsWhileSomethingWaits() throws {

@@ -200,9 +200,11 @@ final class PhoneSurfaces {
             widgets.clear()
         }
         if before == .demo, seen.connection != .demo {
-            // The demo is left: its numbers go with it, and the app's own notifications come back.
+            // The demo is left: its numbers go with it, so do the Live Activities a project's switch turned on there, and
+            // the app's own notifications come back.
             widgets.clear()
             notificationsBack()
+            Task { await activities.endAll() }
         }
         followNeeds(seen)
         if inForeground, seen.paired, !activities.followed.isEmpty { Task { await activities.reconcile() } }
