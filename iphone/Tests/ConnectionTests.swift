@@ -31,7 +31,21 @@ struct ConnectionTests {
         return PairedPhone(mac: mac, keys: keys, store: store, record: record)
     }
 
-    static func connection(_ paired: PairedPhone, routes: Routes = PairingTests.routes()) throws -> RemoteConnection {
+    /// The pairing tests' paths, with room in the relay client for every event an in-memory relay can bring at once
+    /// (#1273). The relays of these tests (`PassingRelay` above all) pass the Mac's lines with no network between: the
+    /// recorded session the test Mac sends at an attach is some 800 lines, 1.2 MB, at once. A runner busy enough that the
+    /// relay path reads none of them for a while would have the client drop what passes its buffer, close the socket and
+    /// open another (`RelayOptions.eventBuffer`, as it is meant to), and a test counting sockets, attaches or requests
+    /// would count one more. What a dropped socket does is tested where it is meant to be (`aDropTheClientCouldNot…`).
+    static func routes() -> Routes {
+        var routes = PairingTests.routes()
+        routes.relayOptions.eventBuffer = inMemoryRelayEvents
+        return routes
+    }
+
+    static let inMemoryRelayEvents = 100_000
+
+    static func connection(_ paired: PairedPhone, routes: Routes = ConnectionTests.routes()) throws -> RemoteConnection {
         let connection = try RemoteConnection(record: paired.record, keys: try #require(try paired.keys.keys()), keyStore: paired.keys, store: paired.store, routes: routes)
         connection.backoff = RelayBackoff(first: 100, longest: 400)
         return connection
@@ -251,7 +265,7 @@ struct ConnectionTests {
     @Test func homeIsFoundByItsTagAlone() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         routes.homeFinder = TagFinder(endpoint: paired.mac.endpoint, advertised: HomeTag.tag(key: paired.mac.homeKey, pairing: paired.mac.pairing, date: Date()))
         // No address kept, so only the finder can reach the Mac.
         var record = paired.record
@@ -533,7 +547,7 @@ struct ConnectionTests {
     func theSessionsEndIsSaid(slowLink: Bool) async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         if slowLink { routes.dialer = SlowDialer() }
         let connection = try Self.connection(paired, routes: routes)
         connection.start()
@@ -549,7 +563,7 @@ struct ConnectionTests {
     func aRelaysStopIsShownAndNothingIsForgotten(word: String) async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         let relay = LyingRelay(.refuse(word))
         routes.relayConnector = relay
         var record = paired.record
@@ -567,7 +581,7 @@ struct ConnectionTests {
     func aMacsNoticeSentToThePhoneIsNotBelieved(lie: String) async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         var options = RelayOptions()
         options.backoff = RelayBackoff(first: 50, longest: 100)
         routes.relayOptions = options
@@ -593,10 +607,13 @@ struct ConnectionTests {
         _ paired: PairedPhone, relay: any RelayConnector, leaveWithin: Duration = .seconds(10), pushTokens: PushTokenSource? = nil,
         relayOptions: RelayOptions? = nil, activityTokens: ActivityTokenSource? = nil
     ) throws -> RemoteConnection {
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         routes.relayConnector = relay
         routes.leaveWithin = leaveWithin
-        if let relayOptions { routes.relayOptions = relayOptions }
+        if let relayOptions {
+            routes.relayOptions = relayOptions
+            routes.relayOptions.eventBuffer = Self.inMemoryRelayEvents
+        }
         var record = paired.record
         record.relay = "wss://relay.example.dev/v1"
         return try RemoteConnection(
@@ -709,7 +726,7 @@ struct ConnectionTests {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
         let relay = UnreachableRelay()
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         routes.relayConnector = relay
         routes.leaveWithin = .seconds(10)
         var record = paired.record
@@ -1382,7 +1399,7 @@ struct ConnectionTests {
 
     /// A connection with both paths: the home path's dial through `dialer`, and a relay that is `relay`.
     static func connection(_ paired: PairedPhone, relay: any RelayConnector, dialer: any Dialer) throws -> RemoteConnection {
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         routes.relayConnector = relay
         routes.dialer = dialer
         var record = paired.record
@@ -1466,8 +1483,14 @@ struct ConnectionTests {
         try await Task.sleep(for: .seconds(1))
         #expect(Self.isConnected(connection))
         #expect(try Self.presenceSignedOncePerChannel(paired) == nil)
-        #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [1, 0], "one session, and none ended")
-        if case .connected(.direct, _) = connection.connection {
+        // When the relay's channel comes first, as on a busy runner, the session then moves to the Mac's address at once
+        // (5.8): an attach that resumes the one session, not a second (#1273, which a count of attaches took for one).
+        let (opened, resumed, ends) = paired.mac.state.withLock { state in
+            (state.attaches.filter { $0.session == nil }.count, state.attaches.filter { $0.session != nil }.count, state.sessionEnds)
+        }
+        #expect(opened == 1 && ends == 0, "one session, and none ended: \(opened) opened, \(ends) ended")
+        #expect(resumed <= 1, "resumed once at most, by the move: \(resumed)")
+        if resumed == 0, case .connected(.direct, _) = connection.connection {
             #expect(relay.fromPhone.withLock { $0 }.allSatisfy { $0 == 1 }, "the relay's channel carried the handshake's first message alone: no attach, no bye")
         }
     }
@@ -1537,7 +1560,7 @@ struct ConnectionTests {
     @Test func withNoAddressTheSessionStaysOnTheRelay() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        var routes = PairingTests.routes()
+        var routes = ConnectionTests.routes()
         routes.relayConnector = PassingRelay(.connected(paired.mac))
         // No Bonjour finder and no address kept: only the relay can reach the Mac.
         var record = paired.record
@@ -1923,6 +1946,40 @@ struct ConnectionTests {
         #expect(await Wait.until { kept.connections.withLock { $0 } == 2 && session.status.ready })
     }
 
+    /// The client drops the events its reader has not taken past `RelayOptions.eventBuffer`, closes that socket and opens
+    /// another, and the drop of the socket closed is among the events dropped (remotekit.md; #1273, the failures on
+    /// GitHub's runners): the relay path hears of no drop. It takes the next socket's opening for one, so that the channel
+    /// on the socket that went is closed, rather than left open with nothing to carry it.
+    @Test func aDropTheClientCouldNotReportClosesTheChannelOnThatSocket() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        var record = paired.record
+        record.relay = "wss://relay.example.dev/v1"
+        let relay = FloodingRelay(flood: 8)
+        var options = RelayOptions()
+        options.eventBuffer = 2
+        // Half a second to a second before the next socket: the reader is free again by then.
+        options.backoff = RelayBackoff(first: 1_000, longest: 1_000)
+        // The reader is held at the first ready until the client has closed that socket for the events it could not hold,
+        // and a little longer, so that the client's word of that drop finds its buffer still full.
+        let held = Mutex(false)
+        let path = try RelayPath(
+            mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay, options: options,
+            changed: { status in
+                guard status.ready, !held.withLock({ was in defer { was = true }; return was }) else { return }
+                let end = Date().addingTimeInterval(10)
+                while relay.closed.withLock({ $0 }) == 0, Date() < end { usleep(5_000) }
+                usleep(300_000)
+            })
+        path.start()
+        defer { path.stop() }
+        #expect(await Wait.until(10) { path.status.ready })
+        let link = try await path.openLink(within: .seconds(5))
+        #expect(await Wait.until(10) { relay.closed.withLock { $0 } == 1 }, "the client closed the flooded socket")
+        #expect(await Wait.until(10) { link.inbox.isFinished }, "the channel on the socket that went is closed")
+        #expect(await Wait.until(10) { relay.connections.withLock { $0 } == 2 && path.status.ready }, "and the next socket is ready")
+    }
+
     /// The relay drops a connection kept for a stop just as pi² opens again (#1254, from #1257's read): the drop has
     /// decided to stop that connection when the next session would take it back. The two are decided under one lock, so
     /// the next session is not handed a connection that is then stopped under it, which would leave it no relay until the
@@ -1991,6 +2048,61 @@ struct ConnectionTests {
         let words = problems.map(\.words)
         #expect(Set(words).count == words.count)
         #expect(words.allSatisfy { $0.hasSuffix(".") })
+    }
+}
+
+/// A relay in memory whose first socket, once ready, sends `flood` channel messages at once (#1273): more than a client
+/// with a small event buffer holds for a reader that is busy, so that the client closes that socket and opens another.
+final class FloodingRelay: RelayConnector {
+    let flood: Int
+    let connections = Mutex(0)
+    /// How many of its sockets the client closed.
+    let closed = Mutex(0)
+
+    init(flood: Int) {
+        self.flood = flood
+    }
+
+    func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
+        let number = connections.withLock { count in
+            count += 1
+            return count
+        }
+        return FloodingSocket(relay: self, flood: number == 1 ? flood : 0)
+    }
+}
+
+final class FloodingSocket: RelaySocket {
+    private let relay: FloodingRelay
+    private let flood: Int
+    private let frames = Inbox<RelayFrame>()
+
+    init(relay: FloodingRelay, flood: Int) {
+        self.relay = relay
+        self.flood = flood
+    }
+
+    func send(_ frame: RelayFrame) async throws {
+        guard !frames.isFinished else { throw RelaySocketClosed() }
+        guard case let .text(text) = frame else { return }
+        if text.hasPrefix(#"{"hello""#) {
+            frames.push(.text(JSON.text(.object([("challenge", .string(Base64URL.encode(Bytes.random(32))))]))))
+        } else if text.hasPrefix(#"{"proof""#) {
+            frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
+            for index in 0..<flood { frames.push(.binary(Data([UInt8(index), 1, 2, 3]))) }
+        } else if text.hasPrefix(#"{"ping""#) {
+            frames.push(.text(JSON.text(.object([("pong", .object([]))]))))
+        }
+    }
+
+    func receive() async throws -> RelayFrame {
+        if let frame = await frames.next() { return frame }
+        throw RelaySocketClosed(code: 1000, reason: nil)
+    }
+
+    func close() {
+        if !frames.isFinished { relay.closed.withLock { $0 += 1 } }
+        frames.finish()
     }
 }
 
