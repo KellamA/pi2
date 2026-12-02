@@ -129,7 +129,7 @@ enum StartAgain {
 		usleep(1_000_000)
 		Check.expect(pairing() == atRelay.pairing.text, "nothing is forgotten or registered by itself")
 		guard case .success = app.call("devices.set", .object([("relay", .bool(false))])) else { return Check.expect(false, "the relay switch turned off") }
-		refused("belongs to another relay. Set the relay's address back", "with the relay switch off either: the phone tries the code's relay whatever the switch")
+		refused("belongs to another relay. Set the relay's address back", "with the relay switch off either, though its code would name no relay (#1169): the refusal stands, and says how to put it right")
 		guard case .success = app.call("devices.set", .object([("relay", .bool(true))])) else { return Check.expect(false, "the relay switch turned on again") }
 		_ = relayState("another-relay")
 		guard let secondRevoked = startAgain("at another relay's address") else { return }

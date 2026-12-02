@@ -333,9 +333,9 @@ enum RealEngine {
 
 	static func home675(engine: Child, app: App, home: URL) {
 
-		// The relay switch off: the home path alone, so that pi² Remote dials no relay at 127.0.0.1:9, where any process may
-		// listen (#921's security read); it makes the pairing's id itself, and the payload still names the address.
-		guard case .success = app.call("devices.set", .object([("on", .bool(true)), ("preview", .bool(true)), ("relay", .bool(false)), ("relayAddress", .string("ws://127.0.0.1:9/v1"))])) else {
+		// The relay switch off: the home path alone, so that pi² Remote dials no relay (#921's security read); it makes the
+		// pairing's id itself. No relay's address is set, and none is needed: the code names no relay (#1169).
+		guard case .success = app.call("devices.set", .object([("on", .bool(true)), ("preview", .bool(true)), ("relay", .bool(false))])) else {
 			return Check.expect(false, "remote access turned on")
 		}
 		let opened = app.call("devices.pairStart", within: 180)
@@ -351,7 +351,9 @@ enum RealEngine {
 		}
 		let keyFile = home.appendingPathComponent("remote-keys.json")
 		Check.expect(FileManager.default.fileExists(atPath: keyFile.path), "its keys are in a file in the engine's temporary data folder")
-		Check.expect(PublicKeys.text(payload.identityKey).isEmpty == false && payload.relay == "ws://127.0.0.1:9/v1", "the payload carries the Mac's identity key pi² Remote made")
+		Check.expect(PublicKeys.text(payload.identityKey).isEmpty == false, "the payload carries the Mac's identity key pi² Remote made")
+		// The engine's NO_RELAY, which the phone's reader takes as a relay's address and whose name never resolves (#1169).
+		Check.expect(payload.relay == "wss://no-relay.invalid/v1", "with the relay off and no relay's address, the payload names no relay, in a form the phone reads", payload.relay)
 
 		let address = payload.addresses[0]
 		let port = UInt16(address.split(separator: ":").last!)!

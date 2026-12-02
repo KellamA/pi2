@@ -107,6 +107,25 @@ struct PairingTests {
         #expect(keys.deviceKeysMade.withLock { $0 } == 1)
     }
 
+    /// A code made with the Mac's relay switch off names no relay (#1169): the engine's `NO_RELAY`, a relay's address in
+    /// form, under `.invalid`, which never resolves (RFC 6761). The reader takes it, the join fails at its lookup with
+    /// nothing sent, and the phone pairs over the home path, keeping that address as the relay's, where its relay path
+    /// finds nothing. This build reads it as every build before it does, so a phone already installed pairs with it too.
+    @Test func aCodeThatNamesNoRelayPairsAtHome() async throws {
+        let mac = TestMac()
+        defer { mac.stop() }
+        let address = try await mac.listen()
+        let none = "wss://no-relay.invalid/v1"
+        let payload = try PairingPayload.parse(try mac.payload(relay: none, addresses: [address]).text)
+        #expect(payload.relay == none, "RemoteKit's reader takes it")
+        let keys = MemoryKeyStore(), store = MemoryPairingStore()
+        let typed = mac.typed
+        let record = try await Self.exchange(mac, payload: payload, keys: keys, store: store).run(showDigits: { typed.push($0) })
+        #expect(record.pairing == mac.pairing.text, "paired over the home path")
+        #expect(record.relay == none, "the code's relay is kept as it is")
+        #expect(try store.load() == record)
+    }
+
     @Test func theAttestationIsBoundToTheDeviceKeyAndThisChannel() async throws {
         let mac = TestMac()
         defer { mac.stop() }

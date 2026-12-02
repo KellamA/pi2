@@ -118,7 +118,8 @@ final class RemoteConnection {
     }
 
     /// Ends the session (4.5): says so on the channel (`sessionEnd`), closes it and the relay's connection, and tries no
-    /// more until `start`.
+    /// more until `start`. An attach not yet sent never goes; one waiting for the Mac's answer, a move's or the
+    /// connection's own, is answered, and a session the Mac opened or resumed on it ended there (#1139, #1169).
     func stop() {
         runner?.cancel()
         runner = nil
@@ -283,9 +284,27 @@ final class RemoteConnection {
                     return
                 }
                 let resume = session.flatMap { session in current.map { Attach.Resume(session: session, received: $0.received) } }
-                let outcome = try await Attach.attach(proved, mac: mac, keys: keys, resume: resume, build: build, now: now)
+                // As a move's attach (#1139), and for the same reason (#1169): made in a task of its own, which `stop`'s
+                // cancellation does not reach, and told of it. Stopped before it goes, it never goes, and the channel is
+                // dropped with nothing on it; once sent, its answer is awaited, so that a session the Mac opened or resumed
+                // on it is ended there, rather than left for its resume window when the channel goes.
+                let stopped = AttachStopped()
+                let attaching = Task { [mac = self.mac, keys = self.keys, build = self.build, now = self.now] in
+                    try await Attach.attach(proved, mac: mac, keys: keys, resume: resume, build: build, now: now, going: { !stopped.isSet })
+                }
+                let outcome = try await withTaskCancellationHandler {
+                    try await attaching.value
+                } onCancel: {
+                    stopped.set()
+                }
                 guard !Task.isCancelled else {
-                    if case let .attached(_, channel) = outcome { channel.close() }
+                    // Stopped as the Mac answered: `sessionEnd` now, after the answer, since pi² Remote closes a channel that
+                    // sends a line while its attach waits for the engine.
+                    if case let .attached(_, channel) = outcome {
+                        log.notice("the session was stopped while its attach waited; it is ended at the Mac too")
+                        try? channel.send(.sessionEnd)
+                        channel.close()
+                    }
                     return
                 }
                 switch outcome {

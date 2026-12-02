@@ -1058,6 +1058,110 @@ struct ConnectionTests {
         }
     }
 
+    /// A move answered with a new session in place of the one to resume (#1169): the Mac opens one when the session
+    /// named is gone, as it is when the person's stop ended it over the relay first. It is not kept, since the session
+    /// goes on over the relay, and it is ended at the Mac there and then, not dropped and left for its resume window.
+    @Test func aMoveAnsweredWithANewSessionEndsItThere() async throws {
+        let paired = try await Self.paired(TestMac.Rules(resumes: false))
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let connection = try Self.connection(paired, relay: relay, dialer: LateDialer(by: .milliseconds(400)))
+        // One round in the time this check waits.
+        connection.moveAgain = .seconds(60)
+        let app = AppSession()
+        let transport = connection.transport()
+        app.start(transport, as: .connecting)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
+        #expect(
+            await Wait.until(30) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
+            "the new session the move was answered with is ended at the Mac: \(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] })")
+        #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [2, 1], "attached over the relay, a new session at the address, ended")
+        #expect(connection.connection == .connected(.relay, relayReachable: true), "the session goes on over the relay: \(connection.connection)")
+        #expect(connection.transport() === transport, "the same session, so the same transport")
+    }
+
+    /// The other order of #1139's race (#1169): the person stops while a move's attach waits, and the stop's `sessionEnd`
+    /// over the relay reaches the Mac first, so the Mac answers the move with a new session rather than resuming the one
+    /// it ended (here, a Mac that resumes nothing). That one is ended too: both sessions end at the Mac.
+    @Test func aStopWhileAMoveWaitsEndsANewSessionTheMacOpenedThere() async throws {
+        let paired = try await Self.paired(TestMac.Rules(resumes: false, resumeAnswerAfter: .milliseconds(1_500)))
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let connection = try Self.connection(paired, relay: relay, dialer: LateDialer(by: .milliseconds(400)))
+        connection.moveAgain = .milliseconds(100)
+        let app = AppSession()
+        app.start(connection.transport(), as: .connecting)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
+        #expect(
+            await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 2 },
+            "the move's attach reaches the Mac at its address, which has not answered it yet")
+        connection.stop()
+
+        #expect(
+            await Wait.until(10) { paired.mac.state.withLock { $0.sessionEnds } == 2 },
+            "the relay's session ends at the stop, and the new one the Mac opened at the address once it answered: \(paired.mac.state.withLock { $0.sessionEnds }) sessionEnd(s)")
+        #expect(paired.mac.state.withLock { $0.attachedCount } == 2)
+        try await Task.sleep(for: .milliseconds(1_000))
+        if case .outOfReach = connection.connection {} else {
+            Issue.record("the bar says \(connection.connection) over the session the person ended")
+        }
+    }
+
+    /// The session ends (`stop`, 4.5) while the connection's own first attach waits for the Mac's answer (#1169), as a
+    /// move's can (#1139): the attach has gone, so the Mac may still open the session. The phone waits for the answer
+    /// and ends the session there, rather than dropping the channel and leaving it to the Mac's resume window. Nothing
+    /// else is opened, and the bar never says connected.
+    @Test func aStopWhileTheFirstAttachWaitsEndsTheSessionAtTheMac() async throws {
+        let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .milliseconds(1_500)))
+        defer { paired.mac.stop() }
+        let connection = try Self.connection(paired)
+        let app = AppSession()
+        app.start(connection.transport(), as: .connecting)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac, which has not answered it yet")
+        #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [0, 0])
+        let links = paired.mac.state.withLock { $0.links.count }
+        connection.stop()
+
+        #expect(
+            await Wait.until(10) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
+            "the session the Mac opened once it answered is ended there: \(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] })")
+        #expect(paired.mac.state.withLock { $0.attachedCount } == 1)
+        try await Task.sleep(for: .milliseconds(1_500))
+        if case .outOfReach = connection.connection {} else {
+            Issue.record("the bar says \(connection.connection) over the session the person ended")
+        }
+        #expect(paired.mac.state.withLock { $0.links.count } == links, "no new connection to the Mac")
+    }
+
+    /// The session ends (`stop`) while the connection's first attach is being signed, before it goes (#1169): it never
+    /// goes, so the Mac opens nothing.
+    @Test func aStopBeforeTheFirstAttachGoesSendsNoAttach() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let presence = try #require(paired.keys.software?.softwarePresence)
+        let signed = presence.begun.withLock { $0 }
+        presence.signDelay.withLock { $0 = .milliseconds(2_000) }
+        let connection = try Self.connection(paired)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until(30) { presence.begun.withLock { $0 } > signed }, "the attach is being signed")
+        connection.stop()
+
+        // Past the signature's two seconds, and the Mac's answer had one gone.
+        try await Task.sleep(for: .milliseconds(3_000))
+        #expect(paired.mac.state.withLock { $0.attaches.count } == 0, "no attach goes once the person stopped")
+        #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [0, 0])
+        if case .outOfReach = connection.connection {} else {
+            Issue.record("the bar says \(connection.connection) after the stop")
+        }
+    }
+
     @Test func everyProblemHasWordsOfItsOwn() {
         let problems: [ConnectionProblem] = [
             .update, .suspended, .presence, .clock, .faceID(.sessionNotOpen), .faceID(.faceIDNotPassed), .macNotProved, .presenceKeyWaits, .presenceKeyNotTaken, .presenceKeyNoAnswer,
