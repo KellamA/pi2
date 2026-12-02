@@ -23,8 +23,26 @@
      signed build knows it (docs/iphone.md 3.2; `KeychainGroup`).
      PI2KeychainOwnGroup: the app's own Keychain group, its application identifier, which the extension cannot read and
      every other item of the phone's names (3.2, #1086; `KeychainGroup.own`). It is the first group pi2.entitlements
-     lists, which scripts/iphone-release checks. -->
+     lists, which scripts/iphone-release checks.
+     PI2PushEnvironment: which of Apple's two push services the phone's device token is from, as the build says it
+     (PI2_PUSH_ENVIRONMENT in the project: `development` in Debug, `production` in Release, since a TestFlight or App
+     Store build is signed with the distribution profile's `aps-environment`, production, and a Debug build with a
+     development one; #1202). The phone gives it to the relay beside its token (`token { apns, environment }`,
+     docs/iphone.md 5.3; `PushEnvironment.current`), and the relay sends that token's pushes to that service. It is no
+     secret and grants nothing: a wrong one only means Apple refuses that phone's pushes.
+     INAlternativeAppNames: "pi squared", the name a person says for pi², so that Siri takes it for the app in the
+     Shortcuts' phrases (`\(.applicationName)` in PiShortcuts, #701). The display name, "pi²", is not repeated here, as
+     Apple asks; the hint says how the first word sounds. -->
 <dict>
+	<key>INAlternativeAppNames</key>
+	<array>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>pi squared</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>pie squared</string>
+		</dict>
+	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSBonjourServices</key>
@@ -35,6 +53,8 @@
 	<string>$(AppIdentifierPrefix)group.dev.pi2.ios</string>
 	<key>PI2KeychainOwnGroup</key>
 	<string>$(AppIdentifierPrefix)dev.pi2.ios</string>
+	<key>PI2PushEnvironment</key>
+	<string>$(PI2_PUSH_ENVIRONMENT)</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>
