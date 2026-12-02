@@ -2730,6 +2730,64 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.ok(devicesEvent().relayWordAwaited === undefined && helperWanted() === false, "pi² Remote could not be asked: nothing awaited, nothing wanted");
 	step("with a pairing held and no phone, a new relay address or the page opening has pi² Remote asked where the pairing is registered, without holding the request: wanted meanwhile, the page told no code is offered until it says, then told where; not asked again while a word is kept, nor within the minute; a pi² Remote that cannot start leaves nothing awaited (#1199)");
 
+	// From here, a pairing this engine registers at `at`, with pi² Remote's word that it is registered here.
+	const hereWord = (state: string, more: Record<string, unknown> = {}) => ({ available: state === "ready", state, registered: "here", address: at, ...more });
+	Object.assign(remoteHooks, {
+		ready: async () => ({ addresses: ["127.0.0.1:4242"] }),
+		relayWord: async (_within: number, wantSettled?: boolean) => (wantSettled === true ? settled : first),
+		lastRelayWord: () => first,
+	});
+	const registerFresh = async () => {
+		await from(b64url(randomBytes(16)), []);
+		await harness.commit(async (tx) => void ((await tx.doc(Devices)).pairing = null), context);
+		await rewire();
+		first = { available: false, state: "unavailable", reason: "no-pairing", address: at };
+		reset();
+		const made = await pairStart();
+		await cancel();
+		assert.ok(made !== null && made === devicesState().pairing && made === registers[0], "a pairing registered by this engine");
+		return made!;
+	};
+	const later = async <T>(by: number, body: () => Promise<T>): Promise<T> => {
+		const realNow = Date.now;
+		Date.now = () => realNow() + by;
+		try {
+			return await body();
+		} finally {
+			Date.now = realNow;
+		}
+	};
+
+	// (8) Two codes asked for at once at the nine-minute edge (#1220's security read): the first waits for pi² Remote,
+	// the second closes the first's placeholder and opens a code on the pairing, still young; the nine minutes pass, and
+	// the first goes on. It must not forget the pairing the second's open code names.
+	const overlapped = await registerFresh();
+	let letFirstOn = () => {};
+	const firstHeld = new Promise<void>((resolve) => (letFirstOn = resolve));
+	let readyCalls = 0;
+	remoteHooks.ready = async () => {
+		readyCalls += 1;
+		if (readyCalls === 1) await firstHeld;
+		return { addresses: ["127.0.0.1:4242"] };
+	};
+	first = hereWord("ready");
+	settled = hereWord("ready");
+	reset();
+	const firstCode = deviceRequests["devices.pairStart"]!({}, client);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	const secondCode = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+	assert.equal(new URL(secondCode.payload).searchParams.get("p"), overlapped, "the second code names the pairing, still young");
+	await later(PENDING_FRESH_MS + 1_000, async () => {
+		letFirstOn();
+		await assert.rejects(firstCode, /closed while it started/, "the first, its placeholder closed by the second, stops");
+	});
+	assert.equal(devicesState().pairing, overlapped, "the pairing the open code names is kept");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), `nothing forgotten or registered: ${told.map((event) => event.kind).join(" ")}`);
+	assert.notEqual(devicesEvent().pairingWindow, null, "and the second code's window is still open");
+	await cancel();
+	remoteHooks.ready = async () => ({ addresses: ["127.0.0.1:4242"] });
+	step("two codes asked for at once at the nine-minute edge: the one whose placeholder the other closed forgets nothing, and the other's open code keeps the pairing it names (#1220's security read)");
+
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
 }

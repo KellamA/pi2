@@ -1710,6 +1710,9 @@ async function pairStart(): Promise<{ payload: string; expires: number }> {
 			// to keep, a new one is registered below, as a first pairing does; with phones paired, the person starts again.
 			if (relayOn && word?.registered === "here") {
 				const renew = await renewalDue(state.pairing, word);
+				// Another code asked for meanwhile closed this one's placeholder, and may have opened a window on this very
+				// pairing: this call forgets nothing (#1220's security read).
+				if (window?.secret !== secret) throw new Error("The pairing was closed while it started.");
 				if (renew !== null) await renewPairing(state.pairing, renew);
 				else if (unknownAtRelayNow() !== null) throw new Error(PAIRING_UNKNOWN_AT_RELAY);
 			}
@@ -1896,7 +1899,9 @@ async function renewalDue(pairing: string, word: Record<string, unknown>): Promi
  */
 async function renewPairing(pairing: string, why: string): Promise<void> {
 	const address = state.relay;
-	const moved = (doc: Readonly<DevicesState>) => doc.pairing !== pairing || doc.relay !== address || !doc.remote.relay || !nothingToKeep(doc);
+	// Nor while a window is open on the pairing: its code names it (#1220's security read).
+	const moved = (doc: Readonly<DevicesState>) =>
+		doc.pairing !== pairing || doc.relay !== address || !doc.remote.relay || !nothingToKeep(doc) || (window !== null && window.pairing === pairing);
 	if (moved(state)) throw new Error(RENEW_CHANGED);
 	await change((doc) => {
 		if (moved(doc)) throw new Error(RENEW_CHANGED);
