@@ -74,7 +74,11 @@
 //   followed on its line by an option cluster holding `m`, a word with `=` whose name part is not a plain name, or a
 //   word that is an expansion (`"$@"`); or holds `alias` as a word: then the script resolves no name. Not caught: such
 //   a declarer reached by a name the text does not spell, as zsh's `functions -c`, `enable` or `disable` could give
-//   it (the third read of #1196).
+//   it (the third read of #1196). What an honest edit meets: in build.sh or release.sh, a line where one of those words
+//   is followed by a word holding `$`, `*`, `?` or `[`, even inside a string (`echo "local copy: $dir"`), or the word
+//   `alias` anywhere outside a comment, makes `"$NODE"` or `"$SPARKLE_BIN"` fail as "a command whose name this check
+//   cannot resolve". Write the text without that word (`echo "copy: $dir"`), or put it in a comment, and never
+//   `alias`; a declarer of a plain name (`local x=$1`) is fine.
 // - Code kept in a variable's value and run by an expansion, `eval` without the word: bash runs the `$(cmd)` of
 //   `x='a[$(cmd)]'` where `(( x ))`, `$(( x ))` or `[[ $x -eq 0 ]]` reads it as a number; zsh's `${(e)x}`; bash 5's
 //   `${x@P}`. Not looked for (the delta read of #1196).
@@ -1176,10 +1180,12 @@ function follow(sources, readScript) {
 		// #1196): a script with one resolves none. Looked for in the text as the shell puts it together, wherever the word
 		// stands, so after any word before it (zsh's `noglob`, `nocorrect`) and inside any string, a trap's or `sh -c`'s
 		// among them (the third read): the declarer as a word, then on the rest of its line an option cluster holding `m`,
-		// a word with `=` whose name part is not a plain name, or a word that is an expansion (`typeset "$@"` in a function,
-		// whose caller gives it `-m`); or `alias` anywhere, since zsh expands an alias in a script (`alias ts=typeset`).
-		const anyName = joined.split('\n').some(line => [...line.matchAll(/(?<![\w./-])(?:typeset|declare|local|export|readonly|integer|float|private)(?![\w-])(.*)$/g)].some(([, rest]) =>
-			rest.split(/[\s;&|()]+/).some(word => /^[-+][a-zA-Z]*m/.test(word) || (word.includes('=') ? !/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(word.split('=')[0].replace(/\+$/, '')) : word.startsWith('$'))),
+		// a word with `=` whose name part is not a plain name, or a word without one that holds an expansion or a pattern
+		// (`typeset "$@"` in a function whose caller gives it `-m`; `typeset -T NO"$x" nd`, which ties a name it puts
+		// together to an array: the fourth read); or `alias` anywhere, since zsh expands an alias in a script. A declarer
+		// word with `)`, `;`, `&` or `|` right after it has no words and sets nothing (build.sh's `echo local).$(date …)`).
+		const anyName = joined.split('\n').some(line => [...line.matchAll(/(?<![\w./-])(?:typeset|declare|local|export|readonly|integer|float|private)(?![\w-])(?!\s*[;&|)])(.*)$/g)].some(([, rest]) =>
+			rest.split(/[\s;&|()]+/).some(word => /^[-+][a-zA-Z]*m/.test(word) || (word.includes('=') ? !/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(word.split('=')[0].replace(/\+$/, '')) : /[$*?[]/.test(word))),
 		)) || /(?<![\w./-])alias(?![\w-])/.test(joined);
 		const plainly = name => {
 			if (sources || anyName) return false;
@@ -3806,6 +3812,8 @@ const PLANTS = [
 		'noglob typeset -m NOD?=./fetch-tools', "nocorrect typeset -m 'NOD?=./fetch-tools'", `trap "typeset -m 'NOD?=./fetch-tools'" DEBUG`,
 		// And two more of the same setter: an alias zsh expands in a script, and a function that hands its words on.
 		"alias ts=typeset\nts -m 'NOD?=./fetch-tools'", "set3() { typeset \"$@\"; }\nset3 -m 'NOD?=./fetch-tools'",
+		// The fourth read: zsh's -T ties a name it puts together to an array, set on the next line.
+		'read -r x <<<DE\ntypeset -T NO"$x" nd\nnd=(./fetch-tools)',
 	].map(line => ({
 		what: `build.sh runs "$NODE" after ${line}`,
 		scripts: { 'app/build.sh': replace(/^NODE="\$\(command -v node\)"$/m, node => `${node}\n${line}`), 'app/fetch-tools': () => '#!/bin/zsh\nnpm install\n' },
