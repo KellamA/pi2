@@ -10,18 +10,28 @@ import Foundation
 ///   marked as well, so that neither an iCloud backup nor a computer's holds the cache or the Outbox.
 /// - **Nothing outside it**: every write is atomic within the folder, and wiping removes the folder whole.
 ///
+/// - **Locked**: while the phone is locked, or before its first unlock, no file of it can be read or written, but the
+///   folder's names can still be listed and its files removed. `load(_:)` tells a file that is not there from one that
+///   is there and cannot be read (#1240).
+///
 /// It holds no key: what is secret in the store is sealed with the cache key (`StoreSeal`), which `Keys/` keeps.
 struct StoreFolder: Sendable, Equatable {
     let url: URL
+    /// How a file's bytes are read: `Data(contentsOf:)`, or in a test one that fails as a locked phone's does, since the
+    /// simulator does not enforce file protection.
+    let reader: @Sendable (URL) throws -> Data
 
     /// The protection class of the folder and of every file in it.
     static let protection = FileProtectionType.complete
     /// How every file is written: whole or not at all, with that protection class.
     static let fileOptions: Data.WritingOptions = [.atomic, .completeFileProtection]
 
-    init(_ url: URL) {
+    init(_ url: URL, reader: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }) {
         self.url = url
+        self.reader = reader
     }
+
+    static func == (a: StoreFolder, b: StoreFolder) -> Bool { a.url == b.url }
 
     /// `Library/Application Support/Store` in the app's container: the store's place in the app.
     static var standard: StoreFolder {
@@ -50,9 +60,30 @@ struct StoreFolder: Sendable, Equatable {
         try Self.excludeFromBackup(file)
     }
 
+    /// What reading a file found.
+    enum Loaded: Equatable, Sendable {
+        case data(Data)
+        /// No such file.
+        case missing
+        /// The file is there and could not be read: the phone is locked, or has not been unlocked since it started, or
+        /// the file is broken. Only whether the phone is locked tells which (`PhoneStore`).
+        case unreadable
+    }
+
+    /// The file `name`'s bytes, or whether it is not there or cannot be read.
+    func load(_ name: String) -> Loaded {
+        let file = url.appending(path: name, directoryHint: .notDirectory)
+        do {
+            return .data(try reader(file))
+        } catch {
+            // Its name can be seen while the phone is locked, when its bytes cannot.
+            return has(name) ? .unreadable : .missing
+        }
+    }
+
     /// The file `name`, or nil when it is not there or cannot be read (the phone is locked, say).
     func read(_ name: String) -> Data? {
-        try? Data(contentsOf: url.appending(path: name, directoryHint: .notDirectory))
+        if case .data(let data) = load(name) { data } else { nil }
     }
 
     func has(_ name: String) -> Bool {

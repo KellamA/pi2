@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import os
 import PiModels
+import UIKit
 
 /// What the app asks of ActivityKit for a project's Live Activity (`ProjectActivities`, docs/iphone-app.md, "The Live
 /// Activity"), behind a protocol so that a test stands in for iOS.
@@ -58,6 +59,12 @@ struct SystemProjectActivities: ProjectActivityControl {
 ///
 /// The list is project ids alone, in a file of the app's own container, protected and out of backups, removed with the
 /// pairing. The Mac is not told of it yet (a device request the engine does not have, #689).
+///
+/// A launch while the phone is locked (a background push, an app refresh task) cannot read the file, which is
+/// `NSFileProtectionComplete`: the list is then unread, not empty, until a call finds the phone unlocked
+/// (`refreshAllowed`, as the app comes to the foreground, and every change). While unread nothing is ended for not being
+/// followed and the file is not written over (#1240).
+
 @MainActor
 @Observable
 final class ProjectActivityFollowing {
@@ -75,6 +82,10 @@ final class ProjectActivityFollowing {
     @ObservationIgnored private let file: URL?
     /// When the client last heard from the Mac, for the numbers' `at`: nil while there is nothing of the Mac to count.
     @ObservationIgnored private let heardAt: @MainActor () -> Date?
+    /// Whether the file can be read now: `UIApplication.isProtectedDataAvailable`, or a test's.
+    @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
+    /// Whether `followed` is what the file holds: false while the phone was locked when it was to be read.
+    @ObservationIgnored private var isRead = false
     @ObservationIgnored private var reconciling = false
     @ObservationIgnored private var reconcileAgain = false
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "live-activity")
@@ -85,25 +96,46 @@ final class ProjectActivityFollowing {
             .appending(path: "LiveActivities/followed.json", directoryHint: .notDirectory)
     }
 
-    init(session: AppSession, control: any ProjectActivityControl = SystemProjectActivities(), file: URL? = ProjectActivityFollowing.standardFile, heardAt: @escaping @MainActor () -> Date?) {
+    init(
+        session: AppSession, control: any ProjectActivityControl = SystemProjectActivities(), file: URL? = ProjectActivityFollowing.standardFile,
+        heardAt: @escaping @MainActor () -> Date?,
+        protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
+    ) {
         self.session = session
         self.control = control
         self.file = file
         self.heardAt = heardAt
+        self.protectedDataAvailable = protectedDataAvailable
         allowed = control.areAllowed
-        if let file, let data = try? Data(contentsOf: file), let ids = try? JSONDecoder().decode([String].self, from: data) {
-            followed = Set(ids)
-        }
+        readFollowed()
         #if DEBUG
         if ProjectActivityFollowingDebug.offInIOS { allowed = false }
         #endif
     }
 
+    /// Reads the file, if it is not read yet. Answers whether `followed` is what it holds: false while the phone is
+    /// locked and the file is there. A file that is not there, or does not read while unlocked, is an empty list.
+    @discardableResult
+    private func readFollowed() -> Bool {
+        guard !isRead else { return true }
+        if let file {
+            do {
+                let data = try Data(contentsOf: file)
+                followed = Set((try? JSONDecoder().decode([String].self, from: data)) ?? [])
+            } catch {
+                if FileManager.default.fileExists(atPath: file.path), !protectedDataAvailable() { return false }
+            }
+        }
+        isRead = true
+        return true
+    }
+
     func isOn(_ projectID: String) -> Bool { followed.contains(projectID) }
 
     /// Reads again whether iOS allows Live Activities: as the app comes to the foreground, since the person may have
-    /// changed it in iOS's Settings meanwhile.
+    /// changed it in iOS's Settings meanwhile. The list, if a locked launch could not read it, is read then too.
     func refreshAllowed() {
+        readFollowed()
         allowed = control.areAllowed
         #if DEBUG
         if ProjectActivityFollowingDebug.offInIOS { allowed = false }
@@ -120,7 +152,7 @@ final class ProjectActivityFollowing {
     /// The person turned the project's Live Activity on, in the foreground: it starts with the project's numbers now. On a
     /// refusal the switch shows why and stays off.
     func turnOn(_ project: ProjectRow) async {
-        guard !turning.contains(project.id) else { return }
+        guard readFollowed(), !turning.contains(project.id) else { return }
         turning.insert(project.id)
         defer { turning.remove(project.id) }
         problems[project.id] = nil
@@ -144,7 +176,7 @@ final class ProjectActivityFollowing {
 
     /// The person turned it off: the activity goes at once.
     func turnOff(_ projectID: String) async {
-        guard !turning.contains(projectID) else { return }
+        guard readFollowed(), !turning.contains(projectID) else { return }
         turning.insert(projectID)
         defer { turning.remove(projectID) }
         problems[projectID] = nil
@@ -157,6 +189,8 @@ final class ProjectActivityFollowing {
     /// (iOS ends any after eight hours), the idle ones ended, the rest updated, any not followed ended. A project the Mac
     /// no longer has is no longer followed. Calls while one runs are run once more after it.
     func reconcile() async {
+        // Unread, the list is not known: nothing is ended for not being on it.
+        guard readFollowed() else { return }
         guard !reconciling else {
             reconcileAgain = true
             return
@@ -190,13 +224,14 @@ final class ProjectActivityFollowing {
     /// Ends every activity and forgets what was followed: when the pairing ends or the store is wiped (3.6).
     func endAll() async {
         followed = []
+        isRead = true
         problems = [:]
         if let file { try? FileManager.default.removeItem(at: file) }
         await control.endAll()
     }
 
     private func save() {
-        guard let file else { return }
+        guard let file, isRead else { return }
         do {
             let folder = file.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.complete])
