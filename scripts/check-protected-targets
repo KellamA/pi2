@@ -133,10 +133,19 @@ done
 
 protected_names=$(printf '%s\n' "${TARGETS[@]}" | cut -d'|' -f1 | jq -R . | jq -s .)
 
+# Names and paths go between jq and this script as text. A target whose name, path or sources hold a control character
+# (a tab, a newline) is refused rather than read, since no reading of it here could be trusted; the rest keep their
+# text exactly, a backslash too, as no `@tsv` would (#1187's security read).
+while IFS= read -r name; do
+	fail "the target $name has a control character in its name, path or sources, which this check does not read: name it plainly"
+done < <(jq -r '.targets[] | select([.name, .path, (.sources // [])[]] | map(strings) | any(test("[[:cntrl:]]"))) | .name | @json' "$dump")
+
 # The folder SwiftPM builds a target with no path from, as its PackageBuilder finds it (#1187, from #1184's security read):
 # a plugin's in Plugins, a test's in the first of Tests, Sources, Source, src and srcs that app/ has, and any other's in
-# the first of Sources, Source, src and srcs; there, the folder of its name, or, if there is none and it is the only
-# target of its kind, the whole of that folder (tools 5.9 and later). Each kind's first choice when app/ has none.
+# the first of Sources, Source, src and srcs; there, the entry of its name, matched exactly as SwiftPM matches it, letter
+# case too, or, if there is none and it is the only target of its kind, the whole of that folder (tools 5.9 and later).
+# Each kind's first choice when app/ has none. The names stay in jq, and the folders' entries are given to it as they
+# are (#1187's security read).
 first_folder() {
 	local folder
 	for folder in "$@"; do
@@ -147,19 +156,28 @@ first_folder() {
 sources_folder=$(first_folder Sources Source src srcs)
 tests_folder=$(first_folder Tests Sources Source src srcs)
 plugins_folder=$(first_folder Plugins)
-defaults='{}'
-while IFS=$'\t' read -r name kind count; do
-	case $kind in
-		test) folder=$tests_folder ;;
-		plugin) folder=$plugins_folder ;;
-		*) folder=$sources_folder ;;
-	esac
-	[[ $count == 1 && ! -d $root/app/$folder/$name ]] || folder="$folder/$name"
-	defaults=$(jq -c --arg name "$name" --arg folder "$folder" '. + {($name): $folder}' <<<"$defaults")
-done < <(jq -r 'def kind: if .type == "test" or .type == "plugin" then .type else "other" end;
-	[.targets[] | kind] as $kinds
-	| .targets[] | select(.path == null and .type != "binary") | kind as $kind
-	| [.name, $kind, ([$kinds[] | select(. == $kind)] | length)] | @tsv' "$dump")
+entries() { # <folder>: the names of its entries, as a JSON list
+	local -a found=()
+	local entry
+	for entry in "$root/app/$1"/* "$root/app/$1"/.*; do
+		[[ -e $entry || -L $entry ]] || continue
+		[[ ${entry##*/} != . && ${entry##*/} != .. ]] || continue
+		found+=("${entry##*/}")
+	done
+	jq -cn '$ARGS.positional' --args ${found[@]+"${found[@]}"}
+}
+defaults=$(jq -c --arg sources "$sources_folder" --arg tests "$tests_folder" --arg plugins "$plugins_folder" \
+	--argjson in_sources "$(entries "$sources_folder")" --argjson in_tests "$(entries "$tests_folder")" \
+	--argjson in_plugins "$(entries "$plugins_folder")" '
+	def kind: if .type == "test" or .type == "plugin" then .type else "other" end;
+	{other: {folder: $sources, entries: $in_sources}, test: {folder: $tests, entries: $in_tests},
+		plugin: {folder: $plugins, entries: $in_plugins}} as $folders
+	| [.targets[] | kind] as $kinds
+	| [.targets[] | select(.path == null and .type != "binary") | kind as $kind | $folders[$kind] as $in | .name as $name
+		| {key: $name, value: (if ($in.entries | index([$name])) != null then "\($in.folder)/\($name)"
+			elif ([$kinds[] | select(. == $kind)] | length) == 1 then $in.folder
+			else "\($in.folder)/\($name)" end)}]
+	| from_entries' "$dump") || { echo "check-protected-targets: could not work out the targets' default folders" >&2; exit 1; }
 
 # No other target may be built from a protected folder, from inside one, or from a folder that holds one: its path, or
 # each of its sources, read as the file system would, `.`, `..` and repeated slashes resolved and letter case ignored,
@@ -201,7 +219,7 @@ if app_dir=$(cd -P -- "$root/app" 2>/dev/null && pwd -P); then
 		fi
 		protected_folders+=("$name|$(lower <<<"$resolved")")
 	done < <(jq -r '.[]' <<<"$protected_names")
-	while IFS=$'\t' read -r name part; do
+	while IFS= read -r -d '' name && IFS= read -r -d '' part; do
 		# `.` and `..` first, as SwiftPM reads them, by the text; then each name on the way, as the disk does. Only a
 		# path with a link on the way is read here: one with none reads as the text above does.
 		IFS='/' read -r -a parts <<<"$part"
@@ -229,10 +247,11 @@ if app_dir=$(cd -P -- "$root/app" 2>/dev/null && pwd -P); then
 				fail "$name: it is built from $part, which leads through a link to the folder that holds $owner's"
 			fi
 		done
-	done < <(jq -r --argjson names "$protected_names" --argjson defaults "$defaults" '
+	done < <(jq -j --argjson names "$protected_names" --argjson defaults "$defaults" '
 		.targets[] | select(.name as $n | $names | index($n) | not)
 		| .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path
-		| (if (.sources // []) | length > 0 then [.sources[] | $path + "/" + .] else [$path] end)[] | [$name, .] | @tsv' "$dump")
+		| (if (.sources // []) | length > 0 then [.sources[] | $path + "/" + .] else [$path] end)[]
+		| select(test("[[:cntrl:]]") or ($name | test("[[:cntrl:]]")) | not) | $name + "\u0000" + . + "\u0000"' "$dump")
 fi
 
 # And no link at all under app/Sources, nor in any folder a target is built from (#1167, from #1153's security read):
@@ -244,9 +263,10 @@ while IFS= read -r link; do
 	fail "${link#"$root"/} is a symbolic link, and none may be under app/Sources or in a folder a target is built from: SwiftPM follows it, so a target would be built from wherever it leads"
 done < <({
 	find "$root/app/Sources" -type l 2>/dev/null
-	jq -r --argjson defaults "$defaults" '.targets[] | .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path
-		| if (.sources // []) | length > 0 then (.sources[] | $path + "/" + .) else $path end' "$dump" |
-		while IFS= read -r part; do
+	jq -j --argjson defaults "$defaults" '.targets[] | .name as $name | (.path // $defaults[.name] // ("Sources/" + .name)) as $path
+		| if (.sources // []) | length > 0 then (.sources[] | $path + "/" + .) else $path end
+		| select(test("[[:cntrl:]]") | not) | . + "\u0000"' "$dump" |
+		while IFS= read -r -d '' part; do
 			[[ -e $root/app/$part || -L $root/app/$part ]] && find "$root/app/$part" -type l 2>/dev/null
 		done
 	true
