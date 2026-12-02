@@ -29,6 +29,7 @@ struct SettingsView: View {
                     }
                 }
                 SettingsPhoneSection(connection: session.connection, macName: session.macName).id("phone")
+                SettingsPushSection().id("notifications")
                 #if DEBUG
                 KeychainGroupsDebugSection()
                 #endif

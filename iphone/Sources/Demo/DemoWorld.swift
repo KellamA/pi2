@@ -18,6 +18,8 @@ final class DemoWorld {
 
     /// Where every event and answer goes: the transport, which hands it to the client.
     var send: (Data) -> Void = { _ in }
+    /// Where a wanted answer's local notification goes. A test world can collect it without asking iOS.
+    var showAnswerNotice: (DemoAnswerNotice) -> Void = { _ in }
     /// How long the scripted steps take, as a share of the time they are written with: 0 runs them at once, for tests.
     var pace: Double = 1
 

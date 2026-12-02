@@ -31,6 +31,7 @@ enum DemoScript {
         agents,         // Script/AgentAnswers.swift (#684, #696): agents.save, .duplicate, .delete, .restore, .updateFromTemplate,
                         // projects.addAgent, .setOrchestrator, rules.add, .remove
         worktrees,      // Script/WorktreeAnswers.swift (#684, #696): worktree.suggest, .create, .remove
+        pushes,         // Script/PushAnswers.swift (#1205): pushes.set
     ]
 
     /// The answers by method. Two features answering the same method is a mistake, which the tests catch.

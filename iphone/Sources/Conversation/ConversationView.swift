@@ -24,6 +24,11 @@ struct ConversationView: View {
     @Environment(\.openRoute) private var openRoute
     @Environment(\.openURL) private var openURL
     @State private var steer = true
+    @State private var tellWhenAnswered = false
+
+    private var canAskForAnswerNotice: Bool {
+        ConversationRequests.answerNoticeAvailable(conversationID, in: session)
+    }
     @State private var problem: String?
     @State private var link: URL?
     @State private var pageShown = false
@@ -59,6 +64,7 @@ struct ConversationView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 ConversationFooter(
                     status: status, draft: data?.draft, pictures: pictures, steer: $steer,
+                    answerNotice: canAskForAnswerNotice || tellWhenAnswered ? $tellWhenAnswered : nil,
                     connected: engine.status == .connected, problem: $problem,
                     send: send, stop: stop, withdraw: withdraw, carryOn: carryOn, restore: restore,
                     openNeeds: { openRoute(.needs(project: projectID)) }
@@ -72,6 +78,7 @@ struct ConversationView: View {
             .onDisappear {
                 ConversationShown.disappeared(conversationID, in: engine)
             }
+            .onChange(of: conversationID) { tellWhenAnswered = false }
             .alert("Open this link?", isPresented: Binding(get: { link != nil }, set: { if !$0 { link = nil } }), presenting: link) { url in
                 Button("Open") { openURL(url) }
                 Button("Cancel", role: .cancel) {}
@@ -166,18 +173,30 @@ struct ConversationView: View {
 
     private func send() {
         guard let draft = data?.draft else { return }
+        let notify = tellWhenAnswered
+        guard !notify || canAskForAnswerNotice else {
+            problem = ConversationRequests.answerNoticeUnavailable
+            return
+        }
         let text = draft.text
         draft.text = ""
-        sendText(text)
+        tellWhenAnswered = false
+        sendText(text, notify: notify)
     }
 
-    private func sendText(_ text: String, steer: Bool? = nil) {
+    private func sendText(_ text: String, steer: Bool? = nil, notify: Bool = false) {
         let carried = pictures.takeReady()
         // A chat's messages always wait for the answer, as on the Mac: it has no agent to steer.
         let steered = status.busy && !status.isChat && (steer ?? self.steer)
         problem = nil
         Task {
-            switch await requests.send(text, pictures: carried, steer: steered) {
+            let outcome: ConversationRequests.SendOutcome
+            if notify && !canAskForAnswerNotice {
+                outcome = .refused(ConversationRequests.answerNoticeUnavailable)
+            } else {
+                outcome = await requests.send(text, pictures: carried, steer: steered, tellWhenAnswered: notify)
+            }
+            switch outcome {
             case .sent:
                 break
             case .refused(let why):

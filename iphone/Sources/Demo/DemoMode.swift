@@ -31,6 +31,14 @@ final class DemoMode {
         shared.session = session
         session.macName = DemoTransport.macName
         DemoNotifications.shared.install()
+        transport.world.showAnswerNotice = { [weak transport] notice in
+            Task {
+                await DemoNotifications.shared.showAnswer(notice) {
+                    guard let transport else { return false }
+                    return shared.transport === transport
+                }
+            }
+        }
         session.start(transport, as: .demo)
         #if DEBUG
         showNotificationsAtLaunch(session)

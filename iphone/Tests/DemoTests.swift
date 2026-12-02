@@ -688,6 +688,60 @@ extension DemoTests {
         #expect(transport.world.unanswered.isEmpty)
     }
 
+    @Test func pushPreferencesArePerDemoAndWritesOnlyChangeWhatWasSent() async throws {
+        let (session, _) = try await demo()
+        let engine = session.engine
+        let project = try #require(engine.projects.first)
+        let other = try #require(engine.projects.first { $0.id != project.id })
+        let defaults = try await SettingsPushPreferences.request(through: engine)
+        #expect(defaults.needs && defaults.limits && defaults.answers && defaults.quiet.isEmpty)
+        _ = try await SettingsPushPreferences.request(through: engine, change: .needs(false))
+        _ = try await SettingsPushPreferences.request(through: engine, change: .limits(false))
+        _ = try await SettingsPushPreferences.request(through: engine, change: .answers(false))
+        _ = try await SettingsPushPreferences.request(through: engine, change: .quiet(project: project.id, true))
+        _ = try await SettingsPushPreferences.request(through: engine, change: .quiet(project: other.id, true))
+        let changed = try await SettingsPushPreferences.request(through: engine, change: .quiet(project: project.id, false))
+        #expect(!changed.needs && !changed.limits && !changed.answers && changed.quiet == [other.id])
+        await #expect(throws: (any Error).self) {
+            try await engine.call("pushes.set", ["needs": true, "answers": 1])
+        }
+        #expect(try await SettingsPushPreferences.request(through: engine) == changed)
+        let (another, _) = try await demo()
+        #expect(try await SettingsPushPreferences.request(through: another.engine) == defaults)
+    }
+
+    @Test func tellWhenAnsweredNotifiesOnceAndRespectsQuietAndAnswers() async throws {
+        let (session, transport) = try await demo()
+        let engine = session.engine
+        let project = try #require(engine.projects.first { $0.name == "Demo project" })
+        let id = try #require(project.conversation)
+        let requests = ConversationRequests(engine: engine, conversationID: id)
+        #expect(ConversationRequests.answerNoticeAvailable(id, in: session))
+        let agent = try #require(engine.conversations.first { $0.projectId == project.id && $0.id != id })
+        #expect(!ConversationRequests.answerNoticeAvailable(agent.id, in: session))
+        engine.openConversation(id)
+        #expect(try await eventually { engine.open[id]?.state != nil })
+        var notices: [DemoAnswerNotice] = []
+        transport.world.showAnswerNotice = { notices.append($0) }
+
+        #expect(await requests.send("With notice", pictures: [], steer: false, tellWhenAnswered: true) == .sent)
+        #expect(try await eventually { engine.open[id]?.items.last?.text == DemoReplies.answer(to: "With notice") })
+        let notice = try #require(notices.first)
+        #expect(notice.conversationID == id && notice.projectID == project.id)
+        #expect(DemoNotifications.answerContent(notice).body == "Open pi² to read the answer.")
+
+        #expect(await requests.send("Without notice", pictures: [], steer: false) == .sent)
+        #expect(try await eventually { engine.open[id]?.items.last?.text == DemoReplies.answer(to: "Without notice") })
+        _ = try await SettingsPushPreferences.request(through: engine, change: .quiet(project: project.id, true))
+        #expect(await requests.send("Quiet project", pictures: [], steer: false, tellWhenAnswered: true) == .sent)
+        #expect(try await eventually { engine.open[id]?.items.last?.text == DemoReplies.answer(to: "Quiet project") })
+        _ = try await SettingsPushPreferences.request(through: engine, change: .quiet(project: project.id, false))
+        _ = try await SettingsPushPreferences.request(through: engine, change: .answers(false))
+        #expect(await requests.send("Answers off", pictures: [], steer: false, tellWhenAnswered: true) == .sent)
+        #expect(try await eventually { engine.open[id]?.items.last?.text == DemoReplies.answer(to: "Answers off") })
+        #expect(notices.count == 1)
+    }
+
     @Test func theConversationWorks() async throws {
         let (session, transport) = try await demo()
         let engine = session.engine
