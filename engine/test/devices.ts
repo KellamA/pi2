@@ -4406,11 +4406,11 @@ try {
 		};
 		// Measured as in step 1 (#1030): eight rounds of each (sixteen for the title), alternating which comes first, and the
 		// differences held in the result, which each assertion below takes its own figure of. A task is handed to an item of
-		// its own each round, since an item assigned once takes the same task no further. The path takes the median, as the
-		// step above says. The task and the title stay on the mean, with the rounds shown in their messages: with the
-		// task's guard out the median passed in one run of two (#1030), so the mean, which read 170 and 209 MB against the
-		// 69 MB bound, is kept; with the title's out, its fault's median (70.5 in the guard-out run of #1030) is not clearly
-		// above the one-text bound.
+		// its own each round, since an item assigned once takes the same task no further. The path takes the least of its
+		// rounds, as #1219 says below. The task and the title stay on the mean, with the rounds shown in their messages:
+		// with the task's guard out the median passed in one run of two (#1030), so the mean, which read 170 and 209 MB
+		// against the 69 MB bound, is kept; with the title's out, its fault's median (70.5 in the guard-out run of #1030) is
+		// not clearly above the one-text bound.
 		const grew = (one: { before: number; peak: number }) => one.peak - one.before;
 		const mean = (values: number[]) => values.reduce((sum, one) => sum + one, 0) / values.length;
 		const median = (values: number[]) => { const sorted = [...values].sort((one, another) => one - another); const middle = sorted.length / 2; return sorted.length % 2 ? sorted[Math.floor(middle)]! : (sorted[middle - 1]! + sorted[middle]!) / 2; };
@@ -4424,7 +4424,7 @@ try {
 				if (!tableFirst) tableRounds.push(await cost(`huge-${what}-table-${round}`, "variables.set", { agentId: "forge", name: "HUGE", value: huge }));
 			}
 			const differences = sizedRounds.map((one, index) => grew(one) - grew(tableRounds[index]!));
-			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), median: median(differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
+			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), median: median(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
 		};
 		const hugeItem = (await app.call("work.create", { projectId: made.id, title: "Huge" })).id;
 		let items = 0;
@@ -4460,14 +4460,15 @@ try {
 		// sixteen rounds because its reading moves by a whole text in a round: the mean of eight landed on 33 to 35 MB,
 		// half of its bound, in four runs of five.
 		const { id: renamed } = (await ask("conversation.create", { model: demo })).result;
-		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: string; method: string; rounds: number; texts: number; measure: "mean" | "median" })[] = [];
+		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: string; method: string; rounds: number; texts: number; measure: "mean" | "median" | "least" })[] = [];
 		for (const [what, method, params, rounds, texts, measure] of [
-			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8, 2, "median"],
+			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8, 2, "least"],
 			["title", "conversation.rename", { id: renamed, title: huge }, 16, 1, "mean"],
 		] as const)
 			reads.push({ what, method, texts, measure, ...(await againstTable(what, method, () => params, rounds)) });
 		// Both figures are printed before either is checked, so that one run shows what the summary does with both fields.
-		for (const read of reads) console.log(`    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms; the ${read.measure} of its ${read.rounds} rounds grew the engine by ${mb(read.measure === "median" ? read.median : read.more)} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})`);
+		const figureOf = (read: (typeof reads)[number]) => (read.measure === "median" ? read.median : read.measure === "least" ? read.least : read.more);
+		for (const read of reads) console.log(`    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms; the ${read.measure} of its ${read.rounds} rounds grew the engine by ${mb(figureOf(read))} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})`);
 		// The path's own bound, as the typed text's above (#1030): an engine of the test's own, held to the same heap, is
 		// sent the same 66 MiB path four times over, and every round is refused with it still up. Measured on a quiet Mac at
 		// `nice -n 15`, with the summary made for every refused request in `engine/src/remote.ts`'s `deviceRequest` by hand
@@ -4475,11 +4476,22 @@ try {
 		// summary made. The title is not held to the heap: made for a refused title alone, the summary is a copy the engine
 		// makes and drops, 19 MB of resident size under its bound (the mean of its rounds above reads it), and at this limit
 		// the engine lives, ten runs of ten: the title keeps the mean of its rounds, and its time assertion is what fails
-		// for that fault, as #1040 said. Both fields keep that mean too, asserted where #1060 asserts it: it catches one copy
+		// for that fault, as #1040 said. The title keeps that mean too, asserted where #1060 asserts it: it catches one copy
 		// the heap lets through, as a single 69 MB text made and dropped would pass at 448 MB.
+		//
+		// The path's figure is the least of its rounds, where it was the median (#1219). One reading of the engine's resident
+		// size moves by whole texts — the line's own copy still there, or collected, when the next round's start is taken — so
+		// a round of the path reads from four texts under the table's refusal to four over it, most rounds two either way, and
+		// the median of an even number of them lands on the bound itself: `main` failed on 2026-12-02 with rounds 277, 138,
+		// -138, 138, -138, 138, -277, 139 MB, and its median, 138,412,032 bytes or a shade over, against the bound of exactly
+		// that. A fault is not such a step: the summary reading the 66 MiB path costs 742 and 836 MB in every round (the two
+		// fault runs of #1030), so its least round is texts over the bound, which is what the bound is there to catch. What
+		// the least no longer reaches is a fault costing under two texts in a round: that is inside this reading's own step,
+		// which the median only reached by sitting on the bound. The heap the engine of the test's own may not grow past,
+		// asserted everywhere, is what holds the path to its own copy.
 		const boundedPath = await (await boundedNow()).flood("path", "files.preview", async () => ({ id: await (await boundedNow()).conversation(), path: "/ŧ".repeat(huge.length / 2) }), BOUNDED_ROUNDS);
 		for (const read of reads) {
-			const figure = read.measure === "median" ? read.median : read.more;
+			const figure = figureOf(read);
 			memoryOnlySaid(figure <= read.texts * huge.length, `with the engine grown by ${mb(figure)} MB more than the table's refusal of the same line, in the ${read.measure} of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB ${read.what} would show in every round`);
 			if (read.what === "path") assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
 			assert.equal(read.sized.reply.error, overTheRest, `a ${read.what} of 66 MiB is past the rest's count`);
