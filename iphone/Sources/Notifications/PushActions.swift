@@ -1,5 +1,6 @@
 import Foundation
 import PiModels
+import RemoteKit
 import UIKit
 import UserNotifications
 
@@ -37,6 +38,32 @@ enum PushActions {
         /// reach with none of it kept, slow to list it, or the need already answered elsewhere. Told apart from
         /// `faceIDTooLate`, which would send the person to Face ID for what Face ID did not hold up.
         case cardTooLate
+        /// The Face ID session ended (pi² locked) while the button waited for its card, so nothing was sent (#1254): the
+        /// run holds this itself, not only through the store, the connection and the engine's locked client below it.
+        case lockedAgain
+        /// **Reply** with nothing typed (#1254).
+        case emptyReply
+        /// The button is not one the card, as pi² has it now, offers or takes (another kind of need under that id).
+        case doesNotFit
+        /// **Allow once** on a call the card does not show whole (4.5): allowing it is the Mac's alone.
+        case callNotWhole
+        /// **Allow…** on a request for more reach with something hidden from the phone (5.7, #1139).
+        case requestNotWhole
+        /// Sent, and not taken: the engine refused it, or the connection gave no answer. With the words it came back with
+        /// when they may be shown (`refusal(_:)`); nil for a fixed line.
+        case notTaken(String?)
+
+        /// The longest refusal shown in its own words, in UTF-8 bytes: longer, and the fixed line says it.
+        static let refusalLength = 500
+
+        /// A refusal, shown in its own words only when they are text a person may be shown from the Mac: not empty, not
+        /// longer than `refusalLength`, and passing RemoteKit's `ShownText`, as a Mac's name and a device's name must,
+        /// so that no control, invisible or direction-changing character from the other end reaches Needs you.
+        static func refusal(_ words: String) -> NotSent {
+            let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.utf8.count <= refusalLength, ShownText.isShowable(trimmed) else { return .notTaken(nil) }
+            return .notTaken(trimmed)
+        }
 
         var words: String {
             switch self {
@@ -46,7 +73,27 @@ enum PushActions {
                 "Face ID did not open pi² in time, so nothing was sent from that notification. Answer on the card here."
             case .cardTooLate:
                 "pi² did not get that notification's card in time, so nothing was sent from it. If it still needs you, answer it on its card when it shows here."
+            case .lockedAgain:
+                "pi² locked before the answer from that notification could be sent, so nothing was sent. Answer on the card here."
+            case .emptyReply:
+                "Your reply from that notification was empty, so nothing was sent. Answer on the card here."
+            case .doesNotFit:
+                "That notification's button does not fit its card any more, so nothing was sent from it. Read the card here before answering it."
+            case .callNotWhole:
+                "Allow once was not sent: part of that call is hidden from your iPhone. Allow it on your Mac, or deny it on the card here."
+            case .requestNotWhole:
+                "Allow was not sent: part of that request is hidden from your iPhone. Allow it on your Mac, or refuse it on the card here."
+            case .notTaken(let why?):
+                "The answer from that notification did not go through: \(Self.sentence(why)) Check the card here before answering again."
+            case .notTaken(nil):
+                "The answer from that notification did not go through. Check the card here before answering again."
             }
+        }
+
+        /// `text` ending as a sentence does, so that the line after it reads apart.
+        private static func sentence(_ text: String) -> String {
+            guard let last = text.last, !".!?…".contains(last) else { return text }
+            return text + "."
         }
     }
 
@@ -62,8 +109,10 @@ enum PushActions {
     /// under the pairing `pairing` says is the one now (`PushNoticePairing`, #1122); a tap and **Open** answer nothing,
     /// and nor does anything without a record (`records` nil included) or a record of another pairing. Gives
     /// `.faceIDTooLate` when the record offered the button but Face ID did not open pi² in time, `.cardTooLate` when
-    /// Face ID did but the card's need was not there in time after it (each wait says which ran out, #1254); nil
-    /// otherwise.
+    /// Face ID did but the card's need was not there in time after it (each wait says which ran out, #1254), and once the
+    /// record offered the button, every other end with nothing sent or nothing taken says why too (`NotSent`): only a
+    /// record that went (taken by another run, forgotten, or of an ended pairing) ends in nil with nothing sent, the
+    /// notification being answered or gone then.
     @discardableResult
     static func run(
         _ response: PushResponse, session: AppSession, isOpen: @MainActor () -> Bool,
@@ -91,16 +140,23 @@ enum PushActions {
         // The card, whole: the need is in the engine's list, live or from the store's last state. The route is
         // already on it; this is the card's own data to answer from. Its own wait, with its own outcome: Face ID is
         // past, and a card that does not come is not said to be Face ID's doing.
-        let card = await wait(cardWithin ?? cardLimit) { session.engine.needs.contains { $0.id == needID } }
+        // The session Face ID opened must still be open once the card is there: a lock during the wait ends it, and
+        // what is said is the lock, not the card (#1254). The wait stops at the lock rather than run out.
+        let card = await wait(cardWithin ?? cardLimit) { !isOpen() || session.engine.needs.contains { $0.id == needID } }
+        guard isOpen() else { return .lockedAgain }
         guard card, let need = session.engine.needs.first(where: { $0.id == needID }) else { return .cardTooLate }
         let inbox = session.engine.inbox.first { $0.id == need.id && $0.kind == need.kind }
-        guard let reply = PushReply.reply(for: response, of: need, inbox: inbox) else { return nil }
+        // From here to the send there is no wait: the session checked just above is the one the answer goes under.
+        guard let reply = PushReply.reply(for: response, of: need, inbox: inbox) else {
+            if action == .reply, (response.reply ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .emptyReply }
+            return .doesNotFit
+        }
         // Allow once acts only after the card has shown the whole call (4.5): the notification offered it only when
         // the Mac said the call is shown whole, and the card agrees here.
-        if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return nil }
+        if action == .allowOnce, !PushReply.showsWholeCall(need, inbox: inbox) { return .callNotWhole }
         // And Allow… on a request for more reach only when nothing of it was hidden from the phone (5.7, #1139): the
         // card then offers Refuse alone, and the engine would refuse an allowing answer.
-        if action == .allow, !PushReply.showsWholeRequest(need) { return nil }
+        if action == .allow, !PushReply.showsWholeRequest(need) { return .requestNotWhole }
         // One answer for one notification: the record is taken at the moment of answering, and only the run that took
         // it answers. A record forgotten during the wait (its notification taken away, the pairing ended) answers
         // nothing, and nor does a second press, or a second run, on the same notification. A pairing that ended during
@@ -142,9 +198,10 @@ enum PushActions {
             } else {
                 await tellOnce(line, pairing: record.pairing)
             }
-        case .refused:
-            // The engine refused the answer in its own words; the person answers by hand on the card and sees why.
-            break
+        case .refused(let why):
+            // The engine refused the answer, or no answer came: the record is taken, so the notification answers no more,
+            // and Needs you says why, in the words that came back when they may be shown (#1254).
+            return .refusal(why)
         }
         return nil
     }
