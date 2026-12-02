@@ -136,6 +136,12 @@ const refusals = [
 	["another compatibility date", (text) => replace(text, '"compatibility_date": "2026-11-01",', '"compatibility_date": "2026-11-02",'), /compatibility date is not 2026-11-01/],
 	["a route on the development relay", development('"name": "pi2-relay-development",', '"name": "pi2-relay-development",\n\t\t\t"routes": [{ "pattern": "relay.example.com", "custom_domain": true }],'), /development relay has a route/],
 	["a workers.dev address in the top level", (text) => replace(text, '"workers_dev": false,\n\t"preview_urls": false,', '"workers_dev": true,\n\t"preview_urls": false,'), /top level has a workers\.dev address/],
+	// #1218: the four keys Wrangler fills in itself, held to what it fills in.
+	["a JSX factory", development('"tail_consumers": [],', '"tail_consumers": [],\n\t\t\t"jsx_factory": "h",'), /sets `jsx_factory`/],
+	["a JSX fragment", (text) => replace(text, '"main": "src/index.ts",', '"main": "src/index.ts",\n\t"jsx_fragment": "Fragment",'), /sets `jsx_fragment`/],
+	["Python modules", development('"tail_consumers": [],', '"tail_consumers": [],\n\t\t\t"python_modules": { "exclude": ["**/*.pyc", "src/**"] },'), /sets `python_modules`/],
+	["`dev` on every address", (text) => replace(text, '"main": "src/index.ts",', '"main": "src/index.ts",\n\t"dev": { "ip": "0.0.0.0" },'), /sets `dev`/],
+	["a port for `dev`", (text) => replace(text, '"main": "src/index.ts",', '"main": "src/index.ts",\n\t"dev": { "port": 8787 },'), /sets `dev`/],
 ];
 
 for (const [what, change, message] of refusals) {
