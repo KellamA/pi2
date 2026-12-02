@@ -121,7 +121,8 @@ cat >"$T/bin/xcodebuild" <<'EOF'
 { printf 'xcodebuild'; printf ' %q' "$@"; echo; } >>"$LOG"
 here=$(dirname "$LOG")
 # The upload's values, and the other keys the owner's folder may set, must not reach Xcode (#1123): their names only.
-compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$)' >>"$here/leaked"
+# Nor the script's own names for the values (#1167).
+compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$|team$|key_id$|issuer$|key$)' | sed 's/^/xcodebuild: /' >>"$here/leaked"
 
 # -showBuildSettings: what Xcode would build with, as JSON.
 if [[ " $* " == *" -showBuildSettings "* ]]; then
@@ -226,11 +227,24 @@ exit 0
 EOF
 chmod +x "$T/bin/xcodebuild"
 
+# Every other program the script runs, wrapped (#1167, from #1153's security read): each notes the names of any of the
+# upload's values in its environment, and of the script's own four for them, which must be none from the script's
+# first line, then runs the real one.
+for tool in git plutil jq grep stat sed head tail date mktemp awk find rm mkdir dirname basename cat sort tr cksum; do
+	real=$(command -v "$tool") || continue
+	printf '%s\n' '#!/bin/bash' \
+		'for name in $(compgen -e); do' \
+		'	case $name in PI2_ASC_* | PI2_TEAM_ID | CLOUDFLARE_* | APNS_* | team | key_id | issuer | key) echo "'"$tool"': $name" >>"${LOG%/*}/leaked" ;; esac' \
+		'done' \
+		"exec '$real' \"\$@\"" >"$T/bin/$tool"
+	chmod +x "$T/bin/$tool"
+done
+
 # codesign -d --entitlements - --xml <bundle>: what the stand-in archive signed it with.
 cat >"$T/bin/codesign" <<'EOF'
 #!/bin/bash
 { printf 'codesign'; printf ' %q' "$@"; echo; } >>"$LOG"
-compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$)' >>"$(dirname "$LOG")/leaked"
+compgen -e | grep -E '^(PI2_ASC_|PI2_TEAM_ID$|CLOUDFLARE_|APNS_|XCODE_XCCONFIG_FILE$|team$|key_id$|issuer$|key$)' | sed 's/^/codesign: /' >>"$(dirname "$LOG")/leaked"
 bundle=${*: -1}
 [[ " $* " == *" -d --entitlements - --xml "* && -f $bundle/signed.json ]] ||
 	{ echo "$bundle: code object is not signed at all" >&2; exit 1; }
@@ -253,8 +267,9 @@ fail() {
 }
 
 # invoke <log> <out> <err> <arguments...>: the copy in the stand-in checkout, with the credentials the owner's
-# environment gives it, made-up values of the other names the owner's keys folder may set (#1123), the stand-ins first
-# on the PATH, and a temporary folder of its own.
+# environment gives it, made-up values of the other names the owner's keys folder may set (#1123) and of the script's
+# own names for the values, exported as a caller's shell might (#1167), the stand-ins first on the PATH, and a
+# temporary folder of its own.
 invoke() {
 	local log=$1 out=$2 err=$3
 	shift 3
@@ -263,6 +278,7 @@ invoke() {
 		PI2_TEAM_ID="${TEAM-ABCDE12345}" PI2_ASC_KEY_ID="${KEY_ID-ABC1234567}" \
 		PI2_ASC_ISSUER_ID="${ISSUER-11111111-2222-3333-4444-555555555555}" PI2_ASC_KEY_PATH="${KEY-$T/AuthKey_ABC1234567.p8}" \
 		PI2_ASC_MADE_UP=made-up CLOUDFLARE_MADE_UP=made-up APNS_MADE_UP=made-up \
+		team=made-up key_id=made-up issuer=made-up key=made-up \
 		"$T/repo/scripts/iphone-release" "$@") >"$out" 2>"$err"
 }
 # run <description> <arguments...>: one case. A dry run that refuses is run again as an upload, which must refuse with
@@ -289,7 +305,7 @@ run() {
 		calls=$(grep '^xcodebuild' "$LOG" | grep -vc -- ' -showBuildSettings') || true
 		[[ $calls == 0 ]] || fail "$calls archive or export calls before refusing"
 	fi
-	[[ ! -s $T/leaked ]] || fail "Xcode or codesign was given $(sort -u "$T/leaked" | tr '\n' ' ')in its environment"
+	[[ ! -s $T/leaked ]] || fail "a program the script ran was given one of the upload's values in its environment: $(sort -u "$T/leaked" | tr '\n' ' ')"
 	return 0
 }
 expect_status() { [[ $status == "$1" ]] || fail "exit $status, expected $1"; }

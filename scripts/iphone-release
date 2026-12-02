@@ -32,8 +32,9 @@
 # uploaded, it reads the entitlements each of the four was signed with (`codesign -d --entitlements`) and refuses any
 # that are not its reviewed file's.
 #
-# Neither Xcode nor codesign is given the upload's values in its environment: Xcode is given the key by its arguments
-# alone, so the package manifests, plugins and build scripts an archive runs never see them (#1123).
+# Nothing the script runs, Xcode and codesign among them, is given the upload's values in its environment: they are taken
+# out of it before the first program runs, and Xcode is given the key by its arguments alone, so the package manifests,
+# plugins and build scripts an archive runs never see them (#1123, #1167).
 #
 # --dry-run checks everything that can be checked without signing or uploading, says what it would run, and stops
 # there: nothing is archived, signed or uploaded. Run it first, every time.
@@ -44,6 +45,18 @@
 
 set -uo pipefail
 export LC_ALL=C
+
+# The upload's values, read into the script's own variables before it runs any program, and taken out of the
+# environment at once, with the other keys the owner's folder may set beside them (#1123): nothing the script runs, git
+# and plutil as much as Xcode, is handed them, and Xcode is given the key by its arguments alone. The script's own names
+# are kept out of it too, in case the caller's shell exported one of them (#1167, from #1153's security read).
+team=${PI2_TEAM_ID:-} key_id=${PI2_ASC_KEY_ID:-} issuer=${PI2_ASC_ISSUER_ID:-} key=${PI2_ASC_KEY_PATH:-}
+declare +x team key_id issuer key
+while IFS= read -r name; do
+	case $name in
+		PI2_ASC_* | PI2_TEAM_ID | CLOUDFLARE_* | APNS_*) unset "$name" ;;
+	esac
+done < <(compgen -e)
 
 # What the export is: an App Store Connect upload, which is what TestFlight is served from (Xcode 15.3's name for
 # `app-store`). The version and build number are the ones given on the command line, not ones Xcode makes up.
@@ -211,17 +224,12 @@ fi
 # The credentials. Read here, printed never.
 
 missing=""
-for name in PI2_TEAM_ID PI2_ASC_KEY_ID PI2_ASC_ISSUER_ID PI2_ASC_KEY_PATH; do
-	case $name in
-		PI2_TEAM_ID) [[ -n ${PI2_TEAM_ID:-} ]] || missing="$missing $name" ;;
-		PI2_ASC_KEY_ID) [[ -n ${PI2_ASC_KEY_ID:-} ]] || missing="$missing $name" ;;
-		PI2_ASC_ISSUER_ID) [[ -n ${PI2_ASC_ISSUER_ID:-} ]] || missing="$missing $name" ;;
-		PI2_ASC_KEY_PATH) [[ -n ${PI2_ASC_KEY_PATH:-} ]] || missing="$missing $name" ;;
-	esac
-done
+[[ -n $team ]] || missing="$missing PI2_TEAM_ID"
+[[ -n $key_id ]] || missing="$missing PI2_ASC_KEY_ID"
+[[ -n $issuer ]] || missing="$missing PI2_ASC_ISSUER_ID"
+[[ -n $key ]] || missing="$missing PI2_ASC_KEY_PATH"
 [[ -z $missing ]] || die "set$missing in the environment: they are the owner's, and docs/releasing.md, The iPhone app and TestFlight, says where each comes from."
 
-team=$PI2_TEAM_ID key_id=$PI2_ASC_KEY_ID issuer=$PI2_ASC_ISSUER_ID key=$PI2_ASC_KEY_PATH
 [[ $team =~ ^[A-Z0-9]{10}$ ]] || die "PI2_TEAM_ID is not a team id: ten capital letters or digits."
 [[ $key_id =~ ^[A-Z0-9]{10}$ ]] || die "PI2_ASC_KEY_ID is not a key id: ten capital letters or digits."
 [[ $issuer =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] ||
@@ -241,14 +249,6 @@ if mode=$(stat -f '%Lp' "$key" 2>/dev/null) && [[ -n $mode ]]; then
 	fi
 fi
 
-# From here on nothing needs the values in the environment: they are read above, and Xcode is given the key by its
-# arguments. Taken out, so that nothing Xcode runs for the settings read or the archive (a package's manifest or
-# plugin, a build or scheme script) is handed them; with the other keys the owner's folder may set beside them (#1123).
-while IFS= read -r name; do
-	case $name in
-		PI2_ASC_* | PI2_TEAM_ID | CLOUDFLARE_* | APNS_*) unset "$name" ;;
-	esac
-done < <(compgen -e)
 # A configuration file named in the environment is layered by xcodebuild over every target's settings, from wherever it
 # is: refused, as a project based on one is (#1123).
 [[ -z ${XCODE_XCCONFIG_FILE:-} ]] ||
