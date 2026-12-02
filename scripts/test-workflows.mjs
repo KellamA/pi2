@@ -1025,9 +1025,11 @@ const OTHER_BREAKS = /[\r\u0085\u2028\u2029]/;
 function follow(sources, readScript) {
 	// `git`: each git command run, with its words as the shell passes them (null where it cannot tell), for the job that
 	// reads a file out of git's objects (#1160).
-	// `programs`: each program or builtin run by its name, with its words as written, and `functions` the names of the
-	// scripts' functions, for the job that reads a file out of git's objects (#1186).
-	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [], programs: [], functions: new Set() };
+	// `programs`: each program or builtin run by its name, with its words as written, and `functions` each function the
+	// scripts define, for the job that reads a file out of git's objects (#1186): each with the shell it is in (`scope`,
+	// one for each script or code a shell is given), and where; a function whether it is defined at the top level.
+	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [], programs: [], functions: [] };
+	let scopes = 0;
 	for (const { file, code, cwd, line } of sources) shell(file, code, cwd, line, new Map(), null);
 	return state;
 
@@ -1186,7 +1188,8 @@ function follow(sources, readScript) {
 		const cds = commands.filter(c => !c.sub && moves(c.words.slice(c.start).map(said), 0));
 		const firstCd = cds.length ? Math.min(...cds.map(endOf)) : Infinity;
 		const bodies = functionBodies(units);
-		for (const [, , name] of bodies) state.functions.add(`${file}\u0000${name}`);
+		const scope = ++scopes;
+		for (const [at, , name] of bodies) state.functions.push({ scope, name, at, where: `${file}:${lineAt(at)}`, top: runsAlways(units[0].tokens, at) });
 		const moved = at => Boolean(self?.moved) || (cds.length > 0 && (at >= firstCd || bodies.some(([from, to]) => at >= from && at <= to)));
 		const selfAt = at => (self && moved(at) ? { ...self, moved: true } : self);
 		for (const c of commands) run(c);
@@ -1229,7 +1232,7 @@ function follow(sources, readScript) {
 					return fault(`runs ${name}, a program at an absolute path outside the system's own folders (${SYSTEM_FOLDERS.join(', ')}), which the job could have made itself: run a script of the checkout, or a program by its name from PATH`);
 				}
 				const base = name.split('/').pop();
-				state.programs.push({ file, where, name: base, words: c.words.slice(k + 1).map(w => w.text) });
+				state.programs.push({ scope, at: c.at, where, name: base, words: c.words.slice(k + 1).map(w => w.text) });
 				const wrapper = WRAPPERS[base];
 				if (wrapper) {
 					let i = k + 1;
@@ -1756,6 +1759,9 @@ const KEY_HOLDER_COPIES = [
 			'printf \'runner=%s\\n\' "$word" >>"$GITHUB_OUTPUT"',
 		],
 		names: /(?<![\w/.-])ci-runner-free\b|RUNNER_TEMP[}"']*\/+ci-runner-free/,
+		// The job's own functions, by name: a call to one counts as the function's only after its definition at the top
+		// of the same script (the security read of #1196).
+		functions: ['usage', 'phone_reads', 'need'],
 		why: "main's own scripts/ci-runner-free, written out of git's objects of the commit this one is merged on",
 		// The programs and builtins the job may run by name, its own functions aside (#1186): those it runs today, each
 		// with null for any words, or the one way it is run, its words as written. Any other could run git, or a script
@@ -1920,15 +1926,26 @@ function loadedBesideSteps(workflow, text, readScript) {
 			const jobComments = yamlComments(j.text);
 			// What else could run git, or a script nothing follows: a program the job does not run today, or a GIT_ name set
 			// (GIT_EXTERNAL_DIFF makes git diff run a script of its choosing), in the job's text or a script it runs (#1186).
-			for (const { file: from, where, name: program, words } of followed.programs) {
-				if (followed.functions.has(`${from}\u0000${program}`)) continue;
+			// A call is the job's own function's only where the function is one of those held by name, defined at the top
+			// of the same script before the call (the security read of #1196): otherwise the shell runs the program. The
+			// definition itself reads as a command at its own place.
+			const own = p => c.functions.includes(p.name) && followed.functions.some(f => f.scope === p.scope && f.name === p.name && f.top && f.at <= p.at);
+			for (const f of followed.functions) {
+				if (!c.functions.includes(f.name)) faults.push(`${f.where}: defines a function ${f.name}, which is not among the job ${name}'s own (KEY_HOLDER_COPIES: ${c.functions.join(' ')}): add it there in the same change, where a reviewer reads it${beforeRead}`);
+			}
+			for (const fn of c.functions) {
+				if (!followed.functions.some(f => f.name === fn)) faults.push(`${file}: the function ${fn} is on KEY_HOLDER_COPIES for the job ${name}, which no longer defines it: take it off`);
+			}
+			for (const p of followed.programs) {
+				const { where, name: program, words } = p;
+				if (own(p)) continue;
 				const allowed = c.programs[program];
 				if (allowed === undefined) faults.push(`${where}: runs ${program}, which is not among the programs the job ${name} runs (KEY_HOLDER_COPIES: ${Object.keys(c.programs).join(' ')}), and could run git as it likes${beforeRead}`);
 				else if (allowed !== null && !allowed.includes(words.join(' '))) faults.push(`${where}: runs ${program} with words KEY_HOLDER_COPIES does not hold for it (${allowed.join('; ')}), which could make it run git as it likes${beforeRead}`);
 			}
 			// And the list stays what the job runs.
 			for (const [program, allowed] of Object.entries(c.programs)) {
-				const runs = followed.programs.filter(p => p.name === program && !followed.functions.has(`${p.file}\u0000${program}`));
+				const runs = followed.programs.filter(p => p.name === program && !own(p));
 				if (!runs.length) faults.push(`${file}: ${program} is on KEY_HOLDER_COPIES's programs for the job ${name}, which no longer runs it: take it off`);
 				for (const words of allowed ?? []) if (!runs.some(p => p.words.join(' ') === words)) faults.push(`${file}: ${program} ${words} is on KEY_HOLDER_COPIES's programs for the job ${name}, which no longer runs it so: take it off`);
 			}
@@ -3251,6 +3268,7 @@ const OTHER_PLANTS = [
 		["python3 between two \"$'\"", `echo "$'" ; python3 -c "import os; os.system('git replace a b')" ; echo "'"`, /runs python3, which is not among the programs/],
 		['python3, then a function of that name', `python3 -c 'import os; os.system("git replace a b")'\nfunction python3 { :; }`, /runs python3, which is not among the programs/],
 		['need before its function is defined', 'need engine', /runs need, which is not among the programs/],
+		['a function named git', 'git() { :; }', /defines a function git, which is not among the job changes's own/],
 		['scripts/x6.sh, whose #! names python3', 'scripts/x6.sh', /runs scripts\/x6\.sh, whose first line #!\/usr\/bin\/python3 is not among/],
 		['"$REPLY", given scripts/ok6.sh, after a read that sets it', 'REPLY=scripts/ok6.sh\nread -r <<<scripts/x6.sh\n"$REPLY"', /runs what the variable REPLY names, which is not on NAMED_BY_VARIABLES/],
 		['$X split by IFS', 'IFS=k\nX=scripts/ok6.sh\n$X', /a command or script named by a variable outside double quotes/],
