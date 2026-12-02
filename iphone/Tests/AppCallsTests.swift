@@ -200,6 +200,28 @@ struct AppCallsTests {
         #expect(await locked.deliver(draft) == .unreachable(AppShareSender.locked))
     }
 
+    @Test func aShareThatWasNotSentIsShownBesideTheOutboxUntilItIsDismissed() async throws {
+        let drop = ShareDrop(folder: try Self.folder("share"))
+        let draft = ShareDraft(writtenAt: Date(), destination: Self.orchestrator, text: "Look at this", attachments: [])
+        try drop.add(draft)
+        let surfaces = PhoneSurfaces(
+            session: AppSession(), widgets: try Widgets().publisher, share: drop, paired: { true }, lastHeard: { nil },
+            shareWay: { .channel })
+        // Nothing was marked not sent yet.
+        #expect(surfaces.sharesNotSent.isEmpty)
+        let refused = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "No such conversation.") }, keep: { _, _ in })
+        let report = try #require(await surfaces.pickUpShares(through: refused))
+        #expect(report.notSent == [draft.id])
+        #expect(drop.notSent.map(\.id) == [draft.id])
+        #expect(surfaces.sharesNotSent.map(\.id) == [draft.id], "shown beside the Outbox's own until the person removes it")
+        #expect(surfaces.sharesNotSent.first?.state == .notSent("No such conversation."))
+        #expect(RootView.outboxShows([], sharesNotSent: surfaces.sharesNotSent.count), "the line under the projects list shows it")
+
+        surfaces.dismissNotSentShare(draft.id)
+        #expect(surfaces.sharesNotSent.isEmpty)
+        #expect(drop.notSent.isEmpty, "removed from the shared folder too")
+    }
+
     @Test func forgettingTheMacWipesTheShareFolder() throws {
         let drop = ShareDrop(folder: try Self.folder("share"))
         try drop.add(ShareDraft(writtenAt: Date(), destination: Self.orchestrator, text: "Hi", attachments: []))
@@ -504,6 +526,8 @@ struct AppCallsTests {
         #expect(RootView.outboxShows(outbox.items), "not sent, saying why")
         try outbox.remove(item.id)
         #expect(!RootView.outboxShows(outbox.items))
+        #expect(RootView.outboxShows(outbox.items, sharesNotSent: 1), "a share that did not go shows the line too (#1209)")
+        #expect(!RootView.outboxShows([], sharesNotSent: 0))
     }
 
     /// The Outbox's line under the projects list and its screen's cards, drawn with `ImageRenderer` into

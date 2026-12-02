@@ -82,10 +82,10 @@ struct RootView: View {
         }
     }
 
-    /// Under the projects list, while anything the person wrote waits for the Mac or was not sent: the Outbox's line,
-    /// which opens it.
+    /// Under the projects list, while anything the person wrote waits for the Mac or was not sent, or a share the share
+    /// sheet handed pi² did not go: the Outbox's line, which opens it.
     @ViewBuilder private var outboxLine: some View {
-        if let link, link.paired, link.store.isOpen, Self.outboxShows(link.outbox.items) {
+        if let link, link.paired, link.store.isOpen, Self.outboxShows(link.outbox.items, sharesNotSent: surfaces?.sharesNotSent.count ?? 0) {
             Button { navigator.open(.outbox) } label: {
                 RouteView(.outbox, placement: .inline)
             }
@@ -96,9 +96,11 @@ struct RootView: View {
         }
     }
 
-    /// Whether the Outbox's line shows: something waits, or was not sent (`OutboxLine` counts both).
-    nonisolated static func outboxShows(_ items: [OutboxItem]) -> Bool {
-        items.contains { item in
+    /// Whether the Outbox's line shows: something waits, or was not sent (`OutboxLine` counts both), or a share the share
+    /// sheet handed pi² was not sent (#1209).
+    nonisolated static func outboxShows(_ items: [OutboxItem], sharesNotSent: Int = 0) -> Bool {
+        if sharesNotSent > 0 { return true }
+        return items.contains { item in
             if item.isPending { return true }
             if case .notSent = item.state { return true }
             return false

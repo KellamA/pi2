@@ -7,16 +7,22 @@ import SwiftUI
 ///
 /// Drawn `.inline` (`RouteView(.outbox, placement: .inline)`, under the projects list, where a tap opens the screen), it
 /// is one line that counts what waits, and nothing when nothing does.
+///
+/// What the share sheet could not send (`drop.notSent`) is shown beside the Outbox's own, in the same line and on the
+/// same screen (#1209): it is the same kind of thing, and the person finds it where they look for what did not go.
 struct OutboxView: View {
     @Environment(Outbox.self) private var outbox: Outbox?
+    @Environment(PhoneSurfaces.self) private var surfaces: PhoneSurfaces?
     @Environment(\.placement) private var placement
 
     var body: some View {
         if let outbox {
             if placement == .inline {
-                OutboxLine(outbox: outbox)
+                OutboxLine(outbox: outbox, sharesNotSent: surfaces?.sharesNotSent.count ?? 0)
             } else {
-                OutboxScreen(outbox: outbox)
+                OutboxScreen(outbox: outbox, sharesNotSent: surfaces?.sharesNotSent ?? [], dismissShare: { id in
+                    surfaces?.dismissNotSentShare(id)
+                })
             }
         } else if placement == .screen {
             ContentUnavailableView("The Outbox opens with Face ID", systemImage: "tray.and.arrow.up", description: Text("What you write while your Mac can't be reached is kept here until it takes it."))
@@ -28,6 +34,10 @@ struct OutboxView: View {
 /// The Outbox as a screen of its own.
 struct OutboxScreen: View {
     let outbox: Outbox
+    /// What the share sheet handed the app that did not go, with why (#1209).
+    var sharesNotSent: [ShareDraft] = []
+    /// Forgets one of those, once the person has read why it did not go.
+    var dismissShare: (String) -> Void = { _ in }
     /// An error from the last thing the person did here, in their words.
     @State private var problem: String?
 
@@ -42,7 +52,15 @@ struct OutboxScreen: View {
                         .font(.subheadline)
                         .foregroundStyle(.red)
                 }
-                if outbox.items.isEmpty {
+                if !sharesNotSent.isEmpty {
+                    Text("Shared, not sent")
+                        .font(.headline)
+                        .padding(.top, 6)
+                    ForEach(sharesNotSent) { draft in
+                        NotSentShareCard(draft: draft, dismiss: { dismissShare(draft.id) })
+                    }
+                }
+                if outbox.items.isEmpty && sharesNotSent.isEmpty {
                     ContentUnavailableView("Nothing waits for your Mac", systemImage: "tray", description: Text("What you write while it can't be reached waits here."))
                         .padding(.top, 40)
                 } else {
@@ -127,6 +145,45 @@ struct OutboxCard: View {
     }
 }
 
+/// One share the share sheet could not send: what it says, where it was going, and why it did not go (#1209). Kept in the
+/// shared folder (`ShareDrop`) until the person removes it here, since pi² cannot send it again by itself: sharing it
+/// again from the other app is how it goes now.
+struct NotSentShareCard: View {
+    let draft: ShareDraft
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("Share", systemImage: "square.and.arrow.up")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(draft.writtenAt, format: .dateTime.hour().minute())
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(Text("Shared at \(draft.writtenAt, format: .dateTime.hour().minute())"))
+            }
+            Text("To \(draft.destination.label)")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text(draft.summary)
+                .font(.body)
+                .lineLimit(6)
+                .textSelection(.enabled)
+            if case .notSent(let why) = draft.state {
+                NotSentLine(why: why)
+            }
+            Button("Remove", role: .destructive, action: dismiss)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .contain)
+    }
+}
+
 /// Whether an item went, in a line.
 struct OutboxStateLine: View {
     let state: OutboxItem.State
@@ -151,26 +208,37 @@ struct OutboxStateLine: View {
             .font(.footnote)
             .foregroundStyle(.secondary)
         case .notSent(let why):
-            Label(why, systemImage: "exclamationmark.triangle")
-                .font(.footnote)
-                .foregroundStyle(.orange)
+            NotSentLine(why: why)
         }
+    }
+}
+
+/// Why something did not go, in a line: the Outbox's own, and a share the share sheet could not send (#1209).
+struct NotSentLine: View {
+    let why: String
+
+    var body: some View {
+        Label(why, systemImage: "exclamationmark.triangle")
+            .font(.footnote)
+            .foregroundStyle(.orange)
     }
 }
 
 /// The Outbox drawn inside another screen: one line counting what waits, or nothing.
 struct OutboxLine: View {
     let outbox: Outbox
+    /// How many of the share sheet's drafts were not sent (#1209): counted with the Outbox's own.
+    var sharesNotSent: Int = 0
 
     var body: some View {
         let waiting = outbox.waitingCount
         let notSent = outbox.items.filter { if case .notSent = $0.state { true } else { false } }.count
-        if waiting > 0 || notSent > 0 {
+        if waiting > 0 || notSent > 0 || sharesNotSent > 0 {
             HStack(spacing: 8) {
-                Image(systemName: notSent > 0 ? "exclamationmark.triangle" : "tray.and.arrow.up")
-                    .foregroundStyle(notSent > 0 ? .orange : .secondary)
+                Image(systemName: notSent > 0 || sharesNotSent > 0 ? "exclamationmark.triangle" : "tray.and.arrow.up")
+                    .foregroundStyle(notSent > 0 || sharesNotSent > 0 ? .orange : .secondary)
                     .accessibilityHidden(true)
-                Text(Self.words(waiting: waiting, notSent: notSent))
+                Text(Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent))
                     .font(.subheadline)
                 Spacer(minLength: 0)
             }
@@ -181,10 +249,11 @@ struct OutboxLine: View {
         }
     }
 
-    static func words(waiting: Int, notSent: Int) -> String {
+    static func words(waiting: Int, notSent: Int, sharesNotSent: Int = 0) -> String {
         var parts: [String] = []
         if waiting > 0 { parts.append(waiting == 1 ? "1 waits for your Mac" : "\(waiting) wait for your Mac") }
         if notSent > 0 { parts.append("\(notSent) not sent") }
+        if sharesNotSent > 0 { parts.append(sharesNotSent == 1 ? "1 share not sent" : "\(sharesNotSent) shares not sent") }
         return "Outbox: " + parts.joined(separator: ", ")
     }
 }

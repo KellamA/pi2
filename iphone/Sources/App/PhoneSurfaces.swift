@@ -68,6 +68,11 @@ final class PhoneSurfaces {
     /// opens once Face ID has opened the session, then sets back to nil.
     var pendingRoute: Route?
 
+    /// The share sheet's drafts that were not sent, with why, for the Outbox to show beside what it could not send
+    /// itself (#702, #1209): read after each round and as the app comes to the foreground, and empty once each is
+    /// dismissed, or once what pi² keeps of the Mac is wiped.
+    private(set) var sharesNotSent: [ShareDraft] = []
+
     /// Why the last notification button pressed sent nothing, when the person would otherwise think it answered: the
     /// notification could not be checked, with no record of it from the service extension (#1084), or Face ID did not
     /// open pi² within `PushActions.faceIDLimit` (#1077). Needs you says so, and sets it back once it is left.
@@ -252,6 +257,8 @@ final class PhoneSurfaces {
     @discardableResult
     func pickUpShares(through sender: AppShareSender? = nil, now: Date = Date()) async -> SharePickup.Report? {
         guard let share, shareWay() != .none else { return nil }
+        // Whatever the round does, what it marked not sent shows beside the Outbox's own (#1209).
+        defer { sharesNotSent = share.notSent }
         let drafts = share.all()
         guard !drafts.isEmpty else { return nil }
         let report = await SharePickup.run(share, through: sender ?? shareSender, now: now)
@@ -264,6 +271,12 @@ final class PhoneSurfaces {
             log.notice("Shares: \(report.taken.count) taken, \(report.kept.count) kept, \(report.notSent.count) not sent\(report.stopped.map { ", stopped: \($0)" } ?? "", privacy: .public)")
         }
         return report
+    }
+
+    /// Forgets a share the person has seen was not sent, and why: the Outbox keeps showing it until they say so (#1209).
+    func dismissNotSentShare(_ id: String) {
+        share?.remove(id)
+        sharesNotSent = share?.notSent ?? []
     }
 
     // MARK: - Notifications (#690)
@@ -339,6 +352,7 @@ final class PhoneSurfaces {
     func forgetTheMac() {
         widgets.clear()
         share?.wipe()
+        sharesNotSent = []
         sharedList = nil
     }
 
