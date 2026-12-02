@@ -18,6 +18,10 @@ final class LyingRelay: RelayConnector {
         /// Ready, then answers a leave as the relay does: the device removed, the socket closed with `left`. Every leave
         /// is kept in `leaves`.
         case readyThenLeave
+        /// As `readyThenLeave`, but every `token` is refused with this word (#1203).
+        case refuseTokens(String)
+        /// As `readyThenLeave`, but no `token` is ever answered (#1203).
+        case neverAnswerTokens
     }
 
     let script: Script
@@ -27,6 +31,8 @@ final class LyingRelay: RelayConnector {
     /// The `token` messages the phone sent (#1203), as their text, with the number of the connection (from 1) that
     /// carried each; answered `ok` after `ready`, unless the script is silent.
     let tokens = Mutex<[(text: String, connection: Int)]>([])
+    /// The sockets it gave, for `dropAll`.
+    private let sockets = Mutex<[LyingSocket]>([])
 
     init(_ script: Script) {
         self.script = script
@@ -37,7 +43,14 @@ final class LyingRelay: RelayConnector {
             count += 1
             return count
         }
-        return LyingSocket(script, relay: self, number: number)
+        let socket = LyingSocket(script, relay: self, number: number)
+        sockets.withLock { $0.append(socket) }
+        return socket
+    }
+
+    /// Closes every socket from the relay's side, with no word, as a relay that went away does: the client connects again.
+    func dropAll() {
+        for socket in sockets.withLock({ $0 }) { socket.close() }
     }
 }
 
@@ -59,15 +72,23 @@ final class LyingSocket: RelaySocket {
         guard case let .text(text) = frame else { return }
         if text.hasPrefix(#"{"token""#) {
             relay?.tokens.withLock { $0.append((text, number)) }
-            if case .readyThenSilent = script { return }
-            frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("token"))]))]))))
+            switch script {
+            case .readyThenSilent, .neverAnswerTokens:
+                return
+            case let .refuseTokens(word):
+                frames.push(.text(JSON.text(.object([("refused", .object([("what", .string("token")), ("why", .string(word))]))]))))
+            default:
+                frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("token"))]))]))))
+            }
         } else if text.hasPrefix(#"{"leave""#) {
             relay?.leaves.withLock { $0.append(text) }
-            if case .readyThenLeave = script {
-                frames.push(.text(JSON.text(.object([("refused", .object([("why", .string("left"))]))]))))
-                closing.withLock { $0 = "left" }
-                frames.finish()
+            switch script {
+            case .refuse, .readyThenSay, .readyThenSilent: return
+            default: break
             }
+            frames.push(.text(JSON.text(.object([("refused", .object([("why", .string("left"))]))]))))
+            closing.withLock { $0 = "left" }
+            frames.finish()
         } else if text.hasPrefix(#"{"hello""#) {
             frames.push(.text(JSON.text(.object([("challenge", .string(Base64URL.encode(Bytes.random(32))))]))))
         } else if text.hasPrefix(#"{"proof""#) {
@@ -79,7 +100,7 @@ final class LyingSocket: RelaySocket {
             case let .readyThenSay(lie):
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
                 frames.push(.text(lie))
-            case .readyThenSilent, .readyThenLeave:
+            case .readyThenSilent, .readyThenLeave, .refuseTokens, .neverAnswerTokens:
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
             }
         }

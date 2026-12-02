@@ -590,11 +590,13 @@ struct ConnectionTests {
     /// A connection whose relay is `relay`, for unpairing, with `leaveWithin` for the leave, and the push token
     /// `pushTokens` gives (none unless given).
     static func relayed(
-        _ paired: PairedPhone, relay: any RelayConnector, leaveWithin: Duration = .seconds(10), pushTokens: PushTokenSource? = nil
+        _ paired: PairedPhone, relay: any RelayConnector, leaveWithin: Duration = .seconds(10), pushTokens: PushTokenSource? = nil,
+        relayOptions: RelayOptions? = nil
     ) throws -> RemoteConnection {
         var routes = PairingTests.routes()
         routes.relayConnector = relay
         routes.leaveWithin = leaveWithin
+        if let relayOptions { routes.relayOptions = relayOptions }
         var record = paired.record
         record.relay = "wss://relay.example.dev/v1"
         return try RemoteConnection(
@@ -748,6 +750,7 @@ struct ConnectionTests {
         relay.dropAll()
         #expect(await Wait.until { relay.tokens.withLock { $0.count } == 2 })
         #expect(Self.given(relay.tokens.withLock { $0 }).map(\.connection) == [1, 2])
+        #expect(relay.dropped.withLock { $0 } == 1 && relay.closed.withLock { $0 } == 0, "the relay's drop is not counted as the phone's close")
 
         // iOS gives a new token: handed on at once, on the same socket.
         token.data = Self.secondToken
@@ -799,6 +802,36 @@ struct ConnectionTests {
         #expect(other.tokens.withLock { $0.isEmpty })
     }
 
+    @Test func noTokenGoesOnTheLeavesConnectionWhenItComesReadyAfterTheTap() async throws {
+        // Unpair tapped as the session starts, before the relay is ready: the session's connection carries the leave, and
+        // its `ready`, which comes after the tap, gives no token (#1203's security read).
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken)))
+        connection.start()
+        #expect(await connection.unpairHere())
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(relay.tokens.withLock { $0.isEmpty }, "no token: \(relay.tokens.withLock { $0.map(\.connection) })")
+        #expect(relay.leaves.withLock { $0.count } == 1 && relay.connections.withLock { $0 } == 1, "one connection, one leave")
+    }
+
+    @Test func noTokenGoesWhenTheLeavesConnectionDropsAndComesBack() async throws {
+        // The session's connection was given the token; its socket drops as Unpair is tapped, and the leave waits for the
+        // next one, whose `ready` gives no token.
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken)))
+        connection.start()
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 })
+        relay.dropAll()
+        #expect(await connection.unpairHere(), "the leave answered on the next socket")
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(relay.connections.withLock { $0 } == 2 && relay.leaves.withLock { $0.count } == 1)
+        #expect(relay.tokens.withLock { $0.map(\.connection) } == [1], "the token went before the tap, and not again after it")
+    }
+
     @Test func noTokenIsGivenOnceThePhoneUnpairsNorForTheLeaveAlone() async throws {
         // Unpairing here: the session's connection was given the token, the leave goes on it, and a token iOS gives after
         // is not handed on.
@@ -824,6 +857,55 @@ struct ConnectionTests {
         #expect(leaving.leaves.withLock { $0.count } == 1 && leaving.tokens.withLock { $0.isEmpty })
     }
 
+    /// A relay that refuses the token: it is sent once on that connection, which goes on (the session, the leave), and
+    /// again once on the next.
+    @Test func aTokenTheRelayRefusesIsSentOnceOnThatConnectionAndAgainOnTheNext() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.refuseTokens("limits"))
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken)))
+        connection.start()
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 })
+        #expect(await Wait.until { connection.connection == .connected(.direct, relayReachable: true) }, "\(connection.connection)")
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.tokens.withLock { $0.map(\.connection) } == [1], "once on that connection")
+        #expect(relay.connections.withLock { $0 } == 1 && connection.problem == nil, "which the refusal does not end")
+        relay.dropAll()
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 2 })
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.tokens.withLock { $0.map(\.connection) } == [1, 2], "and once on the next")
+        #expect(Self.isConnected(connection))
+        let started = ContinuousClock.now
+        #expect(await connection.unpairHere(), "a leave behind it is answered")
+        #expect(ContinuousClock.now - started < .seconds(5), "at once: \(ContinuousClock.now - started)")
+    }
+
+    /// A relay that never answers the token: it is sent once on that connection; the session and a leave are not held
+    /// behind it; the client's own limit (`answerWithin`) takes the socket for dead, and the next is given it once.
+    @Test func aTokenTheRelayNeverAnswersIsSentOnceOnEachConnectionAndHoldsNothingUp() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.neverAnswerTokens)
+        var options = RelayOptions()
+        options.pingEvery = 200
+        options.answerWithin = 1_500
+        options.backoff = RelayBackoff(first: 100, longest: 200)
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken)), relayOptions: options)
+        connection.start()
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 })
+        #expect(await Wait.until { connection.connection == .connected(.direct, relayReachable: true) }, "the session is not held behind it: \(connection.connection)")
+        #expect(await Wait.until(30) { relay.connections.withLock { $0 } >= 3 && relay.tokens.withLock { $0.count } >= 3 }, "the unanswered socket is opened again")
+        let byConnection = Dictionary(grouping: relay.tokens.withLock { $0 }, by: \.connection)
+        #expect(byConnection.values.allSatisfy { $0.count == 1 }, "once on each connection: \(byConnection.mapValues(\.count))")
+        #expect(connection.problem == nil && Self.isConnected(connection))
+        let started = ContinuousClock.now
+        #expect(await connection.unpairHere(), "a leave beside a token waiting for its answer is answered")
+        #expect(ContinuousClock.now - started < .seconds(5), "at once: \(ContinuousClock.now - started)")
+    }
+
+    /// After the Mac's signed revocation nothing more reaches the relay, a new token from iOS included: `unpair` tells its
+    /// relay connections to give none and stops them, and an unpaired connection does not start again. (The stop alone
+    /// keeps this true; the `give(nil)` before it is not what this test shows.)
     @Test func noTokenIsGivenOnceTheMacRevokedThePhone() async throws {
         let paired = try await Self.paired(TestMac.Rules(revokeWithLine: true))
         defer { paired.mac.stop() }

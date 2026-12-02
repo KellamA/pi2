@@ -26,8 +26,10 @@ import RemoteKit
 ///   when a channel drops, the next attempt resumes the session wherever the Mac answers (the relay, at once).
 /// - It hands the relay path this phone's push token (#1203; docs/iphone.md 3.3 step 9 and 7): the device token iOS
 ///   gave, as `pushTokens` reads it, with the build's push environment, from the first `start` on, and again whenever it
-///   changes; the relay path gives it at each `ready`. Never once the phone is unpaired or unpairing, and never on the
-///   relay connection opened for a leave alone.
+///   changes; the relay path gives it at each `ready`. Never once the phone is unpaired or unpairing: as either begins,
+///   every relay connection it holds (the session's, which may carry the leave, and one an earlier stop left open) is
+///   told to give none, even at a `ready` to come; and never on the relay connection opened for a leave alone. A token
+///   request already on the wire when that happens is not called back.
 @MainActor
 @Observable
 final class RemoteConnection {
@@ -239,6 +241,10 @@ final class RemoteConnection {
     func unpairHere() async -> Bool {
         guard !unpaired else { return true }
         unpairing = true
+        // No relay connection of a pairing being ended hands the push token over again (#1203): neither the session's,
+        // which may carry the leave and come ready (again) while it waits, nor one an earlier stop left open.
+        relay?.give(nil)
+        lingering?.give(nil)
         // The session's relay client, if the relay has not stopped it: `stop` below must not close its socket under the
         // leave. One the relay stopped takes no leave, and a new one is opened in its place.
         let held = relay
@@ -259,13 +265,10 @@ final class RemoteConnection {
         return told
     }
 
-    /// Reads the push token and hands it to the session's relay path, then again at each change, until the phone is
-    /// unpaired or unpairing: what reads it then ends, and nothing more is handed on.
+    /// Reads the push token and hands it to the session's relay path, then again at each change. Once the phone is
+    /// unpaired or unpairing there is no session's relay path to hand it to (`unpair` and `unpairHere` let it go first,
+    /// and `start` makes none), and the paths it had were told to give none (`give(nil)`).
     private func followPushToken() {
-        guard !unpaired, !unpairing else {
-            pushToken = nil
-            return
-        }
         pushToken = withObservationTracking {
             pushTokens.current()
         } onChange: { [weak self] in
@@ -737,6 +740,8 @@ final class RemoteConnection {
         runner = nil
         channel?.drop()
         channel = nil
+        relay?.give(nil)
+        lingering?.give(nil)
         relay?.stop()
         relay = nil
         lingering?.stop()

@@ -19,6 +19,8 @@ final class PassingRelay: RelayConnector {
     let connections = Mutex(0)
     /// How many of those the phone's client closed.
     let closed = Mutex(0)
+    /// How many of those the relay dropped (`dropAll`), which `closed` does not count.
+    let dropped = Mutex(0)
     /// How many messages the phone sent on each channel through it, in the order the channels began.
     let fromPhone = Mutex<[Int]>([])
     /// The `token` messages the phone sent (#1203), as their text, each answered `ok` as the relay does, with the number
@@ -43,7 +45,7 @@ final class PassingRelay: RelayConnector {
 
     /// Closes every socket from the relay's side, with no word, as a relay that went away does: the client connects again.
     func dropAll() {
-        for socket in sockets.withLock({ $0 }) { socket.close() }
+        for socket in sockets.withLock({ $0 }) { socket.drop() }
     }
 }
 
@@ -101,6 +103,13 @@ final class PassingSocket: RelaySocket {
 
     func close() {
         if !frames.isFinished { relay.closed.withLock { $0 += 1 } }
+        frames.finish()
+        channel.withLock { $0 }?.close()
+    }
+
+    /// The relay's side going: counted in `dropped`, never in `closed`, and the phone's close after it counts nothing.
+    func drop() {
+        if !frames.isFinished { relay.dropped.withLock { $0 += 1 } }
         frames.finish()
         channel.withLock { $0 }?.close()
     }

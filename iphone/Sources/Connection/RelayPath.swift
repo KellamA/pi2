@@ -16,8 +16,10 @@ import Synchronization
 ///
 /// It gives the relay this phone's push token (`give`, #1203): at each `ready`, every socket being a new connection to
 /// the relay, and whenever the token changes while ready. One at a time, the newest token last; a token the relay did
-/// not take is given again at the next `ready`, not before. Nothing is given while it has no token, and nothing is
-/// taken back when it loses one: the relay drops the token with the phone's slot (`leave`, or the Mac's
+/// not take is given again at the next `ready`, not before; it is sent once on a socket whether the relay refuses it or
+/// never answers it, and the client's own limit (`RelayOptions.answerWithin`) ends a socket whose answer never comes.
+/// Nothing is given while it has no token (`give(nil)`, which a giver already running reads before its next request),
+/// and nothing is taken back when it loses one: the relay drops the token with the phone's slot (`leave`, or the Mac's
 /// `removeDevice`).
 final class RelayPath: Sendable {
     /// What the relay last said, for the connection's state.
