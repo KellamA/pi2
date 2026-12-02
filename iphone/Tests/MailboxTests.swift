@@ -102,12 +102,23 @@ struct MailboxTests {
             putsInMailbox = mailbox
         }
 
-        func carries(_ item: OutboxItem) -> Bool { putsInMailbox || item.mailbox != true }
+        func carries(_ item: OutboxItem) -> Bool { true }
 
         func deliver(_ item: OutboxItem) async -> OutboxDelivery {
             handed.append(item.id)
             during?(item)
             return outcome
+        }
+    }
+
+    /// A stand-in for the channel's courier: what it carries is the protocol's own choice, as `EngineOutboxCourier`'s.
+    @MainActor
+    final class ChannelCourier: OutboxCourier {
+        private(set) var handed: [String] = []
+
+        func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+            handed.append(item.id)
+            return .taken
         }
     }
 
@@ -255,9 +266,11 @@ struct MailboxTests {
         let mailbox = Courier(.unreachable("pi²'s relay did not answer."), mailbox: true)
         #expect(await phone.outbox.send(through: mailbox).stopped != nil)
         #expect(phone.outbox.items.first?.mailbox == true && phone.outbox.items.first?.state == .waiting)
-        let channel = Courier(.taken, mailbox: false)
+        let channel = ChannelCourier()
         #expect(await phone.outbox.send(through: channel).taken.isEmpty)
         #expect(channel.handed.isEmpty, "the channel's courier is not handed what the mailbox may hold")
+        let flagged = try #require(phone.outbox.items.first)
+        #expect(!EngineOutboxCourier(AppSession().engine).carries(flagged) && !EngineOutboxCourier(AppSession().engine).putsInMailbox)
         mailbox.outcome = .inMailbox
         #expect(await phone.outbox.send(through: mailbox).inMailbox == [a.id])
         #expect(mailbox.handed == [a.id, a.id], "the same item, with the same id, the second time")
