@@ -31,6 +31,9 @@ final class LyingRelay: RelayConnector {
     /// The `token` messages the phone sent (#1203), as their text, with the number of the connection (from 1) that
     /// carried each; answered `ok` after `ready`, unless the script is silent.
     let tokens = Mutex<[(text: String, connection: Int)]>([])
+    /// The `activityToken` and `dropActivity` messages the phone sent (#1204), in order, as their text, with the number of
+    /// the connection that carried each; answered `ok` after `ready`, unless the script is silent.
+    let activities = Mutex<[(text: String, connection: Int)]>([])
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[LyingSocket]>([])
 
@@ -70,7 +73,11 @@ final class LyingSocket: RelaySocket {
     func send(_ frame: RelayFrame) async throws {
         guard !frames.isFinished else { throw RelaySocketClosed() }
         guard case let .text(text) = frame else { return }
-        if text.hasPrefix(#"{"token""#) {
+        if let what = ["activityToken", "dropActivity"].first(where: { text.hasPrefix("{\"\($0)\"") }) {
+            relay?.activities.withLock { $0.append((text, number)) }
+            if case .readyThenSilent = script { return }
+            frames.push(.text(JSON.text(.object([("ok", .object([("what", .string(what))]))]))))
+        } else if text.hasPrefix(#"{"token""#) {
             relay?.tokens.withLock { $0.append((text, number)) }
             switch script {
             case .readyThenSilent, .neverAnswerTokens:

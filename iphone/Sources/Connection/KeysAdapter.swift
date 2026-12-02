@@ -160,12 +160,49 @@ enum PresenceSignatures {
     }
 }
 
+/// What reading the pairing record told the launch (#1246): a Mac is paired, none is, or it cannot be known yet.
+enum PairingRead: Equatable, Sendable {
+    case paired(PairingRecord)
+    /// No record: nothing is paired. Or a record that does not read with the phone unlocked, as before: nothing half kept
+    /// is used, and the first screen pairs it again.
+    case notPaired
+    /// The Keychain cannot answer now: the record is `AfterFirstUnlockThisDeviceOnly`, and the phone has not been unlocked
+    /// since it started. Nothing is decided from the pairing until it can (`PhoneLink.waitForPairing`).
+    case notKnownYet
+}
+
+extension PairingStore {
+    /// The record, told apart from "nothing paired" and "not known yet" (#1246). The Keychain says which: an item that
+    /// cannot be read before the first unlock answers `errSecInteractionNotAllowed` (`KeysError.phoneLocked`), one that is
+    /// not there `errSecItemNotFound` (nil). Any answer but a record while `protectedDataAvailable` says false is "not known
+    /// yet" too, a failed read or none at all: before the first unlock nothing the phone holds is to be believed gone, and
+    /// an unpaired phone loses nothing by being found unpaired once it is unlocked. With the phone unlocked, a read that
+    /// fails is tried once more (it may have been locked between the read and the look), then taken for none, as before.
+    func read(protectedDataAvailable: () -> Bool) -> PairingRead {
+        var tries = 0
+        while true {
+            tries += 1
+            do {
+                if let record = try load() { return .paired(record) }
+                // Looked at after the read, so that a phone that locked during it counts as locked.
+                return protectedDataAvailable() ? .notPaired : .notKnownYet
+            } catch {
+                if case KeysError.phoneLocked = error { return .notKnownYet }
+                guard protectedDataAvailable() else { return .notKnownYet }
+                if tries >= 2 { return .notPaired }
+            }
+        }
+    }
+}
+
 /// The pairing record where Keys/ keeps what the phone keeps of the Mac (3.2): `keepMacRecord`, in the Keychain beside
 /// the keys, `AfterFirstUnlockThisDeviceOnly`. One place, so that `PhoneKeyring.wipe()` (an unpairing, the Mac's signed
 /// revocation, pairing again) removes the record with the keys, and no record outlives its keys or keys their record.
 struct KeychainPairingStore: PairingStore {
     let keys: PhoneKeys
 
+    /// The record, nil when there is none. Throws `KeysError.phoneLocked` while the phone has not been unlocked since it
+    /// started (the Keychain's `errSecInteractionNotAllowed`), which `read(protectedDataAvailable:)` tells from none.
     func load() throws -> PairingRecord? {
         guard let data = try keys.macRecord() else { return nil }
         return try PairingRecord.decoded(from: data)

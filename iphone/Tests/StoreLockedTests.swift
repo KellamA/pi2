@@ -1,0 +1,351 @@
+import CryptoKit
+import Foundation
+import Testing
+import UIKit
+@testable import pi2
+
+/// A launch while the phone is locked (#1240): every file of the store is `NSFileProtectionComplete`, so a launch iOS
+/// makes in the background then (a background push, an app refresh task, or before the first unlock) finds the
+/// manifest there and cannot read it, and must wipe nothing. The simulator does not enforce file protection, so a
+/// locked phone is stood in for here: the store's reader fails as a locked phone's does (`Phone.read`), and
+/// `isProtectedDataAvailable` says what the phone would. No test here shows a real phone doing it.
+@MainActor
+struct StoreLockedTests {
+    /// The phone as the store sees it: locked or not, and its files' reader.
+    final class Phone: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isLocked = false
+        /// Reads that fail before the phone reads files again, as one unlocked just after a read.
+        private var failing = 0
+
+        var locked: Bool {
+            get { lock.withLock { isLocked } }
+            set { lock.withLock { isLocked = newValue } }
+        }
+
+        func failNext(_ count: Int) { lock.withLock { failing = count } }
+
+        /// A file's bytes, as iOS gives them: none while the phone is locked, with the error a protected file gives.
+        func read(_ url: URL) throws -> Data {
+            let refused = lock.withLock {
+                if isLocked { return true }
+                guard failing > 0 else { return false }
+                failing -= 1
+                return true
+            }
+            if refused {
+                throw CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: url.path, NSUnderlyingErrorKey: POSIXError(.EPERM)])
+            }
+            return try Data(contentsOf: url)
+        }
+    }
+
+    /// What each sweep the unlock started wiped.
+    @MainActor
+    final class Swept {
+        var parts: [Set<StorePart>] = []
+    }
+
+    @MainActor
+    final class Clock {
+        var date = Date(timeIntervalSince1970: 1_790_000_000)
+        func advance(_ seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
+    }
+
+    let phone = Phone()
+    let clock = Clock()
+    let key = SymmetricKey(size: .bits256)
+    let root = FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let pairing = "paired-device"
+
+    var folder: StoreFolder {
+        let phone = phone
+        return StoreFolder(root.appending(path: "Store", directoryHint: .isDirectory), reader: { try phone.read($0) })
+    }
+
+    var inbox: PushInbox { PushInbox(folder: root.appending(path: "Push", directoryHint: .isDirectory)) }
+
+    /// The store as a launch makes it, on this phone.
+    func launch() -> PhoneStore {
+        PhoneStore(folder: folder, now: { [clock] in clock.date }, protectedDataAvailable: { [phone] in !phone.locked })
+    }
+
+    func line(_ object: [String: Any]) -> Data {
+        var data = try! JSONSerialization.data(withJSONObject: object)
+        data.append(0x0A)
+        return data
+    }
+
+    /// Fills the store as an unlocked phone leaves it: the Mac's last state, an Outbox item, a notice the extension
+    /// kept, and a state shown. Answers each file's bytes.
+    func fill() throws -> [String: Data] {
+        let store = launch()
+        let bytes = [UInt8(1)] + Array(repeating: UInt8(0), count: 15)
+        let notice = PushNotice(
+            id: PushBase64URL.encode(Data(bytes)), at: Int64(clock.date.timeIntervalSince1970 * 1_000), kind: .question,
+            title: "A question", subtitle: "A project", body: "Which branch?", whole: true, need: "need-1", projectId: "p-1",
+            conversationId: 9)
+        try inbox.keep(notice, pairing: pairing)
+        store.open(key: key, noticePairing: pairing, pushInbox: inbox)
+        store.take(lines: line(["event": "projects", "projects": [["id": "p-1", "name": "A project"]]]))
+        try Outbox(store: store, now: { [clock] in clock.date }).add("submit", ["id": 9, "text": "Written on the train"])
+        #expect(store.takeState(number: 7))
+        store.close()
+        let files = try files()
+        #expect(files.keys.sorted() == [PhoneStore.cacheFile, StoreManifest.file, PhoneStore.noticesFile, PhoneStore.outboxFile].sorted())
+        return files
+    }
+
+    /// Every file of the store and its bytes, read as an unlocked phone would.
+    func files() throws -> [String: Data] {
+        var files: [String: Data] = [:]
+        for name in folder.names() { files[name] = try Data(contentsOf: folder.url.appending(path: name)) }
+        return files
+    }
+
+    func cleanUp() {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    // MARK: - The store
+
+    @Test func theManifestIsToldApart() throws {
+        defer { cleanUp() }
+        #expect(StoreManifest.find(folder) == .none)
+        try StoreManifest(version: StoreMigrations.current, shownState: 3).write(folder)
+        #expect(StoreManifest.find(folder) == .manifest(StoreManifest(version: StoreMigrations.current, shownState: 3)))
+        phone.locked = true
+        #expect(StoreManifest.find(folder) == .cannotRead, "there, and not readable while locked")
+        #expect(folder.load(PhoneStore.cacheFile) == .missing, "what is not there is still told apart while locked")
+        phone.locked = false
+        try folder.write(Data("not a manifest".utf8), as: StoreManifest.file)
+        #expect(StoreManifest.find(folder) == .notAManifest)
+    }
+
+    @Test func aLaunchWhileLockedReadsNothingAndWipesNothing() throws {
+        defer { cleanUp() }
+        let before = try fill()
+        clock.advance(86_400)
+
+        phone.locked = true
+        let store = launch()
+        #expect(!store.isRead)
+        #expect(store.lastWipe == nil)
+        #expect(store.lastHeard == nil, "not known while locked")
+        #expect(store.sweep().isEmpty)
+        // Face ID cannot open it either: nothing is then written over what was not read.
+        store.open(key: key, noticePairing: pairing, pushInbox: inbox)
+        #expect(!store.isOpen)
+        #expect(throws: StoreError.self) { try Outbox(store: store).add("abort", ["id": 9]) }
+        store.saveNow()
+        #expect(try files() == before, "every file as it was, the manifest's shown state among them")
+
+        // Unlocked: the next call reads it, and it is all there.
+        phone.locked = false
+        #expect(store.sweep().isEmpty)
+        #expect(store.isRead && store.lastWipe == nil)
+        #expect(store.manifest.shownState == 7)
+        #expect(store.lastHeard == clock.date.addingTimeInterval(-86_400))
+        #expect(store.open(key: key, noticePairing: pairing).unreadable.isEmpty)
+        #expect(store.cache.events.map(\.kind) == ["projects"])
+        #expect(store.outbox.map(\.summary) == ["Written on the train"])
+        #expect(store.notices.map(\.body) == ["Which branch?"])
+        store.close()
+    }
+
+    @Test func onceUnlockedTheSevenDaysStillHold() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        clock.advance(PhoneStore.keptWithoutMac + 60)
+
+        phone.locked = true
+        let store = launch()
+        #expect(store.sweep().isEmpty, "the dates cannot be read: nothing is taken for seven days old")
+        #expect(store.folder.exists)
+
+        phone.locked = false
+        #expect(store.sweep() == [.cache, .outbox, .notices])
+        #expect(!store.folder.exists)
+        #expect(store.lastWipe == .expired)
+    }
+
+    @Test func theUnlockReadsAndSweeps() async throws {
+        defer { cleanUp() }
+        _ = try fill()
+        clock.advance(PhoneStore.keptWithoutMac + 60)
+        let center = NotificationCenter()
+        let swept = Swept()
+
+        phone.locked = true
+        let store = launch()
+        store.sweepWhenUnlocked(center: center) { swept.parts.append($0) }
+        #expect(store.sweep().isEmpty)
+
+        phone.locked = false
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        #expect(await Wait.until { !swept.parts.isEmpty })
+        #expect(swept.parts == [[.cache, .outbox, .notices]])
+        #expect(store.isRead && !store.folder.exists)
+    }
+
+    @Test func whatCannotBeReadWhileUnlockedIsNotAStoreThisBuildReads() throws {
+        defer { cleanUp() }
+        _ = try fill()
+
+        // A phone unlocked between the read and the look at the lock: read again, and kept.
+        phone.failNext(1)
+        let unlockedJustThen = launch()
+        #expect(unlockedJustThen.isRead && unlockedJustThen.lastWipe == nil)
+        #expect(unlockedJustThen.manifest.shownState == 7)
+
+        // A manifest that cannot be read with the phone unlocked, twice: not wiped at once, which a phone that has just
+        // locked and still says unlocked would look like (#1246)...
+        phone.failNext(2)
+        let lagging = launch()
+        #expect(!lagging.isRead && lagging.lastWipe == nil)
+        #expect(lagging.sweep().isEmpty, "the launch's sweep, at once after")
+        // ...and read once it reads: kept.
+        clock.advance(5)
+        #expect(lagging.sweep().isEmpty)
+        #expect(lagging.isRead && lagging.lastWipe == nil && lagging.manifest.shownState == 7)
+
+        // Still unreadable with the phone unlocked a call `unreadableWait` later: a store this build cannot read, wiped.
+        phone.failNext(2)
+        let broken = launch()
+        #expect(!broken.isRead && broken.folder.exists)
+        clock.advance(PhoneStore.unreadableWait - 1)
+        phone.failNext(2)
+        #expect(broken.sweep().isEmpty && broken.folder.exists, "not yet")
+        clock.advance(1)
+        phone.failNext(2)
+        broken.sweep()
+        #expect(broken.lastWipe == .unreadable)
+        #expect(!broken.folder.exists)
+    }
+
+    /// A locked phone that does not list the folder's names either (#1246): the store looks new, with no manifest, and
+    /// is not taken for one, which would have its parts wiped as dateless at the unlock.
+    @Test func noManifestWhileLockedIsNotTakenForANewStore() throws {
+        defer { cleanUp() }
+        let before = try fill()
+        let hidden = root.appending(path: "Hidden", directoryHint: .isDirectory)
+        try FileManager.default.moveItem(at: folder.url, to: hidden)
+
+        phone.locked = true
+        let store = launch()
+        #expect(!store.isRead, "no manifest is not believed while locked")
+        #expect(store.sweep().isEmpty)
+        #expect(!store.folder.exists, "nothing written either")
+
+        // Unlocked, the folder lists as it is.
+        try FileManager.default.moveItem(at: hidden, to: folder.url)
+        phone.locked = false
+        #expect(store.sweep().isEmpty)
+        #expect(store.isRead && store.lastWipe == nil)
+        #expect(store.manifest.shownState == 7)
+        #expect(try files() == before)
+
+        // A store that is truly new, unlocked: new, as before.
+        let fresh = StoreFolder(root.appending(path: "Fresh", directoryHint: .isDirectory))
+        let new = PhoneStore(folder: fresh, now: { [clock] in clock.date }, protectedDataAvailable: { true })
+        #expect(new.isRead && new.lastWipe == nil)
+    }
+
+    /// What `Pi2App.init` has done at each unlock since #1240 (`store.sweepWhenUnlocked { surfaces.swept($0) }`), made
+    /// here as it makes it: a store a locked launch could not read, past its seven days, is wiped at the unlock, and the
+    /// widgets' file with it. `Pi2App.init` itself is run by no test: it makes the app's own Keychain, store and
+    /// surfaces, which the test host's own launch has made already.
+    @Test func theUnlockSweepsTheWidgetsWithTheStore() async throws {
+        defer { cleanUp() }
+        _ = try fill()
+        clock.advance(PhoneStore.keptWithoutMac + 60)
+        let center = NotificationCenter()
+        let widgets = try AppCallsTests.Widgets()
+        try widgets.file.write(WidgetsSnapshot(
+            needs: [], activity: [], projects: [], agents: [], usage: nil, limits: nil, heardAt: Date(), macName: "Test Mac"))
+        let surfaces = PhoneSurfaces(session: AppSession(), widgets: widgets.publisher, paired: { true }, lastHeard: { nil })
+
+        phone.locked = true
+        let store = launch()
+        store.sweepWhenUnlocked(center: center) { [surfaces] in surfaces.swept($0) }
+        surfaces.swept(store.sweep())
+        #expect(widgets.file.read() != nil)
+
+        phone.locked = false
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        #expect(await Wait.until { widgets.file.read() == nil })
+        #expect(!store.folder.exists)
+    }
+
+    @Test func aWipeWhileUnreadStillWipes() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        phone.locked = true
+        let store = launch()
+        // Unpairing needs no read: the folder goes whole.
+        store.wipe(.unpaired)
+        #expect(!store.folder.exists)
+        #expect(store.isRead)
+        phone.locked = false
+        #expect(store.sweep().isEmpty)
+    }
+
+    // MARK: - The followed projects (`ProjectActivityFollowing`)
+
+    @Test func aLaunchWhileLockedKeepsTheFollowedProjects() async throws {
+        defer { cleanUp() }
+        let session = try await AppCallsTests.replay()
+        let control = AppCallsTests.StandInActivities()
+        let file = try AppCallsTests.folder("live").appending(path: "followed.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+        await ProjectActivityFollowing(session: session, control: control, file: file, heardAt: { Date() }).turnOn(project)
+        let kept = try Data(contentsOf: file)
+
+        // Launched again while locked: the file is there and refuses to be read, as a protected one does.
+        phone.locked = true
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        let launched = ProjectActivityFollowing(session: session, control: control, file: file, heardAt: { Date() }, protectedDataAvailable: { [phone] in !phone.locked })
+        #expect(launched.followed.isEmpty)
+        control.calls = []
+        await launched.reconcile()
+        await launched.turnOff(project.id)
+        #expect(control.calls.isEmpty, "nothing is ended for not being on a list that was not read")
+
+        // Unlocked, in the foreground: read, and in line.
+        phone.locked = false
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        launched.refreshAllowed()
+        #expect(launched.isOn(project.id))
+        await launched.reconcile()
+        #expect(control.calls == ["reconcile Demo project"])
+        #expect(try Data(contentsOf: file) == kept)
+    }
+
+    /// A list that does not read while the phone says unlocked is read once more before it is taken for empty, as the
+    /// store's manifest is (#1246): a phone unlocked between the read and the look at the lock ends no Live Activity.
+    @Test func theFollowedProjectsAreReadOnceMore() async throws {
+        let session = try await AppCallsTests.replay()
+        let control = AppCallsTests.StandInActivities()
+        let file = try AppCallsTests.folder("live").appending(path: "followed.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+        await ProjectActivityFollowing(session: session, control: control, file: file, heardAt: { Date() }).turnOn(project)
+
+        // The first read is refused; the phone is unlocked by the time it is asked whether it is locked.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        let unlockedJustThen = ProjectActivityFollowing(
+            session: session, control: control, file: file, heardAt: { Date() },
+            protectedDataAvailable: {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                return true
+            })
+        #expect(unlockedJustThen.isOn(project.id))
+
+        // Refused twice with the phone unlocked: an empty list, as before.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        let broken = ProjectActivityFollowing(session: session, control: control, file: file, heardAt: { Date() }, protectedDataAvailable: { true })
+        #expect(broken.followed.isEmpty)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+}

@@ -26,7 +26,11 @@ struct Pi2App: App {
         let session = AppSession()
         let link = PhoneLink(session: session, keyring: keyring, store: store)
         let surfaces = PhoneSurfaces(link: link)
+        // A launch while the phone is locked cannot read the store: it is read, and swept, once it is unlocked (#1240).
+        store.sweepWhenUnlocked { [surfaces] in surfaces.swept($0) }
         surfaces.swept(swept)
+        // The same sweep in the background, for a phone not opened again: registered before the launch ends (#1208).
+        BackgroundSweep(store: store, swept: { [surfaces] in surfaces.swept($0) }).register()
         link.onEnded = { [surfaces] _ in
             registration.pairingEnded()
             surfaces.pairingEnded()

@@ -7,7 +7,12 @@
      INFOPLIST_KEY_NSLocalNetworkUsageDescription.
      UIBackgroundModes: remote-notification, the Mac's background push that takes a notification away once its card is
      answered (docs/iphone.md section 7, PushRemoval); it needs no entitlement of its own, and now arrives because #682
-     gives the App ID its Push Notifications capability (pi2.entitlements).
+     gives the App ID its Push Notifications capability (pi2.entitlements). fetch, which an app refresh task needs, for
+     the store's sweep alone (#1208, `BackgroundSweep`): no network, no connection, nothing sealed read; iOS starts pi²
+     for it when it chooses, if Background App Refresh is on, and never when it is off or in Low Power Mode.
+     BGTaskSchedulerPermittedIdentifiers: the one background task pi² may schedule, that sweep (`dev.pi2.ios.sweep`,
+     `BackgroundSweep.identifier`). Listing any identifier here also turns off the old background fetch callbacks,
+     which pi² does not use.
      ITSAppUsesNonExemptEncryption: false. Every cryptographic operation the app relies on is done by the operating
      system's own code: CryptoKit's for the algorithms, the Secure Enclave's for the device and Face ID keys, App
      Attest's for attestation, and the system's networking for the relay connection's TLS. This repository's code only
@@ -34,6 +39,10 @@
      Shortcuts' phrases (`\(.applicationName)` in PiShortcuts, #701). The display name, "pi²", is not repeated here, as
      Apple asks; the hint says how the first word sounds. -->
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>dev.pi2.ios.sweep</string>
+	</array>
 	<key>INAlternativeAppNames</key>
 	<array>
 		<dict>
@@ -57,6 +66,7 @@
 	<string>$(PI2_PUSH_ENVIRONMENT)</string>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>fetch</string>
 		<string>remote-notification</string>
 	</array>
 </dict>

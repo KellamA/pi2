@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import Observation
 import PiModels
+import RemoteKit
 import SwiftUI
 import Synchronization
 import Testing
@@ -536,36 +537,77 @@ struct AppCallsTests {
 
     // MARK: - The Live Activity (#700)
 
-    /// ActivityKit standing in: what runs, and every call.
+    /// ActivityKit standing in: what runs, and every call. Each activity started gets an id of its own, as iOS gives one;
+    /// its end, whoever ended it, is told as ActivityKit's state updates tell it (#1204).
     @MainActor
     final class StandInActivities: ProjectActivityControl {
         var areAllowed = true
         var refusal: ProjectActivityRefusal?
         var running: [String: ProjectActivities.State] = [:]
         var calls: [String] = []
+        /// Whether each start asked iOS for a push token, in order.
+        var askedForTokens: [Bool] = []
+        /// Each running project's activity id.
+        private(set) var ids: [String: String] = [:]
+        private var changed: (@MainActor (ProjectActivityChange) -> Void)?
 
         func shown(projectID: String) -> ProjectActivities.State? { running[projectID] }
 
-        func start(projectID: String, projectName: String, state: ProjectActivities.State) async throws {
+        var activities: [ProjectActivity] {
+            running.keys.sorted().compactMap { project in ids[project].map { ProjectActivity(projectID: project, activity: $0) } }
+        }
+
+        func start(projectID: String, projectName: String, state: ProjectActivities.State, throughRelay: Bool) async throws {
             calls.append("start \(projectName)")
+            askedForTokens.append(throughRelay)
             if let refusal { throw refusal }
-            running[projectID] = state
+            set(projectID, state)
         }
 
         func end(projectID: String) async {
             calls.append("end \(projectID)")
-            running[projectID] = nil
+            set(projectID, nil)
         }
 
         func endAll() async {
             calls.append("endAll")
+            for project in running.keys.sorted() { set(project, nil) }
             running = [:]
         }
 
-        func reconcile(followed: [(id: String, name: String)], state: (String) -> ProjectActivities.State?) async -> [String: ProjectActivityRefusal] {
+        func reconcile(followed: [(id: String, name: String)], state: (String) -> ProjectActivities.State?, throughRelay: Bool) async -> [String: ProjectActivityRefusal] {
             calls.append("reconcile \(followed.map(\.name).joined(separator: ","))")
-            for project in followed { running[project.id] = state(project.id) }
+            for project in followed {
+                if running[project.id] == nil, state(project.id) != nil { askedForTokens.append(throughRelay) }
+                set(project.id, state(project.id))
+            }
             return [:]
+        }
+
+        func watch(_ changed: @escaping @MainActor (ProjectActivityChange) -> Void) {
+            self.changed = changed
+        }
+
+        /// The project's activity: started (with a new id) or updated, or ended and its end told.
+        private func set(_ project: String, _ state: ProjectActivities.State?) {
+            if let state {
+                if ids[project] == nil { ids[project] = ItemID.random().text }
+                running[project] = state
+            } else {
+                running[project] = nil
+                if let id = ids.removeValue(forKey: project) { changed?(.ended(ProjectActivity(projectID: project, activity: id))) }
+            }
+        }
+
+        /// iOS gives the project's running activity a push token.
+        func give(_ token: String, to project: String) {
+            guard let id = ids[project] else { return }
+            changed?(.token(ProjectActivity(projectID: project, activity: id), apns: token))
+        }
+
+        /// The person, or iOS, ends the project's activity, outside the app.
+        func endOutside(_ project: String) {
+            set(project, nil)
         }
     }
 
@@ -630,6 +672,181 @@ struct AppCallsTests {
         #expect(await Wait.until { control.calls.last == "endAll" })
         #expect(surfaces.activities.followed.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    // MARK: - The Live Activity's tokens and `pushes.follow` (#1204)
+
+    /// The paired Mac's half of `pushes.follow` standing in: what it follows, kept as `engine/src/pushes.ts` keeps it (one
+    /// activity a project, a new one replacing the one before), and each request, in order.
+    @MainActor
+    final class FollowingMac {
+        var follows: [ProjectActivity] = []
+        var requests: [String] = []
+        /// A refusal of every `pushes.follow` that turns one on, in the engine's words.
+        var refusal: String?
+
+        func call(_ method: String, _ params: [String: Any]) async throws -> PiModels.JSONValue {
+            switch method {
+            case "pushes.set" where params.isEmpty:
+                requests.append("read")
+            case "pushes.follow":
+                let project = params["projectId"] as? String ?? "", activity = params["activity"] as? String ?? "", on = params["on"] as? Bool
+                #expect(Set(params.keys) == ["projectId", "activity", "on"] && on != nil, "exactly the three members: \(params)")
+                requests.append("\(on == true ? "follow" : "unfollow") \(project) \(activity)")
+                if on == true, let refusal { throw EngineError(message: refusal) }
+                follows.removeAll { $0.activity == activity || (on == true && $0.projectID == project) }
+                if on == true { follows.append(ProjectActivity(projectID: project, activity: activity)) }
+            default:
+                throw EngineError(message: "Not a request this stand-in takes: \(method).")
+            }
+            return .object(["follows": .array(follows.map { .object(["projectId": .string($0.projectID), "activity": .string($0.activity)]) })])
+        }
+    }
+
+    static func following(_ session: AppSession, _ control: StandInActivities, _ mac: FollowingMac, _ tokens: LiveActivityTokens) -> ProjectActivityFollowing {
+        ProjectActivityFollowing(session: session, control: control, file: nil, heardAt: { Date() }, tokens: tokens, call: { try await mac.call($0, $1) })
+    }
+
+    @Test func eachActivitysTokenGoesTowardsTheRelayAndItsEndIsDropped() async throws {
+        // Paired, the Mac out of reach: the tokens wait for the relay; the Mac is told nothing until it is reached.
+        let session = try await Self.replay(as: .outOfReach(lastSeen: nil))
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        let following = Self.following(session, control, mac, tokens)
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+
+        await following.turnOn(project)
+        #expect(control.askedForTokens == [true], "iOS is asked for the activity's push token")
+        let first = try #require(control.ids[project.id].flatMap(ItemID.init))
+        control.give(ConnectionTests.activityToken, to: project.id)
+        #expect(tokens.tokens == [first: ConnectionTests.activityToken])
+        control.give(ConnectionTests.newActivityToken, to: project.id)
+        #expect(tokens.tokens == [first: ConnectionTests.newActivityToken], "a new token in its place")
+
+        // The person dismisses it from the Lock Screen: its token is dropped at the relay.
+        control.endOutside(project.id)
+        #expect(tokens.tokens.isEmpty && tokens.ended == [first])
+        control.give(ConnectionTests.activityToken, to: project.id)
+        #expect(tokens.tokens.isEmpty, "nothing of an activity that ended")
+
+        // Started again by the app, then ended by the switch: the same.
+        await following.reconcile()
+        let second = try #require(control.ids[project.id].flatMap(ItemID.init))
+        #expect(second != first && control.askedForTokens == [true, true])
+        control.give(ConnectionTests.otherActivityToken, to: project.id)
+        #expect(tokens.tokens == [second: ConnectionTests.otherActivityToken])
+        await following.turnOff(project.id)
+        #expect(tokens.tokens.isEmpty && tokens.ended == [first, second])
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(mac.requests.isEmpty, "the Mac out of reach is told nothing")
+
+        // The pairing ends: nothing is dropped, the relay forgetting them with the phone.
+        await following.turnOn(project)
+        control.give(ConnectionTests.activityToken, to: project.id)
+        #expect(!tokens.tokens.isEmpty)
+        await following.endAll()
+        #expect(tokens.tokens.isEmpty && tokens.ended.isEmpty)
+    }
+
+    @Test func noTokenGoesTowardsTheRelayWhileNoMacIsPaired() async throws {
+        // An activity of an earlier launch gives its token before the pairing is read (the session not paired yet): kept,
+        // and handed on only once a Mac is paired.
+        let session = try await Self.replay(as: .notPaired)
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+        try await control.start(projectID: project.id, projectName: project.name, state: ProjectActivities.State(working: 1, needs: 0, finished: 0, at: Date()), throughRelay: true)
+        let following = Self.following(session, control, mac, tokens)
+        let id = try #require(control.ids[project.id].flatMap(ItemID.init))
+        control.give(ConnectionTests.activityToken, to: project.id)
+        #expect(tokens.tokens.isEmpty, "not while no Mac is paired")
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(await Wait.until { tokens.tokens == [id: ConnectionTests.activityToken] }, "handed on once one is")
+        _ = following
+    }
+
+    @Test func theDemoAsksForNoTokenAndTellsTheRelayAndTheMacNothing() async throws {
+        let session = try await Self.replay(as: .demo)
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        let following = Self.following(session, control, mac, tokens)
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+        await following.turnOn(project)
+        #expect(control.askedForTokens == [false], "no push token asked of iOS")
+        // Were iOS to give one anyway, it would go nowhere.
+        control.give(ConnectionTests.activityToken, to: project.id)
+        await following.turnOff(project.id)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(tokens.tokens.isEmpty && tokens.ended.isEmpty)
+        #expect(mac.requests.isEmpty)
+    }
+
+    @Test func theMacIsToldAsEachStartsAndEndsAndAtEachNewSession() async throws {
+        let session = try await Self.replay()
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        let following = Self.following(session, control, mac, tokens)
+        let projects = session.engine.projects.filter { $0.archivedAt == nil && $0.deletedAt == nil }
+        #expect(projects.count >= 2)
+        let project = projects[0], other = projects[1]
+        // A launch's first session reads the Mac's list.
+        #expect(await Wait.until { mac.requests == ["read"] })
+
+        await following.turnOn(project)
+        let id = try #require(control.ids[project.id])
+        #expect(await Wait.until { mac.follows == [ProjectActivity(projectID: project.id, activity: id)] }, "\(mac.requests)")
+        #expect(mac.requests.last == "follow \(project.id) \(id)")
+        await following.turnOff(project.id)
+        #expect(await Wait.until { mac.follows.isEmpty }, "\(mac.requests)")
+        #expect(mac.requests.last == "unfollow \(project.id) \(id)")
+
+        // iOS ends one: the Mac is told.
+        await following.turnOn(other)
+        let otherID = try #require(control.ids[other.id])
+        #expect(await Wait.until { mac.follows == [ProjectActivity(projectID: other.id, activity: otherID)] })
+        control.endOutside(other.id)
+        #expect(await Wait.until { mac.follows.isEmpty }, "\(mac.requests)")
+
+        // The Mac's list and the phone's apart (an activity of an earlier launch it still follows, and one running here it
+        // does not): a new session brings them in line, and the stale one's token is dropped at the relay too.
+        await following.turnOn(other)
+        let running = ProjectActivity(projectID: other.id, activity: try #require(control.ids[other.id]))
+        #expect(await Wait.until { mac.follows == [running] })
+        let stale = ProjectActivity(projectID: project.id, activity: ItemID.random().text)
+        mac.follows = [stale]
+        let reads = mac.requests.filter { $0 == "read" }.count
+        // A session resumed on the same transport is the same session at the Mac, which keeps its follows: not read again.
+        session.connection = .connecting
+        session.connection = .connected(.home)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(mac.requests.filter { $0 == "read" }.count == reads)
+        session.start(try #require(ReplayTransport.recording()), as: .connected(.home))
+        #expect(await Wait.until { mac.follows == [running] }, "\(mac.requests)")
+        #expect(mac.requests.suffix(3) == ["read", "unfollow \(project.id) \(stale.activity)", "follow \(other.id) \(running.activity)"])
+        #expect(tokens.ended.last == ItemID(stale.activity), "dropped at the relay, as each the Mac was told to follow no more")
+
+        // The Mac's refusal shows under the project's switch.
+        mac.refusal = "A phone follows at most 5 projects in Live Activities. Turn one off first."
+        await following.turnOn(project)
+        #expect(await Wait.until { following.problems[project.id] == mac.refusal })
+        #expect(following.isOn(project.id), "the activity runs on the phone all the same")
+    }
+
+    @Test func theMacIsToldNothingUnlessConnectedToIt() async throws {
+        // Out of reach (as while Unpair tells the relay, the session ended): nothing; told once reached.
+        let session = try await Self.replay(as: .outOfReach(lastSeen: nil))
+        let control = StandInActivities(), mac = FollowingMac(), tokens = LiveActivityTokens()
+        let following = Self.following(session, control, mac, tokens)
+        let project = try #require(session.engine.projects.first { $0.name == "Demo project" })
+        await following.turnOn(project)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(mac.requests.isEmpty)
+        session.connection = .connected(.home)
+        let id = try #require(control.ids[project.id])
+        #expect(await Wait.until { mac.follows == [ProjectActivity(projectID: project.id, activity: id)] }, "\(mac.requests)")
+
+        // Revoked: nothing more, an activity's end included.
+        let told = mac.requests.count
+        session.connection = .notPaired
+        control.endOutside(project.id)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(mac.requests.count == told)
     }
 
     @Test func aLiveActivitysTapOpensTheProjectsHubOnNow() {
