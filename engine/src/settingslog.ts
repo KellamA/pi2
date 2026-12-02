@@ -2,6 +2,7 @@
 // paired device (`agents.save`), Allow everything turned on or off, an allowed command added or removed (in an agent's
 // settings, or by an approval answered "rule"), the memory switch; and the other ways the person makes or changes an
 // agent (#1190): a duplicate, an agent added to a project, Update from template, and a removed project agent put back.
+// An agent the carry-over makes has one too, saying the carry-over made it and not the person (#1215).
 // The agents document keeps only its latest revision and `pi2.changes` only the changes agents make through tools, so
 // without this line nothing could say later whether, or when, an agent was allowed to act without asking.
 //
@@ -28,6 +29,13 @@ export function changedBy(client: Pick<Client, "device"> | undefined): string {
  * but not whether they answered it in the app or from a paired device, so the line says only what is known (#1190).
  */
 export const BY_APPROVAL = "by the person, answering an approval";
+
+/**
+ * Who made the change when the carry-over made the agent (#1215): neither the person nor one of their agents, but the
+ * engine putting their agents into projects as it starts and as a conversation is made (carryover.ts, 9 of
+ * docs/projects.md).
+ */
+export const BY_CARRY_OVER = "by the carry-over";
 
 const onOff = (value: unknown) => (value === true ? "on" : "off");
 
@@ -120,7 +128,8 @@ export function settingsChanged(before: AgentProfile | undefined, after: AgentPr
 
 /**
  * The line for engine.log, without the engine's tag, or null when nothing changed: `agent forge: settings changed by the
- * person in the app: access: ask → full; instructions: changed`.
+ * person in the app: access: ask → full; instructions: changed`, or, with `made`, and `by` the carry-over,
+ * `agent forge: made by the carry-over: access: none → read; instructions: changed`.
  */
 export function settingsLine(agentId: string, parts: readonly string[], by: string, made = false): string | null {
 	if (parts.length === 0) return null;
