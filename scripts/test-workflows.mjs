@@ -1707,8 +1707,8 @@ const setting = name => new RegExp([
 ].join('|'));
 
 /** A line that sets a name of git's own environment (GIT_DIR, GIT_EXTERNAL_DIFF, GIT_CONFIG_COUNT…), as `setting` reads one
- * (#1186). */
-const GIT_SETTING = setting('GIT_\\w*');
+ * (#1186), or the folders git reads its configuration from (HOME, XDG_CONFIG_HOME: the security read of #1196). */
+const GIT_SETTING = setting('(?:GIT_\\w*|HOME|XDG_CONFIG_HOME)');
 
 /** Names a job that holds a key may not set or write, in its text, the workflow's text outside its jobs, or any script
  * it runs, each with the pattern that finds it on a line. A file the runner reads between steps (`GITHUB_ENV`,
@@ -1979,6 +1979,12 @@ function loadedBesideSteps(workflow, text, readScript) {
 			for (const p of followed.programs) {
 				const { where, name: program, words } = p;
 				if (own(p)) continue;
+				// A login or interactive shell reads the start-up files of the runner's user, which the job could write.
+				if (SHELLS.has(program)) {
+					const end = words.findIndex(word => !/^[-+]/.test(word));
+					const start = (end < 0 ? words : words.slice(0, end)).find(word => /^-[a-zA-Z]*[il]/.test(word) || word === '--login' || word === '--interactive');
+					if (start) faults.push(`${where}: runs ${program} ${start}, which reads the start-up files of the runner's user (~/.bash_profile, ~/.bashrc, ~/.zshrc), which the job could have written${beforeRead}`);
+				}
 				const allowed = c.programs[program];
 				if (allowed === undefined) faults.push(`${where}: runs ${program}, which is not among the programs the job ${name} runs (KEY_HOLDER_COPIES: ${Object.keys(c.programs).join(' ')}), and could run git as it likes${beforeRead}`);
 				else if (allowed !== null && !allowed.includes(words.join(' '))) faults.push(`${where}: runs ${program} with words KEY_HOLDER_COPIES does not hold for it (${allowed.join('; ')}), which could make it run git as it likes${beforeRead}`);
@@ -1996,7 +2002,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 					if (comments[i]) return;
 					const readings = [line, line.replace(/["'\\]/g, '')];
 					const set = readings.map(reading => GIT_SETTING.exec(reading)).find(Boolean);
-					if (set) faults.push(`${where}:${first + i}: ${line.trim().slice(0, 120)}: sets ${/GIT_\w*/.exec(set[0])[0]}, which changes what git reads or runs${beforeRead}`);
+					if (set) faults.push(`${where}:${first + i}: ${line.trim().slice(0, 120)}: sets ${/GIT_\w*|XDG_CONFIG_HOME|HOME/.exec(set[0])[0]}, which changes what git reads or runs${beforeRead}`);
 				});
 			};
 			setsGit(j.body.join('\n'), file, j.first, true);
@@ -3068,6 +3074,8 @@ const RELEASE_CHECKS = {
 			}
 			assert.ok(commands.some(words => words.join(' ') === 'exit 1'), 'the removal has no command exit 1');
 			assert.doesNotMatch(found[removal], /^\s+continue-on-error:/m);
+			// Nor an env: of its own, which could name another RUNNER_TEMP than the one the keys are in (#1196's read).
+			assert.doesNotMatch(found[removal], /^(?: {6}- | {8})env:/m, 'the removal step has an env: of its own, which could point it at another folder than the keys are in: give it none');
 			for (const needs of [/\.\/build\.sh release/, /\.\/release\.sh/, /spctl --assess/, /stapler validate/]) {
 				const step = at(needs);
 				assert.ok(step >= 0 && step < removal, `${needs} runs after the keys are gone`);
