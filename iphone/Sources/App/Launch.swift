@@ -68,8 +68,6 @@ enum Launch {
     struct Late {
         /// Registers for pushes, or not, by the pairing known now: `RemoteNotificationRegistration.followPairing`.
         var followPairing: @MainActor (PhoneLink) -> Void = { RemoteNotificationRegistration.shared.followPairing($0) }
-        /// Whether pi² is in front already, past the moment the lock screen asks for Face ID.
-        var inFront: @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }
     }
 
     /// The start for what reading the pairing found: at launch, or, after a launch before the first unlock, once the
@@ -107,13 +105,9 @@ enum Launch {
             DebugLaunch.current?.apply(to: link.session)
             #endif
         }
-        guard let late else { return }
-        late.followPairing(link)
-        // Face ID is asked as the lock screen asks at launch, if pi² is already in front (it came to the foreground before
-        // the record read); otherwise the lock screen asks as pi² comes to the foreground.
-        if link.paired, late.inFront() {
-            Task { await link.keyring.session.open() }
-        }
+        // Face ID is not asked here: the presence gate asks once as it turns on, at once if pi² is in front, else as it
+        // comes to the foreground (`PresenceAsking`, #1254). Asked here too, it was asked twice after a cancel.
+        late?.followPairing(link)
     }
 
     /// Starts a session with no Mac's link: Try it without a Mac (`demo: true`), and a session an intent makes for
