@@ -3,13 +3,14 @@
 // `https://pi2-relay-<relay>.<the account's subdomain>.workers.dev`, which names the subdomain; and an authentication
 // error prints Wrangler's `whoami`, the e-mail address and every account's name and id the token can reach. So a deploy
 // shows only the version it deployed, and, when it fails, Wrangler's error lines and Cloudflare's error codes, each
-// line whole up to LINE_LIMIT characters (no line is dropped and no rule changes the status) but with these put as
+// line whole up to about LINE_LIMIT characters (no line is dropped and no rule changes the status) but with these put as
 // `<e-mail>`, `<account>` and `<subdomain>`, in this order, so that no rule leaves part of what an earlier one would
 // hide:
 //
 // - an e-mail address: anything with an `@` in it, as before #1173, but for the version of a package Wrangler's errors
 //   name (`wrangler@4.166.0`, `@cloudflare/workers-types@4.20261101.0`: PACKAGES), whose part after the `@` is three
-//   numbers and at most a pre-release of one word and a number (#1218: not `owner@1.2.3`, nor `1.2.3-mail.example.com`);
+//   numbers and at most one of npm's pre-release tags and a number, with no `@` straight after it (#1218: not
+//   `owner@1.2.3`, `1.2.3-mail.example.com`, `1.2.3-zqname`, nor `wrangler@1.2.3-rc@example.com`);
 // - an account's name, once Wrangler's output names it anywhere: in `whoami`'s lines and table, or in the list of
 //   accounts Wrangler prints when it cannot choose one (in CI it writes "(redacted)" there itself). On a line about the
 //   subdomain, the quote marks of a name hidden stay beside `<account>`, so that the rule for quotes pairs them as it
@@ -25,7 +26,9 @@
 // A shown line longer than LINE_LIMIT is cut at the last space before it and ends in ` …` (#1218), after its e-mail
 // addresses and addresses are hidden on the whole line: no word is shown in part, an account's name that runs to the
 // cut is hidden to it, and a quote on a line about the subdomain that the cut leaves open is closed there, as its pair
-// beyond the cut would have closed it. So a line takes memory with what is shown of it, not with its length.
+// beyond the cut would have closed it. Hiding its words can make it longer again (each quoted word becomes
+// `<subdomain>`), so it is cut once more at the end, which only takes words off: a shown line is at most LINE_LIMIT
+// characters and ` …`.
 //
 // What is learned is bounded: a subdomain is one DNS label, so a label of more than 63 characters is not learned (it is
 // still hidden where it stands in an address); an account's name is matched on at most ACCOUNT_LIMIT characters, and a
@@ -50,10 +53,16 @@
 // Time: each pattern starts only where a run of the characters it reads starts, or at a fixed text, and the names
 // learned are looked up word by word in one pass over a line, so the work grows with the output's length (for an
 // account's name, by at most ACCOUNT_LIMIT characters' work for each word of a shown line), not with its square or
-// with the number of names (#1173; the address pattern took seconds on 80,000 letters before). Memory: what is read
-// word by word (a shown line, an account's name as it is learned) is at most LINE_LIMIT characters (and one more for a
-// name, to tell a longer one), and whoami's table
-// is read by searching for its `│`, not by splitting a line at them (#1218).
+// with the number of names (#1173; the address pattern took seconds on 80,000 letters before).
+//
+// Memory: what is read word by word (a shown line, an account's name as it is learned) is at most LINE_LIMIT characters
+// (and one more for a name, to tell a longer one), and whoami's table is read by searching for its `│`, not by
+// splitting a line at them (#1218), so the shapes test-deploy.mjs tries (a long line of words or of no space, with a
+// learned name; a long name; a long row of `│`) run in a small heap whatever their length. Not every shape does: the
+// e-mail and address rules run on the whole line before the cut, so a long line of `a@a@…` or of addresses, or millions
+// of error lines, take memory with their length, up to some GB for the 64 MB deploy.mjs reads. If Node runs out of it,
+// it stops before anything of the report is written: nothing of Wrangler's output is shown, and the deploy's status is
+// a failure (this filter runs only when Wrangler failed).
 
 const DOT = "[.\u3002\uff0e\uff61]";
 const LABEL = "[a-z0-9_-]";
@@ -83,13 +92,25 @@ const PLAIN = new Set(
 );
 // Anything with an `@`, as the filter before #1173 hid it, starting only where a run of its characters starts.
 const EMAIL = /(?<![^\s@<>()"'`])[^\s@<>()"'`]+@[^\s@<>()"'`]+/g;
-// The packages whose version a deploy's errors may name (`wrangler@4.166.0`), and any of Cloudflare's own scope
-// (`@cloudflare/workers-types@4.20261101.0`): a fixed list, since `owner@1.2.3` is an address as much as a version.
-const PACKAGES = new Set(["wrangler", "workerd", "miniflare", "esbuild"]);
-const CLOUDFLARE_PACKAGE = /^cloudflare\/[a-z0-9][a-z0-9._-]*$/;
+// The packages whose version a deploy's errors may name (`wrangler@4.166.0`, `@cloudflare/workers-types@4.20261101.0`):
+// a fixed list, since `owner@1.2.3` is an address as much as a version, and the filter before #1173 showed no name
+// before an `@` at all. Cloudflare's scope is listed name by name, its packages that Wrangler's output or the relay
+// names, so that `@cloudflare/<anything>` shows no other word (#1218's security read).
+const PACKAGES = new Set([
+	"wrangler",
+	"workerd",
+	"miniflare",
+	"esbuild",
+	"@cloudflare/workers-types",
+	"@cloudflare/vitest-plugin",
+	"@cloudflare/vitest-pool-workers",
+	"@cloudflare/vite-plugin",
+	"@cloudflare/unenv-preset",
+]);
 // What follows the `@` of a package's version, but a sentence's punctuation: three numbers, then at most a pre-release
-// of one word and a number (`-beta.1`, `-rc.0`), never more (`1.2.3-mail.example.com` is a domain).
-const VERSION = /^\d+\.\d+\.\d+(?:-[0-9a-z]+(?:\.\d+)?)?$/i;
+// tag of npm's and a number after a dot (`-beta.1`, `-rc.0`), never another word (`1.2.3-zqname`) nor more
+// (`1.2.3-mail.example.com` is a domain).
+const VERSION = /^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|next|canary|pre|dev)(?:\.\d+)?)?$/;
 // A permission's name as Cloudflare writes it, which stays in quotes on a line about the subdomain: words of its
 // permission groups' names, then its level ('Workers Scripts: Edit', "Account Settings: Read"). Nothing else in quotes
 // there stays, not even a word with a capital, which an account's name has too.
@@ -119,9 +140,11 @@ export function hideEmail(line) {
 		const at = address.indexOf("@");
 		let end = address.length;
 		while (end > at + 1 && ".,;:!?".includes(address[end - 1])) end--;
-		const name = address.slice(0, at);
-		const known = PACKAGES.has(name) || (line[start - 1] === "@" && CLOUDFLARE_PACKAGE.test(name));
-		return known && VERSION.test(address.slice(at + 1, end)) ? address : `<e-mail>${address.slice(end)}`;
+		const name = line[start - 1] === "@" ? `@${address.slice(0, at)}` : address.slice(0, at);
+		// Nothing but a version after the `@`: not an address written straight after it (`wrangler@1.2.3@example.com`),
+		// which the pattern stops short of at its `@`.
+		const version = line[start + address.length] !== "@" && VERSION.test(address.slice(at + 1, end));
+		return PACKAGES.has(name) && version ? address : `<e-mail>${address.slice(end)}`;
 	});
 }
 
@@ -183,7 +206,10 @@ export function failureLines(output) {
 		const accountsHidden = hideAccounts(kept, accounts, about, cut);
 		const line = subdomainLine(cut && about ? closeQuote(accountsHidden) : accountsHidden, about);
 		const hidden = line.replace(new RegExp(`${PLACEHOLDER}|${LABEL}+`, "gi"), (word) => (subdomains.has(word.toLowerCase()) ? "<subdomain>" : word));
-		shown.push(cut ? `${hidden} …` : hidden);
+		// Cut again once its words are hidden, which can make it longer (`"a b"` is `"<subdomain> <subdomain>"`): only words
+		// at its end go, so nothing more is shown.
+		const last = cutLine(hidden);
+		shown.push(cut || last.cut ? `${last.kept} …` : hidden);
 	}
 	return shown;
 }

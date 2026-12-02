@@ -349,6 +349,22 @@ test("only a known package's version stays: an address that looks like one is hi
 		failureLines("✘ [ERROR] owner@1.2.3, owner@1.2.3-mail.example.com, wrangler@1.2.3-mail.example.com, wrangler@1.2.3+zq and zq@cloudflare/x@1.2.3 [code: 1]"),
 		["✘ [ERROR] <e-mail>, <e-mail>, <e-mail>, <e-mail> and <e-mail>@1.2.3 [code: 1]"],
 	);
+	// #1218's security read: an address written straight after a known package's version, the same with more name
+	// before its `@`, a pre-release that is not npm's, and a name of Cloudflare's scope that is not one of its packages.
+	assert.deepEqual(
+		failureLines(
+			[
+				"✘ [ERROR] wrangler@4.166.0@example.com, wrangler@4.0.0-rc.1@example.com, wrangler@4.166.0.@example.com [code: 1]",
+				"✘ [ERROR] wrangler@1.2.3-owner@example.com, wrangler@1.2.3-owner.name@example.com, @cloudflare/x@1.2.3-owner@example.com [code: 1]",
+				"✘ [ERROR] wrangler@4.166.0-zqsecret, @cloudflare/zqcorp@1.2.3, @cloudflare/owner.example.com@1.2.3 [code: 1]",
+			].join("\n"),
+		),
+		[
+			"✘ [ERROR] <e-mail>@example.com, <e-mail>@example.com, <e-mail>.@example.com [code: 1]",
+			"✘ [ERROR] <e-mail>@example.com, <e-mail>@example.com, @<e-mail>@example.com [code: 1]",
+			"✘ [ERROR] <e-mail>, @<e-mail>, @<e-mail> [code: 1]",
+		],
+	);
 });
 
 test("an address broken across two lines is hidden on both, wherever it breaks", () => {
@@ -498,10 +514,16 @@ test("a shown line is cut to 2,000 characters at a space; a name or a quote the 
 	// A quote on a line about the subdomain that the cut leaves open hides its words to the cut, as its pair would have.
 	const [quoted] = failureLines(`✘ [ERROR] Could not register "${"zq ".repeat(1_000)}" as your subdomain [code: 1]`);
 	assert.equal(/\bzq\b/.test(quoted), false, quoted.slice(0, 80));
-	assert.match(quoted, /^✘ \[ERROR\] Could not register "<subdomain> <subdomain> .*<subdomain>" …$/);
+	assert.match(quoted, /^✘ \[ERROR\] Could not register "<subdomain> <subdomain> .*<subdomain>"? …$/);
 	// A line of 2,000 characters is shown whole.
 	const whole = `✘ [ERROR] ${"a".repeat(1_990)}`;
 	assert.deepEqual(failureLines(whole), [whole]);
+	// One that hiding its quoted words makes longer is cut again once they are hidden (#1218's security read), cut first
+	// or not.
+	for (const count of [900, 1_500]) {
+		const [long] = failureLines(`✘ [ERROR] Could not register "${"a ".repeat(count)}" as your subdomain [code: 1]`);
+		assert.ok(long.length <= 2_002 && long.endsWith("<subdomain> …"), `${count}: ${long.length}`);
+	}
 });
 
 test("a long line takes memory with what is shown of it, not with its length (#1218)", () => {
@@ -658,6 +680,9 @@ test("the filter never shows a word that the filter before #1173 hid", () => {
 		["associated with the account Zq Madeup Account.", "✘ [ERROR] Zq Madeup Account's zq-madeup isn't a valid subdomain [code: 1]"].join("\n"),
 		'✘ [ERROR] "Zq Madeup Account" cannot change the subdomain [code: 1]',
 		"✘ [ERROR] Token of owner@1.2.3, owner@1.2.3-mail.example.com and wrangler@1.2.3-mail.example.com [code: 1]",
+		"✘ [ERROR] wrangler@1.2.3-owner@example.com, wrangler@1.2.3-owner.name@example.com, @cloudflare/x@1.2.3-owner@example.com [code: 1]",
+		"✘ [ERROR] wrangler@4.166.0@example.com, wrangler@4.0.0-rc.1@example.com, wrangler@4.166.0.@example.com [code: 1]",
+		"✘ [ERROR] wrangler@4.166.0-zqsecret, @cloudflare/zqcorp@1.2.3, @cloudflare/owner.example.com@1.2.3 [code: 1]",
 		`✘ [ERROR] Could not register "${"zq ".repeat(1_000)}" as your subdomain [code: 1]`,
 	];
 	for (const output of table) {
