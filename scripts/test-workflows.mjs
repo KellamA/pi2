@@ -2501,6 +2501,18 @@ test('a way of running a script this check cannot follow fails, naming the line 
 	}
 });
 
+test('a command runs always only at the top of its script, after no condition and no compound command (#1186)', () => {
+	const always = code => {
+		const tokens = readShell(code)[0].tokens;
+		return runsAlways(tokens, code.lastIndexOf('x'));
+	};
+	for (const code of ['x', 'a\nx', 'a; x', 'a || b\nx', 'a 2>/dev/null || true\n\nx', '# c\nx', 'a=1 b\nx']) assert.equal(always(code), true, code);
+	for (const code of [
+		'a || x', 'a && x', 'a ||\nx', 'a | x', 'a & x', '! x', 'if a; then x; fi', 'if a; then b; fi\nx', '{ x; }', '(x)', 'while a; do b; done\nx',
+		'case a in b) c ;; esac\nx', 'f() { a; }\nx', 'echo x', 'cat <<E\nx\nE',
+	]) assert.equal(always(code), false, code);
+});
+
 test('a module\'s imports are followed, and one whose path cannot be read fails', () => {
 	const files = {
 		'app/a.mjs': 'import { b } from "./b.mjs";\nexport * from \'./c.mjs\';\nconst d = await import("./d.mjs");\nconst e = require(`./e.cjs`);\nimport "node:fs";\nimport "./missing.mjs";',
@@ -2686,6 +2698,45 @@ const drafting = release => [...release].filter(([, j]) => /gh release create/.t
 /** The commands the step that removes the keys may run, by their names as written there (#1160). */
 const REMOVAL_COMMANDS = ['security', 'rm', '[', 'echo', 'exit', 'true'];
 
+/** The removal's check that the keys are gone, each line as written, without its indentation: held whole, so that
+ * nothing can put it behind a condition that is never met (`if [ 1 = 2 ] && …`) or its `exit 1` behind one (#1186). A
+ * change to it fails until it is changed here too, where a reviewer reads it. */
+const REMOVAL_CHECK = [
+	'if [ -e "$RUNNER_TEMP/signing.keychain-db" ] || [ -e "$RUNNER_TEMP/notary.p8" ] || [ -e "$RUNNER_TEMP/developer-id.p12" ]; then',
+	'echo "::error::The signing keychain, the notary key or the certificate is still in RUNNER_TEMP: stopping before the packaged app starts."',
+	'exit 1',
+	'fi',
+];
+
+// The words that start or end a compound command, or turn the next command's status round.
+const COMPOUND_WORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'for', 'select', 'case', 'esac', '{', '}', '!', 'coproc', 'function']);
+
+/** Whether the command (or compound command) of `tokens`, a unit of `readShell`, whose first token is at `at` runs
+ * whenever the code reaches it: it starts a command, no compound command or subshell comes before it (one could stop
+ * it or skip it: `if [ 1 = 2 ]; then`, `while true`), and what comes before it is a whole command, ended by `;` or a
+ * line's end, not `&&`, `||`, `|` or `&` (#1186). */
+function runsAlways(tokens, at) {
+	const index = tokens.findIndex(t => t.at === at);
+	if (index < 0 || tokens[index].type === 'separator') return false;
+	let first = true;
+	for (let i = 0; i < index; i++) {
+		const t = tokens[i];
+		if (t.type === 'separator') {
+			if (t.text === '(' || t.text === ')') return false;
+			first = true;
+		} else if (t.type === 'redirect') {
+			if (tokens[i + 1]?.type === 'word') i++;
+		} else {
+			if (first && COMPOUND_WORDS.has(t.text)) return false;
+			first = false;
+		}
+	}
+	let j = index - 1;
+	while (j >= 0 && tokens[j].type === 'separator' && tokens[j].text === '\n') j--;
+	if (j < 0) return true;
+	return tokens[j].type === 'separator' ? tokens[j].text === ';' : j < index - 1;
+}
+
 const RELEASE_CHECKS = {
 	'the reader of the jobs finds them': ({ release, holdsKeys }) => {
 		assert.deepEqual(holdsKeys.map(name => release.get(name).environment), holdsKeys.map(() => 'release'));
@@ -2815,6 +2866,22 @@ const RELEASE_CHECKS = {
 			// Nor does it end before it removes anything, successfully: its one way out is `exit 1`, the failure (#1160).
 			const exits = removalCommands.filter(words => words[0] === 'exit' && words.join(' ') !== 'exit 1').map(words => words.join(' '));
 			assert.deepEqual(exits, [], `the removal runs ${exits.join(', ')}, which would end the step before it removes anything, and pass: its only exit is exit 1, once a key is found still there`);
+			// Each runs whenever the step does, by its own commands too: its security and its rm -f with no condition before
+			// them (`true || rm -f …`), and its check as written, which nothing can put behind `if [ 1 = 2 ] && …` (#1186).
+			const script = read[removal].code;
+			const top = readShell(script)[0].tokens;
+			const own = commandsOf(top);
+			const always = (what, test) => assert.ok(own.some(c => test(c.words.map(w => w.text)) && runsAlways(top, c.at)), `the removal's ${what} does not always run: put it at the top of the step's script, with no &&, || or | before it and in no if, while, case or { … }`);
+			always('security delete-keychain "$RUNNER_TEMP/signing.keychain-db"', words => words.join(' ') === 'security delete-keychain "$RUNNER_TEMP/signing.keychain-db"');
+			always('rm -f of the notary key, the profile and the certificate', words => words[0] === 'rm' && words[1] === '-f' && ['notary.p8', 'pi2-remote.provisionprofile', 'developer-id.p12'].every(file => words.includes(`"$RUNNER_TEMP/${file}"`)));
+			const lines = script.split('\n');
+			const starts = lines.map((_, i) => lines.slice(0, i).join('\n').length + (i > 0 ? 1 : 0));
+			const held = lines.flatMap((line, i) => {
+				const rest = lines.slice(i).filter(other => other.trim() !== '').slice(0, REMOVAL_CHECK.length).map(other => other.trim());
+				if (rest.join('\n') !== REMOVAL_CHECK.join('\n') || line.trim() !== REMOVAL_CHECK[0]) return [];
+				return [starts[i] + line.length - line.trimStart().length];
+			});
+			assert.ok(held.some(at => runsAlways(top, at)), `the removal's check that the keys are gone is not as REMOVAL_CHECK holds it, at the top of the step's script: ${REMOVAL_CHECK.join(' / ')}`);
 		}
 	},
 
@@ -3357,6 +3424,20 @@ const PLANTS = [
 	{ what: "release.sh sets trap -- './fetch-tools.sh' EXIT", scripts: { 'app/release.sh': afterNotes("trap -- './fetch-tools.sh' EXIT"), 'app/fetch-tools.sh': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\n' }, expect: /^a job that holds the keys uses only.*app\/fetch-tools\.sh:1: .*sets or writes GITHUB_ENV/s },
 	{ what: 'release.sh sets trap -- "$EXTRA_CODE" EXIT', scripts: { 'app/release.sh': afterNotes('trap -- "$EXTRA_CODE" EXIT') }, expect: /^every script.*app\/release\.sh:\d+: .*trap with code this check cannot resolve/s },
 	{ what: 'release.sh runs a script from a case after then inside $( … )', scripts: { 'app/release.sh': afterNotes('x=$(if true; then case "$VERSION" in *) ./fetch-tools.sh ;; esac; fi)'), 'app/fetch-tools.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: this check cannot read the shell code here: a case inside/s },
+
+	// #1186, 2: the removal ending with nothing removed, by its own commands: its security and rm -f each run whatever
+	// came before, and its check that the keys are gone is held as written.
+	...[
+		['true || before its security', /^( {10})(security delete-keychain )/m, (_, indent, rest) => `${indent}true || ${rest}`, /the removal's security delete-keychain .* does not always run/],
+		['true || before its rm -f', /^( {10})(rm -f "\$RUNNER_TEMP\/notary\.p8")/m, (_, indent, rest) => `${indent}true || ${rest}`, /the removal's rm -f .* does not always run/],
+		['true || on the line before its rm -f', /^( {10})(rm -f "\$RUNNER_TEMP\/notary\.p8")/m, (_, indent, rest) => `${indent}true ||\n${indent}${rest}`, /the removal's rm -f .* does not always run/],
+		['[ 1 = 2 ] && before its security', /^( {10})(security delete-keychain )/m, (_, indent, rest) => `${indent}[ 1 = 2 ] && ${rest}`, /the removal's security delete-keychain .* does not always run/],
+		['its security and rm -f inside if [ 1 = 2 ]', /^( {10})(security delete-keychain .*\n {10}rm -f .*)$/m, (_, indent, rest) => `${indent}if [ 1 = 2 ]; then\n${indent}${rest}\n${indent}fi`, /the removal's security delete-keychain .* does not always run/],
+		['its security after a while that never ends', /^( {10})(security delete-keychain )/m, (_, indent, rest) => `${indent}while true; do true; done\n${indent}${rest}`, /the removal's security delete-keychain .* does not always run/],
+		['its check behind if [ 1 = 2 ] &&', /^( {10})if \[ -e /m, (_, indent) => `${indent}if [ 1 = 2 ] && [ -e `, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
+		['its exit 1 behind true ||', /^( {12})exit 1(?=\n {10}fi\n\n {6}- name: Start the packaged app)/m, (_, indent) => `${indent}true || exit 1`, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
+		['its check inside an if that never runs', /^( {10})(if \[ -e [\s\S]*?\n {10}fi)$/m, (_, indent, rest) => `${indent}if [ 1 = 2 ]; then\n${indent}${rest}\n${indent}fi`, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
+	].map(([how, at, by, expect]) => ({ what: `the removal step with ${how}`, workflow: replace(at, by), expect: new RegExp(`^the keys are gone.*${expect.source}`, 's') })),
 
 	// #1186, 1: a line starting # inside a quoted string, or in a here-document's text, is no comment to the shell.
 	{ what: 'a step of the signing job runs npm install on a line starting # inside a quoted string', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |\n          echo "a\n          #"; npm install; echo "\n          "\n\n${line}`), expect: /^no install script runs in a job that holds the keys: .*the job release: npm install/s },
