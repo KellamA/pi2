@@ -34,7 +34,9 @@ import Synchronization
 ///
 /// A relay path a stop keeps open for an attach's answer or a `sessionEnd` (`holdThisSocketOnly`, #1188) is not
 /// connected again when the relay drops its socket: what it was kept for went with that socket, and a new one would only
-/// sign a hello for nothing. It is stopped instead.
+/// sign a hello for nothing. It is stopped instead. Whether such a path ends at a drop or is taken back for the next
+/// session (`takeBack`) is decided under one lock (#1254): a drop and a take-back at the same moment never both win, so
+/// the next session is never handed a path that is being stopped.
 ///
 /// A drop the client could not report, its events past `RelayOptions.eventBuffer` dropped unread (remotekit.md), is taken
 /// for one as soon as the client says it opens the next socket or has it ready (#1273): the channel on the socket that
@@ -162,10 +164,16 @@ final class RelayPath: Sendable {
     private let dropped: @Sendable (ItemID) -> Void
     /// Told when the relay dropped the device token (#1188).
     private let tokenDropped: @Sendable () -> Void
-    /// Kept open for the socket it is on alone (`holdThisSocketOnly`), and whether it was stopped.
-    private let socketOnly = Mutex(false)
-    private let stopped = Mutex(false)
+    /// Kept open for the socket it is on alone (`holdThisSocketOnly`), and whether it was stopped, or a drop decided to
+    /// stop it: one lock for both, which `takeBack` and a drop each read and change at once (#1254).
+    private let ending = Mutex((socketOnly: false, stopped: false))
     private static let log = Logger(subsystem: "dev.pi2.ios", category: "relay")
+    #if DEBUG
+    /// A check's hook, called when a drop has decided to stop a path kept for its socket alone, before it is stopped: a
+    /// test opens the next session there, where a take-back once raced the drop (#1254). Nil outside the phone's tests,
+    /// and not in a release build at all.
+    let whenDropEnds = Mutex<(@Sendable () async -> Void)?>(nil)
+    #endif
 
     init(
         mac: PairedMac, keys: PairedKeys, build: RelayBuild, connector: any RelayConnector, options: RelayOptions,
@@ -183,40 +191,49 @@ final class RelayPath: Sendable {
 
     var status: Status { state.withLock { $0.status } }
 
-    /// Whether `stop` (or the end of a leave) stopped it: it never connects again.
-    var isStopped: Bool { stopped.withLock { $0 } }
+    /// Whether `stop` (or the end of a leave, or a drop of a socket kept alone) stopped it: it never connects again.
+    var isStopped: Bool { ending.withLock { $0.stopped } }
 
     func start() {
         let client = client
         Task {
             await client.start()
-            for await event in client.events { self.handle(event) }
+            for await event in client.events { await self.handle(event) }
         }
     }
 
     func stop() {
-        stopped.withLock { $0 = true }
+        ending.withLock { $0.stopped = true }
         let client = client
         Task { await client.stop() }
         state.withLock { $0.link }?.close()
     }
 
     /// Kept open after the session ended for what a stop still waits for on this socket, an attach's answer or a
-    /// `sessionEnd` (#1169), or taken back for the next session (false). While on, a socket the relay drops is not
-    /// replaced: the client is stopped, since a new socket could carry neither, and its hello would be signed by the
-    /// device key for nothing (#1188).
-    func holdThisSocketOnly(_ on: Bool) {
-        socketOnly.withLock { $0 = on }
+    /// `sessionEnd` (#1169), until `takeBack`. Meanwhile a socket the relay drops is not replaced: the client is stopped,
+    /// since a new socket could carry neither, and its hello would be signed by the device key for nothing (#1188).
+    func holdThisSocketOnly() {
+        ending.withLock { $0.socketOnly = true }
     }
 
-    private func handle(_ event: RelayEvent) {
+    /// Taken back for the next session: its sockets are replaced again when dropped. False when it is stopped already, or
+    /// a drop has decided to stop it, which the same lock tells (#1254): the caller then opens a new path.
+    func takeBack() -> Bool {
+        ending.withLock { ending in
+            guard !ending.stopped else { return false }
+            ending.socketOnly = false
+            return true
+        }
+    }
+
+    private func handle(_ event: RelayEvent) async {
         // A new socket, being opened or ready, while the one before is still taken for up: that socket went, and its
         // `disconnected` was lost, as the client drops the events past `RelayOptions.eventBuffer` that this end has not read
         // yet, that one among them (remotekit.md). It is handled as dropped first, so that no channel stays on it, no
         // request is sent as if it were up, and a socket kept for a stop's last words ends there (#1273).
         if Self.opensASocket(event), state.withLock({ $0.status.ready }) {
             Self.log.notice("a relay connection went without a word of its drop (events this end had not read were dropped)")
-            handle(.disconnected(.overflow, retryAt: 0))
+            await handle(.disconnected(.overflow, retryAt: 0))
         }
         var status: Status?
         var closing: RelayChannelLink?
@@ -250,7 +267,12 @@ final class RelayPath: Sendable {
                 closing = state.link
                 state.link = nil
                 status = state.status
-                if socketOnly.withLock({ $0 }) { endsHere = true }
+                // Decided and marked stopped at once, so that a `takeBack` from now on answers false (#1254).
+                endsHere = ending.withLock { ending in
+                    guard ending.socketOnly, !ending.stopped else { return false }
+                    ending.stopped = true
+                    return true
+                }
             case let .stopped(reason):
                 state.status.ready = false
                 // The user's own stop says nothing of the relay.
@@ -266,6 +288,9 @@ final class RelayPath: Sendable {
         closing?.close()
         if endsHere {
             Self.log.notice("a relay connection kept for a stop's last words dropped: not connected again")
+            #if DEBUG
+            if let hook = whenDropEnds.withLock({ $0 }) { await hook() }
+            #endif
             stop()
         }
         if let status { changes(status) }
@@ -522,7 +547,7 @@ final class RelayPath: Sendable {
         }
         let told = await leaving.value
         limiter.cancel()
-        stopped.withLock { $0 = true }
+        ending.withLock { $0.stopped = true }
         await client.stop()
         state.withLock { $0.link }?.close()
         return told
