@@ -51,6 +51,7 @@ import { helperWant, INVISIBLE_NON_JOINERS, joiningType, KIND_KEPT, OWED_LONGEST
 import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.ts";
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
+import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
@@ -1656,6 +1657,99 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 		for (const stub of stubs) stub.socket.destroy();
 		await harness.close(context);
 	}
+}
+
+// ---- Pairing with Reach through pi²'s relay off needs no relay's address, and its code names no relay (#1169)
+
+{
+	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "norelay-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	// As a first pairing finds it: no pairing, no relay's address, the relay switch off.
+	await harness.commit(async (tx) => {
+		const doc = await tx.doc(Devices);
+		Object.assign(doc, { macKeys: { identity: spki(p256().publicKey), channel: b64url(randomBytes(32)), record: spki(p256().publicKey), relay: spki(p256().publicKey), secureEnclave: false } });
+		doc.remote = { ...doc.remote, preview: true, on: true, relay: false };
+	}, context);
+	await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const saved = { ...remoteHooks };
+	const told: any[] = [];
+	const pairing = b64url(randomBytes(16));
+	let whileStarting: (() => Promise<void>) | null = null;
+	Object.assign(remoteHooks, {
+		toHelper: (event: any) => {
+			told.push(event);
+			// As pi² Remote does with the relay off: the pairing's id made there, for the home path alone.
+			if (event.kind === "register") setTimeout(() => void helperReported({ pairing }), 10);
+		},
+		ready: async () => {
+			if (whileStarting !== null) await whileStarting();
+			return { addresses: ["192.168.1.20:52000"] };
+		},
+		addresses: () => [],
+		changed: () => {},
+		closeSessions: () => {},
+		relayWord: async () => ({ state: "off", registered: "none", address: devicesState().relay }),
+	});
+	const client = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	const code = async () => {
+		told.length = 0;
+		const { payload } = (await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string };
+		await deviceRequests["devices.pairCancel"]!({}, client);
+		return new URL(payload).searchParams;
+	};
+	try {
+		assert.equal(devicesState().relay, "", "no relay's address");
+		const first = await code();
+		assert.equal(first.get("u"), NO_RELAY, "the code names no relay");
+		assert.equal(first.get("p"), pairing, "and the pairing pi² Remote made");
+		assert.equal(first.get("a"), "192.168.1.20:52000", "with the Mac's addresses, the home path's");
+		assert.deepEqual(told.map((event) => event.kind).filter((kind) => kind === "register" || kind === "openJoin"), ["register", "openJoin"], "registered (at no relay, pi² Remote's to decide) and the window opened");
+		// The form the phone's reader takes (`PairingPayload.isRelayAddress`): wss://, a host name, a path; under .invalid,
+		// which never resolves (RFC 6761).
+		assert.match(NO_RELAY, /^wss:\/\/[a-z0-9-]+\.invalid\/[a-z0-9]+$/);
+		const kept = await code();
+		assert.ok(kept.get("p") === pairing && kept.get("u") === NO_RELAY && !told.some((event) => event.kind === "register"), "the pairing kept: its next code names no relay either, and registers nothing");
+		await deviceRequests["devices.set"]!({ relayAddress: "wss://relay.example.dev/v1" }, client);
+		assert.equal((await code()).get("u"), NO_RELAY, "an address set, the relay still off: no relay all the same");
+
+		// The relay on with no address: refused in words that say what to do, before anything opens.
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Devices);
+			doc.relay = "";
+			doc.pairing = null;
+			doc.remote.relay = true;
+		}, context);
+		await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+		told.length = 0;
+		await assert.rejects(deviceRequests["devices.pairStart"]!({}, client), (error: Error) => error.message === PAIRING_NEEDS_ADDRESS);
+		assert.ok(!told.some((event) => event.kind === "register" || event.kind === "openJoin"), "nothing registered and no window opened");
+		assert.equal(devicesEvent().pairingWindow, null);
+
+		// The relay turned on while pi² Remote started, with no address and with one: refused as the code is made, the
+		// window closed. With an address, the code would otherwise name that relay for an id made with the relay off,
+		// registered nowhere (#1182's read).
+		for (const address of [null, "wss://relay.example.dev/v1"]) {
+			// No pairing yet, as at a first pairing: pi² Remote makes its id with the relay off.
+			await harness.commit(async (tx) => {
+				const doc = await tx.doc(Devices);
+				doc.pairing = null;
+				doc.relay = address ?? "";
+				doc.remote.relay = false;
+			}, context);
+			await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+			whileStarting = async () => {
+				whileStarting = null;
+				await deviceRequests["devices.set"]!({ relay: true }, client);
+			};
+			told.length = 0;
+			await assert.rejects(deviceRequests["devices.pairStart"]!({}, client), (error: Error) => error.message === RELAY_SWITCHED, `turned on mid-start, address ${address}`);
+			assert.ok(!told.some((event) => event.kind === "openJoin"), "no window opened at pi² Remote");
+			assert.equal(devicesEvent().pairingWindow, null, "and none is left open");
+		}
+	} finally {
+		Object.assign(remoteHooks, saved);
+		await harness.close(context);
+	}
+	step("devices.pairStart with Reach through pi²'s relay off opens with no relay's address, and its code names no relay (NO_RELAY), an address set or not; with the relay on and no address it is refused in words that say what to do; the switch turned on while pi² Remote starts refuses the code, with an address or none (#1169)");
 }
 
 // ---- A pairing whose device cannot be saved: the phone is told, not left waiting (3.3 step 8)

@@ -1682,7 +1682,9 @@ const takenEnvironments = (): AppAttestEnvironment[] => (release ? ["production"
 async function pairStart(): Promise<{ payload: string; expires: number }> {
 	if (!remoteOn()) throw new Error("Turn on Reach from an iPhone first.");
 	if (activeDevices().length >= MAX_DEVICES) throw new Error(`${MAX_DEVICES} devices are paired already. Revoke one first.`);
-	if (state.relay === "") throw new Error("This build of pi² has no relay to pair through.");
+	if (state.remote.relay && state.relay === "") throw new Error(PAIRING_NEEDS_ADDRESS);
+	// The switch as pi² Remote is asked for a pairing: with it off, the id is made there and registered at no relay.
+	const relayOn = state.remote.relay;
 	closeWindow(null);
 	closed = null;
 	// A placeholder window, so that pi² Remote is wanted while it starts; the real one replaces it below.
@@ -1703,6 +1705,11 @@ async function pairStart(): Promise<{ payload: string; expires: number }> {
 		const keys = state.macKeys;
 		if (keys === null || state.pairing === null) throw new Error("pi² Remote has not said which keys and pairing this Mac has.");
 		if (window?.secret !== secret) throw new Error("The pairing was closed while it started.");
+		// Read as the code is made: the relay switch may have changed while pi² Remote started. Turned on, the code would
+		// name the relay for an id made with it off, registered nowhere (#1182's read); either way, a new code is asked for.
+		if (state.remote.relay !== relayOn) throw new Error(RELAY_SWITCHED);
+		const relay = codeRelay();
+		if (relay === null) throw new Error(PAIRING_NEEDS_ADDRESS);
 		window.pairing = state.pairing;
 		remoteHooks.toHelper({ kind: "openJoin", secret: secret.toString("base64url"), tokenHash: joinTokenHash(secret, state.pairing), expires });
 		const parameters: [string, string][] = [
@@ -1713,7 +1720,7 @@ async function pairStart(): Promise<{ payload: string; expires: number }> {
 			["i", keys.identity],
 			["r", keys.record],
 			["s", secret.toString("base64url")],
-			["u", state.relay],
+			["u", relay],
 			["a", addresses.join(",")],
 			["e", String(Math.floor(expires / 1000))],
 		];
@@ -1723,6 +1730,26 @@ async function pairStart(): Promise<{ payload: string; expires: number }> {
 		if (window?.secret === secret) closeWindow(null);
 		throw error;
 	}
+}
+
+/**
+ * `u` of a pairing code made with Reach through pi²'s relay off (#1169): an address that names no relay. The phone's
+ * reader takes only a relay's address there (`PairingPayload.isRelayAddress`), as every build of pi² for iPhone so far
+ * does, and tries a join at it at once (3.3 step 1). A name under `.invalid` is one no resolver should answer (RFC
+ * 6761): the lookup goes to the network's resolver, and one that answers it gets only a TLS attempt that fails, since no
+ * certificate is good for the name; the pairing's id goes only inside TLS (#1182's read), so nothing of the pairing is
+ * sent, it is shown to no relay, and the phone pairs on the home path alone. It also keeps it as the relay's address, where its relay path finds nothing, as the Mac's relay
+ * switch says. A pairing so made reaches no relay later: a phone never joined one, so no relay can list it, and pairing
+ * it again with the relay on is the way to one (3.1, 6.5).
+ */
+export const NO_RELAY = "wss://no-relay.invalid/v1";
+export const RELAY_SWITCHED = "Reach through pi²'s relay was turned on or off while the code was being made. Make a new code.";
+export const PAIRING_NEEDS_ADDRESS = "Type the relay's address under Reach through pi²'s relay first, or turn the relay off to pair on this Mac's network alone.";
+
+/** The relay a pairing code names: the address now set while the relay switch is on, none while it is off; null when on with no address. */
+function codeRelay(): string | null {
+	if (!state.remote.relay) return NO_RELAY;
+	return state.relay === "" ? null : state.relay;
 }
 
 /** How long `pairStart` waits for pi² Remote's word about the relay's address now set (#1013). */
@@ -1735,10 +1762,10 @@ export const RELAY_WORD_MISSING = "pi² Remote has not said whether this Mac's p
 /**
  * Why no pairing may open now, or null (#1013): a pairing code names the pairing's id with the relay's address now set,
  * and the phone tries that relay at once, so a code for a pairing registered at another relay would show its id to this
- * one, which #678's security read rules out; whatever the relay switch says, since the phone does not know it. One made
- * with the relay off (`none`) is registered nowhere: its code may name it to a relay while the switch is off, as its
- * first did; with the switch on the page offers to start again instead, and so does the engine. A word not said within
- * the wait refuses too: nothing opens on a guess.
+ * one, which #678's security read rules out. With the relay switch off a code names no relay (`NO_RELAY`, #1169), and a
+ * pairing at another relay is refused all the same, as before, in words that say how to put it right. One made with the
+ * relay off (`none`) is registered nowhere: its code opens while the switch is off; with the switch on the page offers
+ * to start again instead, and so does the engine. A word not said within the wait refuses too: nothing opens on a guess.
  */
 function pairingElsewhere(word: Record<string, unknown> | null): string | null {
 	if (word === null) return RELAY_WORD_MISSING;

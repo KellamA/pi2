@@ -42,6 +42,9 @@ final class TestMac: @unchecked Sendable {
         /// Waits this long before answering an attach that names a session to resume, once it has read and checked it: a
         /// move whose answer is still to come when the phone stops (#1139).
         var resumeAnswerAfter: Duration = .zero
+        /// The same for an attach that names no session: the connection's first attach, whose answer is still to come when
+        /// the phone stops (#1169).
+        var attachAnswerAfter: Duration = .zero
         /// Leaves this many attaches unanswered, the first ones: it reads and checks each, then closes the channel, as the
         /// phone sees a Mac whose answer did not come within its ten seconds (3.4).
         var unanswered = 0
@@ -452,6 +455,7 @@ final class TestMac: @unchecked Sendable {
         }
         if unanswered { return channel.close() }
         if claim.session != nil, rules.resumeAnswerAfter > .zero { try? await Task.sleep(for: rules.resumeAnswerAfter) }
+        if claim.session == nil, rules.attachAnswerAfter > .zero { try? await Task.sleep(for: rules.attachAnswerAfter) }
         state.withLock { state in
             state.attachedCount += 1
             state.current = session
