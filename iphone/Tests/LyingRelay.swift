@@ -22,6 +22,13 @@ final class LyingRelay: RelayConnector {
         case refuseTokens(String)
         /// As `readyThenLeave`, but no `token` is ever answered (#1203).
         case neverAnswerTokens
+        /// As `readyThenLeave`, but every `activityToken` and `dropActivity` is refused with this word (#1188).
+        case refuseActivities(String)
+        /// As `readyThenLeave`, but no `activityToken` or `dropActivity` is ever answered (#1188).
+        case neverAnswerActivities
+        /// As `readyThenLeave`, but each `activityToken` and `dropActivity` is answered after `activities`, and a leave
+        /// after `leave` (#1188).
+        case answerLate(activities: Duration, leave: Duration)
     }
 
     let script: Script
@@ -34,6 +41,9 @@ final class LyingRelay: RelayConnector {
     /// The `activityToken` and `dropActivity` messages the phone sent (#1204), in order, as their text, with the number of
     /// the connection that carried each; answered `ok` after `ready`, unless the script is silent.
     let activities = Mutex<[(text: String, connection: Int)]>([])
+    /// The connection that carried each `dropToken` the phone sent (#1188), answered `ok` after `ready` unless the script
+    /// is silent.
+    let tokenDrops = Mutex<[Int]>([])
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[LyingSocket]>([])
 
@@ -75,8 +85,23 @@ final class LyingSocket: RelaySocket {
         guard case let .text(text) = frame else { return }
         if let what = ["activityToken", "dropActivity"].first(where: { text.hasPrefix("{\"\($0)\"") }) {
             relay?.activities.withLock { $0.append((text, number)) }
+            switch script {
+            case .readyThenSilent, .neverAnswerActivities:
+                return
+            case let .refuseActivities(word):
+                frames.push(.text(JSON.text(.object([("refused", .object([("what", .string(what)), ("why", .string(word))]))]))))
+            case let .answerLate(late, _):
+                Task {
+                    try? await Task.sleep(for: late)
+                    self.frames.push(.text(JSON.text(.object([("ok", .object([("what", .string(what))]))]))))
+                }
+            default:
+                frames.push(.text(JSON.text(.object([("ok", .object([("what", .string(what))]))]))))
+            }
+        } else if text.hasPrefix(#"{"dropToken""#) {
+            relay?.tokenDrops.withLock { $0.append(number) }
             if case .readyThenSilent = script { return }
-            frames.push(.text(JSON.text(.object([("ok", .object([("what", .string(what))]))]))))
+            frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("dropToken"))]))]))))
         } else if text.hasPrefix(#"{"token""#) {
             relay?.tokens.withLock { $0.append((text, number)) }
             switch script {
@@ -91,6 +116,14 @@ final class LyingSocket: RelaySocket {
             relay?.leaves.withLock { $0.append(text) }
             switch script {
             case .refuse, .readyThenSay, .readyThenSilent: return
+            case let .answerLate(_, late):
+                Task {
+                    try? await Task.sleep(for: late)
+                    self.frames.push(.text(JSON.text(.object([("refused", .object([("why", .string("left"))]))]))))
+                    self.closing.withLock { $0 = "left" }
+                    self.frames.finish()
+                }
+                return
             default: break
             }
             frames.push(.text(JSON.text(.object([("refused", .object([("why", .string("left"))]))]))))
@@ -107,7 +140,7 @@ final class LyingSocket: RelaySocket {
             case let .readyThenSay(lie):
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
                 frames.push(.text(lie))
-            case .readyThenSilent, .readyThenLeave, .refuseTokens, .neverAnswerTokens:
+            case .readyThenSilent, .readyThenLeave, .refuseTokens, .neverAnswerTokens, .refuseActivities, .neverAnswerActivities, .answerLate:
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
             }
         }

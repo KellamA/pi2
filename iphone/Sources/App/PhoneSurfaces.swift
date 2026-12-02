@@ -137,7 +137,7 @@ final class PhoneSurfaces {
             default: nil
             }
         }
-        self.activities = ProjectActivityFollowing(session: session, control: activityControl, file: activitiesFile, heardAt: heardAt)
+        self.activities = ProjectActivityFollowing(session: session, control: activityControl, file: activitiesFile, heardAt: heardAt, pairingKnown: known)
         follow()
     }
 

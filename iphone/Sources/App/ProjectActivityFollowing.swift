@@ -147,6 +147,9 @@ final class ProjectActivityFollowing {
     @ObservationIgnored private let heardAt: @MainActor () -> Date?
     /// Whether the file can be read now: `UIApplication.isProtectedDataAvailable`, or a test's.
     @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
+    /// Whether the launch knows if a Mac is paired (`PhoneLink.pairingKnown`, #1246): before the phone's first unlock it
+    /// does not, and the session says `.connecting` all the same, which is not counted as paired (#1188).
+    @ObservationIgnored private let pairingKnown: @MainActor () -> Bool
     /// Whether `followed` is what the file holds: false while the phone was locked when it was to be read.
     @ObservationIgnored private var isRead = false
     @ObservationIgnored private var reconciling = false
@@ -176,6 +179,7 @@ final class ProjectActivityFollowing {
         session: AppSession, control: any ProjectActivityControl = SystemProjectActivities(), file: URL? = ProjectActivityFollowing.standardFile,
         heardAt: @escaping @MainActor () -> Date?,
         protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+        pairingKnown: @escaping @MainActor () -> Bool = { true },
         tokens: LiveActivityTokens = .shared,
         call: (@MainActor (_ method: String, _ params: [String: Any]) async throws -> JSONValue)? = nil
     ) {
@@ -184,6 +188,7 @@ final class ProjectActivityFollowing {
         self.file = file
         self.heardAt = heardAt
         self.protectedDataAvailable = protectedDataAvailable
+        self.pairingKnown = pairingKnown
         self.tokens = tokens
         self.call = call ?? { [weak session] method, params in
             guard let session else { throw EngineError(message: "pi² is closing.", unanswered: true) }
@@ -337,9 +342,11 @@ final class ProjectActivityFollowing {
 
     // MARK: - The relay and the Mac (#1204)
 
-    /// Whether a Mac is paired, and this is not the demo: only then do the activities' tokens go towards the relay.
+    /// Whether a Mac is paired, and this is not the demo: only then do the activities' tokens go towards the relay. Not
+    /// before the launch knows (#1188): before the first unlock the session says `.connecting` with no pairing read.
     private var isPaired: Bool {
-        switch session.connection {
+        guard pairingKnown() else { return false }
+        return switch session.connection {
         case .connecting, .connected, .outOfReach: true
         case .notPaired, .demo: false
         }
@@ -393,13 +400,18 @@ final class ProjectActivityFollowing {
     }
 
     /// Follows the session's state (`withObservationTracking`): a Mac paired hands the tokens on, and each new session
-    /// with the Mac, the launch's first among them, brings the Mac's list in line.
+    /// with the Mac, the launch's first among them, brings the Mac's list in line. A launch that finds no Mac paired
+    /// forgets the tokens gathered before it knew (#1188): a pairing made later in the same process is not given them.
     private func followTheSession() {
-        let live = withObservationTracking {
+        let (live, unpaired) = withObservationTracking {
             _ = isPaired
-            return liveTransport
+            return (liveTransport, pairingKnown() && session.connection == .notPaired)
         } onChange: { [weak self] in
             Task { @MainActor in self?.followTheSession() }
+        }
+        if unpaired {
+            heldTokens = [:]
+            tokens.forgetAll()
         }
         handTokensOn()
         if live != nil { Task { await tellTheMac() } }
@@ -410,6 +422,12 @@ final class ProjectActivityFollowing {
     /// the relay), then each that runs here and it does not follow, followed. Not again while nothing ran or ended since,
     /// in the same session; calls while one runs are run once more after it. A refusal of the Mac's shows under the
     /// project's switch; no answer leaves it to the next change or session.
+    ///
+    /// What does not run here is told by the activity's id alone, as the Mac and the relay know an activity (#1188): one
+    /// the Mac names under another project, or twice, is not unfollowed while it runs, nor its token dropped; it is
+    /// followed again under its own project, which takes the wrong one's place at the Mac. The Mac's list is read only
+    /// as far as the most it follows (`followsRead`), so that a long one costs no more requests and pushes no real ended
+    /// activity out of those kept to drop.
     func tellTheMac() async {
         guard !telling else {
             tellAgain = true
@@ -424,11 +442,15 @@ final class ProjectActivityFollowing {
             if toldOn === transport, told == running { continue }
             do {
                 let atMac = Self.follows(in: try await call("pushes.set", [:]))
+                let runningHere = Set(running.map(\.activity))
+                var unfollowed: Set<String> = []
                 // Each request goes only while the Mac is still reached on the same session.
-                for gone in atMac.subtracting(running) {
+                for gone in atMac where !runningHere.contains(gone.activity) && !unfollowed.contains(gone.activity) {
                     guard liveTransport === transport else { return }
+                    unfollowed.insert(gone.activity)
                     _ = try await call("pushes.follow", ["projectId": gone.projectID, "activity": gone.activity, "on": false])
-                    if isPaired { tokens.drop(gone.activity) }
+                    // Never the token of one that runs here now (it may have started while the Mac answered).
+                    if isPaired, !control.activities.contains(where: { $0.activity == gone.activity }) { tokens.drop(gone.activity) }
                 }
                 for new in running.subtracting(atMac) {
                     guard liveTransport === transport else { return }
@@ -448,12 +470,17 @@ final class ProjectActivityFollowing {
         } while tellAgain
     }
 
-    /// The Live Activities the Mac follows, as its answer to `pushes.set` or `pushes.follow` lists them.
-    nonisolated static func follows(in answer: JSONValue) -> Set<ProjectActivity> {
-        Set((answer["follows"]?.arrayValue ?? []).compactMap { follow in
+    /// The most the Mac's list is read to: the most Live Activities a phone may follow (`MAX_FOLLOWS` in
+    /// `engine/src/pushes.ts`). A longer list is not the Mac's to give (#1188).
+    nonisolated static let followsRead = 5
+
+    /// The Live Activities the Mac follows, as its answer to `pushes.set` or `pushes.follow` lists them: the first
+    /// `followsRead` of them that read.
+    nonisolated static func follows(in answer: JSONValue) -> [ProjectActivity] {
+        Array((answer["follows"]?.arrayValue ?? []).lazy.compactMap { follow -> ProjectActivity? in
             guard let project = follow["projectId"]?.stringValue, let activity = follow["activity"]?.stringValue else { return nil }
             return ProjectActivity(projectID: project, activity: activity)
-        })
+        }.prefix(followsRead))
     }
 
     private func save() {

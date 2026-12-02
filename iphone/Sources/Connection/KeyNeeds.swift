@@ -1,6 +1,7 @@
 
 import CryptoKit
 import Foundation
+import os
 import RemoteKit
 import UIKit
 
@@ -59,6 +60,9 @@ extension PairingRecord {
         pairedAt = date
     }
 
+    /// Whether the pairing was made with the Mac's relay switch off (`PairedMac.noRelay`, #1188).
+    var namesNoRelay: Bool { relay == PairedMac.noRelay }
+
     /// The record read back into keys and ids; a record that does not read is refused, never half used.
     func mac() throws -> PairedMac {
         guard let pairing = PairingID(pairing), let device = DeviceID(device),
@@ -85,6 +89,15 @@ struct PairedMac: Sendable {
     let homeKey: HomeKey
     let relay: URL
     let addresses: [String]
+
+    /// The relay's address a code names when the Mac's **Reach through pi²'s relay** is off (#1169): the engine's
+    /// `NO_RELAY` (`engine/src/devices.ts`), under `.invalid`, which no resolver answers. Every build reads it as a relay's
+    /// address; this one knows it names none (#1188).
+    static let noRelay = "wss://no-relay.invalid/v1"
+
+    /// Whether the pairing was made with the Mac's relay switch off: there is no relay to reach for it, to tell at Unpair,
+    /// or to hand a push token to.
+    var namesNoRelay: Bool { relay.absoluteString == Self.noRelay }
 }
 
 /// Where the pairing record is kept. In the app, `KeychainPairingStore`: Keys/'s `keepMacRecord`, in the Keychain
@@ -108,9 +121,25 @@ struct PhoneDescription: Sendable, Equatable {
     /// say: `scripts/iphone-release` refuses, before it archives, a build number the relay, RemoteKit or the engine
     /// cannot read (#1183), as the twelve-digit one of the first TestFlight build was, which named itself "1" here and
     /// so could not pair. A build from Xcode has `CURRENT_PROJECT_VERSION`, 1.
-    static var bundleBuild: String {
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return RelayBuild(build) == nil ? "1" : build
+    ///
+    /// A fall back to "1" is logged (#1188), once a launch: such a build cannot pair with a Mac that checks its App
+    /// Attest, and the log is where that shows. The build's own number is no secret; it is cut to 32 characters.
+    static let bundleBuild: String = build(of: Bundle.main.infoDictionary?["CFBundleVersion"]) { why in
+        Logger(subsystem: "dev.pi2.ios", category: "pairing").error("\(why, privacy: .public)")
+    }
+
+    /// The build number `version` (a bundle's `CFBundleVersion`) names, as the engine and the relay take it, or "1",
+    /// saying why to `fellBack`.
+    static func build(of version: Any?, fellBack: (String) -> Void) -> String {
+        guard let text = version as? String else {
+            fellBack("This build has no CFBundleVersion: it names itself build 1, which a Mac that checks its App Attest does not pair.")
+            return "1"
+        }
+        guard RelayBuild(text) != nil else {
+            fellBack("This build's CFBundleVersion \"\(text.prefix(32))\" is not a build number the relay and the engine read: it names itself build 1, which a Mac that checks its App Attest does not pair.")
+            return "1"
+        }
+        return text
     }
 
     /// This phone: its name and system as iOS gives them, its model identifier (such as `iPhone18,1`), and this build.
