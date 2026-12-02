@@ -24,32 +24,44 @@ final class LyingRelay: RelayConnector {
     let connections = Mutex(0)
     /// The `leave` messages the phone sent, as their text.
     let leaves = Mutex<[String]>([])
+    /// The `token` messages the phone sent (#1203), as their text, with the number of the connection (from 1) that
+    /// carried each; answered `ok` after `ready`, unless the script is silent.
+    let tokens = Mutex<[(text: String, connection: Int)]>([])
 
     init(_ script: Script) {
         self.script = script
     }
 
     func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
-        connections.withLock { $0 += 1 }
-        return LyingSocket(script, relay: self)
+        let number = connections.withLock { count in
+            count += 1
+            return count
+        }
+        return LyingSocket(script, relay: self, number: number)
     }
 }
 
 final class LyingSocket: RelaySocket {
     private let script: LyingRelay.Script
     private let relay: LyingRelay?
+    private let number: Int
     private let frames = Inbox<RelayFrame>()
     private let closing = Mutex<String?>(nil)
 
-    init(_ script: LyingRelay.Script, relay: LyingRelay? = nil) {
+    init(_ script: LyingRelay.Script, relay: LyingRelay? = nil, number: Int = 0) {
         self.script = script
         self.relay = relay
+        self.number = number
     }
 
     func send(_ frame: RelayFrame) async throws {
         guard !frames.isFinished else { throw RelaySocketClosed() }
         guard case let .text(text) = frame else { return }
-        if text.hasPrefix(#"{"leave""#) {
+        if text.hasPrefix(#"{"token""#) {
+            relay?.tokens.withLock { $0.append((text, number)) }
+            if case .readyThenSilent = script { return }
+            frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("token"))]))]))))
+        } else if text.hasPrefix(#"{"leave""#) {
             relay?.leaves.withLock { $0.append(text) }
             if case .readyThenLeave = script {
                 frames.push(.text(JSON.text(.object([("refused", .object([("why", .string("left"))]))]))))

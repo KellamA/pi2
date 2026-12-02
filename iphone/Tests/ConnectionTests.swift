@@ -3,6 +3,7 @@ import CryptoKit
 import EngineKit
 import Foundation
 import Network
+import Observation
 import RemoteKit
 import Synchronization
 import Testing
@@ -586,14 +587,19 @@ struct ConnectionTests {
 
     // MARK: - Unpairing here: the relay told whether the Mac is reachable or not (3.6, #1087)
 
-    /// A connection whose relay is `relay`, for unpairing, with `leaveWithin` for the leave.
-    static func relayed(_ paired: PairedPhone, relay: any RelayConnector, leaveWithin: Duration = .seconds(10)) throws -> RemoteConnection {
+    /// A connection whose relay is `relay`, for unpairing, with `leaveWithin` for the leave, and the push token
+    /// `pushTokens` gives (none unless given).
+    static func relayed(
+        _ paired: PairedPhone, relay: any RelayConnector, leaveWithin: Duration = .seconds(10), pushTokens: PushTokenSource? = nil
+    ) throws -> RemoteConnection {
         var routes = PairingTests.routes()
         routes.relayConnector = relay
         routes.leaveWithin = leaveWithin
         var record = paired.record
         record.relay = "wss://relay.example.dev/v1"
-        return try RemoteConnection(record: record, keys: try #require(try paired.keys.keys()), keyStore: paired.keys, store: paired.store, routes: routes)
+        return try RemoteConnection(
+            record: record, keys: try #require(try paired.keys.keys()), keyStore: paired.keys, store: paired.store, routes: routes,
+            pushTokens: pushTokens ?? PushTokenSource(deviceToken: { nil }, environment: nil))
     }
 
     /// Whether the leave the relay was given carries a notice the Mac believes: the device key's, over the leave text for
@@ -692,6 +698,148 @@ struct ConnectionTests {
         #expect(await connection.unpairHere())
         #expect(relay.connections.withLock { $0 } == 2, "a connection of its own for the leave")
         #expect(relay.leaving.leaves.withLock { $0.count } == 1)
+    }
+
+    // MARK: - The push token for the relay (#1203)
+
+    static let firstToken = Data(repeating: 0xab, count: 32)
+    static let secondToken = Data((0..<32).map { UInt8($0) })
+
+    static func tokens(_ token: TestDeviceToken, environment: RelayPushEnvironment? = .development) -> PushTokenSource {
+        PushTokenSource(deviceToken: { token.data }, environment: environment)
+    }
+
+    /// The `token` messages a relay was sent, each as its fields exactly (nil for one that is not `token { apns,
+    /// environment }` alone), with the connection that carried it.
+    static func given(_ tokens: [(text: String, connection: Int)]) -> [(fields: [String: String]?, connection: Int)] {
+        tokens.map { token in
+            let object = (try? JSONSerialization.jsonObject(with: Data(token.text.utf8))) as? [String: Any]
+            let fields = (object?.count == 1 ? object?["token"] : nil) as? [String: Any]
+            let strings = fields?.compactMapValues { $0 as? String }
+            return (strings?.count == fields?.count ? strings : nil, token.connection)
+        }
+    }
+
+    static func hex(_ token: Data) -> String { token.map { String(format: "%02x", $0) }.joined() }
+
+    @Test func thePushTokenIsTheDeviceTokenInHexWithTheBuildsEnvironment() {
+        #expect(RelayPushToken(deviceToken: Data([0x00, 0x0f, 0xa0, 0xff]), environment: .production).map { [$0.apns, $0.environment.rawValue] } == ["000fa0ff", "production"])
+        #expect(RelayPushToken(deviceToken: Self.firstToken, environment: nil) == nil, "a build that names no environment gives no token")
+        #expect(RelayPushToken(deviceToken: nil, environment: .development) == nil)
+        #expect(RelayPushToken(deviceToken: Data(), environment: .development) == nil)
+        // The app's own source: the test host is not paired, so `RemoteNotificationRegistration` holds no token (#1201).
+        #expect(PushTokenSource.registration.current() == nil, "unpaired, there is no token to give")
+    }
+
+    @Test func thePushTokenIsGivenAtEachReadyAndWhenItChanges() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = PassingRelay(.connected(paired.mac))
+        let token = TestDeviceToken(Self.firstToken)
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(token))
+        connection.start()
+        defer { connection.stop() }
+        let first = ["apns": Self.hex(Self.firstToken), "environment": "development"]
+        let second = ["apns": Self.hex(Self.secondToken), "environment": "development"]
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 }, "given once the relay is ready")
+        #expect(Self.given(relay.tokens.withLock { $0 }).map(\.fields) == [first], "the token and the environment, and nothing else")
+
+        // A new socket: given again on it.
+        relay.dropAll()
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 2 })
+        #expect(Self.given(relay.tokens.withLock { $0 }).map(\.connection) == [1, 2])
+
+        // iOS gives a new token: handed on at once, on the same socket.
+        token.data = Self.secondToken
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 3 })
+        let given = Self.given(relay.tokens.withLock { $0 })
+        #expect(given.last?.fields == second && given.last?.connection == 2)
+
+        // The same token again is no change; a socket that stays up is not given it twice.
+        token.data = Self.secondToken
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.tokens.withLock { $0.count } == 3)
+
+        // The next session (after Face ID again) has a relay connection of its own, given the token as it comes ready.
+        connection.stop()
+        connection.start()
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 4 })
+        #expect(Self.given(relay.tokens.withLock { $0 }).last.map { [$0.fields == second, $0.connection == relay.connections.withLock { $0 }] } == [true, true])
+    }
+
+    @Test func noTokenIsGivenWithoutOneOrWithoutAnEnvironment() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        // No token yet (not registered, the demo, or a pairing that ended): nothing, until iOS gives one.
+        let relay = PassingRelay(.connected(paired.mac))
+        let token = TestDeviceToken(nil)
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(token))
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { if case .connected(_, relayReachable: true) = connection.connection { true } else { false } }, "\(connection.connection)")
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.tokens.withLock { $0.isEmpty })
+        token.data = Self.firstToken
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 }, "given once iOS gives it")
+        // The token taken away (the pairing ended): nothing more is sent, and nothing in its place.
+        token.data = nil
+        relay.dropAll()
+        #expect(await Wait.untilAsync { relay.connections.withLock { $0 } == 2 })
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.tokens.withLock { $0.count } == 1)
+        connection.stop()
+
+        // A build that names no push environment gives none, whatever token iOS gave.
+        let other = PassingRelay(.connected(paired.mac))
+        let unnamed = try Self.relayed(paired, relay: other, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken), environment: nil))
+        unnamed.start()
+        defer { unnamed.stop() }
+        #expect(await Wait.until { if case .connected(_, relayReachable: true) = unnamed.connection { true } else { false } }, "\(unnamed.connection)")
+        try await Task.sleep(for: .seconds(1))
+        #expect(other.tokens.withLock { $0.isEmpty })
+    }
+
+    @Test func noTokenIsGivenOnceThePhoneUnpairsNorForTheLeaveAlone() async throws {
+        // Unpairing here: the session's connection was given the token, the leave goes on it, and a token iOS gives after
+        // is not handed on.
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenLeave)
+        let token = TestDeviceToken(Self.firstToken)
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(token))
+        connection.start()
+        #expect(await Wait.until { relay.tokens.withLock { $0.count } == 1 })
+        #expect(await connection.unpairHere())
+        token.data = Self.secondToken
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.tokens.withLock { $0.count } == 1 && relay.leaves.withLock { $0.count } == 1)
+        #expect(relay.connections.withLock { $0 } == 1)
+
+        // A connection opened for the leave alone (the phone never started one) carries the leave and no token.
+        let again = try await Self.paired()
+        defer { again.mac.stop() }
+        let leaving = LyingRelay(.readyThenLeave)
+        let unstarted = try Self.relayed(again, relay: leaving, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken)))
+        #expect(await unstarted.unpairHere())
+        #expect(leaving.leaves.withLock { $0.count } == 1 && leaving.tokens.withLock { $0.isEmpty })
+    }
+
+    @Test func noTokenIsGivenOnceTheMacRevokedThePhone() async throws {
+        let paired = try await Self.paired(TestMac.Rules(revokeWithLine: true))
+        defer { paired.mac.stop() }
+        let relay = LyingRelay(.readyThenSilent)
+        let token = TestDeviceToken(Self.firstToken)
+        let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(token))
+        connection.start()
+        #expect(await Wait.until { connection.connection == .notPaired })
+        let before = relay.tokens.withLock { $0.count }
+        let connections = relay.connections.withLock { $0 }
+        token.data = Self.secondToken
+        try await Task.sleep(for: .seconds(1))
+        #expect(relay.tokens.withLock { $0.count } == before && relay.connections.withLock { $0 } == connections, "nothing more reaches the relay")
+        connection.start()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(relay.connections.withLock { $0 } == connections, "and an unpaired connection does not start again")
     }
 
     // MARK: - The Mac's addresses and the channel's life
@@ -1315,5 +1463,16 @@ struct TagFinder: HomeFinder {
         let found = Inbox<NWEndpoint>()
         if BonjourHomeFinder.recognises(version: "2", tag: advertised, homeKey: homeKey, pairing: pairing) { found.push(endpoint) }
         return found
+    }
+}
+
+/// A device token as iOS gives it, which a test changes as iOS would (#1203).
+@MainActor
+@Observable
+final class TestDeviceToken {
+    var data: Data?
+
+    init(_ data: Data?) {
+        self.data = data
     }
 }

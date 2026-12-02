@@ -21,26 +21,43 @@ final class PassingRelay: RelayConnector {
     let closed = Mutex(0)
     /// How many messages the phone sent on each channel through it, in the order the channels began.
     let fromPhone = Mutex<[Int]>([])
+    /// The `token` messages the phone sent (#1203), as their text, each answered `ok` as the relay does, with the number
+    /// of the connection (from 1) that carried it.
+    let tokens = Mutex<[(text: String, connection: Int)]>([])
+    /// The sockets it gave, for `dropAll`.
+    private let sockets = Mutex<[PassingSocket]>([])
 
     init(_ mac: Mac) {
         self.mac = mac
     }
 
     func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
-        connections.withLock { $0 += 1 }
-        return PassingSocket(self)
+        let number = connections.withLock { count in
+            count += 1
+            return count
+        }
+        let socket = PassingSocket(self, number: number)
+        sockets.withLock { $0.append(socket) }
+        return socket
+    }
+
+    /// Closes every socket from the relay's side, with no word, as a relay that went away does: the client connects again.
+    func dropAll() {
+        for socket in sockets.withLock({ $0 }) { socket.close() }
     }
 }
 
 final class PassingSocket: RelaySocket {
     private let relay: PassingRelay
+    private let number: Int
     private var mac: PassingRelay.Mac { relay.mac }
     private let frames = Inbox<RelayFrame>()
     /// The Mac's end of the channel the phone's bytes go to now.
     private let channel = Mutex<RelayedLink?>(nil)
 
-    init(_ relay: PassingRelay) {
+    init(_ relay: PassingRelay, number: Int) {
         self.relay = relay
+        self.number = number
     }
 
     func send(_ frame: RelayFrame) async throws {
@@ -54,6 +71,9 @@ final class PassingSocket: RelaySocket {
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(online)), ("mail", .integer(0))]))]))))
             } else if text.hasPrefix(#"{"ping""#) {
                 frames.push(.text(JSON.text(.object([("pong", .object([]))]))))
+            } else if text.hasPrefix(#"{"token""#) {
+                relay.tokens.withLock { $0.append((text, number)) }
+                frames.push(.text(JSON.text(.object([("ok", .object([("what", .string("token"))]))]))))
             }
         case let .binary(bytes):
             guard case let .connected(testMac, late) = mac else { return }
