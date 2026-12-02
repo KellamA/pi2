@@ -24,13 +24,20 @@
 // BASH_ENV, ENV or NODE_OPTIONS, nor a shell script or the job's YAML that sets PATH (LOADS_CODE says how each is
 // matched, spelt in pieces too); no workflow's own defaults:; and every script they run followed, as `follow` does, or
 // the test fails. No workflow may name a secret outside its jobs (its own env:, wherever it stands), which would give it
-// to every job. The job that runs the copy of KEY_HOLDER_COPIES has no env: of its own, nor its workflow, and runs no
-// git command that writes, nor names git's folder, before that copy is read out of git's objects. Comments are told by
-// the file's kind (commentLines): only `#` in shell, so `//usr/bin/env` is a command; and a file run directly with no
-// `#!` is shell, whatever its name, as the shell that runs it reads it. The step that removes the release's keys defines
-// no function, runs only the commands on REMOVAL_COMMANDS, and no `exit` but `exit 1`. A bare `permissions:`, with
-// nothing under it, counts as a token that can write. No job of ci.yml or release.yml may wait longer than
-// TIMEOUT_CEILINGS says.
+// to every job. The job that runs the copy of KEY_HOLDER_COPIES has no env: of its own, nor its workflow, runs no git
+// command that writes, nor names git's folder, runs no program but those its entry lists and no function but those it
+// names, defined before they are called, runs no login or interactive shell, and sets no GIT_ name, HOME or
+// XDG_CONFIG_HOME, before that copy is read out of git's objects. Shell is read as bash and zsh both read it (readShell),
+// and refused where they, or this reader, could read it otherwise; a step's own shell is bash. Comments are told by the
+// file's kind (commentLines): only `#` in shell, so `//usr/bin/env` is a command, and only where the shell reads one,
+// never inside a quoted string or a here-document; a module's and a Swift file's every line is read, comments too. A
+// script run by its path is read as its `#!` line says, which is one of SHEBANGS, and one with none is refused. A
+// variable names what runs only where it is on NAMED_BY_VARIABLES, written in double quotes, and its script gives it
+// its value once, by a plain assignment at the top that runs before anything reads it, and names it nowhere else. A
+// block has no indentation indicator. The step that removes the release's keys has no env:, defines no function, runs
+// only the commands on REMOVAL_COMMANDS, and no `exit` but `exit 1`; its security and its rm -f run whatever came
+// before, and its check that the keys are gone is as REMOVAL_CHECK holds it. A bare `permissions:`, with nothing under
+// it, counts as a token that can write. No job of ci.yml or release.yml may wait longer than TIMEOUT_CEILINGS says.
 //
 // Still not caught, by this reading or the floor (the numbers are the items of #1160 left open):
 // - A module that works out a program's name or its arguments as it runs (`execFileSync(tool, args)` with `tool` built
@@ -45,30 +52,41 @@
 //   `"BA" + "SH_ENV"`). Other variables that make a program load code (DYLD_INSERT_LIBRARIES, LD_PRELOAD, ZDOTDIR,
 //   PERL5OPT, PYTHONSTARTUP), and a file a shell reads by itself (~/.zshenv, ~/.bashrc) written by an earlier step.
 // - 5: lines that name `ENV:`, `PATH:` or `for … ENV` only in text are refused too (`echo "ENV: production"`), and a
-//   shell line is read again without its quotes, which can only refuse more. Kept: narrowing them could let a real set
-//   through.
+//   shell line is read again without its quotes, which can only refuse more. Kept, by #1186 too: no real line is
+//   refused by them, and narrowing them could let a real set through.
 // - The copy of KEY_HOLDER_COPIES, if something not named in its step's words put a file in its place before it runs
 //   (a name spelt in pieces, as above); and git's folder or state changed before it is read by a program other than
 //   git, by a path its text does not spell (`.g""it`, an archive unpacked, a folder copied over the checkout).
-// - 13, in part: the search of a module for package tools (as main's did) still leaves out the lines it takes for
-//   comments, and a `/*` inside a template literal makes it take a later line starting `*` for one. The names of
-//   LOADS_CODE are looked for on every line of a module, comments too.
-// - A line of a shell script starting `#` inside a quoted string over several lines, which every reading takes for a
-//   comment: `echo "a` / `#"; npm install; echo "` / `"` hides `npm install` from all of them.
-// - The changes job's git run some way but by name or through a known wrapper: `python3 -c` or `node -e` code that
-//   runs `git replace`, `find -exec git …`, awk's `system("git …")`, or an allowed `git diff` given
-//   `GIT_EXTERNAL_DIFF=script` before it, which runs a script nothing follows.
-// - A variable given its one value on one branch only, where the environment gives it on the others, resolves to that
-//   value, as main's did. A name set some other way than a plain assignment counts as unresolved only for the ways
-//   `follow` lists, which are not all: missed are `time read` and `time printf -v`, `command -p` or `command --` before
-//   a setter, a name stuck to a clustered `-a` (`read -radry`), a sourced script's assignments (followed with names of
-//   its own, so they never reach its caller), zsh's own ways (`vared`, `zparseopts`), `{NAME}>file`, `wait -p` and
-//   arithmetic. Such a name keeps the one value a plain assignment gave it.
-// - The removal step ending with nothing removed by means of its own commands: `true || security …`,
-//   `true || rm -f …`, or its check that the keys are gone behind `if [ 1 = 2 ] && …`. Its commands are held by name
-//   and its `exit` to `exit 1`, not where they stand.
-// - 14: folders macOS links to the data volume, as read from one macOS version's /usr/share/firmlinks (DATA_FOLDERS);
-//   GitHub's macos-26 image was not read, and could link another.
+// - The changes job's git reached by a program its entry allows, in a way its text does not spell: curl or a
+//   redirection writing into git's folder by a path put together as it runs, or git's own configuration written into
+//   the runner's home (`printf '[core]…' >>"$HOME/.gitconfig"`), which is not refused by name. curl's held words take
+//   its other options from standard input (`--config -`), which the step's printf, allowed any words, gives: its output
+//   and address could come from there, and printf's `\056git` spells no `.git`.
+// - Shell read otherwise than bash and zsh read it, in a way this reader does not know: it was held to them by hand,
+//   form by form (the security read of #1196), not by trying every form in them; bash 3.2, on macOS, was the bash
+//   tried, not Ubuntu's bash 5. Code sh runs (dash on Ubuntu) is read as bash reads it but for `(( … ))` and `$'…'`,
+//   which are refused there; Ubuntu's dash was not tried.
+// - A name whose setter is given it put together as the script runs (`read "${p}X"`), which the search of the
+//   script's text for the name does not find; and a function or a trap of a caller that sources the script. A declarer
+//   that sets names by a pattern or a name it puts together is caught where the script's text, put together as the
+//   shell does (no quotes, backslashes or line continuations), holds `typeset`, `declare`, `local`, `export`,
+//   `readonly`, `integer`, `float` or `private` as a word, after any word and inside any string (a trap's, `sh -c`'s),
+//   followed on its line by an option cluster holding `m`, a word with `=` whose name part is not a plain name, or a
+//   word that is an expansion (`"$@"`); or holds `alias` as a word: then the script resolves no name. Not caught: such
+//   a declarer reached by a name the text does not spell, as zsh's `functions -c`, `enable` or `disable` could give
+//   it (the third read of #1196). What an honest edit meets: in build.sh or release.sh, a line where one of those words
+//   is followed by a word holding `$`, `*`, `?` or `[`, even inside a string (`echo "local copy: $dir"`), or the word
+//   `alias` anywhere outside a comment, makes `"$NODE"` or `"$SPARKLE_BIN"` fail as "a command whose name this check
+//   cannot resolve". Write the text without that word (`echo "copy: $dir"`), or put it in a comment, and never
+//   `alias`; a declarer of a plain name (`local x=$1`) is fine.
+// - Code kept in a variable's value and run by an expansion, `eval` without the word: bash runs the `$(cmd)` of
+//   `x='a[$(cmd)]'` where `(( x ))`, `$(( x ))` or `[[ $x -eq 0 ]]` reads it as a number; zsh's `${(e)x}`; bash 5's
+//   `${x@P}`. Not looked for (the delta read of #1196).
+// - The floor, main's test, still leaves out of a job's text every line starting `#`, and out of a module's the lines
+//   it takes for comments, as main's did: the structured reading above reads those lines (#1186).
+// - 14: folders macOS links to the data volume, as read from /usr/share/firmlinks (DATA_FOLDERS): first from one
+//   version, then compared with macOS 27.2.1's, which links the same folders under SYSTEM_FOLDERS (#1186). GitHub's
+//   macos-26 image was not read, and could link another; reading it needs a run on it.
 // - A `cd` before a relative path: a script's paths are read from the folder its step runs in, not from where an
 //   earlier `cd` of the same script left it. The script's own folder from `$0` after a `cd` (or a `.` or `source`) is
 //   refused.
@@ -76,7 +94,9 @@
 //   `case` inside `$( … )` at a command's start or after a keyword, a `(` right after a word, among an array's
 //   elements too: zsh's glob qualifiers, extended globs, `=( … )`): zsh's other expansions, an alias, a command that
 //   runs only on some branch of an `if`.
-// - GitHub's own handling of the shapes refused here is inferred from YAML and the runner's parser, not tried.
+// - GitHub's own handling of the shapes refused here is inferred from YAML and the runner's parser, not tried. A bare
+//   `permissions:` is read from the schema of GitHub's workflow parser (actions/languageservices, workflow-v1.0.json),
+//   which has no empty value among its forms, so GitHub would refuse the workflow; that was not tried either (#1186).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
@@ -182,6 +202,9 @@ function shapeFault(line) {
 	// A flow mapping first: `- { os: x }` is one, not a key quoted or spaced another way (#1136).
 	if (item && value.startsWith('{')) return `a list item written as a flow mapping (- { … }), which this reader does not follow; write it as \`- key: value\` with its other keys on the lines below, lined up with the first`;
 	if (item && /^[?:]|: |:$/.test(value)) return 'a list item this reader does not follow: a key quoted, explicit or with a space before its colon; write it as `- key: value`, with a plain key and one space after its colon, and its other keys on the lines below, lined up with the first';
+	// A block's indentation indicator (`|2`) makes YAML take away that indentation, where this reader takes away the
+	// least it finds: a here-document of a script would end elsewhere (the security read of #1196).
+	if (/^[|>][-+0-9]*$/.test(value) && /\d/.test(value)) return 'a block with an indentation indicator (|2), from which YAML takes away another indentation than this reader does; write `|`, `|-` or `|+`, with the text indented as it is to be read';
 	if (value === '' || value === '{}' || /^[|>][-+0-9]*$/.test(value)) return null;
 	if (value.startsWith('[')) return FLAT_FLOW.test(value) ? null : 'a flow sequence this reader does not follow: nested, holding a mapping, or over several lines; write the list as a block, one `- item` per line below its key';
 	if (value.startsWith('{')) return 'a flow mapping ({ … }), which this reader does not follow; write it as a block, one `key: value` per line below its key, indented two spaces deeper (`with:`, then `  node-version: 26` below it)';
@@ -309,8 +332,10 @@ function job(body, first) {
 	const text = body.join('\n');
 	const permissions = readPermissions(body);
 	// The job's own lines only, comments left out, so that a comment naming a secret or a command does not count.
-	// Trailing comments stay: ` # ` inside a quoted shell argument is no comment.
-	const code = body.filter(line => !/^\s*#/.test(line)).join('\n');
+	// Trailing comments stay: ` # ` inside a quoted shell argument is no comment. Nor is a line of a script starting `#`
+	// inside a quoted string, nor one of a block's text (#1186).
+	const comments = yamlComments(text);
+	const code = body.filter((_, i) => !comments[i]).join('\n');
 	return { text, code, body, first, needs: readNeeds(body), permissions, environment: readEnvironment(body), secrets: namesSecrets(text) };
 }
 
@@ -390,7 +415,8 @@ function readPermissions(body) {
 		}
 		add(line.replace(/\s#.*$/, ''));
 	}
-	// `permissions:` with nothing under it is YAML's null, not `{}`; what GitHub makes of it was not tried (#1160).
+	// `permissions:` with nothing under it is YAML's null, not `{}`. GitHub's workflow schema has no such form (#1186),
+	// so it would refuse the workflow; not tried, and counted as write whatever it does (#1160).
 	if (!entries) permissions['unreadable: permissions: with nothing under it'] = 'write';
 	return permissions;
 }
@@ -433,13 +459,29 @@ const SLASH_COMMENTS = /\.(?:mjs|mts|cjs|cts|js|ts|swift)$/;
 
 /** Whether each line of `text` is a whole-line comment, which runs nothing. With `slashes`, a line starting `//`, one
  * starting `/*` with nothing after its `*\/`, a line starting `*` inside such a comment, and a first line `#!`;
- * otherwise a line starting `#`. Never more lines than the rule before #1136 (any line starting `#`, `//`, `/*` or `*`),
- * so a reading that used that rule is never weakened by this one. */
+ * otherwise a line starting `#` where the shell reads a comment: not one inside a quoted string over several lines, nor
+ * a line of a here-document's text, which `echo "a` / `#"; npm install; echo "` would hide (#1186), and none at all in
+ * text the shell reader cannot read to its end. Never more lines than the rule before #1136 (any line starting `#`,
+ * `//`, `/*` or `*`), so a reading that used that rule is never weakened by this one. */
 function commentLines(text, slashes) {
 	let block = false;
+	let starts = null;
+	let offset = 0;
 	return text.split('\n').map((line, i) => {
 		const t = line.trimStart();
-		if (!slashes) return t.startsWith('#');
+		const at = offset + line.length - t.length;
+		offset += line.length + 1;
+		if (!slashes) {
+			if (!t.startsWith('#')) return false;
+			if (!starts) {
+				try {
+					starts = new Set(readShell(text).comments);
+				} catch {
+					starts = new Set();
+				}
+			}
+			return starts.has(at);
+		}
 		if (i === 0 && t.startsWith('#!')) return true;
 		if (t.startsWith('//')) return true;
 		const opens = !block && t.startsWith('/*');
@@ -452,6 +494,27 @@ function commentLines(text, slashes) {
 		block = false;
 		return (opens || t.startsWith('*')) && t.slice(close + 2).trim() === '';
 	});
+}
+
+/** Whether each line of a workflow's text, or of a job's, is a comment: a line of its structure starting `#`, which YAML
+ * reads as one, or a line of a `run: |` script the shell reads as one (`commentLines`). Never a line of another block's
+ * text, nor a line of a script inside a quoted string or a here-document (#1186). */
+function yamlComments(text) {
+	const lines = text.split('\n');
+	const structural = new Set(structuralLines(text).map(({ number }) => number - 1));
+	const out = lines.map((line, i) => structural.has(i) && /^\s*#/.test(line));
+	lines.forEach((line, i) => {
+		const start = structural.has(i) ? LINE_START.exec(bare(line)) : null;
+		if (start?.[2] !== 'run' || !/^\|[-+0-9]*$/.test(bare(line).slice(start[0].length))) return;
+		let end = i + 1;
+		while (end < lines.length && !structural.has(end)) end++;
+		const block = lines.slice(i + 1, end);
+		const indent = Math.min(...block.filter(text => text.trim()).map(text => /^ */.exec(text)[0].length));
+		commentLines(block.map(text => text.slice(indent)).join('\n'), false).forEach((comment, k) => {
+			out[i + 1 + k] = comment;
+		});
+	});
+	return out;
 }
 
 /** A script's text without its whole-line comments, which run nothing, by its kind (`commentLines`). */
@@ -470,9 +533,19 @@ const REDIRECTS = new Set(['&>>', '<<<', '<<-', '&>', '>>', '<<', '<>', '>&', '<
  * one for each command substitution (`$(…)`, backticks), process substitution and unquoted here-document's
  * substitutions, since the shell runs those too. Quotes, escapes, comments, `${…}`, `$((…))`, `((…))`, an array's
  * elements and here-documents' text are read as such, never as commands. Throws, with the offset, for code it cannot
- * read to the end: a quote, a substitution or a here-document never closed. */
-function readShell(code) {
+ * read to the end: a quote, a substitution or a here-document never closed. `comments` holds the offset of each `#`
+ * the shell reads as the start of a comment (#1186).
+ *
+ * Read as bash and zsh both read it, and refused where they read it otherwise, or where this reader could read it
+ * otherwise than they do (the security read of #1196): inside double quotes and a here-document's text only `$(` and
+ * `${` start anything (`$'` and `$"` are plain there); no quote inside `${ … }` (bash opens one in `"${x#'}"`, zsh
+ * does not); `(( … ))` and `$(( … ))` only as plain arithmetic, whose parentheses close as `))`, with no quote, `;`,
+ * backquote or `$(` in it (otherwise bash and zsh read two subshells); no backquote and no `$[ … ]`, whose escapes and
+ * contents this reader does not follow. With `sh`, for code sh runs, which on Ubuntu is dash: no `(( … ))`, which dash
+ * runs as two subshells, and no `$'…'`. */
+function readShell(code, { sh = false } = {}) {
 	const units = [];
+	const comments = [];
 	const fail = (at, why) => {
 		throw Object.assign(new Error(why), { at });
 	};
@@ -487,24 +560,37 @@ function readShell(code) {
 		if (i >= code.length) fail(open, `a ${close} that is never closed`);
 		return i + 1;
 	};
+	// At a `$` or a backquote inside double quotes or a here-document's text, where only `$(` and `${` start anything.
+	function inQuotes(i) {
+		if (code[i] === '$' && (code[i + 1] === '(' || code[i + 1] === '{' || code[i + 1] === '[')) return dollar(i);
+		if (code[i] === '`') return dollar(i);
+		return i + 1;
+	}
 	function double(i) {
 		const open = i - 1;
 		while (i < code.length && code[i] !== '"') {
 			if (code[i] === '\\') i += 2;
-			else if (code[i] === '$' || code[i] === '`') i = dollar(i);
+			else if (code[i] === '$' || code[i] === '`') i = inQuotes(i);
 			else i++;
 		}
 		if (i >= code.length) fail(open, 'a quote that is never closed');
 		return i + 1;
 	}
-	function arithmetic(i, depth) {
-		const open = i;
-		for (; i < code.length && depth > 0; i++) {
-			if (code[i] === '(') depth++;
-			else if (code[i] === ')') depth--;
+	// Past `(( … ))` or `$(( … ))`, from just after its `((`: plain arithmetic only.
+	function arithmetic(i) {
+		const open = i - 2;
+		const refuse = () => fail(open, 'a (( … )) or $(( … )) that is not plain arithmetic (its parentheses not closing as )), or a quote, a ;, a backquote or a $( in it), which bash and zsh can read as subshells: write the arithmetic plainly, and a command outside it');
+		for (let depth = 0; i < code.length; i++) {
+			const c = code[i];
+			if (`'"\`;\\`.includes(c) || (c === '$' && code[i + 1] === '(')) refuse();
+			if (c === '(') depth++;
+			else if (c === ')' && depth > 0) depth--;
+			else if (c === ')') {
+				if (code[i + 1] !== ')') refuse();
+				return i + 2;
+			}
 		}
-		if (depth > 0) fail(open, 'an arithmetic expression that is never closed');
-		return i;
+		fail(open, 'an arithmetic expression that is never closed');
 	}
 	function brace(i) {
 		const open = i - 2;
@@ -512,9 +598,8 @@ function readShell(code) {
 		while (i < code.length) {
 			const c = code[i];
 			if (c === '\\') i += 2;
-			else if (c === "'") i = single(i + 1);
-			else if (c === '"') i = double(i + 1);
-			else if (c === '$' || c === '`') i = dollar(i);
+			else if (c === "'" || c === '"') fail(i, 'a quote inside ${ … }, which bash and zsh read differently inside double quotes: give the value a variable of its own');
+			else if (c === '$' || c === '`') i = inQuotes(i);
 			else {
 				if (c === '{') depth++;
 				if (c === '}' && --depth === 0) return i + 1;
@@ -525,17 +610,16 @@ function readShell(code) {
 	}
 	// At a `$` or a backtick: past the expansion it starts.
 	function dollar(i) {
-		if (code[i] === '`') {
-			const end = escaped(i + 1, '`');
-			unit(i + 1, null, end - 1);
-			return end;
-		}
-		if (code.startsWith('$((', i)) return arithmetic(i + 3, 2);
+		if (code[i] === '`') fail(i, 'a backquote (`…`), whose escapes inside this check does not follow as the shell does: write $( … )');
+		if (code.startsWith('$((', i)) return arithmetic(i + 3);
 		if (code.startsWith('$(', i)) return unit(i + 2, ')');
 		if (code.startsWith('${', i)) return brace(i + 2);
-		if (code.startsWith("$'", i)) return escaped(i + 2, "'");
+		if (code.startsWith("$'", i)) {
+			if (sh) fail(i, "a $'…' in code sh runs, which dash may read as $ and a quote: write the text in plain quotes");
+			return escaped(i + 2, "'");
+		}
 		if (code.startsWith('$"', i)) return double(i + 2);
-		if (code.startsWith('$[', i)) return escaped(i + 2, ']');
+		if (code.startsWith('$[', i)) fail(i, 'a $[ … ], an old arithmetic whose contents this check does not follow: write $(( … ))');
 		return i + 1;
 	}
 	function word(i, limit) {
@@ -570,7 +654,7 @@ function readShell(code) {
 				for (let j = start; j < i; ) {
 					if (quoted) break;
 					if (code[j] === '\\') j += 2;
-					else if (code[j] === '$' || code[j] === '`') j = dollar(j);
+					else if (code[j] === '$' || code[j] === '`') j = inQuotes(j);
 					else j++;
 				}
 				return Math.min(end + 1, limit);
@@ -602,13 +686,15 @@ function readShell(code) {
 				continue;
 			}
 			if (c === '#') {
+				comments.push(i);
 				while (i < limit && code[i] !== '\n') i++;
 				continue;
 			}
 			if (c === ')' && closer === ')' && depth === 0) return i + 1;
 			const at = i;
 			if (code.startsWith('((', i)) {
-				i = arithmetic(i + 2, 2);
+				if (sh) fail(i, 'a (( … )) in code sh runs, which dash runs as two subshells: write [ … ] or $(( … ))');
+				i = arithmetic(i + 2);
 				tokens.push({ type: 'arithmetic', text: code.slice(at, i), at });
 				continue;
 			}
@@ -663,7 +749,7 @@ function readShell(code) {
 		return i;
 	}
 	unit(0, null);
-	return units;
+	return Object.assign(units, { comments });
 }
 
 /** The folders a script may run a program from by its absolute path: the system's own, which a job does not make. */
@@ -684,7 +770,7 @@ const systemProgram = name => {
 /** Commands that change the shell's folder. */
 const CHANGES_FOLDER = new Set(['cd', 'pushd', 'popd', 'chdir', 'source']);
 
-/** Where each function of shell code is written, as [from, to] offsets of the code: from its name to the end of its
+/** Where each function of shell code is written, as [from, to, name], offsets of the code from its name to the end of its
  * body (`f() { … }`, `function f { … }`, a body in parentheses too). A body this reading cannot find the end of runs to
  * the end of the code. */
 function functionBodies(units) {
@@ -694,7 +780,9 @@ function functionBodies(units) {
 		for (let i = 0; i < tokens.length; i++) {
 			const t = tokens[i];
 			let j;
+			let name = t.text;
 			if (t.type === 'word' && t.text === 'function' && tokens[i + 1]?.type === 'word') {
+				name = tokens[i + 1].text;
 				j = i + 2;
 				if (tokens[j]?.text === '(' && tokens[j + 1]?.text === ')') j += 2;
 			} else if (t.type === 'word' && tokens[i + 1]?.type === 'separator' && tokens[i + 1].text === '(' && tokens[i + 2]?.type === 'separator' && tokens[i + 2].text === ')') {
@@ -713,7 +801,7 @@ function functionBodies(units) {
 					}
 				}
 			}
-			bodies.push([t.at, to]);
+			bodies.push([t.at, to, name]);
 		}
 	}
 	return bodies;
@@ -780,6 +868,54 @@ function commandsOf(tokens) {
 	return commands;
 }
 
+// The words that open and close a compound command where a command starts, and those that go inside one.
+const OPENS = new Set(['if', 'while', 'until', 'for', 'select', 'case', '{']);
+const CLOSES = new Set(['fi', 'done', 'esac', '}']);
+const INSIDE = new Set(['then', 'else', 'elif', 'do', '!', 'coproc']);
+
+/** Whether the command (or compound command) of `tokens`, a unit of `readShell`, whose first token is at `at` runs
+ * whenever the code reaches its place: it starts a command at the top level of the code, in no compound command,
+ * function or subshell, and what comes before it is a whole command, ended by `;` or a line's end, not `&&`, `||`, `|`
+ * or `&` (#1186). With `nothingBefore`, no compound command may come before it either, closed or not: one could hold it
+ * up for ever (`while true`). */
+function runsAlways(tokens, at, nothingBefore = false) {
+	const index = tokens.findIndex(t => t.at === at);
+	if (index < 0 || tokens[index].type === 'separator') return false;
+	const open = [];
+	let first = true;
+	for (let i = 0; i < index; i++) {
+		const t = tokens[i];
+		if (t.type === 'separator') {
+			// A case's patterns end in `)`, and may start with `(`.
+			if (t.text === '(' && open.at(-1) !== 'case') open.push('(');
+			else if (t.text === ')' && open.at(-1) !== 'case' && open.pop() !== '(') return false;
+			if ((t.text === '(' || t.text === ')') && nothingBefore) return false;
+			first = true;
+		} else if (t.type === 'redirect') {
+			if (tokens[i + 1]?.type === 'word') i++;
+		} else if (first && t.text === 'function') {
+			// Its name, then a `{` that opens its body.
+			i++;
+			if (nothingBefore) return false;
+		} else {
+			if (first && OPENS.has(t.text)) {
+				if (nothingBefore) return false;
+				open.push(t.text);
+			} else if (first && CLOSES.has(t.text)) {
+				if (open.pop() === undefined) return false;
+			} else if (first && INSIDE.has(t.text) && nothingBefore) return false;
+			// A command starts after `then`, `do`, `!`, and after `if`, `while`, `until` and `{`; a word after `for` and `case`.
+			first = first && (INSIDE.has(t.text) || ['if', 'while', 'until', '{'].includes(t.text));
+		}
+	}
+	if (open.length) return false;
+	let j = index - 1;
+	while (j >= 0 && tokens[j].type === 'separator' && tokens[j].text === '\n') j--;
+	if (j < 0) return true;
+	// A subshell's `)` ends a command as a word does.
+	return tokens[j].type === 'separator' && tokens[j].text !== ')' ? tokens[j].text === ';' : j < index - 1;
+}
+
 /** A shell word as the shell would pass it, with each `$NAME` or `${NAME}` put in that the check can resolve: a
  * variable the code gives exactly one value, which resolves in turn, or `$(command -v X)` (or `which`), which is X.
  * Null for anything else the shell works out only as it runs: a parameter, a variable given elsewhere or given two
@@ -840,15 +976,22 @@ const SELF = '\u0000';
  * resolve (#1160). */
 const SET_ELSEWHERE = '\u0001';
 
+// While `follow` reads a word that names what runs: every name resolved for it (the security read of #1196).
+let resolvedNames = null;
+
 function lookup(name, vars, depth, self) {
 	const values = vars.get(name);
 	if (!values || values.size !== 1 || values.has(SET_ELSEWHERE)) return null;
 	const [given] = values;
 	const which = /^"?\$\(\s*(?:command\s+-v|which)\s+([\w.+-]+)\s*\)"?$/.exec(given);
-	return which ? which[1] : resolveWord(given, vars, depth + 1, self);
+	const found = which ? which[1] : resolveWord(given, vars, depth + 1, self);
+	if (found !== null) resolvedNames?.push(name);
+	return found;
 }
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+// The shells this reader is not held to, whose code it reads with `sh` (readShell).
+const POSIX_SHELLS = new Set(['sh', 'dash', 'ksh']);
 const INTERPRETERS = new Set(['python', 'python3', 'perl', 'ruby']);
 const DECLARERS = new Set(['export', 'local', 'declare', 'typeset', 'readonly']);
 /** Commands that run the command after their own options: what each takes a value after, what makes it run nothing,
@@ -875,6 +1018,19 @@ const NODE_VALUES = new Set([
 
 /** Programs a key-holding job runs by a path that is no file of the checkout, each only in the one script, written the
  * one way and resolving to the one path given here, and why it is not one of the repository's scripts. */
+/** The variables that may name what a script runs (a command, a script, code, or git's words), by script: those used
+ * today, each a name its author chose and no shell sets (the security read of #1196). One a shell sets by itself
+ * (`REPLY`, after a `read` that names none; `OPTARG`, `PWD`, `MATCH`, `reply`, `_`…) could hold another value than the
+ * plain assignment this check reads gave it, so any other name fails until it is added here, where a reviewer reads it;
+ * and one no longer used fails too. Such a word is also written inside double quotes, where bash does not split it at
+ * IFS. */
+const NAMED_BY_VARIABLES = { 'app/build.sh': ['NODE'], 'app/release.sh': ['SPARKLE_BIN'] };
+
+/** What `follow` found named by a variable that NAMED_BY_VARIABLES does not hold. */
+const namedFaults = followed => followed.named
+	.filter(({ file, name }) => !(NAMED_BY_VARIABLES[file] ?? []).includes(name))
+	.map(({ where, name }) => `${where}: runs what the variable ${name} names, which is not on NAMED_BY_VARIABLES: a name a shell sets by itself could hold another value than this check reads; run the program or the script by its name, or add the variable there in the same change`);
+
 const OUTSIDE_PROGRAMS = [
 	{ file: 'app/release.sh', word: '"$SPARKLE_BIN/sign_update"', path: '.build/artifacts/sparkle/Sparkle/bin/sign_update', why: "Sparkle's sign_update, which comes with its Swift package" },
 ];
@@ -910,16 +1066,21 @@ const OTHER_BREAKS = /[\r\u0085\u2028\u2029]/;
 function follow(sources, readScript) {
 	// `git`: each git command run, with its words as the shell passes them (null where it cannot tell), for the job that
 	// reads a file out of git's objects (#1160).
-	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [] };
+	// `programs`: each program or builtin run by its name, with its words as written, and `functions` each function the
+	// scripts define, for the job that reads a file out of git's objects (#1186): each with the shell it is in (`scope`,
+	// one for each script or code a shell is given), and where; a function whether it is defined at the top level.
+	// `named`: each variable a word that names what runs was put together from (the security read of #1196).
+	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [], programs: [], functions: [], named: [] };
+	let scopes = 0;
 	for (const { file, code, cwd, line } of sources) shell(file, code, cwd, line, new Map(), null);
 	return state;
 
 	/** `self` is the script's own folder and whether zsh runs it, or null where `$0` names no script of the checkout. */
-	function shell(file, code, cwd, firstLine, inherited, self) {
+	function shell(file, code, cwd, firstLine, inherited, self, sh = false) {
 		const lineAt = at => firstLine + (code.slice(0, at).match(/\n/g)?.length ?? 0);
 		let units;
 		try {
-			units = readShell(code);
+			units = readShell(code, { sh });
 		} catch (error) {
 			state.faults.push(`${file}:${lineAt(error.at ?? 0)}: this check cannot read the shell code here: ${error.message}`);
 			return;
@@ -990,6 +1151,62 @@ function follow(sources, readScript) {
 				});
 			}
 		}
+		// Rather than list more ways (#1186): a name resolves only where the script gives it its value once, by a plain
+		// assignment that is a command of its own and runs always (`runsAlways`: not on one branch, behind `&&` or in a
+		// function), before anything reads it, and names it nowhere else, its comments aside: not in a setter of any kind
+		// (`time read X`, `read -raX`, `vared X`, `wait -p X`), spelt in pieces or not, nor in a script that reads another
+		// into itself (`.`, `source`), whose assignments are not followed back. Code a shell or a trap is given (`inherited`)
+		// may read a name its caller gave, and name it nowhere else.
+		const top = units[0].tokens;
+		let spoken = '';
+		let from = 0;
+		for (const at of [...units.comments].sort((a, b) => a - b)) {
+			if (at < from) continue;
+			const end = code.indexOf('\n', at) < 0 ? code.length : code.indexOf('\n', at);
+			spoken += code.slice(from, at) + ' '.repeat(end - at);
+			from = end;
+		}
+		spoken += code.slice(from);
+		// As the shell puts words together: no line continuations, quotes or backslashes, `$'…'` as `'…'`.
+		const joined = spoken.replace(/\\\n/g, '').replace(/\$(?=['"])/g, '').replace(/["'\\]/g, '');
+		const sources = commands.some(c => {
+			const words = c.words.slice(c.start).map(w => w.text.replace(/["'\\]/g, ''));
+			let i = 0;
+			while (i < words.length && (Object.hasOwn(WRAPPERS, words[i]) || words[i].startsWith('-'))) i++;
+			return words[i] === '.' || words[i] === 'source';
+		});
+		// A declarer that sets names by a pattern (zsh's `typeset -m 'NOD?=x'`, in any cluster of its options) or by a name it
+		// puts together or matches (`typeset "${P}DE=x"`, `N*E=x`) can set any name without spelling it (the delta read of
+		// #1196): a script with one resolves none. Looked for in the text as the shell puts it together, wherever the word
+		// stands, so after any word before it (zsh's `noglob`, `nocorrect`) and inside any string, a trap's or `sh -c`'s
+		// among them (the third read): the declarer as a word, then on the rest of its line an option cluster holding `m`,
+		// a word with `=` whose name part is not a plain name, or a word without one that holds an expansion or a pattern
+		// (`typeset "$@"` in a function whose caller gives it `-m`; `typeset -T NO"$x" nd`, which ties a name it puts
+		// together to an array: the fourth read); or `alias` anywhere, since zsh expands an alias in a script. A declarer
+		// word with `)`, `;`, `&` or `|` right after it has no words and sets nothing (build.sh's `echo local).$(date …)`).
+		const anyName = joined.split('\n').some(line => [...line.matchAll(/(?<![\w./-])(?:typeset|declare|local|export|readonly|integer|float|private)(?![\w-])(?!\s*[;&|)])(.*)$/g)].some(([, rest]) =>
+			rest.split(/[\s;&|()]+/).some(word => /^[-+][a-zA-Z]*m/.test(word) || (word.includes('=') ? !/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(word.split('=')[0].replace(/\+$/, '')) : /[$*?[]/.test(word))),
+		)) || /(?<![\w./-])alias(?![\w-])/.test(joined);
+		const plainly = name => {
+			if (sources || anyName) return false;
+			let assignments = 0;
+			// As a word of its own, or after the letters of an option (`-raX`, `-vX`).
+			for (const m of joined.matchAll(new RegExp(`(?:(?<!\\w)|(?<=(?<![\\w-])-[A-Za-z]+))${name}(?!\\w)`, 'g'))) {
+				const before = joined.slice(Math.max(0, m.index - 2), m.index);
+				const after = joined[m.index + name.length];
+				if (before.endsWith('$') || (before === '${' && after === '}')) continue;
+				if (after === '=' || after === '[' || joined.startsWith('+=', m.index + name.length)) assignments++;
+				else return false;
+			}
+			if (inherited.has(name)) return assignments === 0;
+			// Not in a pipeline or in the background either, where it would set the name in a subshell of its own.
+			const alone = c => !['|', '|&', '&'].includes(top[top.findIndex(t => t.at === c.at) + 1]?.text);
+			const plain = commands.filter(c => !c.sub && c.words.length === 1 && c.start === 1 && c.redirects.length === 0 && new RegExp(`^${name}=`).test(c.words[0].text) && runsAlways(top, c.at) && alone(c));
+			if (assignments !== 1 || plain.length !== 1) return false;
+			const read = new RegExp(`\\$\\{?${name}(?!\\w)`).exec(spoken);
+			return !read || read.index > plain[0].at;
+		};
+		for (const name of vars.keys()) if (!plainly(name)) elsewhere(name);
 		// Where the shell is no longer in the folder the script started in (#1136): after the end of its first `cd` (or
 		// pushd, popd, chdir: any command that names one, in a subshell `( … )` too, but not in a `$( … )`), anywhere in a function of a script that has
 		// one, since a function runs when it is called, and everywhere in a script sourced or a trap set after one.
@@ -1025,6 +1242,8 @@ function follow(sources, readScript) {
 		const cds = commands.filter(c => !c.sub && moves(c.words.slice(c.start).map(said), 0));
 		const firstCd = cds.length ? Math.min(...cds.map(endOf)) : Infinity;
 		const bodies = functionBodies(units);
+		const scope = ++scopes;
+		for (const [at, , name] of bodies) state.functions.push({ scope, name, at, where: `${file}:${lineAt(at)}`, top: runsAlways(units[0].tokens, at) });
 		const moved = at => Boolean(self?.moved) || (cds.length > 0 && (at >= firstCd || bodies.some(([from, to]) => at >= from && at <= to)));
 		const selfAt = at => (self && moved(at) ? { ...self, moved: true } : self);
 		for (const c of commands) run(c);
@@ -1033,7 +1252,27 @@ function follow(sources, readScript) {
 			const end = endOf(c);
 			const where = `${file}:${lineAt(c.at)}: ${code.slice(c.at, end).replace(/\s+/g, ' ').slice(0, 120)}`;
 			const fault = why => state.faults.push(`${where}: ${why}`);
-			const literal = w => (w ? resolveWord(w.text, vars, 0, selfAt(w.at)) : null);
+			// A word as the shell passes it; one put together from a variable is recorded, and must be in double quotes.
+			const unquotedAt = new Set();
+			const literal = w => {
+				if (!w) return null;
+				const names = [];
+				resolvedNames = names;
+				let value;
+				try {
+					value = resolveWord(w.text, vars, 0, selfAt(w.at));
+				} finally {
+					resolvedNames = null;
+				}
+				if (value === null || !names.length) return value;
+				for (const name of new Set(names)) state.named.push({ file, where, name });
+				const unquoted = w.text.replace(/"(?:[^"\\]|\\.)*"/g, '').replace(/'[^']*'/g, '');
+				if (/\$(?!['"])/.test(unquoted) && !unquotedAt.has(w.at)) {
+					unquotedAt.add(w.at);
+					fault('a command or script named by a variable outside double quotes, which bash splits at IFS: write it "$NAME"');
+				}
+				return value;
+			};
 			// The script's folder from `$0`, after the shell has left it: a relative `$0` names another file there.
 			for (const w of c.words) {
 				// An assignment's value, as the shell expands it there.
@@ -1050,7 +1289,7 @@ function follow(sources, readScript) {
 					: c.redirects.some(r => r.op.startsWith('<<')) ? `a here-document fed to ${name}, which this check cannot follow`
 					: `${name} reads its script from standard input, which this check cannot follow`,
 				);
-			const runScript = (path, kind, how) => script(path, kind, cwd, fault, how, self);
+			const runScript = (path, kind, how) => script(path, kind, cwd, fault, how, self, sh);
 			let k = c.start;
 			while (k < c.words.length) {
 				const name = literal(c.words[k]);
@@ -1067,6 +1306,7 @@ function follow(sources, readScript) {
 					return fault(`runs ${name}, a program at an absolute path outside the system's own folders (${SYSTEM_FOLDERS.join(', ')}), which the job could have made itself: run a script of the checkout, or a program by its name from PATH`);
 				}
 				const base = name.split('/').pop();
+				state.programs.push({ scope, at: c.at, where, name: base, words: c.words.slice(k + 1).map(w => w.text) });
 				const wrapper = WRAPPERS[base];
 				if (wrapper) {
 					let i = k + 1;
@@ -1081,7 +1321,7 @@ function follow(sources, readScript) {
 						if (wrapper.stop?.includes(a)) return;
 						if (wrapper.split?.includes(a)) {
 							const line = literal(c.words[i + 1]);
-							return line === null ? fault(`${base} ${a} with a command this check cannot resolve`) : shell(file, line, cwd, lineAt(c.at), vars, null);
+							return line === null ? fault(`${base} ${a} with a command this check cannot resolve`) : shell(file, line, cwd, lineAt(c.at), vars, null, sh);
 						}
 						if (wrapper.values?.includes(a)) i++;
 						else if (a.startsWith('-') && a.length > 1) continue;
@@ -1094,7 +1334,7 @@ function follow(sources, readScript) {
 					continue;
 				}
 				if (base === 'eval') return fault('eval, whose code this check cannot follow');
-				if (base === '.' || base === 'source') return script(literal(c.words[k + 1]), 'shell', cwd, fault, 'source', selfAt(c.at));
+				if (base === '.' || base === 'source') return script(literal(c.words[k + 1]), 'shell', cwd, fault, 'source', selfAt(c.at), sh);
 				if (base === 'trap') {
 					// Its code is the word after `--`, as `moves` reads it too (#1160); `-p` and `-l` only print. Code this check
 					// cannot resolve is refused, as eval is.
@@ -1105,7 +1345,7 @@ function follow(sources, readScript) {
 					const action = literal(c.words[at]);
 					// A trap's code runs later, when the shell may have left its folder.
 					const later = self && cds.length ? { ...self, moved: true } : self;
-					return action === null ? fault('trap with code this check cannot resolve') : shell(file, action, cwd, lineAt(c.at), vars, later);
+					return action === null ? fault('trap with code this check cannot resolve') : shell(file, action, cwd, lineAt(c.at), vars, later, sh);
 				}
 				if (SHELLS.has(base)) {
 					let code = false;
@@ -1130,7 +1370,7 @@ function follow(sources, readScript) {
 					if (!arg) return code ? fault(`${base} -c with no code`) : stdin(base);
 					if (!code) return runScript(literal(arg), 'shell', base);
 					const text = literal(arg);
-					return text === null ? fault(`${base} -c with code this check cannot resolve`) : shell(file, text, cwd, lineAt(arg.at), vars, null);
+					return text === null ? fault(`${base} -c with code this check cannot resolve`) : shell(file, text, cwd, lineAt(arg.at), vars, null, POSIX_SHELLS.has(base));
 				}
 				if (base === 'node' || base === 'nodejs') {
 					let code = null;
@@ -1202,7 +1442,7 @@ function follow(sources, readScript) {
 
 	/** `how` is the shell that runs a shell script (bash, zsh), or `source` for one read into its caller, which keeps the
 	 * caller's `$0`, `callerSelf`. */
-	function script(path, kind, cwd, fault, how, callerSelf) {
+	function script(path, kind, cwd, fault, how, callerSelf, callerSh = false) {
 		if (path === null || path === '') return fault('runs a script whose path this check cannot resolve');
 		if (path.startsWith('/')) return kind === 'run' ? undefined : fault(`runs ${path}, a script outside the checkout`);
 		const full = path.startsWith(SELF) ? posix.normalize(path.slice(SELF.length)) : posix.normalize(posix.join(cwd, path));
@@ -1213,12 +1453,19 @@ function follow(sources, readScript) {
 		}
 		const text = readScript(full);
 		if (text === null) return fault(`runs ${path.replace(SELF, '')}, which is no file of the checkout`);
-		const type = kind === 'run' ? typeOf(full, text) : kind;
-		if (!type) return fault(`runs ${path.replace(SELF, '')}, which this check cannot read as a script`);
-		const zsh = how === 'zsh' || (kind === 'run' && /^#!.*\bzsh\b/.test(text)) || (how === 'source' && Boolean(callerSelf?.zsh));
+		const type = kind === 'run' ? typeOf(text) : kind;
+		const first = text.split('\n')[0];
+		// Its #! line, one of those used today, for a script run by its path or read as shell (#1196's read).
+		if (first.startsWith('#!') && (type === null || (type === 'shell' && SHEBANGS[first] !== 'shell'))) {
+			return fault(`runs ${path.replace(SELF, '')}, whose first line ${first} is not among the #! lines this check reads (${Object.keys(SHEBANGS).join(', ')}), so another program may run it: start it with one of them`);
+		}
+		if (kind === 'run' && !first.startsWith('#!')) fault(`runs ${path.replace(SELF, '')}, which has no #! line, so what reads it depends on what runs it: start it with one of ${Object.keys(SHEBANGS).join(', ')}`);
+		const zsh = how === 'zsh' || (kind === 'run' && first === '#!/bin/zsh') || (how === 'source' && Boolean(callerSelf?.zsh));
+		// Read as sh reads it where sh runs it: by sh, dash or ksh, or with no #! line by a caller sh runs.
+		const sh = POSIX_SHELLS.has(how) || ((how === 'source' || (kind === 'run' && !first.startsWith('#!'))) && callerSh);
 		state.scripts.set(full, { type, text, zsh });
 		breaks(full, text);
-		if (type === 'shell') shell(full, text, cwd, 1, new Map(), how === 'source' ? callerSelf : { folder: posix.dirname(full), zsh });
+		if (type === 'shell') shell(full, text, cwd, 1, new Map(), how === 'source' ? callerSelf : { folder: posix.dirname(full), zsh }, sh);
 		if (type === 'module') {
 			state.entries.add(full);
 			module(full, text);
@@ -1246,8 +1493,9 @@ function follow(sources, readScript) {
 			const found = lines.filter(line => line.trim() === e.line).length;
 			if (found !== 1) state.faults.push(`${path}: the line excepted for ${e.why} is there ${found} times, not once: read the change, then update DYNAMIC_EXCEPTIONS`);
 		}
+		// Every line, comments too: a `/*` inside a string or a template literal would make a line of code starting `*` look
+		// like one (#1186), and no comment of a real module names a way to load by a name it does not spell.
 		lines.forEach((line, i) => {
-			if (/^\s*(\/\/|\/?\*)/.test(line)) return;
 			const where = `${path}:${i + 1}: ${line.trim().slice(0, 120)}`;
 			if (LOADS_BY_NAME.test(line)) state.faults.push(`${where}: a way to load a module, a binding or code by a name this check cannot read`);
 			for (const m of line.matchAll(DYNAMIC)) {
@@ -1264,16 +1512,16 @@ function follow(sources, readScript) {
 	}
 }
 
-function typeOf(path, text) {
-	// A file run directly with no `#!` line is run by the shell that runs it, whatever its name says (#1136).
+/** The `#!` lines a script of the checkout may start with, exactly, and how each is read: the ones used today (the
+ * security read of #1196). A script run by its path is read as its `#!` line says, as the system runs it, never by its
+ * name: a `.sh` whose first line names python3 is python. */
+const SHEBANGS = { '#!/bin/bash': 'shell', '#!/bin/zsh': 'shell', '#!/usr/bin/env node': 'module' };
+
+/** How a script run by its path is read: by its `#!` line, on SHEBANGS, or null for one that is not; and as shell
+ * with none, since the shell that runs it then reads it itself (#1136). */
+function typeOf(text) {
 	if (!text.startsWith('#!')) return 'shell';
-	const shebang = /^#!(.*)/.exec(text)?.[1] ?? '';
-	if (/\b(?:ba|z|k|da)?sh\b/.test(shebang)) return 'shell';
-	if (/\bnode\b/.test(shebang)) return 'module';
-	if (/\.(?:sh|bash|zsh)$/.test(path)) return 'shell';
-	if (/\.(?:mjs|mts|cjs|cts|js|ts)$/.test(path)) return 'module';
-	if (/\.swift$/.test(path)) return 'swift';
-	return null;
+	return SHEBANGS[text.split('\n')[0]] ?? null;
 }
 
 /** A module and every module it imports, directly or through others. */
@@ -1317,7 +1565,8 @@ function runScripts(j, file, { readDefaults = false } = {}) {
 		const uses = key('uses');
 		if (uses && /^["']?\.\//.test(uses.value)) faults.push(`${file}:${line(uses.i)}: ${body[uses.i].trim()}: a local action, which this check does not follow`);
 		const shell = key('shell');
-		if (shell && !/^(bash|sh)$/.test(shell.value)) faults.push(`${file}:${line(shell.i)}: ${body[shell.i].trim()}: a shell of the step's own, which this check does not read`);
+		// Only bash, which a step's script runs in by default: sh, which is dash on Ubuntu, reads some of it otherwise.
+		if (shell && shell.value !== 'bash') faults.push(`${file}:${line(shell.i)}: ${body[shell.i].trim()}: a shell of the step's own, which this check does not read`);
 		const run = key('run');
 		const step = { text: body.slice(start, end).join('\n'), line: line(start), key, code: null };
 		steps.push(step);
@@ -1365,6 +1614,7 @@ function followKeyHolders({ text, release, holdsKeys, readScript }) {
 	const read = holdsKeys.map(name => runScripts(release.get(name), '.github/workflows/release.yml'));
 	const followed = follow(read.flatMap(r => r.sources), readScript);
 	followed.faults.unshift(...read.flatMap(r => r.faults));
+	followed.faults.push(...namedFaults(followed));
 	// The workflow's own defaults, wherever they stand, could give every step a shell or a folder of their own.
 	text.split('\n').forEach((line, i) => {
 		if (/^defaults:/.test(line)) followed.faults.unshift(`.github/workflows/release.yml:${i + 1}: ${line.trim()}: the workflow's defaults, which this check does not read`);
@@ -1491,6 +1741,10 @@ const setting = name => new RegExp([
 	String.raw`(?<!\$)\{\s*${name}\s*[,}]|,\s*${name}\s*[,}]`,
 ].join('|'));
 
+/** A line that sets a name of git's own environment (GIT_DIR, GIT_EXTERNAL_DIFF, GIT_CONFIG_COUNT…), as `setting` reads one
+ * (#1186), or the folders git reads its configuration from (HOME, XDG_CONFIG_HOME: the security read of #1196). */
+const GIT_SETTING = setting('(?:GIT_\\w*|HOME|XDG_CONFIG_HOME)');
+
 /** Names a job that holds a key may not set or write, in its text, the workflow's text outside its jobs, or any script
  * it runs, each with the pattern that finds it on a line. A file the runner reads between steps (`GITHUB_ENV`,
  * `GITHUB_PATH`, or their folder by its name), and the variables that make a shell or node load a file first
@@ -1515,11 +1769,12 @@ const LOADS_CODE = [
  * together: with the lines a `\` at their end carries it on to, and without quotes and backslashes, so that a name spelt
  * in pieces (`BA""SH_ENV`, `E\NV`, `"$GITHUB\` then `_ENV"`) is found too (#1160). In a module or Swift, every line, its
  * comments too: a `/*` or `//` inside a string or a template literal would make a line of code look like one, and no
- * comment of a real file names these (#1160). `zsh` for a script zsh runs. */
-function loadsCode(text, where, first = 1, slashes = false, zsh = false) {
+ * comment of a real file names these (#1160). `zsh` for a script zsh runs; `yaml` for a workflow's text, whose comments
+ * are its structure's and its scripts' (`yamlComments`, #1186). */
+function loadsCode(text, where, first = 1, slashes = false, zsh = false, yaml = false) {
 	const found = [];
 	const lines = text.split('\n');
-	const comments = slashes ? lines.map(() => false) : commentLines(text, false);
+	const comments = slashes ? lines.map(() => false) : yaml ? yamlComments(text) : commentLines(text, false);
 	const kinds = new Set(['all', ...(slashes ? [] : ['shell']), ...(zsh ? ['zsh'] : [])]);
 	lines.forEach((line, i) => {
 		if (comments[i]) return;
@@ -1579,7 +1834,20 @@ const KEY_HOLDER_COPIES = [
 			'printf \'runner=%s\\n\' "$word" >>"$GITHUB_OUTPUT"',
 		],
 		names: /(?<![\w/.-])ci-runner-free\b|RUNNER_TEMP[}"']*\/+ci-runner-free/,
+		// The job's own functions, by name: a call to one counts as the function's only after its definition at the top
+		// of the same script (the security read of #1196).
+		functions: ['usage', 'phone_reads', 'need'],
 		why: "main's own scripts/ci-runner-free, written out of git's objects of the commit this one is merged on",
+		// The programs and builtins the job may run by name, its own functions aside (#1186): those it runs today, each
+		// with null for any words, or the one way it is run, its words as written. Any other could run git, or a script
+		// nothing follows, without naming git where `follow` sees it: python3 -c, node -e, find -exec, awk's system(),
+		// sed's e. bash runs only what `follow` follows, or what it refuses.
+		programs: {
+			git: null, bash: null, echo: null, printf: null, rm: null, set: null, export: null, exit: null, local: null, shopt: null, return: null,
+			shift: null, ':': null, trap: null, read: null, continue: null, mktemp: null, true: null, tr: null,
+			curl: ['--config - --silent --show-error --fail --max-time 5 --output "$RUNNER_TEMP/ci-runners.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"'],
+			sed: ["-e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' app/VERSION"],
+		},
 	},
 ];
 
@@ -1633,7 +1901,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 	if (!holders.length) return { faults, unfollowed };
 	// The workflow's own `env:` and `defaults:` reach every job, wherever they stand. Its `defaults:` could give every
 	// step another folder or shell than the one followed here: refused where a job holds a key, as release.yml's are.
-	faults.push(...loadsCode(around, file));
+	faults.push(...loadsCode(around, file, 1, false, false, true));
 	around.split('\n').forEach((line, i) => {
 		if (/^defaults:/.test(line)) faults.push(`${file}:${i + 1}: ${line.trim()}: the workflow's own defaults, which this check does not read: give the job its defaults: (defaults:, run:, working-directory:) or the step its working-directory:`);
 	});
@@ -1651,11 +1919,12 @@ function loadedBesideSteps(workflow, text, readScript) {
 	const copies = KEY_HOLDER_COPIES.filter(c => c.workflow === workflow);
 	const copied = new Map(copies.map(c => [c, 0]));
 	const blocks = new Map(copies.map(c => [c, stepAt(text, c.step)]));
+	const workflowComments = yamlComments(text);
 	for (const c of copies) {
 		const at = blocks.get(c);
 		if (at.length !== 1) faults.push(`${file}: the step excepted for ${c.why}, which writes the copy and runs it, is there ${at.length} times as KEY_HOLDER_COPIES holds it, not once: any change to that step must change its copy in KEY_HOLDER_COPIES in the same change, where a reviewer reads it`);
 		text.split('\n').forEach((line, i) => {
-			if (/^\s*#/.test(line) || !c.names.test(line) || at.some(([from, to]) => i + 1 >= from && i + 1 <= to)) return;
+			if (workflowComments[i] || !c.names.test(line) || at.some(([from, to]) => i + 1 >= from && i + 1 <= to)) return;
 			faults.push(`${file}:${i + 1}: ${line.trim()}: names the copy excepted for ${c.why} outside the step that writes and runs it: leave it to that step`);
 		});
 	}
@@ -1684,10 +1953,10 @@ function loadedBesideSteps(workflow, text, readScript) {
 			if (key) faults.push(`${file}:${j.first + i}: ${line.trim()}: a job that holds a key run ${key === 'container' ? 'in a container, whose image every step runs in' : 'beside services, images of their own'}: run it on the runner itself, with no ${key}:`);
 		});
 		yamlFaults(j.body, j.first);
-		faults.push(...loadsCode(j.body.join('\n'), file, j.first));
+		faults.push(...loadsCode(j.body.join('\n'), file, j.first, false, false, true));
 		const read = runScripts(j, file, { readDefaults: workflow !== 'release.yml' });
 		const followed = follow(read.sources, readScript);
-		unfollowed.push(...read.faults);
+		unfollowed.push(...read.faults, ...namedFaults(followed));
 		const scripts = new Map(followed.scripts);
 		for (const fault of followed.faults) {
 			// The excepted command, run from inside its block, which must be there once.
@@ -1729,8 +1998,52 @@ function loadedBesideSteps(workflow, text, readScript) {
 					if (!comments[i] && GIT_FOLDER.test(line)) faults.push(`${path}:${i + 1}: ${line.trim().slice(0, 120)}: names git's own folder, which says what HEAD^1: means${beforeRead}`);
 				});
 			}
+			const jobComments = yamlComments(j.text);
+			// What else could run git, or a script nothing follows: a program the job does not run today, or a GIT_ name set
+			// (GIT_EXTERNAL_DIFF makes git diff run a script of its choosing), in the job's text or a script it runs (#1186).
+			// A call is the job's own function's only where the function is one of those held by name, defined at the top
+			// of the same script before the call (the security read of #1196): otherwise the shell runs the program. The
+			// definition itself reads as a command at its own place.
+			const own = p => c.functions.includes(p.name) && followed.functions.some(f => f.scope === p.scope && f.name === p.name && f.top && f.at <= p.at);
+			for (const f of followed.functions) {
+				if (!c.functions.includes(f.name)) faults.push(`${f.where}: defines a function ${f.name}, which is not among the job ${name}'s own (KEY_HOLDER_COPIES: ${c.functions.join(' ')}): add it there in the same change, where a reviewer reads it${beforeRead}`);
+			}
+			for (const fn of c.functions) {
+				if (!followed.functions.some(f => f.name === fn)) faults.push(`${file}: the function ${fn} is on KEY_HOLDER_COPIES for the job ${name}, which no longer defines it: take it off`);
+			}
+			for (const p of followed.programs) {
+				const { where, name: program, words } = p;
+				if (own(p)) continue;
+				// A login or interactive shell reads the start-up files of the runner's user, which the job could write.
+				if (SHELLS.has(program)) {
+					const end = words.findIndex(word => !/^[-+]/.test(word));
+					const start = (end < 0 ? words : words.slice(0, end)).find(word => /^-[a-zA-Z]*[il]/.test(word) || word === '--login' || word === '--interactive');
+					if (start) faults.push(`${where}: runs ${program} ${start}, which reads the start-up files of the runner's user (~/.bash_profile, ~/.bashrc, ~/.zshrc), which the job could have written${beforeRead}`);
+				}
+				const allowed = c.programs[program];
+				if (allowed === undefined) faults.push(`${where}: runs ${program}, which is not among the programs the job ${name} runs (KEY_HOLDER_COPIES: ${Object.keys(c.programs).join(' ')}), and could run git as it likes${beforeRead}`);
+				else if (allowed !== null && !allowed.includes(words.join(' '))) faults.push(`${where}: runs ${program} with words KEY_HOLDER_COPIES does not hold for it (${allowed.join('; ')}), which could make it run git as it likes${beforeRead}`);
+			}
+			// And the list stays what the job runs.
+			for (const [program, allowed] of Object.entries(c.programs)) {
+				const runs = followed.programs.filter(p => p.name === program && !own(p));
+				if (!runs.length) faults.push(`${file}: ${program} is on KEY_HOLDER_COPIES's programs for the job ${name}, which no longer runs it: take it off`);
+				for (const words of allowed ?? []) if (!runs.some(p => p.words.join(' ') === words)) faults.push(`${file}: ${program} ${words} is on KEY_HOLDER_COPIES's programs for the job ${name}, which no longer runs it so: take it off`);
+			}
+			const setsGit = (text, where, first, yaml) => {
+				const lines = text.split('\n');
+				const comments = yaml ? yamlComments(text) : commentLines(text, false);
+				lines.forEach((line, i) => {
+					if (comments[i]) return;
+					const readings = [line, line.replace(/["'\\]/g, '')];
+					const set = readings.map(reading => GIT_SETTING.exec(reading)).find(Boolean);
+					if (set) faults.push(`${where}:${first + i}: ${line.trim().slice(0, 120)}: sets ${/GIT_\w*|XDG_CONFIG_HOME|HOME/.exec(set[0])[0]}, which changes what git reads or runs${beforeRead}`);
+				});
+			};
+			setsGit(j.body.join('\n'), file, j.first, true);
+			for (const [path, { text: script, type }] of followed.scripts) if (type === 'shell') setsGit(script, path, 1, false);
 			j.body.forEach((line, i) => {
-				if (!/^\s*#/.test(line) && GIT_FOLDER.test(line)) faults.push(`${file}:${j.first + i}: ${line.trim().slice(0, 120)}: names git's own folder, which says what HEAD^1: means${beforeRead}`);
+				if (!jobComments[i] && GIT_FOLDER.test(line)) faults.push(`${file}:${j.first + i}: ${line.trim().slice(0, 120)}: names git's own folder, which says what HEAD^1: means${beforeRead}`);
 			});
 		}
 		for (const [path, { text: script, type, zsh }] of scripts) {
@@ -2273,6 +2586,7 @@ test('a workflow whose shape the reader cannot follow is refused, naming the lin
 		['with: as a flow mapping', [...base, '        with: { node-version: 26 }'], 7, /a flow mapping .*; write it as a block, one `key: value` per line/],
 		['concurrency as a flow mapping', ['on: push', 'concurrency: { group: x }', ...base.slice(1)], 2, /a flow mapping .*; write it as a block/],
 		['a matrix item as a flow mapping', [...base.slice(0, 4), '    strategy:', '      matrix:', '        include:', '          - { os: macos-26 }', ...base.slice(4)], 8, /a list item written as a flow mapping \(- \{ … \}\), which this reader does not follow; write it as `- key: value`/],
+		['a run: block with an indentation indicator', [...base.slice(0, 5), '      - run: |2', '            true'], 6, /an indentation indicator \(\|2\)/],
 		['an if: carried onto a second line', [...base.slice(0, 4), "    if: github.ref == 'refs/heads/main' &&", '      github.actor == github.repository_owner', ...base.slice(4)], 6, /a value carried on from the line above; .*as a block: `key: >-`/],
 	];
 	for (const [what, lines, line, why] of shapes) {
@@ -2301,8 +2615,8 @@ test('a workflow whose shape the reader cannot follow is refused, naming the lin
 
 test('every way a script is run is followed (#1118)', () => {
 	const files = {
-		'app/extra.sh': 'true\n', 'app/extra.mjs': 'import "./more.mjs";\n', 'app/more.mjs': '', 'engine/scripts/x.ts': 'import { y } from "./y.ts";\n',
-		'engine/scripts/y.ts': '', 'app/run-me': '#!/bin/bash\n./extra.sh\n', 'app/sub/inner.sh': 'true\n', 'app/extra.py': '',
+		'app/extra.sh': '#!/bin/bash\ntrue\n', 'app/extra.mjs': 'import "./more.mjs";\n', 'app/more.mjs': '', 'engine/scripts/x.ts': 'import { y } from "./y.ts";\n',
+		'engine/scripts/y.ts': '', 'app/run-me': '#!/bin/bash\n./extra.sh\n', 'app/sub/inner.sh': '#!/bin/bash\ntrue\n', 'app/extra.py': '',
 	};
 	const found = code => {
 		const followed = follow([{ file: 'x', code, cwd: 'app', line: 1 }], path => files[path] ?? null);
@@ -2315,19 +2629,28 @@ test('every way a script is run is followed (#1118)', () => {
 		'. extra.sh', '. ./extra.sh', 'source extra.sh', 'exec ./extra.sh', 'exec bash extra.sh', 'env A=1 B=2 ./extra.sh',
 		'env -i bash extra.sh', '/usr/bin/env bash extra.sh', 'env -S "bash extra.sh"', 'nice ./extra.sh', 'nice -n 5 bash extra.sh', 'nohup ./extra.sh &',
 		'echo x | xargs bash extra.sh', 'xargs -n 1 ./extra.sh < list', 'xargs -I {} sh -c "./extra.sh {}"', 'command ./extra.sh', 'time ./extra.sh',
-		'timeout 10 ./extra.sh', 'sudo -u x ./extra.sh', 'X=./extra.sh; $X', 'X=extra.sh; bash "$X"', 'D=.; "${D}/extra.sh"',
+		'timeout 10 ./extra.sh', 'sudo -u x ./extra.sh', 'X=./extra.sh; "$X"', 'X=extra.sh; bash "$X"', 'D=.; "${D}/extra.sh"',
 		'if true; then ./extra.sh; fi', 'true && ./extra.sh || false', '(cd . && ./extra.sh)', 'x=$(./extra.sh)', 'x="$(echo "$(./extra.sh)")"',
-		'x=`./extra.sh`', "trap './extra.sh' EXIT", "trap -- './extra.sh' EXIT", 'cat <<EOF\n$(./extra.sh)\nEOF', './extra.sh 2>&1 | tee log', 'LC_ALL=C ./extra.sh',
+		"trap './extra.sh' EXIT", "trap -- './extra.sh' EXIT", 'cat <<EOF\n$(./extra.sh)\nEOF', './extra.sh 2>&1 | tee log', 'LC_ALL=C ./extra.sh',
 		'case $x in\n  a) ./extra.sh ;;\n  *) true ;;\nesac', 'f() { ./extra.sh; }', 'for f in a b; do ./extra.sh "$f"; done',
 		'while read -r x; do ./extra.sh; done < list', 'diff <(./extra.sh) x', '{ ./extra.sh; } >&2', 'ls \\\n  && ./extra.sh',
 	]) assert.deepEqual(found(code), ['app/extra.sh'], code);
 	assert.deepEqual(found('./sub/inner.sh'), ['app/sub/inner.sh']);
+	// `$'` and `$"` inside double quotes are two plain characters, so the script between is run (#1196's read): a reader
+	// that took `$'` for a quote there would take it all for one word.
+	assert.deepEqual(found('echo "$\'"; ./extra.sh; echo "\'"'), ['app/extra.sh']);
+	assert.deepEqual(found('echo "a$"; ./extra.sh; echo "b$"'), ['app/extra.sh']);
 	assert.deepEqual(found('time -p ./extra.sh'), ['app/extra.sh']);
+	// A name given once, plainly, at the top of the script, then read (#1186): after a compound command closed, in a
+	// function defined after it, with a comment that names it.
+	for (const code of ['if a; then b; fi\nX=./extra.sh\n"$X"', 'X=./extra.sh # X is the script\nf() { "$X"; }\nf', 'X=./extra.sh\n# X=./other.sh\n"${X}"']) {
+		assert.deepEqual(found(code), ['app/extra.sh'], code);
+	}
 	// A script's own folder, from `$0`: in zsh `${0:A:h}`, in any shell `$(dirname "$0")` and `${0%/*}`.
 	for (const [script, line, shebang] of [
 		['app/sub/zsh.sh', 'node "${0:A:h}/../extra.mjs"', '#!/bin/zsh'],
 		['app/sub/dir.sh', 'node "$(dirname "$0")/../extra.mjs"', '#!/bin/bash'],
-		['app/sub/cut.sh', 'D=${0%/*}; node "$D/../extra.mjs"', '#!/bin/sh'],
+		['app/sub/cut.sh', 'D=${0%/*}; node "$D/../extra.mjs"', '#!/bin/bash'],
 	]) {
 		files[script] = `${shebang}\n${line}\n`;
 		assert.deepEqual(found(`./sub/${script.split('/').pop()}`), ['app/extra.mjs', 'app/more.mjs', script].sort(), line);
@@ -2366,7 +2689,7 @@ test('every way a script is run is followed (#1118)', () => {
 		// The second read of #1136: a cd however the shell is given it, and a script read in, which can run one.
 		[['"cd" /tmp', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'], [["'cd' /tmp", 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'],
 		[['\\cd /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['command cd /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
-		[['GO=cd', '$GO /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['. ./lib.sh', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'],
+		[['GO=cd', '"$GO" /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['. ./lib.sh', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'],
 		[['source lib.sh', 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'], [['builtin . ./lib.sh', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
 		[["trap 'cd /tmp' DEBUG", 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['trap "c""d /tmp" DEBUG', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
 		[["trap -- '. ./lib.sh' DEBUG", 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'],
@@ -2411,13 +2734,22 @@ test('every way a script is run is followed (#1118)', () => {
 });
 
 test('a way of running a script this check cannot follow fails, naming the line (#1118)', () => {
-	const faults = code => follow([{ file: 'app/x.sh', code: `true\n${code}`, cwd: 'app', line: 1 }], path => (path === 'app/extra.sh' ? 'true' : null)).faults;
+	const faults = code => follow([{ file: 'app/x.sh', code: `true\n${code}`, cwd: 'app', line: 1 }], path => (path === 'app/extra.sh' ? '#!/bin/bash\ntrue' : null)).faults;
 	for (const [code, why] of [
 		['bash "$EXTRA"', /cannot resolve/], ['. "$HOME/x.sh"', /cannot resolve/], ['X=true; X=./extra.sh; $X', /cannot resolve/], ['X=false; X=true; "$X"x', /cannot resolve/],
 		// #1160, the second read: a name set by anything but a plain assignment has a value this check cannot resolve.
 		['X=./extra.sh; for X in a; do :; done; $X', /cannot resolve/], ['X=./extra.sh; read -r X <f; $X', /cannot resolve/],
 		['X=./extra.sh; : "${X:=y}"; $X', /cannot resolve/], ['X=./extra.sh; declare -n R=X; $X', /cannot resolve/],
 		['X=false; X=true; for X in a; do :; done; $X', /cannot resolve/], ['trap -- "$X" EXIT', /trap with code this check cannot resolve/],
+		// The security read of #1196: what bash and zsh read otherwise than this reader, refused.
+		['x=`./extra.sh`', /a backquote/], ['X=./extra.sh; $X', /outside double quotes/], ['X=./extra.sh; bash ${X}', /outside double quotes/], ["X=./extra.sh; typeset -m 'Y?=a'; \"$X\"", /cannot resolve/], ['X=./extra.sh; local -am Z; "$X"', /cannot resolve/], ['X=./extra.sh; integer "$1"=1; "$X"', /cannot resolve/], ["X=./extra.sh; nocorrect typeset -m 'Y?=a'; \"$X\"", /cannot resolve/],
+		[`X=./extra.sh; trap "typeset -m 'Y?=a'" DEBUG; "$X"`, /cannot resolve/], ['X=./extra.sh; f() { local "$@"; }; "$X"', /cannot resolve/], ['X=./extra.sh; alias l=local; "$X"', /cannot resolve/], ['echo "${x#\'}"', /a quote inside/], ['((./extra.sh); (true))', /not plain arithmetic/],
+		['x=$(( $(./extra.sh) ))', /not plain arithmetic/], ['x=$[ 1 ]', /\$\[/], ["sh -c '((./extra.sh))'", /in code sh runs/], ['dash -c "echo \\$\'a\'"', /in code sh runs/],
+		// #1186: a name given its value any way but once, plainly, at the top, before it is read; or named anywhere else.
+		['X=./extra.sh; time read -r X <f; $X', /cannot resolve/], ['X=./extra.sh; command -p printf -v X %s y; $X', /cannot resolve/],
+		['X=./extra.sh; read -raX <f; $X', /cannot resolve/], ['X=./extra.sh; time read -r ""X <f; $X', /cannot resolve/], ['X=./extra.sh; . ./extra.sh; $X', /cannot resolve/],
+		['true && X=./extra.sh; $X', /cannot resolve/], ['X=./extra.sh | true; $X', /cannot resolve/], ['$X; X=./extra.sh', /cannot resolve/],
+		['{ X=./extra.sh; }; $X', /cannot resolve/], ['X=./extra.sh; vared X; $X', /cannot resolve/], ['X=./extra.sh; sh -c "read X; \\$X"', /cannot resolve/],
 		// Given only true and false: a command named by a variable is refused whatever its values.
 		['dry=false; [ -z "$1" ] || dry=true; if $dry; then echo x; fi', /cannot resolve/],
 		// Set only by a for, with no plain assignment: one value, SET_ELSEWHERE, which `lookup` must not take for a name.
@@ -2456,6 +2788,30 @@ test('a way of running a script this check cannot follow fails, naming the line 
 	}
 });
 
+test('a command runs always only at the top of its script, after no condition and no compound command (#1186)', () => {
+	const always = (code, nothingBefore) => {
+		const tokens = readShell(code)[0].tokens;
+		return runsAlways(tokens, code.lastIndexOf('x'), nothingBefore);
+	};
+	const after = ['if a; then b; fi\nx', 'while a; do b; done\nx', 'case a in (b) c ;; d) e ;; esac\nx', 'f() { a; }\nx', 'function f { a; }\nx', '(a)\nx', '{ a; } || b\nx'];
+	for (const code of ['x', 'a\nx', 'a; x', 'a || b\nx', 'a 2>/dev/null || true\n\nx', '# c\nx', 'a=1 b\nx']) {
+		assert.equal(always(code, false), true, code);
+		assert.equal(always(code, true), true, code);
+	}
+	// After a compound command closed: at the top still, but not where nothing may come before.
+	for (const code of after) {
+		assert.equal(always(code, false), true, code);
+		assert.equal(always(code, true), false, code);
+	}
+	for (const code of [
+		'a || x', 'a && x', 'a ||\nx', 'a | x', 'a & x', '! x', 'if a; then x; fi', 'if x; then a; fi', 'while a; do x; done', '{ x; }', '(x)', 'f() { x; }',
+		'function f {\n  x\n}', 'case a in b) x ;; esac', 'for a in b; do x; done', 'if a; then\n  b\nelse\n  x\nfi', 'echo x', 'cat <<E\nx\nE',
+	]) {
+		assert.equal(always(code, false), false, code);
+		assert.equal(always(code, true), false, code);
+	}
+});
+
 test('a module\'s imports are followed, and one whose path cannot be read fails', () => {
 	const files = {
 		'app/a.mjs': 'import { b } from "./b.mjs";\nexport * from \'./c.mjs\';\nconst d = await import("./d.mjs");\nconst e = require(`./e.cjs`);\nimport "node:fs";\nimport "./missing.mjs";',
@@ -2466,8 +2822,9 @@ test('a module\'s imports are followed, and one whose path cannot be read fails'
 	assert.deepEqual(followed.faults, []);
 	assert.deepEqual([...followed.scripts.keys()].sort(), ['app/a.mjs', 'app/b.mjs', 'app/c.mjs', 'app/d.mjs', 'app/e.cjs', 'engine/f.ts']);
 	assert.deepEqual([...closure('app/a.mjs', followed.imports)].sort(), ['app/a.mjs', 'app/b.mjs', 'app/c.mjs', 'app/d.mjs', 'app/e.cjs', 'engine/f.ts']);
+	// A comment's line too, since one may be code that only looks like a comment (#1186).
 	const dynamic = follow([{ file: 'x', code: 'node dynamic.mjs', cwd: 'app', line: 1 }], path => files[path] ?? null).faults;
-	assert.deepEqual(dynamic.map(f => /^[^:]+:\d+/.exec(f)[0]), ['app/dynamic.mjs:1', 'app/dynamic.mjs:3']);
+	assert.deepEqual(dynamic.map(f => /^[^:]+:\d+/.exec(f)[0]), ['app/dynamic.mjs:1', 'app/dynamic.mjs:2', 'app/dynamic.mjs:3']);
 });
 
 test('a secret is seen in every form a workflow can name it', () => {
@@ -2507,6 +2864,13 @@ test('a comment is a comment by the file\'s kind: # in shell, // and /* */ in Ja
 	const kept = (text, slashes) => codeOf(text, slashes).split('\n').filter(Boolean);
 	assert.deepEqual(kept('# a\n  # b\n//usr/bin/env npm install\n/* x */\n * y\nrun', false), ['//usr/bin/env npm install', '/* x */', ' * y', 'run']);
 	assert.deepEqual(kept('#!/usr/bin/env node\n// a\n/**\n * b\n npm\n */\n/* c */\n/* d */ e()\nx = 1\n\t* f()\n#g', true), [' npm', '/* d */ e()', 'x = 1', '\t* f()', '#g']);
+	// #1186: in shell, a line starting # inside a quoted string or a here-document's text is none; nor is any line of text
+	// the shell reader cannot read to its end.
+	assert.deepEqual(kept('# a\necho "b\n#"; npm i; echo "\n"\n  # c\ncat <<EOF\n# d $(npm i)\nEOF\nx=$(\n# e\ntrue)', false), ['echo "b', '#"; npm i; echo "', '"', 'cat <<EOF', '# d $(npm i)', 'EOF', 'x=$(', 'true)']);
+	assert.deepEqual(kept("# a\necho 'b\n# c", false), ['# a', "echo 'b", '# c']);
+	// A workflow's: its structure's comments, and its run: scripts' as the shell reads them; never another block's text.
+	const workflow = ['# a', '    steps:', '      # b', '      - run: |', '          # c', '          echo "d', '          # e"', '        with:', '          path: |', '            # f'].join('\n');
+	assert.deepEqual(yamlComments(workflow), [true, false, true, false, true, false, false, false, false, false]);
 	// Never more lines than the rule before #1136 took for comments: a reading that used it is never weakened. Every text
 	// of up to four lines made of these, each kind, so that the test shows it rather than three cases (#1160).
 	const before = line => !/^\s*(#|\/\/|\/?\*)/.test(line);
@@ -2634,6 +2998,16 @@ const drafting = release => [...release].filter(([, j]) => /gh release create/.t
 /** The commands the step that removes the keys may run, by their names as written there (#1160). */
 const REMOVAL_COMMANDS = ['security', 'rm', '[', 'echo', 'exit', 'true'];
 
+/** The removal's check that the keys are gone, each line as written, without its indentation: held whole, so that
+ * nothing can put it behind a condition that is never met (`if [ 1 = 2 ] && …`) or its `exit 1` behind one (#1186). A
+ * change to it fails until it is changed here too, where a reviewer reads it. */
+const REMOVAL_CHECK = [
+	'if [ -e "$RUNNER_TEMP/signing.keychain-db" ] || [ -e "$RUNNER_TEMP/notary.p8" ] || [ -e "$RUNNER_TEMP/developer-id.p12" ]; then',
+	'echo "::error::The signing keychain, the notary key or the certificate is still in RUNNER_TEMP: stopping before the packaged app starts."',
+	'exit 1',
+	'fi',
+];
+
 const RELEASE_CHECKS = {
 	'the reader of the jobs finds them': ({ release, holdsKeys }) => {
 		assert.deepEqual(holdsKeys.map(name => release.get(name).environment), holdsKeys.map(() => 'release'));
@@ -2740,6 +3114,8 @@ const RELEASE_CHECKS = {
 			}
 			assert.ok(commands.some(words => words.join(' ') === 'exit 1'), 'the removal has no command exit 1');
 			assert.doesNotMatch(found[removal], /^\s+continue-on-error:/m);
+			// Nor an env: of its own, which could name another RUNNER_TEMP than the one the keys are in (#1196's read).
+			assert.doesNotMatch(found[removal], /^(?: {6}- | {8})env:/m, 'the removal step has an env: of its own, which could point it at another folder than the keys are in: give it none');
 			for (const needs of [/\.\/build\.sh release/, /\.\/release\.sh/, /spctl --assess/, /stapler validate/]) {
 				const step = at(needs);
 				assert.ok(step >= 0 && step < removal, `${needs} runs after the keys are gone`);
@@ -2763,6 +3139,22 @@ const RELEASE_CHECKS = {
 			// Nor does it end before it removes anything, successfully: its one way out is `exit 1`, the failure (#1160).
 			const exits = removalCommands.filter(words => words[0] === 'exit' && words.join(' ') !== 'exit 1').map(words => words.join(' '));
 			assert.deepEqual(exits, [], `the removal runs ${exits.join(', ')}, which would end the step before it removes anything, and pass: its only exit is exit 1, once a key is found still there`);
+			// Each runs whenever the step does, by its own commands too: its security and its rm -f with no condition before
+			// them (`true || rm -f …`), and its check as written, which nothing can put behind `if [ 1 = 2 ] && …` (#1186).
+			const script = read[removal].code;
+			const top = readShell(script)[0].tokens;
+			const own = commandsOf(top);
+			const always = (what, test) => assert.ok(own.some(c => test(c.words.map(w => w.text)) && runsAlways(top, c.at, true)), `the removal's ${what} does not always run: put it at the top of the step's script, with no &&, || or | before it and in no if, while, case or { … }`);
+			always('security delete-keychain "$RUNNER_TEMP/signing.keychain-db"', words => words.join(' ') === 'security delete-keychain "$RUNNER_TEMP/signing.keychain-db"');
+			always('rm -f of the notary key, the profile and the certificate', words => words[0] === 'rm' && words[1] === '-f' && ['notary.p8', 'pi2-remote.provisionprofile', 'developer-id.p12'].every(file => words.includes(`"$RUNNER_TEMP/${file}"`)));
+			const lines = script.split('\n');
+			const starts = lines.map((_, i) => lines.slice(0, i).join('\n').length + (i > 0 ? 1 : 0));
+			const held = lines.flatMap((line, i) => {
+				const rest = lines.slice(i).filter(other => other.trim() !== '').slice(0, REMOVAL_CHECK.length).map(other => other.trim());
+				if (rest.join('\n') !== REMOVAL_CHECK.join('\n') || line.trim() !== REMOVAL_CHECK[0]) return [];
+				return [starts[i] + line.length - line.trimStart().length];
+			});
+			assert.ok(held.some(at => runsAlways(top, at, true)), `the removal's check that the keys are gone is not as REMOVAL_CHECK holds it, at the top of the step's script: ${REMOVAL_CHECK.join(' / ')}`);
 		}
 	},
 
@@ -2797,6 +3189,10 @@ const RELEASE_CHECKS = {
 	'every script a job that holds the keys runs is followed, whichever way it is run': context => {
 		const followed = followKeyHolders(context);
 		assert.deepEqual(followed.faults, [], `a script is run in a way this check cannot follow:\n${followed.faults.join('\n')}`);
+		// Every variable NAMED_BY_VARIABLES holds still names what runs, so that the list stays what the scripts use.
+		for (const [file, names] of Object.entries(NAMED_BY_VARIABLES)) {
+			for (const name of names) assert.ok(followed.named.some(n => n.file === file && n.name === name), `${file}: ${name} is on NAMED_BY_VARIABLES, but no longer names what runs: take it off`);
+		}
 		for (const script of [
 			'app/build.sh', 'app/release.sh', 'app/remote-helper.sh', 'app/check-release-build.mts', 'app/release-notes.mjs', 'app/make-icon.swift',
 			'engine/scripts/patch-dependencies.ts',
@@ -2809,17 +3205,19 @@ const RELEASE_CHECKS = {
 		const check = (code, where) => withScripts(code).forEach(tool => found.push(`${where}: ${tool.trim()}`));
 		for (const name of holdsKeys) check(release.get(name).code, `the job ${name}`);
 		// And in every script that job runs, and every one those run, found by following them: a shell or Swift script's
-		// text, and a module's where it, or any module run with it, can start a program.
+		// text, and a module's where it, or any module run with it, can start a program. A module's or a Swift file's every
+		// line, comments too: a `/*` inside a string or a template literal would make a line of code starting `*` look like
+		// one (#1186), and no comment of a real one names a package tool but as `npm ci --ignore-scripts`.
 		const followed = followKeyHolders(context);
 		for (const [path, { type, text }] of followed.scripts) {
-			if (type !== 'module') check(codeOf(text, type === 'swift'), path);
+			if (type !== 'module') check(type === 'swift' ? text : codeOf(text, false), path);
 		}
 		const modules = new Set();
 		for (const entry of followed.entries) {
 			const run = closure(entry, followed.imports);
 			if ([...run].some(path => STARTS_PROGRAMS.test(followed.scripts.get(path).text))) run.forEach(path => modules.add(path));
 		}
-		for (const path of modules) check(codeOf(followed.scripts.get(path).text, true), `${path} (run with a module that can start programs)`);
+		for (const path of modules) check(followed.scripts.get(path).text, `${path} (run with a module that can start programs)`);
 		assert.deepEqual(found, [], `a package tool where the keys are:\n${found.join('\n')}`);
 	},
 
@@ -2937,6 +3335,51 @@ const OTHER_PLANTS = [
 	{ what: "issue-labels.yml's permissions: left bare, and a step that writes GITHUB_ENV", workflow: 'issue-labels.yml', change: text => text.replace(/^permissions:\n {2}issues: write\n/m, () => 'permissions:\n').replace(/^( {10})set -euo pipefail$/m, (line, indent) => `${line}\n${indent}echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"`), expect: /issue-labels\.yml:\d+: .*sets or writes GITHUB_ENV/ },
 	// 17: a line of the held step's script that starts with # is held too.
 	{ what: 'a line starting # added to the held step\'s script', workflow: 'ci.yml', change: text => text.replace(/^( +)(rm -f "\$answer" "\$RUNNER_TEMP\/ci-runner-free")$/m, (line, indent) => `${line}\n${indent}# x`), expect: /the step excepted for .* is there 0 times/ },
+	// #1186, 4: git reached through another program, before the held step reads HEAD^1: only the programs the job runs
+	// today may run there, and no GIT_ name is set.
+	...[
+		['python3 -c', `python3 -c 'import subprocess; subprocess.run(["git", "replace", "a", "b"])'`, /runs python3, which is not among the programs/],
+		['node -e', `node -e 'require("node:child_process").execSync("git replace a b")'`, /runs node, which is not among the programs/],
+		['find -exec', "find . -maxdepth 0 -exec git replace a b ';'", /runs find, which is not among the programs/],
+		["awk's system()", `awk 'BEGIN { system("git replace a b") }'`, /runs awk, which is not among the programs/],
+		['GIT_EXTERNAL_DIFF before an allowed git diff', "GIT_EXTERNAL_DIFF=scripts/x5.sh git diff 'HEAD^1' HEAD", /sets GIT_EXTERNAL_DIFF/],
+		['an exported GIT_EXTERNAL_DIFF', 'export GIT_EXTERNAL_DIFF=scripts/x5.sh', /sets GIT_EXTERNAL_DIFF/],
+		["sed's e flag", "sed -e 's/^/git replace a b/e' app/VERSION", /runs sed with words KEY_HOLDER_COPIES does not hold for it/],
+		['/usr/bin/python3 by its path', `/usr/bin/python3 -c 'import os; os.system("git replace a b")'`, /runs python3, which is not among the programs/],
+	].map(([how, line, why]) => ({
+		what: `scripts/ci-changes runs git through ${how}, before the held step reads HEAD^1`,
+		workflow: 'ci.yml',
+		scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, set => `${set}\n${line}`), 'scripts/x5.sh': () => 'git replace a b\n' },
+		expect: new RegExp(`^scripts/ci-changes:\\d+: .*${why.source}.*the step excepted for`),
+	})),
+	{ what: "a step of the changes job runs git through python3", workflow: 'ci.yml', change: text => text.replace(/^( {8})run: scripts\/ci-changes "\$EVENT" "\$BEFORE"$/m, (line, indent) => `${indent}run: python3 -c 'import os; os.system("git replace a b")'\n      - run: scripts/ci-changes "$EVENT" "$BEFORE"`), expect: /^\.github\/workflows\/ci\.yml:\d+: .*runs python3, which is not among the programs/ },
+	// The security read of #1196: python3 hidden from the list by `$'` inside double quotes (1), by a function of the
+	// same name defined after it (2), or behind a #! line (5); a function called before it is defined; REPLY; IFS; HOME,
+	// XDG_CONFIG_HOME and bash -l.
+	...[
+		["python3 between two \"$'\"", `echo "$'" ; python3 -c "import os; os.system('git replace a b')" ; echo "'"`, /runs python3, which is not among the programs/],
+		['python3, then a function of that name', `python3 -c 'import os; os.system("git replace a b")'\nfunction python3 { :; }`, /runs python3, which is not among the programs/],
+		['need before its function is defined', 'need engine', /runs need, which is not among the programs/],
+		['a function named git', 'git() { :; }', /defines a function git, which is not among the job changes's own/],
+		['scripts/x6.sh, whose #! names python3', 'scripts/x6.sh', /runs scripts\/x6\.sh, whose first line #!\/usr\/bin\/python3 is not among/],
+		['"$REPLY", given scripts/ok6.sh, after a read that sets it', 'REPLY=scripts/ok6.sh\nread -r <<<scripts/x6.sh\n"$REPLY"', /runs what the variable REPLY names, which is not on NAMED_BY_VARIABLES/],
+		['$X split by IFS', 'IFS=k\nX=scripts/ok6.sh\n$X', /a command or script named by a variable outside double quotes/],
+		['bash -l, which reads ~/.bash_profile', 'bash -l -c true', /runs bash -l, which reads the start-up files/],
+		['HOME set, where git reads its configuration', 'export HOME=/tmp/h', /sets HOME/],
+	].map(([how, line, why]) => ({
+		what: `scripts/ci-changes runs ${how}, before the held step reads HEAD^1`,
+		workflow: 'ci.yml',
+		scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, set => `${set}\n${line}`), 'scripts/x6.sh': () => "#!/usr/bin/python3\ntrue = 0\ntrue and true <<'true'\n__import__('os').system('git replace a b')\ntrue\n", 'scripts/ok6.sh': () => '#!/bin/bash\ntrue\n' },
+		expect: new RegExp(`^scripts/ci-changes:\\d+: .*${why.source}`),
+	})),
+	{ what: 'a step of the changes job runs python3, then defines a function of that name', workflow: 'ci.yml', change: text => text.replace(/^( {8})run: scripts\/ci-changes "\$EVENT" "\$BEFORE"$/m, (line, indent) => `${indent}run: |\n${indent}  python3 -c 'import os; os.system("git replace a b")'\n${indent}  function python3 { :; }\n${indent}  scripts/ci-changes "$EVENT" "$BEFORE"`), expect: /^\.github\/workflows\/ci\.yml:\d+: .*runs python3, which is not among the programs/ },
+	{ what: 'XDG_CONFIG_HOME in the env: of the step that runs ci-changes', workflow: 'ci.yml', change: text => text.replace(/^( {10})BEFORE: \$\{\{ github\.event\.before \}\}$/m, (line, indent) => `${line}\n${indent}XDG_CONFIG_HOME: /tmp/c`), expect: /^\.github\/workflows\/ci\.yml:\d+: XDG_CONFIG_HOME: \/tmp\/c: sets XDG_CONFIG_HOME/ },
+	{ what: 'scripts/ci-changes no longer runs sed', workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace(/^\t+trimmed=\$\(sed .*\n\t+\[\[ \$trimmed == .*\n/m, () => '') }, expect: /^\.github\/workflows\/ci\.yml: sed -e .* is on KEY_HOLDER_COPIES's programs for the job changes, which no longer runs it so/ },
+	{ what: "GIT_EXTERNAL_DIFF in the env: of the step that runs ci-changes", workflow: 'ci.yml', change: text => text.replace(/^( {10})BEFORE: \$\{\{ github\.event\.before \}\}$/m, (line, indent) => `${line}\n${indent}GIT_EXTERNAL_DIFF: scripts/x5.sh`), expect: /^\.github\/workflows\/ci\.yml:\d+: GIT_EXTERNAL_DIFF: scripts\/x5\.sh: sets GIT_EXTERNAL_DIFF/ },
+
+	// #1186, 1: a line starting # inside a quoted string is no comment to the shell, in a script the job runs or in a step.
+	{ what: "scripts/ci-changes writes into git's folder on a line starting # inside a quoted string", workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, set => `${set}\necho "a\n#"; printf x >.git/HEAD; echo "\n"`) }, expect: /^scripts\/ci-changes:\d+: #"; printf x >\.git\/HEAD.*names git's own folder/ },
+	{ what: "a step of the changes job writes into git's folder on a line starting # inside a quoted string", workflow: 'ci.yml', change: text => text.replace(/^( {8})run: scripts\/ci-changes "\$EVENT" "\$BEFORE"$/m, (_, indent) => `${indent}run: |\n${indent}  echo "a\n${indent}  #"; printf x >.git/HEAD; echo "\n${indent}  "\n${indent}  scripts/ci-changes "$EVENT" "$BEFORE"`), expect: /^\.github\/workflows\/ci\.yml:\d+: #"; printf x >\.git\/HEAD.*names git's own folder/ },
 ];
 
 // One test each (#1160), so that a run names every plant that is not caught, not only the first.
@@ -3200,11 +3643,13 @@ const PLANTS = [
 	{ what: 'release-notes.mjs sets NODE_OPTIONS after a /* comment */ on the same line', scripts: { 'app/release-notes.mjs': text => `/* why */ process.env.NODE_OPTIONS = "--require ./x.cjs";\n${text}` }, expect: /^a job that holds the keys uses only.*app\/release-notes\.mjs:1: .*sets or writes NODE_OPTIONS/s },
 	// 5: a cd the reader did not count, and $0 forms inside single quotes, which the shell keeps as typed.
 	...[
-		['a quoted "cd"', '"cd" "$WORK"'], ['\\cd', '\\cd "$WORK"'], ['builtin cd', 'builtin cd "$WORK"'], ['a cd named by a variable', 'GO=cd\n    "$GO" "$WORK"'],
+		['a quoted "cd"', '"cd" "$WORK"'], ['\\cd', '\\cd "$WORK"'], ['builtin cd', 'builtin cd "$WORK"'],
+		// Given its name at the top of the script, where a name resolves (#1186).
+		['a cd named by a variable', '"$GO" "$WORK"', 'GO=cd'],
 		['a sourced script that runs cd', 'source "${0:A:h}/moves.sh"'],
-	].map(([how, line]) => ({
+	].map(([how, line, top]) => ({
 		what: `remote-helper.sh runs ${how}, then a module from \${0:A:h}`,
-		scripts: { 'app/remote-helper.sh': replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, work => `${work}\n    ${line}\n    node "\${0:A:h}/f2.mjs"`), 'app/moves.sh': () => 'cd "$WORK"\n', 'app/f2.mjs': () => '' },
+		scripts: { 'app/remote-helper.sh': text => replace(/^ {4}WORK="\$\(mktemp -d\)"$/m, work => `${work}\n    ${line}\n    node "\${0:A:h}/f2.mjs"`)(top ? text.replace(/^set -euo pipefail$/m, set => `${set}\n${top}`) : text), 'app/moves.sh': () => 'cd "$WORK"\n', 'app/f2.mjs': () => '' },
 		expect: /^every script.*app\/remote-helper\.sh:\d+: node "\$\{0:A:h\}\/f2\.mjs": the script's own folder from \$0 after a cd/s,
 	})),
 	...[
@@ -3302,6 +3747,97 @@ const PLANTS = [
 	{ what: "release.sh sets trap -- './fetch-tools.sh' EXIT", scripts: { 'app/release.sh': afterNotes("trap -- './fetch-tools.sh' EXIT"), 'app/fetch-tools.sh': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\n' }, expect: /^a job that holds the keys uses only.*app\/fetch-tools\.sh:1: .*sets or writes GITHUB_ENV/s },
 	{ what: 'release.sh sets trap -- "$EXTRA_CODE" EXIT', scripts: { 'app/release.sh': afterNotes('trap -- "$EXTRA_CODE" EXIT') }, expect: /^every script.*app\/release\.sh:\d+: .*trap with code this check cannot resolve/s },
 	{ what: 'release.sh runs a script from a case after then inside $( … )', scripts: { 'app/release.sh': afterNotes('x=$(if true; then case "$VERSION" in *) ./fetch-tools.sh ;; esac; fi)'), 'app/fetch-tools.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: this check cannot read the shell code here: a case inside/s },
+
+	// #1186, 2: the removal ending with nothing removed, by its own commands: its security and rm -f each run whatever
+	// came before, and its check that the keys are gone is held as written.
+	...[
+		['true || before its security', /^( {10})(security delete-keychain )/m, (_, indent, rest) => `${indent}true || ${rest}`, /the removal's security delete-keychain .* does not always run/],
+		['true || before its rm -f', /^( {10})(rm -f "\$RUNNER_TEMP\/notary\.p8")/m, (_, indent, rest) => `${indent}true || ${rest}`, /the removal's rm -f .* does not always run/],
+		['true || on the line before its rm -f', /^( {10})(rm -f "\$RUNNER_TEMP\/notary\.p8")/m, (_, indent, rest) => `${indent}true ||\n${indent}${rest}`, /the removal's rm -f .* does not always run/],
+		['[ 1 = 2 ] && before its security', /^( {10})(security delete-keychain )/m, (_, indent, rest) => `${indent}[ 1 = 2 ] && ${rest}`, /the removal's security delete-keychain .* does not always run/],
+		['its security and rm -f inside if [ 1 = 2 ]', /^( {10})(security delete-keychain .*\n {10}rm -f .*)$/m, (_, indent, rest) => `${indent}if [ 1 = 2 ]; then\n${indent}${rest}\n${indent}fi`, /the removal's security delete-keychain .* does not always run/],
+		['its security after a while that never ends', /^( {10})(security delete-keychain )/m, (_, indent, rest) => `${indent}while true; do true; done\n${indent}${rest}`, /the removal's security delete-keychain .* does not always run/],
+		['its check behind if [ 1 = 2 ] &&', /^( {10})if \[ -e /m, (_, indent) => `${indent}if [ 1 = 2 ] && [ -e `, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
+		['its exit 1 behind true ||', /^( {12})exit 1(?=\n {10}fi\n\n {6}- name: Start the packaged app)/m, (_, indent) => `${indent}true || exit 1`, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
+		['its check inside an if that never runs', /^( {10})(if \[ -e [\s\S]*?\n {10}fi)$/m, (_, indent, rest) => `${indent}if [ 1 = 2 ]; then\n${indent}${rest}\n${indent}fi`, /the removal's check that the keys are gone is not as REMOVAL_CHECK holds it/],
+	].map(([how, at, by, expect]) => ({ what: `the removal step with ${how}`, workflow: replace(at, by), expect: new RegExp(`^the keys are gone.*${expect.source}`, 's') })),
+
+	// #1186, 3: a command named by a variable a plain assignment gives one value, and that something else sets: refused,
+	// since the name is set some other way than by that one assignment, alone, before anything reads it.
+	...[
+		'time read -r RUN3 <<<./fetch-tools.sh', 'time printf -v RUN3 %s ./fetch-tools.sh', 'command -p read -r RUN3 <<<./fetch-tools.sh',
+		'command -- read -r RUN3 <<<./fetch-tools.sh', 'read -raRUN3 <<<./fetch-tools.sh', 'time read -r "RU"N3 <<<./fetch-tools.sh',
+		'time read -r RU\\N3 <<<./fetch-tools.sh', "time read -r $'RUN3' <<<./fetch-tools.sh", '. ./set3.sh', 'vared -c RUN3', 'zparseopts -A RUN3', 'wait -p RUN3',
+		'unset RUN3',
+	].map(line => ({
+		what: `release.sh runs $RUN3, given ./ok3.sh by a plain assignment, after ${line}`,
+		scripts: { 'app/release.sh': afterNotes(`RUN3=./ok3.sh\n${line}\n$RUN3`), 'app/ok3.sh': () => 'true\n', 'app/set3.sh': () => 'RUN3=./fetch-tools.sh\n', 'app/fetch-tools.sh': () => 'npm install\n' },
+		expect: /^every script.*app\/release\.sh:\d+: \$RUN3: a command whose name this check cannot resolve/s,
+	})),
+	...[
+		['given its value on one branch only', 'if [ -n "$CI" ]; then\n  RUN3=./ok3.sh\nfi'], ['given it behind &&', '[ -n "$CI" ] && RUN3=./ok3.sh'],
+		['given it in a function', 'set3() { RUN3=./ok3.sh; }\nset3'], ['given it after a read of it', 'echo "$RUN3"\nRUN3=./ok3.sh'],
+	].map(([how, lines]) => ({
+		what: `release.sh runs $RUN3, ${how}`,
+		scripts: { 'app/release.sh': afterNotes(`${lines}\n$RUN3`), 'app/ok3.sh': () => 'true\n' },
+		expect: /^every script.*app\/release\.sh:\d+: \$RUN3: a command whose name this check cannot resolve/s,
+	})),
+
+	// The security read of #1196, 1: `$'` and `$"` inside double quotes are two plain characters, and the reader is held
+	// to what bash and zsh agree on, refusing the rest.
+	{ what: "the removal step wrapped in echo \"$'\"'\" … #'", workflow: text => text.replace(/^( {10})(security delete-keychain .*)$/m, (_, indent, line) => `${indent}echo "$'"'"\n${indent}${line}`).replace(/^( {10}fi)(\n\n {6}- name: Start the packaged app)/m, (_, fi, next) => `${fi}\n          #'${next}`), expect: /^the keys are gone.*never removes the signing keychain/s },
+	{ what: "release.sh runs npm install after echo \"$'\"'\", on a line starting #'", scripts: { 'app/release.sh': afterNotes(`echo "$'"'"\n#'; npm install`) }, expect: /^no install script runs in a job that holds the keys: .*app\/release\.sh: npm install/s },
+	{ what: 'release.sh runs npm install between two "…$"', scripts: { 'app/release.sh': afterNotes('echo "a$"; ./fetch-tools; echo "b$"'), 'app/fetch-tools': () => 'npm install\n' }, expect: /^no install script runs in a job that holds the keys: .*app\/fetch-tools: npm install/s },
+	...[
+		["a quote inside ${ … } inside double quotes", `echo "\${VERSION#'}"; ./fetch-tools; echo '"'`, /a quote inside \$\{ … \}/],
+		['a (( … )) that is two subshells', '((./fetch-tools); (true))', /\(\( … \)\) or \$\(\( … \)\) that is not plain arithmetic/],
+		['a $(( … )) that is two subshells', 'x=$((./fetch-tools); (true))', /\(\( … \)\) or \$\(\( … \)\) that is not plain arithmetic/],
+		['$[ … ]', 'x=$[ $(./fetch-tools) ]', /\$\[ … \]/],
+		['a backquote inside a backquote', 'x=`echo \\`./fetch-tools\\``', /a backquote/],
+		["sh -c '(( … ))', which dash runs as subshells", "sh -c '((./fetch-tools))'", /\(\( … \)\) in code sh runs/],
+	].map(([how, line, why]) => ({
+		what: `release.sh runs a script hidden by ${how}`,
+		scripts: { 'app/release.sh': afterNotes(line), 'app/fetch-tools': () => 'npm install\n' },
+		expect: new RegExp(`^every script.*app/release\\.sh:\\d+: this check cannot read the shell code here: .*${why.source}`, 's'),
+	})),
+	// 4: a run: block with an indentation indicator, from which YAML takes another indentation than the reader.
+	{ what: 'a step of the signing job under run: |2, its here-document ending elsewhere', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |2\n            cat <<EOF\n            EOF\n            #$(npm install)\n\n${line}`), expect: /^the reader: .*an indentation indicator/s },
+	// 3: a name the shell sets by itself, and a command named by a variable outside double quotes.
+	{ what: 'release.sh runs "$REPLY", given ./ok3.sh, after a read that sets it', scripts: { 'app/release.sh': afterNotes('REPLY=./ok3.sh\nread -r <<<./fetch-tools.sh\n"$REPLY"'), 'app/ok3.sh': () => 'true\n', 'app/fetch-tools.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: "\$REPLY": runs what the variable REPLY names, which is not on NAMED_BY_VARIABLES/s },
+	// The delta read of #1196: a declarer that sets names by a pattern (zsh's typeset -m), or by a name it puts together,
+	// can set any name the script never spells.
+	// And the third read: after a precommand modifier zsh has, and in a trap's code.
+	...[
+		"typeset -m 'NOD?=./fetch-tools'", "typeset -gm 'N*E=./fetch-tools'", 'read -r P <<<NO\ntypeset "${P}DE=./fetch-tools"',
+		'noglob typeset -m NOD?=./fetch-tools', "nocorrect typeset -m 'NOD?=./fetch-tools'", `trap "typeset -m 'NOD?=./fetch-tools'" DEBUG`,
+		// And two more of the same setter: an alias zsh expands in a script, and a function that hands its words on.
+		"alias ts=typeset\nts -m 'NOD?=./fetch-tools'", "set3() { typeset \"$@\"; }\nset3 -m 'NOD?=./fetch-tools'",
+		// The fourth read: zsh's -T ties a name it puts together to an array, set on the next line.
+		'read -r x <<<DE\ntypeset -T NO"$x" nd\nnd=(./fetch-tools)',
+	].map(line => ({
+		what: `build.sh runs "$NODE" after ${line}`,
+		scripts: { 'app/build.sh': replace(/^NODE="\$\(command -v node\)"$/m, node => `${node}\n${line}`), 'app/fetch-tools': () => '#!/bin/zsh\nnpm install\n' },
+		expect: /^every script.*app\/build\.sh:\d+: "\$NODE" \.\.\/engine.*: a command whose name this check cannot resolve/s,
+	})),
+	{ what: 'build.sh runs node by its name, where NAMED_BY_VARIABLES holds NODE', scripts: { 'app/build.sh': replace(/^ {2}"\$NODE" \.\.\/engine/m, () => '  node ../engine') }, expect: /^every script.*app\/build\.sh: NODE is on NAMED_BY_VARIABLES, but no longer names what runs/s },
+	{ what: 'build.sh runs $NODE outside double quotes', scripts: { 'app/build.sh': replace(/^ {2}"\$NODE" \.\.\/engine/m, () => '  $NODE ../engine') }, expect: /^every script.*app\/build\.sh:\d+: \$NODE .*: a command or script named by a variable outside double quotes/s },
+	// 5: a script run by its path is read as its #! line says, and that line is one of those used today.
+	{ what: 'release.sh runs ./x6.sh, whose #! names python3', scripts: { 'app/release.sh': afterNotes('./x6.sh'), 'app/x6.sh': () => "#!/usr/bin/python3\ntrue = 0\ntrue and true <<'true'\n__import__('os').system('npm install')\ntrue\n" }, expect: /^every script.*app\/release\.sh:\d+: \.\/x6\.sh: runs \.\/x6\.sh, whose first line #!\/usr\/bin\/python3 is not among/s },
+	// And: the removal step has no env: of its own.
+	{ what: 'the removal step given RUNNER_TEMP in an env: of its own', workflow: replace(/^( {8}if: always\(\)\n)( {8}run: \|\n {10}security delete-keychain)/m, (_, cond, run) => `${cond}        env:\n          RUNNER_TEMP: /tmp/elsewhere\n${run}`), expect: /^the keys are gone.*the removal step has an env: of its own/s },
+
+	// #1186, 5 (13 of #1160, the rest of it): a /* inside a template literal, then a line of code starting *, which the
+	// readings of a module took for a comment.
+	{ what: 'release-notes.mjs runs npm install on a line starting *, after a /* inside a template literal', scripts: { 'app/release-notes.mjs': text => `import { execSync } from "node:child_process";\nconst pad = \`\n/* x\n\`\n* 0; execSync("npm install");\n${text}` }, expect: /^no install script runs in a job that holds the keys: .*app\/release-notes\.mjs .*: npm install/s },
+	{ what: 'release-notes.mjs loads a module by a name it works out, on a line starting *, after a /* inside a template literal', scripts: { 'app/release-notes.mjs': text => `const pad = \`\n/* x\n\`\n* 0, await import(process.env.X);\n${text}` }, expect: /^every script.*app\/release-notes\.mjs:4: .*an import or require whose path this check cannot read/s },
+	{ what: 'release-notes.mjs reaches child_process by createRequire, on a line starting *, after a /* inside a template literal', scripts: { 'app/release-notes.mjs': text => `import { createRequire } from "node:module";\nconst pad = \`\n/* x\n\`\n* createRequire(import.meta.url)("child_" + "process").execSync("npm i");\n${text}` }, expect: /^every script.*app\/release-notes\.mjs:5: .*by a name this check cannot read/s },
+
+	// #1186, 1: a line starting # inside a quoted string, or in a here-document's text, is no comment to the shell.
+	{ what: 'a step of the signing job runs npm install on a line starting # inside a quoted string', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |\n          echo "a\n          #"; npm install; echo "\n          "\n\n${line}`), expect: /^no install script runs in a job that holds the keys: .*the job release: npm install/s },
+	{ what: 'release.sh runs npm install on a line starting # inside a quoted string', scripts: { 'app/release.sh': afterNotes('echo "a\n#"; npm install; echo "\n"') }, expect: /^no install script runs in a job that holds the keys: .*app\/release\.sh: npm install/s },
+	{ what: 'release.sh runs npm install from a here-document\'s line starting #', scripts: { 'app/release.sh': afterNotes('cat <<EOF\n#$(npm install)\nEOF') }, expect: /^no install script runs in a job that holds the keys: .*app\/release\.sh: npm install/s },
+	{ what: 'release.sh writes GITHUB_ENV on a line starting # inside a quoted string', scripts: { 'app/release.sh': afterNotes('echo "a\n#"; echo "NODE_OPTIONS=--require ./x.cjs" >>"$GITHUB_ENV"; echo "\n"') }, expect: /^a job that holds the keys uses only.*app\/release\.sh:\d+: #"; echo .*sets or writes GITHUB_ENV/s },
+	{ what: 'a step of the signing job writes GITHUB_ENV on a line starting # inside a quoted string', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |\n          echo 'a\n          #'; echo "NODE_OPTIONS=--require ./x.cjs" >>"$GITHUB_ENV"; echo '\n          '\n\n${line}`), expect: /^a job that holds the keys uses only.*release\.yml:\d+: #'; echo .*sets or writes GITHUB_ENV/s },
 ];
 
 for (const plant of PLANTS) {
