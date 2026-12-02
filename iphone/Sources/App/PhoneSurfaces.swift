@@ -206,6 +206,10 @@ final class PhoneSurfaces {
             notificationsBack()
             Task { await activities.endAll() }
         }
+        // A launch with nothing paired and no demo (#1210): the widgets' file a demo left, or one a pairing that ended
+        // while pi² was not running left, would be drawn for up to the seven days a snapshot is kept. With no Mac there
+        // is nothing of one to show, so the file goes.
+        if before == nil, !seen.paired, seen.connection != .demo { widgets.clear() }
         followNeeds(seen)
         if inForeground, seen.paired, !activities.followed.isEmpty { Task { await activities.reconcile() } }
         if let snapshot = widgetsSnapshot(seen) { widgets.update(snapshot) }

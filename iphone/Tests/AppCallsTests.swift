@@ -509,6 +509,31 @@ struct AppCallsTests {
         #expect(!ProjectLiveActivitySection.available(allowed: false, connection: .demo), "iOS has pi²'s Live Activities off")
     }
 
+    /// Launched with no Mac paired and no demo, the widgets' file goes: a demo's numbers, or a pairing that ended while
+    /// pi² was not running, would otherwise be drawn for up to the seven days a snapshot is kept (#1210). Launched with a
+    /// Mac paired, the Mac's last numbers stay until it is reached.
+    @Test func aLaunchWithNothingPairedTakesWhatADemoLeftOutOfTheWidgets() throws {
+        func snapshot(_ macName: String) -> WidgetsSnapshot {
+            WidgetsSnapshot(needs: [], activity: [], projects: [], agents: [], usage: nil, limits: nil, heardAt: Date(), macName: macName)
+        }
+        func folder(_ name: String) throws -> WidgetsFile { WidgetsFile(folder: try Self.folder(name)) }
+
+        let demo = try folder("widgets-demo-left")
+        try demo.write(snapshot(DemoTransport.macName))
+        #expect(demo.read()?.macName == DemoTransport.macName)
+        let none = AppSession()
+        let surfaces = PhoneSurfaces(session: none, widgets: WidgetsPublisher(file: demo, reload: {}), paired: { false }, lastHeard: { nil })
+        #expect(surfaces.session.connection == .notPaired)
+        #expect(demo.read() == nil, "the demo's numbers go")
+
+        let mac = try folder("widgets-mac-kept")
+        try mac.write(snapshot("Recorded Mac"))
+        let paired = AppSession(connection: .connecting)
+        let other = PhoneSurfaces(session: paired, widgets: WidgetsPublisher(file: mac, reload: {}), paired: { true }, lastHeard: { nil })
+        #expect(other.session.connection == .connecting)
+        #expect(mac.read()?.macName == "Recorded Mac", "the Mac's last numbers stay until it is reached")
+    }
+
     // MARK: - The Outbox (#692)
 
     @Test func theOutboxIsARouteAndItsLineShowsWhileSomethingWaits() throws {
