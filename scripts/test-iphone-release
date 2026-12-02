@@ -18,7 +18,8 @@
 #
 # An archive call makes the archive's four bundles, each with the entitlements Xcode signs it with (#1123): its file's,
 # with the team's prefix and the Release configuration's App Attest environment written in, and the application
-# identifier, the team and get-task-allow that Xcode adds, as a real archive of this project was seen to be signed.
+# identifier, the team and get-task-allow that Xcode adds, as a real archive of this project was seen to be signed; and
+# its Info.plist, with the team's prefix and the Release configuration's push environment written in (#1230).
 # The stand-in codesign reads them back. SIGNED_EDIT, a jq filter (with $target), changes what a bundle is signed
 # with; ARCHIVE_EDIT adds a bundle (extra), takes one away (missing) or leaves one unsigned (unsigned).
 #
@@ -216,9 +217,11 @@ if [[ " $* " == *" archive "* ]]; then
 				| gsub("\\$\\(PI2_APP_ATTEST_ENVIRONMENT\\)"; "production") else . end)
 			+ {"application-identifier": "\($team).\($id)", "com.apple.developer.team-identifier": $team, "get-task-allow": true}
 			| '"${SIGNED_EDIT:-.}" >"$bundle/signed.json" || exit 70
-		# Its Info.plist as Xcode builds it: the target's, with the team's prefix written in. PLIST_EDIT changes it.
+		# Its Info.plist as Xcode builds it: the target's, with the team's prefix and the Release configuration's push
+		# environment written in. PLIST_EDIT changes it.
 		plutil -convert json -o - "$(dirname "$project")/$info" | jq --arg team "$team" --arg target "$target" '
-			walk(if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; $team + ".") else . end)
+			walk(if type == "string" then gsub("\\$\\((AppIdentifierPrefix|TeamIdentifierPrefix)\\)"; $team + ".")
+				| gsub("\\$\\(PI2_PUSH_ENVIRONMENT\\)"; "production") else . end)
 			| '"${PLIST_EDIT:-.}" >"$bundle/Info.json" || exit 70
 		plutil -convert binary1 -o "$bundle/Info.plist" "$bundle/Info.json" && rm "$bundle/Info.json" || exit 70
 	done
@@ -232,6 +235,8 @@ if [[ " $* " == *" archive "* ]]; then
 		unsigned) rm -f "$app/PlugIns/ShareExtension.appex/signed.json" ;;
 		no-plist) rm -f "$app/PlugIns/Widgets.appex/Info.plist" ;;
 		unreadable) mkdir -p "$app/Locked/Hidden.appex" && chmod 000 "$app/Locked" ;;
+		localized) mkdir -p "$app/en.lproj" && printf '"PI2PushEnvironment" = "development";\n' >"$app/en.lproj/InfoPlist.strings" ;;
+		localized-extension) printf 'bplist00' >"$app/PlugIns/Widgets.appex/InfoPlist.loctable" ;;
 	esac
 fi
 exit 0
@@ -462,6 +467,41 @@ expect_status 1
 expect_err "pi2 (dev.pi2.ios): PI2_APP_ATTEST_ENVIRONMENT is \"development\", not \"production\""
 expect_err "ShareExtension (dev.pi2.ios.share): PI2_APP_ATTEST_ENVIRONMENT is \"development\""
 expect_err "pi2 (dev.pi2.ios): it is compiled with DEBUG"
+# The push environment (#1230, from #1226's security read): the service the phone tells the relay its token is from,
+# production in a Release build. A target's own setting over the project's first, as the reader found it passed.
+reset_repo
+release_setting pi2 'PI2_PUSH_ENVIRONMENT = development;'
+run "the app's Release configuration alone for the development push service" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): PI2_PUSH_ENVIRONMENT is \"development\", not \"production\""
+expect_no_err "Widgets (dev.pi2.ios.widgets): PI2_PUSH_ENVIRONMENT"
+expect_settings_calls 2
+reset_repo
+in_release project 's/PI2_PUSH_ENVIRONMENT = production;/PI2_PUSH_ENVIRONMENT = development;/'
+run "the project's Release configuration for the development push service" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): PI2_PUSH_ENVIRONMENT is \"development\", not \"production\""
+expect_err "NotificationService (dev.pi2.ios.notifications): PI2_PUSH_ENVIRONMENT is \"development\""
+reset_repo
+in_release project 's/\t*PI2_PUSH_ENVIRONMENT = production;\n//'
+run "no push environment in the Release configuration" --dry-run
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): PI2_PUSH_ENVIRONMENT is not set, not \"production\""
+# The SDK's form the reader found passed: Xcode resolves it for the archive, and it is a conditional form of a setting
+# the script checks, so it is refused both ways.
+reset_repo
+release_setting pi2 '"PI2_PUSH_ENVIRONMENT[sdk=iphoneos*]" = development;'
+run "the push environment for a phone's SDK" --dry-run
+expect_status 1
+expect_err "target pi2 (Release): PI2_PUSH_ENVIRONMENT[sdk=iphoneos*] is a conditional form of PI2_PUSH_ENVIRONMENT, which this script checks"
+expect_err "pi2 (dev.pi2.ios): PI2_PUSH_ENVIRONMENT is \"development\", not \"production\""
+# For a configuration, which the stand-in does not resolve: refused by its form alone.
+reset_repo
+release_setting project '"PI2_PUSH_ENVIRONMENT[config=Release]" = development;'
+run "the push environment for one configuration" --dry-run
+expect_status 1
+expect_err "the project (Release): PI2_PUSH_ENVIRONMENT[config=Release] is a conditional form of PI2_PUSH_ENVIRONMENT, which this script checks"
+
 reset_repo
 release_setting Widgets 'OTHER_SWIFT_FLAGS = "-D DEBUG";'
 run "DEBUG given as a compiler flag" --dry-run
@@ -966,6 +1006,24 @@ plutil -replace PI2KeychainAccessGroup -string "$own" "$T/repo/iphone/Notificati
 run "the extension's Info.plist naming the app's own group" --dry-run
 expect_status 1
 expect_err "NotificationService/Info.plist's PI2KeychainAccessGroup is $own, not $shared"
+
+# The push environment named in the app's Info.plist by the setting alone (#1230): a value written there would pass the
+# check of the setting by.
+reset_repo
+plutil -replace PI2PushEnvironment -string development "$T/repo/iphone/Info.plist"
+run "the app's Info.plist naming the development push service itself" --dry-run
+expect_status 1
+expect_err "PI2PushEnvironment is development, not \$(PI2_PUSH_ENVIRONMENT), the setting this script holds to production"
+reset_repo
+plutil -replace PI2PushEnvironment -string '$(PI2_PUSH_ENVIRONMENT_OTHER)' "$T/repo/iphone/Info.plist"
+run "the app's Info.plist naming another setting for the push environment" --dry-run
+expect_status 1
+expect_err "PI2PushEnvironment is \$(PI2_PUSH_ENVIRONMENT_OTHER), not \$(PI2_PUSH_ENVIRONMENT)"
+reset_repo
+plutil -remove PI2PushEnvironment "$T/repo/iphone/Info.plist"
+run "no push environment in the app's Info.plist" --dry-run
+expect_status 1
+expect_err "has no PI2PushEnvironment string"
 reset_repo
 
 # --- a checkout with git -------------------------------------------------------------------------------------------
@@ -1146,7 +1204,39 @@ reset_repo
 minimum_in engine/src/devices.ts 's/^export const MINIMUM_PHONE_BUILD = "1";$/\/*\nexport const MINIMUM_PHONE_BUILD = "1";\n*\/\nexport const MINIMUM_PHONE_BUILD = "5" as const;/m'
 run "the engine's lowest build written otherwise, beside a commented-out one" --dry-run --build 42
 expect_status 1
-expect_err "engine/src/devices.ts gives MINIMUM_PHONE_BUILD a value 2 times, not once"
+expect_err "engine/src/devices.ts names MINIMUM_PHONE_BUILD 4 times: 1 in the form this script reads, 2 as a call's last argument, and 1 otherwise"
+# The other forms #1221's security read found passed over (#1230): the relay's name spelled with an escape, which a
+# JSON parser reads as the name; the engine's real definition with a comment before its `=`, or the `=` on the next
+# line, or its name spelled with an escape, each beside a decoy of the plain form in a template string, which the read
+# would take. A build of 2 is below each real one, 9, and not below the decoy's 1.
+reset_repo
+minimum_in relay/wrangler.jsonc 's/(.*)"MIN_BUILD_DEVICE": "1"/$1"MIN_BUILD_DEVICE": "1",\n\t\t\t\t"MIN_BUILD_D\\u0045VICE": "9"/s'
+run "the relay's lowest build under a name spelled with an escape" --dry-run --build 2
+expect_status 1
+expect_err "relay/wrangler.jsonc has a backslash, which JSON reads as an escape"
+decoy='const DECOY = `\nexport const MINIMUM_PHONE_BUILD = "1";\n`;\n'
+for real in 'export const MINIMUM_PHONE_BUILD \/* the lowest *\/ = "9";' 'export const MINIMUM_PHONE_BUILD\n\t= "9";' \
+	'export const MINIMUM_PHONE_BUILD: string = "9";\nexport const LOWEST = MINIMUM_PHONE_BUILD;'; do
+	reset_repo
+	minimum_in engine/src/devices.ts "s/^export const MINIMUM_PHONE_BUILD = \"1\";\$/$decoy$real/m"
+	run "the engine's lowest build beside a decoy in a template string: $real" --dry-run --build 2
+	expect_status 1
+	expect_err "engine/src/devices.ts names MINIMUM_PHONE_BUILD "
+	expect_err "1 in the form this script reads, 2 as a call's last argument"
+	expect_err "use it only as the last argument of a call"
+done
+# Any number of leading zeros, as Node and tsc take them (#1230's security read): ten digits, and thirty.
+for escape in '\\u0049' '\\u{49}' '\\u{0000049}' '\\u{0000000049}' '\\u{000000000000000000000000000049}'; do
+	reset_repo
+	minimum_in engine/src/devices.ts "s/^export const MINIMUM_PHONE_BUILD = \"1\";\$/${decoy}export const MINIMUM_PHONE_BU${escape}LD = \"9\";/m"
+	run "the engine's lowest build under a name spelled with an escape, beside a decoy: ${escape#\\}" --dry-run --build 2
+	expect_status 1
+	expect_err "engine/src/devices.ts has the escape ${escape#\\}, which TypeScript reads in a name as I"
+done
+# An escape of anything but a name's characters is not refused: devices.ts has many, in its patterns.
+case_name="the engine's escapes today"
+grep -qE '\\u(\{[0-9A-Fa-f]+\}|[0-9A-Fa-f]{4})' "$checkout/engine/src/devices.ts" ||
+	fail "engine/src/devices.ts has no \\u escape, so no case here shows that one of another character is taken"
 reset_repo
 minimum_in relay/wrangler.jsonc 's/"MIN_BUILD_DEVICE": "1"/"MIN_BUILD_DEVICE": "01"/g'
 run "the relay's lowest build not a build number" --dry-run --build 42
@@ -1268,6 +1358,36 @@ PLIST_EDIT='if $target == "Widgets" then .ITSEncryptionExportComplianceCode = "A
 expect_status 1
 expect_err "Widgets (dev.pi2.ios.widgets): its built Info.plist has ITSEncryptionExportComplianceCode \"ABC123\", not nothing as Widgets/Info.plist says"
 expect_err "pi2 (dev.pi2.ios): its built Info.plist has PI2KeychainOwnGroup nothing, not \"ABCDE12345.dev.pi2.ios\" as Info.plist says"
+expect_calls 1
+# The push environment as built (#1230): production in the app, and in no extension.
+PLIST_EDIT='if $target == "pi2" then .PI2PushEnvironment = "development" else . end' \
+	AFTER_ARCHIVE=1 run "the app built for the development push service" --build 42
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): its built Info.plist has PI2PushEnvironment \"development\", not \"production\" as Info.plist says"
+expect_calls 1
+PLIST_EDIT='if $target == "pi2" then del(.PI2PushEnvironment) elif $target == "ShareExtension" then .PI2PushEnvironment = "production" else . end' \
+	AFTER_ARCHIVE=1 run "the app built with no push environment, and the share sheet with one" --build 42
+expect_status 1
+expect_err "pi2 (dev.pi2.ios): its built Info.plist has PI2PushEnvironment nothing, not \"production\""
+expect_err "ShareExtension (dev.pi2.ios.share): its built Info.plist has PI2PushEnvironment \"production\", and no extension may have one"
+expect_calls 1
+# An extension's Info.plist is not the owner's: one that names the setting too is refused, not taken as its file says.
+reset_repo
+plutil -insert PI2PushEnvironment -string '$(PI2_PUSH_ENVIRONMENT)' "$T/repo/iphone/Widgets/Info.plist"
+AFTER_ARCHIVE=1 run "an extension whose Info.plist names the push environment" --build 42
+expect_status 1
+expect_err "Widgets (dev.pi2.ios.widgets): its built Info.plist has PI2PushEnvironment \"production\", and no extension may have one"
+expect_calls 1
+reset_repo
+# A localization of an Info.plist (#1230, from #1251's security read): the app reads its keys unlocalized, but none may be
+# there, in the app or an extension, in any form.
+ARCHIVE_EDIT=localized AFTER_ARCHIVE=1 run "an archive whose app has an InfoPlist.strings" --build 42
+expect_status 1
+expect_err "the app holds en.lproj/InfoPlist.strings, a localization of an Info.plist"
+expect_calls 1
+ARCHIVE_EDIT=localized-extension AFTER_ARCHIVE=1 run "an archive whose widgets have an InfoPlist.loctable" --build 42
+expect_status 1
+expect_err "the app holds PlugIns/Widgets.appex/InfoPlist.loctable, a localization of an Info.plist"
 expect_calls 1
 ARCHIVE_EDIT=no-plist AFTER_ARCHIVE=1 run "an extension built with no Info.plist" --build 42
 expect_status 1

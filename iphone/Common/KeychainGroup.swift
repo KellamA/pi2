@@ -15,8 +15,15 @@ import Foundation
 /// Keychain at all (`SystemKeychain` refuses), rather than let iOS choose a group for it: an item written with no group
 /// goes in whichever group the entitlements list first, which is the shared one unless the list says otherwise.
 enum KeychainGroup {
-    static let id: String? = group(from: Bundle.main.object(forInfoDictionaryKey: "PI2KeychainAccessGroup") as? String)
-    static let own: String? = group(from: Bundle.main.object(forInfoDictionaryKey: "PI2KeychainOwnGroup") as? String)
+    static let id: String? = group(from: value("PI2KeychainAccessGroup", in: .main))
+    static let own: String? = group(from: value("PI2KeychainOwnGroup", in: .main))
+
+    /// A string of a bundle's Info.plist as built (`infoDictionary`), never from a localization of it: an
+    /// `InfoPlist.strings` the bundle held would answer `object(forInfoDictionaryKey:)` in its place (#1230, from #1251's
+    /// security read).
+    static func value(_ key: String, in bundle: Bundle) -> String? {
+        bundle.infoDictionary?[key] as? String
+    }
 
     /// The group an Info.plist value names, or nil when the build put no team's prefix in front of it: ten capital
     /// letters or digits and a dot, as `$(AppIdentifierPrefix)` expands to in a signed build. A value that is empty, or
