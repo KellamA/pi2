@@ -31,9 +31,13 @@ import UIKit
 /// (`sweepWhenUnlocked(center:_:)`), or `open(key:)`. The seven days are then counted from the manifest's dates as at
 /// any launch. Keys/ guards the same case at the first launch (`PhoneKeys.removeLeftoversAtFirstLaunch`).
 ///
-/// What is there and cannot be read while the phone is *unlocked* is a store this build cannot read, and is wiped as
-/// before: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is not
-/// taken for a broken store.
+/// No manifest at all, while the phone is locked, is left unread the same way (#1246): a locked phone might not list the
+/// folder's names either, and a store taken for a new one would then have its parts wiped as dateless at the unlock.
+///
+/// What is there and cannot be read while the phone is *unlocked* is a store this build cannot read, and is wiped, but
+/// not at once: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is
+/// not taken for a broken store, and the wipe waits for a call at least `unreadableWait` after the first that found it so
+/// (#1246), so that a phone that has just locked, and still says unlocked, is not taken for one either.
 @MainActor
 @Observable
 final class PhoneStore {
@@ -68,6 +72,13 @@ final class PhoneStore {
     @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "store")
     @ObservationIgnored private var unlockObserver: (any NSObjectProtocol)?
+    /// When a read first found the manifest there and unreadable with the phone unlocked: the wipe waits until
+    /// `unreadableWait` after it.
+    @ObservationIgnored private var unreadableSince: Date?
+
+    /// How long a manifest that cannot be read with the phone unlocked is left before it is wiped as unreadable: past any
+    /// lag between the phone locking and `isProtectedDataAvailable` saying so (#1246).
+    static let unreadableWait: TimeInterval = 60
 
     /// What is unsealed: read at once, at every launch, or once the phone is unlocked (`isRead`). A new store's while
     /// unread, which nothing writes.
@@ -109,8 +120,9 @@ final class PhoneStore {
     private func read() -> Bool {
         guard !isRead else { return true }
         var found = StoreManifest.find(folder)
-        if found == .cannotRead {
-            // Looked at after the read, so that a phone that locked during it counts as locked.
+        if found == .cannotRead || found == .none {
+            // Looked at after the read, so that a phone that locked during it counts as locked. No manifest is not
+            // believed while locked either: the folder's names may not list then (#1246).
             guard protectedDataAvailable() else {
                 log.notice("The store cannot be read while the phone is locked: it is read once it is unlocked.")
                 return false
@@ -118,6 +130,17 @@ final class PhoneStore {
             // Unlocked now: once more, in case it was unlocked between the read and the look.
             found = StoreManifest.find(folder)
         }
+        if found == .cannotRead {
+            // Still unreadable with the phone unlocked: wiped as a store this build cannot read, but only by a call at
+            // least `unreadableWait` after the first that found it so, past a lock the phone does not say yet.
+            let since = unreadableSince ?? now()
+            unreadableSince = since
+            guard now().timeIntervalSince(since) >= Self.unreadableWait else {
+                log.notice("The store cannot be read with the phone unlocked: it is read again later before it is wiped.")
+                return false
+            }
+        }
+        unreadableSince = nil
         let readManifest: StoreManifest? = if case .manifest(let manifest) = found { manifest } else { nil }
         isRead = true
         manifest = readManifest ?? StoreManifest()

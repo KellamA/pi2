@@ -87,12 +87,14 @@ struct AppStartTests {
 
     /// A phone paired with the test Mac through the link's own pairing flow, its session not opened yet. (IntentsTests
     /// uses it too.)
-    static func pairedPhone(relay: (any RelayConnector)? = nil) async throws -> Phone {
+    static func pairedPhone(
+        relay: (any RelayConnector)? = nil, storeReadable: @escaping @MainActor () -> Bool = { true }
+    ) async throws -> Phone {
         let mac = TestMac()
         let address = try await mac.listen()
         // Keys/'s keys in memory, with a Face ID that passes in a context of its own: the cache key reads only under one.
         let keyring = PhoneKeyring(keys: PhoneKeys(keychain: MemoryKeychain(), secureEnclave: false), faceID: ContextFaceID(), attester: NoAttester())
-        let store = PhoneStore(folder: folder())
+        let store = PhoneStore(folder: folder(), protectedDataAvailable: storeReadable)
         let session = AppSession()
         var routes = PairingTests.routes()
         if let relay { routes.relayConnector = relay }
@@ -559,6 +561,17 @@ struct AppStartTests {
         #expect(try phone.keyring.keys.deviceKey() == nil, "the keys")
         #expect(try phone.link.pairingStore.load() == nil, "the Mac's record")
         #expect(phone.link.connection == nil)
+    }
+
+    /// A session Face ID opens while the store cannot be read (the phone locked again as it opened, #1240): the store is
+    /// not open, and the start does not say it opened it (#1246); the connection starts as before.
+    @Test func aStoreThatDidNotOpenIsNotSaidToHave() async throws {
+        let phone = try await Self.pairedPhone(storeReadable: { false })
+        defer { phone.stop() }
+        phone.link.didPair(phone.record)
+        #expect(await Wait.until { phone.link.steps.contains(.connectionStarted) })
+        #expect(!phone.store.isRead && !phone.store.isOpen)
+        #expect(!phone.link.steps.contains(.storeOpened), "\(phone.link.steps)")
     }
 }
 

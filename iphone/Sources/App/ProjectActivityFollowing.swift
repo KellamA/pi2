@@ -114,16 +114,25 @@ final class ProjectActivityFollowing {
     }
 
     /// Reads the file, if it is not read yet. Answers whether `followed` is what it holds: false while the phone is
-    /// locked and the file is there. A file that is not there, or does not read while unlocked, is an empty list.
+    /// locked and the file is there. A file that is not there, or does not read while unlocked, twice, is an empty list:
+    /// the read is tried once more first, as the store's is, so that a phone unlocked between the read and the look at
+    /// the lock does not end every Live Activity at the next return to the foreground (#1246).
     @discardableResult
     private func readFollowed() -> Bool {
         guard !isRead else { return true }
         if let file {
-            do {
-                let data = try Data(contentsOf: file)
-                followed = Set((try? JSONDecoder().decode([String].self, from: data)) ?? [])
-            } catch {
-                if FileManager.default.fileExists(atPath: file.path), !protectedDataAvailable() { return false }
+            var tries = 0
+            while true {
+                tries += 1
+                do {
+                    let data = try Data(contentsOf: file)
+                    followed = Set((try? JSONDecoder().decode([String].self, from: data)) ?? [])
+                    break
+                } catch {
+                    guard FileManager.default.fileExists(atPath: file.path) else { break }
+                    if !protectedDataAvailable() { return false }
+                    if tries >= 2 { break }
+                }
             }
         }
         isRead = true

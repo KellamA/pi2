@@ -3,6 +3,7 @@ import EngineKit
 import Foundation
 import Observation
 import os
+import UIKit
 
 /// The app's hold on its Mac (docs/iphone-app.md, "How the app starts"): the keys, the store and its Outbox, the pairing
 /// record and the connection, joined to the one `AppSession` every screen reads. It does, in order, what
@@ -22,6 +23,12 @@ import os
 ///
 /// It watches the keyring's session and the connection itself (not a view), so that it works while no scene is drawn,
 /// as when iOS starts pi² in the background for a Shortcut.
+///
+/// **Before the phone's first unlock** (#1246) the pairing record cannot be read: it is in the Keychain,
+/// `AfterFirstUnlockThisDeviceOnly`, and iOS may start pi² before anyone has unlocked the phone since it started
+/// (ahead of time, or in the background). The launch then knows neither that a Mac is paired nor that none is
+/// (`pairingKnown` false, `PairingRead.notKnownYet`), and decides nothing from it: the first screen is not shown, nothing
+/// of the Mac is cleared or taken away, and the record is read again once it can be (`waitForPairing`).
 @MainActor
 @Observable
 final class PhoneLink {
@@ -55,6 +62,10 @@ final class PhoneLink {
 
     /// Whether a Mac is paired, as far as this launch goes: the presence gate is on, and the first screen off, while it is.
     private(set) var paired = false
+    /// Whether this launch knows if a Mac is paired (#1246): false until `Launch` has read the pairing record, and for as
+    /// long as the phone, not unlocked since it started, cannot read it. While false, `paired` is false and says nothing:
+    /// nothing is to be cleared, removed or shown as for a phone with no Mac.
+    private(set) var pairingKnown = false
     /// The connection to the paired Mac, made once a session first opens.
     private(set) var connection: RemoteConnection?
     /// How the last pairing ended on this launch, for the first screen to say.
@@ -101,11 +112,20 @@ final class PhoneLink {
     @ObservationIgnored private var unpairing = false
     /// How many times the connection's state was followed: once a change, however many sessions came before (#907).
     @ObservationIgnored private(set) var followed = 0
+    /// Whether the phone's protected data can be read now: `UIApplication.isProtectedDataAvailable`, or a test's.
+    @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
+    /// Where the unlock and the return to the foreground are heard, while the pairing waits to be read.
+    @ObservationIgnored private let center: NotificationCenter
+    @ObservationIgnored private var pairingObservers: [any NSObjectProtocol] = []
+    /// What the launch does once the pairing reads (`waitForPairing`).
+    @ObservationIgnored private var whenPairingReads: (@MainActor (PairingRead) -> Void)?
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "link")
 
     init(
         session: AppSession, keyring: PhoneKeyring, store: PhoneStore, pairingStore: (any PairingStore)? = nil, routes: Routes = Launch.routes,
-        phone: @escaping @MainActor () -> PhoneDescription = { PhoneDescription.current() }
+        phone: @escaping @MainActor () -> PhoneDescription = { PhoneDescription.current() },
+        protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+        center: NotificationCenter = .default
     ) {
         self.session = session
         self.keyring = keyring
@@ -113,6 +133,8 @@ final class PhoneLink {
         self.pairingStore = pairingStore ?? KeychainPairingStore(keys: keyring.keys)
         self.routes = routes
         self.phone = phone
+        self.protectedDataAvailable = protectedDataAvailable
+        self.center = center
         outbox = Outbox(store: store)
         session.onConnected = { [weak self] in self?.clientConnected() }
         session.onLost = { [weak self] in self?.clientLost() }
@@ -120,13 +142,19 @@ final class PhoneLink {
         watchPresence()
     }
 
-    /// The pairing kept on this phone, if any: what `Launch` asks to choose the root.
+    /// The pairing kept on this phone, if any and if it reads now: for what a paired launch reads of it.
     var record: PairingRecord? { try? pairingStore.load() }
 
+    /// The pairing kept on this phone, or none, or not known yet (#1246): what `Launch` asks to choose the root.
+    func readPairing() -> PairingRead {
+        pairingStore.read(protectedDataAvailable: protectedDataAvailable)
+    }
+
     /// For Shortcuts (`IntentSessions.register`): whether an intent may go on without opening pi² for Face ID. True
-    /// when nothing is paired (the intent then says so), else only in an open session.
+    /// when nothing is paired (the intent then says so), else only in an open session; never while it is not known yet
+    /// whether a Mac is paired.
     var isOpenForIntents: Bool {
-        !paired || keyring.session.state == .open
+        (pairingKnown && !paired) || keyring.session.state == .open
     }
 
     /// For Shortcuts (`IntentSessions.register`): whether a session Face ID just opened is still being put on its
@@ -140,10 +168,63 @@ final class PhoneLink {
 
     /// A paired Mac at launch: the lock screen until Face ID opens a session, which the presence gate asks for.
     func startPaired(_ record: PairingRecord) {
+        stopWaitingForPairing()
         paired = true
+        pairingKnown = true
         session.macName = record.macName
         session.connection = .outOfReach(lastSeen: store.lastHeard)
         if keyring.session.state == .open { Task { await sessionOpened() } }
+    }
+
+    /// Nothing paired at launch: the first screen.
+    func startNotPaired() {
+        stopWaitingForPairing()
+        pairingKnown = true
+        session.connection = .notPaired
+    }
+
+    /// The launch chose by something else than the pairing (the demo, a debug build's launch values, the unit tests'
+    /// host): as for none, nothing is paired on this launch until a pairing is made.
+    func startWithoutPairing() {
+        stopWaitingForPairing()
+        pairingKnown = true
+    }
+
+    /// The pairing cannot be read yet (#1246): before the phone's first unlock. The root shows the projects list with
+    /// nothing in it, as while a Mac is reached for (`.connecting`), not the first screen, which would say that nothing is
+    /// paired; it is not seen before the first unlock anyway. The record is read again when protected data becomes
+    /// available and whenever the app comes to the foreground, until it reads; then `then` has what it found.
+    func waitForPairing(_ then: @escaping @MainActor (PairingRead) -> Void) {
+        pairingKnown = false
+        paired = false
+        session.connection = .connecting
+        whenPairingReads = then
+        guard pairingObservers.isEmpty else { return }
+        let names = [
+            UIApplication.protectedDataDidBecomeAvailableNotification, UIApplication.willEnterForegroundNotification,
+            UIApplication.didBecomeActiveNotification,
+        ]
+        pairingObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.readPairingAgain() }
+            }
+        }
+    }
+
+    /// Reads the pairing again, if a launch waits for it, and hands what it found on once it is known.
+    func readPairingAgain() {
+        guard let then = whenPairingReads else { return }
+        let read = readPairing()
+        guard read != .notKnownYet else { return }
+        log.notice("The pairing reads now that the phone is unlocked.")
+        stopWaitingForPairing()
+        then(read)
+    }
+
+    private func stopWaitingForPairing() {
+        whenPairingReads = nil
+        for observer in pairingObservers { center.removeObserver(observer) }
+        pairingObservers = []
     }
 
     // MARK: - Pairing
@@ -273,7 +354,8 @@ final class PhoneLink {
         if let key = try? keyring.session.cacheKey() {
             let noticePairing = record.map { PushNoticePairing.of(pairing: $0.pairing, device: $0.device) }
             store.open(key: key, noticePairing: noticePairing, pushInbox: PushInbox.shared)
-            step(.storeOpened)
+            // A store the phone could not read (it locked again as Face ID opened the session) is not open (#1240).
+            if store.isOpen { step(.storeOpened) }
         }
         session.macName = connection.macName
         attachedInSession = false
@@ -422,6 +504,7 @@ final class PhoneLink {
         watchGeneration += 1
         connection = nil
         paired = false
+        pairingKnown = true
         attachedInSession = false
         startedInSession = false
         carrier = .none
