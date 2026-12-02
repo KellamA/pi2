@@ -8,7 +8,7 @@ import SwiftUI
 /// the session registered for Shortcuts; and one navigation root, `RootView`.
 @main
 struct Pi2App: App {
-    /// For a background push, which only an app delegate is handed (`PushRemoval`).
+    /// For the APNs callbacks and background pushes, which only an app delegate is handed.
     @UIApplicationDelegateAdaptor(Pi2AppDelegate.self) private var appDelegate
     @State private var session: AppSession
     @State private var link: PhoneLink
@@ -16,18 +16,26 @@ struct Pi2App: App {
 
     init() {
         // Clears an earlier installation's Keychain items at the first launch: before anything reads a key (3.2).
-        let keyring = PhoneKeyring.live()
+        let live = PhoneKeyring.live()
+        let registration = RemoteNotificationRegistration.shared
+        let faceID = PairingNotificationFaceID(notifications: registration)
+        let keyring = PhoneKeyring(keys: live.keys, faceID: faceID, attester: live.attester)
+        faceID.isOpening = { [weak keyring] in keyring?.session.state == .opening }
         let store = PhoneStore()
         let swept = store.sweep()
         let session = AppSession()
         let link = PhoneLink(session: session, keyring: keyring, store: store)
         let surfaces = PhoneSurfaces(link: link)
         surfaces.swept(swept)
-        link.onEnded = { [surfaces] _ in surfaces.pairingEnded() }
+        link.onEnded = { [surfaces] _ in
+            registration.pairingEnded()
+            surfaces.pairingEnded()
+        }
         // Section 7's categories before the first push, and a notification's tap to its card's screen.
         AppNotifications.shared.surfaces = surfaces
         AppNotifications.shared.install()
         Launch.start(link)
+        registration.followPairing(link)
         // App Intents run in this process, which iOS may start for one with no scene: they use this session, and open
         // pi² for Face ID first while no session Face ID opened is open (#701).
         IntentSessions.register(session, isOpen: { [link] in link.isOpenForIntents }, settling: { [link] in link.isSettlingForIntents })
@@ -46,6 +54,14 @@ struct Pi2App: App {
                 .environment(session)
                 .environment(link)
                 .environment(surfaces)
+                .safeAreaInset(edge: .bottom) {
+                    if RemoteNotificationRegistration.shared.askingPermission {
+                        Text("Notifications let you know when an agent on your Mac needs you.")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                            .padding()
+                    }
+                }
         }
     }
 }
