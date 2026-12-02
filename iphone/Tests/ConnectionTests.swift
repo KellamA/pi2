@@ -1462,8 +1462,14 @@ struct ConnectionTests {
         try await Task.sleep(for: .seconds(1))
         #expect(Self.isConnected(connection))
         #expect(try Self.presenceSignedOncePerChannel(paired) == nil)
-        #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [1, 0], "one session, and none ended")
-        if case .connected(.direct, _) = connection.connection {
+        // When the relay's channel comes first, as on a busy runner, the session then moves to the Mac's address at once
+        // (5.8): an attach that resumes the one session, not a second (#1273, which a count of attaches took for one).
+        let (opened, resumed, ends) = paired.mac.state.withLock { state in
+            (state.attaches.filter { $0.session == nil }.count, state.attaches.filter { $0.session != nil }.count, state.sessionEnds)
+        }
+        #expect(opened == 1 && ends == 0, "one session, and none ended: \(opened) opened, \(ends) ended")
+        #expect(resumed <= 1, "resumed once at most, by the move: \(resumed)")
+        if resumed == 0, case .connected(.direct, _) = connection.connection {
             #expect(relay.fromPhone.withLock { $0 }.allSatisfy { $0 == 1 }, "the relay's channel carried the handshake's first message alone: no attach, no bye")
         }
     }
