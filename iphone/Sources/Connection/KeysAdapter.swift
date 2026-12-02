@@ -227,6 +227,22 @@ final class PairingReads {
     @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "link")
 
+    #if DEBUG
+    /// What became of a read made again later.
+    enum Retry: Equatable {
+        /// One was set to be made `again` later.
+        case due
+        /// It is made, now: told just before, so that one it sets in turn is told after.
+        case ran
+        /// It was not: a newer read came first, or pi² was not in front when it fell due.
+        case dropped
+    }
+
+    /// A check's hook, told of each read made again as it is set and as it ends, so that a test waits for that rather than
+    /// for a time (#1254). Nil outside the phone's tests, and not in a release build at all.
+    @ObservationIgnored var whenRetry: (@MainActor (Retry) -> Void)?
+    #endif
+
     init(inFront: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }, again: Duration = PairingReads.again) {
         self.inFront = inFront
         wait = again
@@ -251,10 +267,22 @@ final class PairingReads {
             let wait = wait
             retry = Task { [weak self] in
                 try? await Task.sleep(for: wait)
+                guard let self else { return }
                 // Only while pi² is still in front: once it has left, the next read is the one its return makes.
-                guard !Task.isCancelled, let self, self.inFront() else { return }
+                guard !Task.isCancelled, self.inFront() else {
+                    #if DEBUG
+                    self.whenRetry?(.dropped)
+                    #endif
+                    return
+                }
+                #if DEBUG
+                self.whenRetry?(.ran)
+                #endif
                 readAgain()
             }
+            #if DEBUG
+            whenRetry?(.due)
+            #endif
         } else if count == Self.limit {
             log.fault("The pairing still cannot be read with the phone unlocked: the person is told. Nothing is removed.")
         }

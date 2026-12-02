@@ -248,14 +248,25 @@ enum ProtocolTest {
 
 		// A dropToken from the Mac, past its client's own check (#1254): sent on the Mac's socket in place of a closeJoin,
 		// it is refused by the relay itself, `malformed`, which closes the socket and stops the client. Last, since the Mac's
-		// client goes with it; another connects to delete the pairing.
+		// client goes with it; another connects to delete the pairing. A relay that took it would answer ok for a dropToken,
+		// which the client cannot read against its closeJoin and drops the socket to try again, so the step looks for the
+		// end of the socket, not the client's stop alone, and names a relay that took it.
 		macConnector.swapNext(#"{"closeJoin""#, for: #"{"dropToken":{}}"#)
 		do {
 			try await macClient.closeJoin()
 			Check.that(false, "a dropToken from the Mac is not answered ok")
 		} catch {}
 		Check.that(macConnector.swapped, "the dropToken went on the Mac's socket")
-		Check.equal(try await macEvents.next("stopped") { (event: RelayEvent) -> RelayStop? in if case let .stopped(why) = event { why } else { nil } }, RelayStop.refused(.malformed), "the relay refuses a dropToken from the Mac: malformed")
+		let dropEnded = try await macEvents.next("the Mac's socket ending after its dropToken", seconds: 30) { (event: RelayEvent) -> RelayEvent? in
+			switch event {
+			case .stopped, .disconnected: event
+			default: nil
+			}
+		}
+		Check.that(
+			!macConnector.answers.contains { $0.hasPrefix(#"{"ok":"#) && $0.contains(#""dropToken""#) },
+			"the relay took a dropToken from the Mac: it answered ok, where it must refuse it malformed")
+		Check.equal(dropEnded, RelayEvent.stopped(.refused(.malformed)), "the relay refuses a dropToken from the Mac: malformed, and the Mac's client stops")
 		let macAgain = try RelayClient(relay: url, role: .mac(pairing), build: mac, signer: RelaySigner(relayKey), connector: connector, options: options())
 		let againEvents = Inbox(macAgain.events)
 		await macAgain.start()
@@ -293,6 +304,7 @@ final class SwappingConnector: RelayConnector {
 	private let inner: any RelayConnector
 	private let swap = Locked<(prefix: String, text: String)?>(nil)
 	private let done = Locked(false)
+	private let heard = Locked<[String]>([])
 
 	init(_ inner: any RelayConnector) { self.inner = inner }
 
@@ -304,6 +316,9 @@ final class SwappingConnector: RelayConnector {
 
 	/// Whether the swap was made.
 	var swapped: Bool { done.withLock { $0 } }
+
+	/// The relay's text messages on any socket once the swap was made, in order.
+	var answers: [String] { heard.withLock { $0 } }
 
 	func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
 		SwappingSocket(try await inner.connect(to: url, pairing: pairing), connector: self)
@@ -320,6 +335,11 @@ final class SwappingConnector: RelayConnector {
 		done.withLock { $0 = true }
 		return .text(replacement)
 	}
+
+	fileprivate func received(_ frame: RelayFrame) -> RelayFrame {
+		if case let .text(text) = frame, swapped { heard.withLock { $0.append(text) } }
+		return frame
+	}
 }
 
 final class SwappingSocket: RelaySocket {
@@ -332,7 +352,7 @@ final class SwappingSocket: RelaySocket {
 	}
 
 	func send(_ frame: RelayFrame) async throws { try await inner.send(connector.swapped(frame)) }
-	func receive() async throws -> RelayFrame { try await inner.receive() }
+	func receive() async throws -> RelayFrame { connector.received(try await inner.receive()) }
 	func close() { inner.close() }
 }
 

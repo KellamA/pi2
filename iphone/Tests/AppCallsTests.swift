@@ -270,7 +270,7 @@ struct AppCallsTests {
         var registrations = 0
         let registration = RemoteNotificationRegistration(
             register: { registrations += 1 }, needsPermission: { true },
-            requestPermission: { Issue.record("a launch with an existing pairing does not ask again") })
+            requestPermission: { Issue.record("a launch with an existing pairing does not ask again") }, center: NotificationCenter())
         let link = try Self.registrationLink()
         link.startPaired(Self.registrationRecord)
         registration.followPairing(link)
@@ -353,7 +353,7 @@ struct AppCallsTests {
             register: { registrations += 1 }, needsPermission: { true }, requestPermission: {
                 requests += 1
                 for await _ in waiting {}
-            })
+            }, center: NotificationCenter())
         let base = FakeFaceID()
         base.outcomes = [.cancelled, .cancelled]
         let faceID = PairingNotificationFaceID(notifications: registration, faceID: base)
@@ -376,7 +376,7 @@ struct AppCallsTests {
 
     @Test func endingThePairingUnregistersAndForgetsTheToken() async throws {
         var unregistrations = 0
-        let registration = RemoteNotificationRegistration(register: {}, unregister: { unregistrations += 1 })
+        let registration = RemoteNotificationRegistration(register: {}, unregister: { unregistrations += 1 }, center: NotificationCenter())
         let link = try Self.registrationLink()
         link.startPaired(Self.registrationRecord)
         link.onEnded = { _ in registration.pairingEnded() }
@@ -412,7 +412,8 @@ struct AppCallsTests {
     @Test func theDemoDoesNotRegisterOrAskForPushPermission() async throws {
         let registration = RemoteNotificationRegistration(
             register: { Issue.record("the demo does not register") }, unregister: { Issue.record("the demo does not unregister") },
-            needsPermission: { true }, requestPermission: { Issue.record("the demo does not ask for push permission") })
+            needsPermission: { true }, requestPermission: { Issue.record("the demo does not ask for push permission") },
+            center: NotificationCenter())
         let link = try Self.registrationLink()
         link.startPaired(Self.registrationRecord)
         link.session.connection = .demo
