@@ -27,6 +27,8 @@ struct Pi2App: App {
         let link = PhoneLink(session: session, keyring: keyring, store: store)
         let surfaces = PhoneSurfaces(link: link)
         surfaces.swept(swept)
+        // The same sweep in the background, for a phone not opened again: registered before the launch ends (#1208).
+        BackgroundSweep(store: store, swept: { [surfaces] in surfaces.swept($0) }).register()
         link.onEnded = { [surfaces] _ in
             registration.pairingEnded()
             surfaces.pairingEnded()
