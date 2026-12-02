@@ -14,7 +14,9 @@ import RemoteKit
 /// before the put (`putsInMailbox`, `OutboxItem.mailbox`): a put may be stored at the relay with its answer lost, and the
 /// same item sent again on the channel, which carries no nonce, would run twice. Where nothing of the item left the phone
 /// (no keys, a new Face ID key waiting, not sealed, the relay not ready, a put refused before it was sent) it answers
-/// `notCarried`, so that the item is not pinned to the mailbox for nothing. It keeps no state of its own.
+/// `notCarried`, so that the item is not pinned to the mailbox for nothing; `notReady` where the put found no relay
+/// ready, which stops the round, so that no other item is marked and waits for the relay too (#1254). It keeps no state
+/// of its own.
 struct PushMailbox: OutboxCourier {
     /// What one item needs, read as it is sent: the pairing's two ends and the three keys that write for them.
     struct Ends: Sendable {
@@ -85,9 +87,10 @@ struct PushMailbox: OutboxCourier {
                 method: item.method, params: params, pairing: ends.pairing, device: ends.device, id: id, at: at,
                 deviceKey: DeviceStatementSigner(ends.deviceKey),
                 presenceKey: Presigned(text: text, signature: signature, publicKey: try presenceKey(ends.presence)))
-            // Sealed for the Mac's record key, authenticated by the phone's (5.3).
+            // Padded to one of the mailbox's sizes (#1254), and sealed for the Mac's record key, authenticated by the
+            // phone's (5.3).
             sealed = try SealedItem.seal(
-                signed.plaintext, to: ItemAddress(pairing: ends.pairing, reader: .mac, id: id),
+                MailboxPadding.padded(signed.plaintext), to: ItemAddress(pairing: ends.pairing, reader: .mac, id: id),
                 readerKey: ends.macRecordKey, writerKey: ends.recordKey)
         } catch {
             // Not signed or not sealed: nothing left the phone.
@@ -97,7 +100,9 @@ struct PushMailbox: OutboxCourier {
             try await put(sealed, id, item.widens)
             return .inMailbox
         } catch is NotSent {
-            return .notCarried(Self.unreachable)
+            // The relay not ready within its wait, or none: no other item would go now, and each would be marked for the
+            // mailbox while it waits a while of its own, which iOS may cut short (#1254). The round stops here.
+            return .notReady(Self.unreachable)
         } catch {
             // It may be stored at the relay, its answer lost: it stays marked for the mailbox alone.
             return .unreachable(Self.unreachable)

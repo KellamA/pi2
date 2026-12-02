@@ -11,16 +11,26 @@ import Observation
 ///   session gives (`OutboxCourier`). What the Mac takes leaves the Outbox; what it refuses stays, saying why, with its
 ///   text to send again; what could not reach it stops the round, so nothing written later overtakes it. Rounds go one
 ///   at a time: a round asked for while another runs waits for it, so that the channel's courier and the mailbox's
-///   (#1207) never hold the same item at once.
+///   (#1207) never hold the same item at once. A round for the mailbox waits at most `roundWait` (#1254), then stops
+///   with nothing handed over (`busy`): its callers try again or say it is not sent yet, where a channel's round that
+///   hangs (`engine.call` has no limit of its own) would hold them as long as it does. The channel's round waits as long
+///   as it takes: it is the one that must go, and what it waits for, a mailbox put, ends within the relay client's limit,
+///   four seconds more for a notification action's wait for the relay, or, in Face ID's fallback mode, a Face ID prompt
+///   of a `MailboxCourier` round, which has no limit of its own.
 /// - **The mailbox** (#1207): an item a mailbox courier is handed is marked as one that goes only that way from then
 ///   on (`OutboxItem.mailbox`), before it goes; its place is then `inMailbox` until the Mac's receipt (`receipt`) says
 ///   whether it took it.
 /// - **Late**: an item the Mac has not taken within its lifetime (a day; an hour for one that widens reach, 4.3) is not
-///   sent, and says so.
+///   sent, and says so: that it was not sent, or, for one handed to the mailbox, that the Mac did not say whether it
+///   took it (`OutboxItem.expired`).
 @MainActor
 @Observable
 final class Outbox {
     static let limit = 50
+    /// How long a round for the mailbox waits for the round ahead of it (#1254).
+    static let roundWait: Duration = .seconds(10)
+    /// Why a round for the mailbox stopped before it began: another held the Outbox for `roundWait`.
+    static let busy = "Something else is on its way to your Mac, so this waits on this iPhone for now."
 
     /// What came of one round of sending.
     struct Report: Equatable, Sendable {
@@ -37,13 +47,16 @@ final class Outbox {
     let store: PhoneStore
     /// Whether a round of sending is under way.
     private(set) var sending = false
-    /// Rounds asked for while one ran, in order.
-    @ObservationIgnored private var queued: [CheckedContinuation<Void, Never>] = []
+    /// Rounds asked for while one ran, in order: each resumed with true when its turn comes, false when it gave up.
+    @ObservationIgnored private var queued: [(number: Int, turn: CheckedContinuation<Bool, Never>)] = []
+    @ObservationIgnored private var waiters = 0
     @ObservationIgnored private let now: @MainActor () -> Date
+    @ObservationIgnored private let roundWait: Duration
 
-    init(store: PhoneStore, now: @escaping @MainActor () -> Date = { Date() }) {
+    init(store: PhoneStore, now: @escaping @MainActor () -> Date = { Date() }, roundWait: Duration = Outbox.roundWait) {
         self.store = store
         self.now = now
+        self.roundWait = roundWait
     }
 
     /// The items, oldest first.
@@ -117,20 +130,24 @@ final class Outbox {
 
     /// Sends what waits, oldest first, one at a time, through `courier`: what it carries (`OutboxCourier.carries`), the
     /// rest left as it is. A round asked for while another is under way waits for it to end, then sends what is still
-    /// pending, so that nothing is handed over twice at once.
+    /// pending, so that nothing is handed over twice at once; a round for the mailbox waits `roundWait` at most, then
+    /// stops with nothing handed over (`busy`).
     @discardableResult
     func send(through courier: some OutboxCourier) async -> Report {
         var report = Report()
         guard store.isOpen else { return report }
-        while sending { await withCheckedContinuation { queued.append($0) } }
+        guard await turn(within: courier.putsInMailbox ? roundWait : nil) else {
+            report.stopped = Self.busy
+            return report
+        }
         guard store.isOpen else {
-            if !queued.isEmpty { queued.removeFirst().resume() }
+            passTurn()
             return report
         }
         sending = true
         defer {
             sending = false
-            if !queued.isEmpty { queued.removeFirst().resume() }
+            passTurn()
         }
         expire(into: &report)
         var handed: Set<String> = []
@@ -139,7 +156,7 @@ final class Outbox {
         while let next = items.first(where: { $0.isPending && !handed.contains($0.id) && courier.carries($0) }) {
             handed.insert(next.id)
             if next.isExpired(at: now()) {
-                guard update(next.id, { $0.state = .notSent($0.tooLate) }) else { break }
+                guard update(next.id, { $0.state = .notSent($0.expired) }) else { break }
                 report.notSent.append(next.id)
                 continue
             }
@@ -172,16 +189,52 @@ final class Outbox {
                 }
                 report.stopped = why
                 return report
-            case .notCarried:
+            case .notCarried, .notReady:
                 // Nothing of it left the phone: as it was before this round.
                 guard update(next.id, {
                     guard stillSending($0) else { return }
                     $0.state = .waiting
                     $0.mailbox = wasMailbox
                 }) else { return report }
+                // And nothing else would go now: the next is not marked for a wait of its own (#1254).
+                if case .notReady(let why) = outcome {
+                    report.stopped = why
+                    return report
+                }
             }
         }
         return report
+    }
+
+    /// Waits until no round is under way, `limit` at most (nil: for as long as it takes). True when it is this round's
+    /// turn; false when it gave up, having taken no turn.
+    private func turn(within limit: Duration?) async -> Bool {
+        let deadline = limit.map { ContinuousClock.now + $0 }
+        while sending {
+            waiters += 1
+            let number = waiters
+            let mine = await withCheckedContinuation { continuation in
+                queued.append((number, continuation))
+                guard let deadline else { return }
+                Task { [weak self] in
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                    self?.giveUp(number)
+                }
+            }
+            guard mine else { return false }
+        }
+        return true
+    }
+
+    /// The round that waited as `number` gives up, if it is still waiting.
+    private func giveUp(_ number: Int) {
+        guard let index = queued.firstIndex(where: { $0.number == number }) else { return }
+        queued.remove(at: index).turn.resume(returning: false)
+    }
+
+    /// The next round waiting goes.
+    private func passTurn() {
+        if !queued.isEmpty { queued.removeFirst().turn.resume(returning: true) }
     }
 
     /// The Mac's receipt for an item it found in its mailbox (5.3): taken, or refused with why ("This is no longer
@@ -209,9 +262,9 @@ final class Outbox {
         for item in items where item.isExpired(at: date) {
             switch item.state {
             case .waiting, .sending:
-                if update(item.id, { $0.state = .notSent($0.tooLate) }) { report.notSent.append(item.id) }
+                if update(item.id, { $0.state = .notSent($0.expired) }) { report.notSent.append(item.id) }
             case .inMailbox:
-                if update(item.id, { $0.state = .notSent("Your Mac did not say whether it took this before it was too late. Check on your Mac before sending it again.") }) {
+                if update(item.id, { $0.state = .notSent(OutboxItem.unsaid) }) {
                     report.notSent.append(item.id)
                 }
             case .notSent:

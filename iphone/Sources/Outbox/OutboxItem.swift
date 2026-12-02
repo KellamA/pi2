@@ -46,7 +46,7 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     var tries: Int
     /// Handed to the relay's mailbox at least once (#1207), by either courier that puts there (`MailboxCourier`, and
     /// `PushMailbox` for a notification action's round): set before the first `put`, never taken back once a put may
-    /// have reached the relay; taken back only when the courier says nothing of it left the phone (`notCarried`). From then on it goes only through the mailbox, never on the channel: the engine takes a
+    /// have reached the relay; taken back only when the courier says nothing of it left the phone (`notCarried`, `notReady`). From then on it goes only through the mailbox, never on the channel: the engine takes a
     /// mailbox item once, by its nonce (this id, 4.3), but a request on the channel carries no nonce, so the same item by
     /// both ways could be run twice (a Stop twice would stop a later run). Nil in items kept before it existed.
     var mailbox: Bool? = nil
@@ -58,12 +58,22 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
         date.timeIntervalSince(writtenAt) > lifetime
     }
 
-    /// What the person reads when it waited too long.
+    /// What the person reads when it waited too long, never handed to the mailbox.
     var tooLate: String {
         widens
             ? "Not sent: more than an hour passed before your Mac could take it. Send it again if it still matters."
             : "Not sent: more than a day passed before your Mac could take it. Send it again if it still matters."
     }
+
+    /// What the person reads when its lifetime passed with no word from the Mac. One handed to the mailbox (`mailbox`)
+    /// may be stored there and taken, even if it waits here unanswered (its put's answer lost, or refused by a relay
+    /// that may lie): it is not said to be unsent (#1254).
+    var expired: String {
+        mailbox == true ? Self.unsaid : tooLate
+    }
+
+    /// What the person reads of an item that may have reached the Mac's mailbox, once the Mac can no longer take it.
+    static let unsaid = "Your Mac did not say whether it took this before it was too late. Check on your Mac before sending it again."
 
     /// Its parameters, to send.
     var parameters: [String: Any] {
