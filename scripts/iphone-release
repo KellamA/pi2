@@ -355,6 +355,12 @@ written=$(jq -r --argjson checked "$CHECKED_SETTINGS" '
 				"\($where): \(.key) names the architecture (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
 			  elif names("CURRENT_SLICE|CURRENT_SLICE_UNVERSIONED|CURRENT_TARGET_TRIPLE|CURRENT_TARGET_TRIPLE_UNVERSIONED") then
 				"\($where): \(.key) names the target triple (\($shown)), which Xcode'\''s read of the settings does not resolve as the archive would"
+			  # The other spellings of a reference (the security read of #1181): Xcode still takes the deprecated `$NAME`, and
+			  # a name built from parts (`$(CURRENT_$(X)ARCH)`, `$($(NAME))`), so the scans above would miss the architecture
+			  # or the triple named either way; the read resolves both to nothing while a build compiled them in. Refused
+			  # whatever the name: the project has neither, and only `$(NAME)` and `${NAME}` with a plain name are read here.
+			  elif $texts | any(test("\\$[A-Za-z_]") or test("\\$[({]\\s*[A-Za-z0-9_]*\\$")) then
+				"\($where): \(.key) names a setting without brackets, or by a name built from parts (\($shown)), which Xcode'\''s read of the settings may not resolve as the archive would: write $(NAME) with a plain name"
 			  else empty end)),
 	($o[] | select(.isa == "PBXFileReference")
 		| select(((((.path // "") + " " + (.name // "")) | ascii_downcase | test("\\.xcconfig( |$)"))
@@ -548,7 +554,13 @@ app_bundle="$archive/Products/Applications/pi2.app"
 signed_problems=""
 add_signed_problem() { signed_problems+="${signed_problems:+$'\n'}$1"; }
 # Anything in the folders a bundle is embedded in, and any app, extension or XPC service anywhere in the app, nested in
-# another bundle too (#1167, from #1153's security read): each would be signed and uploaded with the app, unread.
+# another bundle too (#1167, from #1153's security read): each would be signed and uploaded with the app, unread. A
+# listing that fails, such as on a folder that cannot be read, would hide what that folder holds: refused (#1181's read).
+if ! find "$app_bundle" -mindepth 1 \( -iname '*.app' -o -iname '*.appex' -o -iname '*.xpc' \) \
+	>"$temporary/bundles" 2>"$temporary/bundles.err"; then
+	why=$(head -n 3 "$temporary/bundles.err" | while IFS= read -r line; do printf '%s; ' "${line//"$app_bundle"\//}"; done)
+	add_signed_problem "could not list every bundle in the app, so what it holds is not known: ${why:-find failed}"
+fi
 while IFS= read -r bundle; do
 	case $bundle in
 		PlugIns/NotificationService.appex | PlugIns/Widgets.appex | PlugIns/ShareExtension.appex) ;;
@@ -563,8 +575,7 @@ done < <({
 			echo "$folder/${bundle##*/}"
 		done
 	done
-	find "$app_bundle" -mindepth 1 \( -iname '*.app' -o -iname '*.appex' -o -iname '*.xpc' \) 2>/dev/null |
-		while IFS= read -r bundle; do echo "${bundle#"$app_bundle"/}"; done
+	while IFS= read -r bundle; do echo "${bundle#"$app_bundle"/}"; done <"$temporary/bundles"
 } | awk '!seen[$0]++')
 for entry in "${TARGETS[@]}"; do
 	IFS='|' read -r target _ id entitlements info_plist <<<"$entry"

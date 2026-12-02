@@ -221,6 +221,7 @@ if [[ " $* " == *" archive "* ]]; then
 		missing) rm -rf "$app/PlugIns/Widgets.appex" ;;
 		unsigned) rm -f "$app/PlugIns/ShareExtension.appex/signed.json" ;;
 		no-plist) rm -f "$app/PlugIns/Widgets.appex/Info.plist" ;;
+		unreadable) mkdir -p "$app/Locked/Hidden.appex" && chmod 000 "$app/Locked" ;;
 	esac
 fi
 exit 0
@@ -627,6 +628,25 @@ expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names the
 expect_err "target Widgets (Release): PI2_B names the target triple (\${CURRENT_TARGET_TRIPLE})"
 expect_err "target Widgets (Release): PI2_C names the target triple (\$(CURRENT_TARGET_TRIPLE_UNVERSIONED:lower))"
 expect_err "target ShareExtension (Release): PI2_D names the target triple (-D \$(CURRENT_SLICE))"
+expect_settings_calls 2
+# The other spellings of a reference (#1181's security read): Xcode still takes the deprecated `$NAME`, inside another
+# reference too, and a name built from parts; its read resolves each to nothing while a build compiled each in. Any
+# value of the kind is refused, whatever the name.
+reset_repo
+release_setting project 'PI2_FLAG_arm64 = DEBUG;'
+release_setting project 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(PI2_FLAG_$CURRENT_ARCH)";'
+release_setting Widgets 'PI2_A = "$(PI2_FLAG_$(CURRENT_$(PI2_NOTHING)ARCH))";'
+release_setting Widgets 'PI2_NAME = CURRENT_ARCH;'
+release_setting ShareExtension 'PI2_B = "$(PI2_FLAG_$($(PI2_NAME)))";'
+release_setting ShareExtension 'PI2_C = "-D $CURRENT_TARGET_TRIPLE";'
+release_setting pi2 'PI2_D = "${PI2_FLAG_${CONFIGURATION}}";'
+run "references spelled without brackets or with a name built from parts" --dry-run
+expect_status 1
+expect_err "the project (Release): SWIFT_ACTIVE_COMPILATION_CONDITIONS names a setting without brackets, or by a name built from parts (\$(PI2_FLAG_\$CURRENT_ARCH)), which Xcode's read of the settings may not resolve as the archive would"
+expect_err "target Widgets (Release): PI2_A names a setting without brackets, or by a name built from parts"
+expect_err "target ShareExtension (Release): PI2_B names a setting without brackets, or by a name built from parts"
+expect_err "target ShareExtension (Release): PI2_C names a setting without brackets, or by a name built from parts"
+expect_err "target pi2 (Release): PI2_D names a setting without brackets, or by a name built from parts"
 expect_settings_calls 2
 # Names that only begin like the triple's are not it, and an SDK and a configuration together are conditions it reads.
 reset_repo
@@ -1052,6 +1072,13 @@ expect_calls 1
 PLIST_EDIT='.CFBundleVersion = "42" | .DTPlatformName = "iphoneos"' run "Info.plist files built with Xcode's own keys" --build 42
 expect_status 0
 expect_calls 2
+# A folder in the app that cannot be read hides what it holds from the listing (#1181's security read): refused.
+ARCHIVE_EDIT=unreadable AFTER_ARCHIVE=1 run "an archive with a folder that cannot be read" --build 42
+chmod 700 "$T/repo/iphone/build/release/pi2-0.1-42.xcarchive/Products/Applications/pi2.app/Locked" 2>/dev/null
+expect_status 1
+expect_err "could not list every bundle in the app"
+expect_err "Locked"
+expect_calls 1
 ARCHIVE_EDIT=missing AFTER_ARCHIVE=1 run "an archive without the widgets" --build 42
 expect_status 1
 expect_err "Widgets (dev.pi2.ios.widgets): the archive has no Products/Applications/pi2.app/PlugIns/Widgets.appex"
