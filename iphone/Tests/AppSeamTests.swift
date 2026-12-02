@@ -48,6 +48,7 @@ struct AppSeamTests {
             (.conversation(9), ConversationView.self),
             (.needs(), NeedsView.self),
             (.needs(project: "p-1"), NeedsView.self),
+            (.needs(project: "p-1", need: "n-2"), NeedsView.self),
             (.work(project: "p-1"), WorkView.self),
             (.work(project: "p-1", item: 12), WorkView.self),
             (.pullRequest(project: "p-1", number: 7), PullRequestView.self),

@@ -43,7 +43,7 @@ The start-up's decisions are tested in `iphone/Tests/AppStartTests.swift`: which
 | `.project(id, tab: .chat)` | A project's hub on a tab: `HubTab` `.chat`, `.now`, `.work`, `.more` | `HubView(projectID: String, tab: HubTab)` | `Hub/` | #688 |
 | `.dashboard(project: id?)` | The Dashboard's pages, opened at a project's | `DashboardView(projectID: String?)` | `Dashboard/` | #688 |
 | `.conversation(id)` | A conversation on its own screen | `ConversationView(conversationID: Int)` | `Conversation/` | #687 |
-| `.needs(project: id?)` | What needs the person, of one project or all | `NeedsView(projectID: String?)` | `Needs/` | #686 |
+| `.needs(project: id?, need: id?)` | What needs the person, of one project or all, opened at a card when a widget or a notification named one | `NeedsView(projectID: String?, needID: String?)` | `Needs/` | #686, #1209 |
 | `.work(project: id, item: n?)` | A project's work list (the hub's Work tab, inline), or a piece of work by its number | `WorkView(projectID: String, itemID: Int?)` | `Work/` | #694 |
 | `.pullRequest(project: id, number: n, file: path?)` | A pull request, opened from Work, or one file's diff by its path | `PullRequestView(projectID: String, number: Int, file: String?)` | `PullRequest/` | #695 |
 | `.board(project: id, page: .agents)` | A board page the hub's More tab lists: `BoardPage` `.agents`, `.rules`, `.notes`, `.branches` | `BoardView(projectID: String, page: BoardPage)` | `Board/` | #696 |
@@ -202,7 +202,7 @@ Run them all with `xcodebuild test` and the same arguments as `build` above, or 
 - **`WidgetsSnapshot`**: counts and names only, made from the client's `needs`, `activity`, `projects`, `allAgents`, `usage` and `extras["limits"]`: how many things wait and who asks (a notification's title, never the card's text), the agents at work and their projects, today's spending and the plan's windows.
 - **`WidgetsFile`**: `widgets.json` in the app group's container (`WidgetsFile.appGroup`), protected until the first unlock, out of backups; not drawn after seven days without the Mac. An unsigned build has no app group, so its widgets say "Open pi² to show … here."
 - **`WidgetsPublisher`**: what `App/` calls (`PhoneSurfaces`): `update(_:)` whenever those values change while a Mac is paired and the session is connected or out of reach, `flush()` when the app leaves the foreground, `clear()` when the store is wiped (or its sweep wipes the Mac's state), the pairing ends or the demo starts. It writes only a real change, then asks WidgetKit to draw again.
-- **`WidgetsLink`**: where a tap opens the app, `pi2-widget://needs?project=…`, `conversation?id=…`, `dashboard`, `usage`, which `App/` maps to its routes in `onOpenURL` (`WidgetsLink.route`).
+- **`WidgetsLink`**: where a tap opens the app, `pi2-widget://needs?project=…&need=…`, `conversation?id=…`, `dashboard`, `usage`, which `App/` maps to its routes in `onOpenURL` (`WidgetsLink.route`). A Needs you tap carries the card's id and the screen opens at it (#1209); a notification's tap does the same from the record the extension kept of it.
 - **Private on the Lock Screen and in StandBy** (`WidgetsPrivacy`): every name and number there is `privacySensitive`, and a bar, a gauge or an agent's colour draws nothing while iOS redacts the widget.
 - **Pictures**: `WidgetsTests.everyWidgetDrawsInEveryFamily` draws each widget in every family, light, dark, at the largest text and locked, from the demo's recording, with `ImageRenderer`; make `app/build/shots/699/` first to keep them.
 

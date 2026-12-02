@@ -7,12 +7,17 @@ import SwiftUI
 /// (`RouteView(.needs(), placement: .inline)`), where it draws the cards alone, under the header the screen around it
 /// draws ("Needs you · N"), and nothing at all when nothing waits.
 /// A card whose call is taller than its box opens on a screen of its own, with the whole call.
+/// A screen opened from outside — a tap on a widget or a notification that names a card — opens scrolled to that card
+/// (`needID`, #1209, #699).
 struct NeedsView: View {
     /// The project whose cards it shows, as `ProjectRow.id`; nil for every project's.
     let projectID: String?
+    /// The card to open at, by its need's id: the one a widget or a notification named. Nil for the top of the list.
+    let needID: String?
 
-    init(projectID: String? = nil) {
+    init(projectID: String? = nil, needID: String? = nil) {
         self.projectID = projectID
+        self.needID = needID
     }
 
     @Environment(AppSession.self) private var session
@@ -20,10 +25,20 @@ struct NeedsView: View {
     @Environment(\.placement) private var placement
     /// The card opened on a screen of its own, by its need's id.
     @State private var opened: OpenedNeed?
+    /// Whether the screen has already gone to the card it was opened at: the list is drawn again as the Mac's needs
+    /// change, and the person's own scrolling is not taken back after the first look.
+    @State private var wentToCard = false
 
     private var source: NeedsSource { NeedsSource(session.engine) }
     private var needs: [NeedItem] { source.shown(in: projectID) }
     private var projectName: String? { projectID.flatMap { id in session.engine.projects.first { $0.id == id }?.name } }
+
+    /// The card the screen opens at, once it is among those drawn: the one named, or nil when nothing named one, or it is
+    /// not there (answered or withdrawn since, which says so at the top of the list).
+    static func card(_ needID: String?, among ids: [String]) -> String? {
+        guard let needID, !needID.isEmpty, ids.contains(needID) else { return nil }
+        return needID
+    }
 
     var body: some View {
         Group {
@@ -50,44 +65,64 @@ struct NeedsView: View {
     // MARK: - A screen of its own
 
     private var screen: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if let projectName {
-                    Text("In \(projectName)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if let projectName {
+                        Text("In \(projectName)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    NeedsConnectionLine(status: session.engine.status, connection: session.connection)
+                    if let notSent = surfaces?.notificationNotSent {
+                        // A notification's button did nothing (#1084, #1077): said here, where the real cards are.
+                        Label(notSent.words, systemImage: "exclamationmark.shield")
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                    }
+                    #if DEBUG
+                    NeedsSamples.note
+                    #endif
+                    cards
                 }
-                NeedsConnectionLine(status: session.engine.status, connection: session.connection)
-                if let notSent = surfaces?.notificationNotSent {
-                    // A notification's button did nothing (#1084, #1077): said here, where the real cards are.
-                    Label(notSent.words, systemImage: "exclamationmark.shield")
-                        .font(.subheadline)
-                        .foregroundStyle(.orange)
-                }
-                #if DEBUG
-                NeedsSamples.note
-                #endif
-                cards
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-        }
-        .onDisappear { surfaces?.notificationNotSent = nil }
-        .background(Color(.systemGroupedBackground))
-        #if DEBUG
-        .defaultScrollAnchor(NeedsSamples.bottom ? .bottom : .top)
-        #endif
-        .overlay {
-            if needs.isEmpty {
-                ContentUnavailableView {
-                    Label("Nothing needs you", systemImage: "checkmark.circle")
-                } description: {
-                    Text(projectName.map { "Nothing in \($0) waits for an answer." } ?? "No agent waits for an answer.")
+            .onChange(of: needs.map(\.id), initial: true) { _, ids in
+                goToCard(among: ids, in: scroll)
+            }
+            .onDisappear { surfaces?.notificationNotSent = nil }
+            .background(Color(.systemGroupedBackground))
+            #if DEBUG
+            .defaultScrollAnchor(NeedsSamples.bottom ? .bottom : .top)
+            #endif
+            .overlay {
+                if needs.isEmpty {
+                    ContentUnavailableView {
+                        Label("Nothing needs you", systemImage: "checkmark.circle")
+                    } description: {
+                        Text(projectName.map { "Nothing in \($0) waits for an answer." } ?? "No agent waits for an answer.")
+                    }
                 }
             }
+            .navigationTitle("Needs you")
+            .navigationBarTitleDisplayMode(.large)
         }
-        .navigationTitle("Needs you")
-        .navigationBarTitleDisplayMode(.large)
+    }
+
+    /// Opens at the card a widget or a notification named, once it is drawn (#1209): the first time only, so that a card
+    /// answered while the screen is open does not move the person. The list is laid out from the scroll view's first pass,
+    /// which can come after this is asked for, so the scroll is asked for again a moment later; the second lands where the
+    /// first did when it landed.
+    private func goToCard(among ids: [String], in scroll: ScrollViewProxy) {
+        guard !wentToCard, placement == .screen, let card = Self.card(needID, among: ids) else { return }
+        wentToCard = true
+        Task { @MainActor in
+            for attempt in 0..<2 {
+                if attempt > 0 { try? await Task.sleep(for: .milliseconds(250)) }
+                withAnimation { scroll.scrollTo(card, anchor: .center) }
+            }
+        }
     }
 
     // MARK: - Inline, at the top of another screen
@@ -112,6 +147,8 @@ struct NeedsView: View {
                 projectName: projectID == nil ? source.projectName(need.projectId) : nil,
                 open: { opened = OpenedNeed(id: need.id) }
             )
+            // Where a widget's or a notification's tap lands (#1209).
+            .id(need.id)
         }
     }
 }

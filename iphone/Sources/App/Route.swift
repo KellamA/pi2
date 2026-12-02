@@ -13,8 +13,9 @@ enum Route: Hashable, Sendable {
     case dashboard(project: String? = nil)
     /// A conversation on its own screen: an orchestrator's or an agent's (#687, `Conversation/`), by its id.
     case conversation(Int)
-    /// What needs the person, of one project or of all (#686, `Needs/`).
-    case needs(project: String? = nil)
+    /// What needs the person, of one project or of all (#686, `Needs/`), opened at a card by its need's id when a tap
+    /// from outside names one: a widget or a notification is about a card (#1209, #699).
+    case needs(project: String? = nil, need: String? = nil)
 
     /// A project's work list, the hub's Work tab, opened at a piece of work by its number, or the list (#694, `Work/`).
     case work(project: String, item: Int? = nil)
@@ -50,6 +51,15 @@ enum Route: Hashable, Sendable {
     /// What the person wrote while the Mac was out of reach, each saying whether it went (#692, `Outbox/`): from the line
     /// under the projects list that counts what waits.
     case outbox
+}
+
+extension Route {
+    /// The same screen, opened at the card this need names: a tap on a notification opens Needs you at the card it is
+    /// about, with no further tap (#1209). A route that is not Needs you, or a need that names nothing, is as it was.
+    func at(need: String?) -> Route {
+        guard case .needs(let project, _) = self, let need, !need.isEmpty else { return self }
+        return .needs(project: project, need: need)
+    }
 }
 
 /// The board's pages a project's hub lists under More (docs/design/iphone.md, "A project's hub"), besides its settings.
@@ -110,7 +120,7 @@ struct RouteView: View {
         case .project(let id, let tab): HubView(projectID: id, tab: tab)
         case .dashboard(let project): DashboardView(projectID: project)
         case .conversation(let id): ConversationView(conversationID: id)
-        case .needs(let project): NeedsView(projectID: project)
+        case .needs(let project, let need): NeedsView(projectID: project, needID: need)
         case .work(let project, let item): WorkView(projectID: project, itemID: item)
         case .pullRequest(let project, let number, let file): PullRequestView(projectID: project, number: number, file: file)
         case .board(let project, let page): BoardView(projectID: project, page: page)

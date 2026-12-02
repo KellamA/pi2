@@ -286,7 +286,8 @@ final class PhoneSurfaces {
     /// the notification names; with none, all of Needs you, and nothing is answered (#1084).
     func pushTapped(_ response: PushResponse) {
         let record = PushNoticeCheck.record(for: response, in: noticeRecords, pairing: pairing(), now: Date())
-        pendingRoute = response.route(record)
+        // The card the record names is the card the tap opens at, not just its project's Needs you (#1209).
+        pendingRoute = response.route(record).at(need: record?.need)
         // A button that would answer, on a notification with no record that offers it: nothing is sent, and the person
         // is told so on Needs you, rather than left to think they answered (what they typed stays on the phone).
         if let action = response.action, action != .open, record.map({ PushNoticeCheck.offers(action, $0) }) != true {
@@ -427,11 +428,11 @@ extension PushMailbox {
 }
 
 extension WidgetsLink {
-    /// The app's screen for a widget's link (docs/iphone-app.md, "The widgets"). `.needs` carries the card too, which the
-    /// Needs screen does not scroll to yet.
+    /// The app's screen for a widget's link (docs/iphone-app.md, "The widgets"). `.needs` names the card it counts, and
+    /// the screen opens at it (#1209).
     var route: Route {
         switch self {
-        case .needs(let project, _): .needs(project: project)
+        case .needs(let project, let need): .needs(project: project, need: need)
         case .conversation(let id): .conversation(id)
         case .dashboard(let project): .dashboard(project: project)
         case .usage: .usage
