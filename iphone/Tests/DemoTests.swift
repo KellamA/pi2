@@ -987,3 +987,63 @@ extension DemoTests {
         #expect(transport.world.unanswered.isEmpty)
     }
 }
+
+// MARK: - What the demo gives the widgets and the Live Activity (#1210)
+
+extension DemoTests {
+    /// The two things pi² draws outside its own screens get the demo's own numbers with no Mac (docs/iphone.md 9.4,
+    /// "the Live Activity and widgets with demo numbers"; docs/iphone-app.md, "The demo mode"): the widgets' file holds
+    /// the demo's needs, agents at work and spending, and a project's Live Activity is counted from the demo's recording
+    /// by the same code that counts the Mac's. Leaving the demo takes them away, so nothing of the demo stays where a
+    /// Mac's numbers go.
+    @Test func theDemosWidgetsAndLiveActivityShowTheDemosNumbers() async throws {
+        let (session, _) = try await demo()
+        let engine = session.engine
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "widgets-1210-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = WidgetsFile(folder: folder)
+        let control = AppCallsTests.StandInActivities()
+        let surfaces = PhoneSurfaces(
+            session: session, widgets: WidgetsPublisher(file: file, reload: {}), share: nil, paired: { false },
+            lastHeard: { nil }, activityControl: control, activitiesFile: nil)
+        defer { file.remove() }
+
+        // The widgets, as the app leaves the foreground with the demo on.
+        surfaces.movedToBackground()
+        let written = try #require(file.read(), "the demo's widgets were written")
+        #expect(written.macName == DemoTransport.macName, "the demo says which Mac it is not")
+        #expect(written.needs.count == engine.needs.count)
+        #expect(written.needs.newest.map(\.id) == engine.needs.sorted { $0.createdAt > $1.createdAt }.prefix(WidgetsSnapshot.named).map(\.id))
+        // An agent at work in a project, and no chat among them.
+        let runs = engine.activity.filter { $0.chat != true }
+        #expect(!written.working.isEmpty)
+        #expect(written.working.reduce(0) { $0 + $1.runs } <= runs.count)
+        for worker in written.working {
+            #expect(worker.projectName != nil && engine.allAgents.contains { $0.id == worker.agentID })
+        }
+        let usage = try #require(engine.usage)
+        #expect(written.spending?.todayCost == usage.today.cost && written.spending?.todayTokens == usage.today.tokens)
+        #expect(written.spending?.dailyBudget == usage.budget.daily)
+        // The recording holds no plan (`limits` names no provider), so the spending widget draws no window in the demo
+        // either: nothing is made up for it.
+        #expect(written.spending?.windows.isEmpty == true)
+
+        // A project's Live Activity: the demo's numbers, counted as the Mac's are.
+        let project = try #require(engine.projects.first { $0.name == "Demo project" })
+        await surfaces.activities.turnOn(project)
+        #expect(control.calls == ["start \(project.name)"])
+        let started = try #require(control.running[project.id], "the demo's numbers reached iOS")
+        let counted = ProjectActivities.State.counted(projectID: project.id, activity: engine.activity, needs: engine.needs, finished: 0, at: Date())
+        #expect(started.working == counted.working && started.working > 0)
+        #expect(started.needs == counted.needs)
+        #expect(started.finished == 0)
+        #expect(abs(started.date.timeIntervalSinceNow) < 60, "dated now, since the demo's state is the demo's own")
+
+        // The demo left: the widgets go back to saying to open pi², and nothing of the demo's stays in the file.
+        session.connection = .notPaired
+        #expect(try await eventually { surfaces.movedToBackground(); return file.read() == nil })
+        await surfaces.activities.turnOff(project.id)
+        #expect(control.running.isEmpty)
+    }
+}

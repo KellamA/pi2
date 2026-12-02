@@ -65,7 +65,7 @@ struct AppCallsTests {
         #expect(widgets.file.read() == nil)
     }
 
-    @Test func nothingIsWrittenBeforePairingNorInTheDemo() async throws {
+    @Test func nothingIsWrittenBeforePairingAndTheDemoBringsItsOwnNumbers() async throws {
         let session = try await Self.replay()
         let widgets = try Widgets()
         let surfaces = PhoneSurfaces(session: session, widgets: widgets.publisher, paired: { false }, lastHeard: { nil })
@@ -73,13 +73,23 @@ struct AppCallsTests {
         surfaces.movedToBackground()
         #expect(widgets.file.read() == nil, "not paired")
 
-        // Paired, then the demo: its values are not the Mac's, and the file goes.
+        // Paired, then the demo: the Mac's numbers go, and the demo's own are written in their place (#1210).
         let paired = try await Self.replay()
         let file = try Widgets()
         let following = PhoneSurfaces(session: paired, widgets: file.publisher, paired: { true }, lastHeard: { nil })
         #expect(await Wait.until { following.movedToBackground(); return file.file.read() != nil })
+        #expect(file.file.read()?.macName == "Recorded Mac", "the Mac's")
+
+        // The demo stands in for a Mac of its own (its numbers, its name): they are written where the Mac's were.
+        paired.macName = nil
         paired.connection = .demo
-        #expect(await Wait.until { file.file.read() == nil })
+        #expect(await Wait.until { following.movedToBackground(); return file.file.read()?.macName == DemoTransport.macName })
+        #expect(file.file.read()?.needs.count == paired.engine.needs.count)
+        #expect((file.file.read()?.heardAt.timeIntervalSinceNow ?? -1_000) > -60, "dated now")
+
+        // The demo left: nothing of it stays where a Mac's numbers go.
+        paired.connection = .notPaired
+        #expect(await Wait.until { following.movedToBackground(); return file.file.read() == nil })
     }
 
     @Test func outOfReachTheWidgetsSayWhenTheMacWasLastHeard() async throws {
