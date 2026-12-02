@@ -43,7 +43,7 @@ import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { deviceRequestsListed, MAX_OTHER_FROM_A_DEVICE } from "../src/answers.ts";
 import { NOT_PRESENTED } from "../src/presented.ts";
 import { forTheHelper } from "../src/answers.ts";
-import { activeDevices, devicesEvent, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
+import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
 import { helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
@@ -52,7 +52,7 @@ import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
-import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
+import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
@@ -659,14 +659,16 @@ class Phone {
 	id = "";
 	readonly name: string;
 	readonly build: string;
+	readonly system: string;
 
-	constructor(name = "Alex's iPhone", build = "7") {
+	constructor(name = "Alex's iPhone", build = "7", system = "iOS 27.1") {
 		this.name = name;
 		this.build = build;
+		this.system = system;
 	}
 
 	description() {
-		return { name: this.name, model: "iPhone 17 Pro", system: "iOS 27.1", build: this.build, deviceKey: spki(this.device.publicKey), presenceKey: spki(this.presence.publicKey), channelKey: b64url(this.channel), recordKey: spki(this.record.publicKey) };
+		return { name: this.name, model: "iPhone 17 Pro", system: this.system, build: this.build, deviceKey: spki(this.device.publicKey), presenceKey: spki(this.presence.publicKey), channelKey: b64url(this.channel), recordKey: spki(this.record.publicKey) };
 	}
 
 	/** The `pair` line's content, with App Attest's stand-in made for this key and channel unless told otherwise. */
@@ -1933,7 +1935,7 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 			phone.id = device;
 			const attachBinding = randomBytes(32);
 			const attached = await checkAttach({ attach: phone.attach({ pairing, challenge: attachChallenge().challenge, binding: attachBinding }), binding: b64url(attachBinding), path: "relay" });
-			return { paired: told.find((event) => event.kind === "paired"), attached, stored: devicesState().devices.find((one) => one.id === device) };
+			return { paired: told.find((event) => event.kind === "paired"), attached, stored: devicesState().devices.find((one) => one.id === device), pairing, pairedOn: devicesState().pairedOn };
 		} finally {
 			await harness.close(context);
 		}
@@ -1959,7 +1961,14 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	await assert.rejects(pairOnce(true, { ...testFlight, validationCategory: 3 }), /not launched as a TestFlight or App Store build of pi² for iPhone \(Apple's launch category: 3\)/, "a release engine refuses a development build");
 	await assert.rejects(pairOnce(true, development), /App Attest: The attestation comes from an App Attest environment that is not taken/, "and App Attest's development environment");
 	assert.ok((await pairOnce(false, development)).paired, "a development engine takes both");
-	step("a TestFlight build on iOS 27 (production, category 2, build 20261202.1305) pairs and attaches with a release engine and a development one, and so does an App Store build (4); category 1, 5, 6, 10 and none are refused by both, a development build (3) by a release engine, and a twelve-digit build by both");
+	// The system as the phone gives it, cut there to 128 bytes (`KeyNeeds.swift`), as RemoteKit reads the pair line (#1188).
+	const longest = `iOS ${"9".repeat(124)}`;
+	const long = await pairOnce(false, development, new Phone("Alex's iPhone", build, longest));
+	assert.equal(long.stored?.system, longest, "a system of 128 bytes, as the phone sends one at most, pairs");
+	await assert.rejects(pairOnce(false, development, new Phone("Alex's iPhone", build, `${longest}9`)), /The claim's name, model, system or build is not one/, "and 129 bytes is refused");
+	// The commit that pairs a phone marks the pairing as one a phone was paired on (#1188).
+	assert.equal(long.pairedOn, long.pairing, "the pairing is marked as paired on");
+	step("a TestFlight build on iOS 27 (production, category 2, build 20261202.1305) pairs and attaches with a release engine and a development one, and so does an App Store build (4); category 1, 5, 6, 10 and none are refused by both, a development build (3) by a release engine, and a twelve-digit build by both; a system of 128 bytes pairs, 129 does not, and the commit that pairs marks the pairing (#1188)");
 }
 
 // ---- The same claim in a release-laid-out engine: refused, with both switches set and the copy's folders there (10)
@@ -2730,6 +2739,29 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.ok(devicesEvent().relayWordAwaited === undefined && helperWanted() === false, "pi² Remote could not be asked: nothing awaited, nothing wanted");
 	step("with a pairing held and no phone, a new relay address or the page opening has pi² Remote asked where the pairing is registered, without holding the request: wanted meanwhile, the page told no code is offered until it says, then told where; not asked again while a word is kept, nor within the minute; a pi² Remote that cannot start leaves nothing awaited (#1199)");
 
+	// (7b) devices.set from a connection that is not the app (#1188, #1220's second security read): any connection may
+	// send one that changes nothing or turns a switch off, and that starts no pi² Remote, which would connect to the relay
+	// as this Mac; a change only the person can make (an address, a switch turned on) still has it asked.
+	await from(b64url(randomBytes(16)), []);
+	kept = null;
+	readies = 0;
+	Object.assign(remoteHooks, {
+		ready: async () => {
+			readies += 1;
+			return { addresses: [] };
+		},
+		relayWord: async () => null,
+	});
+	for (const params of [{}, { direct: false }, { on: true, relay: true }, { home: false }]) {
+		await deviceRequests["devices.set"]!(params, client);
+		await tick();
+		assert.ok(readies === 0 && devicesEvent().relayWordAwaited === undefined && !helperWanted(), `pi² Remote not started for ${JSON.stringify(params)}`);
+	}
+	await deviceRequests["devices.set"]!({ home: true }, client);
+	await tick();
+	assert.equal(readies, 1, "a switch turned on, which only the app may send: pi² Remote asked");
+	step("devices.set changing nothing, or only turning a switch off, as any connection to the engine's socket may, starts no pi² Remote; a switch turned on, which only the app may send, has it asked (#1188)");
+
 	// From here, a pairing this engine registers at `at`, with pi² Remote's word that it is registered here.
 	const hereWord = (state: string, more: Record<string, unknown> = {}) => ({ available: state === "ready", state, registered: "here", address: at, ...more });
 	Object.assign(remoteHooks, {
@@ -2857,6 +2889,117 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.ok(reached !== unreached && reached === registers[0], "the relay answering: a new pairing");
 	await cancel();
 	step("past nine minutes, a pairing this engine registered is kept while the relay is down or silent, so that a code still opens at home; registered anew once the relay answers this Mac (#1220's security read)");
+
+	// (12) renewPairing's own check that no code is open on the pairing it forgets (#1188, #1220's second security read):
+	// a second code opens on the pairing, still young by its own clock, while the first, past nine minutes, is inside the
+	// commit that forgets it. The first's placeholder is already past its own check then, so only renewPairing's check
+	// inside the commit can see the second's window.
+	const renewing = await registerFresh();
+	first = hereWord("ready");
+	settled = hereWord("ready");
+	reset();
+	const unshifted = Date.now;
+	const commitAsBefore = harness.commit.bind(harness);
+	let secondPayload: string | null = null;
+	(harness as unknown as { commit: typeof commitAsBefore }).commit = (async (body: Parameters<typeof commitAsBefore>[0], ...rest: unknown[]) => {
+		if (secondPayload === null) {
+			const shifted = Date.now;
+			Date.now = unshifted;
+			try {
+				secondPayload = ((await deviceRequests["devices.pairStart"]!({}, client)) as { payload: string }).payload;
+			} finally {
+				Date.now = shifted;
+			}
+		}
+		return commitAsBefore(body, ...(rest as [typeof context]));
+	}) as typeof commitAsBefore;
+	try {
+		await later(PENDING_FRESH_MS + 1_000, async () => {
+			await assert.rejects(deviceRequests["devices.pairStart"]!({}, client), (error: Error) => error.message === RENEW_CHANGED, "the first, past nine minutes, forgets nothing");
+		});
+	} finally {
+		(harness as unknown as { commit: typeof commitAsBefore }).commit = commitAsBefore;
+	}
+	assert.equal(new URL(secondPayload!).searchParams.get("p"), renewing, "the second code names the pairing");
+	assert.equal(devicesState().pairing, renewing, "which is kept");
+	assert.notEqual(devicesEvent().pairingWindow, null, "and the second code's window is still open");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), `nothing forgotten or registered: ${told.map((event) => event.kind).join(" ")}`);
+	await cancel();
+	step("renewPairing forgets no pairing a code is open on: a second code opened on it while the first's commit was under way refuses the first, and the pairing the open code names is kept (#1188)");
+
+	// (13) The record's mark (#1188, #1220's second security read, 3): a pairing a phone was paired on is no longer
+	// pending, whatever the clocks say. Here the device's pairing time is before the registration's, as with the Mac's
+	// clock set back between the two, so the comparison of times alone would take the pairing for pending and register it
+	// anew; the mark keeps it while the relay takes it.
+	const marked = await registerFresh();
+	const setBack: Device = { ...made("Clock Set Back", true), pairedAt: Date.now() - 3_600_000 };
+	delete setBack.relayOwed;
+	await harness.commit(async (tx) => {
+		const doc = await tx.doc(Devices);
+		doc.devices.push(setBack);
+		doc.pairedOn = marked;
+	}, context);
+	await rewire();
+	first = hereWord("ready");
+	settled = hereWord("ready");
+	reset();
+	assert.equal(await later(PENDING_FRESH_MS + 1_000, pairStart), marked, "marked as paired on: kept past nine minutes while the relay takes it");
+	assert.ok(!told.some((event) => event.kind === "forgetPairing" || event.kind === "register"), "nothing forgotten or registered");
+	await cancel();
+	// A mark naming another pairing says nothing of this one, whatever the devices on record.
+	const unmarked = await registerFresh();
+	assert.equal(devicesState().pairedOn, marked);
+	first = hereWord("ready");
+	settled = hereWord("ready");
+	reset();
+	const renewedPast = await later(PENDING_FRESH_MS + 1_000, pairStart);
+	assert.ok(renewedPast !== unmarked && renewedPast === registers[0], "a mark of another pairing: past nine minutes, registered anew");
+	await cancel();
+	step("a pairing marked as one a phone was paired on is kept past nine minutes though the clocks say the phone was paired before it was registered; a mark naming another pairing does not keep this one (#1188)");
+
+	// (14) The Devices page's line that a code may name a registration the relay has ended (#1188, #1220's second
+	// security read, 4): a pending pairing past nine minutes, or of an earlier run, while the relay cannot be reached.
+	const lapsing = await registerFresh();
+	first = hereWord("down", { why: "the connection to the relay was lost", retryAt: Date.now() + 30_000 });
+	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "registered a moment ago: no line");
+	const lapsed = () => later(PENDING_FRESH_MS + 1_000, async () => devicesEvent().pairingMayHaveEnded);
+	assert.equal(await lapsed(), true, "past nine minutes with the relay down: the line");
+	const words: [string, Record<string, unknown> | null][] = [
+		["the relay reached", hereWord("ready")],
+		["pi² Remote still connecting", hereWord("connecting")],
+		["no word yet", null],
+		["the relay's word that it does not know the pairing, which has its own line", unknown()],
+	];
+	for (const [what, word] of words) {
+		first = word;
+		if (word?.state === "stopped") relayHeard(word);
+		assert.equal(await lapsed(), undefined, `no line: ${what}`);
+		relayHeard(hereWord("ready"));
+	}
+	first = hereWord("unavailable", { reason: "key" });
+	assert.equal(await lapsed(), true, "pi² Remote unable to reach it: the line");
+	const edit = async (body: (doc: DevicesState) => void) => {
+		await harness.commit(async (tx) => body(await tx.doc(Devices)), context);
+		await rewire();
+	};
+	await edit((doc) => void (doc.pairedOn = lapsing));
+	assert.equal(await lapsed(), undefined, "a phone paired on it: not pending, no line");
+	await edit((doc) => void delete doc.pairedOn);
+	assert.equal(await lapsed(), true, "a record with no mark and no device on it: the line");
+	await edit((doc) => void (doc.remote.relay = false));
+	assert.equal(await lapsed(), undefined, "the relay switch off: no line");
+	// A pairing of an earlier run: its age is not known here, so the line shows at once while the relay cannot be reached,
+	// unless a device on a record with no mark may have been paired on it.
+	const earlier = b64url(randomBytes(16));
+	await from(earlier, []);
+	assert.equal(devicesEvent().pairingMayHaveEnded, true, "a pairing of an earlier run with the relay unreachable: the line");
+	const gone = made("Gone iPhone", true);
+	delete gone.relayOwed;
+	await from(earlier, [gone]);
+	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "a record with no mark and a device on it: may have been paired on, no line");
+	await from(earlier, [made("Alex's iPhone")]);
+	assert.equal(devicesEvent().pairingMayHaveEnded, undefined, "a phone paired: nothing pending, no line");
+	step("the Devices page is told a code may name a registration the relay has ended while the relay cannot be reached and the pending pairing is past nine minutes or of an earlier run; not while it is younger, the relay is reached or connecting, a phone was paired on it, the relay switch is off, or the relay has said it does not know it (#1188)");
 
 	Object.assign(remoteHooks, saved);
 	await harness.close(context);
