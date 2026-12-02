@@ -37,6 +37,9 @@ final class TestMac: @unchecked Sendable {
         /// Answers an attach with its signed `revoked` line, signed by this key (its own identity key if nil).
         var revokeWithLine = false
         var revocationKey: P256.Signing.PrivateKey?
+        /// Holds that `revoked` line until this holds, looked at every 10 ms for ten seconds at most: a revocation that
+        /// comes only once the phone has done something else first, as over any path slower than this loopback (#1192).
+        var revokeWhen: (@Sendable () -> Bool)?
         /// Takes resumes; false answers every resume `resume: false`.
         var resumes = true
         /// Waits this long before answering an attach that names a session to resume, once it has read and checked it: a
@@ -434,6 +437,10 @@ final class TestMac: @unchecked Sendable {
             return channel.close()
         }
         if rules.revokeWithLine {
+            if let when = rules.revokeWhen {
+                let end = ContinuousClock.now + .seconds(10)
+                while !when(), ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(10)) }
+            }
             let revocation = try Revocation.make(pairing: pairing, device: id, identity: rules.revocationKey ?? identity)
             try channel.send(.revoked(revocation))
             return channel.close()
