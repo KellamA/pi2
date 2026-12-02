@@ -1148,6 +1148,10 @@ class Phone {
 		["a non-joiner in Latin text", "echo Auf\u200Clage"],
 		["two non-joiners in Persian", "echo می\u200C\u200Cخواهم"],
 		["a non-joiner between a Persian letter and a space", "echo می\u200C "],
+		// Sorani as typed before ە had a key: ه and a non-joiner at a word's end, which draws nothing there (#1180). Freeing or
+		// counting it is the owner's to decide; until then it is marked.
+		["older Sorani typing, ه and a non-joiner before a space", "echo 'کتێبه\u200C باشه\u200C'"],
+		["older Sorani typing, ه and a non-joiner before a full stop", "echo 'باشه\u200C.'"],
 		["a tag sequence that is no flag", "echo \u{1F3F4}\u{E0067}\u{E0062}\u{E0078}\u{E0079}\u{E007F}"],
 		["Mongolian's free variation selector", "echo ᠠ\u180B"],
 		// The approximations' bound (#1116's read): a byte a CJK ideograph, as the read carried it, and the fifth selector.

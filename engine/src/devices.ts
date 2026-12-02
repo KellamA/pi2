@@ -1021,7 +1021,10 @@ export const APPROXIMATED_SELECTORS = 4;
  * Joining_Type D or L, the one after D or R, RFC 5892's CONTEXTJ), with only the Arabic block's own marks between
  * (`besideNonJoiner`'s `ownMarks`): there it shows as the break it makes. Nowhere else (#1141's reads): letters of two
  * scripts never join, nor glyphs of two fonts, so a ZWNJ between them draws nothing; and a script, block or letter the
- * phone may have no font for is drawn in another font, or as boxes alike, joined or not.
+ * phone may have no font for is drawn in another font, or as boxes alike, joined or not. Seen in an iOS 27.2 simulator
+ * (#1180): beside every letter it frees, in both of the approval card's fonts, a ZWNJ changes the glyphs drawn. When iOS
+ * changes its fonts, check again before trusting these ranges, and take out any letter beside which it draws nothing
+ * (docs/iphone.md 5.7).
  */
 const FREE_NON_JOINING = /^(?=\p{L})(?=\p{sc=Arabic})[\u0621-\u063A\u0641-\u06FF\u0750-\u076D]$/u;
 /**
@@ -1031,7 +1034,10 @@ const FREE_NON_JOINING = /^(?=\p{L})(?=\p{sc=Arabic})[\u0621-\u063A\u0641-\u06FF
  * may draw nothing and carry a bit unseen (there or not), so 32 carry at most 4 bytes, and with the selectors' 4 a card
  * carries at most 8 bytes through the two. Ordinary Persian writes its non-joiners at a prefix, a plural or a suffix
  * after an Arabic letter that joins (می‌خواهم, کتاب‌ها, خانه‌ام), where they are free, so its pages pass; it counts
- * one only where a writer adds one after ا د ذ ر ز ژ و, which shows nothing.
+ * one only where a writer adds one after ا د ذ ر ز ژ و, which shows nothing. Each non-joiner `readsOtherwise` judges,
+ * free or counted, costs about 70 ns, 200 on a busy Mac (#1163's read, #1180): the free ones as many as a text holds,
+ * these at most this many and one a card, so a higher limit costs no time worth weighing; what it costs is 4 bytes
+ * unseen for every 32 more (docs/iphone.md 4.5).
  */
 export const INVISIBLE_NON_JOINERS = 32;
 /** England's, Scotland's and Wales's flags: the black flag, the tag letters of their names, and the cancel tag. */
