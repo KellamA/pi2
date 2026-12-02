@@ -8,7 +8,8 @@
 // may be: logs, traces, Issues, Logpush and tail consumers off; no preview or version addresses; no build command;
 // the three Durable Objects and the settings' variables as its only bindings, and no secret among them; the
 // migrations and the compatibility date and flags exactly as listed below; no source maps uploaded; every other key
-// Wrangler knows absent, or as Wrangler leaves it when it is not written (nothing, an empty list or an empty object); no
+// Wrangler knows absent, or as Wrangler leaves it when it is not written (nothing, an empty list or an empty object, and
+// for the four it fills in itself, JSX's factory and fragment, Python's modules and `dev`, its own value); no
 // workers.dev address in wrangler.jsonc's top level, which an environment that leaves `workers_dev` out would take; for
 // production, one of its two shapes (#1162): on a domain, one custom domain and no other route with no workers.dev
 // address (a public app's, behind the zone's rate limit), or on workers.dev, its workers.dev address and no route (a
@@ -68,16 +69,12 @@ const PRODUCTION_ATTEST = { APP_ATTEST_BUNDLE_ID: "dev.pi2.ios", APP_ATTEST_ENVI
 // What Wrangler's resolved configuration may hold that is not empty. Anything else (a binding of any other kind,
 // assets, `unsafe`, a key a later Wrangler adds) refuses, so that nothing reaches a deployment unchecked.
 const ALLOWED = new Set([
-	// Wrangler's own bookkeeping and local development's settings.
+	// Wrangler's own bookkeeping.
 	"configPath",
 	"userConfigPath",
 	"topLevelName",
 	"definedEnvironments",
 	"targetEnvironment",
-	"jsx_factory",
-	"jsx_fragment",
-	"python_modules",
-	"dev",
 	// What wrangler.jsonc says, each checked below.
 	"name",
 	"main",
@@ -97,6 +94,17 @@ const ALLOWED = new Set([
 	"durable_objects",
 	"migrations",
 ]);
+// Keys the relay does not use that Wrangler 4.166 fills in itself when wrangler.jsonc leaves them out, held to exactly
+// that (#1218), so that writing one refuses as any other unused key does: JSX's factory and fragment, which would change
+// how the bundle is built; a Python Worker's modules; and `wrangler dev`'s settings (its address and port, its protocols,
+// containers), which no deploy reads but which would change what `npm run dev` listens on. A later Wrangler that
+// fills them in otherwise refuses until this is changed, in the pull request that updates it.
+const WRANGLER_DEFAULTS = {
+	jsx_factory: "React.createElement",
+	jsx_fragment: "React.Fragment",
+	python_modules: { exclude: ["**/*.pyc"] },
+	dev: { ip: "localhost", local_protocol: "http", upstream_protocol: "http", enable_containers: true, generate_types: false },
+};
 
 home = mkdtempSync(join(tmpdir(), "pi2-relay-deploy-"));
 for (const folder of ["config", "cache", "data", "logs"]) mkdirSync(join(home, folder));
@@ -193,7 +201,8 @@ function check(top, config) {
 	// No address but the ones an environment names: one that left `workers_dev` out would take the top level's.
 	if (top.workers_dev !== false) refuse.push("wrangler.jsonc's top level has a workers.dev address: it is `false` there, and each environment says its own");
 	for (const [key, value] of Object.entries(config)) {
-		if (!ALLOWED.has(key) && !empty(value)) refuse.push(`wrangler.jsonc sets \`${key}\`, which no deployment of the relay has`);
+		const unused = Object.hasOwn(WRANGLER_DEFAULTS, key) ? !same(value, WRANGLER_DEFAULTS[key]) : !ALLOWED.has(key) && !empty(value);
+		if (unused) refuse.push(`wrangler.jsonc sets \`${key}\`, which no deployment of the relay has`);
 	}
 	if (config.name !== `pi2-relay-${deployment}`) refuse.push(`the ${deployment} environment of wrangler.jsonc is missing, or has another name`);
 	if (!same(config.observability, { enabled: false, logs: { enabled: false, invocation_logs: false }, traces: { enabled: false }, issues: { enabled: false } })) {
