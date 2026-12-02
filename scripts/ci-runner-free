@@ -1,71 +1,105 @@
 #!/bin/bash
-# Which of a run's macOS jobs goes to the owner's own runner, from GitHub's answer about the runners (#1041): the
+# Which of a run's macOS jobs goes to the owner's own runner, from GitHub's answer about the runners (#1041, #1235): the
 # deciding step of ci.yml's first job, "Which jobs the change needs", kept in a file of its own so that
 # scripts/test-ci-runner-free can hold it to its cases. It decides where an open macOS job runs, and a job on the
 # owner's machine runs the pull request's code there, so it is an owner's path (.github/CODEOWNERS).
 #
-#   .../actions/runners?per_page=100 | scripts/ci-runner-free <label> <app> <engine>
+#   .../actions/runners?per_page=100 | scripts/ci-runner-free <label> <more> <app> <engine> <relay> <iphone>
 #
-# Prints one word on standard output, and one line saying why on standard error, nothing of the answer but whether a
-# runner is online, offline or busy:
+# <label> is the variable CI_MAC_RUNNER, the runner the App and Engine jobs may go to; <more> is CI_MAC_RUNNER_MORE, the
+# runner the relay's protocol test and the iPhone job may go to. Either may be empty, which keeps its jobs on GitHub's
+# runners. <app>, <engine>, <relay> and <iphone> are ci.yml's outputs for the four jobs, which run a job unless they say
+# "false"; a missing one means the job runs, as it does there.
 #
-#   app      the runner is free and the change needs the App job, which is the longer one;
-#   engine   the runner is free, the change does not need the App job, and it needs the Engine job;
-#   (nothing) the runner is not free, the answer cannot be read, or the change needs neither job.
+# Prints one word on standard output, the one job of the run that goes to the owner's runner, and on standard error one
+# line saying why for each runner it asked about (two at most, one when both variables name the same runner), holding
+# nothing of the answer but whether a runner is online, offline or busy:
 #
-# "Free" is exactly one runner carrying <label>, with its status "online" and its busy false. Anything else is not
+#   iphone   the iPhone job, if <more> names a free runner and the change needs the job;
+#   app      else the App job, if <label> names a free runner and the change needs it;
+#   engine   else the Engine job, on the same terms;
+#   relay    else the relay's protocol test, on <more>'s;
+#   (nothing) no runner named is free, the answer cannot be read, or the change needs none of the jobs a free runner may
+#            take.
+#
+# That order is which job gains most from the owner's runner, measured on the night of 2 Dec 2026 and the weeks before:
+# the iPhone job took 7 to 11 minutes there and 31 to 41 on GitHub's (its limit is 45), the App job 16 to 17 against 22
+# to 31, the Engine job about 6.5 against 12 to 16, the protocol test 3 against 6. One job of a run at most: the runner
+# takes one job at a time, and a second job of the same run would only wait behind the first.
+#
+# "Free" is exactly one runner carrying the label, with its status "online" and its busy false. Anything else is not
 # free: no runner with the label, two of them, offline, busy, a missing field. The token's absence, a failed or slow
 # request and an answer that is not JSON are the caller's to turn into the same nothing.
 #
-# <app> and <engine> are ci.yml's outputs for the two jobs, which run a job unless they say "false"; a missing one
-# means the job runs, as it does there. The word is validated by the caller before it is written anywhere.
-#
-# The caller is ci.yml's first job, which reads this file out of the commit the pull request is merged on, never out of
-# the pull request's own tree: the step that asks GitHub holds a token, and runs no code the pull request can change.
+# The word is validated by the caller before it is written anywhere. The caller is ci.yml's first job, which reads this
+# file out of the commit the pull request is merged on, never out of the pull request's own tree: the step that asks
+# GitHub holds a token, and runs no code the pull request can change.
 
 set -uo pipefail
 export LC_ALL=C
 
 usage() {
-	echo "usage: scripts/ci-runner-free <label> <app> <engine>, with the runners' answer on standard input" >&2
+	echo "usage: scripts/ci-runner-free <label> <more> <app> <engine> <relay> <iphone>, with the runners' answer on standard input" >&2
 	exit 2
 }
 
-[[ $# -eq 3 ]] || usage
-label=$1 app=$2 engine=$3
-[[ -n $label ]] || { echo "No runner label: every macOS job on GitHub's runners." >&2; exit 0; }
+[[ $# -eq 6 ]] || usage
+label=$1 more=$2 app=$3 engine=$4 relay=$5 iphone=$6
+[[ -n $label || -n $more ]] || { echo "No runner label: every macOS job on GitHub's runners." >&2; exit 0; }
 
 answer=$(cat)
 
-# One of six words, from the answer alone. A field that is not what GitHub documents is not free: busy must be false,
-# status must be online, and two runners with the label are two, whatever they are doing.
-state=$(jq -r --arg label "$label" '
-	(if (.runners? | type) != "array" then empty
-	else [.runners[] | select((.labels? | type) == "array" and any(.labels[]; (.name? // "") == $label))] as $found
-		| if ($found | length) == 0 then "nolabel"
-		  elif ($found | length) > 1 then "many"
-		  elif $found[0].status != "online" then "offline"
-		  elif $found[0].busy != false then "busy"
-		  else "free" end
-	end)
-' <<<"$answer" 2>/dev/null)
+# One of six words for a label, from the answer alone. A field that is not what GitHub documents is not free: busy must
+# be false, status must be online, and two runners with the label are two, whatever they are doing.
+state_of() { # <label>
+	local state
+	state=$(jq -r --arg label "$1" '
+		(if (.runners? | type) != "array" then empty
+		else [.runners[] | select((.labels? | type) == "array" and any(.labels[]; (.name? // "") == $label))] as $found
+			| if ($found | length) == 0 then "nolabel"
+			  elif ($found | length) > 1 then "many"
+			  elif $found[0].status != "online" then "offline"
+			  elif $found[0].busy != false then "busy"
+			  else "free" end
+		end)
+	' <<<"$answer" 2>/dev/null)
+	echo "${state:-unread}"
+}
 
-case ${state:-} in
-free)
-	if [[ $app != false ]]; then
-		echo "The runner $label is free: the App job goes to it, and the Engine job stays on GitHub's." >&2
-		echo app
-	elif [[ $engine != false ]]; then
-		echo "The runner $label is free: the Engine job goes to it, and the change needs no App job." >&2
-		echo engine
-	else
-		echo "The runner $label is free, but the change needs neither macOS job." >&2
-	fi
-	;;
-nolabel) echo "No runner carries the label $label: every macOS job on GitHub's runners." >&2 ;;
-many) echo "Two or more runners carry the label $label: every macOS job on GitHub's runners." >&2 ;;
-offline) echo "The runner $label is offline: every macOS job on GitHub's runners." >&2 ;;
-busy) echo "The runner $label is busy with another job: every macOS job on GitHub's runners." >&2 ;;
-*) echo "The answer about the runners cannot be read: every macOS job on GitHub's runners." >&2 ;;
-esac
+# Asked once for each label named; the same label twice is one runner, asked once.
+label_state= more_state=
+[[ -z $label ]] || label_state=$(state_of "$label")
+if [[ -n $more ]]; then
+	if [[ $more == "$label" ]]; then more_state=$label_state; else more_state=$(state_of "$more"); fi
+fi
+
+# The jobs in the order of their first call: word, the runner it may go to, that runner's state, whether it is needed,
+# and its name in the line.
+pick() { # <word> <runner> <state> <needed> <name>
+	[[ -n $2 && $3 == free && $4 != false ]] || return 1
+	echo "The runner $2 is free: $5 goes to it, and every other macOS job of the run to GitHub's." >&2
+	echo "$1"
+}
+pick iphone "$more" "$more_state" "$iphone" "the iPhone job" && exit 0
+pick app "$label" "$label_state" "$app" "the App job" && exit 0
+pick engine "$label" "$label_state" "$engine" "the Engine job" && exit 0
+pick relay "$more" "$more_state" "$relay" "the relay's protocol test" && exit 0
+
+# Nothing goes there: one line for each runner asked about.
+why() { # <runner> <state> <the jobs it may take>
+	case $2 in
+	free) echo "The runner $1 is free, but the change needs none of $3: every macOS job on GitHub's runners." >&2 ;;
+	nolabel) echo "No runner carries the label $1: every macOS job on GitHub's runners." >&2 ;;
+	many) echo "Two or more runners carry the label $1: every macOS job on GitHub's runners." >&2 ;;
+	offline) echo "The runner $1 is offline: every macOS job on GitHub's runners." >&2 ;;
+	busy) echo "The runner $1 is busy with another job: every macOS job on GitHub's runners." >&2 ;;
+	*) echo "The answer about the runners cannot be read: every macOS job on GitHub's runners." >&2 ;;
+	esac
+}
+if [[ -n $label && $more == "$label" ]]; then
+	why "$label" "$label_state" "the macOS jobs"
+else
+	[[ -z $label ]] || why "$label" "$label_state" "the App and Engine jobs"
+	[[ -z $more ]] || why "$more" "$more_state" "the iPhone job and the relay's protocol test"
+fi
 exit 0
