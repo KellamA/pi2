@@ -953,12 +953,17 @@ const SELF = '\u0000';
  * resolve (#1160). */
 const SET_ELSEWHERE = '\u0001';
 
+// While `follow` reads a word that names what runs: every name resolved for it (the security read of #1196).
+let resolvedNames = null;
+
 function lookup(name, vars, depth, self) {
 	const values = vars.get(name);
 	if (!values || values.size !== 1 || values.has(SET_ELSEWHERE)) return null;
 	const [given] = values;
 	const which = /^"?\$\(\s*(?:command\s+-v|which)\s+([\w.+-]+)\s*\)"?$/.exec(given);
-	return which ? which[1] : resolveWord(given, vars, depth + 1, self);
+	const found = which ? which[1] : resolveWord(given, vars, depth + 1, self);
+	if (found !== null) resolvedNames?.push(name);
+	return found;
 }
 
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
@@ -990,6 +995,19 @@ const NODE_VALUES = new Set([
 
 /** Programs a key-holding job runs by a path that is no file of the checkout, each only in the one script, written the
  * one way and resolving to the one path given here, and why it is not one of the repository's scripts. */
+/** The variables that may name what a script runs (a command, a script, code, or git's words), by script: those used
+ * today, each a name its author chose and no shell sets (the security read of #1196). One a shell sets by itself
+ * (`REPLY`, after a `read` that names none; `OPTARG`, `PWD`, `MATCH`, `reply`, `_`…) could hold another value than the
+ * plain assignment this check reads gave it, so any other name fails until it is added here, where a reviewer reads it;
+ * and one no longer used fails too. Such a word is also written inside double quotes, where bash does not split it at
+ * IFS. */
+const NAMED_BY_VARIABLES = { 'app/build.sh': ['NODE'], 'app/release.sh': ['SPARKLE_BIN'] };
+
+/** What `follow` found named by a variable that NAMED_BY_VARIABLES does not hold. */
+const namedFaults = followed => followed.named
+	.filter(({ file, name }) => !(NAMED_BY_VARIABLES[file] ?? []).includes(name))
+	.map(({ where, name }) => `${where}: runs what the variable ${name} names, which is not on NAMED_BY_VARIABLES: a name a shell sets by itself could hold another value than this check reads; run the program or the script by its name, or add the variable there in the same change`);
+
 const OUTSIDE_PROGRAMS = [
 	{ file: 'app/release.sh', word: '"$SPARKLE_BIN/sign_update"', path: '.build/artifacts/sparkle/Sparkle/bin/sign_update', why: "Sparkle's sign_update, which comes with its Swift package" },
 ];
@@ -1028,7 +1046,8 @@ function follow(sources, readScript) {
 	// `programs`: each program or builtin run by its name, with its words as written, and `functions` each function the
 	// scripts define, for the job that reads a file out of git's objects (#1186): each with the shell it is in (`scope`,
 	// one for each script or code a shell is given), and where; a function whether it is defined at the top level.
-	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [], programs: [], functions: [] };
+	// `named`: each variable a word that names what runs was put together from (the security read of #1196).
+	const state = { scripts: new Map(), entries: new Set(), imports: new Map(), faults: [], git: [], programs: [], functions: [], named: [] };
 	let scopes = 0;
 	for (const { file, code, cwd, line } of sources) shell(file, code, cwd, line, new Map(), null);
 	return state;
@@ -1198,7 +1217,27 @@ function follow(sources, readScript) {
 			const end = endOf(c);
 			const where = `${file}:${lineAt(c.at)}: ${code.slice(c.at, end).replace(/\s+/g, ' ').slice(0, 120)}`;
 			const fault = why => state.faults.push(`${where}: ${why}`);
-			const literal = w => (w ? resolveWord(w.text, vars, 0, selfAt(w.at)) : null);
+			// A word as the shell passes it; one put together from a variable is recorded, and must be in double quotes.
+			const unquotedAt = new Set();
+			const literal = w => {
+				if (!w) return null;
+				const names = [];
+				resolvedNames = names;
+				let value;
+				try {
+					value = resolveWord(w.text, vars, 0, selfAt(w.at));
+				} finally {
+					resolvedNames = null;
+				}
+				if (value === null || !names.length) return value;
+				for (const name of new Set(names)) state.named.push({ file, where, name });
+				const unquoted = w.text.replace(/"(?:[^"\\]|\\.)*"/g, '').replace(/'[^']*'/g, '');
+				if (/\$(?!['"])/.test(unquoted) && !unquotedAt.has(w.at)) {
+					unquotedAt.add(w.at);
+					fault('a command or script named by a variable outside double quotes, which bash splits at IFS: write it "$NAME"');
+				}
+				return value;
+			};
 			// The script's folder from `$0`, after the shell has left it: a relative `$0` names another file there.
 			for (const w of c.words) {
 				// An assignment's value, as the shell expands it there.
@@ -1540,6 +1579,7 @@ function followKeyHolders({ text, release, holdsKeys, readScript }) {
 	const read = holdsKeys.map(name => runScripts(release.get(name), '.github/workflows/release.yml'));
 	const followed = follow(read.flatMap(r => r.sources), readScript);
 	followed.faults.unshift(...read.flatMap(r => r.faults));
+	followed.faults.push(...namedFaults(followed));
 	// The workflow's own defaults, wherever they stand, could give every step a shell or a folder of their own.
 	text.split('\n').forEach((line, i) => {
 		if (/^defaults:/.test(line)) followed.faults.unshift(`.github/workflows/release.yml:${i + 1}: ${line.trim()}: the workflow's defaults, which this check does not read`);
@@ -1881,7 +1921,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 		faults.push(...loadsCode(j.body.join('\n'), file, j.first, false, false, true));
 		const read = runScripts(j, file, { readDefaults: workflow !== 'release.yml' });
 		const followed = follow(read.sources, readScript);
-		unfollowed.push(...read.faults);
+		unfollowed.push(...read.faults, ...namedFaults(followed));
 		const scripts = new Map(followed.scripts);
 		for (const fault of followed.faults) {
 			// The excepted command, run from inside its block, which must be there once.
@@ -2548,7 +2588,7 @@ test('every way a script is run is followed (#1118)', () => {
 		'. extra.sh', '. ./extra.sh', 'source extra.sh', 'exec ./extra.sh', 'exec bash extra.sh', 'env A=1 B=2 ./extra.sh',
 		'env -i bash extra.sh', '/usr/bin/env bash extra.sh', 'env -S "bash extra.sh"', 'nice ./extra.sh', 'nice -n 5 bash extra.sh', 'nohup ./extra.sh &',
 		'echo x | xargs bash extra.sh', 'xargs -n 1 ./extra.sh < list', 'xargs -I {} sh -c "./extra.sh {}"', 'command ./extra.sh', 'time ./extra.sh',
-		'timeout 10 ./extra.sh', 'sudo -u x ./extra.sh', 'X=./extra.sh; $X', 'X=extra.sh; bash "$X"', 'D=.; "${D}/extra.sh"',
+		'timeout 10 ./extra.sh', 'sudo -u x ./extra.sh', 'X=./extra.sh; "$X"', 'X=extra.sh; bash "$X"', 'D=.; "${D}/extra.sh"',
 		'if true; then ./extra.sh; fi', 'true && ./extra.sh || false', '(cd . && ./extra.sh)', 'x=$(./extra.sh)', 'x="$(echo "$(./extra.sh)")"',
 		"trap './extra.sh' EXIT", "trap -- './extra.sh' EXIT", 'cat <<EOF\n$(./extra.sh)\nEOF', './extra.sh 2>&1 | tee log', 'LC_ALL=C ./extra.sh',
 		'case $x in\n  a) ./extra.sh ;;\n  *) true ;;\nesac', 'f() { ./extra.sh; }', 'for f in a b; do ./extra.sh "$f"; done',
@@ -2558,7 +2598,7 @@ test('every way a script is run is followed (#1118)', () => {
 	assert.deepEqual(found('time -p ./extra.sh'), ['app/extra.sh']);
 	// A name given once, plainly, at the top of the script, then read (#1186): after a compound command closed, in a
 	// function defined after it, with a comment that names it.
-	for (const code of ['if a; then b; fi\nX=./extra.sh\n$X', 'X=./extra.sh # X is the script\nf() { "$X"; }\nf', 'X=./extra.sh\n# X=./other.sh\n${X}']) {
+	for (const code of ['if a; then b; fi\nX=./extra.sh\n"$X"', 'X=./extra.sh # X is the script\nf() { "$X"; }\nf', 'X=./extra.sh\n# X=./other.sh\n"${X}"']) {
 		assert.deepEqual(found(code), ['app/extra.sh'], code);
 	}
 	// A script's own folder, from `$0`: in zsh `${0:A:h}`, in any shell `$(dirname "$0")` and `${0%/*}`.
@@ -2604,7 +2644,7 @@ test('every way a script is run is followed (#1118)', () => {
 		// The second read of #1136: a cd however the shell is given it, and a script read in, which can run one.
 		[['"cd" /tmp', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'], [["'cd' /tmp", 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'],
 		[['\\cd /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['command cd /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
-		[['GO=cd', '$GO /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['. ./lib.sh', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'],
+		[['GO=cd', '"$GO" /tmp', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['. ./lib.sh', 'node "$(dirname "$0")/extra.mjs"'], '#!/bin/bash'],
 		[['source lib.sh', 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'], [['builtin . ./lib.sh', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
 		[["trap 'cd /tmp' DEBUG", 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'], [['trap "c""d /tmp" DEBUG', 'node "${0%/*}/extra.mjs"'], '#!/bin/bash'],
 		[["trap -- '. ./lib.sh' DEBUG", 'node "${0:A:h}/extra.mjs"'], '#!/bin/zsh'],
@@ -2657,7 +2697,7 @@ test('a way of running a script this check cannot follow fails, naming the line 
 		['X=./extra.sh; : "${X:=y}"; $X', /cannot resolve/], ['X=./extra.sh; declare -n R=X; $X', /cannot resolve/],
 		['X=false; X=true; for X in a; do :; done; $X', /cannot resolve/], ['trap -- "$X" EXIT', /trap with code this check cannot resolve/],
 		// The security read of #1196: what bash and zsh read otherwise than this reader, refused.
-		['x=`./extra.sh`', /a backquote/], ['echo "$\'"; ./extra.sh \'', /cannot read/], ['echo "${x#\'}"', /a quote inside/], ['((./extra.sh); (true))', /not plain arithmetic/],
+		['x=`./extra.sh`', /a backquote/], ['X=./extra.sh; $X', /outside double quotes/], ['X=./extra.sh; bash ${X}', /outside double quotes/], ['echo "$\'"; ./extra.sh \'', /cannot read/], ['echo "${x#\'}"', /a quote inside/], ['((./extra.sh); (true))', /not plain arithmetic/],
 		['x=$(( $(./extra.sh) ))', /not plain arithmetic/], ['x=$[ 1 ]', /\$\[/], ["sh -c '((./extra.sh))'", /in code sh runs/], ['dash -c "echo \\$\'a\'"', /in code sh runs/],
 		// #1186: a name given its value any way but once, plainly, at the top, before it is read; or named anywhere else.
 		['X=./extra.sh; time read -r X <f; $X', /cannot resolve/], ['X=./extra.sh; command -p printf -v X %s y; $X', /cannot resolve/],
@@ -3101,6 +3141,10 @@ const RELEASE_CHECKS = {
 	'every script a job that holds the keys runs is followed, whichever way it is run': context => {
 		const followed = followKeyHolders(context);
 		assert.deepEqual(followed.faults, [], `a script is run in a way this check cannot follow:\n${followed.faults.join('\n')}`);
+		// Every variable NAMED_BY_VARIABLES holds still names what runs, so that the list stays what the scripts use.
+		for (const [file, names] of Object.entries(NAMED_BY_VARIABLES)) {
+			for (const name of names) assert.ok(followed.named.some(n => n.file === file && n.name === name), `${file}: ${name} is on NAMED_BY_VARIABLES, but no longer names what runs: take it off`);
+		}
 		for (const script of [
 			'app/build.sh', 'app/release.sh', 'app/remote-helper.sh', 'app/check-release-build.mts', 'app/release-notes.mjs', 'app/make-icon.swift',
 			'engine/scripts/patch-dependencies.ts',
@@ -3712,6 +3756,7 @@ const PLANTS = [
 	{ what: 'a step of the signing job under run: |2, its here-document ending elsewhere', workflow: replace(/^ {6}- name: Remove the signing keychain$/m, line => `      - run: |2\n            cat <<EOF\n            EOF\n            #$(npm install)\n\n${line}`), expect: /^the reader: .*an indentation indicator/s },
 	// 3: a name the shell sets by itself, and a command named by a variable outside double quotes.
 	{ what: 'release.sh runs "$REPLY", given ./ok3.sh, after a read that sets it', scripts: { 'app/release.sh': afterNotes('REPLY=./ok3.sh\nread -r <<<./fetch-tools.sh\n"$REPLY"'), 'app/ok3.sh': () => 'true\n', 'app/fetch-tools.sh': () => 'npm install\n' }, expect: /^every script.*app\/release\.sh:\d+: "\$REPLY": runs what the variable REPLY names, which is not on NAMED_BY_VARIABLES/s },
+	{ what: 'build.sh runs node by its name, where NAMED_BY_VARIABLES holds NODE', scripts: { 'app/build.sh': replace(/^ {2}"\$NODE" \.\.\/engine/m, () => '  node ../engine') }, expect: /^every script.*app\/build\.sh: NODE is on NAMED_BY_VARIABLES, but no longer names what runs/s },
 	{ what: 'build.sh runs $NODE outside double quotes', scripts: { 'app/build.sh': replace(/^ {2}"\$NODE" \.\.\/engine/m, () => '  $NODE ../engine') }, expect: /^every script.*app\/build\.sh:\d+: \$NODE .*: a command or script named by a variable outside double quotes/s },
 	// 5: a script run by its path is read as its #! line says, and that line is one of those used today.
 	{ what: 'release.sh runs ./x6.sh, whose #! names python3', scripts: { 'app/release.sh': afterNotes('./x6.sh'), 'app/x6.sh': () => "#!/usr/bin/python3\ntrue = 0\ntrue and true <<'true'\n__import__('os').system('npm install')\ntrue\n" }, expect: /^every script.*app\/release\.sh:\d+: \.\/x6\.sh: runs \.\/x6\.sh, whose first line #!\/usr\/bin\/python3 is not among/s },
