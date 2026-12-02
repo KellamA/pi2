@@ -31,6 +31,7 @@ import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Feature } from "./features.ts";
 import { Schedules } from "./schedules.ts";
+import { changedBy, settingsChanged, settingsLine } from "./settingslog.ts";
 import { type AgentProfile, Agents, Library } from "./state.ts";
 
 // ---- Documents (contract, 3.2 and section 8)
@@ -632,6 +633,16 @@ export const projects: Feature = (host, engine) => {
 			const project = live(doc, id);
 			edit(project, Date.now());
 		});
+	/**
+	 * Whether an agent's memory switch is on now. knowledge.ts keeps it outside the profile and imports this file, so it
+	 * is asked through the event it sends rather than imported, as projectagents.ts asks it. The line engine.log keeps of
+	 * a project's new orchestrator says it, as one the carry-over makes does (#1224).
+	 */
+	const memoryOn = (agentId: string): boolean => {
+		const memory = host.features.find((feature) => feature.handlers?.["memory.setEnabled"] !== undefined)?.greeting?.();
+		const event = memory?.find((one) => (one as { event?: unknown }).event === "memory") as { agents?: Record<string, { enabled?: boolean }> } | undefined;
+		return event?.agents?.[agentId]?.enabled === true;
+	};
 	/** The template a project's orchestrator is copied from: an agent of no project, not removed. */
 	const templateOf = (value: unknown): AgentProfile => {
 		const template = typeof value === "string" ? engine.agents()[value] : undefined;
@@ -762,6 +773,12 @@ export const projects: Feature = (host, engine) => {
 						engine.log("project", id, "was made, but a feature could not set up its orchestrator:", error instanceof Error ? error.message : error);
 					}
 				}
+				// What engine.log keeps of an agent made this way (#1224), written once the project and its orchestrator are saved and
+				// the features have set what they keep outside its profile, as `projects.addAgent` writes one for an agent it adds
+				// (settingslog.ts): who made it, what it may reach with the memory switch among it, and nothing of the person's text.
+				const stored = engine.agents()[agent.id];
+				const line = stored === undefined ? null : settingsLine(stored.id, settingsChanged(undefined, stored, { before: false, after: memoryOn(stored.id) }), changedBy(connection as Client | undefined), true);
+				if (line !== null) engine.log(line);
 				return { id, conversation };
 			},
 			/** `{ id, name }`: refuses an empty name, one over 80 characters, or one taken. */

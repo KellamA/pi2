@@ -28,9 +28,10 @@ jobs:
   # it runs only for a change to what the phone is built from, and if this job fails (#871). scripts/ci-changes
   # decides each, from what the jobs' steps read.
   #
-  # It also decides where the two macOS jobs run (#1041). GitHub settles `runs-on` when a job is queued, and a queued
-  # job never moves to another runner, so the owner's runner is chosen here, as the run starts, and when it is not free
-  # both macOS jobs go to GitHub's runners. The answer is one word, in the `runner` output.
+  # It also decides where the macOS jobs run (#1041, #1235). GitHub settles `runs-on` when a job is queued, and a queued
+  # job never moves to another runner, so the owner's runner is chosen here, as the run starts: one job of the run at
+  # most goes there, and when it is not free every macOS job goes to GitHub's runners. The answer is one word, in the
+  # `runner` output.
   changes:
     name: Which jobs the change needs
     runs-on: ubuntu-latest
@@ -44,8 +45,8 @@ jobs:
       relay: ${{ steps.files.outputs.relay }}
       # Whether the iPhone app's job runs.
       iphone: ${{ steps.files.outputs.iphone }}
-      # Which of the two macOS jobs goes to the owner's runner: "app" or "engine", or empty for GitHub's runners for
-      # both (#1041).
+      # Which one macOS job goes to the owner's runner: "iphone", "app", "engine" or "relay", or empty for GitHub's
+      # runners for all of them (#1041, #1235).
       runner: ${{ steps.runner.outputs.runner }}
     steps:
       # Asked before anything of the change is checked out, and the token is in this step's environment alone: no other
@@ -53,11 +54,12 @@ jobs:
       # GitHub's runners a later step of the same job runs with sudo and could read the token out of the runner's own
       # memory, and scripts/ci-changes, the change's own copy, runs later in this job. A change that wanted the token that
       # way could as well edit this file to print it, which no step can prevent, and what it would get is a read-only look
-      # at the repository's administration. The conditions are exactly the Engine and App jobs' routing: a pull request
-      # from a branch of this repository, opened and pushed by the owner, on attempt 1, with the variable set — and then
-      # the shell asks only when the secret is not empty. The variable and the secret are checked in the shell rather than here so that the log says why the
-      # owner's runner was not asked for, which a skipped step does not. A pull request from a fork gets no secrets at
-      # all, and the conditions leave one out too, so one never reaches this step.
+      # at the repository's administration. The conditions are exactly the four macOS jobs' routing: a pull request
+      # from a branch of this repository, opened and pushed by the owner, on attempt 1, with either variable set — and
+      # then the shell asks only when the secret is not empty. The variables and the secret are checked in the shell
+      # rather than here so that the log says why the owner's runner was not asked for, which a skipped step does not. A
+      # pull request from a fork gets no secrets at all, and the conditions leave one out too, so one never reaches this
+      # step.
       - id: runners
         if: >-
           ${{ github.run_attempt == '1' && github.event_name == 'pull_request' &&
@@ -72,9 +74,10 @@ jobs:
           # send the same change's job to the owner's runner, which its own copy of this file can do anyway.
           CI_RUNNER_STATUS_TOKEN: ${{ secrets.CI_RUNNER_STATUS_TOKEN }}
           RUNNER_LABEL: ${{ vars.CI_MAC_RUNNER }}
+          MORE_LABEL: ${{ vars.CI_MAC_RUNNER_MORE }}
         run: |
-          if [[ -z $RUNNER_LABEL ]]; then
-            echo "CI_MAC_RUNNER is not set: every macOS job on GitHub's runners."
+          if [[ -z $RUNNER_LABEL && -z $MORE_LABEL ]]; then
+            echo "Neither CI_MAC_RUNNER nor CI_MAC_RUNNER_MORE is set: every macOS job on GitHub's runners."
           elif [[ -z $CI_RUNNER_STATUS_TOKEN ]]; then
             echo "No CI_RUNNER_STATUS_TOKEN: every macOS job on GitHub's runners."
           elif printf 'header = "Authorization: Bearer %s"\n' "$CI_RUNNER_STATUS_TOKEN" |
@@ -100,15 +103,18 @@ jobs:
         run: scripts/ci-changes "$EVENT" "$BEFORE"
       - id: runner
         # The one job, if any, that goes to the owner's runner, from the answer the step above wrote and what this
-        # change needs: "app" or "engine", or nothing. The decision is in scripts/ci-runner-free, which
-        # scripts/test-ci-runner-free holds to its cases, and it is read from the commit this one is merged on (the
-        # first parent), out of git's own objects: the change's own copy of it never runs, so a change to it cannot
-        # answer for itself. It holds no secret. A missing answer, a missing script and a word that is neither job's
-        # name all mean GitHub's runners.
+        # change needs: "iphone", "app", "engine" or "relay", in that order of first call, or nothing. The decision is
+        # in scripts/ci-runner-free, which scripts/test-ci-runner-free holds to its cases, and it is read from the commit
+        # this one is merged on (the first parent), out of git's own objects: the change's own copy of it never runs, so
+        # a change to it cannot answer for itself. It holds no secret. A missing answer, a missing script (or one that refuses these
+        # arguments, as the copy before #1235 does) and a word that is no job's name all mean GitHub's runners.
         env:
           RUNNER_LABEL: ${{ vars.CI_MAC_RUNNER }}
-          APP_NEEDED: ${{ steps.files.outputs.app }}
-          ENGINE_NEEDED: ${{ steps.files.outputs.engine }}
+          MORE_LABEL: ${{ vars.CI_MAC_RUNNER_MORE }}
+          APP: ${{ steps.files.outputs.app }}
+          ENGINE: ${{ steps.files.outputs.engine }}
+          RELAY: ${{ steps.files.outputs.relay }}
+          IPHONE: ${{ steps.files.outputs.iphone }}
         run: |
           word=
           answer="$RUNNER_TEMP/ci-runners.json"
@@ -118,13 +124,13 @@ jobs:
             if [[ $(git cat-file -t 'HEAD^1:scripts/ci-runner-free' 2>/dev/null) != blob ]]; then
               echo "The commit this one is merged on has no scripts/ci-runner-free: every macOS job on GitHub's runners."
             elif git cat-file blob 'HEAD^1:scripts/ci-runner-free' >"$RUNNER_TEMP/ci-runner-free"; then
-              word=$(bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$APP_NEEDED" "$ENGINE_NEEDED" <"$answer") || word=
+              word=$(bash "$RUNNER_TEMP/ci-runner-free" "$RUNNER_LABEL" "$MORE_LABEL" "$APP" "$ENGINE" "$RELAY" "$IPHONE" <"$answer") || word=
             fi
           fi
           rm -f "$answer" "$RUNNER_TEMP/ci-runner-free"
           # Only the one word the jobs below read, and only a job's name: nothing of the answer is written out.
           case $word in
-          app | engine) ;;
+          iphone | app | engine | relay) ;;
           *)
             [[ -z $word ]] || echo "The answer was '$word', which is no job's name: every macOS job on GitHub's runners."
             word=
@@ -307,8 +313,10 @@ jobs:
     concurrency:
       group: ci-relay-protocol-${{ github.ref }}
       cancel-in-progress: true
-    # As the engine's job, by a second variable, CI_MAC_RUNNER_MORE (docs/ci-runner.md).
-    runs-on: "${{ vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'macos-26' }}"
+    # As the engine's job, by a second variable, CI_MAC_RUNNER_MORE, on attempt 1 only, and only when the first job found
+    # the runner free and gave it this job: the last of the four to be given it, since it gains least there
+    # (docs/ci-runner.md, #1235). GitHub's macos-26 for everything else, as with the variable unset.
+    runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'relay' && vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'macos-26' }}"
     # Ten more than before pi² Remote's relay end ran here (#678), which builds the helper and waits out two minutes.
     timeout-minutes: 30
     steps:
@@ -364,7 +372,8 @@ jobs:
       group: ci-app-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
       cancel-in-progress: true
     # As the engine's job, by CI_MAC_RUNNER on attempt 1 only, and only when the first job found the runner free and
-    # gave it this job, the longer one, rather than the Engine job (docs/ci-runner.md, #1041).
+    # gave it this job: before the Engine job, the shorter one, and after the iPhone job, which gains more there
+    # (docs/ci-runner.md, #1041, #1235).
     runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'app' && vars.CI_MAC_RUNNER != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER || 'macos-26' }}"
     # 20, then 25 for pi² Remote's check (#675), which runs an engine and waits out a session's resume window, and 30 for
     # pi2-presented-check (#979), about four minutes. 45 since #1145, when on GitHub's runners the job ended within a
@@ -526,9 +535,11 @@ jobs:
       queue: max
     # The xcode-27 image (macOS 27) carries Xcode 27.0 to 27.2 and their iOS 27 simulators; macos-26 has only Xcode 26
     # and iOS 26. The project was made with Xcode 27.2 (LastUpgradeVersion 2720), and its deployment target is iOS 18.
-    # Or the owner's runner, by CI_MAC_RUNNER_MORE, as the relay's protocol test (docs/ci-runner.md): it has Xcode 27.2
-    # at the same path.
-    runs-on: "${{ vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'xcode-27' }}"
+    # Or the owner's runner, which has Xcode 27.2 at the same path, by CI_MAC_RUNNER_MORE, as the relay's protocol test:
+    # on attempt 1 only, and only when the first job found the runner free and gave it this job, which has first call
+    # of the four, gaining most there (about 11 minutes against 31 to 41 here; docs/ci-runner.md, #1235). xcode-27 for
+    # everything else, as with the variable unset.
+    runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'iphone' && vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'xcode-27' }}"
     timeout-minutes: 45
     env:
       # Named, not the image's default (27.1 when this was written), so that the image moving on changes nothing here.
