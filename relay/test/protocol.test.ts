@@ -4,17 +4,20 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { base64url, random } from "../src/bytes.ts";
+import { verifySignature } from "../src/crypto.ts";
 import type { Pairing } from "../src/pairing.ts";
-import { readMessage, proofText } from "../src/protocol.ts";
+import { ADDRESS_HEADER, PAIRING_HEADER, proofText, readMessage, ROUTE_HEADER } from "../src/protocol.ts";
 import {
 	addPhone,
 	Client,
 	connect,
+	MAC_BUILD,
 	macHello,
 	newAddress,
 	newAttestKeyId,
 	newKey,
 	openWindow,
+	PHONE_BUILD,
 	pairingObject,
 	phoneHello,
 	register,
@@ -388,6 +391,143 @@ describe("proving within ten seconds", () => {
 		});
 		expect(outcome).toBe("done");
 		await client.refused("deleted");
+	});
+
+	// #1253's read asked whether a socket can close, or anything else come in, while `prove` waits on a signature's check,
+	// as one could while a join waited on its attestation. Under workerd it cannot: Web Crypto answers without giving the
+	// runtime a turn, and an event (a message, a close, the alarm) is delivered only on a turn. Should that change, this fails,
+	// and `prove` wants the join's check of its socket after the wait.
+	it("lets nothing in while a proof's signature is checked: the check never gives the runtime a turn (#1254)", async () => {
+		const mac = await register();
+		mac.client.close();
+
+		// In the object: a timer due before the check has not run when the check answers, whatever it answers; a real wait
+		// lets it run, so the probe does see a turn.
+		const turns = await runInDurableObject(pairingObject(mac.pairing), async () => {
+			const key = await newKey();
+			const signature = await key.sign("a text");
+			let ran = 0;
+			setTimeout(() => (ran += 1), 0);
+			const seen: [boolean, number][] = [];
+			for (const [publicKey, signed, text] of [
+				[key.publicKey, signature, "a text"],
+				[key.publicKey, signature, "another text"],
+				["not a key", signature, "a text"],
+				[key.publicKey, "not a signature", "a text"],
+			]) {
+				seen.push([await verifySignature(publicKey, signed, text), ran]);
+			}
+			await new Promise((wake) => setTimeout(wake, 0));
+			return { seen, after: ran };
+		});
+		expect(turns).toEqual({
+			seen: [
+				[true, 0],
+				[false, 0],
+				[false, 0],
+				[false, 0],
+			],
+			after: 1,
+		});
+
+		// End to end: a message sent right behind the proof waits for it, and is answered as the ready Mac's.
+		const proving = async () => {
+			const client = await connect(mac.pairing);
+			client.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: "120" } });
+			const { challenge } = await client.json();
+			client.send({ proof: { signature: await mac.key.sign(proofText("mac", mac.pairing, "", challenge)) } });
+			client.send({ take: {} });
+			return client;
+		};
+		const client = await proving();
+		expect(Object.keys(await client.json())).toEqual(["ready"]);
+		expect(await client.json()).toEqual({ taken: { count: 0 } });
+		client.close();
+
+		// What a check that gave the runtime a turn would let in: the same message, delivered during the wait to a socket
+		// still proving itself, which closes it under the proof.
+		const subtle = crypto.subtle as unknown as { verify: (...args: unknown[]) => Promise<boolean> };
+		const real = subtle.verify;
+		const gate = { heard: false };
+		subtle.verify = async (...args: unknown[]) => {
+			for (let tries = 0; tries < 500 && !gate.heard; tries++) await new Promise((wake) => setTimeout(wake, 10));
+			return real.apply(crypto.subtle, args);
+		};
+		try {
+			const yielding = await proving();
+			expect(await yielding.json()).toEqual({ refused: { why: "malformed" } });
+			gate.heard = true;
+			yielding.close();
+		} finally {
+			gate.heard = true;
+			subtle.verify = real;
+		}
+	});
+
+	// Should a later runtime make the check give a turn, a socket could go while its proof is checked, and `prove` checks
+	// that it is still open after the wait, as the join does (#1259's security read). Here the check closes the socket being
+	// proved as it answers, so that its close is not yet delivered and only the socket's own state says it went.
+	it("takes no proof whose socket closed while its signature was checked (#1254)", async () => {
+		const closing = { kind: "", sockets: (): WebSocket[] => [] };
+		const closeWhileChecking = (pairing: string, kind: string) =>
+			runInDurableObject(pairingObject(pairing), (_: Pairing, state) => {
+				closing.sockets = () => state.getWebSockets();
+				closing.kind = kind;
+			});
+		const subtle = crypto.subtle as unknown as { verify: (...args: unknown[]) => Promise<boolean> };
+		const real = subtle.verify;
+		subtle.verify = async (...args: unknown[]) => {
+			const answer = await real.apply(crypto.subtle, args);
+			for (const ws of closing.sockets()) {
+				if ((ws.deserializeAttachment() as { kind?: string } | null)?.kind === closing.kind) ws.close(1000, "gone");
+			}
+			return answer;
+		};
+		try {
+			// A Mac: the connected one gone quiet past 90 seconds, which a Mac that proves itself replaces, is kept, and the
+			// connected phone is not told a Mac came online.
+			const mac = await register();
+			const phone = await addPhone(mac);
+			const online = await phoneHello(mac.pairing, phone);
+			expect(await mac.client.json()).toEqual({ online: { device: phone.device } });
+			vi.setSystemTime(Date.now() + 91 * 1000);
+			await closeWhileChecking(mac.pairing, "mac?");
+			const second = await connect(mac.pairing);
+			second.send({ hello: { v: 1, role: "mac", pairing: mac.pairing, build: MAC_BUILD } });
+			const macChallenge = (await second.json()).challenge;
+			second.send({ proof: { signature: await mac.key.sign(proofText("mac", mac.pairing, "", macChallenge)) } });
+			expect(await second.next()).toMatchObject({ reason: "gone" });
+			expect(await online.client.settle()).toEqual([]);
+			expect(await mac.client.settle()).toEqual([]);
+
+			// A phone: its connected socket is not replaced, and the Mac is not told it came online again.
+			await closeWhileChecking(mac.pairing, "device?");
+			const again = await connect(mac.pairing);
+			again.send({ hello: { v: 1, role: "device", pairing: mac.pairing, device: phone.device, build: PHONE_BUILD } });
+			const phoneChallenge = (await again.json()).challenge;
+			again.send({ proof: { signature: await phone.key.sign(proofText("device", mac.pairing, phone.device, phoneChallenge)) } });
+			expect(await again.next()).toMatchObject({ reason: "gone" });
+			expect(await mac.client.settle()).toEqual([]);
+			expect(await online.client.settle()).toEqual([]);
+
+			// A registration: no pairing is made for a Mac that is no longer there. Its object is reached as the Worker reaches
+			// it, so that the test knows the pairing's id.
+			const pairing = base64url(random(16));
+			await closeWhileChecking(pairing, "register?");
+			const response = await pairingObject(pairing).fetch("https://pairing.invalid/v1", {
+				headers: { Upgrade: "websocket", [ROUTE_HEADER]: "register", [PAIRING_HEADER]: pairing, [ADDRESS_HEADER]: newAddress() },
+			});
+			const registering = new Client(response.webSocket!);
+			const key = await newKey();
+			registering.send({ register: { v: 1, build: MAC_BUILD, relayKey: key.publicKey } });
+			const registerChallenge = (await registering.json()).challenge;
+			registering.send({ proof: { signature: await key.sign(proofText("register", "", "", registerChallenge)) } });
+			expect(await registering.next()).toMatchObject({ reason: "gone" });
+			const kept = await runInDurableObject(pairingObject(pairing), async (_: Pairing, state) => (await state.storage.get("meta")) ?? null);
+			expect(kept).toBeNull();
+		} finally {
+			subtle.verify = real;
+		}
 	});
 
 	it("keeps nothing for a pairing nobody registered", async () => {

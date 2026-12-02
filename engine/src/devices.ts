@@ -71,6 +71,11 @@ export type DevicesState = {
 	 * from a record no engine with the mark has paired a phone in.
 	 */
 	pairedOn?: string;
+	/**
+	 * The device whose pairing set the mark (#1254). A device after it in the record was paired since by an engine that
+	 * does not mark (one downgraded to, then left), and is judged as a record with no mark is (`pairedOnPairing`).
+	 */
+	pairedOnDevice?: string;
 };
 
 /** The document `pi2.devices`. Everything off until the person turns the preview and remote access on (decision 19). */
@@ -274,6 +279,7 @@ function devicesProblem(value: unknown): string | null {
 	}
 	if (!Array.isArray(value.devices)) return "its devices are not a list";
 	if (value.pairedOn !== undefined && !isText(value.pairedOn)) return "the pairing it was last paired on is not one";
+	if (value.pairedOnDevice !== undefined && !isText(value.pairedOnDevice)) return "the device it was last paired with is not one";
 	for (const device of value.devices) {
 		const fine =
 			isObject(device) &&
@@ -1592,13 +1598,14 @@ export function sessionsChanged(): void {
 /** The Mac's name, as the pairing payload and a device are told it. */
 /**
  * The characters a phone does not show in a name (RemoteKit's `ShownText`): controls, and the invisible and
- * direction-changing ones, U+200B to U+200F, U+202A to U+202E, U+2066 to U+2069 and U+FEFF. RemoteKit refuses a pairing
+ * direction-changing ones, U+061C, U+200B to U+200F, U+2028 and U+2029, U+202A to U+202E, U+2060 to U+2064, U+2066 to
+ * U+2069 and U+FEFF (the first, the second pair and the fourth range since #1254). RemoteKit refuses a pairing
  * payload or a `paired` line whose name holds one; the engine strips them instead, so that a Mac named with an emoji
  * sequence (a zero-width joiner) or a right-to-left mark can still pair. And lone surrogates, half a character, which
  * a Swift string cannot hold, and which JSON carries as an escape: a claim's name, model and system are stripped of
  * the same before the Mac shows them (#881).
  */
-const NOT_SHOWN = /[\p{Cc}\p{Cs}\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/gu;
+const NOT_SHOWN = /[\p{Cc}\p{Cs}\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/gu;
 /** The longest name RemoteKit takes, in UTF-8 bytes (`PairingPayload.maxNameLength`). */
 export const MAX_NAME_BYTES = 128;
 
@@ -1629,7 +1636,10 @@ type PairingWindow = { secret: Buffer; pairing: string; expires: number; claimin
  * The device the engine's last pairing saved, the path its claim came by, and the device it replaced, if any: the one
  * `pairUnkept` may take back.
  */
-let lastPaired: { device: string; path: "relay" | "home"; replaced: string | null } | null = null;
+let lastPaired: { device: string; path: "relay" | "home"; replaced: string | null; mark: Mark | null } | null = null;
+
+/** The record's mark (`pairedOn`, `pairedOnDevice`), as a pairing found it: what `pairUnkept` puts back. */
+type Mark = Pick<DevicesState, "pairedOn" | "pairedOnDevice">;
 
 export const SECOND_CLAIM = "Another device tried to use this code. Start again, and don't show the code on a shared or recorded screen.";
 const NO_WINDOW = "No pairing is open on this Mac.";
@@ -1860,12 +1870,22 @@ function nothingToKeep(doc: Readonly<DevicesState>): boolean {
  * pairs one. A record with no mark at all was last written by an engine from before it, which may have paired a phone on
  * this pairing unmarked: for such a record the comparison the mark replaced stays as the fallback, a device paired at or
  * after `registeredAt` (the registration's wall-clock time, when this engine registered the pairing), or, with no such
- * time, any device on record, revoked ones included, which may have been paired on it.
+ * time, any device on record, revoked ones included, which may have been paired on it. A device after the marked one
+ * (`pairedOnDevice`) was paired since by an engine that does not mark, after a downgrade (#1254), and is judged the same
+ * way: so a mark naming an older pairing never hides a phone such an engine paired on this one. The record cannot tell
+ * such a phone from one that engine paired on the older pairing and revoked as it started again on this one (#1259's
+ * security read): then this pairing is taken for paired on though it is still pending at the relay, and the Devices
+ * page's line (`pairingMayHaveEnded`) is not shown where it should be, as for a record with no mark. Nothing else follows
+ * from it: `renewalDue` registers a pairing of an earlier run anew on the relay's word alone either way, and that word,
+ * at the next code, mends it.
  */
 function pairedOnPairing(doc: Readonly<DevicesState>, registeredAt: number | null): boolean {
 	if (doc.pairing === null) return false;
-	if (doc.pairedOn !== undefined) return doc.pairedOn === doc.pairing;
-	return registeredAt === null ? doc.devices.length > 0 : doc.devices.some((device) => device.pairedAt >= registeredAt);
+	const since = (devices: readonly Device[]) => (registeredAt === null ? devices.length > 0 : devices.some((device) => device.pairedAt >= registeredAt));
+	if (doc.pairedOn === undefined) return since(doc.devices);
+	if (doc.pairedOn === doc.pairing) return true;
+	const marked = doc.devices.findIndex((device) => device.id === doc.pairedOnDevice);
+	return marked !== -1 && since(doc.devices.slice(marked + 1));
 }
 
 /** The relay's word that it does not know this Mac's pairing, while it holds for the pairing, address and switches now set. */
@@ -2049,6 +2069,13 @@ export async function pairUnkept(id: unknown): Promise<void> {
 	lastPaired = null;
 	await change((doc) => {
 		doc.devices = doc.devices.filter((one) => one.id !== device.id);
+		// The mark is put back as the pairing found it (#1254): no phone stays paired on the pairing by this one.
+		if (last.mark !== null && doc.pairedOnDevice === device.id) {
+			for (const key of ["pairedOn", "pairedOnDevice"] as const) {
+				if (last.mark[key] === undefined) delete doc[key];
+				else doc[key] = last.mark[key];
+			}
+		}
 	});
 	failures.delete(device.id);
 	// Removed, not revoked: but the device is gone, so what is kept for it elsewhere goes as a revoked device's does.
@@ -2216,13 +2243,20 @@ async function pairConfirm(params: Params): Promise<{ device: string }> {
 	// pi² Remote stays wanted while the device is saved, however long the disk takes: with no device paired yet, the
 	// window's closing would otherwise leave it unwanted, and stopped two seconds later with `paired` still to send.
 	saving += 1;
+	let mark: Mark | null = null;
 	try {
 		closeWindow(null);
 		await change((doc) => {
 			if (replaced !== null) for (const old of doc.devices) if (old.id === replaced) forget(old, now);
 			doc.devices.push(device);
-			// The pairing is no longer pending at the relay once a phone pairs on it (#1188): marked, not judged by clocks.
-			if (doc.pairing !== null) doc.pairedOn = doc.pairing;
+			// The pairing is no longer pending at the relay once a phone pairs on it (#1188): marked, not judged by clocks,
+			// with the device that marked it (#1254).
+			mark = null;
+			if (doc.pairing !== null) {
+				mark = { pairedOn: doc.pairedOn, pairedOnDevice: doc.pairedOnDevice };
+				doc.pairedOn = doc.pairing;
+				doc.pairedOnDevice = device.id;
+			}
 		});
 	} catch (error) {
 		// Nothing was stored: the phone waiting on its pairing channel is told so, rather than left without an answer.
@@ -2238,7 +2272,7 @@ async function pairConfirm(params: Params): Promise<{ device: string }> {
 		remoteHooks.toHelper({ kind: "revoke", device: replaced });
 		remoteHooks.closeSessions(replaced, "replaced");
 	}
-	lastPaired = { device: device.id, path: claim.path, replaced };
+	lastPaired = { device: device.id, path: claim.path, replaced, mark };
 	remoteHooks.toHelper({
 		kind: "paired",
 		claim: claim.id,
