@@ -30,6 +30,14 @@ import RemoteKit
 ///   every relay connection it holds (the session's, which may carry the leave, and one an earlier stop left open) is
 ///   told to give none, even at a `ready` to come; and never on the relay connection opened for a leave alone. A token
 ///   request already on the wire when that happens is not called back.
+/// - It reads the phone's mailbox at the relay and puts the Outbox in the Mac's (#1207; docs/iphone.md 5.3, section 7
+///   step 4), once `App/` has joined the store and the Outbox to it (`mailbox`): the session's relay path takes the
+///   mailbox at each `ready` and on `mail`; and while the Mac is out of reach (the last attempt failed, and the relay
+///   does not say the Mac is there), what waits in the Outbox is sealed and put in the Mac's mailbox (`MailboxCourier`),
+///   as is anything handed to the mailbox before, whatever the path. The channel's courier (`EngineOutboxCourier`)
+///   stays the way while the Mac is reached. Nothing is taken or put once the phone is unpaired or unpairing (the
+///   relay paths are told to take nothing more, and the mailbox is closed), on the relay connection opened for a leave
+///   alone, or once the session ended.
 @MainActor
 @Observable
 final class RemoteConnection {
@@ -59,6 +67,32 @@ final class RemoteConnection {
     /// The token is followed (from the first `start`), until the phone is unpaired or unpairing.
     @ObservationIgnored private var followsPushToken = false
     @ObservationIgnored private var relay: RelayPath?
+    /// The phone's mailbox at the relay (#1207), which `App/` joins once the connection is made: the store and the
+    /// Outbox it keeps into. Nil: nothing is taken from the mailbox or put in it.
+    @ObservationIgnored var mailbox: PhoneMailbox? {
+        didSet { mailboxJoined() }
+    }
+    /// A round of putting the Outbox in the mailbox is under way; another was asked for meanwhile.
+    @ObservationIgnored private var mailboxRound = false
+    @ObservationIgnored private var mailboxAgain = false
+    /// The last round stopped on an item the relay did not take: none goes until `mailboxRetry` has passed or the relay
+    /// is ready on a new socket, so that a relay that refuses every put is not asked again at once.
+    @ObservationIgnored private var mailboxHeld = false
+    @ObservationIgnored private var mailboxRetrying = false
+    /// What was still pending and carried when the last round ended (an item too long for the mailbox): a change of the
+    /// Outbox that adds nothing to it starts no round, so that a round's own writes do not start the next.
+    @ObservationIgnored private var mailboxSettled: Set<String> = []
+    @ObservationIgnored private var mailboxSettling = false
+    @ObservationIgnored private var followsConnection = false
+    /// An attempt since the last `start` or attach reached the Mac on no path: the Mac is out of reach, not only being
+    /// reached for (a session starts out of reach until its first attempt ends).
+    @ObservationIgnored private var reachFailed = false
+    @ObservationIgnored private var relayWasReady = false
+    /// How long after a round the relay did not take the next is tried. A check gives it less.
+    @ObservationIgnored var mailboxRetry: Duration = .seconds(30)
+    /// How long after the Outbox changes a round starts: a notification action's answer, written to the Outbox and sent
+    /// to the mailbox by its own round at once (`PushActions`, #691), goes by that round, which says what came of it.
+    @ObservationIgnored var mailboxSettle: Duration = .seconds(1)
     /// The relay path a stop left open while an attach sent over it waits for the Mac's answer (#1169): stopped once that
     /// attach is answered and a session the Mac opened on it ended, or at the answer's limit, whichever comes first.
     @ObservationIgnored private var lingering: RelayPath?
@@ -137,15 +171,18 @@ final class RemoteConnection {
             relay = lingering
         }
         if relay == nil {
+            relayWasReady = false
             relay = relayPath(changed: { [weak self] status in Task { @MainActor in self?.relayChanged(status) } })
             relay?.start()
         }
+        relay?.read(with: mailboxReader())
         if followsPushToken {
             relay?.give(pushToken)
         } else {
             followsPushToken = true
             followPushToken()
         }
+        reachFailed = false
         connection = lastSeen.map { .outOfReach(lastSeen: $0) } ?? .connecting
         runner = Task { [weak self] in await self?.run() }
     }
@@ -157,6 +194,8 @@ final class RemoteConnection {
     func stop() {
         runner?.cancel()
         runner = nil
+        // The session's end: nothing more is taken from the mailbox on a relay connection kept open for an attach's answer.
+        relay?.read(with: nil)
         // A channel over the relay sends its `sessionEnd` through the relay's connection: that is stopped only once the
         // channel's writer has sent it (#1169, from #1182's second read), not as soon as it is queued.
         var draining: OpenChannel?
@@ -245,6 +284,10 @@ final class RemoteConnection {
         // which may carry the leave and come ready (again) while it waits, nor one an earlier stop left open.
         relay?.give(nil)
         lingering?.give(nil)
+        // Nor takes or acknowledges its mailbox, nor puts anything in the Mac's (#1207): a take under way keeps nothing.
+        relay?.read(with: nil)
+        lingering?.read(with: nil)
+        mailbox?.close()
         // The session's relay client, if the relay has not stopped it: `stop` below must not close its socket under the
         // leave. One the relay stopped takes no leave, and a new one is opened in its place.
         let held = relay
@@ -277,11 +320,146 @@ final class RemoteConnection {
         relay?.give(pushToken)
     }
 
-    /// The phone's own connection to the relay, as this device, not started.
+    /// The phone's own connection to the relay, as this device, not started, remembering the mailbox items taken on the
+    /// ones before.
     private func relayPath(changed: @escaping @Sendable (RelayPath.Status) -> Void) -> RelayPath? {
         try? RelayPath(
             mac: mac, keys: keys, build: RelayBuild(build) ?? RelayBuild("1")!, connector: routes.relayConnector, options: routes.relayOptions,
-            changed: changed)
+            itemMemory: mailbox?.itemMemory ?? RelayItemMemory(), changed: changed)
+    }
+
+    // MARK: - The mailbox (#1207)
+
+    /// The store and the Outbox were joined: the mailbox is taken on the session's relay path, and the Outbox followed.
+    private func mailboxJoined() {
+        guard let mailbox else { return }
+        mailbox.outboxChanged = { [weak self] in self?.outboxChanged() }
+        mailbox.watchOutbox()
+        relay?.read(with: mailboxReader())
+        if !followsConnection {
+            followsConnection = true
+            followConnection()
+        }
+        sendThroughMailbox(.connection)
+    }
+
+    /// Who keeps what the mailbox holds: nil once the pairing is ending or ended.
+    private func mailboxReader() -> (any MailboxReading)? {
+        guard let mailbox, !mailbox.isClosed, !unpairing, !unpaired else { return nil }
+        return mailbox.reader(for: mac)
+    }
+
+    /// The Mac is out of reach: an attempt of this session reached it on no path and none has since, and the relay does
+    /// not say the Mac is connected to it (a hint; a relay that says so wrongly only keeps the Outbox for the channel,
+    /// where nothing is lost). Not after the Mac answered with a refusal (`stopTrying`): it was reached.
+    private var macAway: Bool {
+        guard reachFailed, case .outOfReach = connection else { return false }
+        return relay?.status.macOnline != true
+    }
+
+    /// Whether anything may be put in the Mac's mailbox now: the session's relay path ready, and the pairing not ending.
+    private var mailboxOpen: Bool {
+        guard let mailbox, !mailbox.isClosed, !unpaired, !unpairing, let relay else { return false }
+        return relay.status.ready && relay.status.stopped == nil
+    }
+
+    private func followConnection() {
+        _ = withObservationTracking {
+            connection
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.followConnection()
+                self?.sendThroughMailbox(.connection)
+            }
+        }
+    }
+
+    /// The Outbox changed: what it adds goes to the mailbox a moment later, if the Mac is still out of reach.
+    private func outboxChanged() {
+        guard !mailboxSettling else { return }
+        mailboxSettling = true
+        let settle = mailboxSettle
+        Task { [weak self] in
+            try? await Task.sleep(for: settle)
+            self?.mailboxSettling = false
+            self?.sendThroughMailbox(.outbox)
+        }
+    }
+
+    private enum MailboxTrigger { case outbox, connection, relayReady, retry }
+
+    /// Puts in the Mac's mailbox what waits for it, if the courier carries any of it now (`MailboxCourier.carries`): one
+    /// round at a time, through the Outbox, which marks each item it hands over as one for the mailbox alone.
+    private func sendThroughMailbox(_ trigger: MailboxTrigger) {
+        guard mailboxOpen, let mailbox, mailbox.store.isOpen else { return }
+        if trigger == .relayReady || trigger == .retry {
+            mailboxHeld = false
+            mailboxSettled = []
+        }
+        guard !mailboxHeld else { return }
+        let courier = mailboxCourier(mailbox)
+        let carried = Set(mailbox.outbox.items.filter { $0.isPending && courier.carries($0) }.map(\.id))
+        guard !carried.isEmpty, !carried.isSubset(of: mailboxSettled) else { return }
+        guard !mailboxRound else {
+            mailboxAgain = true
+            return
+        }
+        mailboxRound = true
+        let outbox = mailbox.outbox
+        Task { [weak self] in
+            let report = await outbox.send(through: courier)
+            guard let self else { return }
+            self.mailboxRound = false
+            if !report.inMailbox.isEmpty || !report.notSent.isEmpty || report.stopped != nil {
+                self.log.notice("Outbox to the mailbox: \(report.inMailbox.count) put, \(report.notSent.count) not sent\(report.stopped == nil ? "" : ", stopped", privacy: .public)")
+            }
+            self.mailboxSettled = Set(outbox.items.filter { $0.isPending && courier.carries($0) }.map(\.id))
+            if report.stopped != nil { self.holdMailbox() }
+            if self.mailboxAgain {
+                self.mailboxAgain = false
+                self.sendThroughMailbox(.outbox)
+            }
+        }
+    }
+
+    /// The relay did not take an item: nothing more goes until `mailboxRetry` has passed, or the relay is ready again.
+    private func holdMailbox() {
+        mailboxHeld = true
+        guard !mailboxRetrying else { return }
+        mailboxRetrying = true
+        let retry = mailboxRetry
+        Task { [weak self] in
+            try? await Task.sleep(for: retry)
+            self?.mailboxRetrying = false
+            self?.sendThroughMailbox(.retry)
+        }
+    }
+
+    private func mailboxCourier(_ mailbox: PhoneMailbox) -> MailboxCourier {
+        MailboxCourier(
+            mac: mac, keys: keys, recordKey: { [weak mailbox] in try mailbox?.readRecordKey() },
+            isOpen: { [weak self] in self?.mailboxOpen ?? false },
+            macAway: { [weak self] in self?.macAway ?? false },
+            put: { [weak self] item, id, presence in await self?.putForOutbox(item, id: id, presence: presence) ?? .notSent },
+            now: mailbox.now)
+    }
+
+    /// One Outbox item, sealed, into the Mac's mailbox on the session's relay path.
+    private func putForOutbox(_ item: Data, id: ItemID, presence: Bool) async -> MailboxPut {
+        guard mailboxOpen, let relay else { return .notSent }
+        do {
+            switch try await relay.client.put(item, id: id, to: .mac, presence: presence) {
+            case .stored, .alreadyThere: return .stored
+            }
+        } catch let error as RelayClientError {
+            switch error {
+            // Refused before anything was sent.
+            case .notConnected, .stopped, .invalid, .wrongEnd: return .notSent
+            default: return .unknown
+            }
+        } catch {
+            return .unknown
+        }
     }
 
     /// The person's word after a problem: try again now.
@@ -469,6 +647,8 @@ final class RemoteConnection {
                 failures += 1
             }
             if Task.isCancelled { return }
+            // An attempt of this session found no Mac on any path: what waits may go to its mailbox (#1207).
+            reachFailed = true
             connection = .outOfReach(lastSeen: lastSeen)
             let wait = backoff.delay(attempt: max(failures - 1, 0), random: Double.random(in: 0..<1))
             try? await Task.sleep(for: .milliseconds(wait))
@@ -504,6 +684,7 @@ final class RemoteConnection {
         transport.channelStarted()
         transport.becameAttached()
         lastSeen = now()
+        reachFailed = false
         connection = .connected(channel.path, relayReachable: channel.path == .relay || relay?.status.ready == true)
         var skip = skip
         let queued = waiting
@@ -730,6 +911,8 @@ final class RemoteConnection {
         self.problem = problem
         log.notice("stopped trying: \(problem.title, privacy: .public)")
         runner = nil
+        // The Mac answered (or Face ID stopped it): not a Mac out of reach, whose mailbox would take what waits.
+        reachFailed = false
         connection = .outOfReach(lastSeen: lastSeen)
     }
 
@@ -742,6 +925,9 @@ final class RemoteConnection {
         channel = nil
         relay?.give(nil)
         lingering?.give(nil)
+        relay?.read(with: nil)
+        lingering?.read(with: nil)
+        mailbox?.close()
         relay?.stop()
         relay = nil
         lingering?.stop()
@@ -757,6 +943,10 @@ final class RemoteConnection {
         if case let .connected(path, _) = connection {
             connection = .connected(path, relayReachable: path == .relay || status.ready)
         }
+        // Ready on a new socket, or what it says of the Mac changed: the Outbox may go to the mailbox now.
+        let fresh = status.ready && !relayWasReady
+        relayWasReady = status.ready
+        sendThroughMailbox(fresh ? .relayReady : .connection)
     }
 }
 
