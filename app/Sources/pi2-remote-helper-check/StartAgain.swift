@@ -209,7 +209,15 @@ enum StartAgain {
 		}
 		Check.expect(stopped && pairing() == atFront.pairing.text, "with no phone paired, pi² Remote stops, and the pairing is kept")
 		guard case .success = app.call("devices.set", .object([("relayAddress", .string(relay.absoluteString))])) else { return Check.expect(false, "the relay's address changed back") }
-		Check.expect(registeredNow() == nil, "a word about another address is not taken for this one")
+		let atOnce = registeredNow()
+		Check.expect(atOnce == nil || atOnce == "another-relay", "a word about another address is not taken for this one", atOnce ?? "none")
+		// #1199: the engine asks pi² Remote at once, so the page offers to start again before any code is asked for.
+		var toldAtOnce = false
+		for _ in 0 ..< 300 where !toldAtOnce {
+			toldAtOnce = registeredNow() == "another-relay"
+			if !toldAtOnce { usleep(100_000) }
+		}
+		Check.expect(toldAtOnce, "with no phone paired, the page is told the pairing belongs to another relay once the address changes, before any code is asked for (#1199)")
 		refused("belongs to another relay. Start again at this relay first", "with no phone paired, for the pairing registered at the front's address")
 		usleep(4_000_000)
 		Check.expect(helperRunning() == false && registeredNow() == "another-relay", "pi² Remote stopped again, and the engine keeps its word: the page goes on offering to start again", "running \(String(describing: helperRunning())), registered \(registeredNow() ?? "none")")
@@ -247,6 +255,10 @@ enum StartAgain {
 final class RecordingFront: @unchecked Sendable {
 	private let listener: Int32
 	private let upstream: UInt16
+	/// The address the relay is told each connection comes from (`CF-Connecting-IP`, which the local runtime keeps when a
+	/// request has it), or nil to leave it to the runtime: a check of its own address, so that its registrations are not
+	/// counted against the other checks' five an hour from 127.0.0.1 (#1199).
+	private let connectingIP: String?
 	let url: URL
 	private let state = Locked<(seen: Data, frames: Data, connections: Int, open: [Int32], compressed: Int, offersTaken: Int)>((Data(), Data(), 0, [], 0, 0))
 	private let stopped = Locked(false)
@@ -260,9 +272,10 @@ final class RecordingFront: @unchecked Sendable {
 	/// Request heads whose `Sec-WebSocket-Extensions` offer the front took out before the relay saw them.
 	var offersTaken: Int { state.get().offersTaken }
 
-	init?(to relay: URL) {
+	init?(to relay: URL, connectingIP: String? = nil) {
 		guard relay.host == "127.0.0.1", let port = relay.port, let upstream = UInt16(exactly: port) else { return nil }
 		self.upstream = upstream
+		self.connectingIP = connectingIP
 		let descriptor = socket(AF_INET, SOCK_STREAM, 0)
 		var address = sockaddr_in()
 		address.sin_family = sa_family_t(AF_INET)
@@ -353,8 +366,12 @@ final class RecordingFront: @unchecked Sendable {
 				}
 				let text = String(decoding: held[held.startIndex ..< end.lowerBound], as: UTF8.self)
 				let lines = text.components(separatedBy: "\r\n")
-				let kept = lines.filter { !$0.lowercased().hasPrefix("sec-websocket-extensions:") }
+				var kept = lines.filter { !$0.lowercased().hasPrefix("sec-websocket-extensions:") }
 				if kept.count != lines.count { state.update { $0.offersTaken += 1 } }
+				if let connectingIP {
+					kept.removeAll { $0.lowercased().hasPrefix("cf-connecting-ip:") }
+					kept.append("CF-Connecting-IP: \(connectingIP)")
+				}
 				bytes = Data((kept.joined(separator: "\r\n") + "\r\n\r\n").utf8) + held[end.upperBound...]
 				head = nil
 			}
