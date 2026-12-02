@@ -179,6 +179,9 @@ function shapeFault(line) {
 	// A flow mapping first: `- { os: x }` is one, not a key quoted or spaced another way (#1136).
 	if (item && value.startsWith('{')) return `a list item written as a flow mapping (- { … }), which this reader does not follow; write it as \`- key: value\` with its other keys on the lines below, lined up with the first`;
 	if (item && /^[?:]|: |:$/.test(value)) return 'a list item this reader does not follow: a key quoted, explicit or with a space before its colon; write it as `- key: value`, with a plain key and one space after its colon, and its other keys on the lines below, lined up with the first';
+	// A block's indentation indicator (`|2`) makes YAML take away that indentation, where this reader takes away the
+	// least it finds: a here-document of a script would end elsewhere (the security read of #1196).
+	if (/^[|>][-+0-9]*$/.test(value) && /\d/.test(value)) return 'a block with an indentation indicator (|2), from which YAML takes away another indentation than this reader does; write `|`, `|-` or `|+`, with the text indented as it is to be read';
 	if (value === '' || value === '{}' || /^[|>][-+0-9]*$/.test(value)) return null;
 	if (value.startsWith('[')) return FLAT_FLOW.test(value) ? null : 'a flow sequence this reader does not follow: nested, holding a mapping, or over several lines; write the list as a block, one `- item` per line below its key';
 	if (value.startsWith('{')) return 'a flow mapping ({ … }), which this reader does not follow; write it as a block, one `key: value` per line below its key, indented two spaces deeper (`with:`, then `  node-version: 26` below it)';
@@ -2485,6 +2488,7 @@ test('a workflow whose shape the reader cannot follow is refused, naming the lin
 		['with: as a flow mapping', [...base, '        with: { node-version: 26 }'], 7, /a flow mapping .*; write it as a block, one `key: value` per line/],
 		['concurrency as a flow mapping', ['on: push', 'concurrency: { group: x }', ...base.slice(1)], 2, /a flow mapping .*; write it as a block/],
 		['a matrix item as a flow mapping', [...base.slice(0, 4), '    strategy:', '      matrix:', '        include:', '          - { os: macos-26 }', ...base.slice(4)], 8, /a list item written as a flow mapping \(- \{ … \}\), which this reader does not follow; write it as `- key: value`/],
+		['a run: block with an indentation indicator', [...base.slice(0, 5), '      - run: |2', '            true'], 6, /an indentation indicator \(\|2\)/],
 		['an if: carried onto a second line', [...base.slice(0, 4), "    if: github.ref == 'refs/heads/main' &&", '      github.actor == github.repository_owner', ...base.slice(4)], 6, /a value carried on from the line above; .*as a block: `key: >-`/],
 	];
 	for (const [what, lines, line, why] of shapes) {
