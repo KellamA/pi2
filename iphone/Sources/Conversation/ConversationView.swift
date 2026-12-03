@@ -88,7 +88,10 @@ struct ConversationView: View {
         let status = status
         transcript
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(uiColor: .systemBackground))
+            .background {
+                if pictureFullscreen { Color.black.ignoresSafeArea() }
+                else { Color(uiColor: .systemBackground) }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !pictureFullscreen {
                     ConversationFooter(
@@ -101,7 +104,10 @@ struct ConversationView: View {
                     )
                 }
             }
-            .modifier(ConversationChrome(placement: placement, header: header(status), hidden: pictureFullscreen))
+            .modifier(ConversationChrome(placement: placement, header: header(status)))
+            // SwiftUI carries the visibility up to the enclosing navigation stack and, in a hub, its tab view.
+            .toolbarVisibility(pictureFullscreen ? .hidden : .automatic, for: .navigationBar, .tabBar)
+            .preferredColorScheme(pictureFullscreen ? .dark : nil)
             .onAppear {
                 engine.openConversation(conversationID)
                 ConversationShown.appeared(conversationID, in: engine)
@@ -358,14 +364,12 @@ struct ConversationView: View {
 private struct ConversationChrome: ViewModifier {
     let placement: Placement
     let header: ConversationHeader
-    let hidden: Bool
 
     func body(content: Content) -> some View {
         if placement == .screen {
             content
                 .navigationTitle(header.name)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbarVisibility(hidden ? .hidden : .automatic, for: .navigationBar)
                 .toolbar {
                     ToolbarItem(placement: .principal) { header }
                 }
