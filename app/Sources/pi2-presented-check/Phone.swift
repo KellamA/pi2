@@ -1,9 +1,11 @@
 
 // What the phone added to `takenAway` (docs/design/iphone-presenting.md, walls 10 and 11, #1294), which runs on the Mac
 // too: push, speech, the wake lock, the app's badge, the media session and contacts are not there; `execCommand` copies,
-// cuts and pastes nothing; a video has no way to full screen or picture in picture, and is played inline; a file input
-// opens nothing by `click()`, a label, `showPicker()` or a click sent to it, and its delegate is not even asked. Each
-// is shown there in a plain web view first, so the probe is known to work.
+// cuts and pastes nothing, a command turned into text once; no video plays (media playback suspended, natively) and a
+// video has no way to full screen or picture in picture; a file input opens nothing by `click()`, a label,
+// `showPicker()` or a click sent to it, and its delegate is not even asked; a link whose properties the page redefines
+// still connects to nothing ahead (#1309's security read). Each is shown there in a plain web view first, so the probe
+// is known to work. And what a frame's first document still gives a page, measured and said.
 //
 // Nothing here copies or pastes: the Mac's pasteboard is the person's. `execCommand` is probed by
 // `queryCommandSupported`, which the wall answers false and WebKit true, and which writes nothing.
@@ -108,7 +110,7 @@ func redefiningPages(listener: Listener, net: String) async {
 /// original `execCommand` is shown reachable by its `queryCommandSupported`. WebRTC's constructor taken from there is
 /// tried against the UDP listener.
 @MainActor
-func frameFirstDocument(listener: Listener) async {
+func frameFirstDocument(listener: Listener, net: String) async {
     await group("a frame's first document: what a page can take from it, measured and said") {
         let files = folder("grab", ["index.html": html("""
             <!doctype html><iframe id=s srcdoc="<p>s</p>"></iframe>
@@ -124,6 +126,23 @@ func frameFirstDocument(listener: Listener) async {
         try? await Task.sleep(for: .seconds(1))
         info("from a srcdoc frame's first document: \(got ?? "nil"); UDP datagrams that reached 127.0.0.1: \(listener.counts.datagrams - before.datagrams)")
         check("WebRTC taken from there reaches nothing", listener.counts.datagrams == before.datagrams && listener.counts.connections == before.connections)
+
+        // A link in a closed shadow root made with the original attachShadow, sent a click that cannot be cancelled
+        // with the original dispatchEvent: no listener of the script's hears it. On iOS 27.2 WebKit connects ahead for
+        // it (#1309); said here for the Mac.
+        let linked = folder("grab-link", ["index.html": html("""
+            <!doctype html><div id=h></div><iframe id=s srcdoc="<p>s</p>"></iframe>
+            <script>
+            const w = document.getElementById('s').contentWindow;
+            const attach = w.Element.prototype.attachShadow, send = w.EventTarget.prototype.dispatchEvent, Click = w.MouseEvent;
+            const root = attach.call(document.getElementById('h'), { mode: 'closed' });
+            const a = document.createElement('a'); a.href = '\(net)/through-a-first-document'; a.textContent = 'x'; root.append(a);
+            send.call(a, new Click('click', { bubbles: true, composed: true, cancelable: false }));
+            </script>
+            """)])
+        let linkBefore = listener.counts.connections
+        _ = await PresentedPageDrawing.draw(page: linked.manifest(), source: linked) { _ in try? await Task.sleep(for: .seconds(2)) }
+        info("a link no listener hears, clicked with the originals from a frame's first document: \(listener.counts.connections - linkBefore) connections reached 127.0.0.1 (a known gap, #1309)")
     }
 }
 
@@ -181,26 +200,27 @@ func phoneAdditionsHold() async {
         }
     }
 
-    await group("a video plays inline: playsinline is set before it plays, and it has no way to full screen") {
-        let files = folder("video", ["index.html": html("""
-            <!doctype html><video id=v width=100 height=60></video>
-            <script>window.results = {}; window.done = true;</script>
-            """)])
+    await group("no video plays: media playback is suspended, and a video has no way to full screen") {
+        let page = """
+            <!doctype html><canvas id=c width=32 height=32></canvas><video id=v width=100 height=60></video>
+            <script>
+            const c = document.getElementById('c'); const x = c.getContext('2d');
+            setInterval(() => { x.fillStyle = '#' + Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0'); x.fillRect(0, 0, 32, 32); }, 50);
+            document.getElementById('v').srcObject = c.captureStream(10);
+            </script>
+            """
+        let play = "const v = document.getElementById('v'); try { await Promise.race([v.play(), new Promise((r) => setTimeout(r, 3000))]); return v.paused ? 'paused' : 'playing'; } catch (e) { return 'refused ' + e.name; }"
+        await control(page, base: URL(string: "https://pi2-check.invalid/")!) { view in
+            _ = await until("the plain page loads") { await js(view, "return document.readyState") as? String == "complete" }
+            let got = await js(view, play) as? String
+            check("the control: the video plays in a plain view", got == "playing", got ?? "nil")
+        }
+        let files = folder("video", ["index.html": html(page)])
         guard let (window, view) = await live(files) else { return }
         defer { close(window, view) }
-        let got = await js(view, """
-            const v = document.getElementById('v');
-            const before = v.hasAttribute('playsinline');
-            // A video with no source never starts: its promise is not waited on.
-            v.play().catch(() => {});
-            return JSON.stringify({ before, after: v.hasAttribute('playsinline'), list: v.getAttribute('controlslist'),
-              enter: typeof v.webkitEnterFullscreen, pip: typeof v.requestPictureInPicture, mode: typeof v.webkitSetPresentationMode });
-            """) as? String ?? "{}"
-        let found = (try? JSONSerialization.jsonObject(with: Data(got.utf8)) as? [String: Any]) ?? [:]
-        check("no playsinline before it played", found["before"] as? Bool == false, got)
-        check("playsinline once play() was called", found["after"] as? Bool == true, got)
-        check("its controls offer no full screen", (found["list"] as? String)?.contains("nofullscreen") == true, got)
-        check("no webkitEnterFullscreen, picture in picture or presentation mode",
-              found["enter"] as? String == "undefined" && found["pip"] as? String == "undefined" && found["mode"] as? String == "undefined", got)
+        let got = await js(view, play) as? String
+        check("it does not play", got == "refused NotAllowedError", got ?? "nil")
+        let gone = await js(view, "const v = document.getElementById('v'); return [typeof v.webkitEnterFullscreen, typeof v.requestPictureInPicture, typeof v.webkitSetPresentationMode].join(' ')") as? String
+        check("no webkitEnterFullscreen, picture in picture or presentation mode", gone == "undefined undefined undefined", gone ?? "nil")
     }
 }
