@@ -19,6 +19,8 @@ struct ConversationFooter: View {
     let restore: (Int?) -> Void
     /// Opens Needs you, where what waits is answered.
     let openNeeds: () -> Void
+    /// Opens the Outbox, from a message it keeps.
+    var openOutbox: () -> Void = {}
 
     /// How tall the lines above the chips are; past `notesLimit` they scroll, so that at the largest text sizes the
     /// transcript keeps its room.
@@ -36,7 +38,7 @@ struct ConversationFooter: View {
                 .frame(height: min(notesHeight, min(notesLimit, 260)))
             }
             if !status.chips.isEmpty {
-                ConversationChips(chips: status.chips, withdraw: withdraw)
+                ConversationChips(chips: status.chips, withdraw: withdraw, openOutbox: openOutbox)
             }
             if let archived = status.archived {
                 archivedBar(archived)

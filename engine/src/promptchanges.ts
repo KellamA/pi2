@@ -22,13 +22,13 @@
 //   the conversation leaves everything the last one sent as it was.
 // - Several changes in a row (the remove-all and re-add-all pair pi durable sends when the order would change) are one
 //   note, with each section's last word.
-// - Tools that change are left to pi-ai as they were, on a system message with nothing else: for these models they are
-//   still folded into the tools at the top, so a change of tools still changes the prompt's start.
+// - For those same models, a removal alone keeps the tool declaration at the top (#649). Additions still refresh the
+//   list immediately. This is a provider-facing copy: pi durable dispatches against the unchanged, current tool list.
 // - Models that take a later system message are sent it as before, and an API pi² does not know is left alone (the demo
 //   model reads the system messages themselves).
 
-import { contentText, type Message, type Model, type SystemMessage, type UserMessage } from "@earendil-works/pi-ai";
-import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import { contentText, type Message, type Model, type SystemMessage, type Tool, type UserMessage } from "@earendil-works/pi-ai";
+import { declarationsEqual, normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 
 /** The first line of a change pi² sends as a user message: whose it is, and that it asks nothing. */
 export const PROMPT_CHANGE_NOTE = "[pi², not the person: your system prompt has changed, as below. Follow it from now on; this note itself needs no answer.]";
@@ -101,9 +101,49 @@ export function promptChangesInPlace(messages: readonly Message[]): Message[] {
 	return out;
 }
 
+/** Keep the list last sent at an addition (or at the baseline, which pi durable rebuilds after a summary). */
+function keepRemovedTools(messages: Message[]): Message[] {
+	const first = messages.findIndex((message) => message.role === "system");
+	if (first < 0) return messages;
+	const active = new Map<string, Tool>();
+	let advertised = new Map<string, Tool>();
+	for (let i = first; i < messages.length;) {
+		if (messages[i]?.role !== "system") {
+			i++;
+			continue;
+		}
+		// A single change can have several system messages, including a remove-all/re-add-all. Compare the
+		// declarations on either side, not the individual additions in the delta.
+		const before = new Map<string, Tool | undefined>();
+		for (let message = messages[i]; message?.role === "system"; message = messages[++i]) {
+			for (const { name } of message.toolsRemoved ?? []) {
+				if (!before.has(name)) before.set(name, active.get(name));
+				active.delete(name);
+			}
+			for (const tool of message.toolsAdded ?? []) {
+				if (!before.has(tool.name)) before.set(tool.name, active.get(tool.name));
+				active.set(tool.name, tool);
+			}
+		}
+		if ([...before].some(([name, prior]) => {
+			const now = active.get(name);
+			return now !== undefined && (prior === undefined || !declarationsEqual(prior, now));
+		})) advertised = new Map(active);
+	}
+	const activeNames = [...active.keys()];
+	if (advertised.size === activeNames.length && [...advertised.keys()].every((name, index) => name === activeNames[index])) return messages;
+	return messages.flatMap<Message>((message, index) => {
+		if (message.role !== "system") return [message];
+		const { toolsAdded, toolsRemoved, ...prompt } = message;
+		if (index === first) return [{ ...prompt, toolsAdded: [...advertised.values()] }];
+		// `promptChangesInPlace` has already placed the text of every later system message.
+		return toolsAdded === undefined && toolsRemoved === undefined ? [prompt] : [];
+	});
+}
+
 type Call = (model: AnyModel, context: never, options?: unknown) => unknown;
 
-/** The models, unchanged except that a model that would fold a changed section into the first system message is sent it in place. */
+/** Keep the prompt's start stable for models that would fold changes into it. */
 export function placingPromptChanges<T extends object>(models: T): T {
 	return new Proxy(models, {
 		get(target, key) {
@@ -115,7 +155,7 @@ export function placingPromptChanges<T extends object>(models: T): T {
 				if (!foldsPromptChanges(model)) return original(model, context as never, options);
 				// The prompt and tools given apart become the leading system message, as pi-ai would make it.
 				const transcript = normalizeContext(context);
-				return original(model, { messages: promptChangesInPlace(transcript.messages) } as never, options);
+				return original(model, { messages: keepRemovedTools(promptChangesInPlace(transcript.messages)) } as never, options);
 			};
 		},
 	});

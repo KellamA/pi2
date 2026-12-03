@@ -69,6 +69,10 @@ final class Outbox {
     /// How many wait to be sent: what a badge or the connection bar counts.
     var waitingCount: Int { items.filter(\.isPending).count }
 
+    /// How many lie in the Mac's mailbox at the relay with no receipt yet: not pending (nothing more is sent of them),
+    /// but not known to be taken either, so the line counts them too (#1284).
+    var inRelayCount: Int { items.filter { if case .inMailbox = $0.state { true } else { false } }.count }
+
     // MARK: - Writing
 
     /// Takes the person's request into the Outbox, or says why not, for `CachedTransport`.

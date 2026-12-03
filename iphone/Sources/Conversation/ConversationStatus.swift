@@ -14,6 +14,18 @@ struct ConversationStatus: Equatable {
             case sent
             /// In the conversation's queue, to be read later; it can be taken back by its submission.
             case queued(submission: Int)
+            /// Kept in the phone's Outbox, written while the Mac could not be reached (#1284): it opens the Outbox.
+            case kept(Kept)
+        }
+
+        /// Where a message the Outbox keeps stands, as its card in the Outbox says.
+        enum Kept: Equatable {
+            /// Not yet taken by the Mac: waiting, or being handed over.
+            case waiting
+            /// Left in the Mac's mailbox at pi²'s relay, with no receipt from the Mac yet.
+            case inRelay
+            /// Not sent: the Mac refused it, or it waited too long. Its text is in the Outbox, to send again.
+            case notSent
         }
 
         let id: String
@@ -79,10 +91,12 @@ struct ConversationStatus: Equatable {
         return isSubChat ? "Message \(agentName) directly…" : "Message \(agentName)…"
     }
 
-    /// What the screen reads of the engine's view of the conversation.
+    /// What the screen reads of the engine's view of the conversation, and of the Outbox's items (`kept`, the whole
+    /// Outbox: this reads its messages to this conversation).
     static func make(
         conversationID: Int, state: ConversationState?, agentName: String?, outgoing: [OutgoingMessage], connected: Bool,
-        inbox: [InboxItem], needs: [TranscriptFeed.Need], archivedInLibrary: Bool, models: [ModelInfo], chat: Bool = false
+        inbox: [InboxItem], needs: [TranscriptFeed.Need], archivedInLibrary: Bool, models: [ModelInfo], chat: Bool = false,
+        kept: [OutboxItem] = []
     ) -> ConversationStatus {
         var status = ConversationStatus()
         status.isChat = chat || state?.chat == true
@@ -126,10 +140,22 @@ struct ConversationStatus: Equatable {
             status.arrivalQueued = waits.sentence(agent: agent, steer: false, limit: state?.limitWait)
         }
 
-        for message in outgoing {
+        // A message the Outbox took is answered as taken (`CachedTransport`), so the client shows it "Sent" for a moment
+        // and lets it go: it is the Outbox's chip that says where it is, for as long as the Outbox keeps it (#1284).
+        let mine = kept.filter { $0.kind == .message && $0.conversation == conversationID }
+        let keptRequests = Set(mine.compactMap { $0.parameters["requestId"] as? String })
+        for message in outgoing where !keptRequests.contains(message.id) {
             let kind: Chip.Kind = message.submission == nil ? .sending(macAway: !connected) : .sent
             let label = message.submission != nil ? "Sent" : connected ? "Sending" : "Sending when your Mac is back"
             status.chips.append(Chip(id: "out-\(message.id)", kind: kind, label: label, summary: message.summary))
+        }
+        for item in mine {
+            let (kind, label): (Chip.Kept, String) = switch item.state {
+            case .waiting, .sending: (.waiting, "Waiting for your Mac")
+            case .inMailbox: (.inRelay, "Left in pi²’s relay for your Mac")
+            case .notSent: (.notSent, "Not sent")
+            }
+            status.chips.append(Chip(id: "kept-\(item.id)", kind: .kept(kind), label: label, summary: item.summary))
         }
         for item in state?.queued ?? [] {
             status.chips.append(Chip(id: "queued-\(item.id)", kind: .queued(submission: item.id), label: queuedLabel(item, state: state), summary: summary(of: item)))
