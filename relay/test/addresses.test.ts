@@ -30,6 +30,13 @@ const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
+/**
+ * The time of their own given to the two tests that make a /48's 1,200 connections a minute, one at a time through its
+ * /64s' objects (#1306): 0.2 to 0.3 s on a Mac, 1 to 2.3 s on CI's runners as a rule, but up to 3.9 s on a busy one,
+ * and once past vitest's default of 5 s. About four times the slowest seen, rather than a longer default for every test.
+ */
+const BLOCK_MINUTE_TIMEOUT = 20_000;
+
 beforeEach(() => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	vi.setSystemTime(NOON);
@@ -657,7 +664,7 @@ describe("an IPv6 address's block", () => {
 		const object = await blockObject(block(0));
 		expect(await runDurableObjectAlarm(object)).toBe(true);
 		expect(await storedIn(object)).toEqual({});
-	});
+	}, BLOCK_MINUTE_TIMEOUT);
 
 	it(`takes half its ${BLOCK_CONNECTIONS_A_MINUTE} a minute at least from its /64s however often its objects leave memory, storing at most twice what passed`, async () => {
 		const block = newBlock();
@@ -682,7 +689,7 @@ describe("an IPv6 address's block", () => {
 		}
 		expect(refused).toEqual({ pass: false, until: NOON + MINUTE, limit: "connections", by: "block" });
 		expect(passed).toBeGreaterThanOrEqual(BLOCK_CONNECTIONS_A_MINUTE / 2);
-	});
+	}, BLOCK_MINUTE_TIMEOUT);
 
 	it(`keeps a block's ${BLOCK_CONNECTIONS_AN_HOUR} an hour when its object leaves memory`, async () => {
 		const block = newBlock();
