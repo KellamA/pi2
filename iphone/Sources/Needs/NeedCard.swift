@@ -17,6 +17,8 @@ struct NeedCard: View {
     var opened = false
     /// Opens the card on a screen of its own: given where the card is in a list.
     var open: (() -> Void)? = nil
+    /// Whether the containing conversation supplied its debug presentation sample.
+    var samplePictures = false
 
     @Environment(AppSession.self) private var session
     /// The Outbox, while the store is open: where an answer the cache kept is looked for when its reply was lost (#1254).
@@ -282,6 +284,14 @@ struct NeedCard: View {
             .font(.body)
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
+        if let presentation = need.presentation {
+            #if DEBUG
+            let sample = samplePictures || NeedsSamples.hasPictures(for: need)
+            #else
+            let sample = false
+            #endif
+            NeedPictureStrip(needID: need.id, presentation: presentation, opened: opened, sample: sample)
+        }
         if let choices = need.choices {
             VStack(spacing: 8) {
                 ForEach(choices, id: \.id) { choice in

@@ -22,8 +22,11 @@ struct ConversationQuestionCard: View {
         NavigationStack {
             ScrollView {
                 if let need = ConversationQuestion.waiting(needID, in: conversationID, needs: source.needs + samples) {
-                    NeedCard(need: need, item: source.item(for: need), projectName: source.projectName(need.projectId), opened: true)
-                        .padding(16)
+                    NeedCard(
+                        need: need, item: source.item(for: need), projectName: source.projectName(need.projectId), opened: true,
+                        samplePictures: samples.contains { $0.id == need.id && $0.presentation == need.presentation }
+                    )
+                    .padding(16)
                 } else {
                     ContentUnavailableView(
                         ConversationQuestion.notWaiting, systemImage: "checkmark.circle",
