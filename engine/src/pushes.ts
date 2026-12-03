@@ -26,7 +26,7 @@
 import type { Client } from "./clients.ts";
 import { broadcastWatchers } from "./clients.ts";
 import { isChat } from "./chat.ts";
-import { activeDevices, hidesSomething, maskKeys, maskValue, PART_HIDDEN, pairedDevice, pushClockChanged, remoteHooks, remoteOn, revokedWatchers, unhidden } from "./devices.ts";
+import { activeDevices, hidesSomething, maskedUnhidden, maskValue, PART_HIDDEN, pairedDevice, pushClockChanged, remoteHooks, remoteOn, revokedWatchers, unhidden } from "./devices.ts";
 import type { Feature } from "./features.ts";
 import type { NeedItem } from "./needs.ts";
 import { orchestratorRole } from "./orchestrator.ts";
@@ -199,8 +199,8 @@ export function highEntropy(run: string): boolean {
 
 /**
  * `text` as a notification shows it, at most `max` characters: what is not shown taken out first, then every key shape
- * and every secret the engine knows masked (`maskKeys`, so that a key split by a zero-width character is hidden whole
- * once joined), then every run that reads as a token (`highEntropy`) shown as SECRET_HIDDEN, then cut. Says whether
+ * and every secret the engine knows masked (`maskedUnhidden`: found once cleaned, so that a key split by a zero-width
+ * character is hidden whole once joined, or as it came, so that a known secret holding one is found), then every run that reads as a token (`highEntropy`) shown as SECRET_HIDDEN, then cut. Says whether
  * anything was taken out or turned into something else (`changed`), masked here (`masked`), shown as a token
  * (`tokenLike`), or cut.
  *
@@ -213,9 +213,11 @@ export function shown(text: string, max: number): { text: string; cut: boolean; 
 	// What a notification shows as nothing, or as something other than what is there, taken out, its lines kept: the
 	// devices' log's own set (`unhidden`, devices.ts), a wider one than RemoteKit's `ShownText` refuses in a name. Each
 	// of these but a line break kept changes the text.
+	// Masked by what the masks find in it as it came as well as once cleaned, as the log's line is (`maskedUnhidden`,
+	// #1297's reads): a secret the engine knows is found by its text as it was kept, a zero-width character in it and all.
 	const cleaned = unhidden(text, "kept");
 	const changed = cleaned !== text;
-	const unmasked = maskKeys(cleaned);
+	const unmasked = maskedUnhidden(text, "kept");
 	const masked = unmasked !== cleaned;
 	const plain = unmasked.replace(TOKEN_RUN, (run) => (highEntropy(run) ? SECRET_HIDDEN : run));
 	const tokenLike = plain !== unmasked;

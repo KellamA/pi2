@@ -114,8 +114,8 @@ public enum ShownText {
 	///   OBJECT REPLACEMENT CHARACTER are taken out: which of them draws as a blank gap depends on the fonts a system has
 	///   (U+0E00 drew 3.3 pt of nothing on iOS 27.2, #1297's read), so none is kept. Swift's Unicode tables may be older
 	///   than the engine's (Node's): a character assigned since is taken out here and kept there, so the phone drops what
-	///   it may not be able to draw, and never shows more than the engine would. The shared vectors use only code points
-	///   unassigned in Unicode 18.0, and so in every version before it;
+	///   it may not be able to draw, and of these never shows more than the engine would. The shared vectors use only
+	///   code points unassigned in Unicode 18.0, and so in every version before it;
 	/// - every blank (`isBlank`: a space separator of any kind, U+2800 BRAILLE PATTERN BLANK, U+303F, U+13441, U+13442,
 	///   U+1D159) is an ordinary space, a run of them one space, and none is left at either end;
 	/// - every other format character and default-ignorable code point is taken out (U+00AD, U+180E, the Hangul fillers,

@@ -4824,6 +4824,26 @@ try {
 		assert.equal(summarize("conversation.rename", { title: "hunter\u00A0two22" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "a known secret with a no-break space in its head and its foot is masked");
 		assert.equal(summarize("conversation.rename", { title: "Wq7  zp9Kx#mLxr4  Ty" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "and one with two spaces in each");
 		forgetSecrets("variables/item-97");
+		// Nor does cleaning take out of a known secret, before the masks see it, a character it holds in its head and its foot
+		// (#1297's second read: "hunter\uF8FFtwo22" was logged as "huntertwo22"): the log's line is masked as it came first.
+		// A push too, for the zero-width one its own cleaning takes out.
+		for (const [what, inside] of [["U+F8FF, Apple's private-use logo", "\uF8FF"], ["U+E000, private use", "\uE000"], ["U+FFFC", "\uFFFC"], ["U+0378, unassigned", "\u0378"], ["U+200B, a zero-width space", "\u200B"]]) {
+			const value = `hunter${inside}two22`;
+			knowSecrets("variables/item-97-inside", [value]);
+			assert.equal(summarize("conversation.rename", { title: value }), `Renamed a conversation to “${SECRET_HIDDEN}”`, `a known secret holding ${what} is masked as a title`);
+			assert.equal(logLine(`Could not open ${value}`), `Could not open ${SECRET_HIDDEN}`, `and as a why (logDevice's \`logLine\`), ${what}`);
+			const inPush = pushed(value, 100);
+			assert.ok(inPush.text === SECRET_HIDDEN && inPush.masked, `and in a push, ${what}: ${JSON.stringify(inPush)}`);
+			forgetSecrets("variables/item-97-inside");
+		}
+		// A key no one told the engine of, which a planted private-use character keeps from starting a word once taken out.
+		assert.equal(logLine(`de\uE000${"sk"}-a1B2c3D4e5F6g7H8i9J0`), `de${KEY_HIDDEN}`, "an sk- key after a private-use character is masked");
+		// What the masks find in the text as it came never leaves part of a key behind its mark: a key a zero-width space
+		// splits, its head a key's shape alone, is hidden whole, as a line of the log and in a push (masking the text as it
+		// came, then cleaning it, would show "[key hidden]SplitByAZeroWidthSpace0123456789").
+		const splitKey = `${"sk"}-ant-api03-aKeyShapedString\u200BSplitByAZeroWidthSpace0123456789`;
+		assert.equal(logLine(`a ${splitKey} b`), `a ${KEY_HIDDEN} b`, "a split key's tail is hidden with it in the log");
+		assert.equal(pushed(`a ${splitKey} b`, 100).text, `a ${KEY_HIDDEN} b`, "and in a push");
 		const posing = `That request was already answered.${"\u2800".repeat(60)}`;
 		assert.equal(summarize("conversation.rename", { title: posing }), "Renamed a conversation to “That request was already answered. ”", "60 braille blanks after a phone's title: one space");
 		assert.equal(summarize("conversation.rename", { title: `a\u2003\u2800\u3000 \u00A0\u3164\u00AD\u202Fb` }), "Renamed a conversation to “a b”", "a run of blanks of mixed kinds is one space");
