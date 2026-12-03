@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATCH_UP_ROOM, catchUp, NEWS_KEPT, type StateSnapshot, stateText } from "../src/orchestrator.ts";
 import type { News } from "../src/projects.ts";
-import { EngineClient, exited, leaveOut, running, standInApp, stop } from "./patience.ts";
+import { EngineClient, exited, leaveOut, running, standInApp, stop, testKeychain } from "./patience.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -93,7 +93,7 @@ function step(name: string): void {
 const home = mkdtempSync(join(tmpdir(), "pi2-orch-"));
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-orch-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-orchestrator-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-orchestrator-${process.pid}`);
 // A summary gate that is never closed: the demo model answers `/compaction-history` briefly, and summarises at once.
 const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_DEMO_TOKENS_PER_SECOND: "100000", PI2_LOGIN_SHELL: "off", PI2_DEMO_COMPACTION_GATE: join(home, "summary"), PI2_APP_BUNDLE: standInApp() };
 const engineLog = join(home, "engine.log");

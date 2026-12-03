@@ -12,10 +12,10 @@ import { DEFAULT_ORCHESTRATOR, PROJECT_ARCHIVED, Projects } from "../src/project
 import { makeScratch } from "../src/scratch.ts";
 import { Agents } from "../src/state.ts";
 import { recordWork, Work, type WorkItem } from "../src/work.ts";
-import { EngineClient, leaveOut, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, leaveOut, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-work-"));
-const service = `dev.pi2.credentials.test-work-${process.pid}`;
+const service = testKeychain(`dev.pi2.credentials.test-work-${process.pid}`);
 // A stand-in gh (gh-stand-in.mjs) that knows no repository: the project with one attached is never read from GitHub.
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-work-gh-"));
 const ghState = join(ghFolder, "state.json");

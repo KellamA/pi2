@@ -7,10 +7,11 @@
 // hang. A wait the test can tell has failed ends at once instead: when the engine has exited, or the connection to it
 // has closed, nothing more is coming.
 
-import type { ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scratchRoot } from "../src/scratch.ts";
@@ -31,6 +32,136 @@ process.on("exit", () => {
 	for (const home of homes) rmSync(scratchRoot(home), { recursive: true, force: true });
 });
 
+// ---- What a test leaves if it is stopped part way (#1311) ----
+//
+// A test's Keychain items and the stand-in folders below are removed when its process exits, which a stop by SIGTERM
+// or SIGINT now is too (below). A stop that runs nothing, SIGKILL or a crash of Node itself, leaves them, so each is
+// written down as it is made, in a record of the run's own, and scripts/clean-test-leftovers removes exactly what a
+// record of a run that is no longer running names, and nothing else: no name is ever guessed or matched.
+//
+// The records are files in one folder, `pi2-test-records` in the temporary folder the tests make their own folders in,
+// one file a test process, named with its pid. Not in the test's own data folder: a test removes or restores that part
+// way, some keep it inside a folder of their own, and the script would then have to search the temporary folder to
+// find it, which is the guessing it must never do. The record is gone once what it names is.
+
+/** What every Keychain service a test names begins with; any other, the person's own `dev.pi2.credentials` first, is refused. */
+export const TEST_SERVICE_PREFIX = "dev.pi2.credentials.test-";
+const TEST_SERVICE = /^dev\.pi2\.credentials\.test-[A-Za-z0-9._-]+$/;
+/** The folder of records, in the temporary folder; scripts/clean-test-leftovers reads the same name. */
+export const RECORDS = "pi2-test-records";
+const SECURITY = "/usr/bin/security";
+/** What `security` exits with when there is no such item (errSecItemNotFound), as src/credentials.ts reads it. */
+const NOT_FOUND = 44;
+
+/** What this run made that is still there: each Keychain service with the `security` that removes its items, and folders. */
+const made = { services: new Map<string, string>(), folders: new Set<string>() };
+let record: { folder: string; name: string } | undefined;
+
+/**
+ * Writes the run's record anew, whole, so that a stop in the middle of a write leaves the one before. The folder of
+ * records is made again if another run's exit took it away, empty, between the two steps.
+ */
+function writeRecord(): void {
+	record ??= { folder: join(tmpdir(), RECORDS), name: `run-${process.pid}-${randomBytes(6).toString("hex")}` };
+	const lines = ["pi2 test record 1", `pid ${process.pid}`];
+	for (const service of made.services.keys()) lines.push(`service ${service}`);
+	for (const folder of made.folders) lines.push(`folder ${folder}`);
+	// Begins with a dot, which the clean-up script passes over: it is not a record until it is renamed.
+	const draft = join(record.folder, `.${record.name}.new`);
+	for (let tries = 1; ; tries++) {
+		try {
+			mkdirSync(record.folder, { recursive: true, mode: 0o700 });
+			const stat = lstatSync(record.folder);
+			// Another user's folder, or a link to one, would let them name what the clean-up removes.
+			if (!stat.isDirectory() || stat.uid !== process.getuid?.()) throw new Error(`${record.folder} is not a folder of this user's own`);
+			writeFileSync(draft, `${lines.join("\n")}\n`, { mode: 0o600 });
+			renameSync(draft, join(record.folder, record.name));
+			return;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || tries === 5) throw error;
+		}
+	}
+}
+
+/**
+ * Removes every item of `service`, one `security delete-generic-password -s` at a time, until there is none. True once
+ * none is left; false if `security` said anything else, and the record is then kept for the clean-up script.
+ */
+function removeItems(service: string, security: string): boolean {
+	// Elsewhere than on a Mac the engine keeps no Keychain items (src/testcredentials.ts), and there is no `security`.
+	if (security === SECURITY && process.platform !== "darwin") return true;
+	for (let tries = 0; tries < 1000; tries++) {
+		const result = spawnSync(security, ["delete-generic-password", "-s", service], { stdio: "ignore" });
+		if (result.status === NOT_FOUND) return true;
+		if (result.status !== 0) {
+			console.error(`Could not remove the Keychain items of ${service} (security ${result.error?.message ?? `exited ${result.status}`}): scripts/clean-test-leftovers removes them once this run is over.`);
+			return false;
+		}
+	}
+	return false;
+}
+
+// Last of all, however the test ends but SIGKILL: what it made, then its record.
+process.on("exit", () => {
+	let whole = true;
+	for (const [service, security] of made.services) {
+		if (removeItems(service, security)) made.services.delete(service);
+		else whole = false;
+	}
+	for (const folder of made.folders) {
+		try {
+			rmSync(folder, { recursive: true, force: true });
+			made.folders.delete(folder);
+		} catch {
+			whole = false;
+		}
+	}
+	if (record === undefined) return;
+	if (!whole) return writeRecord();
+	rmSync(join(record.folder, record.name), { force: true });
+	// The folder of records too, once it holds no other run's: a run's temporary folder is left as it was found.
+	try {
+		rmdirSync(record.folder);
+	} catch {
+		// Another run's record is in it, or it is gone already.
+	}
+});
+
+// A stop by SIGTERM (a timeout, a runner stopping its files) or SIGINT (^C) ends the test through `exit`, so that what is
+// above runs, with the status the signal would have given. A test that listens for the signal itself ends itself as it
+// chooses, which runs `exit` too; this then leaves it to that.
+for (const [signal, status] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+	process.on(signal, () => {
+		if (process.listenerCount(signal) <= 1) process.exit(status);
+	});
+}
+
+/**
+ * The Keychain service a test names in `PI2_KEYCHAIN_SERVICE`, recorded before any engine can make an item under it,
+ * and whose items are removed when the test exits, by a signal too. Refuses any name that is not
+ * `dev.pi2.credentials.test-…`, so that no test can reach the person's own service, `dev.pi2.credentials`. `security`
+ * is for engine/test/leftovers.ts alone, which names a stand-in.
+ */
+export function testKeychain(service: string, security = SECURITY): string {
+	if (!TEST_SERVICE.test(service)) throw new Error(`Not a test Keychain service: ${JSON.stringify(service)}. A test names one beginning ${TEST_SERVICE_PREFIX}`);
+	if (!made.services.has(service)) {
+		made.services.set(service, security);
+		writeRecord();
+	}
+	return service;
+}
+
+/**
+ * A folder of the test's own in the temporary folder, named with its pid so that a run's folders can be told from
+ * another's, recorded, and removed when the test exits, by a signal too.
+ */
+function folderOfOwn(name: string): string {
+	const folder = mkdtempSync(join(tmpdir(), `${name}-${process.pid}-`));
+	made.folders.add(folder);
+	writeRecord();
+	return folder;
+}
+
 /**
  * A stand-in app bundle, for `PI2_APP_BUNDLE`: what a development engine asks whether a connection is the app's, which
  * alone may answer approvals and questions (#504). `script` is its `Contents/MacOS/pi2-peer`, which is given the
@@ -39,8 +170,7 @@ process.on("exit", () => {
  * when the test ends.
  */
 export function standInApp(script = `#!/bin/sh\necho '{"app":true,"why":"a stand-in takes every connection for the app'"'"'s"}'\n`): string {
-	const bundle = mkdtempSync(join(tmpdir(), "pi2-stand-in-app-"));
-	process.on("exit", () => rmSync(bundle, { recursive: true, force: true }));
+	const bundle = folderOfOwn("pi2-stand-in-app");
 	mkdirSync(join(bundle, "Contents", "MacOS"), { recursive: true });
 	writeFileSync(join(bundle, "Contents", "MacOS", "pi2-peer"), script, { mode: 0o755 });
 	return bundle;
@@ -56,8 +186,7 @@ export const PATIENT_MS = 10 * 60_000;
  * pid held it; a test that wants another names PI2_AWAKE_PROGRAM itself, as that one does. Removed when the test ends.
  */
 export function awakeStandIn(): string {
-	const folder = mkdtempSync(join(tmpdir(), "pi2-awake-stand-in-"));
-	process.on("exit", () => rmSync(folder, { recursive: true, force: true }));
+	const folder = folderOfOwn("pi2-awake-stand-in");
 	const file = join(folder, "holder.sh");
 	writeFileSync(file, `#!/bin/sh\nwhile kill -0 "$3" 2>/dev/null; do sleep 1; done\n`, { mode: 0o755 });
 	return file;

@@ -12,13 +12,13 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EngineClient, leaveOut, standInApp, stop } from "./patience.ts";
+import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 import { ORCHESTRATOR_INSTRUCTIONS, PROJECT_ARCHIVED } from "../src/projects.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-proj-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-proj-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-projects-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-projects-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 // This client answers approvals as the app does (#504).

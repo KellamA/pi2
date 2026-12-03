@@ -13,12 +13,12 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EngineClient, leaveOut, standInApp, stop } from "./patience.ts";
+import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-agentdefault-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-agentdefault-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-agentdefault-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-agentdefault-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 // A second demo model to choose; this client stands for the app, whose requests these are (#513).

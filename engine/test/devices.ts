@@ -78,7 +78,7 @@ import { blanksCollapsed, logLine, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
-import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 /**
  * Whether this machine has the memory for the resident-size assertions to mean anything (#1030): under 12 GB (GitHub's
@@ -96,7 +96,7 @@ const memoryOnlySaid = (ok: boolean, message: string) => {
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-dev-")));
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-devices-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-devices-${process.pid}`);
 const engines: ChildProcess[] = [];
 const execFileAsync = promisify(execFile);
 // Stopped from outside, it still cleans up: the exit handler below runs.

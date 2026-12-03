@@ -15,7 +15,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { aProject, EngineClient, standInApp, stop } from "./patience.ts";
+import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
@@ -24,7 +24,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 const home = mkdtempSync(join(tmpdir(), "pi2-off-"));
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-off-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-offered-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-offered-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE };

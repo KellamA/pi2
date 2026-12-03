@@ -12,7 +12,7 @@ import { dayKey } from "../src/projectspend.ts";
 import { newestOnly } from "../src/providers.ts";
 import { usageWords } from "../src/subchatusage.ts";
 import { ARCHIVED_PAGE, archivedPage } from "../src/subchats.ts";
-import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // This test is about conversations in no project, made with the agents of no project: its engines carry nothing into
 // projects (`PI2_CARRY_NEVER`, carryover.ts), as the last version with the switch never on did (#715). It stays so
@@ -38,7 +38,7 @@ process.env.PI2_LOGIN_SHELL ??= "off";
 process.env.PI2_APP_BUNDLE = standInApp();
 // This run's own, so that a second run of the suite at the same time neither sees the keys and sign-ins this one stores
 // (its checks start from none) nor removes them under it. PI2_TEST_KEYCHAIN_SERVICE chooses one instead.
-const KEYCHAIN_SERVICE = process.env.PI2_TEST_KEYCHAIN_SERVICE ?? `dev.pi2.credentials.test-engine-${process.pid}`;
+const KEYCHAIN_SERVICE = process.env.PI2_TEST_KEYCHAIN_SERVICE ?? testKeychain(`dev.pi2.credentials.test-engine-${process.pid}`);
 
 type Item = { id: number; kind: string; text: string; callId?: string; name?: string; isError?: boolean; stop?: string; details?: any; toolCalls?: { callId: string; name: string }[] };
 type InboxItem = { id: string; kind: string; conversationId: number; rootConversationId: number; tool: string; question: string | null; agentName: string | null; callId: string };
@@ -2123,7 +2123,7 @@ try {
 		// stored there as pi-ai stores them, not due for renewal (so no real sign-in server is called), and a local
 		// stand-in for each usage address.
 		const limitsHome = removedAtEnd(mkdtempSync(join(tmpdir(), "pi2-limits-")));
-		const store = new KeychainCredentialStore(limitsHome, `${KEYCHAIN_SERVICE}.limits`);
+		const store = new KeychainCredentialStore(limitsHome, testKeychain(`${KEYCHAIN_SERVICE}.limits`));
 		const claudeToken = "sk-ant-oat01-limits-test-not-a-real-token";
 		const codexToken = `e30.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-limits-test" } })).toString("base64url")}.not-signed`;
 		const notDue = Date.now() + 30 * 86_400_000;
@@ -2191,7 +2191,7 @@ try {
 				env: {
 					...process.env,
 					PI2_HOME: limitsHome,
-					PI2_KEYCHAIN_SERVICE: `${KEYCHAIN_SERVICE}.limits`,
+					PI2_KEYCHAIN_SERVICE: testKeychain(`${KEYCHAIN_SERVICE}.limits`),
 					PI2_LIMITS_ANTHROPIC_URL: `${standInUrl}/api/oauth/usage`,
 					PI2_LIMITS_CODEX_URL: `${standInUrl}/backend-api/wham/usage`,
 					PI2_LIMITS_KIMI_URL: `${standInUrl}/coding/v1/usages`,

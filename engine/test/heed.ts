@@ -13,7 +13,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -75,7 +75,7 @@ function gated(says: string): [string, () => void, () => boolean] {
 
 const log = openSync(engineLog, "a");
 const engine: ChildProcess = spawn(process.execPath, [main], {
-	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-heed", PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_LOGIN_SHELL: "off" },
+	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-heed-${process.pid}`), PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_LOGIN_SHELL: "off" },
 	stdio: ["ignore", log, log],
 });
 closeSync(log);

@@ -23,7 +23,7 @@ import { DEFAULTS, duration, type EpisodeChange, limitOf, namedTime, noticingRef
 import { usedUpUntil } from "../src/limits.ts";
 import { closedStream, failureOf, isNetworkError, retryNetwork, transportFailureOf } from "../src/networkwait.ts";
 import { CARRY_ON, plainProviderError } from "../src/providererror.ts";
-import { aProject, EngineClient, standInApp, stop, until } from "./patience.ts";
+import { aProject, EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
@@ -464,7 +464,7 @@ function message(errorMessage: string, provider = "anthropic"): AssistantMessage
 // ---- A real engine, and a stand-in provider that refuses and then answers
 
 const home = mkdtempSync(join(tmpdir(), "pi2-limit-"));
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-limitwait-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-limitwait-${process.pid}`);
 process.on("exit", () => {
 	rmSync(home, { recursive: true, force: true });
 	// The endpoint has no key, so nothing should be there; make sure.

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { changedBy, listChange, settingsChanged, settingsLine } from "../src/settingslog.ts";
 import type { AgentProfile } from "../src/state.ts";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -58,7 +58,7 @@ process.env.PI2_LOGIN_SHELL ??= "off";
 // The demo model runs the conversations below (a project's orchestrator and an agent under Ask first) quickly enough not to matter.
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 // Nothing here writes a sign-in; a service of its own all the same, so nothing reads the person's.
-const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-settingslog-${process.pid}`, PI2_APP_BUNDLE: standInApp() };
+const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-settingslog-${process.pid}`), PI2_APP_BUNDLE: standInApp() };
 
 let engine: ChildProcess | undefined;
 process.on("exit", () => {

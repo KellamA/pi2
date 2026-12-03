@@ -15,7 +15,7 @@ import { personOnly, SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { NOT_OF_DELETED_PROJECT, RESTORE_CHANGED, RESTORE_FOLDER_MISSING, RESTORE_SUB_CHAT, STOP_RESTORE } from "../src/carryover.ts";
 import { KeychainObjects } from "../src/credentials.ts";
 import { PROJECT_DELETED } from "../src/projects.ts";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 // Commits made here use a fixed identity and none of the person's own git settings.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -29,7 +29,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 const home = mkdtempSync(join(tmpdir(), "pi2-restore-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-restore-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-restoreconversation-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-restoreconversation-${process.pid}`);
 const commitGate = join(work, "restore-commit");
 
 let engine: ChildProcess | undefined;

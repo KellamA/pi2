@@ -11,7 +11,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 if (process.platform !== "darwin") {
 	console.log("ok  skipped: macOS only, for its lsof");
@@ -22,7 +22,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 process.env.PI2_LOGIN_SHELL ??= "off";
 const home = mkdtempSync(join(tmpdir(), "pi2-appstall-"));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-appstall-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-appstall-${process.pid}`);
 const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE };
 
 /** How long the app reads nothing, at least: as long as a busy window, or an app paused in a debugger, might. */
