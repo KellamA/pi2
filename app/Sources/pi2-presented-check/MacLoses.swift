@@ -53,7 +53,7 @@ func macLosesHold() async {
         }
     }
 
-    await group("a command is turned into text once, and WebKit is given that text (#1309's security read)") {
+    await group("a command is turned into text once, and WebKit is given that text") {
         let count = """
             let n = 0; const o = { toString() { n++; return 'pi2-nothing-' + n; } };
             document.execCommand(o); document.queryCommandSupported(o); document.queryCommandEnabled(o);

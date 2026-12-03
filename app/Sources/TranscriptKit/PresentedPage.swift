@@ -290,9 +290,14 @@ public enum PresentedPagePolicy {
           // the navigation delegate is asked and without the rule list: the data store's proxy takes that for any host but
           // this Mac's own addresses, which no proxy is used for, whatever the proxy is told (measured, #1309). So such a
           // link is followed by a script's navigation of the top frame instead, which connects to nothing ahead, and which
-          // the navigation delegate refuses and says. Known limit: a link in a closed shadow root made with originals
-          // taken from a frame's first document, sent a click that cannot be cancelled, still has WebKit open a
-          // connection to this Mac's own address, with nothing sent.
+          // the navigation delegate refuses and says. Known limit (#1309, measured): a link to this Mac's own address in
+          // a closed shadow root this script never sees made, sent a click that cannot be cancelled, is still connected
+          // to ahead. Such a root is one the page writes in its HTML (`<template shadowrootmode="closed">`) or makes with
+          // `setHTMLUnsafe`, needing no other trick, or one made with the original `attachShadow` from a frame's first
+          // document, where WebKit runs no user script. Every way of writing loopback reaches it (`localhost`, `127.1`,
+          // `2130706433`, `[::1]`, `[::ffff:127.0.0.1]`; not `0.0.0.0`). Over http nothing is sent; over https WebKit
+          // sends the opening of a TLS handshake (about 1.5 KB over two connections), with nothing of the page's or the
+          // person's data in it beyond the address and port. No other host: names go to the dead-end proxy, unlooked-up.
           const addressOf = (link) => {
             try { return apply(anchorHref, link, []); } catch {}
             try { return apply(areaHref, link, []); } catch {}

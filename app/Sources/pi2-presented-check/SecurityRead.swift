@@ -2,8 +2,16 @@
 // What #1309's security read found of the Mac's window, held here: a link whose properties, or the event's, or the
 // built-ins, the page has redefined still connects to nothing ahead on 127.0.0.1; every delegate call the view means to
 // answer is one WebKit makes (a delegate written in a form WebKit never calls is no wall); and what a frame's first
-// document still gives a page, measured and said: the known limit, a connection WebKit opens to this Mac's own address
-// with nothing sent.
+// document still gives a page, measured and said.
+//
+// The known limit (docs/design/presenting.md, "Network off"; #1309, measured): a link to this Mac's own address in a
+// closed shadow root the script taken away never sees made, sent a click that cannot be cancelled, is still connected
+// to ahead. Such a root is written in the page's HTML (`<template shadowrootmode="closed">`) or made with
+// `setHTMLUnsafe`, needing no other trick, or made with the original `attachShadow` from a frame's first document (the
+// way said here). Every way of writing loopback reaches it (`localhost`, `127.1`, `2130706433`, `[::1]`,
+// `[::ffff:127.0.0.1]`; not `0.0.0.0`). Over http, as here, nothing is sent; over https WebKit sends the opening of a
+// TLS handshake, about 1.5 KB over two connections, with nothing of the page's or the person's data in it beyond the
+// address and port. No other host is reached: names go to the dead-end proxy and are not looked up.
 
 import AppKit
 import TranscriptKit
@@ -20,7 +28,7 @@ let redefinedLinkWays: [(String, String)] = [
 
 @MainActor
 func redefinedLinks(listener: Listener, net: String) async {
-    await group("a link whose properties, or the event's, the page redefines still connects to nothing ahead (#1309's security read)") {
+    await group("a link whose properties, or the event's, or the built-ins, the page redefines still connects to nothing ahead") {
         for (index, (name, way)) in redefinedLinkWays.enumerated() {
             let page = "<!doctype html><a id=a href=\"\(net)/redefined-\(index)\">x</a><script>const a = document.getElementById('a'); \(way)</script>"
             let plainBefore = listener.counts.connections
@@ -72,8 +80,8 @@ func delegateForms() async {
 /// the page its `src` or `srcdoc` names arrives, is one WebKit runs no user script in, and the page can take from it the
 /// originals of what `takenAway` replaced or took away. WebRTC's constructor taken from there is tried against the UDP
 /// listener; a link in a closed shadow root made with the original `attachShadow`, sent a click that cannot be cancelled
-/// with the original `dispatchEvent`, has WebKit open a connection to this Mac's own address with nothing sent: the
-/// known limit, said, not failed.
+/// with the original `dispatchEvent`, has WebKit connect ahead to this Mac's own address: one way of the known limit
+/// (above), said, not failed.
 @MainActor
 func frameFirstDocument(listener: Listener, net: String) async {
     await group("a frame's first document: what a page can take from it, measured and said") {
@@ -103,6 +111,6 @@ func frameFirstDocument(listener: Listener, net: String) async {
             """)])
         let linkBefore = listener.counts.connections
         _ = await PresentedPageDrawing.draw(page: linked.manifest(), source: linked) { _ in try? await Task.sleep(for: .seconds(2)) }
-        info("a link no listener hears, clicked with the originals from a frame's first document: \(listener.counts.connections - linkBefore) connections reached 127.0.0.1, nothing sent (the known limit, #1309)")
+        info("a link no listener hears, clicked with the originals from a frame's first document: \(listener.counts.connections - linkBefore) connections reached 127.0.0.1, over http so with nothing sent (one way of the known limit, #1309)")
     }
 }
