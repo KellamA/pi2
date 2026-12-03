@@ -39,6 +39,7 @@ final class PhoneSurfaces {
     /// How a draft from the share sheet can go now: on the channel, into the Outbox, or not at all.
     @ObservationIgnored private let shareWay: @MainActor () -> AppShareSender.Way
     @ObservationIgnored private let shareSender: AppShareSender
+    @ObservationIgnored private let shareReminderCentre: (any ShareReminderCentre)?
     /// The list last written for the share sheet, dated `.distantPast`, so that a change is told from the time moving on.
     @ObservationIgnored private var sharedList: ShareDestinations?
     @ObservationIgnored private var lastShareWay: AppShareSender.Way = .none
@@ -98,6 +99,7 @@ final class PhoneSurfaces {
         session: AppSession,
         widgets: WidgetsPublisher = WidgetsPublisher(),
         share: ShareDrop? = ShareDrop.inAppGroup(),
+        shareReminderCentre: (any ShareReminderCentre)? = nil,
         paired: @escaping @MainActor () -> Bool,
         known: @escaping @MainActor () -> Bool = { true },
         lastHeard: @escaping @MainActor () -> Date?,
@@ -123,6 +125,7 @@ final class PhoneSurfaces {
         self.session = session
         self.widgets = widgets
         self.share = share
+        self.shareReminderCentre = shareReminderCentre
         self.paired = paired
         self.known = known
         self.lastHeard = lastHeard
@@ -162,6 +165,7 @@ final class PhoneSurfaces {
         }
         self.init(
             session: link.session,
+            shareReminderCentre: SystemShareReminderCentre(),
             paired: { [weak link] in link?.paired ?? false },
             known: { [weak link] in link?.pairingKnown ?? false },
             lastHeard: { [weak link] in link?.store.lastHeard },
@@ -311,7 +315,7 @@ final class PhoneSurfaces {
         defer { sharesNotSent = share.notSent }
         let drafts = share.all()
         guard !drafts.isEmpty else { return nil }
-        let report = await SharePickup.run(share, through: sender ?? shareSender, now: now)
+        let report = await SharePickup.run(share, through: sender ?? shareSender, now: now, reminderCentre: shareReminderCentre)
         let sent = Set(report.taken + report.kept)
         if let newest = drafts.filter({ sent.contains($0.id) }).max(by: { $0.writtenAt < $1.writtenAt }),
            now.timeIntervalSince(newest.writtenAt) <= Self.sharedJustNow {
@@ -409,6 +413,7 @@ final class PhoneSurfaces {
     func forgetTheMac() {
         widgets.clear()
         share?.wipe()
+        if let shareReminderCentre { ShareReminder.clear(on: shareReminderCentre) }
         sharesNotSent = []
         sharedList = nil
     }

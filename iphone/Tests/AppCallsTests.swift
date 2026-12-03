@@ -172,12 +172,16 @@ struct AppCallsTests {
         try drop.add(draft)
         var sent: [(String, [String: Any])] = []
         var way = AppShareSender.Way.none
+        let centre = StandInShareReminderCentre()
         let surfaces = PhoneSurfaces(
-            session: AppSession(), widgets: try Widgets().publisher, share: drop, paired: { true }, lastHeard: { nil },
+            session: AppSession(), widgets: try Widgets().publisher, share: drop, shareReminderCentre: centre,
+            paired: { true }, lastHeard: { nil },
             shareWay: { way }, keep: { _, _ in Issue.record("nothing goes to the Outbox while connected") })
         // Locked: nothing goes, nothing is lost.
         #expect(await surfaces.pickUpShares() == nil)
         #expect(drop.all().map(\.id) == [draft.id])
+        #expect(centre.pendingRemoved.isEmpty)
+        #expect(centre.deliveredRemoved.isEmpty)
 
         way = .channel
         let report = await surfaces.pickUpShares(through: AppShareSender(way: { way }, call: { method, params in sent.append((method, params)) }, keep: { _, _ in }))
@@ -187,6 +191,8 @@ struct AppCallsTests {
         #expect(sent.first?.1["id"] as? Int == 9)
         #expect(drop.all().isEmpty)
         #expect(surfaces.pendingRoute == .conversation(9), "shared moments ago: its conversation opens")
+        #expect(centre.pendingRemoved == [[ShareReminder.identifier]])
+        #expect(centre.deliveredRemoved == [[ShareReminder.identifier]])
     }
 
     @Test func outOfReachWordsWaitInTheOutboxAndAPhotoWaitsInTheFolder() async throws {

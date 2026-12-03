@@ -3,7 +3,7 @@ import Observation
 import UIKit
 
 /// What the share page holds: what was shared, as it is read and prepared; where it can go and where it goes; the
-/// person's line of instructions; and, once Send is pressed, the draft written for the app (`ShareDrop`).
+/// person's line of instructions; and, once Save for pi² is pressed, the draft written for the app (`ShareDrop`).
 @MainActor
 @Observable
 final class ShareModel {
@@ -18,17 +18,33 @@ final class ShareModel {
     private(set) var destinations: ShareDestinations?
     var choice: ShareDestination?
     var instructions = ""
-    /// Why Send did not work, in the person's words.
-    private(set) var sendProblem: String?
+    /// Why the draft could not be saved, in the person's words.
+    private(set) var saveProblem: String?
+    private(set) var confirmation: Confirmation?
+    private(set) var savingReminder = false
     /// Whether what is shown is a debug build's sample, which the page says plainly.
     let isSample: Bool
 
+    static let saveLabel = "Save for pi²"
+    static let nextOpen = "pi² sends it to your Mac the next time you open pi²."
+
+    struct Confirmation {
+        let message = "Saved. It goes to your Mac when you next open pi²."
+        let reachability: String?
+
+        init(draft: ShareDraft) {
+            reachability = draft.mayWaitInMailbox ? nil : "It goes only while your Mac can be reached, and waits on this iPhone for a day at most."
+        }
+    }
+
     @ObservationIgnored private let drop: ShareDrop?
+    @ObservationIgnored private let reminderCentre: (any ShareReminderCentre)?
     @ObservationIgnored private let now: () -> Date
 
-    init(drop: ShareDrop?, isSample: Bool = false, now: @escaping () -> Date = { Date() }) {
+    init(drop: ShareDrop?, isSample: Bool = false, reminderCentre: (any ShareReminderCentre)? = nil, now: @escaping () -> Date = { Date() }) {
         self.drop = drop
         self.isSample = isSample
+        self.reminderCentre = reminderCentre
         self.now = now
         destinations = drop?.destinations(at: now())
         if let list = destinations?.destinations {
@@ -64,7 +80,7 @@ final class ShareModel {
         loading = .ready(content)
     }
 
-    /// Why Send is not there yet, if it is not, in a line on the page.
+    /// Why the draft is not ready to save, if it is not.
     var holdBack: String? {
         guard let content else { return nil }
         if !content.hasContent { return "Nothing here can be sent." }
@@ -73,35 +89,44 @@ final class ShareModel {
         return nil
     }
 
-    var canSend: Bool {
-        content?.hasContent == true && choice != nil && holdBack == nil
+    var canSave: Bool {
+        confirmation == nil && content?.hasContent == true && choice != nil && holdBack == nil
     }
 
-    /// Writes the draft for the app; true when it is kept and the page may close.
-    func send() -> Bool {
-        sendProblem = nil
-        guard let content, let choice, let drop else { return false }
+    /// A successful write shows the confirmation, even if iOS cannot post the reminder.
+    @discardableResult
+    func save() async -> Bool {
+        saveProblem = nil
+        guard canSave, let content, let choice, let drop else { return false }
         guard let message = ShareMessage.compose(instructions: instructions, content: content) else {
-            sendProblem = "Nothing here can be sent."
+            saveProblem = "Nothing here can be sent."
             return false
         }
         // The message's words are held to the engine's 1 MB from a phone (#924), in its words; the page stays open.
         if let tooLong = TypedTextLimit.refusal(message.text) {
-            sendProblem = tooLong
+            saveProblem = tooLong
             return false
         }
-        let draft = ShareDraft(writtenAt: now(), destination: choice, text: message.text, attachments: message.attachments)
+        let draft = ShareDraft(writtenAt: now(), destination: choice, text: message.text,
+                               attachments: message.attachments, kind: ShareKind.of(content))
         guard draft.encodedSize <= ShareLimits.messageBytes else {
-            sendProblem = "This is too large to send in one message. Share less of it at a time."
+            saveProblem = "This is too large to send in one message. Share less of it at a time."
             return false
         }
         do {
             try drop.add(draft)
         } catch {
-            sendProblem = error.localizedDescription
+            saveProblem = error.localizedDescription
             return false
         }
         drop.rememberLast(choice.conversation)
+        confirmation = Confirmation(draft: draft)
+        if let reminderCentre {
+            // Keep Done from closing the extension while its request is still in flight.
+            savingReminder = true
+            defer { savingReminder = false }
+            await ShareReminder.post(for: draft.id, in: drop, at: now(), on: reminderCentre)
+        }
         return true
     }
 }
