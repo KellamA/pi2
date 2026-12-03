@@ -54,6 +54,8 @@ final class AppSession: EngineSessionHost {
     @ObservationIgnored var onConnected: (() -> Void)?
     /// Called when the client let its transport go (it closed or failed): `PhoneLink` connects it to the next one.
     @ObservationIgnored var onLost: (() -> Void)?
+    /// Who follows a conversation's presentations (`conversation.presented`, #1213): the conversation's screen.
+    @ObservationIgnored let presentedEvents = ConversationPresentedEvents()
 
     init(connection: Connection = .notPaired) {
         self.connection = connection
@@ -80,6 +82,12 @@ final class AppSession: EngineSessionHost {
 
     func sessionLost() {
         onLost?()
+    }
+
+    /// The events EngineKit leaves to its host: of them the phone reads only what agents presented (docs/iphone.md 5.7),
+    /// which the Mac sends only for a conversation the phone has open.
+    func handle(_ event: String, _ line: Data, decoder: JSONDecoder) throws {
+        if event == "conversation.presented" { presentedEvents.take(line) }
     }
 }
 

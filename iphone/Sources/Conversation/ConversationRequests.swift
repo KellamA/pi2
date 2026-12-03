@@ -106,6 +106,32 @@ struct ConversationRequests {
         }
     }
 
+    /// The conversation's presentations (#1213): `presented.list`, a phone's reading request (docs/iphone.md 4.2, 5.7),
+    /// as the Mac's window reads them (`PresentedEngine.presentedList`). Each record the phone cannot read is left out.
+    func presentedList() async throws -> [PresentationRecord] {
+        let answer = try await engine.call("presented.list", ["id": conversationID])
+        return PresentationRecord.list(from: try JSONEncoder().encode(answer))
+    }
+
+    /// One presented picture, or a page's drawn picture, as the Mac's copy for a phone: `presented.picture`, checked
+    /// before the page sees it (`PresentedForPhone.picture`). Nil when it was refused, could not be had, or was not what
+    /// the contract says it is; the page then shows its failed picture.
+    func presentedPicture(_ ref: PresentedPictureRef) async -> PresentedPicture? {
+        do {
+            let answer = try await engine.call("presented.picture", ["id": conversationID, "presentation": ref.presentation, "version": ref.version, "item": ref.item])
+            let picture = PresentedForPhone.picture(from: answer)
+            #if DEBUG
+            if picture == nil { ConversationDebugControls.note("presented \(ref.presentation)/\(ref.version)/\(ref.item): the answer is not a picture a phone takes") }
+            #endif
+            return picture
+        } catch {
+            #if DEBUG
+            ConversationDebugControls.note("presented \(ref.presentation)/\(ref.version)/\(ref.item) not had: \(error.localizedDescription)")
+            #endif
+            return nil
+        }
+    }
+
     private func request(_ method: String, _ params: [String: Any], failing: String) async -> String? {
         do {
             try await engine.call(method, params)
