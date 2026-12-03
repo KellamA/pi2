@@ -418,7 +418,7 @@ struct ChatView: View {
     private var arrival: some View {
         // A chat's messages are always queued, and its line would only say so.
         if busy, !isChat, let waits = state?.messageWaits {
-            Text(waits.sentence(agent: engine.agent(state?.agent.agentId)?.name ?? "The agent", steer: steer, limit: state?.limitWait))
+            Text(waits.sentence(agent: isSideChat ? "The side chat" : engine.agent(state?.agent.agentId)?.name ?? "The agent", steer: steer, limit: state?.limitWait))
                 .font(.system(size: 11.5))
                 .foregroundStyle(Theme.tx3)
                 .lineLimit(2)

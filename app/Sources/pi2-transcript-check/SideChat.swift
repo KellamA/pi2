@@ -8,8 +8,9 @@ import AppKit
 import TranscriptKit
 import WebKit
 
-/// A side chat as the app sends it: a brief's line, a question, an answer of two parts around a tool call, and a second
-/// question still unanswered. `sideChat` is the `names` field, or nil for another conversation.
+/// A side chat as the app sends it: the brief's folded line as the engine makes it, a question, an answer of two parts
+/// around a tool call, and a second question with its answer. `sideChat` is the `names` field, or nil for another
+/// conversation.
 func sideChatConversation(_ sideChat: [String: Any]?) -> String {
     var names: [String: Any] = ["conversationId": 31, "agentName": "", "mcp": [:], "agents": [], "apps": [:], "folder": false]
     if let sideChat { names["sideChat"] = sideChat }
@@ -17,7 +18,9 @@ func sideChatConversation(_ sideChat: [String: Any]?) -> String {
         "reset": true,
         "names": names,
         "items": [
-            ["id": 1, "kind": "custom", "text": "pi² told the side chat how the project stands", "timestamp": 0],
+            // The brief as the engine's transcript gives it (sidechat.ts, `sideChatItem`): a folded line opening to its text.
+            ["id": 1, "kind": "marker", "text": "pi² told the side chat how the project stands (21:55)", "timestamp": 0,
+             "details": ["wake": ["text": "[pi² — the project now, for this question, 2 December 21:55]\nWorking now: none."]]],
             ["id": 2, "kind": "user", "text": "What is #1264 waiting on?", "timestamp": 0],
             ["id": 3, "kind": "assistant", "text": "Let me look.", "timestamp": 0,
              "toolCalls": [["callId": "c1", "name": "project_read", "arguments": ["action": "item", "id": 1264]]]],
@@ -79,6 +82,9 @@ func sideChat(folder: URL) async {
               actions == "Copy+Send to the Orchestrator |  | Copy+Send to the Orchestrator | Copy+Send to the Orchestrator | Copy+Send to the Orchestrator", actions)
         let marked = await js(page.view, "[...document.querySelectorAll('.note.sent')].map((n) => n.closest('article').querySelector('.bubble')?.textContent ?? '').join('|')") as? String
         check("the message sent is marked, and only it", marked == "What is #1264 waiting on?", marked ?? "(none)")
+        // The brief is a folded line, not the person's words: no bubble, no Send to the Orchestrator, its text folded.
+        let brief = await js(page.view, "(() => { const row = document.querySelector('.tool.wake'); return row ? [row.textContent.includes('pi² told the side chat how the project stands'), !!row.closest('article.user'), row.querySelectorAll('button[aria-label=\"Send to the Orchestrator\"]').length, document.body.textContent.includes('Working now: none.')].join('/') : 'none' })()") as? String
+        check("the brief shows as its folded line, not as a message of the person's", brief == "true/false/0/false", brief ?? "(none)")
 
         page.posted.removeAll()
         _ = await js(page.view, "document.querySelectorAll('article.msg')[2].querySelector('button[aria-label=\"Send to the Orchestrator\"]').click(); true")
@@ -94,7 +100,7 @@ func sideChat(folder: URL) async {
         let menu = page.posted.map { "\($0["type"] ?? "")/\($0["entry"] ?? "-")" }
         check("a right-click on an answer names it after fileMenu", menu == ["fileMenu/-", "messageMenu/3"], "\(menu)")
         page.posted.removeAll()
-        _ = await js(page.view, "document.querySelectorAll('.marker')[0]?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); true")
+        _ = await js(page.view, "document.querySelector('.tool.wake')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); true")
         try? await Task.sleep(for: .milliseconds(200))
         check("on anything else, fileMenu alone", page.posted.map { $0["type"] as? String ?? "" } == ["fileMenu"], "\(page.posted)")
     }

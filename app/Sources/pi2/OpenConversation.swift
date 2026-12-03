@@ -188,18 +188,21 @@ struct ArchiveReader: View {
                 } else {
                     AgentAvatar(agent: agent, size: 14)
                 }
+                // A side chat's title is "Side chat" too: said once.
                 Text(side != nil ? "Side chat" : agent?.name ?? "Agent")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.tx)
                     .lineLimit(1)
                     .fixedSize()
-                Text(title)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.tx2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(title)
-                    .layoutPriority(1)
+                if side == nil {
+                    Text(title)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.tx2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(title)
+                        .layoutPriority(1)
+                }
                 if let project {
                     Text(project.deletedAt != nil ? "· of \(project.name), deleted" : project.archivedAt != nil ? "· of \(project.name), archived" : "· of \(project.name)")
                         .font(.system(size: 12))

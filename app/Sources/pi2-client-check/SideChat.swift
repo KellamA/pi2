@@ -40,7 +40,8 @@ func checkSideChat() async {
         try! JSONDecoder().decode(Item.self, from: Data(#"{"id":\#(id),"kind":"\#(kind)","text":\#(Dump.quoted(text))}"#.utf8))
     }
     let items = [
-        item(1, "pi2.sideChatBrief", "[pi² — the project now]"),
+        // The brief, as the engine's transcript gives it (sidechat.ts, `sideChatItem`).
+        item(1, "marker", "pi² told the side chat how the project stands (21:55)"),
         item(2, "user", "What is #1264 waiting on?"),
         item(3, "assistant", "Let me look."),
         item(4, "tool", "the work list"),

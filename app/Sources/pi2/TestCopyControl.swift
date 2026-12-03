@@ -157,6 +157,12 @@ struct TestCopyControl: NSViewRepresentable {
             waiting = waiting.filter { wait in
                 if (TranscriptDrawn.drawings[wait.id] ?? 0) > wait.after {
                     answer(wait.dir, ["result": "Showing conversation #\(wait.id), drawn"])
+                } else if let open = model.engine.open[wait.id], open.state != nil, open.items.isEmpty, open.shown {
+                    // An empty one shows no page but its introduction, as a side chat just made does (#1271).
+                    answer(wait.dir, ["result": "Showing conversation #\(wait.id), empty"])
+                } else if Date() >= wait.until, model.engine.open[wait.id]?.state == nil,
+                          !model.engine.conversations.contains(where: { $0.id == wait.id }), !model.isArchived(wait.id) {
+                    answer(wait.dir, ["error": "no conversation #\(wait.id) in the copy's library, nor an open side chat"])
                 } else if Date() >= wait.until {
                     answer(wait.dir, ["result": "Showing conversation #\(wait.id), though its page had not drawn it after \(Int(Self.limit)) seconds"])
                 } else {
@@ -328,7 +334,9 @@ struct TestCopyControl: NSViewRepresentable {
 
         /// Shows conversation `id`, or nil when the answer is to wait for its page to draw.
         private func showConversation(_ id: Int, dir: URL, beside: Bool = false) -> [String: String]? {
-            guard model.engine.conversations.contains(where: { $0.id == id }) || model.isArchived(id) else {
+            // An open side chat is in neither list (docs/projects.md, 6.7): it is known only once it is open, which
+            // `openConversation` does for a number no list has, so it is let through and waited for as any other.
+            guard model.engine.conversations.contains(where: { $0.id == id }) || model.isArchived(id) || model.engine.hasLoadedLibrary else {
                 return ["error": "no conversation #\(id) in the copy's library"]
             }
             // It opens where it lives (#644): chat mode, a hub's panel or pane, or the Archive's reader. One already on
