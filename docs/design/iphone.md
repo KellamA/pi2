@@ -180,6 +180,7 @@ Decision 3 is open. The owner asked what changes if the App Store is planned for
 - Whether to add, later, a fallback that carries notifications through the person's iCloud when the relay is down. Not in this epic.
 - Whether the Mac should wake itself for the phone at home (macOS's Wake for network access); nothing here relies on it.
 - An Apple Watch glance and an iPad layout.
+- What the phone shows of a card an agent presented (pictures, mockup pages, a question to pick from): a proposal with three options and mockups, [iphone-presenting.md](iphone-presenting.md) (#1213).
 
 ## Roadmap
 
