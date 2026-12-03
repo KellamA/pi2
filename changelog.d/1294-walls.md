@@ -1,2 +1,0 @@
-### Changed
-- A page an agent presents on the Mac has a script of pi²'s run before its own, which takes away copying, cutting and pasting by the page's scripts, the page's own handling of what you copy, putting a video full screen or in picture in picture, speaking, and keeping the screen awake. That stops a page that is not trying to get around it; a page written to get around it still can. You can still select and copy its text yourself, and its videos still play in the page. As before, the page cannot open a file chooser or put itself full screen.

@@ -1,3 +1,0 @@
-### Fixed
-- On iPhone, an answer pressed just as pi² moved from what it last kept of your Mac to the live connection could take words your Mac sent for something else as its answer, shown in pi²'s own voice, or stay on "Sending…" until the connection closed. It now ends at once, saying your Mac did not say whether it took the answer.
-- When your Mac refuses an answer from a card in Needs you, the card no longer says "Not sent": it says your Mac did not take it, with your Mac's own words after "Your Mac said:" on a line of their own, and only when they are short, plain text, as a notification already shows them.
