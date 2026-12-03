@@ -471,6 +471,45 @@ struct PresentedTests {
         #expect(notice == ConversationQuestion.notWaiting)
     }
 
+    @Test func aFinishedPresentResultDrawsWithoutRequestingPicturesOutOfReach() async throws {
+        let bridge = ConversationPageBridge()
+        var opened = false
+        bridge.onPictureFullscreen = { opened = $0 }
+        let view = bridge.makeView(folder: try #require(TranscriptPage.folder))
+        view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        defer { view.close() }
+        var asked = false
+        let receive = view.onMessage
+        view.onMessage = { body in
+            if (body as? [String: Any])?["type"] as? String == "presentedImage" { asked = true }
+            receive(body)
+        }
+        let details = Fixture.version(1, items: [Fixture.item("A")]).merging(["presentation": "p1"]) { $1 }
+        let entries: [[String: Any]] = [
+            ["id": 1, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-1", "name": "present", "arguments": [:]]]],
+            ["id": 2, "kind": "tool", "callId": "call-1", "name": "present", "text": "Presented.", "isError": false, "details": details],
+        ]
+        bridge.show(ConversationPageContent(
+            conversationID: 9, items: try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: entries)),
+            earlier: 0, state: try Self.state(), names: TranscriptFeed.Names(conversationId: 9, agentName: "Forge", mcp: [:], agents: [], apps: [:]),
+            presentedAsks: .read(try Fixture.records()), macReachable: false
+        ))
+        try #require(try await eventually(Self.patience) { view.isReady })
+        var cardWords: String?
+        for _ in 0..<100 {
+            cardWords = try await view.callAsyncJavaScript("return document.querySelector('.card.present')?.textContent", contentWorld: .page) as? String
+            if cardWords != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let words = try #require(cardWords)
+        #expect(words.contains("Sign-in screen"))
+        #expect(words.contains("Pictures come when your Mac can be reached"))
+        // Even opening the frame must not ask. If it did, its message would come before the lightbox's open message.
+        _ = try await view.callAsyncJavaScript("document.querySelector('.card.present .pa-frame').click()", contentWorld: .page)
+        try #require(try await eventually { opened })
+        #expect(!asked)
+    }
+
     @Test func liveRecordsStayWithTheirConversationWhenReachIsLost() async throws {
         let (folder, _, store) = makeStore()
         defer { try? folder.remove() }
