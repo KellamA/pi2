@@ -256,6 +256,11 @@ Task { @MainActor in
     let arguments = CommandLine.arguments
     let pictures = arguments.firstIndex(of: "--pictures").flatMap { arguments.indices.contains($0 + 1) ? URL(fileURLWithPath: arguments[$0 + 1], isDirectory: true) : nil }
     if let pictures { try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true) }
+    // A measurement that waits for the owner's word (Measure.swift), run only when its flag is given: never by CI.
+    if let status = await measurement(arguments) {
+        try? FileManager.default.removeItem(at: root)
+        exit(status)
+    }
     await run(pictures: pictures)
     try? FileManager.default.removeItem(at: root)
     print(failures == 0 ? "all checks passed" : "\(failures) checks failed")

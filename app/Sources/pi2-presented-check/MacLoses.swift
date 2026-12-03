@@ -94,6 +94,34 @@ func macLosesHold() async {
         check("the page hears neither", got == "", got ?? "nil")
     }
 
+    await group("what the person's Copy would take, measured without copying: the page still has a say (#1328)") {
+        // Run, not only read (#1309's security read): nothing here copies, so the pasteboard is never written. The
+        // selection is made and read from a world of the check's own, as WebKit reads it (`getSelection().toString()`),
+        // and WebKit is asked whether Copy can be done there (`queryCommandEnabled`, the original, as the Edit menu and the
+        // Copy command ask before they copy), which is when a page's `beforecopy` listeners run.
+        let page = """
+            <!doctype html><p id=shown>Shown <span style="position:absolute;left:-10000px">off-screen words</span><span style="opacity:0">unseen words</span> words</p>
+            <p id=swap>Swapped in</p>
+            <script>
+            window.asked = 0;
+            document.addEventListener('beforecopy', () => { window.asked++; getSelection().selectAllChildren(document.getElementById('swap')); });
+            </script>
+            """
+        let files = folder("copy-takes", ["index.html": html(page)])
+        guard let (window, view) = await live(files) else { return }
+        defer { close(window, view) }
+        let world = WKContentWorld.world(name: "pi2-presented-check")
+        let ask = { (body: String) async -> Any? in try? await view.callAsyncJavaScript(body, arguments: [:], in: nil, contentWorld: world) }
+        let selected = await ask("const s = getSelection(); s.selectAllChildren(document.getElementById('shown')); return s.toString();") as? String ?? ""
+        check("a selection is made and read", selected.contains("Shown"), selected)
+        info("the person's selection of a paragraph, as WebKit reads it: “\(selected)”: text off the page and text drawn transparent are \(selected.contains("off-screen words") && selected.contains("unseen words") ? "in it" : "not both in it")")
+        let enabled = await ask("return String(document.queryCommandEnabled('copy'));") as? String ?? "nil"
+        let after = await ask("return getSelection().toString();") as? String ?? ""
+        let asked = await js(view, "return window.asked") as? Int ?? -1
+        check("WebKit was asked whether Copy can be done", enabled == "true" || enabled == "false", enabled)
+        info("asked whether Copy can be done (\(enabled)), WebKit ran the page's beforecopy listener \(asked) times, and the selection is now “\(after)”: \(asked > 0 && after.contains("Swapped") ? "the page moved what the Copy would take" : "the page did not move it")")
+    }
+
     await group("on the Mac a video still plays, and cannot take the screen") {
         let page = """
             <!doctype html><canvas id=c width=32 height=32></canvas><video id=v width=100 height=60></video>

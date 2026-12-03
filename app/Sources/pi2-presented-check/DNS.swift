@@ -57,6 +57,15 @@ struct ResolverLog {
         }
     }
 
+    /// Lines of this program's networking process holding `text`, between two moments.
+    func ours(holding text: String, from start: String, to end: String) -> [Substring] {
+        let processes = ours
+        return lines.filter { line in
+            let when = line.prefix(23)
+            return when >= start && when < end && line.contains(text) && Self.process(of: line).map(processes.contains) == true
+        }
+    }
+
     private static func process(of line: Substring) -> Substring? {
         guard let start = line.range(of: "com.apple.WebKit.Networking[") else { return nil }
         return line[start.upperBound...].prefix { $0.isNumber }
