@@ -4,8 +4,8 @@
 //
 // It is the relay of `scripts/relay-protocol-test`: this checkout's relay/ under Wrangler's local runtime (workerd),
 // through relay/scripts/isolated.mjs (a throwaway home folder in the copy's own folder, Wrangler's usage events off, no
-// Cloudflare credential), with relay/test/protocol/wrangler.jsonc: the relay's own code, with a stand-in for App
-// Attest's verifier, Apple's push service stood in for (PUSH_STAND_IN, its pushes at /pushes), and the door with which
+// Cloudflare credential), with an empty --env-file (no .env file read) and relay/test/protocol/wrangler.jsonc: the
+// relay's own code, with a stand-in for App Attest's verifier, Apple's push service stood in for (PUSH_STAND_IN, its pushes at /pushes), and the door with which
 // test-copy lists a phone that joined no window (LIST_UNATTESTED, /test-copy/list), since a simulator makes no App
 // Attest attestation. It needs no Cloudflare account and deploys nothing.
 //
@@ -17,7 +17,7 @@
 //   node scripts/test-copy-relay.mjs list <port> <pairing> <device> <device key>
 //     lists a phone the simulator paired at that relay (POST /test-copy/list), and says so; why not, failing
 import { spawn } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -82,6 +82,13 @@ if (mode === 'start' && rest.length === 4) {
 	const inspector = await anyFree();
 	mkdirSync(join(folder, 'state'), { recursive: true });
 	mkdirSync(join(folder, 'tmp'), { recursive: true });
+	// An empty file for --env-file, as relay/scripts/deploy.mjs gives its deploy (#1307): with it, Wrangler reads no .env
+	// file of relay/ into its own environment (where CLOUDFLARE_INCLUDE_PROCESS_ENV=true hands the Worker all of that
+	// environment, and WRANGLER_OUTPUT_FILE_PATH has it write where the file says), and none of test/protocol/'s .env
+	// files, nor its .dev.vars, into the Worker's settings. Made anew at each start, never one already there.
+	const noEnvFile = join(folder, 'empty.env');
+	rmSync(noEnvFile, { force: true });
+	writeFileSync(noEnvFile, '', { flag: 'wx', mode: 0o600 });
 	const out = openSync(log, 'a');
 	// The settings are a test deployment's, none of them pi²'s, as scripts/relay-protocol-test gives them, with the Mac's
 	// minimum build 1 (a development build's is its commit count), pushes to the stand-in, and the copy's door.
@@ -98,7 +105,7 @@ if (mode === 'start' && rest.length === 4) {
 	].flatMap(value => ['--var', value]);
 	const args = [join(RELAY, 'scripts/isolated.mjs'), 'wrangler', 'dev', '--config', 'test/protocol/wrangler.jsonc', '--local',
 		'--ip', HOST, '--port', String(listen), '--inspector-port', String(inspector), '--persist-to', join(folder, 'state'),
-		'--show-interactive-dev-session=false', '--log-level', 'warn', ...vars];
+		'--show-interactive-dev-session=false', '--log-level', 'warn', '--env-file', noEnvFile, ...vars];
 	// Nothing of the caller's environment: TMPDIR is the copy's, so that isolated.mjs's throwaway home goes there.
 	const env = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin`, TMPDIR: `${join(folder, 'tmp')}/`, LANG: 'en_US.UTF-8', TEST_COPY_RELAY: marker };
 	const child = spawn(process.execPath, args, { cwd: RELAY, detached: true, stdio: ['ignore', out, out], env });
