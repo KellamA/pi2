@@ -213,6 +213,7 @@ func run(pictures: URL?) async {
     await navigations(listener: listener, net: net)
     await dnsPrefetch()
     await panels(listener: listener, net: net)
+    await macLosesHold()
     await redefinedLinks(listener: listener, net: net)
     await delegateForms()
     await frameFirstDocument(listener: listener, net: net)

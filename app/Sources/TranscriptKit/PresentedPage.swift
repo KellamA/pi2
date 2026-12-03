@@ -183,37 +183,28 @@ public enum PresentedPagePolicy {
     /// (WebRTC reaches the network by itself), and what would put up something of the system's or ask for a permission
     /// (macOS asks for the camera or the microphone before the web view's delegate is asked, so a denial there comes too
     /// late). A frame the page makes empty (`about:blank`) gets this too, as WebKit injects it there.
+    ///
+    /// And, on the owner's word (#1294, "same on both"), what a presented page loses on the Mac as it would have on the
+    /// phone, where WebKit has no public setting for it: copying, cutting and pasting by the page's script (the command
+    /// is turned into text once, and that text is what WebKit is given), the page's own `copy` and `cut` listeners on the
+    /// person's Copy, a video's own full screen and picture in picture, speech, the wake lock, push, the app badge, the
+    /// media session and contacts. The file chooser and the page's full screen are held natively instead (the view's
+    /// `runOpenPanelWith` answering nothing, `isElementFullscreenEnabled` off), and media still plays.
+    ///
+    /// **A wall held by this script stops a page that is not trying.** It runs first in the page's own world and trusts
+    /// nothing the page can change afterwards: every built-in it calls is taken into its closure first, an element and an
+    /// event are read only through saved getters, and what it puts in place cannot be replaced. But a frame's first
+    /// document, the empty one a frame has before the page its `src` or `srcdoc` names arrives, is one WebKit runs no user
+    /// script in, and a page that takes the originals from it gets past every wall here (measured, #1309).
     static let takenAway = """
         (() => {
-          const gone = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription",
-            "RTCIceCandidate", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver", "RTCDtlsTransport", "RTCIceTransport",
-            "RTCSctpTransport", "RTCCertificate", "RTCDTMFSender", "RTCRtpScriptTransform", "MediaStreamTrackProcessor",
-            "SpeechRecognition", "webkitSpeechRecognition", "Notification", "PaymentRequest", "ApplePaySession",
-            "PublicKeyCredential", "IdentityCredential", "DigitalCredential", "showOpenFilePicker", "showSaveFilePicker",
-            "showDirectoryPicker", "EyeDropper"];
-          for (const name of gone) { try { delete globalThis[name]; } catch {} }
-          for (const name of ["mediaDevices", "geolocation", "clipboard", "credentials", "share", "canShare", "getUserMedia",
-            "webkitGetUserMedia", "requestMIDIAccess", "requestMediaKeySystemAccess", "serviceWorker"]) {
-            try { delete Navigator.prototype[name]; } catch {}
-          }
-          try { Object.defineProperty(window, "print", { value: () => {}, configurable: false, writable: false }); } catch {}
-
-          // A link to http or https that is followed connects to its server ahead (WebKit's preconnect on a click), before
-          // the navigation delegate is asked and without the rule list: the data store's proxy takes that for any host but
-          // this Mac's own addresses, which no proxy is used for, whatever the proxy is told (measured, #1309). So such a
-          // link is followed by a script's navigation of the top frame instead, which connects to nothing ahead, and which
-          // the navigation delegate refuses and says.
-          //
-          // The page's scripts run after this one in the same world, so it trusts nothing they can change (#1309's
-          // security read): every built-in it calls is taken into this closure first, an element and an event are read
-          // only through getters saved here, never through the element, whose properties the page can redefine, and what
-          // it puts in place cannot be replaced. What it cannot hold: a frame's first document, the empty one a frame has
-          // before the page its `src` or `srcdoc` names arrives, is one WebKit runs no user script in, and a page can take
-          // the originals from it; a link in a closed shadow root made with those, sent a click that cannot be cancelled,
-          // still has WebKit open a connection to this Mac's own address, with nothing sent (a known limit).
+          // The built-ins this script calls, taken before any script of the page's can change them.
           const apply = Reflect.apply;
           const describe = Object.getOwnPropertyDescriptor;
           const define = Object.defineProperty;
+          const prototypeOf = Object.getPrototypeOf;
+          const hasOwn = Object.prototype.hasOwnProperty;
+          const text = String;
           const lower = String.prototype.toLowerCase;
           const slice = String.prototype.slice;
           const later = queueMicrotask;
@@ -229,6 +220,7 @@ public enum PresentedPagePolicy {
           const cancelableOf = get(Event.prototype, "cancelable");
           const composedPath = Event.prototype.composedPath;
           const preventDefault = Event.prototype.preventDefault;
+          const stopImmediately = Event.prototype.stopImmediatePropagation;
           const listen = EventTarget.prototype.addEventListener;
           const hasAttribute = Element.prototype.hasAttribute;
           const getAttribute = Element.prototype.getAttribute;
@@ -239,11 +231,68 @@ public enum PresentedPagePolicy {
           const topWindow = top;
           const fixed = (object, name, value) => { try { define(object, name, { value, configurable: false, writable: false }); } catch {} };
 
+          // Deleted wherever it is on the object or its prototypes: some are on the object, some on its interface's.
+          const away = (object, name) => {
+            for (let at = object; at; at = prototypeOf(at)) {
+              try { if (apply(hasOwn, at, [name])) delete at[name]; } catch {}
+            }
+          };
+          const gone = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription",
+            "RTCIceCandidate", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver", "RTCDtlsTransport", "RTCIceTransport",
+            "RTCSctpTransport", "RTCCertificate", "RTCDTMFSender", "RTCRtpScriptTransform", "MediaStreamTrackProcessor",
+            "SpeechRecognition", "webkitSpeechRecognition", "Notification", "PaymentRequest", "ApplePaySession",
+            "PublicKeyCredential", "IdentityCredential", "DigitalCredential", "showOpenFilePicker", "showSaveFilePicker",
+            "showDirectoryPicker", "EyeDropper", "PushManager", "PushSubscription", "speechSynthesis",
+            "SpeechSynthesisUtterance", "MediaMetadata", "ContactsManager", "WakeLock", "WakeLockSentinel"];
+          for (let i = 0; i < gone.length; i++) away(globalThis, gone[i]);
+          const fromNavigator = ["mediaDevices", "geolocation", "clipboard", "credentials", "share", "canShare", "getUserMedia",
+            "webkitGetUserMedia", "requestMIDIAccess", "requestMediaKeySystemAccess", "serviceWorker", "wakeLock",
+            "setAppBadge", "clearAppBadge", "mediaSession", "contacts"];
+          for (let i = 0; i < fromNavigator.length; i++) away(navigator, fromNavigator[i]);
+          const fromVideo = ["webkitEnterFullscreen", "webkitEnterFullScreen", "webkitSetPresentationMode", "requestPictureInPicture"];
+          for (let i = 0; i < fromVideo.length; i++) away(HTMLVideoElement.prototype, fromVideo[i]);
+          fixed(window, "print", () => {});
+
+          // The pasteboard: no copy, cut or paste by a script, which WebKit counts as the person's when it follows a tap.
+          // The command is turned into text once, and that text is what WebKit is given.
+          const refused = (command) => {
+            const name = apply(lower, command, []);
+            return name === "copy" || name === "cut" || name === "paste";
+          };
+          const execCommand = Document.prototype.execCommand;
+          fixed(Document.prototype, "execCommand", function (command, showUI, value) {
+            const name = text(command);
+            return refused(name) ? false : apply(execCommand, this, [name, showUI, value]);
+          });
+          const queries = ["queryCommandSupported", "queryCommandEnabled"];
+          for (let i = 0; i < queries.length; i++) {
+            const original = Document.prototype[queries[i]];
+            fixed(Document.prototype, queries[i], function (command) {
+              const asked = text(command);
+              return refused(asked) ? false : apply(original, this, [asked]);
+            });
+          }
+          // The person's Copy copies what is selected: the page's own listeners never hear it, so they cannot put
+          // something else on the pasteboard in its place.
+          const quiet = (event) => apply(stopImmediately, event, []);
+          apply(listen, window, ["copy", quiet, true]);
+          apply(listen, window, ["cut", quiet, true]);
+
+          // What an element is, read through the getters saved above: never through the element, whose properties the
+          // page can redefine. A getter refuses an element of another kind, which is then not that kind.
           const localName = (node) => { try { return apply(localNameOf, node, []); } catch { return null; } };
           const up = (node) => {
             try { const parent = apply(parentOf, node, []); if (parent) return parent; } catch {}
             try { return apply(hostOf, node, []); } catch { return null; }
           };
+
+          // A link to http or https that is followed connects to its server ahead (WebKit's preconnect on a click), before
+          // the navigation delegate is asked and without the rule list: the data store's proxy takes that for any host but
+          // this Mac's own addresses, which no proxy is used for, whatever the proxy is told (measured, #1309). So such a
+          // link is followed by a script's navigation of the top frame instead, which connects to nothing ahead, and which
+          // the navigation delegate refuses and says. Known limit: a link in a closed shadow root made with originals
+          // taken from a frame's first document, sent a click that cannot be cancelled, still has WebKit open a
+          // connection to this Mac's own address, with nothing sent.
           const addressOf = (link) => {
             try { return apply(anchorHref, link, []); } catch {}
             try { return apply(areaHref, link, []); } catch {}
@@ -253,7 +302,6 @@ public enum PresentedPagePolicy {
               return written === null ? "" : apply(urlHref, new UrlOf(written, apply(baseOf, link, [])), []);
             } catch { return ""; }
           };
-          // Up through shadow roots too: a click inside one still follows the link around it.
           const outbound = (node) => {
             for (let at = node; at; at = up(at)) {
               const name = localName(at);
@@ -279,18 +327,21 @@ public enum PresentedPagePolicy {
               later(() => apply(setAttribute, link, [name, kept]));
             }
           };
-          const intercept = (event) => {
+
+          // The person's click or a script's on a link: seen first, in the capture phase at the window and at every shadow
+          // root made, closed ones too, before anything of the page's.
+          const guard = (event) => {
+            const type = apply(typeOf, event, []);
             const path = apply(composedPath, event, []);
             const found = outbound(path.length > 0 ? path[0] : null);
             if (!found) return;
             apply(preventDefault, event, []);
             if (!apply(cancelableOf, event, [])) disarm(found.link);
-            if (apply(typeOf, event, []) === "click") follow(found.address);
+            if (type === "click") follow(found.address);
           };
-          // Heard first, in the capture phase at the window and at every shadow root made, closed ones too.
           const watch = (target) => {
-            apply(listen, target, ["click", intercept, true]);
-            apply(listen, target, ["auxclick", intercept, true]);
+            apply(listen, target, ["click", guard, true]);
+            apply(listen, target, ["auxclick", guard, true]);
           };
           watch(window);
           const attachShadow = Element.prototype.attachShadow;
@@ -299,7 +350,9 @@ public enum PresentedPagePolicy {
             watch(root);
             return root;
           });
-          // A link not in the document is clicked with no window to hear it.
+
+          // `click()` and a sent click reach a link that is not in the document, where no listener hears them, and a
+          // click a script sends may not be cancelable.
           const click = HTMLElement.prototype.click;
           fixed(HTMLElement.prototype, "click", function () {
             let leaving = null;
@@ -307,7 +360,6 @@ public enum PresentedPagePolicy {
             if (leaving) return follow(leaving.address);
             return apply(click, this, []);
           });
-          // A click a script sends may not be cancelable, and a link not in the document has no window to hear it.
           const dispatch = EventTarget.prototype.dispatchEvent;
           fixed(EventTarget.prototype, "dispatchEvent", function (event) {
             let type = null;
