@@ -103,3 +103,25 @@ test("on the Mac a choice answers, once, and the words go once: the phone's mess
 	assert.equal(Pr.placeholder(ITEMS[0], undefined), "");
 	assert.equal(Pr.placeholder(ITEMS[0], { state: "failed" }), "Not available");
 });
+
+test("the Mac's card is unchanged by a phone's livePages (#1294): the page gives it only on a phone, and the card ignores it off one", () => {
+	// Were the Mac's page ever to pass it, the card would still be the golden one.
+	const golden = readFileSync(new URL("presented-mac.html", import.meta.url), "utf8");
+	const real = Pr.card;
+	try {
+		Pr.card = (doc, v, handlers) => real(doc, v, { ...handlers, livePages: true, outOfReach: true, openPage: () => assert.fail("not on the Mac") });
+		assert.equal(macCards() + "\n", golden);
+	} finally {
+		Pr.card = real;
+	}
+	// And the page reads `livePages` only on a phone, and gives it to the card and the full screen only there.
+	const source = readFileSync(new URL("../transcript/transcript.js", import.meta.url), "utf8");
+	const code = source.replace(/^\s*(\/\/|\/\*\*?|\*).*$/gm, "");
+	assert.deepEqual(code.match(/.*livePages = .*/g).map((line) => line.trim()), [
+		"let livePages = false;",
+		'if (NARROW && typeof message.livePages === "boolean") livePages = message.livePages;',
+	]);
+	const given = code.match(/livePages: [^,}]+/g) ?? [];
+	assert.ok(given.length >= 2, "the card's and the full screen's");
+	for (const g of given) assert.equal(g, "livePages: NARROW && livePages");
+});
