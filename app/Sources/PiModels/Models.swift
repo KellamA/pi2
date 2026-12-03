@@ -170,6 +170,19 @@ public struct ArchivedConversation: Codable, Identifiable, Equatable, Sendable {
     public var chat: Bool? = nil
     /// The project it belongs to, if any.
     public var projectId: String? = nil
+    /// A project's side chat put away (docs/projects.md, 6.7, #1271): its project, which `projectId` does not name. It
+    /// is read and deleted, never restored. Nil for any other conversation, and from an engine older than the side chat.
+    public var sideChat: SideChatOf? = nil
+}
+
+/// Whose side chat a conversation is (docs/projects.md, 6.7, #1271): the project it is beside, in place of a
+/// `projectId`, so that nothing that lists a project's conversations takes it for one of them.
+public struct SideChatOf: Codable, Equatable, Sendable {
+    public let projectId: String
+
+    public init(projectId: String) {
+        self.projectId = projectId
+    }
 }
 
 public struct ToolCall: Codable, Equatable, Identifiable, Sendable {
@@ -929,6 +942,9 @@ public struct ConversationState: Codable, Equatable, Sendable {
     /// The changes made in this conversation by its project's agents, oldest first (docs/projects.md, 3.12), each drawn
     /// where the tool call that made it is. Nil in no project, and from an engine older than this field.
     public var projectChanges: [ProjectChangeLine]? = nil
+    /// A project's side chat (docs/projects.md, 6.7, #1271): the project it is beside. With `archived`, it says that a
+    /// side chat on screen was put away. Nil for any other conversation, and from an engine older than the side chat.
+    public var sideChat: SideChatOf? = nil
 }
 
 /// What a message sent to steer a working agent waits for (engine/src/heed.ts): `holds`, the calls it comes after, such
@@ -1100,6 +1116,9 @@ public struct UsageSummary: Codable, Equatable, Sendable {
     public struct ProjectSpend: Codable, Equatable, Identifiable, Sendable {
         public let id: String
         public let today: Spend
+        /// How much of `today` the project's side chats spent (docs/projects.md, 6.7, #1271). Nil from an engine older
+        /// than the side chat.
+        public var sideChat: Spend? = nil
     }
     public struct ConversationRow: Codable, Equatable, Identifiable, Sendable {
         public let id: Int

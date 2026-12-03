@@ -14,12 +14,15 @@ public enum HubPaneContent: Equatable, Sendable {
     case conversation(Int)
     /// A pane just made, which offers the project's conversations to choose from.
     case picker
+    /// The project's side chat (docs/projects.md, 6.7, #1271). At most one pane shows it. It is kept without its number:
+    /// the app asks the engine for the project's open side chat as the pane comes back (10.3).
+    case sideChat
 }
 
 /// A hub's panes: the tree, the pane with the person's attention, and the one pane that shows the board, if one does. One
 /// pane showing the board is the hub as it always was; one pane showing a conversation is an agent's conversation in place
-/// of the board (#473). Whatever is done to it, the board can be reached: when no pane shows a conversation, one shows the
-/// board.
+/// of the board (#473). Whatever is done to it, the board can be reached: when no pane shows a conversation or the side
+/// chat, one shows the board.
 public struct HubLayout: Codable, Equatable, Sendable {
     /// More would not fit beside the conversation on any screen: six is two rows of three at the smallest width each.
     public static let maxPanes = 6
@@ -35,6 +38,9 @@ public struct HubLayout: Codable, Equatable, Sendable {
     public private(set) var focused: UUID
     /// The pane that shows the board. Its own `conversation` is always nil.
     public private(set) var board: UUID?
+    /// The pane that shows the project's side chat (#1271). Its own `conversation` is always nil, and it is never the
+    /// board's. Absent from what an older app saved, which reads as none.
+    public private(set) var sideChat: UUID?
     /// The pane showing a conversation that had the person's attention last: where a conversation opened from the board
     /// goes, so that the board one is working from stays (`openTarget`).
     public private(set) var lastConversation: UUID?
@@ -60,8 +66,12 @@ public struct HubLayout: Codable, Equatable, Sendable {
     public func content(of pane: UUID) -> HubPaneContent? {
         guard let node = root.find(pane), node.isPane else { return nil }
         if pane == board { return .board }
+        if pane == sideChat { return .sideChat }
         return node.conversation.map { .conversation($0) } ?? .picker
     }
+
+    /// Whether a pane shows something the board can be had back beside: a conversation, or the side chat.
+    private func showsSomething(_ pane: PaneNode) -> Bool { pane.conversation != nil || pane.id == sideChat }
 
     public func pane(showing conversation: Int) -> UUID? { panes.first { $0.conversation == conversation }?.id }
 
@@ -75,10 +85,12 @@ public struct HubLayout: Codable, Equatable, Sendable {
     /// it is not given a pane of its own: the focused pane, unless that shows the board beside other panes. Then it is the
     /// pane whose conversation was focused last, or the first other pane, so that opening one from the board keeps the
     /// board in view.
+    /// The side chat's pane is passed by as the board's is, so that a conversation opened while it has the focus does not
+    /// take its place (#1271); with nothing else beside the two, the conversation goes in place of the board.
     public var openTarget: UUID {
-        guard isSplit, focused == board else { return focused }
-        if let last = lastConversation, last != board, root.find(last)?.isPane == true { return last }
-        return panes.first { $0.id != board }?.id ?? focused
+        guard isSplit, focused == board || focused == sideChat else { return focused }
+        if let last = lastConversation, last != board, last != sideChat, root.find(last)?.isPane == true { return last }
+        return panes.first { $0.id != board && $0.id != sideChat }?.id ?? board ?? focused
     }
 
     /// Shows a conversation in a pane, which takes the person's attention. A pane that already shows it is given this
@@ -116,9 +128,28 @@ public struct HubLayout: Codable, Equatable, Sendable {
         return new.id
     }
 
+    /// Splits a pane in two, the new one after it showing the side chat, and focused (#1271). Nil when there is no room
+    /// for another pane, no such pane, or a pane already shows the side chat.
+    @discardableResult
+    public mutating func splitSideChat(_ pane: UUID, _ axis: SplitAxis) -> UUID? {
+        guard sideChat == nil, let new = split(pane, axis) else { return nil }
+        set(.sideChat, in: new)
+        focus(new)
+        return new
+    }
+
+    /// Shows the side chat in a pane, in place of what it showed, and focuses it: where it goes when no pane can be split
+    /// off for it. A pane that already shows it is given this pane's content instead, so the two swap.
+    public mutating func putSideChat(in pane: UUID) {
+        guard let previous = content(of: pane) else { return }
+        if let other = sideChat, other != pane { set(previous, in: other) }
+        set(.sideChat, in: pane)
+        focus(pane)
+    }
+
     /// Closes a pane: its room goes to its neighbour, and the attention to the pane before it. The only pane, closed,
-    /// shows the board instead; and when the last pane showing a conversation closes and none shows the board, the focused
-    /// pane shows it. Says whether anything changed: the board alone stays as it is.
+    /// shows the board instead; and when the last pane showing a conversation (or the side chat) closes and none shows the
+    /// board, the focused pane shows it. Says whether anything changed: the board alone stays as it is.
     @discardableResult
     public mutating func close(_ pane: UUID) -> Bool {
         guard root.find(pane)?.isPane == true else { return false }
@@ -133,10 +164,11 @@ public struct HubLayout: Codable, Equatable, Sendable {
         let index = order.firstIndex(of: pane) ?? 0
         root.remove(pane)
         if board == pane { board = nil }
+        if sideChat == pane { sideChat = nil }
         if lastConversation == pane { lastConversation = nil }
         let remaining = panes
         if focused == pane { focused = remaining[min(max(index - 1, 0), remaining.count - 1)].id }
-        if board == nil, !remaining.contains(where: { $0.conversation != nil }) { set(.board, in: focused) }
+        if board == nil, !remaining.contains(where: showsSomething) { set(.board, in: focused) }
         return true
     }
 
@@ -185,15 +217,17 @@ public struct HubLayout: Codable, Equatable, Sendable {
         let leaves = tree.leaves
         root = tree
         board = zip(leaves, items).first { $0.1 == .board }?.0.id
+        sideChat = zip(leaves, items).first { $0.1 == .sideChat }?.0.id
         lastConversation = nil
         focused = zip(leaves, items).first { $0.1 == current }?.0.id ?? leaves[0].id
-        if board == nil, !leaves.contains(where: { $0.conversation != nil }) { set(.board, in: leaves[0].id) }
+        if board == nil, !leaves.contains(where: showsSomething) { set(.board, in: leaves[0].id) }
         if let id = root.find(focused), id.conversation != nil { lastConversation = focused }
         return true
     }
 
     private mutating func set(_ content: HubPaneContent, in pane: UUID) {
-        if content == .board || content == .picker, lastConversation == pane { lastConversation = nil }
+        if content == .board || content == .picker || content == .sideChat, lastConversation == pane { lastConversation = nil }
+        if content != .sideChat, sideChat == pane { sideChat = nil }
         switch content {
         case .board:
             board = pane
@@ -204,6 +238,10 @@ public struct HubLayout: Codable, Equatable, Sendable {
         case .picker:
             if board == pane { board = nil }
             root.modify(pane) { $0.conversation = nil }
+        case .sideChat:
+            if board == pane { board = nil }
+            sideChat = pane
+            root.modify(pane) { $0.conversation = nil }
         }
     }
 
@@ -213,8 +251,9 @@ public struct HubLayout: Codable, Equatable, Sendable {
 
     /// A hub's panes read back, or nil when nothing is saved, it cannot be read, or it is not a tree the app can lay out
     /// (a damaged one, or more than `maxPanes` panes): the hub then shows the board alone. What does not hold of a good
-    /// layout is put right: a focus or a board that is not on a pane, a board that also names a conversation, a
-    /// conversation in two panes (the later shows the picker), and no conversation with no board.
+    /// layout is put right: a focus, a board or a side chat that is not on a pane, a board that also names a conversation
+    /// or is the side chat's, a side chat's pane that names a conversation, a conversation in two panes (the later shows
+    /// the picker), and no conversation or side chat with no board.
     public static func restore(_ data: Data?) -> HubLayout? {
         guard let data, var saved = try? JSONDecoder().decode(HubLayout.self, from: data),
               saved.root.isValid, (1...maxPanes).contains(saved.root.leaves.count) else { return nil }
@@ -227,13 +266,15 @@ public struct HubLayout: Codable, Equatable, Sendable {
         if root.find(focused)?.isPane != true { focused = leaves[0].id }
         if let board, root.find(board)?.isPane != true { self.board = nil }
         if let board { root.modify(board) { $0.conversation = nil } }
+        if let side = sideChat, root.find(side)?.isPane != true || side == board { sideChat = nil }
+        if let sideChat { root.modify(sideChat) { $0.conversation = nil } }
         var seen = Set<Int>()
         for pane in leaves {
             guard let conversation = pane.conversation else { continue }
             if !seen.insert(conversation).inserted { root.modify(pane.id) { $0.conversation = nil } }
         }
         if let last = lastConversation, root.find(last).map({ $0.isPane && $0.conversation != nil }) != true { lastConversation = nil }
-        if board == nil, !panes.contains(where: { $0.conversation != nil }) { set(.board, in: focused) }
+        if board == nil, !panes.contains(where: showsSomething) { set(.board, in: focused) }
     }
 
     // MARK: Sizes

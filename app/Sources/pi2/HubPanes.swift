@@ -61,13 +61,15 @@ extension ProjectHubs {
         refusals[id] = why.map { "\($0) It shows in a pane already there instead." }
     }
 
-    /// Splits `pane` the first of `axes` ways that fits the hub's room, or says why none does.
-    func split(_ layout: inout HubLayout, _ pane: UUID, _ axes: [SplitAxis], showing conversation: Int?, in id: String) -> String? {
+    /// Splits `pane` the first of `axes` ways that fits the hub's room, or says why none does. With `sideChat`, the new
+    /// pane shows the project's side chat (#1271).
+    func split(_ layout: inout HubLayout, _ pane: UUID, _ axes: [SplitAxis], showing conversation: Int?, sideChat: Bool = false, in id: String) -> String? {
         guard layout.canSplit else { return "A hub holds up to \(HubLayout.maxPanes) panes. Close one first." }
         var why: String?
         for axis in axes {
             var copy = layout
-            guard copy.split(pane, axis, showing: conversation) != nil else { continue }
+            let made = sideChat ? copy.splitSideChat(pane, axis) : copy.split(pane, axis, showing: conversation)
+            guard made != nil else { continue }
             if let room = rooms[id], !copy.fits(width: room.width, height: room.height) {
                 if why == nil { why = Self.noRoom(axis, room: room) }
                 continue
@@ -133,9 +135,14 @@ extension AppModel {
         hubs.refusals[id] = why
     }
 
-    /// Closes the shown hub's focused pane, or `pane`.
+    /// Closes the shown hub's focused pane, or `pane`. The side chat's pane, closed, puts the side chat away (#1271).
     func closeHubPane(_ pane: UUID? = nil) {
         guard let id = shownProject else { return }
+        let layout = hubs.layout(id)
+        if let side = layout.sideChat, side == pane ?? layout.focused {
+            closeSideChat(id)
+            return
+        }
         hubs.update(id) { $0.close(pane ?? $0.focused) }
         hubs.refusals[id] = nil
     }
@@ -208,6 +215,8 @@ extension AppModel {
         engine.openConversation(conversation)
         hubs.orchestratorKeyed[id] = false
         var why: String?
+        // Dropped on the side chat, it goes beside it rather than putting it out of the panes (#1271).
+        let axis = axis ?? (hubs.layout(id).sideChat == pane ? .row : nil)
         hubs.update(id) { layout in
             if let axis {
                 if let shown = layout.pane(showing: conversation), shown != pane, layout.panes.count > 1 { layout.close(shown) }
@@ -310,6 +319,12 @@ private struct HubPane: View {
                     hubs.focus(pane, in: id)
                 } backToBoard: {
                     hubs.update(id) { $0.showBoard(in: pane) }
+                }
+            case .sideChat?:
+                SideChatPane(model: model, project: project, shown: shown, active: active,
+                             pane: HubPaneHeader(focused: split && focused, close: { model.closeSideChat(id) }),
+                             focusRequest: hubs.keyboardRequests[id] ?? 0) {
+                    hubs.focus(pane, in: id)
                 }
             case .picker?, nil:
                 HubPanePicker(model: model, project: project, layout: layout, pane: pane, focused: active)
@@ -591,10 +606,12 @@ struct HubPaneCommands: View {
             .keyboardShortcut("d", modifiers: [.command, .shift])
             .disabled(refusal != nil || full)
             .help(refusal ?? (full ? full6 : "Split the focused pane, with a new pane below it"))
+        let sideChatFocused = layout.map { $0.sideChat != nil && $0.sideChat == $0.focused } ?? false
         Button("Close Pane") { model.closeHubPane() }
             .keyboardShortcut("w", modifiers: [.command, .control])
             .disabled(refusal != nil || !model.canCloseHubPane)
-            .help(refusal ?? (model.canCloseHubPane ? "Close the focused pane. Its conversation stays in the sidebar." : "The board alone stays: there is no pane to close."))
+            .help(refusal ?? (!model.canCloseHubPane ? "The board alone stays: there is no pane to close."
+                : sideChatFocused ? "Close the side chat. It is put away in the Archive, where it can be read." : "Close the focused pane. Its conversation stays in the sidebar."))
         let stops = model.hubPaneStops
         Button("Next Pane") { model.moveHubPane(1) }
             .keyboardShortcut("]")

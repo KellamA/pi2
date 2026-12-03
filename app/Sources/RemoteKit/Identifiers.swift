@@ -104,4 +104,160 @@ public enum ShownText {
 			}
 		}
 	}
+
+	/// The other side's words as pi² shows them in a frame of its own, on one line (the Mac's after "Your Mac said:", #1254
+	/// item 97), or nil when they may not be shown: when they hold anything `isShowable` refuses but U+200C and U+200D,
+	/// every character that breaks a line or turns its direction among them. Otherwise nothing in them draws as a gap that
+	/// could make their tail read as a paragraph of pi²'s own, nor carries a run of invisible formatting characters:
+	/// - every code point with no character assigned (Cn, the noncharacters among them), every private-use one (Co, which
+	///   no font of the other side's need draw as the sender meant, and Apple's own of which draw nothing) and U+FFFC
+	///   OBJECT REPLACEMENT CHARACTER are taken out: which of them draws as a blank gap depends on the fonts a system has
+	///   (U+0E00 drew 3.3 pt of nothing on iOS 27.2, #1297's read), so none is kept. Swift's Unicode tables may be older
+	///   than the engine's (Node's): a character assigned since is taken out here and kept there, so the phone drops what
+	///   it may not be able to draw, and of these never shows more than the engine would. The shared vectors use only
+	///   code points unassigned in Unicode 18.0, and so in every version before it;
+	/// - every blank (`isBlank`: a space separator of any kind, U+2800 BRAILLE PATTERN BLANK, U+303F, U+13441, U+13442,
+	///   U+1D159) is an ordinary space, a run of them one space, and none is left at either end;
+	/// - every other format character and default-ignorable code point is taken out (U+00AD, U+180E, the Hangul fillers,
+	///   U+17B4 and U+17B5, U+034F, the tag characters …), but for what real writing needs, one at a time (#1254 item 52):
+	///   a variation selector right after a character it can follow (not a blank, not another invisible one, nor ASCII
+	///   but a keycap's digit, `#` or `*` before U+20E3); the tag characters of England's, Scotland's and Wales's flags;
+	///   and a zero-width non-joiner or joiner between two letters outside ASCII (the first's combining marks skipped, a
+	///   virama among them: Persian, Sorani, the Brahmic scripts), or a joiner between two emoji (the first's selector or
+	///   skin tone skipped), or right after a virama, whatever follows (Malayalam's older chillu, a word's last letter),
+	///   at most `keptJoiners` in all, as the engine counts non-joiners in a card (`INVISIBLE_NON_JOINERS`). In ASCII none
+	///   is kept: there it could split a key or a word with nothing to show.
+	/// Combining marks are kept as they come, as `isShowable` keeps them: a long run of them on one base is not limited here.
+	/// The engine's one-line cleaner (`unhidden` and `blanksCollapsed` in engine/src/devices.ts) takes out the same code
+	/// points and turns the same blanks into one space;
+	/// app/Sources/pi2-remote-check/vectors/shown-words.json holds both to the same cases.
+	public static func words(_ text: String) -> String? {
+		let scalars = Array(text.unicodeScalars)
+		var shown = String.UnicodeScalarView()
+		var gap = false
+		var joiners = 0
+		var at = 0
+		while at < scalars.count {
+			let scalar = scalars[at]
+			let next = at + 1 < scalars.count ? scalars[at + 1] : nil
+			at += 1
+			let joiner = scalar.value == 0x200C || scalar.value == 0x200D
+			if !joiner && !isShowable(String(scalar)) { return nil }
+			if unassigned(scalar) { continue }
+			if isBlank(scalar) {
+				gap = !shown.isEmpty
+				continue
+			}
+			if scalar.value == 0x1F3F4, let flag = flags.first(where: { scalars[at...].starts(with: $0) }) {
+				if gap { shown.append(" ") }
+				gap = false
+				shown.append(scalar)
+				shown.append(contentsOf: flag)
+				at += flag.count
+				continue
+			}
+			if invisible(scalar) {
+				// What is kept touches what is shown before it: never after a gap, which is a space in the end.
+				let before = gap ? nil : shown.last
+				let kept: Bool
+				if joiner {
+					let letters = letter(beforeMarks(shown, gap: gap)) && letter(next)
+					let pictures = scalar.value == 0x200D && emoji(beforeEmojiParts(shown, gap: gap)) && emoji(next)
+					let virama = before?.properties.canonicalCombiningClass == .virama
+					kept = (letters || pictures || virama) && joiners < keptJoiners
+					if kept { joiners += 1 }
+				} else if selector(scalar), let before {
+					let keycap = "0123456789#*".unicodeScalars.contains(before) && next?.value == 0x20E3
+					kept = !invisible(before) && (!before.isASCII || keycap)
+				} else {
+					kept = false
+				}
+				if kept { shown.append(scalar) }
+				continue
+			}
+			if gap { shown.append(" ") }
+			gap = false
+			shown.append(scalar)
+		}
+		return String(shown)
+	}
+
+	/// The most zero-width joiners and non-joiners `words` keeps in one text: the engine's `INVISIBLE_NON_JOINERS`.
+	public static let keptJoiners = 32
+
+	/// What draws as a blank: a space separator (Zs: U+0020, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000),
+	/// and the characters Unicode's data names as blanks that are not (UnicodeData.txt of Unicode 18.0): U+2800 BRAILLE
+	/// PATTERN BLANK, U+303F IDEOGRAPHIC HALF FILL SPACE, U+13441 and U+13442 EGYPTIAN HIEROGLYPH FULL and HALF BLANK, and
+	/// U+1D159 MUSICAL SYMBOL NULL NOTEHEAD. The Hangul fillers, U+180E, U+17B4 and U+17B5 are default-ignorable, and
+	/// taken out with the other invisible characters.
+	public static func isBlank(_ scalar: Unicode.Scalar) -> Bool {
+		switch scalar.value {
+		case 0x2800, 0x303F, 0x13441, 0x13442, 0x1D159: true
+		default: scalar.properties.generalCategory == .spaceSeparator
+		}
+	}
+
+	/// England's, Scotland's and Wales's flags after their black flag: the tag letters of their names, and the cancel tag.
+	static let flags: [[Unicode.Scalar]] = ["gbeng", "gbsct", "gbwls"].map { name in
+		name.unicodeScalars.map { Unicode.Scalar($0.value + 0xE0000)! } + [Unicode.Scalar(0xE007F)!]
+	}
+
+	/// A code point `words` takes out whatever is beside it: unassigned (Cn), private use (Co), or U+FFFC.
+	static func unassigned(_ scalar: Unicode.Scalar) -> Bool {
+		switch scalar.properties.generalCategory {
+		case .unassigned, .privateUse: true
+		default: scalar.value == 0xFFFC
+		}
+	}
+
+	static func invisible(_ scalar: Unicode.Scalar) -> Bool {
+		scalar.properties.generalCategory == .format || scalar.properties.isDefaultIgnorableCodePoint
+	}
+
+	static func selector(_ scalar: Unicode.Scalar) -> Bool {
+		(0xFE00...0xFE0F).contains(scalar.value) || (0xE0100...0xE01EF).contains(scalar.value)
+	}
+
+	/// A letter outside ASCII: in ASCII, a joiner could split a key or a word with nothing to show for it.
+	static func letter(_ scalar: Unicode.Scalar?) -> Bool {
+		guard let scalar, !scalar.isASCII, !invisible(scalar) else { return false }
+		switch scalar.properties.generalCategory {
+		case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: return true
+		default: return false
+		}
+	}
+
+	static func emoji(_ scalar: Unicode.Scalar?) -> Bool {
+		guard let scalar else { return false }
+		return !scalar.isASCII && scalar.properties.isEmoji && !invisible(scalar)
+	}
+
+	/// The last of `shown` before the combining marks at its end (four at most, as a letter carries; a virama among them).
+	static func beforeMarks(_ shown: String.UnicodeScalarView, gap: Bool) -> Unicode.Scalar? {
+		guard !gap else { return nil }
+		var index = shown.endIndex
+		for _ in 0..<5 {
+			guard index > shown.startIndex else { return nil }
+			index = shown.index(before: index)
+			switch shown[index].properties.generalCategory {
+			case .nonspacingMark, .spacingMark, .enclosingMark: continue
+			default: return shown[index]
+			}
+		}
+		return nil
+	}
+
+	/// The last of `shown` before an emoji's presentation selector (U+FE0F) or skin tone at its end.
+	static func beforeEmojiParts(_ shown: String.UnicodeScalarView, gap: Bool) -> Unicode.Scalar? {
+		guard !gap else { return nil }
+		var index = shown.endIndex
+		for _ in 0..<3 {
+			guard index > shown.startIndex else { return nil }
+			index = shown.index(before: index)
+			let scalar = shown[index]
+			if scalar.value == 0xFE0F || scalar.properties.isEmojiModifier { continue }
+			return scalar
+		}
+		return nil
+	}
 }

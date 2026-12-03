@@ -363,7 +363,14 @@ func auditHub(_ hub: HubLayout, _ context: @autoclosure () -> String) {
         check("hub: the board is on a pane: \(context)", hub.root.find(board)?.isPane == true, describe(hub.root))
         check("hub: the board's pane names no conversation: \(context)", hub.root.find(board)?.conversation == nil, describe(hub.root))
     }
-    check("hub: the board can be reached: \(context)", hub.board != nil || !hub.conversations.isEmpty, describe(hub.root))
+    if let side = hub.sideChat {
+        check("hub: the side chat is on a pane: \(context)", hub.root.find(side)?.isPane == true, describe(hub.root))
+        check("hub: the side chat's pane names no conversation: \(context)", hub.root.find(side)?.conversation == nil, describe(hub.root))
+        check("hub: the side chat's pane is not the board's: \(context)", side != hub.board, describe(hub.root))
+        check("hub: the side chat's pane shows it: \(context)", hub.content(of: side) == .sideChat, describe(hub.root))
+    }
+    check("hub: at most one pane shows the side chat: \(context)", hub.panes.filter { hub.content(of: $0.id) == .sideChat }.count <= 1, describe(hub.root))
+    check("hub: the board can be reached: \(context)", hub.board != nil || !hub.conversations.isEmpty || hub.sideChat != nil, describe(hub.root))
     check("hub: no conversation shows twice: \(context)", Set(hub.conversations).count == hub.conversations.count, describe(hub.root))
     if let last = hub.lastConversation {
         check("hub: the last conversation's pane shows one: \(context)", hub.root.find(last)?.conversation != nil, describe(hub.root))
@@ -453,6 +460,75 @@ group("a hub: the board alone, then panes beside it, closed back to the board") 
     check("a hub holds at most six panes", full.panes.count == HubLayout.maxPanes && !full.canSplit, describe(full.root))
 }
 
+group("a hub's side chat: one pane, beside the focused one or in its place, closed back to the board (#1271)") {
+    // Beside the board alone.
+    var hub = HubLayout()
+    let boardPane = hub.focused
+    let side = hub.splitSideChat(boardPane, .row)
+    auditHub(hub, "the side chat beside the board")
+    check("the side chat gets a pane of its own beside the board, focused", side != nil && hub.sideChat == side && hub.focused == side && hub.board == boardPane
+          && describe(hub.root) == "row[0.5,0.5](_ _)", describe(hub.root))
+    check("its pane is not a conversation's", hub.conversations.isEmpty && hub.focusedConversation == nil, describe(hub.root))
+    check("a second side chat pane is refused", hub.splitSideChat(boardPane, .row) == nil && hub.panes.count == 2, describe(hub.root))
+    // A conversation opened while it has the focus goes in place of the board, not of the side chat.
+    check("from the side chat, a conversation does not open in its place", hub.openTarget == boardPane, describe(hub.root))
+    hub.put(71, in: hub.openTarget)
+    auditHub(hub, "a conversation opened beside the side chat")
+    check("the side chat stays", hub.sideChat == side && hub.conversations == [71], describe(hub.root))
+    // It saves without its number and reads back.
+    let saved = HubLayout.restore(hub.encoded())
+    check("it is kept, and comes back", saved?.sideChat == side && saved?.content(of: side!) == .sideChat, describe(hub.root))
+    // Closing the side chat's pane leaves the conversation; closing that brings the board back.
+    check("its pane closes", hub.close(side!) && hub.sideChat == nil && hub.conversations == [71], describe(hub.root))
+    auditHub(hub, "the side chat closed")
+    hub.close(hub.focused)
+    check("and the last one closed shows the board", hub.isBoardOnly, describe(hub.root))
+    // In place of the focused pane, when none can be split off: the board alone gives way to it, and comes back.
+    var narrow = HubLayout()
+    narrow.putSideChat(in: narrow.openTarget)
+    auditHub(narrow, "the side chat in place of the board")
+    check("in place of the board alone", !narrow.isSplit && narrow.board == nil && narrow.sideChat == narrow.focused && !narrow.isBoardOnly, describe(narrow.root))
+    check("closing it brings the board back", narrow.close(narrow.focused) && narrow.isBoardOnly && narrow.sideChat == nil, describe(narrow.root))
+    // In place of a conversation's pane beside the board; asked for again, it swaps with what is there.
+    var beside = HubLayout()
+    let first = beside.split(beside.focused, .row, showing: 81)!
+    let second = beside.split(first, .row, showing: 82)!
+    beside.putSideChat(in: second)
+    auditHub(beside, "the side chat in place of a conversation")
+    check("in place of a conversation", beside.sideChat == second && beside.conversations == [81], describe(beside.root))
+    beside.putSideChat(in: first)
+    auditHub(beside, "the side chat moved")
+    check("moved, it swaps with what was there", beside.sideChat == first && beside.content(of: second) == .conversation(81), describe(beside.root))
+    // A conversation put in its pane takes its place; the board asked for there swaps with it.
+    beside.showBoard(in: first)
+    auditHub(beside, "the board asked for in the side chat's pane")
+    check("the board and the side chat swap", beside.board == first && beside.sideChat != nil && beside.sideChat != first, describe(beside.root))
+    beside.put(83, in: beside.sideChat!)
+    auditHub(beside, "a conversation put in the side chat's pane")
+    check("a conversation put in its pane takes its place", beside.sideChat == nil && beside.conversations.contains(83), describe(beside.root))
+    // The ready-made layouts keep it.
+    for layout in PaneLayout.all where layout.count >= 3 {
+        var many = HubLayout()
+        _ = many.split(many.focused, .row, showing: 91)
+        _ = many.splitSideChat(many.focused, .row)
+        many.apply(layout, recent: [92, 93])
+        auditHub(many, "layout \(layout.id) with the side chat")
+        check("layout \(layout.id) keeps the side chat, focused", many.sideChat != nil && many.focused == many.sideChat && many.board != nil, describe(many.root))
+    }
+    // Saved panes from before the side chat read back with none; a side chat on no pane, or on the board's, is let go.
+    let a = "00000000-0000-0000-0000-00000000000A", b = "00000000-0000-0000-0000-00000000000B"
+    let two = #"{"id":"00000000-0000-0000-0000-000000000001","axis":"row","children":[{"id":"\#(a)","axis":"row","children":[],"fractions":[]},{"id":"\#(b)","axis":"row","children":[],"fractions":[],"conversation":7}],"fractions":[0.5,0.5]}"#
+    func savedHub(_ extra: String) -> HubLayout? { HubLayout.restore(Data(#"{"root":\#(two),"focused":"\#(a)","board":"\#(a)"\#(extra)}"#.utf8)) }
+    let before: HubLayout? = savedHub("")
+    check("saved before the side chat: none", before?.sideChat == nil && before?.conversations == [7])
+    let onBoard: HubLayout? = savedHub(#","sideChat":"\#(a)""#)
+    check("a side chat on the board's pane is let go", onBoard != nil && onBoard?.sideChat == nil && onBoard?.board?.uuidString == a)
+    let onNone: HubLayout? = savedHub(#","sideChat":"00000000-0000-0000-0000-00000000000C""#)
+    check("a side chat on no pane is let go", onNone != nil && onNone?.sideChat == nil)
+    let named: HubLayout? = savedHub(#","sideChat":"\#(b)""#)
+    check("a side chat's pane naming a conversation names none", named?.sideChat?.uuidString == b && named?.conversations.isEmpty == true)
+}
+
 group("a hub's ready-made layouts keep what shows, the board and the focus") {
     // The six-pane cap holds for the layouts as it does for splitting: the menu offers none a hub cannot hold.
     for layout in PaneLayout.all {
@@ -488,7 +564,13 @@ group("a hub's panes keep their least size, and a long run of everything") {
         let pane = leaves.randomElement(using: &random)!.id
         let conversation = Int.random(in: 1...12, using: &random)
         var what = ""
-        switch Int.random(in: 0..<12, using: &random) {
+        switch Int.random(in: 0..<14, using: &random) {
+        case 12:
+            what = "side chat beside"
+            hub.splitSideChat(pane, Bool.random(using: &random) ? .row : .column)
+        case 13:
+            what = "side chat in place"
+            hub.putSideChat(in: Bool.random(using: &random) ? pane : hub.openTarget)
         case 0...2:
             what = "split"
             step("hub turn \(turn): splitting a pane of \(describe(hub.root))")

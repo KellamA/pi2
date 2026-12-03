@@ -69,14 +69,18 @@ enum PushActions {
         static let refusalLength = 500
 
         /// A refusal, shown in its own words only when they are text a person may be shown from the Mac: not empty, not
-        /// longer than `refusalLength`, and passing RemoteKit's `ShownText`, as a Mac's name and a device's name must,
-        /// so that no control, invisible or direction-changing character from the other end reaches Needs you. The
+        /// longer than `refusalLength`, and passing RemoteKit's `ShownText.words`, which refuses what a Mac's name and a
+        /// device's name may not hold but a joiner between letters or emoji, so that no control, invisible or
+        /// direction-changing character from the other end reaches Needs you; and as it shows them, every blank an
+        /// ordinary space, a run of them one, and every other invisible character taken out (#1254, item 97). The
         /// Mac's (`fromTheMac`) are `notTaken`, framed as what the Mac said; the phone's own Outbox's are `notKept`.
-        /// `ShownText` refuses every character that breaks a line (the controls, U+2028 and U+2029), so the Mac's words
-        /// shown are one line, the last of `words`, with nothing of pi²'s after them to pose as.
+        /// `ShownText.words` refuses every character that breaks a line (the controls, U+2028 and U+2029), and leaves no
+        /// run of blanks to wrap as an empty line, so the Mac's words shown are one paragraph, the last of `words`, with
+        /// nothing of pi²'s after them to pose as.
         static func refusal(_ words: String, fromTheMac: Bool) -> NotSent {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-            let shown = !trimmed.isEmpty && trimmed.utf8.count <= refusalLength && ShownText.isShowable(trimmed) ? trimmed : nil
+            let filtered = trimmed.utf8.count <= refusalLength ? ShownText.words(trimmed) : nil
+            let shown = filtered.flatMap { $0.isEmpty ? nil : $0 }
             return fromTheMac ? .notTaken(shown) : .notKept(shown)
         }
 
