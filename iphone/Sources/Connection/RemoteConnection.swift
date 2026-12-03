@@ -649,7 +649,14 @@ final class RemoteConnection {
         }
     }
 
-    func cancelled(_ transport: ChannelTransport) {}
+    /// The client let `transport` go for another (`AppSession.start`: the store's last state while the Mac is out of
+    /// reach, the lock), which fails every call still waiting on it (`EngineSession.connect`, #1254). What it wrote that
+    /// waits for a channel was those calls': it goes with them, rather than reach the Mac on the next channel with nobody
+    /// waiting for its answer, after the person was told it may not have arrived, or after a message it carried was kept
+    /// in the Outbox and taken out of it there (#1284).
+    func cancelled(_ transport: ChannelTransport) {
+        if transport === current { waiting = [] }
+    }
 
     // MARK: - The loop
 

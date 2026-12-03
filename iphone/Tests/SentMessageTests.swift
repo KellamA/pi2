@@ -55,6 +55,46 @@ struct SentMessageTests {
         #expect(submits.count == 1, "only the new session's message: \(submits)")
     }
 
+    @Test func aLineWaitingForAChannelGoesWithTheCallsTheClientLetGo() async throws {
+        // The channel drops; a message is sent and waits for a channel; the Mac is out of reach, and the client moves to
+        // the store's last state, which fails the call and sends the message again into the Outbox (#1254). The person
+        // takes it out of the Outbox. The same session then resumes: what waited for a channel was the failed call's, and
+        // must not reach the Mac there.
+        let (store, outbox, folder) = openStore()
+        defer { try? folder.remove() }
+        let paired = try await ConnectionTests.paired(TestMac.Rules(takesMessages: true))
+        defer { paired.mac.stop() }
+        let (app, transport, connection) = try await ConnectionTests.attached(paired)
+        defer { connection.stop() }
+
+        paired.mac.rules.withLock { $0.unanswered = .max }
+        paired.mac.dropChannels()
+        #expect(await Wait.until { !ConnectionTests.isConnected(connection) })
+        let outcome = ConnectionTests.submit("typed as the channel dropped", through: app)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(outcome() == nil, "it waits for a channel")
+
+        app.start(CachedTransport(store.cache, outbox: outbox), as: .outOfReach(lastSeen: nil))
+        #expect(await Wait.until { outcome() != nil })
+        #expect(outcome() == .sent, "sent again, into the Outbox")
+        let item = try #require(outbox.items.first)
+        let request = try #require(item.parameters["requestId"] as? String)
+        try outbox.remove(item.id)
+
+        // The Mac back: the session resumes on the same transport, and the client goes back to it.
+        paired.mac.rules.withLock { $0.unanswered = 0 }
+        #expect(await Wait.until { ConnectionTests.isConnected(connection) })
+        #expect(connection.transport() === transport, "the same session")
+        app.start(transport, as: .connected(.direct, relayReachable: false))
+        #expect(await Wait.until { app.engine.status == .connected })
+        let later = ConnectionTests.submit("typed once it was back", through: app)
+        #expect(await Wait.until { later() != nil })
+        #expect(later() == .sent)
+        let submits = paired.mac.state.withLock { $0.submits }
+        #expect(!submits.contains(request), "the message taken out of the Outbox never reached the Mac: \(submits)")
+        #expect(submits.count == 1, "\(submits)")
+    }
+
     // MARK: - A message the Outbox keeps
 
     private func openStore() -> (PhoneStore, Outbox, StoreFolder) {
