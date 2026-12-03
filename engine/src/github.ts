@@ -581,8 +581,9 @@ const PULL_COMMENTS_SHOWN = 5;
 /**
  * One pull request of `project`'s repository, read as `github.show { pull: true }` reads it, in plain lines: for a side
  * chat's `project_read` (sidechat.ts, docs/projects.md 6.7). It writes nothing but the listing's cache (github.json).
+ * Its text and each comment are given `mask` before they are cut, so that a key across a cut is masked whole.
  */
-export async function pullLines(project: Project, number: number): Promise<string> {
+export async function pullLines(project: Project, number: number, mask: (text: string) => string): Promise<string> {
 	const read = await noting(project, viewPull(project, number));
 	await readMirror();
 	const pull = pullOf(read, intentsOf(project), mirror.projects[project.id]?.openedBy);
@@ -600,12 +601,12 @@ export async function pullLines(project: Project, number: number): Promise<strin
 		...pull.failingChecks.map((check) => `Failed: ${check.name}${check.url === "" ? "" : ` ${check.url}`}`),
 	];
 	const body = (read.body ?? "").trim();
-	lines.push("", body === "" ? "(no text)" : clip(body, PULL_TEXT_SHOWN));
+	lines.push("", body === "" ? "(no text)" : clip(mask(body), PULL_TEXT_SHOWN));
 	const comments = (read.comments ?? []).slice(-PULL_COMMENTS_SHOWN);
 	if (comments.length > 0) {
 		const all = read.comments?.length ?? 0;
 		lines.push("", all > comments.length ? `The last ${comments.length} of its ${all} comments:` : `Its comments (${comments.length}):`);
-		for (const comment of comments) lines.push(`- ${comment.author?.login ?? "someone"}, ${comment.createdAt ?? ""}: ${clip((comment.body ?? "").trim(), PULL_COMMENT_SHOWN)}`);
+		for (const comment of comments) lines.push(`- ${comment.author?.login ?? "someone"}, ${comment.createdAt ?? ""}: ${clip(mask((comment.body ?? "").trim()), PULL_COMMENT_SHOWN)}`);
 	}
 	return lines.join("\n");
 }

@@ -52,6 +52,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
+import { deviceSideChatRefusal } from "./sidechat.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -1348,6 +1349,15 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		const why = answer !== "no" ? `Unknown method: ${method}` : allowsHiddenApproval(method, params as Params, gate) ? hiddenFromThePhone(method, params as Params) : ONLY_ON_THE_MAC;
 		answerOnce({ error: why });
 		record("refused", why);
+		return "refused";
+	}
+	// An open side chat is the Mac's for now (projects.md 6.7): refused here, for whatever request names one, so that a
+	// method added later is refused too (sidechat.ts, `deviceSideChatRefusal`).
+	// Logged as refused as any request the log keeps is; a read, which it does not keep (4.4), is not.
+	const sideChat = await deviceSideChatRefusal(method, params as Params);
+	if (sideChat !== undefined) {
+		answerOnce({ error: sideChat });
+		if (deviceLogged(method, params as Params)) record("refused", sideChat);
 		return "refused";
 	}
 	const logged = deviceLogged(method, params as Params);

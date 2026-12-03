@@ -17,12 +17,14 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
-import { refuseSideChatMessage, SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
-import type { Meta } from "../src/state.ts";
+import type { EntryRecord } from "@earendil-works/pi-durable";
+import { entryLines } from "../src/sidechat.ts";
 import { EngineClient, exited, running, standInApp, stop } from "./patience.ts";
 
 function step(name: string): void {
@@ -37,10 +39,20 @@ function step(name: string): void {
 		const session: DeviceSession = { path, approvalSwitch: () => null, approvalHidden: () => false };
 		assert.equal(deviceMay("sideChat.open", { projectId: "p-1" }, session), "no", `sideChat.open from a device on the ${path} path`);
 	}
-	const sideChat = { title: "Side chat", createdAt: 0, updatedAt: 0, access: "read", sideChat: { projectId: "p-1" } } as Meta;
-	assert.throws(() => refuseSideChatMessage(sideChat, true), { message: SIDE_CHAT_REFUSALS.device });
-	assert.doesNotThrow(() => refuseSideChatMessage({ title: "", createdAt: 0, updatedAt: 0, access: "full" } as Meta, true), "any other conversation is as before");
-	step("a paired device may not open a side chat, nor send one a message");
+	step("a paired device may not open a side chat (every other request of a device that names one is engine/test/devices.ts's)");
+}
+
+// ---- Masked before it is cut: a line quoting an input pi² gave, with a key across its cut at 120 characters
+
+{
+	const key = `ghp_${"A1b2C3d4E5".repeat(4)}`;
+	const given = `${"x".repeat(100)} ${key} and the rest of the line`;
+	const entry = { id: 1, conversationId: 1, kind: "pi2.sentBack", model: [{ role: "user", content: [{ type: "text", text: `${given}\nA second line.` }], timestamp: Date.UTC(2026, 11, 1) }] } as unknown as EntryRecord;
+	const [line] = entryLines([entry]);
+	assert.ok(line!.includes("pi² gave it: "), line);
+	assert.ok(!line!.includes("ghp_"), `no part of the key: ${line}`);
+	assert.ok(line!.includes("[key hidden]"), line);
+	step("a line quoting an input pi² gave is masked, then cut: no part of a key across its cut shows");
 }
 
 // ---- A real engine
@@ -66,6 +78,10 @@ const ghState = join(scratch, "gh-state.json");
 const shim = join(scratch, "gh");
 writeFileSync(shim, `#!/bin/sh\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`, { mode: 0o755 });
 const at = "2026-12-01T10:00:00Z";
+// A key across each cut of a pull request read (its text at 4,000 characters, each comment at 1,000): masked whole.
+const PULL_KEY = `ghp_${"Z9y8X7w6V5".repeat(4)}`;
+const pullBody = `Makes the login page use the new endpoint. ${"a".repeat(3_947)} ${PULL_KEY} The end.`;
+const pullComment = `The test for the old endpoint still fails. ${"b".repeat(947)} ${PULL_KEY} The end.`;
 writeFileSync(
 	ghState,
 	JSON.stringify({
@@ -92,8 +108,8 @@ writeFileSync(
 							{ name: "docs", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.example/runs/2" },
 						],
 						mergeable: "MERGEABLE",
-						body: "Makes the login page use the new endpoint.",
-						comments: [{ author: { login: "reader" }, body: "The test for the old endpoint still fails.", createdAt: at, url: "https://github.com/example/widgets/pull/7#c1" }],
+						body: pullBody,
+						comments: [{ author: { login: "reader" }, body: pullComment, createdAt: at, url: "https://github.com/example/widgets/pull/7#c1" }],
 						createdAt: at,
 						updatedAt: at,
 						closedAt: null,
@@ -104,6 +120,18 @@ writeFileSync(
 		},
 	}),
 );
+// A provider of the test's own on 127.0.0.1 that offers one model and refuses every request with `failWith`'s words.
+let failWith = "PROBE-1271-refusal";
+const failing = createServer((request, response) => {
+	if (request.method === "GET") {
+		response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: [{ id: "failing", object: "model" }] }));
+		return;
+	}
+	request.resume().on("end", () => response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { type: "invalid_request_error", message: failWith } })));
+});
+await new Promise<void>((resolve) => failing.listen(0, "127.0.0.1", resolve));
+const failingUrl = `http://127.0.0.1:${(failing.address() as AddressInfo).port}/v1`;
+
 const ghCalls = (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line).args as string[]) : []);
 
 // A summary gate that is never closed: the demo model answers `/compaction-history` briefly, and summarises at once.
@@ -272,7 +300,8 @@ try {
 	await c.call("projects.addAgent", { projectId: A, template: worker });
 	const orchestratorId = c.project(A)!.orchestratorId as string;
 	await c.call("agents.save", {
-		agent: { id: orchestratorId, name: "Orchestrator", access: "full", codeMode: true, browser: { enabled: true, ask: true }, schedule: { enabled: true }, toolsOn: ["pictures", "compact", "code"] },
+		// Its model named, so that a model chosen for one conversation below is not the one the side chat follows.
+		agent: { id: orchestratorId, name: "Orchestrator", model: { provider: "demo", modelId: "demo-1" }, access: "full", codeMode: true, browser: { enabled: true, ask: true }, schedule: { enabled: true }, toolsOn: ["pictures", "compact", "code"] },
 	});
 	const rule = "Run the engine's tests before every commit.";
 	await c.call("projects.rules.add", { projectId: A, text: rule, binds: "everyone" });
@@ -471,6 +500,17 @@ try {
 	assert.deepEqual(found.results, [], "search never finds a side chat's messages");
 	step("a side chat is in no list: not the library's conversations, Activity, sub_chats, the state block, lastWords or search");
 
+	// ---- Text pi² cut when it made it: a message the person wrote to an agent, quoted in the news at 300 characters
+
+	await c.open(R);
+	const quotedTooLong = `${"z".repeat(290)} ${KEY} and more after it`;
+	await c.answer(R, quotedTooLong);
+	await c.answer(sc, "Has the person written to anyone?");
+	const newsBrief = lastBrief(c, sc);
+	assert.ok(!newsBrief.includes("ghp_") && !newsBrief.includes("zzzz"), `no part of the cut quote: ${newsBrief.slice(0, 800)}`);
+	assert.match(newsBrief, new RegExp(`\\nThe person wrote to Worker in sub-chat ${R}: a message too long to quote here \\(the whole message is in sub-chat ${R}, which project_read transcript reads\\)`));
+	step("a message the person wrote to an agent, cut when the news was made, is said and not quoted in a brief");
+
 	// ---- project_read: an item, transcript paging, refusals
 
 	const { id: itemId } = await c.call("work.create", { projectId: A, title: "Write the release notes" });
@@ -525,6 +565,10 @@ try {
 	assert.equal(pull!.isError, false, pull!.text);
 	assert.match(pull!.text, /^#7 Fix the login page\nopen; fix-login into main; by forge; https:\/\/github\.com\/example\/widgets\/pull\/7\nchecks failing; no review from an agent; it can be merged\.\nFailed: engine tests https:\/\/ci\.example\/runs\/1\n/);
 	assert.ok(pull!.text.includes("Makes the login page use the new endpoint.") && pull!.text.includes("reader, 2026-12-01T10:00:00Z: The test for the old endpoint still fails."));
+	assert.equal(pullBody.indexOf(PULL_KEY), 3_991, "the key crosses the text's cut");
+	assert.equal(pullComment.indexOf(PULL_KEY), 991, "and the comment's");
+	assert.ok(!pull!.text.includes("ghp_"), `no part of a key across a cut: ${pull!.text.slice(3_900, 4_100)}`);
+	assert.equal(pull!.text.match(/\[key hid/g)?.length, 2, "masked, then cut");
 	const writes = ghCalls()
 		.slice(calls)
 		.filter((args) => ["create", "edit", "comment", "close", "reopen", "merge", "review", "delete"].includes(args[1] ?? ""));
@@ -616,6 +660,37 @@ try {
 	assert.ok(!followed.includes("Turn 24"));
 	step("Start fresh: the next brief says so and gives the new conversation from its beginning, its state block as one line");
 
+	// ---- The orchestrator stopped on an error: its reason masked, then cut at 200 characters
+
+	// Its conversation on a provider of the test's own that refuses each request with the words `failWith`.
+	const { id: failingProvider } = await c.call("endpoints.save", { name: "Failing", baseUrl: failingUrl, api: "openai-completions", models: [{ id: "failing" }] });
+	await c.until("the failing provider offered", () => c.events.providers?.models?.some((model: Event) => model.provider === failingProvider));
+	await c.call("conversation.configure", { id: nc, model: { provider: failingProvider, modelId: "failing" } });
+	/** Has the orchestrator's run fail, then asks the side chat: the reason its brief gives. */
+	const errorShown = async (text: string): Promise<string> => {
+		const { submissionId } = await c.call("submit", { id: nc, text });
+		for (;;) {
+			const { submission, busy } = await c.call("submission.get", { id: nc, submissionId });
+			if (!busy && submission.status !== "queued" && submission.status !== "placed") break;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		await c.answer(sc, "Why did the orchestrator stop?");
+		const brief = lastBrief(c, sc);
+		const line = new RegExp(`The orchestrator now \\(conversation ${nc}\\): stopped on an error(?: \\(its last answer was at \\d\\d:\\d\\d\\))?: (.*)\\.\\n`).exec(brief);
+		assert.ok(line !== null, brief.slice(0, 1_500));
+		return line![1]!;
+	};
+	const probe = await errorShown("Fail, please.");
+	const prefix = probe.indexOf(failWith);
+	assert.ok(prefix >= 0 && prefix < 150, `the provider's words in the reason: ${probe}`);
+	// A key starting 185 characters into the reason, across its cut at 200.
+	failWith = `${"x".repeat(184 - prefix)} ${KEY} was refused`;
+	const reason = await errorShown("Fail again, please.");
+	assert.ok(!reason.includes("ghp_"), `no part of a key across the cut: ${reason}`);
+	assert.match(reason, /x \[key hidden\]/);
+	assert.ok(reason.length <= 200, `${reason.length}`);
+	step("the orchestrator stopped on an error: the reason in the brief is masked, then cut, so no part of a key across the cut shows");
+
 	// ---- Closing it: a new one is made
 
 	await c.call("conversation.archive", { id: sc });
@@ -627,6 +702,7 @@ try {
 	console.log("PASS");
 	passed = true;
 } finally {
+	failing.close();
 	writeFileSync(all, "");
 	client?.close();
 	if (running(engine)) {

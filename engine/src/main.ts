@@ -1254,12 +1254,12 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		for (const switchedId of switched) for (const feature of host.features) feature.modelChanged?.(chatOf(switchedId));
 		return { switched };
 	},
-	submit: async (params, client) => {
+	submit: async (params) => {
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
 		refuseInArchivedProject(params.id as number);
 		refuseEarlier(params.id as number);
-		refuseSideChatMessage(library.conversations[String(conv.id)], client.device !== undefined);
+		refuseSideChatMessage(library.conversations[String(conv.id)]);
 		await sideChatReady(library.conversations[String(conv.id)]);
 		const attachments = validateAttachments(params.attachments);
 		// Attachments can be the whole message.
@@ -1320,12 +1320,12 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		for (const feature of host.features) feature.stopped?.(params.id as number);
 		return {};
 	},
-	continue: async (params, client) => {
+	continue: async (params) => {
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
 		refuseInArchivedProject(params.id as number);
 		refuseEarlier(params.id as number);
-		refuseSideChatMessage(library.conversations[String(conv.id)], client.device !== undefined);
+		refuseSideChatMessage(library.conversations[String(conv.id)]);
 		await takeSwitch(conv.id);
 		if (library.conversations[String(conv.id)]?.projectId === undefined) await conv.submit({ type: "continue" }, context);
 		else await harness.commit(async (tx) => {

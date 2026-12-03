@@ -22,7 +22,6 @@ import type { Providers } from "./providers.ts";
 import { type Params, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
-import { SIDE_CHAT_REFUSALS } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
 import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
@@ -300,10 +299,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 	 * `tail`, only the newest part comes, and the rest when asked (#618).
 	 */
 	"conversation.open": async (params, client) => {
-		const conv = await conversation(params.id);
-		// An open side chat is the Mac's for now (docs/projects.md 6.7): a phone is sent none, and opens none by its number.
-		const meta = library.conversations[String(conv.id)];
-		if ((client as Client | undefined)?.device !== undefined && meta?.sideChat !== undefined && meta.archivedAt === undefined) throw new Error(SIDE_CHAT_REFUSALS.device);
+		await conversation(params.id);
 		if (params.newestFirst !== undefined && typeof params.newestFirst !== "boolean") throw new Error("newestFirst must be true or false");
 		if (params.tail !== undefined && typeof params.tail !== "boolean") throw new Error("tail must be true or false");
 		await subscribe(client, params.id as number, params.newestFirst === true || params.tail === true, params.tail === true);

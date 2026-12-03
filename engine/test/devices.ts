@@ -54,6 +54,7 @@ import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
+import { SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
 /**
@@ -3870,6 +3871,51 @@ try {
 		assert.equal((await ask(method, params)).error, ONLY_ON_THE_MAC, method);
 	}
 	assert.deepEqual((await ask("agents.allowEverything", { id: "forge", on: false })).result, {}, "turning it off is the device's too");
+	// An open side chat is the Mac's for now (projects.md 6.7, #1271): every request of a device that names one, by its
+	// number or by a submission in it, is refused with the same words, before its handler; one put away is the Archive's.
+	const sideProject = await app.call("projects.create", { folder: null, name: "Side" });
+	const { id: sideChat } = await app.call("sideChat.open", { projectId: sideProject.id });
+	const { submissionId: sideSubmission } = await app.call("submit", { id: sideChat, text: "A question asked at the Mac." });
+	const naming: [string, Record<string, unknown>][] = [
+		["conversation.open", { id: sideChat }],
+		["conversation.older", { id: sideChat }],
+		["conversation.close", { id: sideChat }],
+		["conversation.image", { id: sideChat, entryId: 1, index: 0 }],
+		["conversation.export", { id: sideChat }],
+		["conversations.shown", { ids: [sideChat] }],
+		["submission.get", { id: sideChat, submissionId: sideSubmission }],
+		["submit", { id: sideChat, text: "From the phone" }],
+		["continue", { id: sideChat }],
+		["abort", { id: sideChat }],
+		["withdraw", { submissionId: sideSubmission }],
+		["conversation.compact", { id: sideChat }],
+		["conversation.reset", { id: sideChat }],
+		["conversation.edit", { id: sideChat, entryId: 1, text: "x" }],
+		["conversation.version", { id: sideChat, entryId: 1, version: 0 }],
+		["conversation.retry", { id: sideChat }],
+		["conversation.rename", { id: sideChat, title: "Renamed from the phone" }],
+		["conversation.pin", { id: sideChat, pinned: true }],
+		["conversation.dismissCompactionError", { id: sideChat, errorId: "x" }],
+		["conversation.carryOn", { id: sideChat, model: { provider: "demo", modelId: "demo-1" }, since: 0 }],
+		["conversation.archive", { id: sideChat }],
+		["conversation.configure", { id: sideChat, thinkingLevel: "low" }],
+		["conversation.fork", { id: sideChat, entryId: 1 }],
+		["conversation.unarchive", { id: sideChat }],
+		["conversation.delete", { id: sideChat }],
+		["files.preview", { id: sideChat, path: "README.md" }],
+		["presented.picture", { id: sideChat, presentation: "p1", version: 1, item: "i1" }],
+		["wakes.cancel", { conversationId: sideChat }],
+		["wakes.resume", { conversationId: sideChat }],
+		["reports.wake", { projectId: sideProject.id, chats: [sideChat], when: "each" }],
+		["projects.restoreConversation", { id: sideChat, dryRun: true }],
+		["chat.continueWithAgent", { id: sideChat, agentId: "forge" }],
+	];
+	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, SIDE_CHAT_REFUSALS.device, `${method} of an open side chat`);
+	assert.equal(app.events.library?.archived?.some((row: any) => row.id === sideChat), false, "none of it reached the side chat");
+	assert.ok("result" in (await ask("conversation.export", { id: sideProject.conversation })), "another conversation of the project is the device's as before");
+	await app.call("conversation.archive", { id: sideChat });
+	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
+	await ask("conversation.close", { id: sideChat });
 	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
 	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.
 	const forgeInstructions = app.events.agents?.agents?.find((agent: any) => agent.id === "forge")?.instructions;

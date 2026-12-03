@@ -129,6 +129,24 @@ function told(text: string, most: number): string {
 	const masked = maskKeys(text);
 	return masked.length <= most ? masked : `${masked.slice(0, most).trimEnd()} … (${(masked.length - most).toLocaleString("en")} more characters)`;
 }
+/** How much of what a "pi² gave it" line quotes, and of the orchestrator's error, a line gives. */
+const MARKER_QUOTE = 120;
+const ERROR_LINE = 200;
+
+/**
+ * Text pi² cut before it reaches here, and keeps so: a message the person wrote to an agent, quoted in the project's news
+ * at 300 characters (orchestrator.ts, `tellOrchestrator`), and a command line in a watch's label or a list of commands,
+ * quoted at 60 or 120 (background.ts, `commandLine`). A key or a secret's value across such a cut can no longer be masked
+ * whole, so the cut quote is not given: what it is, and where it is read whole, is said in its place. The rest is masked.
+ */
+function storedText(text: string): string {
+	return maskKeys(
+		text
+			.replace(/: “[^\n]*…” \(the whole message is in ([^)\n]*)\)/g, ": a message too long to quote here (the whole message is in $1, which project_read transcript reads)")
+			.replace(/`[^`\n]*…`/g, "a command too long to quote here"),
+	);
+}
+
 /** A line cut at `most` characters. */
 const cutLine = (line: string, most: number) => (line.length <= most ? line : `${line.slice(0, most - 1).trimEnd()}…`);
 const minutes = (ms: number) => {
@@ -150,7 +168,8 @@ type Line = { id: number; at: number | null; starts: boolean } & (
 	| { kind: "person"; text: string; length: number; attached: string[] }
 	| { kind: "orchestrator"; text: string; length: number }
 	| { kind: "call"; callId: string; name: string; args: [string, unknown][] }
-	| { kind: "marker"; text: string }
+	// `quoted`: a text the marker quotes, kept whole to be masked before it is cut.
+	| { kind: "marker"; text: string; quoted?: string }
 );
 
 /** Reading a conversation's entries in order: the lines they make, and how its calls ended. */
@@ -232,7 +251,7 @@ class Reader {
 		} else if (entry.kind === STATE_ENTRY) push({ id, at, starts, kind: "marker", text: "pi² told it how the project stands" });
 		else if (entry.kind === WAKE_ENTRY) push({ id, at, starts, kind: "marker", text: wakeMarker(entry.data).replace(/^pi² woke the agent/, "pi² woke it").replace(/^pi² told the agent/, "pi² told it") });
 		// Any other input pi² gives (a pull request sent back, say): named by its first line, which pi² wrote.
-		else push({ id, at, starts, kind: "marker", text: `pi² gave it: ${cutLine(oneLine(textOf(message.content).split("\n")[0] ?? ""), 120)}` });
+		else push({ id, at, starts, kind: "marker", text: "pi² gave it: ", quoted: kept(textOf(message.content).split("\n")[0] ?? "", KEPT_TEXT) });
 	}
 }
 
@@ -263,8 +282,15 @@ function lineText(line: Line, status: ReadonlyMap<string, Status>, speaker = "Or
 			return cutLine(`${time}${speaker} called ${line.name}${args.length === 0 ? "" : ` (${args.join(", ")})`}: ${how}`, CALL_LINE);
 		}
 		case "marker":
-			return `${time}${maskKeys(line.text)}`;
+			return `${time}${storedText(line.text)}${line.quoted === undefined ? "" : cutLine(oneLine(maskKeys(line.quoted)), MARKER_QUOTE)}`;
 	}
+}
+
+/** Entries, oldest first, as the brief and `transcript` write them, one line each: what engine/test/sidechat.ts reads. */
+export function entryLines(entries: readonly EntryRecord[], speaker = "Orchestrator"): string[] {
+	const reader = new Reader();
+	for (const entry of entries) reader.take(entry);
+	return reader.lines.map((line) => lineText(line, reader.status, speaker));
 }
 
 /** Lines grouped into turns: an input that starts a run and all that follows it up to the next. */
@@ -352,13 +378,14 @@ function standingLines(standing: Standing, reader: Reader | undefined, now: numb
 			lines.push(`${where}: answering, since ${clock(standing.now.since)}.`);
 			break;
 		case "person":
-			lines.push(`${where}: waiting for the person: ${standing.now.needs.map((need) => maskKeys(need)).join("; ")}.`);
+			// Each need masked before the state block's function cut it (orchestratorStanding is given maskKeys).
+			lines.push(`${where}: waiting for the person: ${standing.now.needs.map((need) => storedText(need)).join("; ")}.`);
 			break;
 		case "limit":
 			lines.push(`${where}: waiting for its provider's limit${standing.now.until === null ? "" : ` until ${clock(standing.now.until)}`}.`);
 			break;
 		case "error":
-			lines.push(`${where}: stopped on an error${reader?.lastAnswerAt == null ? "" : ` (its last answer was at ${clock(reader.lastAnswerAt)})`}: ${maskKeys(standing.now.reason)}.`);
+			lines.push(`${where}: stopped on an error${reader?.lastAnswerAt == null ? "" : ` (its last answer was at ${clock(reader.lastAnswerAt)})`}: ${cutLine(oneLine(maskKeys(standing.now.reason)), ERROR_LINE)}.`);
 			break;
 		default:
 			lines.push(`${where}: idle${reader?.lastAnswerAt == null ? "" : `; its last turn ended at ${clock(reader.lastAnswerAt)}`}.`);
@@ -371,7 +398,7 @@ function standingLines(standing: Standing, reader: Reader | undefined, now: numb
 			lines.push(`- ${said}${seen?.at == null ? "" : `, going for ${minutes(now - seen.at)}`}`);
 		}
 	}
-	lines.push(standing.watches.length === 0 ? "Nothing is watched to wake it." : `What will wake it: ${standing.watches.map((label) => maskKeys(label)).join("; ")}.`);
+	lines.push(standing.watches.length === 0 ? "Nothing is watched to wake it." : `What will wake it: ${standing.watches.map((label) => storedText(label)).join("; ")}.`);
 	return lines;
 }
 
@@ -421,12 +448,12 @@ export async function placeSideChatInput(tx: Tx, id: number, now: number): Promi
 	const project = allProjects()[meta.sideChat.projectId];
 	if (project === undefined || project.deletedAt !== undefined) return;
 	const given = await tx.doc(SideChatGiven, id as unknown as ConversationId);
-	const standing = await orchestratorStanding(tx, project, now);
+	const standing = await orchestratorStanding(tx, project, now, maskKeys);
 	const current = standing.conversation;
 	const one = current === null ? undefined : followed.get(current);
 	const reader = one?.loaded === true ? one.reader : undefined;
 	// The state block quotes what the person wrote to agents and what agents ask: masked too.
-	const blocks = [`[pi² — the project now, for this question, ${day(now)}]`, maskKeys(await stateNow(tx, project, now)), standingLines(standing, reader, now).join("\n")];
+	const blocks = [`[pi² — the project now, for this question, ${day(now)}]`, storedText(await stateNow(tx, project, now, maskKeys)), standingLines(standing, reader, now).join("\n")];
 
 	const moved = given.conversation !== null && given.conversation !== current;
 	if (current !== null && reader === undefined) {
@@ -611,17 +638,18 @@ function projectReadTool() {
 				const said = await (async (): Promise<string> => {
 					switch (action) {
 						case "work":
-							return readWork(engine!, project, "list", { states: args.states, cursor: args.cursor });
+							return readWork(engine!, project, "list", { states: args.states, cursor: args.cursor }, maskKeys);
 						case "item":
-							return readWork(engine!, project, "show", { id: args.id });
+							return readWork(engine!, project, "show", { id: args.id }, maskKeys);
 						case "pull_request":
 							if (project.repository === null) throw new Error("This project's work is kept by pi², which has no pull requests.");
 							if (args.id === undefined) throw new Error("pull_request needs `id`, the pull request's number.");
-							return pullLines(project, args.id);
+							return pullLines(project, args.id, maskKeys);
 						case "sub_chats": {
 							if (project.conversation === null) return "The project has no conversation with the orchestrator, so it has no sub-chats of one.";
 							const listed = await listSubChats(host!, api, project.conversation, {}, context);
-							return `The orchestrator's sub-chats, as sub_chats lists them for it (where it says “you”, it means the orchestrator):\n${(listed.output ?? []).map((part) => (part.type === "text" ? part.text : "")).join("")}`;
+							// It quotes background commands as they were cut for it (`commandLine`): said, not quoted.
+							return `The orchestrator's sub-chats, as sub_chats lists them for it (where it says “you”, it means the orchestrator):\n${storedText((listed.output ?? []).map((part) => (part.type === "text" ? part.text : "")).join(""))}`;
 						}
 						case "report": {
 							if (args.chat === undefined) throw new Error("report needs `chat`, the sub-chat's number.");
@@ -751,14 +779,44 @@ export const SIDE_CHAT_REFUSALS = {
 } as const;
 
 /**
- * Before a message is taken into side chat `meta` (main.ts's `submit` and `continue`): refused from a paired device, whose
- * pi² Remote has no side chat in this version (6.7, "Left for later"), and once its project is archived or deleted, before
- * the side chat has been put away.
+ * Before a message is taken into side chat `meta` (main.ts's `submit` and `continue`): refused once its project is
+ * archived or deleted, before the side chat has been put away.
  */
-export function refuseSideChatMessage(meta: Meta | undefined, fromDevice: boolean): void {
+export function refuseSideChatMessage(meta: Meta | undefined): void {
 	if (meta?.sideChat === undefined) return;
-	if (fromDevice) throw new Error(SIDE_CHAT_REFUSALS.device);
 	liveProjectOf({ projects: allProjects() }, meta.sideChat.projectId);
+}
+
+/** The fields a request names a conversation in, by its number: alone, or in a list. */
+const NAMES_ONE = ["id", "conversationId", "conversation", "chat"] as const;
+const NAMES_SEVERAL = ["ids", "chats"] as const;
+/** A device's requests whose `id` is a number that is not a conversation's: a work item's (`work.act`), a change's (`changes.undo`). */
+const ID_NAMES_NO_CONVERSATION: ReadonlySet<string> = new Set(["work.act", "changes.undo"]);
+
+/**
+ * Whether a paired device's request names an open side chat, which is the Mac's for now (6.7, "Left for later"): asked
+ * by remote.ts for every request of a device, after the device lists, so that whatever the method, one added later too,
+ * a device can neither read nor act on one by its number. A conversation is named as every request of a device names one:
+ * by `id` (but where that is a work item's or a change's), `conversationId`, `conversation` or `chat`, or in a list,
+ * `ids` or `chats`; and a submission (`withdraw`, `submission.get`) by the conversation it is in. A side chat put away is
+ * the Archive's, which a phone reads as any archived conversation. The refusal's words, or undefined.
+ */
+export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>): Promise<string | undefined> {
+	if (engine === undefined) return undefined;
+	const named: unknown[] = [];
+	for (const field of NAMES_ONE) if (!(field === "id" && ID_NAMES_NO_CONVERSATION.has(method))) named.push(params[field]);
+	for (const field of NAMES_SEVERAL) if (Array.isArray(params[field])) named.push(...(params[field] as unknown[]));
+	if (typeof params.submissionId === "number" && Number.isSafeInteger(params.submissionId)) {
+		const submission = await engine.harness().submission(params.submissionId as never, engine.context());
+		named.push(submission === undefined ? undefined : (await submission.status(engine.context())).conversationId);
+	}
+	const conversations = engine.library().conversations;
+	for (const value of named) {
+		if (typeof value !== "number" || !Number.isSafeInteger(value) || !Object.hasOwn(conversations, String(value))) continue;
+		const meta = conversations[String(value)]!;
+		if (meta.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined) return SIDE_CHAT_REFUSALS.device;
+	}
+	return undefined;
 }
 
 export const sideChat: Feature = (given, running) => {
