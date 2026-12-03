@@ -38,6 +38,13 @@ struct PaletteView: View {
             // The folder panel waits for the palette to go first.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { model.newProject() }
         }) }
+        // The shown project's side chat (#1271); another project's by typing its name (`projectEntries`). Its field takes
+        // the keyboard once the palette has gone.
+        if let shown = model.shownProject, let project = engine.project(shown), model.sideChatRefusal(shown) == nil, matches("side chat") || matches("ask in a side chat") {
+            result.append(Entry(id: "side-chat", icon: "bubble.left.and.bubble.right", title: "Side Chat", detail: "Ask about \(project.name) · ⇧⌘J") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { model.openSideChat(shown) }
+            })
+        }
         if matches("go to dashboard") { result.append(Entry(id: "go-dashboard", icon: "square.grid.2x2", title: "Go to Dashboard", detail: "View") { model.selection = .dashboard }) }
         // Every agent's run at once, after a confirmation that names how many (#645); its dialog waits for the
         // palette to go first.
@@ -96,7 +103,7 @@ struct PaletteView: View {
         }
         // Archived conversations are found only by typing: they were put away so as not to be in the way.
         for conversation in engine.archived where !needle.isEmpty && matches(conversation.title) {
-            let agent = conversation.isChat ? "Chat" : engine.agent(conversation.agentId)?.name ?? ""
+            let agent = conversation.sideChat != nil ? "Side chat" : conversation.isChat ? "Chat" : engine.agent(conversation.agentId)?.name ?? ""
             result.append(Entry(id: "a-\(conversation.id)", icon: "archivebox", title: conversation.title.isEmpty ? "New conversation" : conversation.title, detail: agent.isEmpty ? "Archived" : "\(agent) · archived") {
                 model.openConversation(conversation.id)
             })
@@ -214,6 +221,11 @@ struct PaletteView: View {
                         }
                     })
                 }
+            }
+            if project.id != model.shownProject, model.sideChatRefusal(project.id) == nil, has("\(project.name) side chat") {
+                result.append(Entry(id: "ps-\(project.id)", icon: "bubble.left.and.bubble.right", title: "\(project.name) › Side Chat", detail: "Side chat") {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { model.openSideChat(project.id) }
+                })
             }
             for tab in HubTab.allCases where has("\(project.name) \(tab.title)") {
                 result.append(Entry(id: "pt-\(project.id)-\(tab.rawValue)", icon: "rectangle.split.2x1", title: "\(project.name) › \(tab.title)", detail: "Tab") {

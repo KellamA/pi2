@@ -65,7 +65,7 @@
 	const refusals = new Map();
 	/** How each need that has been answered was answered, from the wake markers the engine wrote (the kind `answer`). */
 	let answered = new Map();
-	let names = { conversationId: 0, agentName: "", mcp: {}, agents: [], apps: {}, folder: false };
+	let names = { conversationId: 0, agentName: "", mcp: {}, agents: [], apps: {}, folder: false, sideChat: null };
 	let namesRevision = 0;
 	/** Rows the person opened or closed, by key; rows they never touched follow their default. */
 	const opened = new Map();
@@ -278,6 +278,10 @@
 				agents: Array.isArray(n.agents) ? n.agents.filter(isObject) : [],
 				apps: isObject(n.apps) ? n.apps : {},
 				folder: n.folder === true,
+				// A project's side chat (#1271): Send to the Orchestrator on its messages while its pane shows it, and no Fork.
+				sideChat: isObject(n.sideChat)
+					? { canSend: n.sideChat.canSend === true, sent: new Set(Array.isArray(n.sideChat.sent) ? n.sideChat.sent.filter(Number.isInteger) : []) }
+					: null,
 			};
 			namesRevision = ++revision;
 		}
@@ -351,6 +355,7 @@
 		sparkle: ["M8 1.6 9.3 6l4.4 1.4-4.4 1.4L8 13.2 6.7 8.8 2.3 7.4 6.7 6z"],
 		chevron: ["M6 3.8 10.2 8 6 12.2"],
 		copy: ["M5.5 5.5h7.2a.8.8 0 0 1 .8.8v7.2a.8.8 0 0 1-.8.8H5.5a.8.8 0 0 1-.8-.8V6.3a.8.8 0 0 1 .8-.8z", "M2.5 10.3V3.3a.8.8 0 0 1 .8-.8h7"],
+		send: ["M14 2 7.2 8.8", "M14 2 9.6 14 7.2 8.8 2 6.4z"],
 		fork: [
 			"M5 4.6a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2z", "M5 14.6a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2z",
 			"M11 4.6a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2z", "M5 4.6v6.8", "M11 4.6v1a3 3 0 0 1-3 3H7a2 2 0 0 0-2 2",
@@ -489,7 +494,7 @@
 			if (item.kind === "user") {
 				const point = versionAt.get(item.id) ?? null;
 				const own = chat.enabled ? [chatRevision, live.busy ? 1 : 0, editing && editing.id === item.id ? 1 : 0, pointKey(point)].join("/") : "";
-				specs.push({ key: "i" + item.id, sig: "u" + rev(item) + "/" + own, build: () => userRow(item, point) });
+				specs.push({ key: "i" + item.id, sig: "u" + rev(item) + "/" + own + "/" + sideKey(item.id), build: () => userRow(item, point) });
 			} else if (item.kind === "assistant") {
 				for (const call of calls(item)) shownCalls.add(call.callId);
 				// A turn ends at the person's next message, or when the run is over; its actions wait until then.
@@ -768,6 +773,27 @@
 		}, 1400);
 	}
 
+	/** Send to the Orchestrator on a side chat's message or answer (#1271): the app works out what is sent. */
+	function sendAction(entry) {
+		return { label: "Send to the Orchestrator", glyph: "send", run: (b) => {
+			post({ type: "sendToOrchestrator", entry });
+			flash(b, "Sending to the orchestrator");
+		} };
+	}
+
+	/** Under a side chat's message sent on, while its pane is open. */
+	function sentNote() {
+		const note = noteRow("muted sent", "Sent to the orchestrator", "check");
+		note.setAttribute("data-nocopy", "");
+		return note;
+	}
+
+	/** What a row of a side chat shows of Send to the Orchestrator, for its signature. */
+	function sideKey(id) {
+		if (!names.sideChat) return "";
+		return (names.sideChat.canSend ? "c" : "") + (names.sideChat.sent.has(id) ? "s" : "");
+	}
+
 	function copyAction(text) {
 		return { label: "Copy", glyph: "copy", run: (b) => {
 			post({ type: "copy", text: text() });
@@ -810,6 +836,11 @@
 		}
 		if (str(item.text) !== "") row.appendChild(el("div", "bubble", item.text));
 		const actions = [copyAction(() => str(item.text))];
+		if (names.sideChat && names.sideChat.canSend && str(item.text).trim() !== "") {
+			row.setAttribute("data-send", String(item.id));
+			actions.push(sendAction(item.id));
+		}
+		if (names.sideChat && names.sideChat.sent.has(item.id)) row.appendChild(sentNote());
 		// Edit sends the message again in its place, as a new version; the earlier one stays, a step away.
 		if (chat.enabled) {
 			actions.push({ label: "Edit", glyph: "pencil", run: () => {
@@ -1003,6 +1034,7 @@
 			});
 		}
 		if (stop === "length") parts.push({ key: "length", sig: "l", build: () => noteRow("muted", "The answer was cut off at the model" + RSQUO + "s output limit.") });
+		if (turnEnd && names.sideChat && names.sideChat.sent.has(item.id)) parts.push({ key: "sent", sig: "s", build: sentNote });
 		// The pages a chat's answer read, named under it as links.
 		const read = chat.enabled && turnEnd ? Ch.sources(turnOf(visible, index), results, MD.safeURL) : [];
 		if (read.length > 0) parts.push({ key: "sources", sig: "s" + read.map((source) => source.url + "\n" + source.title).join("\n"), build: () => sourcesList(read) });
@@ -1035,6 +1067,11 @@
 						const save = (text) => post({ type: "save", text, name: T.saveName("answer") });
 						actions.push({ label: "Save as a File" + ELLIPSIS, glyph: "down", run: () => (cut ? wholeTurn(item.id, save) : save(words)) });
 					}
+					// A side chat is not forked; its answers go on to the orchestrator instead (#1271).
+					if (names.sideChat) {
+						if (names.sideChat.canSend && words !== "") actions.push(sendAction(item.id));
+						return actionsBar(actions);
+					}
 					if (!chat.enabled) {
 						actions.push({ label: "Fork from here", glyph: "fork", run: () => post({ type: "fork", entry: item.id }) });
 						return actionsBar(actions);
@@ -1052,6 +1089,9 @@
 			});
 		}
 		reconcile(row, parts);
+		// A right-click on any answer of a side chat offers to send its turn on (#1271).
+		if (names.sideChat && names.sideChat.canSend) row.setAttribute("data-send", String(item.id));
+		else row.removeAttribute("data-send");
 		row.classList.toggle("has-text", text !== "" || thinking !== "");
 		row.classList.toggle("starts-with-tools", text === "" && thinking === "" && !interrupted && itemCalls.length > 0);
 		row.classList.toggle("ends-with-tools", itemCalls.length > 0 && stop !== "length" && str(item.error) === "");
@@ -2396,6 +2436,9 @@
 	document.addEventListener("contextmenu", (event) => {
 		const file = event.target instanceof Node ? MD.fileUnder(event.target) : null;
 		post(file ? { type: "fileMenu", path: file.path, code: file.code } : { type: "fileMenu" });
+		// On a side chat's message, Send to the Orchestrator goes in the menu too, where a message's other actions are (#1271).
+		const message = names.sideChat && names.sideChat.canSend && event.target instanceof Element ? event.target.closest("[data-send]") : null;
+		if (message) post({ type: "messageMenu", entry: Number(message.getAttribute("data-send")) });
 	});
 
 	// MARK: - Notices

@@ -19,7 +19,8 @@ struct ArchiveView: View {
         let words = query.split(whereSeparator: { $0.isWhitespace }).map { String($0) }
         guard !words.isEmpty else { return plain }
         return plain.filter { row in
-            let text = "\(row.title) \(row.isChat ? "Chat" : engine.agent(row.agentId)?.name ?? "")"
+            let side = row.sideChat.map { side in "Side chat \(engine.projects.first { $0.id == side.projectId }?.name ?? "")" }
+            let text = "\(row.title) \(side ?? (row.isChat ? "Chat" : engine.agent(row.agentId)?.name ?? ""))"
             return words.allSatisfy { text.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
         }
     }
@@ -201,7 +202,11 @@ struct ArchiveRow: View {
 
     private var detail: String {
         var parts: [String] = []
-        if row.isChat {
+        if let side = row.sideChat {
+            // Filed under its project, by name (docs/projects.md, 6.7).
+            let project = engine.projects.first { $0.id == side.projectId }?.name
+            parts.append(project.map { "Side chat of \($0)" } ?? "Side chat of a deleted project")
+        } else if row.isChat {
             parts.append("Chat")
         } else if let agent = engine.agent(row.agentId)?.name {
             parts.append(agent)
@@ -217,7 +222,14 @@ struct ArchiveRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if row.isChat {
+            if row.sideChat != nil {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.tx2)
+                    .frame(width: 22, height: 22)
+                    .background(Theme.card, in: .circle)
+                    .accessibilityLabel("Side chat")
+            } else if row.isChat {
                 // A chat has no agent: the mark chat mode's switch uses, in place of an empty avatar.
                 Image(systemName: "bubble.left.and.bubble.right")
                     .font(.system(size: 11))
@@ -233,10 +245,13 @@ struct ArchiveRow: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
+            // A side chat put away is read and deleted, never brought back: a new one opens from its hub (6.7).
             Button("Open") { model.openConversation(row.id) }
-                .help("Read it without restoring it")
-            Button("Restore") { engine.perform("conversation.unarchive", ["id": row.id]) }
-                .help(row.isChat ? "Put it back in chat mode's list, where it can be continued" : "Put it back in the sidebar, where it can be continued")
+                .help(row.sideChat != nil ? "Read it" : "Read it without restoring it")
+            if row.sideChat == nil {
+                Button("Restore") { engine.perform("conversation.unarchive", ["id": row.id]) }
+                    .help(row.isChat ? "Put it back in chat mode's list, where it can be continued" : "Put it back in the sidebar, where it can be continued")
+            }
             Button("Delete", systemImage: "trash") { model.delete(id: row.id, title: row.title) }
                 .labelStyle(.iconOnly)
                 .help("Delete “\(title)”")
@@ -245,7 +260,9 @@ struct ArchiveRow: View {
         .panel()
         .contextMenu(previewAs: title, String(row.id)) {
             Button("Open") { model.openConversation(row.id) }
-            Button("Restore") { engine.perform("conversation.unarchive", ["id": row.id]) }
+            if row.sideChat == nil {
+                Button("Restore") { engine.perform("conversation.unarchive", ["id": row.id]) }
+            }
             Button("Delete", role: .destructive) { model.delete(id: row.id, title: row.title) }
         }
     }
