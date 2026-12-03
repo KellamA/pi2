@@ -142,7 +142,10 @@ enum DemoNeeds {
             told(conversation, answer["accept"] as? Bool == true ? "The person accepted the rule." : "The person refused the rule.", world: world)
         case "decision":
             let choice = (need["choices"] as? [[String: Any]] ?? []).first { $0["id"] as? String == answer["choice"] as? String }
-            told(conversation, "The person chose: \(choice?["label"] as? String ?? answer["text"] as? String ?? "")", world: world)
+            let label = choice?["label"] as? String
+            let words = answer["text"] as? String
+            let presented = DemoPresentation.answer(need["id"] as? String, choice: label, words: words, in: conversation, world: world)
+            told(conversation, presented ?? "The person chose: \(label ?? words ?? "")", world: world)
         case "question":
             told(conversation, "The person answered: \(answer["text"] as? String ?? "")", world: world)
         default:

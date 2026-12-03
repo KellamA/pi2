@@ -42,10 +42,31 @@ final class DemoMode {
         session.start(transport, as: .demo)
         #if DEBUG
         showNotificationsAtLaunch(session)
+        answerPresentationAtLaunch(session, transport: transport)
         #endif
     }
 
     #if DEBUG
+    /// A simulator cannot dismiss the answer sheet with a tap. With the conversation itself as `PI2_SHOW`, send
+    /// its `PI2_NEEDS_PRESS` answer through Needs you without opening the sheet, so the answered card can be pictured.
+    private static func answerPresentationAtLaunch(_ session: AppSession, transport: DemoTransport) {
+        guard let press = NeedsSamples.press, press.hasPrefix("\(DemoPresentation.needID):"),
+              let show = DebugLaunch.current?.show, show.hasPrefix("conversation:"), NeedsSamples.open == nil else { return }
+        Task { @MainActor [weak transport] in
+            let deadline = Date(timeIntervalSinceNow: 30)
+            while let transport, shared.transport === transport, Date() < deadline {
+                if let need = session.engine.needs.first(where: { $0.id == DemoPresentation.needID }) {
+                    guard show == "conversation:\(need.conversationId)", !NeedsSamples.pressed,
+                          let reply = NeedsSamples.reply(press, to: need, held: false) else { return }
+                    NeedsSamples.pressed = true
+                    if let problem = await NeedAnswering.send(reply, to: need.id, through: session.engine) { session.note(problem) }
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
     /// `PI2_DEMO_NOTIFY=1` in a debug build's environment shows the demo's notifications as it starts, as the bell does,
     /// so that they (and iOS's question before the first) can be pictured in the simulator without a tap. Not in a
     /// release build.

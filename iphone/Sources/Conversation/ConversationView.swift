@@ -130,9 +130,8 @@ struct ConversationView: View {
             // on reconnect: a change sent while the Mac was out of reach was missed.
             .task(id: PresentedFollow(conversation: conversationID, reachable: macReachable && state != nil)) {
                 guard macReachable, state != nil else { return }
-                guard PresentedReach.asksForTheList(session.connection) else { return presentations.unread(conversationID) }
                 let requests = requests
-                let store = linkToMac?.store
+                let store = session.connection == .demo ? nil : linkToMac?.store
                 await presentations.follow(conversationID, list: { try await requests.presentedList() }, events: session.presentedEvents) {
                     store?.keepPresentations($0, in: conversationID)
                 }
@@ -347,7 +346,7 @@ struct ConversationView: View {
             pictures: pictures,
             page: { ConversationPageBridge.shown },
             latestPresented: {
-                if case .presented = ConversationSample.current {} else if PresentedReach.asksForTheList(session.connection) {
+                if case .presented = ConversationSample.current {} else {
                     if case .connecting = session.connection { return nil }
                     if macReachable && presentations.reading == .notYet { return nil }
                 }

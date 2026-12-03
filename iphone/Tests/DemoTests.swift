@@ -1,4 +1,5 @@
 
+import CryptoKit
 import EngineKit
 import Foundation
 import PiModels
@@ -23,6 +24,7 @@ enum DemoScreens {
         let pull = try #require(GitHubWork.of(engine.extras["github"], project: site.id)?.pulls.first?.number)
         let reviewer = try #require(engine.allAgents.first { $0.projectId == site.id && $0.role == nil }?.id)
         let orchestrator = try #require(project.conversation)
+        let presented = try #require(engine.needs.first { $0.projectId == project.id && $0.presentation != nil })
         let agent = try #require(engine.rootConversations.first { $0.projectId == project.id && $0.id != orchestrator }?.id)
         // The sub-chat the recording holds at work, its report still to come.
         let subChat = try #require(engine.conversations.first { $0.projectId == project.id && $0.parent == orchestrator && $0.busy }?.id)
@@ -38,6 +40,9 @@ enum DemoScreens {
             ("An agent's conversation (#687)", .conversation(agent)),
             ("Needs you, every project (#686)", .needs()),
             ("Needs you, one project (#686)", .needs(project: project.id)),
+            ("The conversation with a presentation (#1319)", .conversation(presented.conversationId)),
+            ("Needs you with a presentation (#1319)", .needs(project: project.id)),
+            ("The opened presentation question (#1319)", .needs(project: project.id, need: presented.id)),
             // The second project holds the cards the first does not: a start held back by its limit, and an approval its
             // fileWork switch asked for, its orchestrator waiting on it.
             ("Needs you, the second project (#686)", .needs(project: second.id)),
@@ -208,7 +213,7 @@ struct DemoTests {
     }
 
     /// Draws `view` in a window of a phone's size, and says whether it drew anything: more than one colour.
-    private func draws(_ view: some View, session: AppSession) async throws -> Bool {
+    private func draws(_ view: some View, session: AppSession, waitingFor ready: (() -> Bool)? = nil) async throws -> Bool {
         // The host app's scene connects as it launches: run first, this test can be there before it. A host left in the
         // background gets none for the whole run, which no wait here mends: as the simulator boots, its SpringBoard can
         // crash just after the host was launched (#1122), so `scripts/iphone-sim test` boots it and lets SpringBoard
@@ -222,7 +227,11 @@ struct DemoTests {
         window.isHidden = false
         defer { window.isHidden = true }
         window.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(150))
+        if let ready {
+            try #require(try await eventually(120, ready), "the screen did not ask for a presented picture")
+        } else {
+            try await Task.sleep(for: .milliseconds(150))
+        }
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
@@ -261,12 +270,39 @@ struct DemoTests {
         #expect(try await draws(FirstScreen(), session: AppSession()), "the first screen, with Try it without a Mac")
         #expect(try await draws(NavigationStack { RouteView(.home) }.demoBar(), session: session), "the Demo bar")
         let world = transport.world
+        // The app injects a PhoneLink even in the demo. Use an open, throwaway store with a matching conversation
+        // number to ensure the presentation cannot be written there, even if a store is available to the view.
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        let store = PhoneStore(folder: folder)
+        defer {
+            store.close()
+            try? folder.remove()
+        }
+        store.open(key: SymmetricKey(size: .bits256))
+        let presented = try #require(session.engine.needs.first { $0.presentation != nil })
+        let id = presented.conversationId
+        store.take(lines: DemoWorld.line(["event": "conversation", "id": id, "reset": true, "items": [], "state": [:]]))
+        let keyring = PhoneKeyring(keys: PhoneKeys(keychain: MemoryKeychain(), secureEnclave: false), faceID: FakeFaceID(), attester: NoAttester())
+        let link = PhoneLink(session: session, keyring: keyring, store: store)
         for (name, route) in screens {
             try await settled(world)
             let from = world.asked.count
-            #expect(try await draws(NavigationStack { RouteView(route) }.demoBar(), session: session), "\(name) draws")
+            let withPresentation = name.hasSuffix("(#1319)")
+            let askedForPicture: (() -> Bool)? = withPresentation ? {
+                world.asked[from...].contains { $0.method == "presented.picture" && $0.refusal == nil }
+            } : nil
+            let screen = NavigationStack {
+                if case .needs(_, let need?) = route { NeedOpenedCard(needID: need) }
+                else { RouteView(route) }
+            }.demoBar()
+            if route == .conversation(id), withPresentation {
+                #expect(try await draws(screen.environment(link), session: session, waitingFor: askedForPicture), "\(name) draws")
+                #expect(store.presentations(in: id).isEmpty)
+            } else {
+                #expect(try await draws(screen, session: session, waitingFor: askedForPicture), "\(name) draws")
+            }
             try await settled(world)
-            for asked in world.asked[from...] where Self.notAnswered(asked.refusal) {
+            for asked in world.asked[from...] where withPresentation ? asked.refusal != nil : Self.notAnswered(asked.refusal) {
                 Issue.record("\(name) sent \(asked.method), which the demo answered: \(asked.refusal ?? "")")
             }
         }
@@ -573,7 +609,7 @@ extension DemoTests {
         #expect(try await eventually { engine.open[question.conversationId]?.items.last?.text.contains("Everyone on the team") == true })
 
         // Decisions: one by a choice, one in words.
-        let decisions = engine.needs.filter { $0.kind == "decision" }
+        let decisions = engine.needs.filter { $0.kind == "decision" && $0.presentation == nil }
         #expect(decisions.count == 2)
         try await answer(.choice(try #require(decisions.first?.choices?.first?.id)), decisions[0])
         try await answer(.decisionWords("Both, one after the other"), decisions[1])
