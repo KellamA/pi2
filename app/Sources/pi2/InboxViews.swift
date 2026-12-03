@@ -14,6 +14,8 @@ struct InboxCard: View {
     /// than folding every part of it down a word at a time. Off everywhere else, so the menu bar's and a conversation's
     /// cards read exactly as they did.
     var compact = false
+    /// The Needs you record, when a sub-chat's inbox question is really a blocking decision.
+    var decision: NeedItem? = nil
     @State private var answer = ""
     /// The answer's request is on its way: a second click while it goes does nothing (#481).
     @State private var sending = false
@@ -203,6 +205,13 @@ struct InboxCard: View {
                         }
                     }
                 }
+            } else if let decision {
+                NeedDecisionContent(engine: engine, need: decision, words: $answer) { reply in
+                    sendDecision(decision, reply)
+                }
+                #if PI2_DEVELOPMENT
+                .environment(\.parentDecisionCheck, PresentationRequestCheck.asked ? decision.id : nil)
+                #endif
             } else {
                 Text(item.question ?? "").textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
@@ -273,6 +282,16 @@ struct InboxCard: View {
         }
     }
 
+    private func sendDecision(_ need: NeedItem, _ reply: [String: Any]) {
+        guard !sending else { return }
+        sending = true
+        Task {
+            do { try await engine.call("needs.answer", ["id": need.id, "answer": reply]) }
+            catch { engine.lastError = error.localizedDescription }
+            sending = false
+        }
+    }
+
     private func send() {
         guard !sending, !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         sending = true
@@ -283,6 +302,60 @@ struct InboxCard: View {
             catch { engine.lastError = error.localizedDescription }
             sending = false
         }
+    }
+}
+
+/// The same decision controls under Needs you and above the parent conversation's message field.
+struct NeedDecisionContent: View {
+    let engine: EngineClient
+    let need: NeedItem
+    @Binding var words: String
+    let answer: ([String: Any]) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            NeedPresentationPictures(engine: engine, need: need) {
+                Text(need.question ?? "").textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            if let choices = need.choices {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { choiceButtons(choices) }
+                    VStack(alignment: .leading, spacing: 8) { choiceButtons(choices) }
+                }
+            }
+            if need.words == true {
+                HStack(spacing: 8) {
+                    TextField("Or answer in your own words…", text: $words)
+                        .textFieldStyle(.plain)
+                        .sendsOnReturn(sendWords)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .panel(radius: 8, fill: Color.black.opacity(0.15), border: Theme.line2)
+                        #if PI2_DEVELOPMENT
+                        .reportDecisionPart(.words)
+                        #endif
+                    Button("Send", action: sendWords)
+                        .buttonStyle(.piPrimary)
+                        .disabled(!hasWords)
+                }
+            }
+        }
+    }
+
+    private func choiceButtons(_ choices: [NeedItem.Choice]) -> some View {
+        ForEach(choices, id: \.id) { choice in
+            Button(choice.label) { answer(["kind": "decision", "choice": choice.id]) }
+                .buttonStyle(.piSecondary)
+                #if PI2_DEVELOPMENT
+                .reportDecisionPart(.choice(choice.id))
+                #endif
+        }
+    }
+
+    private var hasWords: Bool { !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private func sendWords() {
+        guard hasWords else { return }
+        answer(["kind": "decision", "text": words])
     }
 }
 

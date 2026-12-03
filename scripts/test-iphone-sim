@@ -11,17 +11,41 @@ set -uo pipefail
 script="$(cd -P -- "$(dirname -- "$0")" && pwd -P)/iphone-sim"
 command -v jq >/dev/null || { echo "test-iphone-sim: needs jq" >&2; exit 1; }
 
-T=$(mktemp -d)
+T=$(mktemp -d "${PI2_SCRATCH:-${TMPDIR:-/tmp}}/test-iphone-sim.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
 T=$(cd -P -- "$T" && pwd -P)
 
-mkdir -p "$T/repo/scripts" "$T/repo/iphone/pi2.xcodeproj" "$T/bin" "$T/home/Library" "$T/scratch"
-cp "$script" "$T/repo/scripts/iphone-sim"
+mkdir -p "$T/repo/scripts" "$T/repo/iphone/pi2.xcodeproj" "$T/bin" "$T/home/Library" "$T/scratch" "$T/launchd-tmp"
+# Redirect only the test copy; the real script must not accept a caller's override of the deletion root.
 sim="$T/repo/scripts/iphone-sim"
+sed 's|^launchd_tmp=/private/var/tmp$|launchd_tmp="$LAUNCHD_TMP"|' "$script" >"$sim"
+chmod +x "$sim"
+if grep -Fq '/private/var/tmp' "$sim"; then
+	echo "test-iphone-sim: the test copy still names the real launchd folder" >&2
+	exit 1
+fi
 records="$T/repo/iphone/build/simulators"
 LOG=$T/log
 DEVICES=$T/devices.json
-export LOG DEVICES
+LAUNCHD_TMP=$T/launchd-tmp
+export LOG DEVICES LAUNCHD_TMP
+launchd_dir() { printf '%s/com.apple.CoreSimulator.SimDevice.%s\n' "$LAUNCHD_TMP" "$1"; }
+
+# Use macOS's plutil where available. On Linux the stand-in stores the same dictionary as JSON; the real format
+# is checked on macOS, and the rest of the test can read, replace and boot from it in the same way on both.
+if [[ $(uname -s) != Darwin ]]; then
+	cat >"$T/bin/plutil" <<'EOF'
+#!/bin/bash
+case $1:$2:$3:$5 in
+-convert:json:-o:--) if [[ $4 == - ]]; then jq -c . "$6"; else jq -c . "$6" >"$4"; fi ;;
+-convert:xml1:-o:--) jq -c . >"$4" ;;
+*) exit 1 ;;
+esac
+EOF
+fi
+mock_xcrun() { PATH="$T/bin:$PATH" xcrun "$@"; }
+overrides() { PATH="$T/bin:$PATH" plutil -convert json -o - -- "$(launchd_dir "$1")/disabled.plist"; }
+write_overrides() { PATH="$T/bin:$PATH" plutil -convert xml1 -o "$(launchd_dir "$1")/disabled.plist" -- -; }
 
 # The simulators there are before any case: someone's booted one, and one whose name is taken.
 OWNER=11111111-1111-1111-1111-111111111111
@@ -78,17 +102,27 @@ bootstatus)
 	[[ ! -f $(dirname "$LOG")/boot-hangs ]] || { touch "$(dirname "$LOG")/boot-started"; hang boot-pid; }
 	touch "$(dirname "$LOG")/boot-started"
 	[[ ! -f $(dirname "$LOG")/boot-fails ]] || { echo "Unable to boot device in current state: Creating" >&2; exit 149; }
+	# launchd_sim reads the overrides at boot, not when asked to list its jobs later.
+	file="$LAUNCHD_TMP/com.apple.CoreSimulator.SimDevice.$2/disabled.plist"
+	if [[ -f $file && ! -f $(dirname "$LOG")/ignore-overrides ]]; then
+		plutil -convert json -o "$DEVICES.$2.running-overrides" -- "$file" || exit
+	else
+		echo '{}' >"$DEVICES.$2.running-overrides"
+	fi
 	set_state "$2" Booted
 	;;
 shutdown) set_state "$2" Shutdown ;;
 delete)
+	[[ ! -f $(dirname "$LOG")/fail-delete ]] || exit 1
 	jq --arg u "$2" '.devices[] |= map(select(.udid != $u))' "$DEVICES" >"$DEVICES.new" && mv "$DEVICES.new" "$DEVICES"
 	;;
 launch) env | grep '^SIMCTL_CHILD_' | sort | sed 's/^/child-env /' >>"$LOG" ;;
 install | uninstall | ui) ;;
 # notifyutil -g answers with the state set last, as the simulator's own does.
 spawn)
-	if [[ $3 == launchctl ]]; then
+	if [[ $3 == launchctl && $4 == print-disabled && $5 == system ]]; then
+		jq -r 'to_entries[] | "\"\(.key)\" => \(if .value then "disabled" else "enabled" end)"' "$DEVICES.$2.running-overrides"
+	elif [[ $3 == launchctl && $4 == list ]]; then
 		[[ ! -f $(dirname "$LOG")/spawn-hangs ]] || hang spawn-pid
 		slow=$(dirname "$LOG")/spawn-seconds
 		clock=$(dirname "$LOG")/clock
@@ -100,6 +134,7 @@ spawn)
 			(($(wc -l <"$pids") < 2)) || { tail -n +2 "$pids" >"$pids.new" && mv "$pids.new" "$pids"; }
 		fi
 		printf 'PID\tStatus\tLabel\n-\t0\tcom.apple.springboard.other\n%s\t0\tcom.apple.SpringBoard\n' "$pid"
+		jq -r '["com.apple.tvremoted", "com.apple.rapportd", "com.apple.homed", "com.apple.sharingd"] - [to_entries[] | select(.value == true) | .key] | .[] | "200\t0\t\(.)"' "$DEVICES.$2.running-overrides"
 	elif [[ $3 == notifyutil && $4 == -s ]]; then
 		echo "$6" >"$DEVICES.notify"
 	elif [[ $3 == notifyutil && $4 == -g ]]; then
@@ -165,7 +200,7 @@ run() {
 	case_name=$1
 	shift
 	: >"$LOG"
-	(cd "$T" && env PATH="$T/bin:$PATH" HOME="$T/home" PI2_SCRATCH="$T/scratch" LOG="$LOG" DEVICES="$DEVICES" \
+	(cd "$T" && env PATH="$T/bin:$PATH" HOME="$T/home" PI2_SCRATCH="$T/scratch" TMPDIR="$T/scratch" LOG="$LOG" DEVICES="$DEVICES" \
 		SIMCTL_CHILD_LEAKED=from-the-shell "$sim" "$@") >"$T/out" 2>"$T/err"
 	status=$?
 }
@@ -182,6 +217,8 @@ expect_refused() {
 }
 
 reset_devices
+mkdir "$(launchd_dir "$OWNER")"
+touch "$(launchd_dir "$OWNER")/launchd.log"
 
 # Usage.
 run "no command"
@@ -234,6 +271,9 @@ expect_out "AAAAAAAA-0000-0000-0000-000000000001"
 U1=AAAAAAAA-0000-0000-0000-000000000001
 [[ $(cat "$records/pi2-1/udid" 2>/dev/null) == "$U1" ]] || fail "recorded no id"
 [[ $(cat "$records/pi2-1/derived-data" 2>/dev/null) == "$T/scratch/iphone-build" ]] || fail "the derived data is not under the scratch folder"
+overrides "$U1" | jq -e '. == {"com.apple.tvremoted":true, "com.apple.rapportd":true, "com.apple.homed":true}' >/dev/null ||
+	fail "create did not seed exactly the three launchd overrides before boot"
+expect_no_log "simctl bootstatus"
 run "create the same name again" create pi2-1
 expect_refused "is there already"
 run "create with a type, a runtime and derived data" create pi2-2 --type "iPhone 17" --runtime com.apple.CoreSimulator.SimRuntime.iOS-27-2 --derived-data dd
@@ -311,12 +351,44 @@ expect_log "nice -n 15 xcodebuild test-without-building -project $T/repo/iphone/
 expect_log "-parallel-testing-enabled NO -only-testing:pi2Tests/PiModelsOnIOSTests -quiet -resultBundlePath $T/results ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO"
 [[ $(grep '^xcodebuild ' "$LOG" | grep -c "id=$U1 -derivedDataPath $T/scratch/iphone-build -packageCachePath") == 2 ]] ||
 	fail "the build and the run were not given the same simulator and derived data"
+mock_xcrun simctl spawn "$U1" launchctl list >"$T/jobs" || fail "could not list launchd jobs on first boot"
+! grep -Eq '^[0-9]+[[:space:]].*[[:space:]]com\.apple\.(tvremoted|rapportd|homed)$' "$T/jobs" ||
+	fail "a discovery daemon started on first boot"
+grep -qF 'com.apple.sharingd' "$T/jobs" || fail "sharingd should still run"
 run "test on a booted simulator" test pi2-1
 expect_status 0
 expect_no_log "simctl bootstatus"
-expect_no_log "launchctl"
+expect_no_log "launchctl list"
+expect_log "launchctl print-disabled system"
 expect_log "nice -n 15 xcodebuild build-for-testing"
 expect_log "nice -n 15 xcodebuild test-without-building"
+# An older device's overrides may be missing or have been put right by its runtime: preserve unrelated entries.
+run "shut down before checking an old device" shutdown pi2-1
+expect_status 0
+write_overrides "$U1" <<<'{"com.apple.tvremoted":false,"com.apple.apsd":false,"com.apple.other":true}' || fail "could not seed old overrides"
+run "boot an older device" appearance pi2-1 dark
+expect_status 0
+jq -e '. == {"com.apple.tvremoted":true,"com.apple.rapportd":true,"com.apple.homed":true,"com.apple.apsd":false,"com.apple.other":true}' \
+	"$DEVICES.$U1.running-overrides" >/dev/null || fail "boot did not repair overrides or changed an unrelated override"
+run "shut down before checking ignored overrides" shutdown pi2-1
+expect_status 0
+touch "$T/ignore-overrides"
+run "boot when launchd ignores overrides" appearance pi2-1 dark
+expect_status 1
+expect_err "discovery jobs not disabled"
+expect_err "com.apple.tvremoted"
+expect_no_log "simctl ui"
+rm "$T/ignore-overrides"
+run "shut down before checking a linked override file" shutdown pi2-1
+expect_status 0
+mv "$(launchd_dir "$U1")/disabled.plist" "$T/saved-overrides"
+ln -s "$T/saved-overrides" "$(launchd_dir "$U1")/disabled.plist"
+run "boot with a linked override file" appearance pi2-1 dark
+expect_status 1
+expect_err "not writing through a link"
+expect_no_log "simctl bootstatus"
+rm "$(launchd_dir "$U1")/disabled.plist"
+mv "$T/saved-overrides" "$(launchd_dir "$U1")/disabled.plist"
 # A build that fails: nothing is run, and the boot started for it is stopped, the simulator left to finish booting.
 run "shut it down before a failing build" shutdown pi2-1
 expect_status 0
@@ -677,12 +749,29 @@ run "shutdown, already shut down" shutdown pi2-1
 expect_status 0
 expect_no_log "simctl shutdown"
 run "boot it again" appearance pi2-1 dark
+mkdir -p "$records/pi2-bogus"
+printf '%s\n' '../../../../wrong' >"$records/pi2-bogus/udid"
+run "delete with a malformed recorded id" delete pi2-bogus
+expect_refused "invalid simulator id"
+[[ -e $(launchd_dir "$U1")/disabled.plist ]] || fail "did not keep the launchd folder until deletion"
+touch "$(launchd_dir "$U1")/launchd.log" "$T/fail-delete"
+ln -s "$(launchd_dir "$OWNER")" "$(launchd_dir "$U1")/not-this-device"
+run "delete when simctl fails" delete pi2-1
+expect_status 1
+expect_err "could not delete"
+[[ -f $(launchd_dir "$U1")/launchd.log ]] || fail "removed launchd files before simctl deleted the simulator"
+rm "$T/fail-delete"
+run "boot after the failed delete" appearance pi2-1 dark
+expect_status 0
 run "delete" delete pi2-1
 expect_status 0
 expect_log "xcrun simctl shutdown $U1"
 expect_log "xcrun simctl delete $U1"
 expect_err "its builds stay in $T/scratch/iphone-build"
 [[ ! -e $records/pi2-1 ]] || fail "kept the record of a deleted simulator"
+[[ ! -e $(launchd_dir "$U1") ]] || fail "kept the deleted simulator's launchd folder"
+[[ -f $(launchd_dir "$OWNER")/launchd.log ]] || fail "removed another simulator's launchd files"
+[[ -d $(launchd_dir "$U2") ]] || fail "removed another recorded simulator's launchd folder"
 [[ -d $T/scratch/iphone-build ]] || fail "deleted the derived data"
 run "build on a deleted simulator" build pi2-1
 expect_refused "no simulator named 'pi2-1' was made by this checkout"

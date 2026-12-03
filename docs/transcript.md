@@ -60,9 +60,17 @@ The phone's view marks the page for a narrow screen and touch before anything is
 - **Touch**: what a pointer shows by hovering is shown: a message's Copy, Edit and Try Again, in the flow under it, and each tool row's chevron. Every control is at least 32 points either way (a tool row is one, its chevron in it). A question's answer field has 16-pixel text, so taking the keyboard does not zoom the page.
 - **A presentation's card** shows one item at a time, with the labels as tabs and a dot for each; a swipe across the picture goes to the next. Expand opens the lightbox, where a swipe steps between the items.
 
+**A presentation on the phone** (#1213, [design](design/iphone-presenting.md), option A) is pictures only, and its card differs from the Mac's in what the phone can do. All of it is drawn only on the page marked `narrow`, so the Mac's card is unchanged, which `presented-mac.test.mjs` holds it to:
+
+- **A page** is the picture the Mac drew of it, marked "Page", with the line "A picture of the page as your Mac drew it. Use it live on your Mac." under it and its caption. It cannot be opened live on the phone.
+- **Pictures** are asked for (`presentedImage`) only once their frame is on screen, never ahead (`PiPresented.ahead`), and only the item shown: one at a time on the card, and in the full screen the item it shows. While fetched, the frame shimmers as on the Mac. While the phone has told the page its Mac is out of reach (`macReachable: false`), nothing is asked for and a frame with no picture yet says "Pictures come when your Mac can be reached"; a picture that came before stays. Once told it is reached, the cards are drawn again and the pictures that did not come are asked for as their frames come on screen. An SVG is never sent to a phone, so it is not asked for, and its frame says "This picture is an SVG. Look at it on your Mac."
+- **The full screen** (Expand, or a tap on the picture) shows the item's picture, or why there is none, with the item's place ("B · 2 of 3") and caption at its foot. A presentation of several versions has "Version 2 of 3" there between ‹ and ›, which step to the version before or after at the same item, as the Mac's window does (the version's last item when it has fewer). A swipe still steps between the items.
+- **The question** keeps its words and its choices, but the page answers nothing on the phone ([iphone.md section 8](iphone.md#8-the-shared-package)): each choice's button, and the button "Or say it in words" in place of the field, posts `{type: "openQuestion", need}`, naming only the question by its need's id, for the phone to open its own answer card for it, drawn from the Mac's list of what waits. Nothing is locked or marked as answered by the page: the answer card can be closed unanswered and opened again, and the card says what was answered once the record does.
+- **Versions**: every version's card is drawn where it was presented, the older ones saying "A newer version is below.", as on the Mac.
+
 `index.html` asks for the device's width as its viewport, which the Mac's web view ignores. The Mac's view never marks the page, so none of these rules reaches the Mac at any width: its narrowest pane is 319 points (`HubLayout.minimumWidth`), narrower than any iPhone iOS 18 runs on (375 to 440 in portrait), so the rules could not have been chosen by width without changing the Mac. `pi2-transcript-check` draws the page at 390 points as the phone's view marks it, and at 319 as the Mac draws it ([development.md](development.md#the-page-loaded-ahead)).
 
-What the phone's bridge does with the page's messages is the phone app's (P18): none of them may become a request to the engine but two reads of the same conversation when the page asks, each checked against what the conversation holds: `conversation.older` and `conversation.image` ([iphone.md section 8](iphone.md#8-the-shared-package)).
+What the phone's bridge does with the page's messages is the phone app's (P18): none of them may become a request to the engine but two reads of the same conversation when the page asks, each checked against what the conversation holds: `conversation.older` and `conversation.image` ([iphone.md section 8](iphone.md#8-the-shared-package)). For presentations, #1213's piece 2, not built yet, is to answer `presentedImage` with `presented.picture`, feed the page its presentations (`presented`) and its Mac's reach (`macReachable`), and open the phone's answer card for `openQuestion` once it has checked that the need is a question waiting in this conversation. Until then the phone ignores `presentedImage` and `openQuestion`, and never sends `macReachable`, so the page takes its Mac as reached.
 
 ## Files on this Mac
 
@@ -157,6 +165,7 @@ The app calls `window.pi2.receive(json)` with `callAsyncJavaScript`, passing the
 | `presented` | `{records}`: the conversation's presentations (`PresentationRecord`, [design](design/presenting.md#what-is-stored)) that changed since last sent, each whole, keyed by `id`. |
 | `chat` | `{enabled, versions, models, model}`: whether it is a chat; where its versions part and which is shown (`{after, index, count}`, `after` null before the first message); the models Try Again offers (`{provider, id, name, group}`); and the model in use as `provider/id`. `enabled` false for an agent's conversation. |
 | `notice` | A short line to show at the foot of the page for a few seconds, such as a linked file that is gone ([files](#files-on-this-mac)). |
+| `macReachable` | On a phone only: `false` while its Mac is out of reach, `true` once it is reached again; absent, the page takes it as reached. Presented pictures wait while it is false ([on a phone](#on-a-phone)). The Mac's app never sends it, and a page not marked `narrow` ignores it. |
 
 The page posts to the `pi2` message handler. `TranscriptAction` checks every message (a known type, fields of the right kinds, sizes within limits) and `TranscriptBridge` checks that what it names belongs to this conversation before acting, with the same engine requests the SwiftUI views make:
 
@@ -190,6 +199,12 @@ A presentation's card posts four more (#967). The page sends them as [the design
 | `{type: "choose", need, choice}` | A choice's button; once, and the card waits no more |
 | `{type: "answer", need, text}` | Words for its question, by its need's id; once |
 
+On a phone, `choose` and `answer` are never posted, and the question's buttons post one more message instead (#1213), which the phone's conversation screen checks and acts on; the Mac's page never posts it:
+
+| Message | When |
+|---|---|
+| `{type: "openQuestion", need}` | Any of a `present` question's buttons on the phone, a choice's or "Or say it in words", each time it is pressed. `need` is the question's need id as the record names it (`question.need`), a string; the message has no other field, and names no choice. The phone opens its own answer card for that question, if it is one waiting in this conversation |
+
 Anything else is ignored, as is any message from another frame or another page.
 
 ## Safety
@@ -208,7 +223,7 @@ Everything in a transcript is untrusted: model output, tool output, web page tex
 cd app/Web && node --test test/
 ```
 
-covers the Markdown renderer (including hostile HTML, link schemes, links to files and paths written as code, attribute escaping, half-arrived Markdown, tables, nested lists, fences, pathological input), the tool summaries and diffs, what a selection copies as, a chat's versions, sources and models (`chat.test.mjs`), and how older entries are put in front, which row is kept in place while they are, when the page asks for more and which turn is cut short (`history.test.mjs`), and a presentation's card: what it reads and refuses, wide and narrow, what it posts, and an agent's words as text (`presented.test.mjs`). CI runs it.
+covers the Markdown renderer (including hostile HTML, link schemes, links to files and paths written as code, attribute escaping, half-arrived Markdown, tables, nested lists, fences, pathological input), the tool summaries and diffs, what a selection copies as, a chat's versions, sources and models (`chat.test.mjs`), and how older entries are put in front, which row is kept in place while they are, when the page asks for more and which turn is cut short (`history.test.mjs`), and a presentation's card: what it reads and refuses, wide and narrow, what it posts, and an agent's words as text (`presented.test.mjs`), the phone's form of it (a page's line and mark, a picture waiting for the Mac or an SVG, the full screen's versions, the question's `openQuestion`), and the Mac's card unchanged, built for a set of cards and compared with what it was before the phone's form (`presented-mac.test.mjs` and `presented-mac.html`; a deliberate change to the Mac's card writes that file again). CI runs it.
 
 `pi2-transcript-check` loads the real page in `TranscriptKit`'s web view and checks the page loaded ahead: handed over clean, showing only what it is sent next, ready once loaded when taken early, let go when its process ends, and moved into its pane without leaving the window. It also draws the page [on a phone](#on-a-phone)'s 390 points and in the Mac's narrowest pane ([development.md](development.md#the-page-loaded-ahead)), and a conversation of presentations as the mockups have it, wide and at 390 points, answering the page's `presentedImage` with pictures of its own and reading what Expand and a choice post. CI runs it too.
 

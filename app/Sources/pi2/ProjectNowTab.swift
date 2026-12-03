@@ -422,38 +422,7 @@ struct NeedCard: View {
     /// A decision: a button for each choice, and a field to answer in one's own words when it allows that.
     private var decisionCard: some View {
         own("decision") {
-            // A `present` question's pictures, small, under it; a click opens its window (#946).
-            NeedPresentationPictures(engine: engine, need: need) {
-                Text(need.question ?? "").textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            }
-            if let choices = need.choices {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(choices, id: \.id) { choice in
-                            Button(choice.label) { answer(need, ["kind": "decision", "choice": choice.id]) }
-                                .buttonStyle(.piSecondary)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(choices, id: \.id) { choice in
-                            Button(choice.label) { answer(need, ["kind": "decision", "choice": choice.id]) }
-                                .buttonStyle(.piSecondary)
-                        }
-                    }
-                }
-            }
-            if need.words == true {
-                HStack(spacing: 8) {
-                    TextField("Or answer in your own words…", text: $words)
-                        .textFieldStyle(.plain)
-                        .sendsOnReturn { answer(need, ["kind": "decision", "text": words]) }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .panel(radius: 8, fill: Color.black.opacity(0.15), border: Theme.line2)
-                    Button("Send") { answer(need, ["kind": "decision", "text": words]) }
-                        .buttonStyle(.piPrimary)
-                        .disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
+            NeedDecisionContent(engine: engine, need: need, words: $words) { reply in answer(need, reply) }
         }
     }
 

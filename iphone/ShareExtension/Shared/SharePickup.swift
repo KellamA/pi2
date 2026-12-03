@@ -38,11 +38,14 @@ enum SharePickup {
     private static var running = false
 
     @discardableResult
-    static func run(_ drop: ShareDrop, through sender: some ShareDraftSender, now: Date = Date()) async -> Report {
+    static func run(_ drop: ShareDrop, through sender: some ShareDraftSender,
+                    now: Date = Date(), reminderCentre: (any ShareReminderCentre)? = nil) async -> Report {
         var report = Report()
         guard !running else { return report }
         running = true
         defer { running = false }
+        // The reminder asks the person to open the app, not to keep opening it while the Mac is out of reach.
+        if let reminderCentre { ShareReminder.clear(on: reminderCentre) }
         for draft in drop.all() where draft.state == .waiting {
             if draft.isExpired(at: now) {
                 mark(draft, .notSent(ShareDraft.tooLate), in: drop)

@@ -224,6 +224,7 @@ const host: Host = {
 	browser,
 	scratchFolder: () => workspace,
 	changesThings: (name) => mcp.changesThings(name),
+	toolRefusal: (id, name, model) => toolRefusal(chatOf(id), name, model),
 	agent: (id) => (id === undefined ? undefined : agents[id]),
 	// A chat's version is the chat, as for `meta`.
 	agentOf: (id) => agentOf(library.conversations[String(chatOf(id))], agents),
@@ -358,6 +359,25 @@ function toolsFor(access: Access, agent: AgentProfile | undefined, subChat: bool
 		.filter((name) => !leftOut.has(name))
 		.map(tool)
 		.filter((t) => t !== undefined);
+}
+
+/** What to tell a model that still sees a tool the person or a server took away. */
+function toolRefusal(id: number, name: string, model: ModelRef | undefined): string | undefined {
+	const meta = library.conversations[String(id)];
+	if (meta === undefined) return undefined;
+	if (name.startsWith("mcp__") && tool(name) === undefined) return "it is no longer offered by a connected MCP server";
+	if (isChat(meta)) return !chatWeb(id) && chatToolNames(true).includes(name) && !chatToolNames(false).includes(name) ? "web access is off for this chat" : undefined;
+	const own = agentOf(meta, agents);
+	if (own !== undefined && toolsLeftOut(own).has(name)) return "it is turned off in the agent’s settings";
+	const where = { conversationId: id, model };
+	const subChat = isSubChat(meta);
+	if (toolsFor(meta.access, own, subChat, where).some((tool) => tool.name === name)) return undefined;
+	if ((meta.access === "none" || meta.access === "read") && toolsFor("full", own, subChat, where).some((tool) => tool.name === name)) {
+		return meta.access === "none" ? "this conversation’s tool access is off" : "this conversation’s tool access is read-only";
+	}
+	// An agent that was deleted or removed keeps its setup (syncTools).
+	if (own !== undefined && tool(name) !== undefined) return "it is not enabled for this agent now";
+	return undefined;
 }
 
 /** The tools that could do nothing right now, such as making pictures with no picture model: offered to no one. */

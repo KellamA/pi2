@@ -4,7 +4,9 @@ import { resolve } from "node:path";
 import {
 	type AgentChange,
 	AgentDoc,
+	AssistantEntry,
 	type ConversationId,
+	type Cursor,
 	defineDoc,
 	defineExtension,
 	defineTool,
@@ -51,6 +53,7 @@ import { PROJECT_DELETED, projectDeleted, projectOf, requireSwitch, type Start, 
 import { admit, limitRefusal } from "./projectlimits.ts";
 import { createDelegateChild } from "./projectlimitstarts.ts";
 import { ownsSubChat } from "./orchestrator.ts";
+import { foldsPromptChanges } from "./promptchanges.ts";
 
 // A refused call run again after a crash must not start the hand-off a second time, even after its card was answered.
 const RefusedStart = defineDoc<{ reason: string | null }>({ kind: "pi2.refusedStart", version: 1, scope: "task", initial: () => ({ reason: null }), checkpointWhen: () => true });
@@ -77,6 +80,7 @@ export type Host = {
 	scratchFolder(): string;
 	/** Whether a tool outside the built-in set changes things, and so needs approval under "ask". */
 	changesThings(tool: string): boolean;
+	toolRefusal(conversationId: ConversationId, tool: string, model: ModelRef | undefined): string | undefined;
 	meta(conversationId: ConversationId): Meta | undefined;
 	agent(id: string | undefined): AgentProfile | undefined;
 	/**
@@ -921,6 +925,29 @@ export function pi2Extension(host: Host): Extension {
 		return { allowed: false, proposal: { words, folder: kept, ...(acrossWorktrees ? { worktrees: true as const } : {}) } };
 	};
 
+	const cachedToolRefusal = async (call: ToolHookCall, api: HookApi, context: Context): Promise<string | undefined> => {
+		if (call.parent !== undefined) return undefined;
+		await awaitWithContext(host.ready, context);
+		const ref = (await api.snapshot(AgentDoc, api.conversationId, context))?.model;
+		const why = host.toolRefusal(api.conversationId, call.name, ref);
+		if (why === undefined) return undefined;
+		// The configured model can change while a request is in flight. Use the answer that made the call,
+		// not the model configured for the next request. A round settles every call before the next answer.
+		let cursor: Cursor | undefined;
+		do {
+			const page = await api.entries({}, 32, cursor, context);
+			for (const entry of page.items) {
+				if (entry.kind !== AssistantEntry.kind) continue;
+				const answer = entry.model?.[0];
+				if (answer?.role !== "assistant" || !answer.content.some((part) => part.type === "toolCall" && part.id === call.id && part.name === call.name)) return undefined;
+				const model = api.models.getModel(answer.provider, answer.model);
+				return model !== undefined && foldsPromptChanges(model) ? `Tool ${call.name} is no longer available to this agent: ${why}.` : undefined;
+			}
+			cursor = page.next;
+		} while (cursor !== undefined);
+		return undefined;
+	};
+
 	return defineExtension({
 		name: "pi2",
 		tools: [askUser, delegate, subChatsTool(host), readReferenceTool, computerTool, browserTool, ...host.features.flatMap((feature) => feature.tools ?? [])],
@@ -952,6 +979,21 @@ export function pi2Extension(host: Host): Extension {
 			...host.features.flatMap((feature) => feature.sections ?? []),
 		],
 		hooks: [
+			hook(ToolTask, {
+				// Settings can change while the model is answering, before syncTools at the next input.
+				beforeTool: async (call, api, context) => {
+					const block = await cachedToolRefusal(call, api, context);
+					return block === undefined ? undefined : { block };
+				},
+				afterTool: async (call, result, api, context) => {
+					// pi durable rejects against the real list before it resolves the tool. Explain that refusal without
+					// registering a stand-in or giving the cached declaration any authority to run.
+					if (!result.diagnostics?.some((diagnostic) => diagnostic.code === "tool_unavailable")) return undefined;
+					const message = await cachedToolRefusal(call, api, context);
+					if (message === undefined) return undefined;
+					return { ...result, diagnostics: result.diagnostics.map((diagnostic) => diagnostic.code === "tool_unavailable" ? { ...diagnostic, message } : diagnostic) };
+				},
+			}),
 			...host.features.flatMap((feature) => feature.hooks ?? []),
 			// Screenshots go stale; only the newest are sent to the model, whatever the transcript holds.
 			hook(GenerationTask, {
