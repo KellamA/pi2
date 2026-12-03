@@ -2083,6 +2083,7 @@ html.narrow .card-buttons .btn code {
 
 html.narrow #lightbox {
 	padding: 12px;
+	background: #000;
 }
 
 /* A presentation's head keeps Expand at its end while the note goes under the title. */

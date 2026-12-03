@@ -1,3 +1,4 @@
+import CryptoKit
 import EngineKit
 import Foundation
 import PiModels
@@ -410,19 +411,26 @@ struct PresentedTests {
             window.isHidden = true
         }
 
+        let (folderOnDisk, key, beforeRelaunch) = makeStore()
+        defer { try? folderOnDisk.remove() }
+        cacheConversation(in: beforeRelaunch)
         let records = try Fixture.records()
-        let versions = try #require(Fixture.p1["versions"] as? [[String: Any]])
-        let details = versions[1]
+        beforeRelaunch.keepPresentations(records, in: 9)
+        beforeRelaunch.close()
+        let relaunched = PhoneStore(folder: folderOnDisk)
+        relaunched.open(key: key)
+        let offlineRecords = ConversationPresentations().forPage(9, reachable: false, store: relaunched)
+        #expect(offlineRecords == records)
         let entries: [[String: Any]] = [
             ["id": 1, "kind": "user", "text": "Show me the sign-in screen."],
+            // Still waiting: there is no completed result from which the page could rebuild this card.
             ["id": 2, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-2", "name": "present", "arguments": ["title": "Sign-in screen"]]]],
-            ["id": 3, "kind": "tool", "callId": "call-2", "name": "present", "isError": false, "text": "Presented.", "details": details.merging(["presentation": "p1"]) { $1 }],
         ]
         let items = try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: entries))
         var content = ConversationPageContent(
             conversationID: 9, items: items, earlier: 0, state: try Self.state(),
             names: TranscriptFeed.Names(conversationId: 9, agentName: "Forge", mcp: [:], agents: [], apps: [:]),
-            presented: records, presentedAsks: .read(records), macReachable: false
+            presented: offlineRecords, presentedAsks: .unread, macReachable: false
         )
         bridge.show(content)
         try #require(try await eventually(Self.patience) { view.isReady }, "the page never said it was ready")
@@ -442,6 +450,7 @@ struct PresentedTests {
         #expect(seen.fetched.isEmpty, "nothing asked for while the Mac is out of reach")
 
         content.macReachable = true
+        content.presentedAsks = .read(records)
         bridge.show(content)
         #expect(try await eventually { seen.fetched == [ref("p1", 2, 0)] })
         var state = ""
@@ -461,6 +470,154 @@ struct PresentedTests {
         }
         #expect(notice == ConversationQuestion.notWaiting)
     }
+
+    @Test func aFinishedPresentResultDrawsWithoutRequestingPicturesOutOfReach() async throws {
+        let bridge = ConversationPageBridge()
+        var opened = false
+        bridge.onPictureFullscreen = { opened = $0 }
+        let view = bridge.makeView(folder: try #require(TranscriptPage.folder))
+        view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        defer { view.close() }
+        var asked = false
+        let receive = view.onMessage
+        view.onMessage = { body in
+            if (body as? [String: Any])?["type"] as? String == "presentedImage" { asked = true }
+            receive(body)
+        }
+        let details = Fixture.version(1, items: [Fixture.item("A")]).merging(["presentation": "p1"]) { $1 }
+        let entries: [[String: Any]] = [
+            ["id": 1, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-1", "name": "present", "arguments": [:]]]],
+            ["id": 2, "kind": "tool", "callId": "call-1", "name": "present", "text": "Presented.", "isError": false, "details": details],
+        ]
+        bridge.show(ConversationPageContent(
+            conversationID: 9, items: try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: entries)),
+            earlier: 0, state: try Self.state(), names: TranscriptFeed.Names(conversationId: 9, agentName: "Forge", mcp: [:], agents: [], apps: [:]),
+            presentedAsks: .read(try Fixture.records()), macReachable: false
+        ))
+        try #require(try await eventually(Self.patience) { view.isReady })
+        var cardWords: String?
+        for _ in 0..<100 {
+            cardWords = try await view.callAsyncJavaScript("return document.querySelector('.card.present')?.textContent", contentWorld: .page) as? String
+            if cardWords != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let words = try #require(cardWords)
+        #expect(words.contains("Sign-in screen"))
+        #expect(words.contains("Pictures come when your Mac can be reached"))
+        // Even opening the frame must not ask. If it did, its message would come before the lightbox's open message.
+        _ = try await view.callAsyncJavaScript("document.querySelector('.card.present .pa-frame').click()", contentWorld: .page)
+        try #require(try await eventually { opened })
+        #expect(!asked)
+    }
+
+    @Test func liveRecordsStayWithTheirConversationWhenReachIsLost() async throws {
+        let (folder, _, store) = makeStore()
+        defer { try? folder.remove() }
+        cacheConversation(in: store)
+        let before = ConversationPresentations()
+        let records = try Fixture.records()
+        let events = ConversationPresentedEvents()
+        let read = Task {
+            await before.follow(9, list: { Array(records.values) }, events: events) {
+                store.keepPresentations($0, in: 9)
+            }
+        }
+        defer { read.cancel() }
+        try #require(try await eventually { before.reading == .read })
+        #expect(before.forPage(9, reachable: true, store: store) == records)
+        let line = try JSONSerialization.data(withJSONObject: ["event": "conversation.presented", "id": 9, "record": Fixture.p2])
+        store.take(lines: line)
+        read.cancel()
+        #expect(before.forPage(9, reachable: false, store: store) == ["p1": try Fixture.record(Fixture.p1), "p2": try Fixture.record(Fixture.p2)])
+        #expect(before.forPage(30, reachable: false, store: store).isEmpty)
+        #expect(!String(decoding: store.cache.stateLines, as: UTF8.self).contains("conversation.presented"), "a conversation's records are not global replay events")
+    }
+
+    @Test(arguments: [PhoneStore.Wipe.unpaired, .revoked]) func unlinkForgetsPresentations(reason: PhoneStore.Wipe) throws {
+        let (folder, key, store) = makeStore()
+        defer { try? folder.remove() }
+        cacheConversation(in: store)
+        let records = try Fixture.records()
+        store.keepPresentations(records, in: 9)
+        store.saveNow()
+        let sealed = try Data(contentsOf: folder.url.appending(path: PhoneStore.cacheFile))
+        #expect(sealed.range(of: Data("Sign-in screen".utf8)) == nil)
+        #expect(store.presentations(in: 9) == records)
+        store.wipe(reason)
+        store.keepPresentations(records, in: 9)
+        #expect(store.presentations(in: 9).isEmpty)
+        let relaunched = PhoneStore(folder: folder)
+        relaunched.open(key: key)
+        #expect(relaunched.presentations(in: 9).isEmpty)
+        #expect(!folder.has(PhoneStore.cacheFile))
+    }
+
+    @Test func archivedRecordsStayButUnlistedRecordsGo() throws {
+        let (folder, _, store) = makeStore()
+        defer { try? folder.remove() }
+        cacheConversation(in: store)
+        let records = try Fixture.records()
+        store.keepPresentations(records, in: 9)
+        store.take(lines: Data(#"{"event":"library","conversations":[],"archived":[{"id":9}]}"#.utf8))
+        #expect(store.presentations(in: 9) == records)
+        store.take(lines: Data(#"{"event":"library","conversations":[],"archived":[]}"#.utf8))
+        store.keepPresentations(records, in: 9) // An in-flight list must not bring a deleted conversation back.
+        #expect(store.presentations(in: 9).isEmpty)
+    }
+
+    private func makeStore() -> (StoreFolder, SymmetricKey, PhoneStore) {
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        let key = SymmetricKey(size: .bits256)
+        let store = PhoneStore(folder: folder)
+        store.open(key: key)
+        return (folder, key, store)
+    }
+
+    private func cacheConversation(in store: PhoneStore) {
+        store.take(lines: Data(#"{"event":"conversation","id":9,"reset":true,"items":[],"state":{}}"#.utf8))
+    }
+
+    #if DEBUG
+    @Test func debugOpenWaitsForTheRequestedVersionInsteadOfTheFirstCardDrawn() async throws {
+        let bridge = ConversationPageBridge()
+        let view = bridge.makeView(folder: try #require(TranscriptPage.folder))
+        view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        defer { view.close() }
+        let records = try Fixture.records()
+        let versions = try #require(Fixture.p1["versions"] as? [[String: Any]])
+        let first: [[String: Any]] = [
+            ["id": 1, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-1", "name": "present", "arguments": [:]]]],
+            ["id": 2, "kind": "tool", "callId": "call-1", "name": "present", "text": "Presented.", "details": versions[0].merging(["presentation": "p1"]) { $1 }],
+        ]
+        let second: [[String: Any]] = [
+            ["id": 3, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-2", "name": "present", "arguments": [:]]]],
+        ]
+        var content = ConversationPageContent(
+            conversationID: 9, items: try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: first)),
+            earlier: 0, state: try Self.state(), names: TranscriptFeed.Names(conversationId: 9, agentName: "Forge", mcp: [:], agents: [], apps: [:]),
+            macReachable: false
+        )
+        bridge.show(content)
+        try #require(try await eventually(Self.patience) { view.isReady })
+        for _ in 0..<100 {
+            if try await view.callAsyncJavaScript("return document.querySelectorAll('.card.present').length", contentWorld: .page) as? Int == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // Run the real act and add the waiting, result-less card only after it has looked at the old one.
+        let started = "window.actStarted = true;\n" + ConversationDebugControls.openPresented
+        let opening = Task { try await view.callAsyncJavaScript(started, arguments: ["versions": ["p1/2"]], contentWorld: .page) as? String }
+        defer { opening.cancel() }
+        for _ in 0..<100 {
+            if try await view.callAsyncJavaScript("return window.actStarted === true", contentWorld: .page) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        content.items += try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: second))
+        content.presented = records
+        bridge.show(content)
+        #expect(try await opening.value?.hasPrefix("opened p1/2") == true)
+        #expect(try await view.callAsyncJavaScript("return document.querySelector('.pa-version-place')?.textContent", contentWorld: .page) as? String == "Version 2 of 2")
+    }
+    #endif
 
     /// A PNG of one pixel.
     private static let onePixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="

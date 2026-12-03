@@ -131,6 +131,7 @@
 
 		const waiting = earlier > 0 || loading || asked;
 		if (message.reset === true) {
+			if (NARROW) closeLightbox();
 			items.clear();
 			order = [];
 			results.clear();
@@ -2203,7 +2204,9 @@
 			lightbox.classList.toggle("gallery", !!gallery);
 		}
 		lightbox.setAttribute("aria-label", label);
+		const wasHidden = lightbox.hidden;
 		lightbox.hidden = false;
+		if (NARROW && wasHidden) post({ type: "pictureFullscreen", open: true });
 		lightboxReturn = from;
 		lightboxPicture = from ? str(from.getAttribute("data-picture")) : "";
 		lightbox.querySelector(".lightbox-save").hidden = lightboxPicture === "";
@@ -2288,6 +2291,7 @@
 		gallery = null;
 		if (lightbox.hidden) return;
 		lightbox.hidden = true;
+		if (NARROW) post({ type: "pictureFullscreen", open: false });
 		lightbox.querySelector("img").removeAttribute("src");
 		if (lightboxReturn) lightboxReturn.focus();
 		lightboxReturn = null;

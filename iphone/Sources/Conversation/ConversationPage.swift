@@ -44,6 +44,7 @@ struct ConversationPage: UIViewRepresentable {
     /// A `present` question's button: opens the phone's own answer card for it, if it is one waiting in this
     /// conversation, and says whether it did.
     var openQuestion: @MainActor (String) -> Bool = { _ in false }
+    var onPictureFullscreen: @MainActor (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> ConversationPageBridge {
         ConversationPageBridge()
@@ -63,6 +64,7 @@ struct ConversationPage: UIViewRepresentable {
         bridge.fetchPicture = fetchPicture
         bridge.fetchPresented = fetchPresented
         bridge.openQuestion = openQuestion
+        bridge.onPictureFullscreen = onPictureFullscreen
         bridge.show(content)
     }
 
@@ -92,6 +94,7 @@ final class ConversationPageBridge {
     var fetchPicture: (_ entry: Int, _ index: Int) async -> (data: String, mimeType: String)? = { _, _ in nil }
     var fetchPresented: @MainActor (PresentedPictureRef) async -> PresentedPicture? = { _ in nil }
     var openQuestion: @MainActor (String) -> Bool = { _ in false }
+    var onPictureFullscreen: @MainActor (Bool) -> Void = { _ in }
     /// The page's asks for presented pictures, checked and answered one at a time.
     private lazy var presentedPictures = PresentedPictureQueue(
         fetch: { [weak self] ref in await self?.fetchPresented(ref) },
@@ -112,10 +115,14 @@ final class ConversationPageBridge {
         view.scrollView.backgroundColor = .clear
         view.alpha = 0
         view.onMessage = { [weak self] body in
-            guard let action = TranscriptAction(message: body) else { return }
-            self?.perform(action)
+            if let open = ConversationPagePolicy.pictureFullscreen(body) {
+                self?.onPictureFullscreen(open)
+            } else if let action = TranscriptAction(message: body) {
+                self?.perform(action)
+            }
         }
         view.onReload = { [weak self] in
+            self?.onPictureFullscreen(false)
             self?.ready = false
             self?.hidden = true
             self?.toldReachable = nil

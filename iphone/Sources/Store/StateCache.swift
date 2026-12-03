@@ -1,4 +1,5 @@
 import Foundation
+import PiModels
 
 /// The phone's cache (docs/iphone.md 3.6): the last state it saw of its Mac, as the engine's own lines, so that while
 /// the Mac is out of reach the same client (EngineKit's `EngineSession`) can be shown it again (`CachedTransport`) and
@@ -9,9 +10,10 @@ import Foundation
 /// - **Conversations**: the newest 300 entries, and the state, of at most 20 conversations, each sent in the last seven
 ///   days. The engine sends a conversation's lines only while the phone has it open, so these are the ones opened.
 ///   Entries are kept as the engine sent them, attachments named but not copied ("with no attachments but those shown
-///   in them").
+///   in them"). Presentation records belong to that same cached conversation, never the picture bytes.
 ///
-/// It keeps no line of what the engine never sends a phone (5.7), nor any answer to a request.
+/// It keeps no line of what the engine never sends a phone (5.7). Of request answers it keeps only the records from
+/// `presented.list`, passed in separately from the engine's events.
 struct StateCache: Codable, Equatable, Sendable {
     static let entries = 300
     static let conversationLimit = 20
@@ -34,6 +36,8 @@ struct StateCache: Codable, Equatable, Sendable {
         var state: String
         /// When the Mac last sent a line of it.
         var updatedAt: Date
+        /// Optional for caches saved before presentation records were kept with their conversation.
+        var presented: [String: PresentationRecord]? = nil
     }
 
     private(set) var events: [Event] = []
@@ -54,6 +58,15 @@ struct StateCache: Codable, Equatable, Sendable {
             return takeConversation(object, at: date)
         case "conversation.older":
             return takeOlder(object, at: date)
+        case "conversation.presented":
+            guard let event = try? JSONDecoder().decode(PresentedEvent.self, from: line),
+                  let index = conversations.firstIndex(where: { $0.id == event.id }) else { return false }
+            var records = conversations[index].presented ?? [:]
+            records[event.record.id] = event.record
+            return keepPresentations(records, at: index)
+        case "library":
+            dropUnlistedPresentations(object)
+            fallthrough
         default:
             guard let read = String(data: line, encoding: .utf8) else { return false }
             let text = read.trimmingCharacters(in: .newlines)
@@ -85,8 +98,51 @@ struct StateCache: Codable, Equatable, Sendable {
         return Data(text.utf8)
     }
 
+    func presentations(in id: Int) -> [String: PresentationRecord] {
+        conversations.first(where: { $0.id == id })?.presented ?? [:]
+    }
+
+    /// Takes a successful list, or an update to that list, for a conversation the phone already keeps.
+    @discardableResult
+    mutating func keepPresentations(_ records: [String: PresentationRecord], in id: Int) -> Bool {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return false }
+        return keepPresentations(records, at: index)
+    }
+
+    private mutating func keepPresentations(_ records: [String: PresentationRecord], at index: Int) -> Bool {
+        if !records.isEmpty, let line = events.first(where: { $0.kind == "library" })?.line,
+           let library = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+           let listed = Self.libraryIDs(library), !listed.contains(conversations[index].id) { return false }
+        let value = records.isEmpty ? nil : records
+        guard conversations[index].presented != value else { return false }
+        conversations[index].presented = value
+        return true
+    }
+
+    /// The Mac sends the whole Library and Archive. A deleted conversation is in neither. Also err on the side of
+    /// forgetting records of a sub-chat the Mac no longer lists, e.g. when its parent is archived.
+    private mutating func dropUnlistedPresentations(_ library: [String: Any]) {
+        guard let ids = Self.libraryIDs(library) else { return }
+        for index in conversations.indices where !ids.contains(conversations[index].id) {
+            conversations[index].presented = nil
+        }
+    }
+
+    private static func libraryIDs(_ library: [String: Any]) -> Set<Int>? {
+        guard let active = library["conversations"] as? [[String: Any]],
+              let archived = library["archived"] as? [[String: Any]] else { return nil }
+        return Set((active + archived).compactMap { $0["id"] as? Int })
+    }
+
+    private struct PresentedEvent: Decodable {
+        let id: Int
+        let record: PresentationRecord
+    }
+
     /// Leaves out the conversations not sent for seven days, and all but the 20 sent most recently.
     mutating func prune(at date: Date) {
+        // Older builds kept one of these by event name, unrelated to the lifetime of its conversation.
+        events.removeAll { $0.kind == "conversation.presented" }
         let oldest = date.addingTimeInterval(-Double(Self.conversationDays) * 86_400)
         conversations.removeAll { $0.updatedAt < oldest }
         if conversations.count > Self.conversationLimit {

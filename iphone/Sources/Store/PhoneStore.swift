@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Observation
+import PiModels
 import os
 import UIKit
 
@@ -131,6 +132,8 @@ final class PhoneStore {
     private(set) var isOpen = false
     /// The last state the Mac sent. Empty while closed.
     @ObservationIgnored private(set) var cache = StateCache()
+    /// Wiping an open cache must also take its records off a screen that was drawing them out of reach.
+    private var cacheWipes = 0
     /// What the person wrote that the Mac has not taken, oldest first. Empty while closed.
     private(set) var outbox: [OutboxItem] = []
     /// Notices from the extension, oldest first. Empty while closed. Not a source of notification action authority.
@@ -320,6 +323,7 @@ final class PhoneStore {
         }
         if wiped.contains(.cache) {
             cache = StateCache()
+            cacheWipes += 1
             cacheDirty = false
             try? folder.remove(Self.cacheFile)
             manifest.shownState = nil
@@ -546,6 +550,18 @@ final class PhoneStore {
         heard(at: date)
     }
 
+    /// The last records the Mac sent for an already-kept conversation. The view reads this only out of reach.
+    func presentations(in id: Int) -> [String: PresentationRecord] {
+        _ = cacheWipes
+        return isOpen ? cache.presentations(in: id) : [:]
+    }
+
+    /// Keeps a successful list read against the existing cache seal, expiry, and conversation limit.
+    func keepPresentations(_ records: [String: PresentationRecord], in id: Int) {
+        guard isOpen, cache.keepPresentations(records, in: id) else { return }
+        heard()
+    }
+
     /// A state's number from the Mac (5.3): true when it is newer than any shown, or the same, and so may be shown;
     /// false when it is older, and must be refused.
     func takeState(number: Int64) -> Bool {
@@ -627,6 +643,7 @@ final class PhoneStore {
         pendingCache = nil
         cacheDirty = false
         cache = StateCache()
+        cacheWipes += 1
         outbox = []
         notices = []
         manifest = StoreManifest()
