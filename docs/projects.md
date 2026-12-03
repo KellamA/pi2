@@ -68,6 +68,7 @@ Every document is a session document of pi durable, in `session.sqlite` in the d
 | GitHub's listing | `github.json` in the data folder (a cache) | `engine/src/github.ts` | New |
 | The record of changes | `pi2.changes` | `engine/src/changes.ts` | New |
 | What an older version reads of its switch (section 2) | `settings.json`, `projects.preview` | `carryover.ts` writes it `true` once | Written, read by nothing |
+| What a side chat was last given of the orchestrator's conversation (6.7) | `pi2.sideChatGiven`, a document of the side chat's conversation | `engine/src/sidechat.ts` | New |
 
 Nothing that exists is removed, renamed or rewritten. Every field added is optional, so a document written before it reads as it did, and a field an older app does not know is ignored by it (the app's `Codable` types ignore unknown keys, and `EngineClient.handle` ignores unknown events).
 
@@ -234,11 +235,14 @@ projectAgentId?: string;
 freshFrom?: number;
 /** Given a model of its own through the socket: it keeps it rather than following its agent's (3.4, #726). */
 ownModel?: true;
+/** A side chat of this project (6.7, #1271): then no agentId, projectId, parent or chat. */
+sideChat?: { projectId: string };
 ```
 
 - `agentId` is never changed by anything here: a carried conversation keeps its template, which older versions read.
 - A conversation made in a project (by the person on the hub, by `delegate`, by `work assign`, by Start fresh) has `agentId` set to the project agent it was made with, and `projectId`. It has no `projectAgentId`. The person starts one of a project's other conversations with today's `conversation.create { agentId }`, naming a project agent: the conversation takes that agent's `projectId`.
 - A chat (`chat: true`) and a chat's version never have a `projectId`. Chat mode is outside projects.
+- A side chat ([6.7](#67-the-side-chat)) has `sideChat` in place of `projectId`, so that nothing that reads `projectId` takes it for one of the project's conversations.
 - Whether a conversation is the orchestrator's, current or earlier, is said only by the project (`conversation`, `earlier`): one place, which cannot disagree with another.
 - An earlier conversation with the orchestrator takes no messages: `submit` and `continue` refuse with "This is an earlier conversation with the orchestrator. Write in the current one."
 
@@ -800,6 +804,12 @@ Errors every new request can give, besides its own:
 | `changes.list { projectId, before?, limit? }` | `{ changes }` | Newest first, 50 by default |
 | `changes.undo { id }` | `{}` | [3.12](#312-the-record-of-changes-pi2changes) |
 
+**The side chat** ([6.7](#67-the-side-chat), which says what the requests every conversation has do on one):
+
+| Request | Answers | Does |
+|---|---|---|
+| `sideChat.open { projectId }` | `{ id, made }` | The project's open side chat, or a new one; refuses an unknown, deleted or archived project |
+
 ### 4.3 Events
 
 New events, each sent whole when what it holds changes, and to each app as it connects:
@@ -854,9 +864,10 @@ Fields added to events that exist:
 | `memory` | `projects: Record<projectId, { notes: ProjectNote[] }>` |
 | `activity` | each run's `projectId`, `runsAs`, and `lastLine`: the last line of text its agent wrote, at most 140 characters, or null |
 | `wakes` | each item's `projectId`, `wake` and `batch` |
-| `usage` | `projects: [{ id, today: { cost, tokens } }]`, today's spending by project |
+| `usage` | `projects: [{ id, today: { cost, tokens }, sideChat: { cost, tokens } }]`, today's spending by project, and how much of it the project's side chats spent ([6.7](#67-the-side-chat)) |
 | `inbox` | each item's `projectSwitch`, when set; nothing else; the app reads it for the cards in a conversation's page |
-| conversation state | `projectChanges` ([3.12](#312-the-record-of-changes-pi2changes)); `project: { id, orchestrator: "current" \| "earlier" \| null }` or null |
+| conversation state | `projectChanges` ([3.12](#312-the-record-of-changes-pi2changes)); `project: { id, orchestrator: "current" \| "earlier" \| null }` or null; `sideChat: { projectId }` or null ([6.7](#67-the-side-chat)) |
+| `library` (archived rows) | `sideChat: { projectId }` on a side chat put away; an open side chat is in no row of `conversations` ([6.7](#67-the-side-chat)) |
 
 How often: `projects`, `projectRules`, `work` and `github` change at the pace of the person and the orchestrator, and are sent at once; `lastWords` changes once per finished answer, not as one is written. `needs` is sent at once, as the Inbox is, since an item answered must leave the list before it could be answered again. `reports` is sent at once (a few a minute at most). `activity` stays coalesced as today, so its `lastLine` is at most a quarter of a second late. None is sent for a change that changes nothing in it.
 
@@ -906,6 +917,8 @@ Which actions each may use, and what an agent's access level allows. "Writes" me
 An action a conversation may not use is refused with what it may do instead ("Only the orchestrator assigns work. Tell it in your report."; "This agent's access does not let it change the work list."). Under the access needed, the switches of [8.1](#81-what-the-orchestrator-may-do-without-asking) still decide whether it asks, and [section 7](#7-reach-what-an-agent-can-only-ask-for) whether it can only ask.
 
 None of the new tools is in the list of [built-in tools](architecture.md#built-in-tools) that an agent's settings can leave out: each is offered by being in a project, and is sent to no other conversation. An earlier conversation with the orchestrator, which takes no messages, is offered nothing new.
+
+A side chat is none of the three kinds: it is in no project as this section counts them, and is offered none of the tools above, only the five of [6.7](#67-the-side-chat), `project_read` among them, which no other conversation is offered.
 
 No tool here asks for approval under Ask first, except where a switch of [8.1](#81-what-the-orchestrator-may-do-without-asking) that is off makes it ask. Each is safe to run again after a crash: a call run again finds what it already did, by its call id, as `remember` does; a write to GitHub goes through an intent ([3.11](#311-work-pi2work-pi2github-githubjson)).
 
@@ -1264,6 +1277,147 @@ Archiving or deleting the current conversation by hand does what [3.6](#36-archi
 ### 6.6 What switching the preview off leaves in a conversation
 
 Retired: there is no switch (section 2). A conversation of a deleted project is in no project from its next message (3.6), and what it was given while it was in one stays in its transcript.
+
+### 6.7 The side chat
+
+A **side chat** is a conversation beside a project's orchestrator in which the person asks about the project (#1271): "what is #1264 waiting on?", "why did that pull request's checks fail?", "what did the reader say?". It is given what the orchestrator knows, it can read and do nothing else, and nothing asked or answered in it reaches the orchestrator or any other agent unless the person sends it there. Where it opens and how it looks are in [design/projects.md](design/projects.md#the-hub) and [guide.md](guide.md); this section is what the engine does. The owner agreed to build it on 2 December 2026; the choices the issue left open are decision 34 ([13](#13-decisions-this-contract-made)).
+
+#### What a side chat is
+
+- **A conversation of its own kind.** Its record in `pi2.library` has `sideChat: { projectId }` ([3.5](#35-conversations-pi2library)), and no `agentId`, `projectId`, `parent` or `chat`. So it is in no project as [5.1](#51-who-is-offered-what) counts them (`inProject` gives undefined): it gets no `project` section and none of a project's tools, a message to it is not told to the orchestrator ([6.4](#64-the-catch-up-and-the-state-block)), and nothing that lists a project's conversations lists it. What it is given and offered instead is this section's.
+- **One per project.** A project has at most one open side chat (open: neither archived nor deleted). It is titled "Side chat", works in the project's folder as it was when the side chat was made (the data folder's `workspace` for a project with no folder), and has the access level Read files.
+- **It starts nothing and is woken by nothing.** It is not a sub-chat and has none, nothing watches it, and it has no tool that could set a watch, start a run or put anything under Needs you. Making it and asking it are not starts ([8.3](#83-limits-and-the-one-admission-check)).
+
+#### Requests
+
+One request is new:
+
+| Request | Answers | Does, and refuses |
+|---|---|---|
+| `sideChat.open { projectId }` | `{ id, made }` | The project's open side chat, or, when it has none, a new one, empty (`made: true`). Two at once make one: the side chat is looked for and made in one commit. Makes no run and spends nothing. Refuses "Unknown project: <id>" (a deleted project too) and "This project is archived. Restore it first." Open to any connection, as `conversation.create` and `submit` are ([7.3](#73-who-answered)); the Mac's alone among a paired device's requests (`MAC_ONLY`, [iphone.md 4.2](iphone.md#42-what-a-device-may-send)) |
+
+The rest is done with the requests every conversation has:
+
+| Request | On a side chat |
+|---|---|
+| `submit { id, text, … }` | A question. It is placed with a brief in front of it (below). Refused while the day's budget of all of pi² is used up, as any message is; never held back by a project's limit, since it is the person's message ([8.3](#83-limits-and-the-one-admission-check)). A message sent while it answers steers or queues as in any conversation, and is briefed too |
+| `conversation.open`, `.older`, `.close`, `.export`, `.compact`, `abort`, `continue`, `withdraw` | As for any conversation |
+| `conversation.archive { id }` | Closing it: puts it away, stopping a run that is going, as archiving does any conversation. The app sends it when the person closes the side chat |
+| `conversation.delete { id }` | As for any conversation |
+| `conversation.unarchive`, `conversation.fork`, `conversation.configure` | Refused: "A side chat is not brought back: open a new one from its project's hub."; "A side chat cannot be forked."; "A side chat's model and tools are set by pi²." |
+
+What the events say of it ([4.3](#43-events)): the `library` event never lists an open side chat among its `conversations`; it lists a side chat put away among its `archived` rows, with `sideChat: { projectId }` (its `projectId`, `agentId` and `parent` null, `chat` false). A conversation's state has `sideChat: { projectId }`, or null, which is how the app knows a side chat it shows was put away. `activity` never has a side chat's run, `search` never finds a side chat's messages, and `usage` counts it as below. No event is new.
+
+#### What it is given, and when
+
+**Its prompt.** The sections that follow from its folder and its tools, as any conversation's do ([architecture.md](architecture.md#the-list-of-prompt-sections): `task_list`, and `project_instructions` with the folder's instructions file, which the orchestrator is given too), and one of its own, `side_chat`, from `sidechat.ts`, declared beside `project`; it has no instructions of an agent's. `side_chat` is worked out from documents only, and changes in place, as `project` does, when the project's name, folder or orchestrator, its rules or its notes change:
+
+```
+You answer the person's questions about the pi² project “<name>”, <in <folder> | which has no folder>, in a side chat beside its orchestrator, <orchestrator's name>. You are not the orchestrator and you act for no one: you can read files, and the project's work list, sub-chats, reports and transcripts with project_read, and nothing else. You cannot change files, run commands, keep the work list, hand work over or change the project; if you are asked to, say so, and say what the person can do instead.
+Nothing asked or answered here reaches the orchestrator or any agent. If the person wants the orchestrator to have something from here, they use Send to the Orchestrator on a message.
+Before each question pi² tells you how the project stands at that moment, and what the orchestrator has said and done since you were last told. Answer from the newest of it, and say when something is not in what you can read rather than guess.
+```
+
+followed by the project's rules as the orchestrator's `project_rules` section gives them (both groups, with their numbers, 6.1), and the project's notes as the orchestrator's `memory` section gives them (none while the orchestrator agent's memory is off), without `remember` or `forget`. Each part is left out when empty.
+
+**Before each question, a brief.** As an input is placed in a side chat (the `placeInput` seam, [12.1](#121-who-owns-what-several-issues-share): the person's question, a steer, a queued message placed), pi² puts an entry in front of it, `pi2.sideChatBrief`, in the same commit, which the model reads just before the question as one text. It is made then, from the documents as they are in that commit, so each answer is from now, and it is a new entry each time, never a prompt section: a section is worked out again at every request of an answer, tool calls' included, and would move under the model as it answered ([6.3](#63-why-the-projects-state-is-not-a-section)). It holds, in this order:
+
+1. A heading with the time: `[pi² — the project now, for this question, 3 December 14:20]`.
+2. **The state block** of [6.4](#64-the-catch-up-and-the-state-block), made fresh in this commit by the same function and read the same way. It clears no news and delivers no report.
+3. **The orchestrator now**, in plain lines: whether it is answering (since when), waiting for the person (the need, as the state block names it), waiting for its provider's limit (until when), idle (its last turn ended at …), or stopped on an error (when, and the reason in a line); each tool call of its run still going, one line each as below, with how long it has been going, which is what it waits on; and what will wake it (each watch on its current conversation, by its label, as `sub_chats` names them). A project with no conversation with the orchestrator says so, and that Start Fresh makes one.
+4. **Its latest summary**, when this side chat has not been given that one yet: the text of the newest summary of the orchestrator's current conversation (its newest `pi.compaction` head marker) as its model is given it, with when it was made. Its own state lines are as of that time, and the brief says so.
+5. **Its turns** since what this side chat was given last: at the first question, the turns since that summary (or since the conversation began); after, only the turns since the last brief, so nothing is given twice. A turn is an input that starts a run (the person's message, a wake) and all that follows it up to the next. Each turn is written out as lines:
+   - the person's words, and the orchestrator's: `[14:02] The person: …`, `[14:03] Orchestrator: …`; a steer is the person's words in the turn it steered;
+   - each tool call as one line, never its output: `[14:03] Orchestrator called delegate (agent: Forge, title: “Fix login”, wait: true): still running` (or `done`, `failed`, `refused`), naming at most three of its arguments, each value cut at 60 characters, the line at 200;
+   - a wake as one line, by its label: `[14:10] pi² woke it: sub-chat 15 “Tests” (Scout) failed`; a catch-up or a state block as one line with its count: `[14:10] pi² told it what changed (3)`;
+   - a picture or a file the person attached named, never sent; the model's thinking never.
+
+**Bounds**, chosen from what the orchestrator is: its conversation is summarised at 100,000 tokens by default ([3.3](#33-agents-and-templates-pi2agents)), so a context can hold that much since its summary, and the brief gives at most about a tenth of it:
+
+| What | At most | Past it |
+|---|---|---|
+| The summary | 16,000 characters | Cut at its end, with a line saying how much more there is and that `project_read` `transcript` reads the conversation itself |
+| The turns | the last 20 turns, and 24,000 characters in all | The newest kept; a line before them: "12 earlier turns since the summary are not given: project_read transcript reads them." |
+| One message of the person's or the orchestrator's | 2,000 characters | Cut at its end: "… (3,400 more characters)" |
+| One tool call's line | 200 characters | Cut |
+| The state block | as [6.4](#64-the-catch-up-and-the-state-block): each list whole up to 30 entries | "and N more; <tool> lists them", which the side chat reads with `project_read` |
+
+So the first brief is at most some 46,000 characters, about 11,500 tokens; a later one is the state block, a few lines of standing, and what the orchestrator said since. It is never the orchestrator's whole context, and never shares its prompt cache: the side chat's prompt begins differently from the orchestrator's.
+
+**What it was last given** is kept in a conversation document of the side chat's, `pi2.sideChatGiven { conversation: number | null; summary: number | null; through: number | null }` (the orchestrator's conversation, the summary's entry, and the last of its entries given), written in the brief's commit. When the project's current conversation is no longer the one recorded (Start fresh, a new orchestrator, one deleted), the brief says so ("The orchestrator started a fresh conversation, 42, since your last question.") and gives the new one's turns from its beginning, its state block as one line.
+
+**Masked.** Everything a brief or `project_read` gives from a conversation's transcript or a report (the summary, the turns, the standing, a part of a transcript, a report) is masked as a line sent to a paired device is (`maskKeys`, devices.ts; [iphone.md 5.7](iphone.md#57-what-is-never-sent-to-a-phone)): the key shapes pi² knows and the values of the secrets the engine knows. So a side chat is given nothing the person's own phone would not be shown of the same conversations, and no secret's value a worker came across. Files it reads with `read` are read as an agent with Read files reads them, unmasked.
+
+**Its model** is the orchestrator's: at each question, while it is not answering, it takes the model and thinking level the orchestrator's current conversation would take at its next message ([3.4](#34-which-agent-a-conversation-runs-as-runsas), `followedModel`): the orchestrator agent's own model while its provider offers it, else the default model for agents as it is then. With no conversation with the orchestrator, the one a new conversation of the orchestrator agent would start on. A run under way finishes on the model it has. No setting chooses another in this version.
+
+#### Its tools
+
+Exactly these, whatever the orchestrator agent's settings say: `read`, `list_files`, `find_files`, `search_files` (the access level Read files, [architecture.md](architecture.md#built-in-tools)), and `project_read`. Nothing else: no shell, no `write` or `edit`, no `write_document` or `present`, no `ask_user`, `needs_you`, `update_plan`, `work`, `reports`, `delegate`, `sub_chats`, `remember`, `forget`, project tool, schedule, web, browser, computer use, MCP server, code mode or reference file, and none of the orchestrator agent's variables. None of its tools asks, so a side chat never puts an approval under Needs you, and a call of any other tool is refused as a tool that does not exist.
+
+```ts
+project_read {
+	action: "work" | "item" | "pull_request" | "sub_chats" | "report" | "transcript";
+	states?: string[];   // work: as work list's
+	cursor?: string;     // work: as work list's
+	id?: number;         // item: a work item; pull_request: a pull request's number
+	chat?: number;       // report: a sub-chat; transcript: any conversation of the project
+	before?: number;     // transcript: the older part, from the number the last part ended with
+}
+```
+
+- `work`: the work list as `work` `list` answers it to the orchestrator ([5.7](#57-work-every-agent-of-a-project)), with the same `states` and `cursor`.
+- `item`: one item as `work` `show` answers it.
+- `pull_request` (GitHub only; on a list kept by pi² refused as `work` refuses `pull_request`): one pull request, read as `github.show { pull: true }` reads it, in plain lines: its title, state, branch and base, its checks in a word and each failed check by name with its page, its review, whether it can be merged, its text cut at 4,000 characters, and its last five comments cut at 1,000 each. This is how a side chat reads CI; a failed job's log is not given in this version.
+- `sub_chats`: the orchestrator's sub-chats as `sub_chats` `list` answers its current conversation (its earlier conversations' included, [5.8](#58-what-existing-tools-say-differently-in-a-project)), each with whether its last report has been delivered.
+- `report`: the report of sub-chat `chat`'s latest run, as `reports` `read` would give it (the run's answer, which sub-chat, how it ended, its `Used:` line); a run still going says so. A sub-chat with no report kept (not the orchestrator's, or delivered more than seven days ago) gives its last answer and says that it is not a kept report. It never calls `settle` ([3.10](#310-reports-and-waking-pi2reports-pi2wakes)): the report stays as it was, delivered or not, and so does its news.
+- `transcript`: a part of conversation `chat`'s transcript, written as the brief writes turns (words, tool calls as one line each, no tool output), newest part first, at most 16,000 characters a call; its last line gives the `before` for the part older than it, or says it is the beginning. `chat` is any conversation of the project that is not deleted: the orchestrator's current and earlier ones, sub-chats, other agents' conversations and their sub-chats, archived ones too. Never another project's, a chat, or a side chat: "Conversation 12 is not one of this project's."
+
+Each answer is plain lines, as `work`'s and `reports`' are, masked as above. The tool declares no object result.
+
+#### What a side chat never causes
+
+Each of these is a test (`engine/test/sidechat.ts`), with the orchestrator in each of its states: idle; answering; waiting in `delegate` with `wait: true`; waiting in `sub_chats` `wait`; waiting on an approval.
+
+1. No input, entry, wake, catch-up or queued message is placed in the orchestrator's conversation, or in any conversation but the side chat itself, by anything asked or answered in a side chat: their transcripts and inboxes are the same before and after.
+2. An orchestrator waiting in `delegate` or `sub_chats` `wait` is still waiting after a side chat's question and answer: the call has not returned, and no steer ended it ([architecture.md](architecture.md#a-message-while-an-agent-waits)).
+3. An orchestrator answering goes on answering: its run is not stopped, steered or queued into.
+4. The project's `news` is the same before and after, and no `pi2.toldOrchestrator` entry is written anywhere.
+5. `project_read` `report` leaves the report undelivered, `delivered: null`, and the orchestrator's next catch-up still names it.
+6. Nothing goes under Needs you: no item is added to the Inbox or to `pi2.needs`, and the `needs` event is not sent for it.
+7. `pi2.projects`, `pi2.work`, `pi2.github`'s intents, `pi2.changes`, `pi2.projectRules`, `pi2.memory`, `pi2.needs`, `pi2.reports` and `pi2.wakes` are the same before and after; nothing is written to GitHub. Only `github.json`, the listing's cache, may be read again.
+8. `admit` is not called: no start is made and no limit card put, and a side chat answers past a project's limit.
+9. It is in no list of the project: not among the `library` event's `conversations`, not in `activity`, not in the state block's `working`, not in any conversation's `sub_chats` list, and not in the `projects` event's `lastWords`.
+10. Its tools are exactly those above, whatever the orchestrator agent's settings: a conversation made with every tool switched on for the orchestrator agent is offered the same five.
+11. Carrying over leaves it alone: its sweeps of conversations with no `projectId` ([9.9](#99-conversations-made-later)) pass a side chat by, and its record keeps `sideChat` and no `projectId`.
+
+#### How it is counted
+
+- **Against the project's limits.** What a side chat spends is the project's: it is in `usage`'s `projects` row for its project, `today`, so in what `dailySpend` reads ([8.3](#83-limits-and-the-one-admission-check)), and that row's `sideChat: { cost, tokens }` says how much of `today` the project's side chats spent. It is under no agent in `usage`'s `agents`, not in `chats`, and not among `conversations`. Its model's use counts in the plan windows as any run's does, which `planShare` reads.
+- **It is never held back by them.** A question is the person's message, which a limit does not hold ([8.3](#83-limits-and-the-one-admission-check)); the day's budget of all of pi² refuses it as it refuses any message.
+
+#### Send to the Orchestrator
+
+The person's way back, from the app: **Send to the Orchestrator** on one of the side chat's messages, the person's own or an answer, sends its text to the project's current conversation with the orchestrator with `submit`, exactly as the hub's message field would send it at that moment (steering a run that is going, as a message does; with `projects.startFresh` first when the project has none, as the field does). An answer goes as "From the side chat:" and a blank line before its text; the person's own message goes as it is. It is an ordinary message of the person's from then on: it starts or steers the orchestrator's turn, ends a wait as any message does, gets the catch-up in front of it, and is what the orchestrator answers. The engine has no request of its own for it and treats it as any `submit`; the side chat is not told that it was sent.
+
+#### At a restart
+
+- A side chat is a conversation of pi durable, so its record, transcript, briefs and `pi2.sideChatGiven` survive. `sideChat.open` after a restart answers the same open side chat.
+- A brief is made in the commit that places its question, so a question placed before the engine stopped is not briefed again, and the next is briefed from what was recorded.
+- A run going when the engine stopped is picked up as any conversation's is. It wakes nobody either way.
+- Nothing puts an open side chat away by itself but the auto-archive setting, as it does any conversation idle that long, and a project archived or deleted (below).
+
+#### When the project changes
+
+- **Archived or deleted:** its open side chat is put away (archived, a run stopped) as soon as the engine has stored the project's change, and `projects.archive` and `projects.delete` are not refused for a side chat that is answering.
+- **Start fresh, a new orchestrator, its conversation deleted:** the next brief follows the project's current conversation, as above; the side chat stays open.
+- **The folder changed:** the side chat keeps the folder it was made in, as any conversation does ([9.6](#96-conversations-what-each-keeps)); a new side chat works in the new one.
+
+#### Left for later
+
+- **The phone.** pi² Remote gets nothing in this version: `sideChat.open` is the Mac's alone, nothing is added to what a device may send ([iphone.md 4.2](iphone.md#42-what-a-device-may-send)), and a phone is sent no open side chat (the `library` event's `conversations` never list one). A side chat put away is among the `archived` rows a phone is sent, as any archived conversation is, and takes no messages there either.
+- A cheaper model chosen in the project's settings; several side chats of one project; a side chat on the Dashboard's columns.
+- A failed job's log, the web, and searching side chats.
+- Sending something to an agent other than the orchestrator, and a side chat that acts.
 
 ## 7. Reach: what an agent can only ask for
 
@@ -1693,6 +1847,9 @@ Each thing the hub, the sidebar, the Dashboard and the pages under Shared show, 
 | Activity: the background commands left running in every conversation, with Output, Open (the conversation that started it, where it lives) and Stop; the models running on this Mac, with Open and Stop. The agents' runs are on Now and the Dashboard, the restart notice is the Dashboard's and the hub's (#645), schedules are each project's Settings tab's (#656). A view of its own (`ActivityPage`) | `background`, `background.stop`; `local.running`, `local.stop` |
 | Usage, with a part "By project, today": each project's spend today, its sub-chats' included. The other parts are of all time; `usage`'s `projects` has only today, the amount a project's daily limit is held to. A project's spend of all time would need the engine to send a `total` beside `today` for each project, which its ledger of each conversation's spend could give | `usage` (`projects`) |
 | What waits for the person, outside a conversation: Now, the Dashboard and the menu bar item, and the Dashboard the limit notices; there is no Inbox page. The `inbox` event is read for the cards in a conversation's page | `needs`; `limits`; `inbox` |
+| The side chat ([6.7](#67-the-side-chat), [design/projects.md](design/projects.md#the-hub)): a pane of the hub's board side, beside the orchestrator's conversation, opened from the button beside the orchestrator's message field, View › Side Chat (⇧⌘J) and the palette; its brief as a folded line; Stop while it answers; Send to the Orchestrator on each of its messages; closing its pane puts it away. The hub's panes (`project.<id>.panes`, 10.1) keep a side chat's pane without its number, and a pane brought back asks `sideChat.open` again. Opened from anywhere else (a link, the restart notice), an open side chat opens in its project's hub, and one put away in the Archive's reader | `sideChat.open`; the conversation itself (`conversation.open`, `submit`, `abort`, the state's `sideChat`); `conversation.archive`; for Send to the Orchestrator, `submit` to `projects`' `conversation`, with `projects.startFresh` first when it is null |
+| A side chat put away, in the Archive under its project, to read and delete (it has no Restore) | `library` (archived rows' `sideChat`) |
+| Usage's "By project, today": how much of each project's spending was its side chats' | `usage` (`projects`' `sideChat`) |
 | Stop All, at the end of the Dashboard's line (the watched projects' runs), in its View menu (⌥⌘.) and in the palette (every agent's run), after a confirmation naming how many; chats are left alone | `activity`; `abort` for each, parents first |
 | Limit notices under the Dashboard's line, a line each with Details, Show Usage and Dismiss, the notice's card when unfolded | `limits` (`notices`); `limits.dismiss` |
 | The engine's restart notice as a banner over the Dashboard, or over a hub: what was picked up and the commands and set-ups cut off, under Details; Dismiss | `recovery`; `recovery.dismiss` |
@@ -1739,6 +1896,17 @@ Each piece below is shared by several parts of the engine. It has one home, whic
 | The `project_rules` section | `projectrules.ts` | — |
 | The `memory` section's project notes, `remember` and `forget` in a project | `knowledge.ts`, `projectnotes.ts` | — |
 | `scripts/test-copy`'s project commands, `PI2_SHOW` and `PI2_HUB` values, `PI2_GH` in its allowlist | `scripts/test-copy`, the app's `TestCopyControl.swift` | — |
+| The side chat (6.7): its record, `sideChat.open`, the `side_chat` section, `project_read`, the brief and `pi2.sideChatGiven` | `sidechat.ts` | main.ts's `placeInput` setting calls it, beside orchestrator.ts's; orchestrator.ts gives it the state block |
+
+**`sidechat.ts`.** The side chat (6.7, #1271) is `engine/src/sidechat.ts`, a feature of its own, with its test `engine/test/sidechat.ts`. It touches the files of others only at these seams, which the issue that builds it adds:
+
+- **The brief.** main.ts's `placeInput` setting calls `placeSideChatInput(tx, id, now)` after orchestrator.ts's `placeInput`; it does nothing in any conversation that is not a side chat, so every other conversation is placed exactly as before. It takes the orchestrator's model for the side chat there too, in place of `followAgent`, which gives a side chat nothing (it is in no project). orchestrator.ts exports the state block made in a commit without clearing anything, over `snapshotOf` and `stateText`, and the orchestrator's standing (its watches, its run, its waits) as the state block's `working` reads them.
+- **What it is offered.** A side chat's tools are fixed, as a chat's are (`chatTools` in main.ts): main.ts gives it `sideChatTools()` from sidechat.ts wherever it would give an agent's (`syncTools`), and no feature's `toolNames` is asked for it. Its access is Read files, set as it is made.
+- **What the apps are sent.** appevents.ts leaves an open side chat out of `library`'s `conversations` and puts `sideChat` on its archived row; conversationevents.ts puts `sideChat` on its state and leaves side chats out of `search`; `activity` leaves out their runs. usage.ts and projectspend.ts count a side chat's spending with `sideChat.projectId`'s project, and `sideChat` on each project's row; the `agents`, `chats` and `conversations` of `usage` leave it out. The brief's entry is drawn as a folded line opening to its text, "pi² told the side chat how the project stands (14:20)", through transcript.ts's `toItem`, as the state block's is.
+- **What it refuses.** main.ts refuses `conversation.unarchive`, `conversation.fork` and `conversation.configure` of a side chat, in the words of 6.7.
+- **The project's changes.** A project archived or deleted puts its open side chat away, read from the commit to `pi2.projects` as needs.ts reads a project deleted.
+- **Carrying over.** carryover.ts's sweeps of conversations with no `projectId` (`made`, and the sweep at start) pass by a conversation with `sideChat`.
+- **Who may send it.** `sideChat.open` is in `OPEN_TO_ANY` and in `MAC_ONLY` ("the side chat is the Mac's for now") in `engine/src/answers.ts`, an owner's path (`.github/CODEOWNERS`), and named in [iphone.md 4.2](iphone.md#42-what-a-device-may-send)'s row of what is the Mac's alone.
 
 **`projects.ts`.** What the table does not say of the pieces in `engine/src/projects.ts`:
 
@@ -1920,6 +2088,7 @@ What the design left open, or did not say exactly enough to build, and what this
 31. **A limit is checked at the moment of starting, not reserved**, and allowing a `startAgents` approval allows the start, not passing a limit.
 32. **A worker asks the person in its own name, and carries on** (#507; agreed by the owner on 2026-11-20, with the five answers suggested in #570). (1) A worker's question or decision goes under Needs you with `needs_you`, in its own name, and the worker carries on. (2) Once the worker's run has ended, the answer wakes the conversation that handed it the work at once, rather than waiting as a line in its next catch-up: the person has just acted. (3) The card names the agent, its sub-chat, and the piece of work when the run was assigned one. (4) It holds for a sub-chat of any project agent, not only of the orchestrator: the answer's route is the same. (5) `ask_user` stays offered to a worker in a project, for what cannot wait. The answer reaches the worker while its run is going, and the worker is never started again for it ([3.9](#39-needs-you-pi2needs-and-the-inbox), [5.5](#55-needs_you-the-orchestrators-and-agents-own-conversations)).
 33. **A schedule of a project is a schedule of one of its agents** (#656): no field says its project, and no new kind of run is made. Today's schedules gain the project's copy of their template beside it (`projectAgentId`), as conversations do (decision 3), and only where that project and copy exist; the run of one with neither is carried as it is made, as before. A run with the orchestrator is a conversation of its own, and the orchestrator is not told of it.
+34. **A side chat knows what the orchestrator knows, reads, and tells no one** (#1271; the orchestrator's decisions of 2 December 2026, on the owner's word that it decides such things; [6.7](#67-the-side-chat)). (1) It answers on the orchestrator agent's own model, with no setting for another yet; its spending is the project's, shown as the side chat's. (2) It is given the state block made fresh, the orchestrator's latest summary and its most recent turns, within the bounds of 6.7 (the words, tool calls as one line each, no tool output), never the whole context; and the project's rules and notes, which the orchestrator is given at every request. (3) A brief made fresh goes in front of each question, as an entry rather than a prompt section, so each answer is from now. (4) It reads sub-chats' reports without delivering them, and a bounded part of any of the project's transcripts at a time. (5) The phone gets nothing in this version. (6) What it is given of conversations is masked as a phone's lines are. It is a conversation of its own kind (`sideChat` in place of `projectId`), not a project conversation with exceptions: every place that reads `projectId` (the news a message makes, a project's tools and sections, its lists) leaves it out by construction, rather than each needing to be taught to. Only what looks for conversations *without* a `projectId` must be taught: carrying over's sweeps, which would otherwise carry it into a project.
 
 ## 14. Questions for the owner
 
