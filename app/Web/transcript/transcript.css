@@ -2107,8 +2107,7 @@ html.narrow .pa-item figcaption {
  * opens the phone's answer card as the choices do, and the full screen's foot with its versions. The Mac's page never
  * has these elements.
  */
-.pa-page-line,
-.pa-open-note {
+.pa-page-line {
 	margin: 4px 0 0;
 	font-size: 12px;
 	line-height: 1.4;
@@ -2131,46 +2130,8 @@ html.narrow .pa-item figcaption {
 	cursor: pointer;
 }
 
-/* A phone that opens pages (#1294): Open the page under a page's picture, dimmed while the Mac is out of reach. */
-.pa-open {
-	margin-top: 8px;
-}
-
-.pa-open .pa-open-page {
-	display: block;
-	width: 100%;
-	min-height: 38px;
-	border-radius: 9px;
-	font-size: 15px;
-}
-
-#lightbox .pa-open .pa-open-page {
-	border-color: transparent;
-	background: var(--acc);
-	color: var(--on-acc);
-	font-weight: 600;
-}
-
-#lightbox .pa-open .pa-open-page:disabled {
-	opacity: 0.45;
-	cursor: default;
-}
-
-#lightbox .pa-open-note {
-	color: rgba(255, 255, 255, 0.75);
-}
-
 html.narrow #lightbox.gallery {
 	padding-bottom: calc(132px + env(safe-area-inset-bottom));
-}
-
-/* Room for Open the page in the foot, and the line under it while the Mac is out of reach. */
-html.narrow #lightbox.gallery:has(.pa-open) {
-	padding-bottom: calc(184px + env(safe-area-inset-bottom));
-}
-
-html.narrow #lightbox.gallery:has(.pa-open-note) {
-	padding-bottom: calc(206px + env(safe-area-inset-bottom));
 }
 
 #lightbox .lightbox-status {
