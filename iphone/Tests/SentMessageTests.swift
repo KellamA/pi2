@@ -55,6 +55,48 @@ struct SentMessageTests {
         #expect(submits.count == 1, "only the new session's message: \(submits)")
     }
 
+    /// `stop()` forgets the session's waiting lines by itself (#1254, item 122, from #1287's read). In the test above the
+    /// client is on the session's transport, so its end at `stop()` closes the client, which lets the transport go
+    /// (`EngineSession.retry`), and `cancelled(_:)` empties the lines too: either alone passes it. Here no client was
+    /// started on the transport, so its end tells nobody and `cancelled(_:)` is never called: only `stop()` itself can
+    /// forget the line.
+    @Test func aLineWaitingForAChannelGoesAtStopWithNoClientToLetItGo() async throws {
+        let paired = try await ConnectionTests.paired(TestMac.Rules(takesMessages: true))
+        defer { paired.mac.stop() }
+        let connection = try ConnectionTests.connection(paired)
+        defer { connection.stop() }
+        let transport = connection.transport()
+        connection.start()
+        #expect(await Wait.until { ConnectionTests.isConnected(connection) && transport.isAttached })
+
+        paired.mac.rules.withLock { $0.unanswered = .max }
+        paired.mac.dropChannels()
+        #expect(await Wait.until { !ConnectionTests.isConnected(connection) })
+        let stale = "written-with-no-client"
+        var line = try JSONSerialization.data(withJSONObject: [
+            "id": 9_999, "method": "submit",
+            "params": ["id": 1, "text": "waits for a channel", "mode": "queue", "requestId": stale] as [String: Any],
+        ])
+        line.append(0x0A)
+        transport.send(line)
+
+        connection.stop()
+        #expect(transport.ended != nil)
+        paired.mac.rules.withLock { $0.unanswered = 0 }
+        let next = connection.transport()
+        #expect(next !== transport)
+        let app = AppSession()
+        app.start(next, as: .connecting)
+        connection.start()
+        #expect(await Wait.until { ConnectionTests.isConnected(connection) && app.engine.status == .connected })
+        let outcome = ConnectionTests.submit("typed in the next session", through: app)
+        #expect(await Wait.until { outcome() != nil })
+        #expect(outcome() == .sent)
+        let submits = paired.mac.state.withLock { $0.submits }
+        #expect(!submits.contains(stale), "the stopped session's line never reached the Mac: \(submits)")
+        #expect(submits.count == 1, "\(submits)")
+    }
+
     @Test func aLineWaitingForAChannelGoesWithTheCallsTheClientLetGo() async throws {
         // The channel drops; a message is sent and waits for a channel; the Mac is out of reach, and the client moves to
         // the store's last state, which fails the call and sends the message again into the Outbox (#1254). The person
