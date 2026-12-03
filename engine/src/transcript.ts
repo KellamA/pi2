@@ -11,6 +11,7 @@ import { CARRY_ON_ENTRY } from "./limitwait.ts";
 import { LOCAL_RETRY_ENTRY } from "./localrun.ts";
 import { NETWORK_RESUMED_ENTRY } from "./networkwait.ts";
 import { projectItem } from "./orchestrator.ts";
+import { sideChatItem } from "./sidechat.ts";
 import { SUBCHATS_ENTRY, subChatsMarker } from "./subchats.ts";
 import { THINKING_RETRY_ENTRY } from "./thinkingretry.ts";
 import { WAKE_ENTRY, WAKE_NOTE, wakeMarker, wakeMarkerDetails, wakeNoteMarker } from "./wakes.ts";
@@ -96,8 +97,9 @@ export function toItem(entry: EntryRecord): Item | undefined {
 		return { id, kind: "marker", text: wakeMarker(entry.data), details };
 	}
 	if (entry.kind === WAKE_NOTE) return { id, kind: "marker", text: wakeNoteMarker(entry.data) };
-	// What a project's orchestrator is told, and the line in a conversation the person wrote to (orchestrator.ts).
-	const told = entry.kind.startsWith("pi2.") ? (projectItem(entry) ?? githubItem(entry)) : undefined;
+	// What a project's orchestrator is told, and the line in a conversation the person wrote to (orchestrator.ts); a side
+	// chat's brief (sidechat.ts).
+	const told = entry.kind.startsWith("pi2.") ? (projectItem(entry) ?? githubItem(entry) ?? sideChatItem(entry)) : undefined;
 	if (told !== undefined) return told;
 	const message = entry.model?.[0] as (AssistantLike & { role?: string; toolCallId?: string; toolName?: string; isError?: boolean }) | undefined;
 	if (message === undefined) return undefined;

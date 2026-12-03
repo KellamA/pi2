@@ -228,30 +228,35 @@ const agentName = (id: string | undefined) => (id === undefined ? "an agent that
 const outcomeWords = (outcome: NonNullable<Report["ended"]>["outcome"]) => (outcome === "answered" ? "answered" : outcome === "failed" ? "failed" : "was stopped");
 const where = (conversation: number, conversations: Record<string, Meta>) => (conversations[String(conversation)]?.parent === undefined ? `conversation ${conversation}` : `sub-chat ${conversation}`);
 
-/** One line for an item under Needs you, as the state block shows it. */
-function needLine(item: ReturnType<typeof needItems>[number], conversations: Record<string, Meta>): string {
-	const quoted = (text: string) => `“${oneLine(text, 120)}”`;
+/** What a caller masks a text with before it is cut: nothing for the orchestrator's own; a side chat's (sidechat.ts) masks keys. */
+type Mask = (text: string) => string;
+const asItIs: Mask = (text) => text;
+
+/** One line for an item under Needs you, as the state block shows it; each text given `mask` before it is cut. */
+function needLine(item: ReturnType<typeof needItems>[number], conversations: Record<string, Meta>, mask: Mask = asItIs): string {
+	const cut = (text: string, most: number) => oneLine(mask(text), most);
+	const quoted = (text: string) => `“${cut(text, 120)}”`;
 	switch (item.kind) {
 		case "question":
 			return `${item.id} question ${quoted(item.question)}`;
 		case "decision":
 			return `${item.id} decision ${quoted(item.question)}`;
 		case "reach":
-			return `${item.id} a request to ${oneLine(item.change.summary, 120)}`;
+			return `${item.id} a request to ${cut(item.change.summary, 120)}`;
 		case "rule":
 			return `${item.id} a proposed rule ${quoted(item.text)}`;
 		case "limit":
-			return `${item.id} a start past a limit: ${oneLine(item.limit.reason, 120)}`;
+			return `${item.id} a start past a limit: ${cut(item.limit.reason, 120)}`;
 		case "approval": {
 			const command = (item.arguments as { command?: unknown } | null)?.command;
-			const what = item.tool === "bash" && typeof command === "string" ? `command \`${oneLine(command, 100)}\`` : item.tool;
+			const what = item.tool === "bash" && typeof command === "string" ? `command \`${cut(command, 100)}\`` : item.tool;
 			return `an approval for ${item.agentName ?? "an agent"}'s ${what} (${where(item.conversationId, conversations)})`;
 		}
 	}
 }
 
 /** The project as it stands, read in the commit `tx` that gives it (the Inbox and who is working, as they are now). */
-async function snapshotOf(tx: Tx, project: Project, news: readonly News[], now: number): Promise<StateSnapshot> {
+async function snapshotOf(tx: Tx, project: Project, news: readonly News[], now: number, mask: Mask = asItIs): Promise<StateSnapshot> {
 	const conversations = host?.conversations() ?? {};
 	const waitOf = host?.features.find((feature) => feature.limitWaitOf !== undefined)?.limitWaitOf;
 	const working: StateSnapshot["working"] = Object.entries(conversations)
@@ -266,7 +271,7 @@ async function snapshotOf(tx: Tx, project: Project, news: readonly News[], now: 
 		.sort((a, b) => a.chat - b.chat);
 	const needs = needItems()
 		.filter((item) => item.projectId === project.id)
-		.map((item) => ({ id: item.id, kind: item.kind, line: needLine(item, conversations), conversation: item.conversationId }));
+		.map((item) => ({ id: item.id, kind: item.kind, line: needLine(item, conversations, mask), conversation: item.conversationId }));
 	const reports = ((await tx.doc(Reports)).projects[project.id] ?? [])
 		.filter((report) => report.ended !== null && report.delivered === null)
 		.sort((a, b) => a.ended!.at - b.ended!.at || a.submissionId - b.submissionId)
@@ -308,6 +313,64 @@ export async function placeInput(tx: Tx, conversationId: number, now: number): P
 	const rest = news.filter((each) => !told.cleared.has(each.id));
 	if (rest.length === 0) delete doc.news[project.id];
 	else doc.news[project.id] = rest;
+}
+
+/**
+ * The state block of `project` as it stands in the commit `tx`, read the same way as the orchestrator's, clearing no news
+ * and delivering no report: for a side chat's brief (sidechat.ts, 6.7), which may read documents only there. `mask` is
+ * applied to each text the block cuts before it is cut (the questions, commands and reasons under Needs you); a piece
+ * of news was cut when it was made, which the caller must allow for.
+ */
+export async function stateNow(tx: Tx, project: Project, now: number, mask: Mask = asItIs): Promise<string> {
+	const doc = await tx.doc(Projects);
+	return stateText(await snapshotOf(tx, project, doc.news[project.id] ?? [], now, mask));
+}
+
+/** What the orchestrator of a project is doing now (6.7's brief): its run, its waits, and what will wake it. */
+export type Standing = {
+	/** Its current conversation; null when the project has none (one deleted counts as none). */
+	conversation: number | null;
+	now:
+		| { kind: "none" }
+		| { kind: "answering"; since: number }
+		| { kind: "person"; needs: string[] }
+		| { kind: "limit"; until: number | null }
+		| { kind: "idle" }
+		| { kind: "error"; reason: string };
+	/** The tool calls of its run still going, by their call ids: what it waits on. */
+	going: { callId: string; name: string }[];
+	/** What will wake it: each watch on its current conversation, by its label (wakes.ts). */
+	watches: string[];
+};
+
+/**
+ * The orchestrator's standing, read in the commit `tx` from documents and what the engine holds in memory (the Inbox,
+ * the waits for a provider's limit, when its run was first seen), as the state block's `working` reads its sub-chats'.
+ * The needs are given `mask` before they are cut; an error's reason is whole, for the caller to mask and then cut.
+ */
+export async function orchestratorStanding(tx: Tx, project: Project, now: number, mask: Mask = asItIs): Promise<Standing> {
+	const conversations = host?.conversations() ?? {};
+	const id = project.conversation;
+	const meta = id === null ? undefined : conversations[String(id)];
+	if (id === null || meta === undefined || meta.deleted === true) return { conversation: null, now: { kind: "none" }, going: [], watches: [] };
+	const live = await tx.doc(LiveDoc, id as unknown as ConversationId);
+	const going = (live.tools ?? []).filter((slot) => slot.status !== "done").map((slot) => ({ callId: slot.callId, name: slot.name }));
+	const watches = Object.values((await tx.doc(Wakes)).watching)
+		.filter((watch) => watch.conversationId === id)
+		.sort((a, b) => a.startedAt - b.startedAt)
+		.map((watch) => watch.label);
+	const waitOf = host?.features.find((feature) => feature.limitWaitOf !== undefined)?.limitWaitOf;
+	let state: Standing["now"];
+	if (live.run !== undefined) {
+		const needs = needItems().filter((item) => item.blocking && item.conversationId === id);
+		const wait = waitOf?.(id);
+		if (needs.length > 0) state = { kind: "person", needs: needs.map((item) => needLine(item, conversations, mask)) };
+		else if (wait !== undefined) state = { kind: "limit", until: wait.until ?? null };
+		else state = { kind: "answering", since: since.get(id) ?? now };
+	} else if (live.runFailure !== undefined && live.runFailure.reason !== "aborted") {
+		state = { kind: "error", reason: live.runFailure.detail ?? live.runFailure.reason.replace(/_/g, " ") };
+	} else state = { kind: "idle" };
+	return { conversation: id, now: state, going, watches };
 }
 
 /**

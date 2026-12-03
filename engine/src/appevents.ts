@@ -27,8 +27,9 @@ export const announceActivity = coalesced(() => activityEvent());
 export function libraryEvent() {
 	const conversations = Object.entries(library.conversations)
 		// Sub-chats are listed too, pointing at their parent, unless either of them was archived or deleted. A chat's
-		// versions are not: the chat stands for them.
-		.filter(([, meta]) => meta.version !== true && !isPutAway(meta) && (meta.parent === undefined || !isPutAway(library.conversations[String(meta.parent)])))
+		// versions are not: the chat stands for them. Nor is an open side chat (docs/projects.md 6.7), which its project's hub
+		// opens with `sideChat.open` and nothing else lists.
+		.filter(([, meta]) => meta.version !== true && meta.sideChat === undefined && !isPutAway(meta) && (meta.parent === undefined || !isPutAway(library.conversations[String(meta.parent)])))
 		.map(([id, meta]) => ({
 			id: Number(id),
 			title: meta.title,
@@ -74,6 +75,8 @@ export function libraryEvent() {
 			chat: isChat(meta),
 			pinned: meta.pinned === true,
 			projectId: meta.projectId ?? null,
+			// A side chat put away: the project it was beside (6.7). Its projectId, agentId and parent are null.
+			...(meta.sideChat === undefined ? {} : { sideChat: { projectId: meta.sideChat.projectId } }),
 		}))
 		.sort((a, b) => b.archivedAt - a.archivedAt);
 	return { event: "library", conversations, archived, autoArchiveDays: settings.autoArchiveDays ?? null };
@@ -112,6 +115,8 @@ export function announceInbox() {
 export function activityEvent() {
 	const waiting = new Set(inbox.list().map((item) => item.conversationId));
 	const runs = [...working]
+		// A side chat's run is in no list of a project's, nor in Activity (docs/projects.md 6.7).
+		.filter((id) => library.conversations[String(chatOf(id))]?.sideChat === undefined)
 		.map((id) => {
 			// A chat's version shows as the chat, which is what the app can open.
 			const shown = chatOf(id);

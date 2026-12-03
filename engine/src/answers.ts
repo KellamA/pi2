@@ -233,6 +233,7 @@ const OPEN_TO_ANY = new Set([
 	"presented.page", // reads a presented page's list of files, its manifest, which the engine made
 	"projects.carryOver", // a dry run alone since carrying over runs by itself at the update (#715): it changes nothing
 	"reports.wake", // waking never widens; the limits bound it
+	"sideChat.open", // a side chat reads and changes nothing, and making one starts nothing (projects.md 6.7)
 	"wakes.cancel",
 	"wakes.resume",
 	"work.list",
@@ -787,6 +788,8 @@ const MAC_ONLY: Record<string, string> = {
 	"devices.acceptPresenceKey": "devices.*", // a phone never accepts its own new Face ID key, nor another's (3.2)
 	"devices.refusePresenceKey": "devices.*",
 	"devices.startAgain": "devices.*", // unpairs every device: the person's, at the Mac (#917)
+	// The side chat (projects.md 6.7): pi² Remote gets nothing of it in this version.
+	"sideChat.open": "the side chat is the Mac's for now",
 	// The handlers the table does not name, listed for the owner in #673's pull request.
 	"github.show": NOT_NAMED,
 	"settings.setAgentDefault": NOT_NAMED,

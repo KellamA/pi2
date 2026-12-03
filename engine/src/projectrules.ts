@@ -156,6 +156,9 @@ function section(projectId: string, orchestrator: boolean): string | undefined {
 	return last === undefined ? undefined : `<${KEY}>\n${lines.join("\n")}\n</${KEY}>`;
 }
 
+/** The rules section as `orchestrator` or another agent of the project is given it: for a side chat's (sidechat.ts, 6.7). */
+export const projectRulesSection = (projectId: string, orchestrator: boolean): string | undefined => section(projectId, orchestrator);
+
 /** Separate places in FEATURES for the prompt (6.1) and the greeting (4.4). */
 export const projectRulesPrompt: Feature = (host) => ({
 	sections: [{
