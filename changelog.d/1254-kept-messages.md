@@ -1,2 +1,4 @@
 ### Fixed
+- On iPhone, a message or an answer left in pi²'s relay for your Mac whose day ran out with no word from your Mac showed "Not sent", though your Mac may have taken it, and sending it again could send it twice. It now says pi² can't tell whether your Mac got it, above the message field and in the Outbox's line; "Not sent" is kept for what never left the phone.
+- On iPhone, "Left in pi²'s relay for your Mac" and "Waiting for your Mac" could stay up after the time your Mac could still take the message, until the Outbox next tried to send. They now change as soon as that time has passed.
 - On iPhone, just as pi² switched to what it last saw of your Mac, a kept line of a kind this version does not know could be taken for your Mac's reply to an answer you had just given, so that an answer kept in the Outbox was said to be refused.

@@ -73,7 +73,26 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// What the person reads of an item that may have reached the Mac's mailbox, once the Mac can no longer take it.
+    /// Kept as its state's words (`.notSent(unsaid)`), by which the item is told apart (`takenNotKnown`): changing them
+    /// would leave the items already kept with the old words read as not sent.
     static let unsaid = "Your Mac did not say whether it took this before it was too late. Check on your Mac before sending it again."
+
+    /// Whether the phone cannot tell if the Mac took it: handed to the mailbox, its lifetime ended with no receipt
+    /// (`unsaid`). It may well have been taken, so it is not shown as "Not sent", which would lead the person to send
+    /// it again (#1254, item 123).
+    var takenNotKnown: Bool { state == .notSent(Self.unsaid) }
+
+    /// What it is marked once its lifetime has ended at `date` (`Outbox.expire`), or nil while the Mac can still take
+    /// it, or once it is not sent already: not sent, for one that waited; that the Mac did not say, for one in the
+    /// mailbox, or handed to it (`expired`).
+    func lateState(at date: Date) -> State? {
+        guard isExpired(at: date) else { return nil }
+        switch state {
+        case .waiting, .sending: return .notSent(expired)
+        case .inMailbox: return .notSent(Self.unsaid)
+        case .notSent: return nil
+        }
+    }
 
     /// Its parameters, to send.
     var parameters: [String: Any] {

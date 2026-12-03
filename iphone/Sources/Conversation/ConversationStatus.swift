@@ -24,8 +24,12 @@ struct ConversationStatus: Equatable {
             case waiting
             /// Left in the Mac's mailbox at pi²'s relay, with no receipt from the Mac yet.
             case inRelay
-            /// Not sent: the Mac refused it, or it waited too long. Its text is in the Outbox, to send again.
+            /// Not sent: the Mac refused it, or it waited too long without leaving the phone. Its text is in the Outbox, to
+            /// send again.
             case notSent
+            /// Handed to the Mac's mailbox, and its lifetime ended with no word from the Mac (`OutboxItem.takenNotKnown`):
+            /// the Mac may have taken it, so it is not said to be not sent (#1254, item 123).
+            case notKnown
         }
 
         let id: String
@@ -92,7 +96,7 @@ struct ConversationStatus: Equatable {
     }
 
     /// What the screen reads of the engine's view of the conversation, and of the Outbox's items (`kept`, the whole
-    /// Outbox: this reads its messages to this conversation).
+    /// Outbox as it is shown now, `Outbox.shown`: this reads its messages to this conversation).
     static func make(
         conversationID: Int, state: ConversationState?, agentName: String?, outgoing: [OutgoingMessage], connected: Bool,
         inbox: [InboxItem], needs: [TranscriptFeed.Need], archivedInLibrary: Bool, models: [ModelInfo], chat: Bool = false,
@@ -153,6 +157,7 @@ struct ConversationStatus: Equatable {
             let (kind, label): (Chip.Kept, String) = switch item.state {
             case .waiting, .sending: (.waiting, "Waiting for your Mac")
             case .inMailbox: (.inRelay, "Left in pi²’s relay for your Mac")
+            case .notSent where item.takenNotKnown: (.notKnown, "Can’t tell if your Mac got it")
             case .notSent: (.notSent, "Not sent")
             }
             status.chips.append(Chip(id: "kept-\(item.id)", kind: .kept(kind), label: label, summary: item.summary))

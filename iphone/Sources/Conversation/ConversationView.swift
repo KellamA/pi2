@@ -50,7 +50,7 @@ struct ConversationView: View {
         let status = ConversationStatus.make(
             conversationID: conversationID, state: state, agentName: agent?.name, outgoing: engine.outgoing[conversationID] ?? [],
             connected: engine.status == .connected, inbox: engine.inbox, needs: engine.conversationNeeds,
-            archivedInLibrary: archivedRow != nil, models: engine.allModels, chat: isChat, kept: outbox?.items ?? []
+            archivedInLibrary: archivedRow != nil, models: engine.allModels, chat: isChat, kept: outbox?.shown ?? []
         )
         #if DEBUG
         if let sample = ConversationSample.current { return sample.status(over: status) }
