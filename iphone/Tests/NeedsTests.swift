@@ -511,6 +511,37 @@ struct NeedsTests {
         func cancel() { handler = nil }
     }
 
+    /// **A line of an event the app does not know is never a reply** (#1254, item 117, from #1285's read): the cache keeps
+    /// such lines with all their keys and replays them as it starts, in the turn after the client moved to it. One with
+    /// a top-level `id` and an `error` answered the call made in that turn under the same number, so an answer the
+    /// cache had just written to the Outbox was said to be refused, in words the Mac had sent. It is kept now, as the
+    /// cache's own answer says.
+    @Test func aReplayedEventWithAnIdAnswersNoCall() async throws {
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+        defer { try? folder.remove() }
+        let store = PhoneStore(folder: folder)
+        store.open(key: SymmetricKey(size: .bits256))
+        defer { store.close() }
+        let outbox = Outbox(store: store)
+        var lines = Data()
+        for id in 0..<200 {
+            lines.append(try JSONSerialization.data(withJSONObject: ["event": "probe\(id)", "id": id, "error": "PROBE: refused"]))
+            lines.append(0x0A)
+        }
+        store.take(lines: lines)
+        #expect(String(decoding: store.cache.stateLines, as: UTF8.self).contains("PROBE"), "the cache keeps them, to replay")
+
+        // On a channel first, then moved to the cache, which stays `connected` across the move; the answer is sent at
+        // once, before the cache's replay.
+        let session = AppSession()
+        session.start(OutboxAnswerEnd(), as: .connected(.home))
+        #expect(await Wait.until { session.engine.status == .connected })
+        session.start(CachedTransport(store.cache, outbox: outbox), as: .outOfReach(lastSeen: nil))
+        let sent = await NeedAnswering.deliver(.question("Everyone"), to: "n1", through: session.engine, outbox: outbox)
+        let item = try #require(outbox.items.first)
+        #expect(sent == .kept(item.id), "\(sent)")
+        #expect(item.isPending)
+    }
 
     /// `PI2_NEEDS_PRESS=<need id>:<answer>`: the answer named, as the card's own button sends it, for each kind.
     @Test func aPressNamesTheAnswerItsCardWouldSend() throws {
