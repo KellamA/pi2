@@ -215,6 +215,8 @@ func run(pictures: URL?) async {
     await dnsPrefetch()
     await panels(listener: listener, net: net)
     await phoneAdditionsHold()
+    await redefiningPages(listener: listener, net: net)
+    await frameFirstDocument(listener: listener)
     await messageHandlers()
     await processEnds()
     await networkSwitch(listener: listener, net: net)

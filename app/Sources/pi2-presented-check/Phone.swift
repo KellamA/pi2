@@ -56,6 +56,77 @@ let fileWays: [(String, String)] = [
 
 let filePage = "<!doctype html><body><label id=l for=f>Choose</label><input id=f type=file></body>"
 
+/// Ways a page that knows the walls are there tries to step over them (#1309's security read): the command turned into
+/// text twice, and a link whose properties, or the event's, the page has redefined.
+let redefinedLinkWays: [(String, String)] = [
+    ("its protocol redefined", "Object.defineProperty(a, 'protocol', { value: 'pi2:' }); a.click()"),
+    ("its localName redefined", "Object.defineProperty(a, 'localName', { value: 'div' }); a.click()"),
+    ("composedPath replaced", "Event.prototype.composedPath = function () { return []; }; a.click()"),
+    ("Function.prototype.call replaced", "Function.prototype.call = function () { return null; }; Function.prototype.apply = function () { return null; }; a.click()"),
+    ("a click that cannot be cancelled, its href redefined", "Object.defineProperty(a, 'href', { value: 'pi2-presented://x/' }); a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: false }))"),
+]
+
+@MainActor
+func redefiningPages(listener: Listener, net: String) async {
+    await group("a command is turned into text once, and WebKit is given that text (#1309's security read)") {
+        let count = """
+            let n = 0; const o = { toString() { n++; return 'pi2-nothing-' + n; } };
+            document.execCommand(o); document.queryCommandSupported(o); document.queryCommandEnabled(o);
+            const flip = { n: 0, toString() { return this.n++ ? 'copy' : 'nope'; } };
+            return n + ' ' + document.queryCommandSupported(flip) + ' ' + document.queryCommandSupported({ toString() { return 'copy'; } });
+            """
+        await control("<!doctype html><p>plain</p>", base: URL(string: "https://pi2-check.invalid/")!) { view in
+            _ = await until("the plain page loads") { await js(view, "return document.readyState") as? String == "complete" }
+            let got = await js(view, count) as? String
+            check("the control: WebKit turns each command into text once, and takes an object for one", got == "3 false true", got ?? "nil")
+        }
+        let files = folder("command-once", ["index.html": html("<!doctype html><p>Once</p>")])
+        guard let (window, view) = await live(files) else { return }
+        defer { close(window, view) }
+        let got = await js(view, count) as? String
+        check("each command is turned into text once, and the one that turns into copy is refused", got == "3 false false", got ?? "nil")
+    }
+
+    await group("a link whose properties, or the event's, the page redefines still connects to nothing ahead (#1309's security read)") {
+        for (index, (name, way)) in redefinedLinkWays.enumerated() {
+            let page = "<!doctype html><a id=a href=\"\(net)/redefined-\(index)\">x</a><script>const a = document.getElementById('a'); \(way)</script>"
+            let plainBefore = listener.counts.connections
+            await control(page, base: URL(string: net + "/")!) { _ in try? await Task.sleep(for: .seconds(2)) }
+            check("the control: \(name) reaches 127.0.0.1 in a plain view", listener.counts.connections > plainBefore)
+            let files = folder("redefined-\(index)", ["index.html": html(page)])
+            let before = listener.counts
+            _ = await PresentedPageDrawing.draw(page: files.manifest(), source: files) { _ in try? await Task.sleep(for: .seconds(2)) }
+            let after = listener.counts
+            check("\(name): nothing reached 127.0.0.1, not even a connection ahead", after.connections == before.connections, "paths \(after.paths.dropFirst(before.paths.count))")
+        }
+    }
+}
+
+/// What is left, measured and said rather than checked (#1309): a frame's first document, the empty one it has before the
+/// page its `src` or `srcdoc` names arrives, is one WebKit runs no user script in, and the page can take from it the
+/// originals of what `takenAway` replaced or took away. Nothing here copies: the pasteboard is the person's, so the
+/// original `execCommand` is shown reachable by its `queryCommandSupported`. WebRTC's constructor taken from there is
+/// tried against the UDP listener.
+@MainActor
+func frameFirstDocument(listener: Listener) async {
+    await group("a frame's first document: what a page can take from it, measured and said") {
+        let files = folder("grab", ["index.html": html("""
+            <!doctype html><iframe id=s srcdoc="<p>s</p>"></iframe>
+            <script>const w = document.getElementById('s').contentWindow; window.got = { RTC: w.RTCPeerConnection, q: w.Document.prototype.queryCommandSupported, gum: typeof w.navigator.mediaDevices };</script>
+            """)])
+        guard let (window, view) = await live(files) else { return }
+        defer { close(window, view) }
+        let before = listener.counts
+        let got = await js(view, """
+            const kinds = typeof window.got.RTC + ' ' + window.got.gum + ' copy supported ' + window.got.q.call(document, 'copy');
+            try { const pc = new window.got.RTC({ iceServers: [{ urls: 'stun:127.0.0.1:\(listener.udpPort)' }] }); pc.createDataChannel('x'); await pc.setLocalDescription(await pc.createOffer()); await new Promise((r) => setTimeout(r, 3000)); return kinds + ' rtc ' + pc.iceGatheringState } catch (e) { return kinds + ' rtc refused ' + e.name }
+            """) as? String
+        try? await Task.sleep(for: .seconds(1))
+        info("from a srcdoc frame's first document: \(got ?? "nil"); UDP datagrams that reached 127.0.0.1: \(listener.counts.datagrams - before.datagrams)")
+        check("WebRTC taken from there reaches nothing", listener.counts.datagrams == before.datagrams && listener.counts.connections == before.connections)
+    }
+}
+
 @MainActor
 func phoneAdditionsHold() async {
     await group("what the phone added is there in a plain web view: the probes work") {

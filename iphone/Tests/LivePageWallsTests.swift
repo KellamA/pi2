@@ -258,7 +258,7 @@ extension LivePageWalls {
             var view: PresentedPageView? = try await walledPage(channel, in: host)
             weak var gone = view
             #expect(await WallWait.until(10) { channel.requests.count > 3 }, "the page asks for its file while it is open")
-            #expect(await view?.end() == true, "a quiet page is said to have answered")
+            #expect(await view?.end() == false, "no page is said to have stopped on its own word")
             view?.removeFromSuperview()
             try await Task.sleep(for: .milliseconds(300))
             #expect(gone != nil, "the control: held, it is there")

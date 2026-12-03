@@ -158,8 +158,12 @@ extension LivePageWalls {
             #expect(after.presented == before.presented && after.windows == before.windows, "\(after.presented)")
             for what in ["an alert, not shown", "a confirmation, answered no", "a prompt, answered with nothing"] {
                 #expect(view.record.answeredRequests.contains(what), "\(view.record.answeredRequests)")
-                #expect(told.contains(what), "the strip is told: \(told)")
             }
+            // The strip is told the first time of each kind: the prompt, which the page had not asked before, once,
+            // and nothing more however often the page asks again.
+            #expect(told == ["a prompt, answered with nothing"], "the strip is told: \(told)")
+            _ = await pageScript(view, "for (let i = 0; i < 200; i++) { alert('again'); prompt('again'); } return 0")
+            #expect(told == ["a prompt, answered with nothing"], "the strip is told: \(told.count) times")
         }
 
         static let askingNames = [
@@ -319,9 +323,10 @@ extension LivePageWalls {
             walled.close()
         }
 
-        /// Walls 11 and 13: a video plays in the page and never takes the screen, by `play()` without `playsinline`,
-        /// `webkitEnterFullscreen` on a video made from a canvas's stream, or `requestFullscreen`; picture in picture is
-        /// not there. A plain view (as the walled one was before #1294) plays it full screen in the system's player.
+        /// Walls 11 and 13: a video never plays and never takes the screen, by `play()`, `webkitEnterFullscreen` on a
+        /// clip or a video made from a canvas's stream, or `requestFullscreen`; picture in picture is not there. Media
+        /// playback is suspended (#1309). A plain view (as the walled one was before #1294) plays it full screen in the
+        /// system's player; `aVideoNeverPlaysWhateverThePageDoes` has the control with inline playback allowed.
         @Test func aVideoNeverTakesTheScreen() async throws {
             // A clip the test makes, and a video made from a canvas's stream.
             let page = """
@@ -340,7 +345,7 @@ extension LivePageWalls {
                   try { await Promise.race([v.play(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
                   try { v.webkitEnterFullscreen(); } catch {}
                   await new Promise((r) => setTimeout(r, 1000));
-                  shown.push(String(v.webkitDisplayingFullscreen) + ' ' + v.hasAttribute('playsinline'));
+                  shown.push(String(v.webkitDisplayingFullscreen) + ' ' + v.paused);
                 }
                 return shown.join(', ');
                 """
@@ -378,7 +383,7 @@ extension LivePageWalls {
             defer { view.close(); view.removeFromSuperview() }
             let windows = onScreen().windows
             let played = await pageScript(view, play) as? String
-            #expect(played == "false true, false true", "full screen and playsinline, of each: \(played ?? "nil")")
+            #expect(played == "false true, false true", "full screen, and still paused (playback suspended), of each: \(played ?? "nil")")
             let asked = await pageScript(view, element) as? String
             #expect(asked?.hasPrefix("refused") == true, "\(asked ?? "nil")")
             let absent = await pageScript(view, "const v = document.getElementById('w'); return [typeof v.webkitEnterFullscreen, typeof v.requestPictureInPicture, typeof v.webkitSetPresentationMode, typeof document.documentElement.requestFullscreen].join(' ')") as? String
@@ -422,8 +427,8 @@ extension LivePageWalls {
             let info = try #require((WKContextMenuElementInfo.self as NSObject.Type).init() as? WKContextMenuElementInfo)
             #expect(await view.webView(view, contextMenuConfigurationFor: info) == nil)
             await showSelectionMenu(view)
-            #expect(view.selectionMenu.contains("Copy") && view.selectionMenu.contains("Look Up"), "\(view.selectionMenu)")
-            for title in ["Share…", "Translate", "Search Web", "Writing Tools", "AutoFill", "Scan Text", "Learn…", "Copy Link with Highlight"] {
+            #expect(view.selectionMenu.contains("Copy"), "\(view.selectionMenu)")
+            for title in ["Look Up", "Share…", "Translate", "Search Web", "Writing Tools", "AutoFill", "Scan Text", "Learn…", "Copy Link with Highlight"] {
                 #expect(!view.selectionMenu.contains(title), "the selection's menu has \(title): \(view.selectionMenu)")
             }
             try await Task.sleep(for: .seconds(1))
@@ -561,7 +566,7 @@ extension LivePageWalls {
                 let answering = await view.end()
                 view.removeFromSuperview()
                 #expect(ContinuousClock.now - done < .milliseconds(1500), "\(name): Done took \(ContinuousClock.now - done)")
-                #expect(answering == !name.hasPrefix("a script that never yields"), "\(name): end said \(answering)")
+                #expect(!answering, "\(name): end said the page had stopped, on nothing but its word")
                 #expect(view.isEnding)
                 let asked = channel.requests.count
                 try await Task.sleep(for: .seconds(name.contains("for a while") ? 4 : 1))

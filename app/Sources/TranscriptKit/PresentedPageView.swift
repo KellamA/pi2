@@ -27,10 +27,11 @@ import UIKit
 ///
 /// On the phone (docs/design/iphone-presenting.md, "The walls of the page's view on iOS", #1294) it is the same view, live
 /// alone, with what iOS adds: a file input opens nothing (WebKit there puts up its own menu of the photo library, the
-/// camera and Files, which only `runOpenPanelWith` on iOS 18.4 and later, and `takenAway` before that, keep away),
-/// videos play inline and never take the screen, a long press shows no menu, the selection's menu keeps only what
-/// edits and looks up, and no WebKit call that is not public is compiled in: what `end` does on the Mac with one is
-/// left out, and a page that does not answer is said to be still running.
+/// camera and Files, which only `runOpenPanelWith` on iOS 18.4 and later holds natively, and `takenAway`, a weaker
+/// wall, before that), media playback is suspended so that no video can take the screen, a long press shows no menu,
+/// the selection's menu keeps only what edits, and no WebKit call that is not public is compiled in: what `end` does
+/// on the Mac with one is left out, and a closed page is not known to have stopped unless WebKit says its process
+/// ended. On both, media playback is suspended for every page.
 ///
 /// "Allow network for this page" is a live view made with `network: true`, the person's choice in the window alone,
 /// for one view: its rule list lets https and secure WebSockets through (never plain http or ws) but to this Mac and the
@@ -166,7 +167,17 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         isInspectable = true
         #endif
         self.loadEnded = loadEnded
+        suspendMedia()
         loadEntry()
+    }
+
+    /// No video or sound of the page's ever plays, by its scripts or by the person (wall 11): WebKit's own suspension,
+    /// which nothing in the page can lift. A video that never plays never takes the screen: measured on iOS 27.2 with
+    /// a video's own `play()`, one from another script world, the person's tap on its controls standing in, and
+    /// `webkitEnterFullscreen` on a paused one (#1294). A page's videos and sounds are not even sent to a phone; on the
+    /// Mac they show their first frame. Asked again after the page's process ends and it is loaded anew.
+    private func suspendMedia() {
+        setAllMediaPlaybackSuspended(true, completionHandler: nil)
     }
 
     @available(*, unavailable)
@@ -268,22 +279,21 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         return number.int32Value
     }
     #else
-    /// Closes the view for good, and says whether nothing of its page is known to be still running: whether the page
-    /// answered, within `wait` and at most a second, just before it was closed.
+    /// Closes the view for good, and says whether its page's process is known to have ended: true only when WebKit has
+    /// said so (`webViewWebContentProcessDidTerminate`), never on the page's word. False is "not known": the process may
+    /// still be running, and spinning. The caller takes the view out of its window and lets go of it.
     ///
     /// The phone calls no WebKit method that is not public (docs/design/iphone-presenting.md, wall 16), and no public
-    /// call ends a web content process or names it. In a simulator, a page that spins keeps its process at a full core
-    /// after its view is closed, stopped, taken out of its window and let go, under every `inactiveSchedulingPolicy`
-    /// (#1294's measurements). So a page that was not answering is said to be still running, and the phone opens no
-    /// other until pi² has been to the background once. The caller takes the view out of its window and lets go of it.
+    /// call ends a web content process or names it (#1294's measurements, iOS 27.2): letting go of the view ends the
+    /// process of a page that is idle within a second, and not that of one that spins, whether it spins already or
+    /// begins to as it is let go (in `pagehide`), through a minute and the app going to the background in a simulator.
+    /// An answer the page gave just before is no proof: a page that answered and then spun on `pagehide` was said to
+    /// have stopped (the security read of #1309). So the phone treats every closed page as maybe still running, and
+    /// opens no other until pi² has been to the background once.
     public func end(wait: Duration = .seconds(1)) async -> Bool {
         isEnding = true
-        let answering = await answers(within: min(wait, .seconds(1)))
         close()
-        // A page that answers is replaced by an empty one, which stops its scripts and timers; one that does not
-        // answer would never take it in.
-        if answering { loadHTMLString("", baseURL: nil) }
-        return answering
+        return processEnded
     }
 
     /// No process id on the phone: that would need a call that is not public (wall 16).
@@ -321,10 +331,8 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = navigationAction.request.url else { return .cancel }
         let main = navigationAction.targetFrame?.isMainFrame
-        // Once ended, the page is only ever taken away: an empty page of the app's own (`end` on the phone).
-        if isEnding {
-            return main == true && url.absoluteString == "about:blank" && navigationAction.navigationType == .other ? .allow : .cancel
-        }
+        // Once ended, nothing more is loaded.
+        if isEnding { return .cancel }
         if navigationAction.shouldPerformDownload {
             answered("a download, not made")
             return .cancel
@@ -384,6 +392,7 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        processEnded = true
         // Ended on purpose: never loaded again.
         if isEnding {
             processGone?()
@@ -399,15 +408,22 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
             return
         }
         reloads += 1
+        processEnded = false
+        suspendMedia()
         loadEntry()
     }
 
+    /// WebKit said the page's process ended, and no other has been started for it since.
+    private var processEnded = false
+
     // MARK: Nothing that asks the person
 
-    /// Keeps what was asked and refused for the findings, and tells the phone's strip.
+    /// Keeps what was asked and refused for the findings, and tells the phone's strip the first time of each kind: a
+    /// page that asks in a loop is not drawn a line each time.
     private func answered(_ what: String) {
+        let first = !record.answeredRequests.contains(what)
         record.answered(what)
-        onAnswered(what)
+        if first { onAnswered(what) }
     }
 
     public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
@@ -432,6 +448,13 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
 
     public func webView(_ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
         answered("the camera or the microphone, denied")
+        return .deny
+    }
+
+    /// The location, from iOS 27 and macOS 27, where WebKit asks: denied without asking, behind `takenAway`'s.
+    @available(iOS 27.0, macOS 27.0, *)
+    public func webView(_ webView: WKWebView, requestGeolocationPermissionFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo) async -> WKPermissionDecision {
+        answered("the location, denied")
         return .deny
     }
 
@@ -490,9 +513,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         nil
     }
 
-    /// The selection's menu keeps what edits the page's own text and Look Up, and loses what would put up a sheet of
-    /// the system's or leave pi² with the page's words (Share, Translate, Search Web, Writing Tools, AutoFill, Scan Text
-    /// with the camera): `menuKept`.
+    /// The selection's menu keeps what edits the page's own text, and loses what would put up a sheet of the system's or
+    /// leave pi² with the page's words (Look Up, whose sheet offers web results and Search Web, Share, Translate, Writing
+    /// Tools, AutoFill, Scan Text with the camera): `menuKept`.
     override public func buildMenu(with builder: any UIMenuBuilder) {
         super.buildMenu(with: builder)
         guard builder.system == .context else { return }
@@ -503,21 +526,15 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     /// What the selection's menu last offered, once trimmed: each item's title, for the tests (a unit test cannot press).
     public private(set) var selectionMenu: [String] = []
 
-    /// The menus of the selection's menu that stay, by identifier: editing (Cut, Copy, Paste, Select All), Look Up, and
-    /// the page's own text styles. Everything else at its top is taken out, so a menu a later iOS adds is out too.
-    static let menuKept: Set<UIMenu.Identifier> = [.standardEdit, .lookup, .format, .textStyle, .writingDirection]
+    /// The menus of the selection's menu that stay, by identifier: editing (Cut, Copy, Paste, Select All) and the page's
+    /// own text styles. Everything else at its top is taken out, so a menu a later iOS adds is out too. Look Up is out
+    /// (the security read of #1309): its sheet offers web results and Search Web, and telling it from Translate in its
+    /// menu needs UIKit's private selectors' names.
+    static let menuKept: Set<UIMenu.Identifier> = [.standardEdit, .format, .textStyle, .writingDirection]
 
-    /// Within Look Up's menu: its first item alone, which is Look Up as iOS 27 builds that menu (Look Up, Translate,
-    /// Find; measured, #1294). The items are told apart otherwise only by their actions, whose names (`_define:`,
-    /// `_translate:`) are UIKit's private selectors, which wall 16 keeps out of the binary. If a later iOS put another
-    /// item first, the phone's tests, which look for Look Up and no Translate, fail.
     static func trim(_ builder: any UIMenuBuilder) {
         builder.replaceChildren(ofMenu: .root) { children in
             children.filter { ($0 as? UIMenu).map { menuKept.contains($0.identifier) } ?? false }
-        }
-        builder.replaceChildren(ofMenu: .lookup) { children in
-            guard let first = children.first, !(first is UIMenu) else { return [] }
-            return [first]
         }
     }
 
