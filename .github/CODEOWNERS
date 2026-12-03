@@ -143,16 +143,15 @@
 # What holds the notification extension's inbox (`Push/PushInbox.swift`, the owner's) to its rules (#1254): a notice
 # whole or not at all, no link followed, what it does not know removed, and what the store's merge takes from it.
 /iphone/Tests/PushInboxMergeTests.swift @KellamA
-# The walls of the view a presented page runs in on the phone, scripts on (#1294, docs/design/iphone-presenting.md, "The
-# walls of the page's view on iOS"): the view and its delegates, the rules and the script taken away in every frame, and
-# the scheme handler that serves only the page's files, shared with the Mac's window; with the tests that hold each wall
-# against a hostile page in a simulator. A weakened wall, or a weakened test, would let a page an agent wrote reach the
-# network, the phone's permissions, its pasteboard or pi²'s own bar unreviewed.
+# The walls of the Mac's window a presented page runs in (docs/design/presenting.md, "A page an agent wrote is
+# untrusted"; #964, #1309's security read): the view and its delegates, the rules and the script taken away in every
+# frame, the scheme handler that serves only the page's files, and how many pages may have a process at once. A weakened
+# wall would let a page an agent wrote reach the network, the Mac's permissions or more than its own files unreviewed.
+# The phone builds none of them (#1294: pictures only).
 /app/Sources/TranscriptKit/PresentedPageView.swift @KellamA
 /app/Sources/TranscriptKit/PresentedPage.swift @KellamA
 /app/Sources/TranscriptKit/PresentedSchemeHandler.swift @KellamA
 /app/Sources/TranscriptKit/PresentedProcesses.swift @KellamA
-/iphone/Tests/LivePageWalls*.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
 # and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.

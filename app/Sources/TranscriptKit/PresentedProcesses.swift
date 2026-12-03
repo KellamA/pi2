@@ -1,4 +1,5 @@
-
+// The Mac's alone, as `PresentedPageView` is.
+#if os(macOS)
 import Foundation
 
 /// How many presented pages may have a web content process of their own at once, in the whole app: offscreen drawings
@@ -90,3 +91,4 @@ public final class PresentedProcesses {
         }
     }
 }
+#endif

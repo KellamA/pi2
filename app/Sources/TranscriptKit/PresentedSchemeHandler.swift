@@ -1,4 +1,5 @@
-
+// The Mac's alone, as `PresentedPageView` is.
+#if os(macOS)
 import Foundation
 import WebKit
 
@@ -9,8 +10,8 @@ import WebKit
 @MainActor
 final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
     let origin: String
-    /// By the bytes of each path: Swift's `String` compares canonically, so `café.txt` would find `café.txt`. A path is
-    /// served only if it is the manifest's own text, byte for byte.
+    /// By the bytes of each path: Swift's `String` compares canonically, so a decomposed `café.txt` would find
+    /// `café.txt`. A path is served only if it is the manifest's own text, byte for byte.
     private let files: [[UInt8]: PresentedFile]
     private let source: any PresentedFiles
     /// Tasks WebKit has stopped: answering one after that raises an exception.
@@ -20,7 +21,7 @@ final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
     /// The Content-Security-Policy every response carries: the network-off one unless the view was made with the network.
     let policy: String
     /// Set when the view is closed: from then on every request is not found, and nothing more is asked of the files'
-    /// source, whatever the page goes on doing (a page that spins or reloads itself may outlive its view).
+    /// source.
     var isClosed = false
 
     init(page: PresentedPage, source: any PresentedFiles, origin: String, policy: String = PresentedPagePolicy.contentSecurityPolicy) {
@@ -84,3 +85,4 @@ final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
         return text.count > 200 ? String(text.prefix(200)) + "…" : text
     }
 }
+#endif
