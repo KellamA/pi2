@@ -61,6 +61,12 @@ struct PushMailbox: OutboxCourier {
     /// Every item, one handed to the mailbox before among them: it goes only this way, or the general courier's.
     func carries(_ item: OutboxItem) -> Bool { true }
 
+    /// In Face ID's fallback mode each put asks Face ID, so the round puts only what the person asked for just now: the
+    /// answer they tapped, not the rest of the Outbox (#1254, item 64).
+    func putsAskFaceID() async -> Bool {
+        await ends()?.presence.asksFaceIDEachSignature ?? false
+    }
+
     /// The relay not ready within `ready`'s wait: the round stops before the mark, with the words `notReady` gives.
     func readyToPut() async -> String? {
         await ready() ? nil : Self.unreachable

@@ -122,6 +122,19 @@ struct OutboxCard: View {
                         .buttonStyle(.bordered)
                 }
                 .controlSize(.small)
+            } else if item.state == .waiting, outbox.putsWaitForThePerson {
+                // Each put in pi²'s relay asks Face ID here (4.3's fallback), so nothing goes there unless the person asks
+                // (#1254, item 64).
+                Text(Self.waitsForYou)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Button("Send now") { act { try outbox.sendNow(item.id) } }
+                        .buttonStyle(.borderedProminent)
+                    Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
+                        .buttonStyle(.bordered)
+                }
+                .controlSize(.small)
             } else if item.state == .waiting {
                 Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
                     .buttonStyle(.bordered)
@@ -133,6 +146,9 @@ struct OutboxCard: View {
         .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 14))
         .accessibilityElement(children: .contain)
     }
+
+    /// What a waiting item says while each put in the relay asks Face ID (`Outbox.putsWaitForThePerson`).
+    static let waitsForYou = "On this iPhone, Face ID is asked for each thing left in pi²’s relay, so this goes there only when you tap Send now. It also goes once your Mac can be reached."
 
     private var kindTitle: String {
         switch item.kind {

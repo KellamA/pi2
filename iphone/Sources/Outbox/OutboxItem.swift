@@ -70,6 +70,11 @@ struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
     /// The latest the Mac may take it from its mailbox, as its puts left it (`handed(at:)`, #1254, item 128). Nil in items
     /// kept before it existed (`macTakesUntil` then reckons it), and in ones never handed there.
     var mailboxUntil: Date? = nil
+    /// When the person last asked for it to go (#1254, item 64): as they wrote it, sent it again, or pressed Send now in
+    /// the Outbox. Where each put in the mailbox asks Face ID (4.3's fallback), only an item asked for just now is put
+    /// (`Outbox.isAsked`), and the mark is taken off as it is handed to the mailbox, so that no later round asks Face ID
+    /// for it again. Nil in items kept before it existed.
+    var askedAt: Date? = nil
 
     /// How long the Mac takes it after it was written (4.3): an hour for one that widens reach, else a day. Past it, no
     /// round hands it over; one already in the mailbox may still be taken for a while (`macTakesUntil`).
@@ -246,10 +251,13 @@ extension OutboxItem {
         guard JSONSerialization.isValidJSONObject(params),
               let json = try? JSONSerialization.data(withJSONObject: params, options: [.sortedKeys]),
               let text = String(data: json, encoding: .utf8) else { return .failure(.notKept) }
-        return .success(OutboxItem(
+        var item = OutboxItem(
             id: newID(), kind: kind, method: method, params: text, widens: widens, writtenAt: date, summary: summary,
             conversation: conversation, state: .waiting, tries: 0
-        ))
+        )
+        // Written by the person, or sent again: their own act.
+        item.askedAt = date
+        return .success(item)
     }
 
     /// Why the Outbox did not take a request.

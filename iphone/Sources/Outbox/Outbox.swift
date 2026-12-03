@@ -120,6 +120,33 @@ final class Outbox {
     /// How many the phone cannot tell whether the Mac took (`OutboxItem.takenNotKnown`, #1254, item 123). As shown.
     var notKnownCount: Int { shown.filter(\.takenNotKnown).count }
 
+    // MARK: - The person's own act (#1254, item 64)
+
+    /// How long after the person asked for an item to go (`OutboxItem.askedAt`) a round may still put it in the mailbox
+    /// where each put asks Face ID: the act's round starts a second after it, and may wait for the round ahead of it
+    /// (`roundWait`), for the relay, or for the relay's hold after a put it did not take (30 seconds).
+    static let askedFor: TimeInterval = 60
+
+    /// Whether the person asked for `item` to go just now (`askedFor`): where each put asks Face ID, only such an item is
+    /// put in the mailbox (`OutboxCourier.putsAskFaceID`), never one a round the person did not start would put.
+    func isAsked(_ item: OutboxItem) -> Bool {
+        guard let asked = item.askedAt else { return false }
+        let since = now().timeIntervalSince(asked)
+        return since >= 0 && since <= Self.askedFor
+    }
+
+    /// Set by the connection: while the Mac is out of reach, each put in its mailbox asks Face ID (4.3's fallback), so
+    /// what waits goes there only when the person asks (`sendNow`), and the Outbox's screen says so.
+    var putsWaitForThePerson = false
+
+    /// The person asks for an item that waits to go now (the Outbox's Send now): where each put asks Face ID, it is put
+    /// in the mailbox by the next round, and asks Face ID once for it (#1254, item 64).
+    func sendNow(_ id: String) throws {
+        guard items.contains(where: { $0.id == id && $0.isPending }) else { throw StoreError("That is no longer waiting in the Outbox.") }
+        let date = now()
+        guard update(id, { $0.askedAt = date }) else { throw StoreError("The Outbox could not be saved.") }
+    }
+
     /// Has what reads `shown` read it again, on the Outbox's clock now (#1254, item 127): `shown` is read as a screen is
     /// drawn, and nothing draws a screen again when an item's time passes, so one left open, under the lock or in the
     /// background, would keep its old words when seen again. Called as pi² returns to the foreground. Changes nothing
@@ -219,8 +246,14 @@ final class Outbox {
         expire(into: &report)
         var handed: Set<String> = []
         let mailbox = courier.putsInMailbox
+        // Where each put asks Face ID, only what the person asked for just now goes (#1254, item 64): the rest waits, as
+        // it is, for their next act or for the channel.
+        let onlyAsked = mailbox ? await courier.putsAskFaceID() : false
+        let goes = { [unowned self] (item: OutboxItem) in
+            item.isPending && courier.carries(item) && (!onlyAsked || self.isAsked(item))
+        }
         // Read afresh each time: the person may add or remove items while one is on its way.
-        while let found = items.first(where: { $0.isPending && !handed.contains($0.id) && courier.carries($0) }) {
+        while let found = items.first(where: { !handed.contains($0.id) && goes($0) }) {
             handed.insert(found.id)
             // Past its own lifetime nothing more is handed over: marked as `expire` marks it.
             if found.isExpired(at: now()) {
@@ -237,7 +270,7 @@ final class Outbox {
                 return report
             }
             // Read again after that wait: the person may have removed it, a receipt settled it, or the store closed.
-            guard let next = items.first(where: { $0.id == found.id && $0.isPending && courier.carries($0) }) else { continue }
+            guard let next = items.first(where: { $0.id == found.id && goes($0) }) else { continue }
             let was = (mailbox: next.mailbox, handedAt: next.handedAt, until: next.mailboxUntil)
             // Kept as handed over before it goes, so that if the app stops now it is sent again with the same id, and,
             // for the mailbox, only through the mailbox, and is not offered to be sent again while the Mac may still take
@@ -247,6 +280,8 @@ final class Outbox {
                 if mailbox {
                     $0.mailbox = true
                     $0.handed(at: now())
+                    // The person's act is spent on this put: no later round asks Face ID for it again (#1254, item 64).
+                    $0.askedAt = nil
                 }
             }) else { break }
             let outcome = await courier.deliver(next)

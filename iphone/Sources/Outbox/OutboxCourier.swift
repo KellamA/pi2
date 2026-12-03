@@ -22,14 +22,30 @@ protocol OutboxCourier {
     /// Whether it carries `item` now: one the Outbox passes over waits, as it is, for a courier that does, and the round
     /// goes on with the next. By default, every item but one handed to the mailbox before, which goes only that way.
     func carries(_ item: OutboxItem) -> Bool
+    /// For a courier that `putsInMailbox`: whether each item it puts asks Face ID, as every presence signature does in
+    /// Face ID's fallback mode (4.3, `PresenceSession.Mode.checkPerConnection`). The Outbox then hands it only what the
+    /// person asked for just now (`Outbox.isAsked`, #1254, item 64), so that Face ID is never asked for something they did
+    /// not just do. Asked once, as a round begins. By default, no.
+    func putsAskFaceID() async -> Bool
 }
 
 extension OutboxCourier {
     var putsInMailbox: Bool { false }
 
+    func putsAskFaceID() async -> Bool { false }
+
     func readyToPut() async -> String? { nil }
 
     func carries(_ item: OutboxItem) -> Bool { item.mailbox != true }
+}
+
+extension PresenceSigning {
+    /// Whether each presence signature asks Face ID: the session is in 4.3's fallback mode, from the start
+    /// (`PresenceSession.Mode.chosen`) or since one check proved not to sign again on this phone (`fellBack`).
+    @MainActor
+    var asksFaceIDEachSignature: Bool {
+        (self as? PresenceSession)?.mode == .checkPerConnection
+    }
 }
 
 /// What came of handing an item to the Mac.

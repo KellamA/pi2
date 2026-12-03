@@ -104,6 +104,9 @@ final class RemoteConnection {
     /// How long after the Outbox changes a round starts: a notification action's answer, written to the Outbox and sent
     /// to the mailbox by its own round at once (`PushActions`, #691), goes by that round, which says what came of it.
     @ObservationIgnored var mailboxSettle: Duration = .seconds(1)
+    /// Whether each put in the mailbox asks Face ID (4.3's fallback, #1254, item 64): read from the session's presence
+    /// signatures (`PresenceSigning.asksFaceIDEachSignature`) unless a check says.
+    @ObservationIgnored var putsAskFaceID: (@MainActor () -> Bool)?
     /// The relay path a stop left open while an attach sent over it waits for the Mac's answer (#1169): stopped once every
     /// stop's hold on it has ended (`holds`), unless `start` took it back for the next session first.
     @ObservationIgnored private var lingering: RelayPath?
@@ -513,21 +516,29 @@ final class RemoteConnection {
     /// Puts in the Mac's mailbox what waits for it, if the courier carries any of it now (`MailboxCourier.carries`): one
     /// round at a time, through the Outbox, which marks each item it hands over as one for the mailbox alone.
     private func sendThroughMailbox(_ trigger: MailboxTrigger) {
+        // In Face ID's fallback mode a put asks Face ID, so a round puts only what the person asked for just now (#1254,
+        // item 64): one they did not start (the relay coming ready, the Mac's word changing, a retry) puts nothing, and
+        // the Outbox's screen offers Send now for what waits.
+        let faceIDEachPut = putsAskFaceID?() ?? keys.presence.asksFaceIDEachSignature
+        if let outbox = mailbox?.outbox, outbox.putsWaitForThePerson != (faceIDEachPut && macAway) {
+            outbox.putsWaitForThePerson = faceIDEachPut && macAway
+        }
         guard mailboxOpen, let mailbox, mailbox.store.isOpen else { return }
         if trigger == .relayReady || trigger == .retry {
             mailboxHeld = false
             mailboxSettled = []
         }
         guard !mailboxHeld else { return }
-        let courier = mailboxCourier(mailbox)
-        let carried = Set(mailbox.outbox.items.filter { $0.isPending && courier.carries($0) }.map(\.id))
+        let courier = ConnectionMailboxCourier(inner: mailboxCourier(mailbox), asksFaceID: faceIDEachPut)
+        let outbox = mailbox.outbox
+        let goes = { (item: OutboxItem) in item.isPending && courier.carries(item) && (!faceIDEachPut || outbox.isAsked(item)) }
+        let carried = Set(outbox.items.filter(goes).map(\.id))
         guard !carried.isEmpty, !carried.isSubset(of: mailboxSettled) else { return }
         guard !mailboxRound else {
             mailboxAgain = true
             return
         }
         mailboxRound = true
-        let outbox = mailbox.outbox
         Task { [weak self] in
             let report = await outbox.send(through: courier)
             guard let self else { return }
@@ -535,7 +546,7 @@ final class RemoteConnection {
             if !report.inMailbox.isEmpty || !report.notSent.isEmpty || report.stopped != nil {
                 self.log.notice("Outbox to the mailbox: \(report.inMailbox.count) put, \(report.notSent.count) not sent\(report.stopped == nil ? "" : ", stopped", privacy: .public)")
             }
-            self.mailboxSettled = Set(outbox.items.filter { $0.isPending && courier.carries($0) }.map(\.id))
+            self.mailboxSettled = Set(outbox.items.filter(goes).map(\.id))
             if report.stopped != nil { self.holdMailbox() }
             if self.mailboxAgain {
                 self.mailboxAgain = false
@@ -564,6 +575,19 @@ final class RemoteConnection {
             macAway: { [weak self] in self?.macAway ?? false },
             put: { [weak self] item, id, presence in await self?.putForOutbox(item, id: id, presence: presence) ?? .notSent },
             now: mailbox.now, sealed: mailbox.sealed)
+    }
+
+    /// `MailboxCourier`, saying whether each of its puts asks Face ID (#1254, item 64), so that the Outbox hands it only
+    /// what the person asked for just now while it does.
+    private struct ConnectionMailboxCourier: OutboxCourier {
+        let inner: MailboxCourier
+        let asksFaceID: Bool
+
+        var putsInMailbox: Bool { inner.putsInMailbox }
+        func readyToPut() async -> String? { await inner.readyToPut() }
+        func carries(_ item: OutboxItem) -> Bool { inner.carries(item) }
+        func putsAskFaceID() async -> Bool { asksFaceID }
+        func deliver(_ item: OutboxItem) async -> OutboxDelivery { await inner.deliver(item) }
     }
 
     /// One Outbox item, sealed, into the Mac's mailbox on the session's relay path.
