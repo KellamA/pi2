@@ -9,6 +9,12 @@ export type SpendDoc = {
 	conversations?: Record<string, DailySpend>;
 };
 export const noSpend = (): Amount => ({ cost: 0, tokens: 0 });
+
+/**
+ * The project whose spending a conversation's is: its own, or, for a side chat, the project it is beside (docs/projects.md
+ * 6.7, "How it is counted"), which is in no project as anything else counts them.
+ */
+export const spendingProject = (meta: { projectId?: string; sideChat?: { projectId: string } } | undefined): string | undefined => meta?.projectId ?? meta?.sideChat?.projectId;
 export const dayKey = (at = new Date()) => `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
 
 export function conversationSpend(prior: DailySpend | undefined, total: Amount, day: string, seed: boolean = false): DailySpend {

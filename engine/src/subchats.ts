@@ -327,6 +327,116 @@ export const SUB_CHATS_DESCRIPTION =
 	"One waiting on the person's approval or question is not stopped. Commands it left running in the background go on, as after the person's Stop (archiving it stops them); if its answer was to come to you, its report comes instead, saying it was stopped. Continue it with delegate and its number.\n" +
 	"- wait: wait for the next sub-chat you started with `wait: false` (or one of `chats`) to finish, and get its answer here instead of being woken for it; those already finished come at once.";
 
+/** What `sub_chats` `list` is given: the tool's arguments it reads. */
+type ListArgs = { chats?: number[]; archived?: boolean; usage?: boolean; cursor?: number; with_worktree?: boolean };
+
+/**
+ * `sub_chats` `list` for conversation `caller`, as its agent is answered it: for the tool, and for a side chat's
+ * `project_read` `sub_chats` (sidechat.ts, docs/projects.md 6.7), which reads the orchestrator's through its own `api`.
+ * It changes nothing.
+ */
+export async function listSubChats(host: Host, api: ToolExecutionApi, caller: number, args: ListArgs, context: Context): Promise<ToolExecutionResult> {
+	const all = host.conversations();
+	// An orchestrator's are those of its earlier conversations too, still working or not archived (docs/projects.md, 5.8).
+	const earlier = earlierOf(caller);
+	const fromEarlier = earlier.flatMap((root) => subChatsOf(all, root).filter((id) => !isArchived(all[String(id)]) && !isArchived(all[String(all[String(id)]?.parent)])));
+	const mine = [...subChatsOf(all, caller), ...fromEarlier];
+	/** For an orchestrator: whether a sub-chat's last report was given to it (reports.ts). */
+	const reported = (id: number) => {
+		if (orchestratorOf(caller) === undefined) return "";
+		const report = latestReport(id);
+		if (report === undefined || report.ended === null) return "";
+		return report.delivered === null ? " Its last report has not been read yet." : " Its last report was given to you.";
+	};
+	const parentWorktree = await worktreeOf(api, caller, context);
+	const agentOf = (id: number) => host.agentOf(id as unknown as ConversationId)?.name ?? "an agent that was deleted";
+	const action = "list";
+	// Those archived on their own; a sub-chat of an archived one goes with it.
+	const archived = mine.filter((id) => isArchived(all[String(id)]));
+	const goneWith = (id: number) => archived.includes(all[String(id)]?.parent ?? -1);
+	const listed = mine.filter((id) => !archived.includes(id) && !goneWith(id));
+	const under = (meta: Meta) => (meta.parent === caller ? "" : earlier.includes(meta.parent!) ? ` (from your earlier conversation ${meta.parent})` : ` (a sub-chat of ${meta.parent})`);
+	/** A sub-chat that is not archived: how it stands, where it works, what it left running, and what it used. */
+	const current = async (id: number): Promise<string[]> => {
+		const meta = all[String(id)]!;
+		const busy = subChatActivity(host, [id, ...subChatsOf(all, id)]);
+		const state = busy === undefined ? "idle" : watchedSubChats(caller).includes(id) ? `${busy}, and its answer will come to you as a message` : busy;
+		const where = whereWords(await whereOf(api, id, parentWorktree, context));
+		const commands = runningCommandsOf(id);
+		const running = commands.length === 0 ? "no background commands running" : `background commands running: ${commands.map((command) => `${command.id} \`${command.command}\``).join(", ")}`;
+		const lines = [`- ${id}${under(meta)}: ${agentOf(id)}, “${meta.title}”. ${state[0]!.toUpperCase()}${state.slice(1)}; last used ${elapsed(Date.now() - meta.updatedAt)} ago. It ${where}. ${running[0]!.toUpperCase()}${running.slice(1)}.${reported(id)}`];
+		const usage = await host.subChatUsage(id, context);
+		if (usage !== "") lines.push(`  ${usage}`);
+		return lines;
+	};
+	/**
+	 * An archived sub-chat, or one put away with the sub-chat it belongs to: a line, without where it worked, and what it
+	 * used only when asked. An orchestrator's archive only grows, so its list must not (#636).
+	 */
+	const worktrees = await allWorktrees(api, context);
+	const putAway = async (id: number): Promise<string[]> => {
+		const meta = all[String(id)]!;
+		const how = archived.includes(id) ? `Archived ${when(meta.archivedAt!)}` : `Archived with sub-chat ${meta.parent}`;
+		// A worktree of its own still on disk says so, and whether it can go (#778): asked of git only for these.
+		const own = worktrees[String(id)];
+		const worktree = own === undefined ? "" : ` ${await leftWorktreeWords(own, await inspect(own.path, own).catch(() => undefined))}`;
+		const lines = [`- ${id}${under(meta)}: ${agentOf(id)}, “${meta.title}”. ${how}; last used ${elapsed(Date.now() - meta.updatedAt)} ago.${worktree}`];
+		if (args.usage === true) {
+			const usage = await host.subChatUsage(id, context);
+			if (usage !== "") lines.push(`  ${usage}`);
+		}
+		return lines;
+	};
+	const restores = "Continuing an archived one with delegate and its number restores it.";
+
+	if (args.chats !== undefined && args.chats.length > 0) {
+		const lines: string[] = [];
+		let found = 0;
+		for (const id of [...new Set(args.chats)]) {
+			if (all[String(id)] === undefined || !mine.includes(id)) {
+				lines.push(`- ${id}: there is no sub-chat ${id} in this conversation.`);
+				continue;
+			}
+			found += 1;
+			lines.push(...(listed.includes(id) ? await current(id) : await putAway(id)));
+		}
+		if (args.chats.some((id) => !listed.includes(id) && mine.includes(id))) lines.push(restores);
+		return { output: text(lines.join("\n")), details: { action, count: found }, ...(found === 0 ? { isError: true } : {}) };
+	}
+
+	/** Archived ones, and ones put away with them, whose worktree of their own is still on record. */
+	const withWorktree = mine.filter((id) => (archived.includes(id) || goneWith(id)) && worktrees[String(id)] !== undefined);
+
+	if (args.archived === true) {
+		const narrowed = args.with_worktree === true;
+		if (archived.length === 0) return { output: text("No sub-chat of this conversation is archived."), details: { action, count: 0, archived: 0 } };
+		if (narrowed && withWorktree.length === 0) return { output: text("No archived sub-chat of this conversation still has a worktree of its own."), details: { action, count: 0, archived: 0 } };
+		// One put away with its parent is listed by when its parent was archived. The cursor stays valid when the sub-chat it
+		// names has had its worktree removed since the page before.
+		const archivedAt = (id: number) => all[String(id)]!.archivedAt ?? all[String(all[String(id)]!.parent)]?.archivedAt ?? 0;
+		const among = narrowed ? [...new Set([...withWorktree, ...(args.cursor !== undefined && (archived.includes(args.cursor) || goneWith(args.cursor)) ? [args.cursor] : [])])] : archived;
+		const found = archivedPage(among, archivedAt, args.cursor);
+		if (found === undefined) return { output: text("Invalid cursor: it names no archived sub-chat of this conversation now. Start again without it."), isError: true };
+		const { page, shown, left } = found;
+		const total = narrowed ? withWorktree.length : found.total;
+		const which = narrowed ? "Archived sub-chats of this conversation that still have a worktree of their own" : "Archived sub-chats of this conversation";
+		const lines = [page.length === 0 ? `No more archived sub-chats: all ${total} were listed.` : `${which}, newest first: ${shown + 1} to ${shown + page.length} of ${total}.`];
+		for (const id of page) lines.push(...(await putAway(id)));
+		if (left > 0) lines.push(`${left} more: list again with archived: true${narrowed ? ", with_worktree: true" : ""} and cursor: ${page.at(-1)}.`);
+		if (page.length > 0) lines.push(restores);
+		return { output: text(lines.join("\n")), details: { action, count: page.length, archived: total } };
+	}
+
+	const limits = await limitsOf(host, api, context);
+	if (mine.length === 0) return { output: text(["This conversation has no sub-chats. delegate opens one.", ...limits].join("\n")), details: { action, count: 0 } };
+	const lines: string[] = [];
+	for (const id of listed) lines.push(...(await current(id)));
+	const head = listed.length === 0 ? "Every sub-chat of this conversation is archived." : "Sub-chats of this conversation:";
+	const stillThere = withWorktree.length === 0 ? "" : ` ${withWorktree.length === 1 ? "One of them still has a worktree of its own" : `${withWorktree.length} of them still have a worktree of their own`}: \`archived: true, with_worktree: true\` lists ${withWorktree.length === 1 ? "it" : "them"}.`;
+	const tail = archived.length === 0 ? [] : [`${archived.length} archived; \`archived: true\` lists them, and \`chats\` looks one up by its number.${stillThere} ${restores}`];
+	return { output: text([head, ...lines, ...tail, ...limits].join("\n")), details: { action, count: listed.length, archived: archived.length } };
+}
+
 /** The `sub_chats` tool. Offered with `delegate`, to conversations that can hand work on. */
 export function subChatsTool(host: Host) {
 	return defineTool({
@@ -351,104 +461,11 @@ export function subChatsTool(host: Host) {
 			// An orchestrator's are those of its earlier conversations too, still working or not archived (docs/projects.md, 5.8).
 			const earlier = earlierOf(caller);
 			const fromEarlier = earlier.flatMap((root) => subChatsOf(all, root).filter((id) => !isArchived(all[String(id)]) && !isArchived(all[String(all[String(id)]?.parent)])));
-			const mine = [...subChatsOf(all, caller), ...fromEarlier];
-			/** For an orchestrator: whether a sub-chat's last report was given to it (reports.ts). */
-			const reported = (id: number) => {
-				if (orchestratorOf(caller) === undefined) return "";
-				const report = latestReport(id);
-				if (report === undefined || report.ended === null) return "";
-				return report.delivered === null ? " Its last report has not been read yet." : " Its last report was given to you.";
-			};
-			const parentWorktree = await worktreeOf(api, caller, context);
-			const agentOf = (id: number) => host.agentOf(id as unknown as ConversationId)?.name ?? "an agent that was deleted";
 			const action = args.action.trim().toLowerCase();
+			if (action === "list") return await listSubChats(host, api, caller, args, context);
 
-			if (action === "list") {
-				// Those archived on their own; a sub-chat of an archived one goes with it.
-				const archived = mine.filter((id) => isArchived(all[String(id)]));
-				const goneWith = (id: number) => archived.includes(all[String(id)]?.parent ?? -1);
-				const listed = mine.filter((id) => !archived.includes(id) && !goneWith(id));
-				const under = (meta: Meta) => (meta.parent === caller ? "" : earlier.includes(meta.parent!) ? ` (from your earlier conversation ${meta.parent})` : ` (a sub-chat of ${meta.parent})`);
-				/** A sub-chat that is not archived: how it stands, where it works, what it left running, and what it used. */
-				const current = async (id: number): Promise<string[]> => {
-					const meta = all[String(id)]!;
-					const busy = subChatActivity(host, [id, ...subChatsOf(all, id)]);
-					const state = busy === undefined ? "idle" : watchedSubChats(caller).includes(id) ? `${busy}, and its answer will come to you as a message` : busy;
-					const where = whereWords(await whereOf(api, id, parentWorktree, context));
-					const commands = runningCommandsOf(id);
-					const running = commands.length === 0 ? "no background commands running" : `background commands running: ${commands.map((command) => `${command.id} \`${command.command}\``).join(", ")}`;
-					const lines = [`- ${id}${under(meta)}: ${agentOf(id)}, “${meta.title}”. ${state[0]!.toUpperCase()}${state.slice(1)}; last used ${elapsed(Date.now() - meta.updatedAt)} ago. It ${where}. ${running[0]!.toUpperCase()}${running.slice(1)}.${reported(id)}`];
-					const usage = await host.subChatUsage(id, context);
-					if (usage !== "") lines.push(`  ${usage}`);
-					return lines;
-				};
-				/**
-				 * An archived sub-chat, or one put away with the sub-chat it belongs to: a line, without where it worked, and what it
-				 * used only when asked. An orchestrator's archive only grows, so its list must not (#636).
-				 */
-				const worktrees = await allWorktrees(api, context);
-				const putAway = async (id: number): Promise<string[]> => {
-					const meta = all[String(id)]!;
-					const how = archived.includes(id) ? `Archived ${when(meta.archivedAt!)}` : `Archived with sub-chat ${meta.parent}`;
-					// A worktree of its own still on disk says so, and whether it can go (#778): asked of git only for these.
-					const own = worktrees[String(id)];
-					const worktree = own === undefined ? "" : ` ${await leftWorktreeWords(own, await inspect(own.path, own).catch(() => undefined))}`;
-					const lines = [`- ${id}${under(meta)}: ${agentOf(id)}, “${meta.title}”. ${how}; last used ${elapsed(Date.now() - meta.updatedAt)} ago.${worktree}`];
-					if (args.usage === true) {
-						const usage = await host.subChatUsage(id, context);
-						if (usage !== "") lines.push(`  ${usage}`);
-					}
-					return lines;
-				};
-				const restores = "Continuing an archived one with delegate and its number restores it.";
-
-				if (args.chats !== undefined && args.chats.length > 0) {
-					const lines: string[] = [];
-					let found = 0;
-					for (const id of [...new Set(args.chats)]) {
-						if (all[String(id)] === undefined || !mine.includes(id)) {
-							lines.push(`- ${id}: there is no sub-chat ${id} in this conversation.`);
-							continue;
-						}
-						found += 1;
-						lines.push(...(listed.includes(id) ? await current(id) : await putAway(id)));
-					}
-					if (args.chats.some((id) => !listed.includes(id) && mine.includes(id))) lines.push(restores);
-					return { output: text(lines.join("\n")), details: { action, count: found }, ...(found === 0 ? { isError: true } : {}) };
-				}
-
-				/** Archived ones, and ones put away with them, whose worktree of their own is still on record. */
-				const withWorktree = mine.filter((id) => (archived.includes(id) || goneWith(id)) && worktrees[String(id)] !== undefined);
-
-				if (args.archived === true) {
-					const narrowed = args.with_worktree === true;
-					if (archived.length === 0) return { output: text("No sub-chat of this conversation is archived."), details: { action, count: 0, archived: 0 } };
-					if (narrowed && withWorktree.length === 0) return { output: text("No archived sub-chat of this conversation still has a worktree of its own."), details: { action, count: 0, archived: 0 } };
-					// One put away with its parent is listed by when its parent was archived. The cursor stays valid when the sub-chat it
-					// names has had its worktree removed since the page before.
-					const archivedAt = (id: number) => all[String(id)]!.archivedAt ?? all[String(all[String(id)]!.parent)]?.archivedAt ?? 0;
-					const among = narrowed ? [...new Set([...withWorktree, ...(args.cursor !== undefined && (archived.includes(args.cursor) || goneWith(args.cursor)) ? [args.cursor] : [])])] : archived;
-					const found = archivedPage(among, archivedAt, args.cursor);
-					if (found === undefined) return { output: text("Invalid cursor: it names no archived sub-chat of this conversation now. Start again without it."), isError: true };
-					const { page, shown, left } = found;
-					const total = narrowed ? withWorktree.length : found.total;
-					const which = narrowed ? "Archived sub-chats of this conversation that still have a worktree of their own" : "Archived sub-chats of this conversation";
-					const lines = [page.length === 0 ? `No more archived sub-chats: all ${total} were listed.` : `${which}, newest first: ${shown + 1} to ${shown + page.length} of ${total}.`];
-					for (const id of page) lines.push(...(await putAway(id)));
-					if (left > 0) lines.push(`${left} more: list again with archived: true${narrowed ? ", with_worktree: true" : ""} and cursor: ${page.at(-1)}.`);
-					if (page.length > 0) lines.push(restores);
-					return { output: text(lines.join("\n")), details: { action, count: page.length, archived: total } };
-				}
-
-				const limits = await limitsOf(host, api, context);
-				if (mine.length === 0) return { output: text(["This conversation has no sub-chats. delegate opens one.", ...limits].join("\n")), details: { action, count: 0 } };
-				const lines: string[] = [];
-				for (const id of listed) lines.push(...(await current(id)));
-				const head = listed.length === 0 ? "Every sub-chat of this conversation is archived." : "Sub-chats of this conversation:";
-				const stillThere = withWorktree.length === 0 ? "" : ` ${withWorktree.length === 1 ? "One of them still has a worktree of its own" : `${withWorktree.length} of them still have a worktree of their own`}: \`archived: true, with_worktree: true\` lists ${withWorktree.length === 1 ? "it" : "them"}.`;
-				const tail = archived.length === 0 ? [] : [`${archived.length} archived; \`archived: true\` lists them, and \`chats\` looks one up by its number.${stillThere} ${restores}`];
-				return { output: text([head, ...lines, ...tail, ...limits].join("\n")), details: { action, count: listed.length, archived: archived.length } };
-			}
+			const mine = [...subChatsOf(all, caller), ...fromEarlier];
+			const parentWorktree = await worktreeOf(api, caller, context);
 
 			if (action === "wait") {
 				// A message from the person ends the wait (heed.ts): what has not come yet still wakes the agent when it does.

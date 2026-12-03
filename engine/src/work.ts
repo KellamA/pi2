@@ -524,6 +524,17 @@ function showAnswer(item: WorkItem, name: (id: string) => string): string {
 	return lines.join("\n");
 }
 
+/**
+ * `work` `list` and `show` as the orchestrator is answered them, with the same `states`, `cursor` and `id`: for a side
+ * chat's `project_read` (sidechat.ts, docs/projects.md 6.7), which reads the work list and changes nothing.
+ */
+export async function readWork(engine: Engine, project: Project, action: "list" | "show", args: { states?: unknown; cursor?: unknown; id?: unknown }): Promise<string> {
+	const names = (id: string) => engine.agents()[id]?.name ?? id;
+	if (action === "show") return showAnswer(await backendFor(engine, project).show(project, numberId(args.id)), names);
+	const asked = listAsked(project, args.states, args.cursor);
+	return listAnswer(project, await backendFor(engine, project).list(project, { states: asked.work }), names, asked);
+}
+
 const tierWords = (item: WorkItem) => isWorkTier(item.tier) ? `tier ${item.tier}` : "no tier";
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 

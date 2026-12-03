@@ -22,6 +22,7 @@ import type { Providers } from "./providers.ts";
 import { type Params, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
+import { SIDE_CHAT_REFUSALS } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
 import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
@@ -124,6 +125,8 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
 		chat: isChat(meta),
 		// A chat's web switch (#287): whether its next message may read the web. Null for any other conversation.
 		web: isChat(meta) ? chatWeb(id) : null,
+		// A side chat (docs/projects.md 6.7): the project it is beside, which also says one put away is a side chat.
+		sideChat: meta?.sideChat === undefined ? null : { projectId: meta.sideChat.projectId },
 		archived: isArchived(meta) || (meta?.parent !== undefined && isArchived(library.conversations[String(meta.parent)])),
 		queued: (inbox.items ?? [])
 			.filter((item) => item.mode !== "write")
@@ -297,7 +300,10 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 	 * `tail`, only the newest part comes, and the rest when asked (#618).
 	 */
 	"conversation.open": async (params, client) => {
-		await conversation(params.id);
+		const conv = await conversation(params.id);
+		// An open side chat is the Mac's for now (docs/projects.md 6.7): a phone is sent none, and opens none by its number.
+		const meta = library.conversations[String(conv.id)];
+		if ((client as Client | undefined)?.device !== undefined && meta?.sideChat !== undefined && meta.archivedAt === undefined) throw new Error(SIDE_CHAT_REFUSALS.device);
 		if (params.newestFirst !== undefined && typeof params.newestFirst !== "boolean") throw new Error("newestFirst must be true or false");
 		if (params.tail !== undefined && typeof params.tail !== "boolean") throw new Error("tail must be true or false");
 		await subscribe(client, params.id as number, params.newestFirst === true || params.tail === true, params.tail === true);
@@ -337,7 +343,8 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 		const results: { conversationId: number; title: string; entryId: number; role: string; snippet: string; archived: boolean; chat: boolean }[] = [];
 		// Archived conversations are searched too: finding something again is what they are kept for.
 		const ids = Object.entries(library.conversations)
-			.filter(([, meta]) => !isDeleted(meta) && meta.parent === undefined)
+			// A side chat's messages are never found (docs/projects.md 6.7).
+			.filter(([, meta]) => !isDeleted(meta) && meta.parent === undefined && meta.sideChat === undefined)
 			.sort(([, x], [, y]) => y.updatedAt - x.updatedAt)
 			.map(([id]) => Number(id));
 		for (const id of ids) {

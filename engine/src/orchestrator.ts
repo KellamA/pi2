@@ -311,6 +311,61 @@ export async function placeInput(tx: Tx, conversationId: number, now: number): P
 }
 
 /**
+ * The state block of `project` as it stands in the commit `tx`, read the same way as the orchestrator's, clearing no news
+ * and delivering no report: for a side chat's brief (sidechat.ts, 6.7), which may read documents only there.
+ */
+export async function stateNow(tx: Tx, project: Project, now: number): Promise<string> {
+	const doc = await tx.doc(Projects);
+	return stateText(await snapshotOf(tx, project, doc.news[project.id] ?? [], now));
+}
+
+/** What the orchestrator of a project is doing now (6.7's brief): its run, its waits, and what will wake it. */
+export type Standing = {
+	/** Its current conversation; null when the project has none (one deleted counts as none). */
+	conversation: number | null;
+	now:
+		| { kind: "none" }
+		| { kind: "answering"; since: number }
+		| { kind: "person"; needs: string[] }
+		| { kind: "limit"; until: number | null }
+		| { kind: "idle" }
+		| { kind: "error"; reason: string };
+	/** The tool calls of its run still going, by their call ids: what it waits on. */
+	going: { callId: string; name: string }[];
+	/** What will wake it: each watch on its current conversation, by its label (wakes.ts). */
+	watches: string[];
+};
+
+/**
+ * The orchestrator's standing, read in the commit `tx` from documents and what the engine holds in memory (the Inbox,
+ * the waits for a provider's limit, when its run was first seen), as the state block's `working` reads its sub-chats'.
+ */
+export async function orchestratorStanding(tx: Tx, project: Project, now: number): Promise<Standing> {
+	const conversations = host?.conversations() ?? {};
+	const id = project.conversation;
+	const meta = id === null ? undefined : conversations[String(id)];
+	if (id === null || meta === undefined || meta.deleted === true) return { conversation: null, now: { kind: "none" }, going: [], watches: [] };
+	const live = await tx.doc(LiveDoc, id as unknown as ConversationId);
+	const going = (live.tools ?? []).filter((slot) => slot.status !== "done").map((slot) => ({ callId: slot.callId, name: slot.name }));
+	const watches = Object.values((await tx.doc(Wakes)).watching)
+		.filter((watch) => watch.conversationId === id)
+		.sort((a, b) => a.startedAt - b.startedAt)
+		.map((watch) => watch.label);
+	const waitOf = host?.features.find((feature) => feature.limitWaitOf !== undefined)?.limitWaitOf;
+	let state: Standing["now"];
+	if (live.run !== undefined) {
+		const needs = needItems().filter((item) => item.blocking && item.conversationId === id);
+		const wait = waitOf?.(id);
+		if (needs.length > 0) state = { kind: "person", needs: needs.map((item) => needLine(item, conversations)) };
+		else if (wait !== undefined) state = { kind: "limit", until: wait.until ?? null };
+		else state = { kind: "answering", since: since.get(id) ?? now };
+	} else if (live.runFailure !== undefined && live.runFailure.reason !== "aborted") {
+		state = { kind: "error", reason: oneLine(live.runFailure.detail ?? live.runFailure.reason.replace(/_/g, " "), 200) };
+	} else state = { kind: "idle" };
+	return { conversation: id, now: state, going, watches };
+}
+
+/**
  * The state block pi² adds at the end of a summary of a project's current conversation with the orchestrator, in the
  * commit that places the summary (compaction.ts, `compactionCheckpoint`). It clears no news: what came before the
  * summary still comes in the next catch-up. Undefined anywhere else.

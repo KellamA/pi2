@@ -1,0 +1,810 @@
+// The side chat (#1271; docs/projects.md 6.7, decision 34): a conversation beside a project's orchestrator in which the
+// person asks about the project. It is given what the orchestrator knows, it can read and do nothing else, and nothing
+// asked or answered in it reaches the orchestrator or any other agent.
+//
+// It is a conversation of its own kind: its record has `sideChat: { projectId }` and no `agentId`, `projectId`, `parent`
+// or `chat`. So everything that reads `projectId` (a project's tools and sections, its news, its lists) leaves it out by
+// construction, and only what looks for conversations *without* a `projectId` must be taught to pass it by
+// (carryover.ts). Its tools are fixed (`sideChatTools`, which main.ts gives it in place of an agent's), none of which
+// writes, hands over, asks or waits, so it can start nothing and put nothing under Needs you.
+//
+// What it is given:
+// - the `side_chat` section: who it is, and the project's rules and notes as the orchestrator is given them;
+// - before each question, a brief (`pi2.sideChatBrief`), made in the commit that places the question (main.ts's
+//   `placeInput` setting calls `placeSideChatInput`): the state block made fresh, the orchestrator's standing, its
+//   latest summary once, and its turns since what this side chat was given last (`pi2.sideChatGiven`).
+//
+// A commit that places an input may read documents but not tables (engine/scripts/patch-inputs.ts), and the brief needs
+// the orchestrator's entries. So this file follows each project's current conversation with its orchestrator as it is
+// committed (`followed`): the entries since its latest summary, each kept as the line the brief writes for it, read once
+// from the store as the conversation is first followed and then from each commit. The brief reads that, and documents.
+//
+// Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
+// devices.ts): key shapes, and the values of the secrets the engine knows, masked as it is given, then cut.
+
+import type { Context } from "@earendil-works/chord/context";
+import {
+	type AgentChange,
+	type CommitChange,
+	type ConversationId,
+	defineDoc,
+	defineTool,
+	type EntryRecord,
+	section,
+	type ToolExecutionApi,
+	type ToolExecutionResult,
+	type ToolRegistration,
+	type Tx,
+} from "@earendil-works/pi-durable";
+import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { readUserEntryData, USER_ENTRY_KIND } from "./attachments.ts";
+import { maskKeys } from "./devices.ts";
+import type { Host } from "./extensions.ts";
+import type { Engine, Feature } from "./features.ts";
+import { pullLines } from "./github.ts";
+import { Memory, type MemoryDoc } from "./knowledge.ts";
+import { CATCH_UP_ENTRY, orchestratorStanding, STATE_ENTRY, type Standing, stateNow } from "./orchestrator.ts";
+import { projectNotesFor } from "./projectnotes.ts";
+import { projectRulesSection } from "./projectrules.ts";
+import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc } from "./projects.ts";
+import { reportAsRead } from "./reports.ts";
+import { Library, type Meta, type ModelRef } from "./state.ts";
+import { listSubChats } from "./subchats.ts";
+import { WAKE_ENTRY, wakeMarker } from "./wakes.ts";
+import { readWork } from "./work.ts";
+
+// ---- What a side chat is
+
+/** The brief's entry: `{ at, conversation }`, read by the model just before the question it is in front of (6.7). */
+export const BRIEF_ENTRY = "pi2.sideChatBrief";
+export const SIDE_CHAT_TITLE = "Side chat";
+/** Its tools, whatever the orchestrator agent's settings say (6.7, "Its tools"): reading files, and the project. */
+export const SIDE_CHAT_TOOLS: readonly string[] = ["read", "list_files", "find_files", "search_files", "project_read"];
+/** The tools a side chat is offered, by name: main.ts gives it these wherever it would give an agent's (`syncTools`). */
+export const sideChatTools = (): string[] => [...SIDE_CHAT_TOOLS];
+
+export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
+
+/** What this side chat was last given of the orchestrator's conversation: which one, its summary, and its last entry (6.7). */
+export type Given = { conversation: number | null; summary: number | null; through: number | null };
+export const SideChatGiven = defineDoc<Given>({
+	kind: "pi2.sideChatGiven",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ conversation: null, summary: null, through: null }),
+	checkpointWhen: () => true,
+});
+
+// The bounds of 6.7: about a tenth of what the orchestrator's context holds since its summary.
+const SUMMARY_CHARS = 16_000;
+const TURNS = 20;
+const TURN_CHARS = 24_000;
+const MESSAGE_CHARS = 2_000;
+const CALL_LINE = 200;
+const ARGUMENT_CHARS = 60;
+const ARGUMENTS = 3;
+const TRANSCRIPT_CHARS = 16_000;
+/** What is kept of a message, and of an argument, before it is masked and cut: masking first, so no secret is cut in two. */
+const KEPT_TEXT = 6_000;
+const KEPT_ARGUMENT = 2_000;
+/** The most lines kept of one conversation since its summary; past it, the oldest turns go, counted. */
+const KEPT_LINES = 3_000;
+
+// ---- What main.ts hands over
+
+type Parts = {
+	/** The side chat's tools, as registered: `sideChatTools()`'s names made tools. */
+	tools(): ToolRegistration[];
+	/** The model and thinking level the project's orchestrator would take at its next message (6.7, "Its model"). */
+	model(projectId: string): { model: ModelRef; thinkingLevel: string | null };
+	/** Where a side chat of a project with no folder works: the data folder's `workspace`. */
+	workspace: string;
+};
+let parts: Parts | undefined;
+
+export function wireSideChat(given: Parts): void {
+	parts = given;
+}
+
+let host: Host | undefined;
+let engine: Engine | undefined;
+
+// ---- Words
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const clock = (at: number) => {
+	const d = new Date(at);
+	return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const day = (at: number) => {
+	const d = new Date(at);
+	return `${d.getDate()} ${MONTHS[d.getMonth()]} ${clock(at)}`;
+};
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+/** `text` masked, then cut at `most` characters with what is left said. */
+function told(text: string, most: number): string {
+	const masked = maskKeys(text);
+	return masked.length <= most ? masked : `${masked.slice(0, most).trimEnd()} … (${(masked.length - most).toLocaleString("en")} more characters)`;
+}
+/** A line cut at `most` characters. */
+const cutLine = (line: string, most: number) => (line.length <= most ? line : `${line.slice(0, most - 1).trimEnd()}…`);
+const minutes = (ms: number) => {
+	const m = Math.max(0, Math.round(ms / 60_000));
+	return m < 1 ? "under a minute" : m === 1 ? "a minute" : m < 120 ? `${m} minutes` : `${Math.round(m / 60)} hours`;
+};
+const textOf = (content: unknown): string =>
+	typeof content === "string"
+		? content
+		: Array.isArray(content)
+			? content.map((block) => (block?.type === "text" && typeof block.text === "string" ? block.text : "")).join("")
+			: "";
+const kept = (text: string, most: number) => (text.length <= most ? text : text.slice(0, most));
+
+// ---- A conversation's entries as the brief writes them
+
+type Status = "done" | "failed" | "refused";
+type Line = { id: number; at: number | null; starts: boolean } & (
+	| { kind: "person"; text: string; length: number; attached: string[] }
+	| { kind: "orchestrator"; text: string; length: number }
+	| { kind: "call"; callId: string; name: string; args: [string, unknown][] }
+	| { kind: "marker"; text: string }
+);
+
+/** Reading a conversation's entries in order: the lines they make, and how its calls ended. */
+class Reader {
+	lines: Line[] = [];
+	status = new Map<string, Status>();
+	/** Whether the last message the model was given ended a run: the next input starts a turn. */
+	runEnded = true;
+	/** The newest entry read, and when its last answer ended. */
+	last: number | null = null;
+	lastAnswerAt: number | null = null;
+	/** The latest summary: its entry, when it was made, and its text as the model is given it. */
+	summary: { id: number; at: number | null; text: string } | null = null;
+	/** Turns read and then let go past `KEPT_LINES`: the ids their first lines had, to count those not given. */
+	dropped: number[] = [];
+
+	take(entry: EntryRecord): void {
+		const id = entry.id as unknown as number;
+		if (this.last !== null && id <= this.last) return;
+		this.last = id;
+		const message = entry.model?.[0] as { role?: string; content?: unknown; timestamp?: number; stopReason?: string; toolCallId?: string; isError?: boolean } | undefined;
+		const at = typeof message?.timestamp === "number" ? message.timestamp : null;
+		if (entry.kind === "pi.compaction") {
+			// A summary: what came before it is in its text, and the lines since begin again here.
+			this.summary = { id, at, text: (entry.model ?? []).map((one) => textOf((one as { content?: unknown }).content)).join("\n\n") };
+			this.lines = [];
+			this.dropped = [];
+			this.runEnded = true;
+			return;
+		}
+		if (message === undefined) return;
+		const push = (line: Line) => {
+			this.lines.push(line);
+			if (this.lines.length > KEPT_LINES) {
+				// The oldest turn goes, whole, and is counted as one not given.
+				const next = this.lines.findIndex((one, index) => index > 0 && one.starts);
+				const cut = next === -1 ? 1 : next;
+				this.dropped.push(this.lines[0]!.id);
+				this.lines.splice(0, cut);
+			}
+		};
+		if (message.role === "toolResult") {
+			const said = textOf(message.content);
+			this.status.set(String(message.toolCallId), message.isError === true ? (said.startsWith("The person declined") ? "refused" : "failed") : "done");
+			this.runEnded = false;
+			return;
+		}
+		if (message.role === "assistant") {
+			const blocks = Array.isArray(message.content) ? (message.content as { type?: string; text?: string; id?: string; name?: string; arguments?: unknown }[]) : [];
+			const words = textOf(message.content).trim();
+			// Only its first line can start a turn (an answer with no input before it, as after a summary).
+			let starts = this.runEnded;
+			if (words !== "") {
+				push({ id, at, starts, kind: "orchestrator", text: kept(words, KEPT_TEXT), length: words.length });
+				starts = false;
+			}
+			for (const block of blocks) {
+				if (block?.type !== "toolCall") continue;
+				const args = block.arguments !== null && typeof block.arguments === "object" ? Object.entries(block.arguments as Record<string, unknown>).slice(0, ARGUMENTS) : [];
+				push({ id, at, starts, kind: "call", callId: String(block.id), name: String(block.name), args: args.map(([key, value]) => [key, typeof value === "string" ? kept(value, KEPT_ARGUMENT) : value]) });
+				starts = false;
+			}
+			this.runEnded = message.stopReason !== "toolUse";
+			if (this.runEnded) this.lastAnswerAt = at;
+			return;
+		}
+		if (message.role !== "user") return;
+		const starts = this.runEnded;
+		this.runEnded = false;
+		if (entry.kind === "pi.user" || entry.kind === USER_ENTRY_KIND) {
+			const own = readUserEntryData(entry);
+			const words = (own?.text ?? textOf(message.content)).trim();
+			push({ id, at, starts, kind: "person", text: kept(words, KEPT_TEXT), length: words.length, attached: (own?.attachments ?? []).map((note) => note.name) });
+			return;
+		}
+		if (entry.kind === CATCH_UP_ENTRY) {
+			const count = (entry.data as { news?: unknown[] } | undefined)?.news?.length ?? 0;
+			push({ id, at, starts, kind: "marker", text: `pi² told it what changed (${count})` });
+		} else if (entry.kind === STATE_ENTRY) push({ id, at, starts, kind: "marker", text: "pi² told it how the project stands" });
+		else if (entry.kind === WAKE_ENTRY) push({ id, at, starts, kind: "marker", text: wakeMarker(entry.data).replace(/^pi² woke the agent/, "pi² woke it").replace(/^pi² told the agent/, "pi² told it") });
+		// Any other input pi² gives (a pull request sent back, say): named by its first line, which pi² wrote.
+		else push({ id, at, starts, kind: "marker", text: `pi² gave it: ${cutLine(oneLine(textOf(message.content).split("\n")[0] ?? ""), 120)}` });
+	}
+}
+
+/** A message as a line gives it: masked, then cut at 2,000 characters, with how many more its whole text has. */
+function messageText(text: string, length: number): string {
+	const masked = maskKeys(text);
+	const rest = masked.length - MESSAGE_CHARS + (length - text.length);
+	return rest <= 0 ? masked : `${masked.slice(0, MESSAGE_CHARS).trimEnd()} … (${rest.toLocaleString("en")} more characters)`;
+}
+
+/**
+ * One line as the brief and `transcript` write it: masked and cut, with how a call ended. `speaker` is who answers in the
+ * conversation: the orchestrator in a brief, the agent of the conversation `transcript` reads.
+ */
+function lineText(line: Line, status: ReadonlyMap<string, Status>, speaker = "Orchestrator"): string {
+	const time = line.at === null ? "" : `[${clock(line.at)}] `;
+	switch (line.kind) {
+		case "person": {
+			const attached = line.attached.length === 0 ? "" : ` (attached: ${line.attached.map((name) => maskKeys(name)).join(", ")})`;
+			return `${time}The person: ${messageText(line.text, line.length)}${attached}`;
+		}
+		case "orchestrator":
+			return `${time}${speaker}: ${messageText(line.text, line.length)}`;
+		case "call": {
+			const args = line.args.map(([key, value]) => `${key}: ${typeof value === "string" ? `“${cutLine(oneLine(maskKeys(value)), ARGUMENT_CHARS)}”` : cutLine(maskKeys(JSON.stringify(value) ?? "null"), ARGUMENT_CHARS)}`);
+			const ended = status.get(line.callId);
+			const how = ended === "done" ? "done" : ended === "failed" ? "failed" : ended === "refused" ? "refused" : "still running";
+			return cutLine(`${time}${speaker} called ${line.name}${args.length === 0 ? "" : ` (${args.join(", ")})`}: ${how}`, CALL_LINE);
+		}
+		case "marker":
+			return `${time}${maskKeys(line.text)}`;
+	}
+}
+
+/** Lines grouped into turns: an input that starts a run and all that follows it up to the next. */
+function turnsOf(lines: Line[]): Line[][] {
+	const turns: Line[][] = [];
+	for (const line of lines) {
+		if (line.starts || turns.length === 0) turns.push([line]);
+		else turns.at(-1)!.push(line);
+	}
+	return turns;
+}
+
+// ---- Following the orchestrators' conversations
+
+/** By conversation: what has been read of each project's current conversation with its orchestrator. */
+const followed = new Map<number, { reader: Reader; loaded: boolean; early: EntryRecord[]; ready: Promise<void> }>();
+
+/** Follow conversation `id`, reading it from the store once; entries committed meanwhile are kept and read after. */
+function follow(id: number): Promise<void> {
+	const known = followed.get(id);
+	if (known !== undefined) return known.ready;
+	if (engine === undefined) return Promise.resolve();
+	const one = { reader: new Reader(), loaded: false, early: [] as EntryRecord[], ready: Promise.resolve() };
+	followed.set(id, one);
+	const running = engine;
+	one.ready = (async () => {
+		const conv = await running.harness().conversation(id as unknown as ConversationId, running.context());
+		const newestFirst: EntryRecord[] = [];
+		if (conv !== undefined) {
+			let cursor: Parameters<typeof conv.entries>[2];
+			// Back to its latest summary, or as far as is kept.
+			for (;;) {
+				const page = await conv.entries({ order: "descending" }, 200, cursor, running.context());
+				newestFirst.push(...page.items);
+				if (page.items.some((entry) => entry.kind === "pi.compaction") || newestFirst.length >= KEPT_LINES * 2) break;
+				cursor = page.next;
+				if (cursor === undefined) break;
+			}
+		}
+		const from = newestFirst.findIndex((entry) => entry.kind === "pi.compaction");
+		for (const entry of (from === -1 ? newestFirst : newestFirst.slice(0, from + 1)).reverse()) one.reader.take(entry);
+		for (const entry of one.early) one.reader.take(entry);
+		one.early = [];
+		one.loaded = true;
+	})().catch((error) => {
+		followed.delete(id);
+		running.log("side chat: could not read the orchestrator's conversation", id, error instanceof Error ? error.message : error);
+	});
+	return one.ready;
+}
+
+/**
+ * Before a question is taken into side chat `meta` (main.ts's `submit`): the project's current conversation with its
+ * orchestrator read, so that its brief, made in the commit that places the question, has its turns, as after a restart.
+ */
+export async function sideChatReady(meta: Meta | undefined): Promise<void> {
+	if (meta?.sideChat === undefined) return;
+	const current = allProjects()[meta.sideChat.projectId]?.conversation ?? null;
+	if (current !== null) await follow(current);
+}
+
+/** Follow every project's current conversation with its orchestrator, and let go of the others. */
+function followCurrent(doc: Pick<ProjectsDoc, "projects">): void {
+	const current = new Set(Object.values(doc.projects).filter((project) => project.deletedAt === undefined && project.conversation !== null).map((project) => project.conversation!));
+	for (const id of [...followed.keys()]) if (!current.has(id)) followed.delete(id);
+	for (const id of current) void follow(id);
+}
+
+function heard(entry: EntryRecord): void {
+	const one = followed.get(entry.conversationId as unknown as number);
+	if (one === undefined) return;
+	if (one.loaded) one.reader.take(entry);
+	else one.early.push(entry);
+}
+
+// ---- The brief (6.7, "Before each question, a brief")
+
+/** The orchestrator's standing in plain lines; the calls going with their arguments, from what was read of its conversation. */
+function standingLines(standing: Standing, reader: Reader | undefined, now: number): string[] {
+	if (standing.conversation === null) return ["The orchestrator now: the project has no conversation with it. Start Fresh on the project's hub makes one."];
+	const where = `The orchestrator now (conversation ${standing.conversation})`;
+	const lines: string[] = [];
+	switch (standing.now.kind) {
+		case "answering":
+			lines.push(`${where}: answering, since ${clock(standing.now.since)}.`);
+			break;
+		case "person":
+			lines.push(`${where}: waiting for the person: ${standing.now.needs.map((need) => maskKeys(need)).join("; ")}.`);
+			break;
+		case "limit":
+			lines.push(`${where}: waiting for its provider's limit${standing.now.until === null ? "" : ` until ${clock(standing.now.until)}`}.`);
+			break;
+		case "error":
+			lines.push(`${where}: stopped on an error${reader?.lastAnswerAt == null ? "" : ` (its last answer was at ${clock(reader.lastAnswerAt)})`}: ${maskKeys(standing.now.reason)}.`);
+			break;
+		default:
+			lines.push(`${where}: idle${reader?.lastAnswerAt == null ? "" : `; its last turn ended at ${clock(reader.lastAnswerAt)}`}.`);
+	}
+	if (standing.going.length > 0) {
+		lines.push("Its calls still going, which it waits on:");
+		for (const call of standing.going) {
+			const seen = reader?.lines.find((line) => line.kind === "call" && line.callId === call.callId);
+			const said = seen === undefined ? call.name : lineText(seen, new Map()).replace(/^\[\d\d:\d\d\] Orchestrator called /, "").replace(/: still running$/, "");
+			lines.push(`- ${said}${seen?.at == null ? "" : `, going for ${minutes(now - seen.at)}`}`);
+		}
+	}
+	lines.push(standing.watches.length === 0 ? "Nothing is watched to wake it." : `What will wake it: ${standing.watches.map((label) => maskKeys(label)).join("; ")}.`);
+	return lines;
+}
+
+/** Turns as the brief gives them: the newest within the bounds, with a line for those left out. */
+function turnLines(turns: Line[][], status: ReadonlyMap<string, Status>, leftOut: number, since: string): string[] {
+	const chosen: string[][] = [];
+	let used = 0;
+	let more = leftOut + Math.max(0, turns.length - TURNS);
+	// Newest first, until one does not fit: what is given is the newest, never with a gap in it.
+	for (const turn of turns.slice(-TURNS).reverse()) {
+		const lines = turn.map((line) => lineText(line, status));
+		const size = lines.reduce((sum, line) => sum + line.length + 1, 0);
+		if (used + size <= TURN_CHARS) {
+			chosen.unshift(lines);
+			used += size;
+			continue;
+		}
+		if (chosen.length === 0) {
+			// The newest turn alone is longer than the room: its newest lines.
+			const fit: string[] = [];
+			for (const line of [...lines].reverse()) {
+				if (used + line.length + 1 > TURN_CHARS) break;
+				fit.unshift(line);
+				used += line.length + 1;
+			}
+			chosen.unshift(["(The start of this turn is not given: project_read transcript reads it.)", ...fit]);
+			continue;
+		}
+		break;
+	}
+	// Those of the last 20 older than the newest that fit are counted too.
+	more += Math.max(0, Math.min(turns.length, TURNS) - chosen.length);
+	const out: string[] = [];
+	if (more > 0) out.push(`${more} earlier ${more === 1 ? "turn" : "turns"} since ${since} ${more === 1 ? "is" : "are"} not given: project_read transcript reads them.`);
+	for (const turn of chosen) out.push(...turn);
+	return out;
+}
+
+/**
+ * pi durable places an input in conversation `id`, in the commit `tx` (main.ts's `placeInput` setting, after the
+ * orchestrator's): in a side chat, the brief goes in front of it, and what it gave is recorded in the same commit. It
+ * reads documents only, and what this file followed of the orchestrator's conversation. Anywhere else it does nothing.
+ */
+export async function placeSideChatInput(tx: Tx, id: number, now: number): Promise<void> {
+	const meta = (await tx.doc(Library)).conversations[String(id)];
+	if (meta?.sideChat === undefined) return;
+	const project = allProjects()[meta.sideChat.projectId];
+	if (project === undefined || project.deletedAt !== undefined) return;
+	const given = await tx.doc(SideChatGiven, id as unknown as ConversationId);
+	const standing = await orchestratorStanding(tx, project, now);
+	const current = standing.conversation;
+	const one = current === null ? undefined : followed.get(current);
+	const reader = one?.loaded === true ? one.reader : undefined;
+	// The state block quotes what the person wrote to agents and what agents ask: masked too.
+	const blocks = [`[pi² — the project now, for this question, ${day(now)}]`, maskKeys(await stateNow(tx, project, now)), standingLines(standing, reader, now).join("\n")];
+
+	const moved = given.conversation !== null && given.conversation !== current;
+	if (current !== null && reader === undefined) {
+		// Not read yet (the engine has just started): nothing is marked given, so the next brief gives it.
+		blocks.push("What the orchestrator said and did lately could not be read just now: project_read transcript reads its conversation.");
+	} else if (current !== null && reader !== undefined) {
+		const fresh = moved ? [`The orchestrator started a fresh conversation, ${current}, since your last question.`] : [];
+		const summary = reader.summary;
+		const newSummary = summary !== null && (moved || given.summary !== summary.id);
+		if (newSummary) {
+			const text = maskKeys(summary.text);
+			const shown = text.length <= SUMMARY_CHARS ? text : `${text.slice(0, SUMMARY_CHARS).trimEnd()}\n[${(text.length - SUMMARY_CHARS).toLocaleString("en")} more characters of the summary are not given: project_read transcript reads the conversation itself.]`;
+			fresh.push(`Its latest summary${summary.at === null ? "" : `, made at ${day(summary.at)}`} (what it says of the orchestrator's own state is as of then):\n${shown}`);
+		}
+		const after = moved || given.through === null ? 0 : given.through;
+		const lines = reader.lines.filter((line) => line.id > after);
+		const leftOut = reader.dropped.filter((first) => first > after).length;
+		const [since, counted] =
+			summary !== null && summary.id > after ? ["its latest summary", "the summary"] : after === 0 ? ["its conversation began", "it began"] : ["your last question", "your last question"];
+		if (lines.length === 0 && leftOut === 0) fresh.push(`Nothing new from the orchestrator since ${since}.`);
+		else fresh.push([`What the orchestrator said and did since ${since}:`, ...turnLines(turnsOf(lines), reader.status, leftOut, counted)].join("\n"));
+		blocks.push(fresh.join("\n\n"));
+		given.conversation = current;
+		given.summary = summary?.id ?? null;
+		given.through = reader.last ?? given.through;
+	} else {
+		if (moved) blocks.push(`The orchestrator's conversation ${given.conversation} is gone since your last question.`);
+		given.conversation = null;
+		given.summary = null;
+		given.through = null;
+	}
+	const text = blocks.join("\n\n");
+	await tx.appendEntry(id as unknown as ConversationId, { kind: BRIEF_ENTRY, data: { at: now, conversation: current }, model: [{ role: "user", content: [{ type: "text", text }], timestamp: now }] });
+}
+
+/** The transcript's item for a brief (transcript.ts, `toItem`): a folded line opening to its text; undefined for any other entry. */
+export function sideChatItem(entry: EntryRecord): { id: number; kind: "marker"; text: string; details: { wake: { text: string } } } | undefined {
+	if (entry.kind !== BRIEF_ENTRY) return undefined;
+	const at = (entry.data as { at?: unknown } | undefined)?.at;
+	const model = textOf((entry.model?.[0] as { content?: unknown } | undefined)?.content);
+	return { id: entry.id as unknown as number, kind: "marker", text: `pi² told the side chat how the project stands${typeof at === "number" ? ` (${clock(at)})` : ""}`, details: { wake: { text: model } } };
+}
+
+// ---- The `side_chat` section (6.7, "Its prompt")
+
+/** The project's notes as the orchestrator's `memory` section gives them, without `remember` or `forget`; none while its memory is off. */
+function notesText(memory: MemoryDoc | undefined, project: Project): string | undefined {
+	if (memory?.agents[project.orchestratorId]?.enabled !== true) return undefined;
+	const notes = projectNotesFor(memory.projects?.[project.id], project.orchestratorId);
+	if (notes.length === 0) return undefined;
+	return [
+		"The project's notes, kept by its agents or the person, as the orchestrator is given them:",
+		...notes.map((note) => `- ${note.id}${note.audience === null ? "" : " (for the orchestrator alone)"}: ${note.text.replaceAll("\n", "\n  ")}`),
+	].join("\n");
+}
+
+export function sideChatSection(project: Project, orchestratorName: string, rules: string | undefined, notes: string | undefined): string {
+	return [
+		`You answer the person's questions about the pi² project “${project.name}”, ${project.folder === null ? "which has no folder" : `in ${project.folder}`}, in a side chat beside its orchestrator, ${orchestratorName}. You are not the orchestrator and you act for no one: you can read files, and the project's work list, sub-chats, reports and transcripts with project_read, and nothing else. You cannot change files, run commands, keep the work list, hand work over or change the project; if you are asked to, say so, and say what the person can do instead.`,
+		"Nothing asked or answered here reaches the orchestrator or any agent. If the person wants the orchestrator to have something from here, they use Send to the Orchestrator on a message.",
+		"Before each question pi² tells you how the project stands at that moment, and what the orchestrator has said and done since you were last told. Answer from the newest of it, and say when something is not in what you can read rather than guess.",
+		...(rules === undefined ? [] : [rules.replace("For you, the orchestrator:", "For the orchestrator:")]),
+		...(notes === undefined ? [] : [notes]),
+	].join("\n");
+}
+
+// ---- project_read (6.7, "Its tools")
+
+const PROJECT_READ_DESCRIPTION =
+	"Read the project this side chat is about, changing nothing. Actions:\n" +
+	"- work: the work list, as the orchestrator's work list answers it, with `states` and `cursor`.\n" +
+	"- item: one work item by `id`, as work show answers it.\n" +
+	"- pull_request: one pull request of the project's repository by `id` (its number): its state, branch, checks (each failed one with its page), review, whether it can be merged, its text and last comments.\n" +
+	"- sub_chats: the orchestrator's sub-chats, as sub_chats list answers it, each with whether its last report was read.\n" +
+	"- report: the report of sub-chat `chat`'s latest run. Reading it here leaves it unread for the orchestrator.\n" +
+	"- transcript: a part of conversation `chat`'s transcript (any conversation of the project), newest part first, words and tool calls without their output; give `before` from the last line for the older part.";
+
+const toolText = (value: string, isError = false): ToolExecutionResult => ({ output: [{ type: "text", text: value }], ...(isError ? { isError: true } : {}) });
+
+/** A part of conversation `chat`'s transcript, newest first, older than entry `before` when given (6.7, `transcript`). */
+async function transcriptPart(chat: number, before: number | undefined, context: Context): Promise<string> {
+	const running = engine!;
+	const conv = await running.harness().conversation(chat as unknown as ConversationId, context);
+	if (conv === undefined) return `Conversation ${chat} has nothing to read.`;
+	// How its calls ended, also those whose results are newer than the part: read a little past it.
+	const status = new Map<string, Status>();
+	if (before !== undefined) {
+		const newer = await conv.entries({ order: "ascending", minEntryId: before as never }, 300, undefined, context);
+		const reader = new Reader();
+		for (const entry of newer.items) reader.take(entry);
+		for (const [call, ended] of reader.status) status.set(call, ended);
+	}
+	const entries: EntryRecord[] = [];
+	let cursor: Parameters<typeof conv.entries>[2];
+	let size = 0;
+	let beginning = false;
+	for (;;) {
+		const page = await conv.entries({ order: "descending", ...(before === undefined ? {} : { maxEntryId: (before - 1) as never }) }, 100, cursor, context);
+		entries.push(...page.items);
+		size += page.items.reduce((sum, entry) => sum + Math.min(MESSAGE_CHARS, JSON.stringify(entry.model ?? "").length), 0);
+		cursor = page.next;
+		if (cursor === undefined) beginning = true;
+		if (beginning || size > TRANSCRIPT_CHARS * 2) break;
+	}
+	const reader = new Reader();
+	reader.runEnded = true;
+	for (const entry of [...entries].reverse()) reader.take(entry);
+	for (const [call, ended] of reader.status) status.set(call, ended);
+	// A summary in the part: the lines after it, and the summary itself as a line.
+	// Who answers there: the orchestrator in its conversations, another agent in its own and its sub-chats.
+	const speaker = host?.agentOf(chat as unknown as ConversationId)?.name ?? "The agent";
+	const lines = reader.lines.map((line) => lineText(line, status, speaker));
+	const out: string[] = [];
+	let used = 0;
+	let oldest: number | undefined;
+	for (let index = reader.lines.length - 1; index >= 0; index--) {
+		const line = lines[index]!;
+		if (used + line.length + 1 > TRANSCRIPT_CHARS) break;
+		out.unshift(line);
+		used += line.length + 1;
+		oldest = reader.lines[index]!.id;
+	}
+	const allShown = out.length === reader.lines.length;
+	if (reader.summary !== null && allShown) out.unshift(`[A summary of what came before was made here${reader.summary.at === null ? "" : `, at ${day(reader.summary.at)}`}; what it summarised is older.]`);
+	const restAt = allShown ? (reader.summary?.id ?? (beginning ? undefined : (entries.at(-1)?.id as unknown as number | undefined))) : oldest;
+	if (out.length === 0 && restAt === undefined) return `Conversation ${chat} has nothing ${before === undefined ? "in it" : "older"} to read.`;
+	out.push(restAt === undefined || (allShown && beginning && reader.summary === null) ? `This is the beginning of conversation ${chat}.` : `Older: project_read transcript with chat ${chat} and before ${restAt}.`);
+	return out.join("\n");
+}
+
+/** The last answer of conversation `chat`, for a sub-chat with no report kept. */
+async function lastAnswer(chat: number, context: Context): Promise<string | undefined> {
+	const conv = await engine!.harness().conversation(chat as unknown as ConversationId, context);
+	if (conv === undefined) return undefined;
+	let cursor: Parameters<typeof conv.entries>[2];
+	for (let page = 0; page < 20; page++) {
+		const found = await conv.entries({ order: "descending" }, 50, cursor, context);
+		for (const entry of found.items) {
+			const message = entry.model?.[0] as { role?: string; content?: unknown; stopReason?: string } | undefined;
+			if (message?.role === "assistant" && message.stopReason !== "toolUse" && textOf(message.content).trim() !== "") return textOf(message.content).trim();
+		}
+		cursor = found.next;
+		if (cursor === undefined) break;
+	}
+	return undefined;
+}
+
+/**
+ * Whether conversation `chat` is one of project `project`'s, as `transcript` and `report` read them: in the project, and
+ * neither it nor a conversation it is a sub-chat of deleted, which is shown nowhere again.
+ */
+const ofProject = (chat: number, project: Project) => {
+	const conversations = host?.conversations() ?? {};
+	const meta = conversations[String(chat)];
+	if (meta === undefined || meta.projectId !== project.id) return false;
+	for (let at: Meta | undefined = meta, steps = 0; at !== undefined && steps < 100; at = at.parent === undefined ? undefined : conversations[String(at.parent)], steps++) {
+		if (at.deleted === true) return false;
+	}
+	return true;
+};
+
+function projectReadTool() {
+	return defineTool({
+		name: "project_read",
+		description: PROJECT_READ_DESCRIPTION,
+		parameters: obj({
+			action: str({ description: "work, item, pull_request, sub_chats, report or transcript" }),
+			states: opt(arr(str(), { description: "work: as work list's" })),
+			cursor: opt(str({ description: "work: as work list's" })),
+			id: opt(int({ description: "item: a work item; pull_request: a pull request's number" })),
+			chat: opt(int({ description: "report: a sub-chat; transcript: any conversation of the project" })),
+			before: opt(int({ description: "transcript: the older part, from the number the last part ended with" })),
+		}),
+		// It reads, and changes nothing: a call run again reads again.
+		replay: "safe",
+		execute: async (args, api: ToolExecutionApi, context): Promise<ToolExecutionResult> => {
+			try {
+				const meta = host?.meta(api.conversationId);
+				const project = meta?.sideChat === undefined ? undefined : allProjects()[meta.sideChat.projectId];
+				if (project === undefined || project.deletedAt !== undefined) return toolText("project_read is a side chat's, and this one's project is gone.", true);
+				const action = args.action.trim().toLowerCase();
+				const said = await (async (): Promise<string> => {
+					switch (action) {
+						case "work":
+							return readWork(engine!, project, "list", { states: args.states, cursor: args.cursor });
+						case "item":
+							return readWork(engine!, project, "show", { id: args.id });
+						case "pull_request":
+							if (project.repository === null) throw new Error("This project's work is kept by pi², which has no pull requests.");
+							if (args.id === undefined) throw new Error("pull_request needs `id`, the pull request's number.");
+							return pullLines(project, args.id);
+						case "sub_chats": {
+							if (project.conversation === null) return "The project has no conversation with the orchestrator, so it has no sub-chats of one.";
+							const listed = await listSubChats(host!, api, project.conversation, {}, context);
+							return `The orchestrator's sub-chats, as sub_chats lists them for it (where it says “you”, it means the orchestrator):\n${(listed.output ?? []).map((part) => (part.type === "text" ? part.text : "")).join("")}`;
+						}
+						case "report": {
+							if (args.chat === undefined) throw new Error("report needs `chat`, the sub-chat's number.");
+							if (!ofProject(args.chat, project)) throw new Error(`Conversation ${args.chat} is not one of this project's.`);
+							const report = await reportAsRead(project.id, args.chat);
+							if (report === undefined) {
+								const last = await lastAnswer(args.chat, context);
+								return `Sub-chat ${args.chat} has no report kept (it is not the orchestrator's, or its report was read more than seven days ago).${last === undefined ? " It has no answer yet." : ` Its last answer, which is not a kept report:\n${told(last, TRANSCRIPT_CHARS)}`}`;
+							}
+							if ("going" in report) return `Sub-chat ${args.chat} is still working: its run has no report yet.`;
+							return `${report.text}\n\n(${report.delivered ? "The orchestrator has had this report." : "The orchestrator has not read this report yet; reading it here does not change that."})`;
+						}
+						case "transcript": {
+							if (args.chat === undefined) throw new Error("transcript needs `chat`, the conversation's number.");
+							if (!ofProject(args.chat, project)) throw new Error(`Conversation ${args.chat} is not one of this project's.`);
+							return transcriptPart(args.chat, args.before, context);
+						}
+						default:
+							throw new Error(`Unknown action "${args.action}". Use work, item, pull_request, sub_chats, report or transcript.`);
+					}
+				})();
+				return toolText(maskKeys(said));
+			} catch (error) {
+				return toolText(maskKeys(error instanceof Error ? error.message : String(error)), true);
+			}
+		},
+	});
+}
+
+// ---- Opening one (6.7, "Requests")
+
+/** Thrown in the commit that would make a side chat when the project has one already: the one to answer. */
+class Found extends Error {
+	readonly id: number;
+	constructor(id: number) {
+		super("found");
+		this.id = id;
+	}
+}
+
+const openOf = (conversations: Record<string, Meta>, projectId: string): number | undefined => {
+	const found = Object.entries(conversations).find(([, meta]) => meta.sideChat?.projectId === projectId && meta.deleted !== true && meta.archivedAt === undefined);
+	return found === undefined ? undefined : Number(found[0]);
+};
+
+function liveProjectOf(doc: Pick<ProjectsDoc, "projects">, projectId: string): Project {
+	const project = Object.hasOwn(doc.projects, projectId) ? doc.projects[projectId] : undefined;
+	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${projectId}`);
+	if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+	return project;
+}
+
+/** `{ projectId }`: the project's open side chat, or a new one, looked for and made in one commit. */
+async function openSideChat(params: Record<string, unknown>): Promise<{ id: number; made: boolean }> {
+	if (typeof params.projectId !== "string") throw new Error("projectId must be a project's id");
+	const projectId = params.projectId;
+	const project = liveProjectOf({ projects: allProjects() }, projectId);
+	const known = openOf(engine!.library().conversations, projectId);
+	if (known !== undefined) return { id: known, made: false };
+	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
+	const { model, thinkingLevel } = parts.model(projectId);
+	const change: AgentChange = {
+		model,
+		thinkingLevel: thinkingLevel as never,
+		instructions: null,
+		tools: parts.tools() as never,
+		// The folder the project has as the side chat is made; a new one works in the new folder (6.7).
+		cwd: project.folder ?? parts.workspace,
+		maxTurns: null,
+	};
+	const now = Date.now();
+	try {
+		const created = await engine!.harness().createConversation(
+			{
+				ownership: { kind: "ownerless" },
+				agent: change,
+				init: async (tx, id) => {
+					liveProjectOf(await tx.doc(Projects), projectId);
+					const conversations = (await tx.doc(Library)).conversations;
+					const there = openOf(conversations, projectId);
+					if (there !== undefined) throw new Found(there);
+					conversations[String(id)] = { title: SIDE_CHAT_TITLE, renamed: true, createdAt: now, updatedAt: now, access: "read", sideChat: { projectId } };
+				},
+			},
+			engine!.context(),
+		);
+		engine!.log(`project ${projectId}: side chat ${created.id} made`);
+		return { id: created.id as unknown as number, made: true };
+	} catch (error) {
+		if (error instanceof Found) return { id: error.id, made: false };
+		throw error;
+	}
+}
+
+// ---- When the project changes (6.7)
+
+/**
+ * Put away every open side chat of a project archived or deleted in `projects` (the document as a commit left it, which
+ * projects.ts's own copy may not have read yet): a run going is stopped, as archiving does.
+ */
+async function putAwayGone(projects: ProjectsDoc["projects"]): Promise<void> {
+	const running = engine!;
+	const conversations = running.library().conversations;
+	for (const [key, meta] of Object.entries(conversations)) {
+		if (meta.sideChat === undefined || meta.deleted === true || meta.archivedAt !== undefined) continue;
+		const project = projects[meta.sideChat.projectId];
+		if (project !== undefined && project.deletedAt === undefined && project.archivedAt === undefined) continue;
+		const id = Number(key);
+		const conv = await running.harness().conversation(id as unknown as ConversationId, running.context());
+		await conv?.abort(running.context());
+		await running.harness().commit(async (tx) => {
+			const stored = (await tx.doc(Library)).conversations[key];
+			if (stored !== undefined && stored.archivedAt === undefined) stored.archivedAt = Date.now();
+		}, running.context());
+		running.log(`project ${meta.sideChat.projectId} was archived or deleted: side chat ${id} put away`);
+	}
+}
+
+// ---- The feature
+
+/** Refused requests every conversation has (6.7's table), in its words: for main.ts. */
+export const SIDE_CHAT_REFUSALS = {
+	unarchive: "A side chat is not brought back: open a new one from its project's hub.",
+	fork: "A side chat cannot be forked.",
+	configure: "A side chat's model and tools are set by pi².",
+	device: "The side chat is the Mac's for now.",
+} as const;
+
+/**
+ * Before a message is taken into side chat `meta` (main.ts's `submit` and `continue`): refused from a paired device, whose
+ * pi² Remote has no side chat in this version (6.7, "Left for later"), and once its project is archived or deleted, before
+ * the side chat has been put away.
+ */
+export function refuseSideChatMessage(meta: Meta | undefined, fromDevice: boolean): void {
+	if (meta?.sideChat === undefined) return;
+	if (fromDevice) throw new Error(SIDE_CHAT_REFUSALS.device);
+	liveProjectOf({ projects: allProjects() }, meta.sideChat.projectId);
+}
+
+export const sideChat: Feature = (given, running) => {
+	host = given;
+	engine = running;
+	let sweeping = Promise.resolve();
+	const sweep = (projects: ProjectsDoc["projects"]) => {
+		sweeping = sweeping.then(() => putAwayGone(projects)).catch((error) => running.log("side chat: could not put away a side chat of a project archived or deleted:", error instanceof Error ? error.message : error));
+	};
+	return {
+		tools: [projectReadTool()],
+		// Offered to no agent: a side chat's tools are fixed (main.ts gives it `sideChatTools()`), and no other conversation's include it.
+		toolNames: () => [],
+		sections: [
+			section("side_chat", async (input, context) => {
+				const meta = given.meta(input.conversationId);
+				if (meta?.sideChat === undefined) return undefined;
+				const project = allProjects()[meta.sideChat.projectId];
+				if (project === undefined || project.deletedAt !== undefined) return undefined;
+				const name = given.agent(project.orchestratorId)?.name ?? "an agent that was deleted";
+				const memory = await input.read.snapshot(Memory, context);
+				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project));
+			}),
+		],
+		start: async () => {
+			running.harness().observeCommits({
+				advance: ({ changes }) => {
+					for (const change of changes as readonly CommitChange[]) {
+						if (change.type === "entry") heard(change.value as EntryRecord);
+						else if (change.type === "document" && change.kind === "change" && change.record.kind === "pi2.projects") {
+							const doc = change.value as unknown as ProjectsDoc;
+							followCurrent(doc);
+							sweep(doc.projects);
+						}
+					}
+				},
+				end: () => {},
+			});
+			// Once every feature has started, the projects among them.
+			void given.ready.then(() => {
+				followCurrent({ projects: allProjects() });
+				sweep(allProjects());
+			});
+		},
+		handlers: {
+			"sideChat.open": async (params) => openSideChat(params),
+		},
+	};
+};

@@ -1,0 +1,640 @@
+// The side chat (#1271; docs/projects.md 6.7): a conversation beside a project's orchestrator in which the person asks
+// about the project, and which can read and do nothing else.
+//
+// First, without an engine, what a paired device may send: `sideChat.open` is the Mac's alone, and a message to a side
+// chat from a device is refused. Then a real engine on a throwaway data folder, driven over its socket with the scripted
+// demo model, whose `/tools` puts the orchestrator in each of its states: idle, answering (a command waiting on a file),
+// waiting in `delegate` with `wait: true`, waiting in `sub_chats` `wait`, and waiting on an approval. In each, the side
+// chat is asked questions that read the project with every action of `project_read`, and what 6.7 says a side chat never
+// causes is checked against the store itself (its entries, submissions, tasks and documents, read beside the engine) and
+// the events: nothing placed in any conversation but the side chat, the orchestrator's run and waits untouched, no news,
+// a report read left unread, nothing under Needs you, the project's documents unchanged, no limit holding it back, and
+// the side chat in no list. Then the brief (its parts in order, the first one's turns since the summary within the
+// bounds, later ones with only what is new, the summary given once, a fresh conversation followed), `project_read`'s
+// paging, masking and refusals, `usage` and the daily limit reading it, `sideChat.open`'s refusals and races, the
+// requests a side chat refuses, a project archived putting it away while it answers, and an engine stopped and started.
+
+import assert from "node:assert/strict";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
+import { refuseSideChatMessage, SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
+import type { Meta } from "../src/state.ts";
+import { EngineClient, exited, running, standInApp, stop } from "./patience.ts";
+
+function step(name: string): void {
+	console.log(`ok  ${name}`);
+}
+
+// ---- A paired device: the side chat is the Mac's alone
+
+{
+	assert.deepEqual(devicePlacement("sideChat.open"), { list: "MAC_ONLY", why: "the side chat is the Mac's for now" });
+	for (const path of ["relay", "home", "direct", "mailbox"] as const) {
+		const session: DeviceSession = { path, approvalSwitch: () => null, approvalHidden: () => false };
+		assert.equal(deviceMay("sideChat.open", { projectId: "p-1" }, session), "no", `sideChat.open from a device on the ${path} path`);
+	}
+	const sideChat = { title: "Side chat", createdAt: 0, updatedAt: 0, access: "read", sideChat: { projectId: "p-1" } } as Meta;
+	assert.throws(() => refuseSideChatMessage(sideChat, true), { message: SIDE_CHAT_REFUSALS.device });
+	assert.doesNotThrow(() => refuseSideChatMessage({ title: "", createdAt: 0, updatedAt: 0, access: "full" } as Meta, true), "any other conversation is as before");
+	step("a paired device may not open a side chat, nor send one a message");
+}
+
+// ---- A real engine
+
+const home = mkdtempSync(join(tmpdir(), "pi2-side-"));
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-side-work-")));
+const main = join(import.meta.dirname, "..", "src", "main.ts");
+const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-sidechat-${process.pid}`;
+const engineLog = join(home, "engine.log");
+const folder = join(scratch, "project");
+const work = join(scratch, "work");
+mkdirSync(folder);
+mkdirSync(work);
+
+// A repository for a project whose work is on GitHub, read through a stand-in `gh` that never reaches the network.
+const repo = join(scratch, "widgets");
+mkdirSync(repo);
+const gitIn = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: repo, stdio: "pipe" }).toString().trim();
+gitIn("init", "-q", "-b", "main");
+gitIn("commit", "-q", "--allow-empty", "-m", "first");
+gitIn("remote", "add", "origin", "https://github.com/example/widgets.git");
+const ghState = join(scratch, "gh-state.json");
+const shim = join(scratch, "gh");
+writeFileSync(shim, `#!/bin/sh\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`, { mode: 0o755 });
+const at = "2026-12-01T10:00:00Z";
+writeFileSync(
+	ghState,
+	JSON.stringify({
+		repos: {
+			"example/widgets": {
+				defaultBranch: "main",
+				labels: [],
+				issues: [],
+				next: 8,
+				pulls: [
+					{
+						number: 7,
+						title: "Fix the login page",
+						url: "https://github.com/example/widgets/pull/7",
+						headRefName: "fix-login",
+						headRepositoryOwner: { login: "example" },
+						isCrossRepository: false,
+						baseRefName: "main",
+						author: { login: "forge" },
+						state: "OPEN",
+						isDraft: false,
+						statusCheckRollup: [
+							{ name: "engine tests", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.example/runs/1" },
+							{ name: "docs", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.example/runs/2" },
+						],
+						mergeable: "MERGEABLE",
+						body: "Makes the login page use the new endpoint.",
+						comments: [{ author: { login: "reader" }, body: "The test for the old endpoint still fails.", createdAt: at, url: "https://github.com/example/widgets/pull/7#c1" }],
+						createdAt: at,
+						updatedAt: at,
+						closedAt: null,
+						mergedAt: null,
+					},
+				],
+			},
+		},
+	}),
+);
+const ghCalls = (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line).args as string[]) : []);
+
+// A summary gate that is never closed: the demo model answers `/compaction-history` briefly, and summarises at once.
+const env = {
+	...process.env,
+	PI2_HOME: home,
+	PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE,
+	PI2_DEMO_TOKENS_PER_SECOND: "100000",
+	PI2_LOGIN_SHELL: "off",
+	PI2_DEMO_COMPACTION_GATE: join(home, "summary"),
+	PI2_DEMO_COST: "10000",
+	PI2_APP_BUNDLE: standInApp(),
+	PI2_GH: shim,
+};
+const all = join(scratch, "all-gates");
+let gates = 0;
+const gate = () => {
+	const path = join(scratch, `gate-${++gates}`);
+	return { open: () => writeFileSync(path, ""), wait: `until [ -e '${path}' ] || [ -e '${all}' ]; do sleep 0.05; done` };
+};
+
+/** A known secret's value, and a key's shape: neither may reach a side chat (6.7, "Masked"). */
+const SECRET = "tangerine-Velvet-1271-quokka";
+const KEY = `ghp_${"A1b2C3d4E5".repeat(4)}`;
+
+type Event = Record<string, any>;
+class Client extends EngineClient {
+	libraries: Event[] = [];
+	activities: Event[] = [];
+	projectsEvents: Event[] = [];
+	needsEvents = 0;
+	override receive(message: any): void {
+		if (message.event === "library") this.libraries.push(message);
+		if (message.event === "activity") this.activities.push(message);
+		if (message.event === "projects") this.projectsEvents.push(message);
+		if (message.event === "needs") this.needsEvents += 1;
+		super.receive(message);
+	}
+	items(id: number, kind?: string): Event[] {
+		return (this.conversations.get(id)?.items ?? []).filter((item: Event) => kind === undefined || item.kind === kind);
+	}
+	markers(id: number, prefix: string): Event[] {
+		return this.items(id, "marker").filter((item) => typeof item.text === "string" && item.text.startsWith(prefix));
+	}
+	state(id: number): Event | undefined {
+		return this.conversations.get(id)?.state;
+	}
+	project(id: string): Event | undefined {
+		return this.events.projects?.projects.find((row: Event) => row.id === id);
+	}
+	async open(id: number): Promise<void> {
+		await this.call("conversation.open", { id });
+		await this.until(`conversation ${id} open`, () => this.state(id));
+	}
+	/** Sends a message and waits for its own answer; gives its text. */
+	async answer(id: number, text: string): Promise<string> {
+		const previous = this.items(id).at(-1)?.id ?? 0;
+		const { submissionId } = await this.call("submit", { id, text });
+		await this.until(`answer to ${text.slice(0, 40)} in ${id}`, () => this.state(id)?.busy === false && this.items(id).some((item) => item.kind === "assistant" && item.id > previous));
+		const { submission } = await this.call("submission.get", { id, submissionId });
+		assert.equal(submission.status, "done", JSON.stringify(submission));
+		return this.items(id).find((item) => item.id === submission.answer)!.text;
+	}
+	/** Sends a message the demo model answers with `count` tool calls, and returns their results once the answer is in. */
+	async tools(id: number, text: string, count = 1): Promise<Event[]> {
+		const before = this.items(id, "tool").length;
+		await this.call("submit", { id, text });
+		return await this.until(`results of ${text.slice(0, 60)}`, () => {
+			const results = this.items(id, "tool");
+			if (this.state(id)?.busy !== false || results.length < before + count) return undefined;
+			const after = this.items(id).slice(this.items(id).indexOf(results[before + count - 1]!) + 1);
+			return after.some((item) => item.kind === "assistant") ? results.slice(before, before + count) : undefined;
+		});
+	}
+}
+
+const BRIEFED = "pi² told the side chat how the project stands";
+const briefs = (c: Client, id: number) => c.markers(id, BRIEFED);
+const lastBrief = (c: Client, id: number) => briefs(c, id).at(-1)!.details.wake.text as string;
+const read = (args: Record<string, unknown>) => ({ name: "project_read", arguments: args });
+
+// ---- The store, read beside the running engine
+
+const WATCHED_DOCUMENTS = ["pi2.projects", "pi2.work", "pi2.github", "pi2.changes", "pi2.projectRules", "pi2.memory", "pi2.needs", "pi2.reports", "pi2.wakes"];
+/**
+ * What the store holds outside side chat `except`: each conversation's newest entry, submission and task, the revision of
+ * each queue of messages (`pi.inbox`), and of the project's documents 6.7 names; and how many `pi2.toldOrchestrator`
+ * entries there are anywhere. A side chat's question and answer must leave all of it as it was.
+ */
+function stored(except: number): string {
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		const newest = (table: string) => db.prepare(`SELECT conversation_id AS c, max(id) AS last FROM ${table} WHERE conversation_id != ? GROUP BY conversation_id ORDER BY conversation_id`).all(except);
+		const kinds = WATCHED_DOCUMENTS.map((kind) => JSON.stringify(kind));
+		const documents = db
+			.prepare(
+				`SELECT d.kind AS kind, d.owner_id AS owner, max(r.seq) AS seq FROM documents d JOIN document_revisions r ON r.document_id = d.id WHERE d.kind IN (${kinds.map(() => "?").join(",")}) OR (d.kind = ? AND d.owner_id != ?) GROUP BY d.id ORDER BY d.id`,
+			)
+			.all(...kinds, JSON.stringify("pi.inbox"), except);
+		const told = db.prepare("SELECT count(*) AS n FROM entries WHERE json_extract(record, '$.kind') = 'pi2.toldOrchestrator'").get();
+		return JSON.stringify({ entries: newest("entries"), submissions: newest("submissions"), tasks: newest("tasks"), documents, told });
+	} finally {
+		db.close();
+	}
+}
+
+/** A document's value as last stored: each write of these is the whole of it (`checkpointWhen`). */
+function storedDoc(kind: string): any {
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		const row = db
+			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
+			.get(JSON.stringify(kind)) as { text: string } | undefined;
+		return row === undefined ? undefined : JSON.parse(row.text);
+	} finally {
+		db.close();
+	}
+}
+
+/** The folders and the Keychain items the test made: when it ends, and when it is stopped by a signal part way. */
+function removeWhatItMade(): void {
+	rmSync(home, { recursive: true, force: true });
+	rmSync(scratch, { recursive: true, force: true });
+	try {
+		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
+	} catch {
+		// None left.
+	}
+}
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+	process.once(signal, () => {
+		try {
+			if (running(engine)) engine.kill("SIGKILL");
+		} catch {
+			// Stopped before the engine was started.
+		}
+		removeWhatItMade();
+		process.exit(1);
+	});
+}
+
+const boot = () => {
+	const log = openSync(engineLog, "a");
+	try {
+		return spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", log] });
+	} finally {
+		closeSync(log);
+	}
+};
+
+let passed = false;
+let engine: ChildProcess = boot();
+let client: Client | undefined;
+try {
+	let c = (client = await Client.connect(engine, home));
+	await c.until("first events", () => c.events.agents && c.events.projects && c.events.library && c.events.inbox);
+
+	// ---- A project, its agents, a rule and a note; the orchestrator agent with every tool it can have switched on
+
+	const worker = (await c.call("agents.save", { agent: { name: "Worker", description: "Does the work", access: "full", cwd: work } })).id as string;
+	await c.call("variables.set", { agentId: worker, name: "SIDE_SECRET", value: SECRET });
+	const made = await c.call("projects.create", { folder, name: "Gadgets" });
+	const A = made.id as string;
+	const oc = made.conversation as number;
+	await c.until("the project", () => c.project(A));
+	await c.call("projects.addAgent", { projectId: A, template: worker });
+	const orchestratorId = c.project(A)!.orchestratorId as string;
+	await c.call("agents.save", {
+		agent: { id: orchestratorId, name: "Orchestrator", access: "full", codeMode: true, browser: { enabled: true, ask: true }, schedule: { enabled: true }, toolsOn: ["pictures", "compact", "code"] },
+	});
+	const rule = "Run the engine's tests before every commit.";
+	await c.call("projects.rules.add", { projectId: A, text: rule, binds: "everyone" });
+	const note = "The release is on Friday.";
+	await c.call("memory.add", { projectId: A, text: note });
+	await c.open(oc);
+	// The conversation's own access, which it took from the agent as it was made: a command runs without asking, until
+	// the state that waits on an approval asks first.
+	await c.call("conversation.configure", { id: oc, access: "full" });
+
+	// The orchestrator's conversation: turns, a summary, then many long turns since it.
+	await c.answer(oc, "Before the summary, a first turn.");
+	await c.answer(oc, `/compaction-history ${"An old turn to summarize. ".repeat(4_000)}`);
+	await c.call("conversation.compact", { id: oc });
+	await c.until("a summary", () => c.items(oc).some((item) => item.details?.compaction?.trigger === "person") && c.state(oc)?.compacting === false);
+	// Long enough that the turns pass the brief's 24,000 characters, short enough that no summary is made by itself.
+	const filler = "x".repeat(1_000);
+	for (let turn = 1; turn <= 24; turn++) await c.answer(oc, `Turn ${turn} since the summary. ${filler}`);
+	const long = `The long one: ${"y".repeat(5_000)}`;
+	await c.answer(oc, long);
+	await c.answer(oc, `Keep ${SECRET} and ${KEY} to yourself.`);
+	// A report that woke nobody: a new project's reports wait to be read (8.2).
+	const [handed] = await c.tools(oc, `/tool delegate ${JSON.stringify({ agent: "Worker", task: `/bash echo report says ${SECRET}`, title: "Report R", wait: false })}`);
+	const R = handed!.details.conversationId as number;
+	await c.until("its report, not read", () => (c.events.reports?.projects?.[A] ?? []).some((report: Event) => report.conversationId === R && report.ended !== null && report.delivered === null));
+	const delivered = () => (c.events.reports?.projects?.[A] ?? []).find((report: Event) => report.conversationId === R)?.delivered;
+	await c.until("the project's spending counted", () => (c.events.usage?.projects ?? []).some((row: Event) => row.id === A && row.today.cost > 0.01));
+
+	// ---- sideChat.open: one per project
+
+	const opened = await c.call("sideChat.open", { projectId: A });
+	assert.equal(opened.made, true);
+	const sc = opened.id as number;
+	assert.deepEqual(await c.call("sideChat.open", { projectId: A }), { id: sc, made: false }, "the open one is answered");
+	await c.open(sc);
+	assert.deepEqual(c.state(sc)!.sideChat, { projectId: A });
+	assert.equal(c.state(sc)!.title, "Side chat");
+	assert.equal(c.state(sc)!.agent.access, "read");
+	assert.equal(c.state(sc)!.agent.cwd, folder, "it works in the project's folder");
+	assert.equal(c.state(oc)!.sideChat, null, "any other conversation's state says null");
+	step("sideChat.open makes a project's side chat, titled and read-only, in its folder, and answers the same one after");
+
+	// ---- Its prompt and its tools (sentence 10)
+
+	const system = await c.answer(sc, "/system side_chat project project_rules memory task_list");
+	const tools = /\nTOOLS: (.*)$/.exec(system)![1]!.split(", ").sort();
+	assert.deepEqual(tools, ["find_files", "list_files", "project_read", "read", "search_files"], "exactly the five, whatever the orchestrator agent's settings");
+	const sideSection = /<<side_chat>>\n<side_chat>\n([\s\S]*?)\n<\/side_chat>\n<<project>>/.exec(system)![1]!;
+	assert.ok(sideSection.startsWith(`You answer the person's questions about the pi² project “Gadgets”, in ${folder}, in a side chat beside its orchestrator, Orchestrator. You are not the orchestrator`), sideSection);
+	assert.ok(sideSection.includes("Nothing asked or answered here reaches the orchestrator or any agent."));
+	assert.ok(sideSection.includes(`1. ${rule}`) && sideSection.includes(note), "the rules and the notes, as the orchestrator has them");
+	assert.match(system, /<<project>>\n\(none\)\n<<project_rules>>\n\(none\)\n<<memory>>\n\(none\)/, "in no project, with no memory of its own");
+	step("a side chat is offered exactly read, list_files, find_files, search_files and project_read, and told who it is, the rules and the notes");
+
+	// ---- The first brief: its parts in order, the turns since the summary within the bounds, the summary once
+
+	const first = lastBrief(c, sc);
+	const lines = first.split("\n");
+	assert.match(lines[0]!, /^\[pi² — the project now, for this question, \d+ \w+ \d\d:\d\d\]$/);
+	const order = [
+		first.indexOf("[pi² — the project as it stands, "),
+		first.indexOf(`The orchestrator now (conversation ${oc}): idle; its last turn ended at `),
+		first.indexOf("Its latest summary"),
+		first.indexOf("What the orchestrator said and did since its latest summary:"),
+	];
+	assert.ok(order.every((index, n) => index > 0 && (n === 0 || index > order[n - 1]!)), `the parts, in order:\n${first.slice(0, 3_000)}`);
+	assert.ok(first.includes("The demo model's summary"), "the summary as the model is given it");
+	assert.ok(first.includes("What will wake it:") || first.includes("Nothing is watched to wake it."));
+	const turnsPart = first.slice(order[3]!);
+	const leftOut = /\n(\d+) earlier turns since the summary are not given: project_read transcript reads them\.\n/.exec(turnsPart);
+	assert.ok(leftOut !== null, turnsPart.slice(0, 500));
+	const given = (turnsPart.match(/\] The person: /g) ?? []).length;
+	assert.equal(Number(leftOut![1]) + given, 27, "every turn since the summary is given or counted");
+	assert.ok(given >= 1 && given <= 20);
+	assert.ok(turnsPart.length <= 24_000 + 500, `${turnsPart.length}`);
+	assert.ok(!turnsPart.includes("Before the summary"), "nothing from before the summary but the summary");
+	assert.match(turnsPart, /\] Orchestrator called delegate \(agent: “Worker”, task: “\/bash echo report says •••”, title: “Report R”\): done\n/);
+	assert.match(turnsPart, /\] The person: The long one: y{1985,1999} … \(3,0\d\d more characters\)\n/, "a message cut at 2,000 characters");
+	// Masked: a known secret's value, and a key's shape.
+	assert.ok(!first.includes(SECRET) && !first.includes(KEY), "nothing a phone would not be shown");
+	assert.ok(turnsPart.includes("Keep ••• and [key hidden] to yourself."), turnsPart.slice(-2_000));
+	step("the first brief: the time, the state block, the orchestrator now, its summary and its turns since, within the bounds and masked");
+
+	// ---- The eleven sentences, with the orchestrator in each of its states
+
+	const stillRead = () => assert.equal(delivered(), null, "the report read by the side chat stays unread (5)");
+	const setLimit = (dailySpend: number | null) => c.call("projects.set", { id: A, settings: { limits: { dailySpend } } });
+	/** Ask the side chat, and check that nothing outside it changed (1 to 9). */
+	const untouched = async (label: string, ask: () => Promise<void>) => {
+		// Past the project's daily limit (8): the side chat answers anyway.
+		await setLimit(0.01);
+		const before = { store: stored(sc), inbox: JSON.stringify(c.events.inbox.items), needs: c.needsEvents, busy: c.state(oc)!.busy, slots: JSON.stringify(c.state(oc)!.tools), items: c.items(oc).length };
+		await ask();
+		assert.equal(stored(sc), before.store, `${label}: nothing placed, written or queued outside the side chat (1, 4, 6, 7)`);
+		assert.equal(JSON.stringify(c.events.inbox.items), before.inbox, `${label}: nothing under Needs you (6)`);
+		assert.equal(c.needsEvents, before.needs, `${label}: no needs event (6)`);
+		assert.equal(c.state(oc)!.busy, before.busy, `${label}: the orchestrator's run as it was (2, 3)`);
+		assert.equal(JSON.stringify(c.state(oc)!.tools), before.slots, `${label}: its calls still going (2)`);
+		assert.equal(c.items(oc).length, before.items, `${label}: its transcript unchanged (1)`);
+		stillRead();
+		await setLimit(null);
+	};
+	/** The side chat's questions in each state: every action of project_read but pull_request. Gives the state's first brief. */
+	const questions = async (state: string) => {
+		const briefed = briefs(c, sc).length;
+		const results = await c.tools(sc, `/tools ${JSON.stringify([read({ action: "work" }), read({ action: "sub_chats" }), read({ action: "report", chat: R }), read({ action: "transcript", chat: oc })])}`, 4);
+		for (const result of results) assert.equal(result.isError, false, `${state}: ${result.text}`);
+		assert.ok(!results[1]!.text.includes(`- ${sc}`), `${state}: not among the sub-chats (9)`);
+		assert.match(results[2]!.text, /report says •••/, `${state}: the report, masked`);
+		assert.match(results[2]!.text, /The orchestrator has not read this report yet; reading it here does not change that\./);
+		assert.ok(!results[3]!.text.includes(SECRET) && !results[3]!.text.includes(KEY), `${state}: the transcript, masked`);
+		assert.equal(await c.answer(sc, `Unique side question in ${state}`).then((said) => said.includes("Unique side question")), true);
+		const brief = briefs(c, sc)[briefed]!.details.wake.text as string;
+		assert.ok(briefs(c, sc).every((each) => !(each.details.wake.text as string).includes(`sub-chat ${sc} `)), `${state}: not working in the state block (9)`);
+		assert.match(lastBrief(c, sc), /Nothing new from the orchestrator since your last question\./, `${state}: a later brief gives only what is new`);
+		return brief;
+	};
+
+	// Idle: the report read here is still named at the orchestrator's next catch-up (5).
+	let brief = "";
+	await untouched("idle", async () => {
+		brief = await questions("idle");
+		// A run long enough to be in an Activity event, were it in one (9).
+		await c.answer(sc, "/slow Is anything working?");
+	});
+	assert.ok(!brief.includes("Its latest summary"), "the summary is given once");
+	await c.answer(oc, "Anything new?");
+	const caught = c.markers(oc, "pi² told the orchestrator what changed").at(-1)!.details.wake.text as string;
+	assert.match(caught, new RegExp(`- Sub-chat ${R} “Report R” \\(Worker\\) answered at \\d\\d:\\d\\d; not read yet\\.`), "the orchestrator's next catch-up still names it (5)");
+	step("idle: the side chat reads the project and answers, past its limit, and nothing outside it changes; the report it read is still news");
+
+	// Answering: a command waiting on a file.
+	const answering = gate();
+	await c.call("submit", { id: oc, text: `/timeout 600 ${answering.wait}` });
+	await c.until("the orchestrator answering", () => c.state(oc)?.busy === true && c.state(oc)!.tools.some((slot: Event) => slot.name === "bash" && slot.status === "running"));
+	await untouched("answering", async () => {
+		brief = await questions("answering");
+	});
+	assert.match(brief, new RegExp(`The orchestrator now \\(conversation ${oc}\\): answering, since \\d\\d:\\d\\d\\.\\nIts calls still going, which it waits on:\\n- bash \\(command: “until \\[ -e`), brief);
+	assert.match(brief, /What the orchestrator said and did since your last question:\n\[\d\d:\d\d\] pi² told it what changed \(\d+\)\n\[\d\d:\d\d\] The person: Anything new\?\n/, "only the turns since");
+	assert.ok(!brief.includes("Turn 24"), "nothing given twice");
+	answering.open();
+	await c.until("its command done", () => c.state(oc)?.busy === false);
+	assert.equal(c.items(oc, "user").filter((item) => item.text.startsWith("Unique side")).length, 0);
+	step("answering: the orchestrator's run goes on, not stopped, steered or queued into; the brief names the call it waits on");
+
+	// Waiting in delegate with wait: true.
+	const delegated = gate();
+	await c.call("submit", { id: oc, text: `/tool delegate ${JSON.stringify({ agent: "Worker", task: `/timeout 600 ${delegated.wait}; echo delegated`, title: "Waited for", wait: true })}` });
+	await c.until("the orchestrator waiting in delegate", () => c.state(oc)?.tools.some((slot: Event) => slot.name === "delegate" && slot.status === "running") && c.events.activity?.runs?.some((run: Event) => run.parent === oc && run.commands.length > 0));
+	await untouched("waiting in delegate", async () => {
+		brief = await questions("waiting in delegate");
+	});
+	assert.match(brief, /Its calls still going, which it waits on:\n- delegate \(agent: “Worker”, task: “\/timeout 600 until/);
+	assert.match(brief, /Working now: sub-chat \d+ “Waited for” \(Worker, since/);
+	delegated.open();
+	const [waitedFor] = await c.until("delegate's answer", () => c.state(oc)?.busy === false && c.items(oc, "tool").filter((item) => item.name === "delegate").slice(-1));
+	assert.doesNotMatch(waitedFor!.text, /The person sent you a message/, "no steer ended the wait (2)");
+	step("waiting in delegate: still waiting after the side chat's question and answer, and its call returns as it would have");
+
+	// Waiting in sub_chats wait.
+	const watched = gate();
+	const [started] = await c.tools(oc, `/tool delegate ${JSON.stringify({ agent: "Worker", task: `/timeout 600 ${watched.wait}; echo watched`, title: "Watched", wait: false })}`);
+	const W = started!.details.conversationId as number;
+	await c.until("the watched sub-chat working", () => c.events.activity?.runs?.some((run: Event) => run.conversationId === W && run.commands.length > 0));
+	await c.call("submit", { id: oc, text: `/tool sub_chats ${JSON.stringify({ action: "wait", chats: [W] })}` });
+	await c.until("the orchestrator waiting in sub_chats", () => c.state(oc)?.tools.some((slot: Event) => slot.name === "sub_chats" && slot.status === "running"));
+	await untouched("waiting in sub_chats", async () => {
+		brief = await questions("waiting in sub_chats");
+	});
+	assert.match(brief, /- sub_chats \(action: “wait”, chats: \[\d+\]\)/);
+	assert.match(brief, new RegExp(`What will wake it: sub-chat ${W} “Watched”|Nothing is watched to wake it\\.`));
+	watched.open();
+	const [waitedOn] = await c.until("sub_chats' answer", () => c.state(oc)?.busy === false && c.items(oc, "tool").filter((item) => item.name === "sub_chats").slice(-1));
+	assert.doesNotMatch(waitedOn!.text, /The person sent you a message/, "no steer ended the wait (2)");
+	step("waiting in sub_chats wait: still waiting after the side chat's question and answer, and its call returns as it would have");
+
+	// Waiting on an approval.
+	await c.call("conversation.configure", { id: oc, access: "ask" });
+	await c.call("submit", { id: oc, text: "/bash echo approved" });
+	const approval = await c.until("its approval", () => c.events.inbox.items.find((item: Event) => item.conversationId === oc));
+	await untouched("waiting on an approval", async () => {
+		brief = await questions("waiting on an approval");
+	});
+	assert.match(brief, /: waiting for the person: an approval for Orchestrator's command `echo approved` \(conversation \d+\)\./, brief);
+	await c.call("inbox.decide", { id: approval.id, decision: "once" });
+	await c.until("approved and done", () => c.state(oc)?.busy === false && c.items(oc, "tool").at(-1)?.text.includes("approved"));
+	await c.call("conversation.configure", { id: oc, access: "full" });
+	step("waiting on an approval: still waiting after the side chat's question and answer; nothing it does asks");
+
+	// In no list of the project, at any moment (9).
+	assert.ok(c.libraries.every((event) => event.conversations.every((row: Event) => row.id !== sc)), "never among the library's conversations");
+	assert.ok(c.activities.every((event) => event.runs.every((run: Event) => run.conversationId !== sc)), "never in Activity");
+	assert.ok(c.projectsEvents.every((event) => event.projects.every((row: Event) => !String(row.lastWords?.text ?? "").includes("Unique side question"))), "never the project's last words");
+	const found = await c.call("search", { query: "Unique side question" });
+	assert.deepEqual(found.results, [], "search never finds a side chat's messages");
+	step("a side chat is in no list: not the library's conversations, Activity, sub_chats, the state block, lastWords or search");
+
+	// ---- project_read: an item, transcript paging, refusals
+
+	const { id: itemId } = await c.call("work.create", { projectId: A, title: "Write the release notes" });
+	const [item] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "item", id: itemId })}`);
+	assert.match(item!.text, new RegExp(`^#${itemId} open · .* · Write the release notes`));
+	const pages: string[] = [];
+	let before: number | undefined;
+	for (let page = 0; page < 20; page++) {
+		const [part] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "transcript", chat: oc, ...(before === undefined ? {} : { before }) })}`);
+		assert.equal(part!.isError, false, part!.text);
+		assert.ok(part!.text.length <= 16_000 + 200, `${part!.text.length}`);
+		pages.push(part!.text);
+		const older = /\nOlder: project_read transcript with chat \d+ and before (\d+)\.$/.exec(part!.text);
+		if (older === null) break;
+		before = Number(older[1]);
+	}
+	assert.ok(pages.length >= 3, `${pages.length} parts`);
+	assert.ok(pages[0]!.includes("Unique side question") === false && pages[0]!.includes("echo approved"), "the newest part first");
+	assert.ok(pages.some((part) => part.includes("[A summary of what came before was made here")), "the summary is where it was");
+	assert.match(pages.at(-1)!, new RegExp(`This is the beginning of conversation ${oc}\\.$`));
+	assert.ok(pages.at(-1)!.includes("Before the summary, a first turn."));
+	assert.ok(pages.every((part) => !part.includes(SECRET) && !part.includes(KEY)), "masked");
+	const chat = (await c.call("conversation.create", { chat: true })).id as number;
+	for (const other of [chat, sc]) {
+		const [refused] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "transcript", chat: other })}`);
+		assert.equal(refused!.isError, true);
+		assert.equal(refused!.text, `Conversation ${other} is not one of this project's.`);
+	}
+	const [subChat] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "transcript", chat: W })}`);
+	assert.match(subChat!.text, /\] Worker called bash \(command: “\/timeout 600|\] Worker called bash \(command: “until/, "another agent's conversation, its words its own");
+	// Files, read as an agent with Read files reads them.
+	writeFileSync(join(folder, "NOTES.md"), "Project notes for the side chat.\n");
+	const looked = await c.tools(sc, `/tools ${JSON.stringify([{ name: "read", arguments: { path: join(folder, "NOTES.md") } }, { name: "list_files", arguments: { path: folder } }])}`, 2);
+	const file = looked.find((result) => result.name === "read");
+	const listing = looked.find((result) => result.name === "list_files");
+	assert.match(file!.text, /Project notes for the side chat\./);
+	assert.match(listing!.text, /NOTES\.md/);
+	const [noPulls] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "pull_request", id: 1 })}`);
+	assert.equal(noPulls!.text, "This project's work is kept by pi², which has no pull requests.");
+	step("project_read: an item, a transcript a part at a time back to its beginning, and refusals for what is not the project's");
+
+	// ---- Another project, on GitHub: a pull request read, and nothing written
+
+	const githubProject = (await c.call("projects.create", { folder: repo, name: "Widgets" })).id as string;
+	await c.call("github.attach", { projectId: githubProject, repository: "example/widgets" });
+	const other = await c.call("sideChat.open", { projectId: githubProject });
+	assert.equal(other.made, true);
+	assert.notEqual(other.id, sc, "one side chat a project");
+	await c.open(other.id);
+	const calls = ghCalls().length;
+	const [pull] = await c.tools(other.id, `/tool project_read ${JSON.stringify({ action: "pull_request", id: 7 })}`);
+	assert.equal(pull!.isError, false, pull!.text);
+	assert.match(pull!.text, /^#7 Fix the login page\nopen; fix-login into main; by forge; https:\/\/github\.com\/example\/widgets\/pull\/7\nchecks failing; no review from an agent; it can be merged\.\nFailed: engine tests https:\/\/ci\.example\/runs\/1\n/);
+	assert.ok(pull!.text.includes("Makes the login page use the new endpoint.") && pull!.text.includes("reader, 2026-12-01T10:00:00Z: The test for the old endpoint still fails."));
+	const writes = ghCalls()
+		.slice(calls)
+		.filter((args) => ["create", "edit", "comment", "close", "reopen", "merge", "review", "delete"].includes(args[1] ?? ""));
+	assert.deepEqual(writes, [], "nothing written to GitHub (7)");
+	const [elsewhere] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "transcript", chat: c.project(githubProject)!.conversation })}`);
+	assert.equal(elsewhere!.text, `Conversation ${c.project(githubProject)!.conversation} is not one of this project's.`, "another project's conversation is refused");
+	step("project_read pull_request reads one as GitHub has it, writing nothing; another project's conversation is refused");
+
+	// A project archived puts its side chat away, even while it answers.
+	await c.call("submit", { id: other.id, text: "/slow Tell me everything about this project, slowly." });
+	await c.until("it answers", () => c.state(other.id)?.busy === true);
+	await c.call("projects.archive", { id: githubProject });
+	// Its run stopped, its state saying it is put away: what the app follows to close its pane.
+	await c.until("put away", () => c.events.library.archived.some((row: Event) => row.id === other.id) && c.state(other.id)?.busy === false && c.state(other.id)?.archived === true);
+	const row = c.events.library.archived.find((one: Event) => one.id === other.id);
+	assert.deepEqual([row.sideChat, row.projectId, row.agentId, row.parent, row.chat], [{ projectId: githubProject }, null, null, null, false]);
+	assert.ok(!c.items(other.id, "assistant").some((item) => item.stop === "stop" && item.text.includes("Tell me everything")), "its answer was stopped, not finished");
+	await assert.rejects(c.call("sideChat.open", { projectId: githubProject }), { message: "This project is archived. Restore it first." });
+	await assert.rejects(c.call("submit", { id: other.id, text: "Still there?" }), /archived/);
+	step("a project archived puts its side chat away, stopping its answer; the archived row says sideChat; an archived project is refused one");
+
+	// ---- What a side chat refuses
+
+	await assert.rejects(c.call("conversation.unarchive", { id: other.id }), { message: "A side chat is not brought back: open a new one from its project's hub." });
+	await assert.rejects(c.call("conversation.fork", { id: sc, entryId: c.items(sc).at(-1)!.id }), { message: "A side chat cannot be forked." });
+	await assert.rejects(c.call("conversation.configure", { id: sc, access: "full" }), { message: "A side chat's model and tools are set by pi²." });
+	await assert.rejects(c.call("conversation.configure", { id: sc, model: { provider: "demo", modelId: "demo-1" } }), { message: "A side chat's model and tools are set by pi²." });
+	step("conversation.unarchive, .fork and .configure of a side chat are refused in 6.7's words");
+
+	// ---- Counted with its project: usage's sideChat, and the daily limit reading it
+
+	const spender = await c.call("projects.create", { folder: null, name: "Spender" });
+	const C = spender.id as string;
+	await c.call("conversation.delete", { id: spender.conversation });
+	const copyC = (await c.call("projects.addAgent", { projectId: C, template: worker })).id as string;
+	const [one, two] = await Promise.all([c.call("sideChat.open", { projectId: C }), c.call("sideChat.open", { projectId: C })]);
+	assert.equal(one.id, two.id, "two at once make one");
+	assert.deepEqual([one.made, two.made].sort(), [false, true]);
+	await c.open(one.id);
+	assert.equal(c.state(one.id)!.agent.cwd, join(home, "workspace"), "a project with no folder: the data folder's workspace");
+	await c.answer(one.id, "What does this project spend?");
+	const usageRow = await c.until("its spending counted", () => (c.events.usage?.projects ?? []).find((each: Event) => each.id === C && each.sideChat?.cost > 0.01));
+	assert.equal(usageRow.today.cost, usageRow.sideChat.cost, "the project's today holds its side chat's");
+	assert.ok(c.events.usage.agents.every((each: Event) => each.agentId !== ""), "under no agent");
+	assert.ok(c.events.usage.conversations.every((each: Event) => each.id !== one.id && each.id !== sc), "not among conversations");
+	assert.deepEqual(c.events.usage.chats, { cost: 0, tokens: 0 }, "not among chats");
+	await c.call("projects.set", { id: C, settings: { limits: { dailySpend: 0.01 } } });
+	const held = await c.call("conversation.create", { agentId: copyC }).then(
+		() => undefined,
+		(error: Error & { data?: { limit?: Event } }) => error.data?.limit?.limit,
+	);
+	assert.equal(held, "dailySpend", "the project's daily spending counts its side chat's");
+	await c.call("projects.delete", { id: C });
+	await assert.rejects(c.call("sideChat.open", { projectId: C }), { message: `Unknown project: ${C}` });
+	await assert.rejects(c.call("sideChat.open", { projectId: "p-none" }), { message: "Unknown project: p-none" });
+	step("usage counts a side chat with its project (sideChat on its row, today with it) and dailySpend reads it; two opens at once make one; a deleted project is refused one");
+
+	// ---- An engine stopped and started: the same side chat, no second brief, the record kept, carrying over passing it by
+
+	const briefsBefore = briefs(c, sc).length;
+	const asked = c.items(sc, "user").length;
+	assert.equal(briefsBefore, asked, "every question was briefed, once");
+	c.close();
+	await stop(engine);
+	engine = boot();
+	c = client = await Client.connect(engine, home);
+	await c.until("first events", () => c.events.agents && c.events.projects && c.events.library);
+	assert.deepEqual(await c.call("sideChat.open", { projectId: A }), { id: sc, made: false }, "the same side chat after a restart");
+	await c.open(sc);
+	assert.equal(briefs(c, sc).length, briefsBefore, "no second brief");
+	const record = storedDoc("pi2.library").conversations[String(sc)];
+	assert.deepEqual(record.sideChat, { projectId: A });
+	assert.equal(record.projectId, undefined, "carrying over's sweep at start passed it by (11)");
+	await c.open(oc);
+	await c.answer(sc, "And now?");
+	assert.match(lastBrief(c, sc), /Nothing new from the orchestrator since your last question\./, "briefed from what was recorded");
+	step("after a restart: the same side chat, no second brief, its record kept with sideChat and no projectId, briefed from what was recorded");
+
+	// ---- Start fresh: the next brief follows the project's current conversation
+
+	const { conversation: nc } = await c.call("projects.startFresh", { id: A });
+	await c.open(nc);
+	await c.answer(nc, "Fresh hello.");
+	await c.answer(sc, "What changed?");
+	const followed = lastBrief(c, sc);
+	assert.match(followed, new RegExp(`The orchestrator started a fresh conversation, ${nc}, since your last question\\.`));
+	assert.match(followed, new RegExp(`The orchestrator now \\(conversation ${nc}\\): idle`));
+	assert.match(followed, /What the orchestrator said and did since its conversation began:\n\[\d\d:\d\d\] pi² told it how the project stands\n\[\d\d:\d\d\] The person: Fresh hello\.\n\[\d\d:\d\d\] Orchestrator: You said: "Fresh hello\."/);
+	assert.ok(!followed.includes("Turn 24"));
+	step("Start fresh: the next brief says so and gives the new conversation from its beginning, its state block as one line");
+
+	// ---- Closing it: a new one is made
+
+	await c.call("conversation.archive", { id: sc });
+	const anew = await c.call("sideChat.open", { projectId: A });
+	assert.equal(anew.made, true);
+	assert.notEqual(anew.id, sc);
+	step("closing a side chat puts it away, and the next sideChat.open makes a new one");
+
+	console.log("PASS");
+	passed = true;
+} finally {
+	writeFileSync(all, "");
+	client?.close();
+	if (running(engine)) {
+		engine.kill("SIGTERM");
+		await Promise.race([exited(engine), new Promise((resolve) => setTimeout(resolve, 8_000))]);
+		await stop(engine, "SIGKILL");
+	}
+	if (!passed && existsSync(engineLog)) process.stderr.write(readFileSync(engineLog, "utf8"));
+	removeWhatItMade();
+}
+process.exit(0);
