@@ -69,7 +69,7 @@ export const sideChatTools = (): string[] => [...SIDE_CHAT_TOOLS];
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
 
 /** What this side chat was last given of the orchestrator's conversation: which one, its summary, and its last entry (6.7). */
-type Given = { conversation: number | null; summary: number | null; through: number | null; reset?: number };
+type Given = { conversation: number | null; summary: number | null; through: number | null; reset?: number; pendingReset?: number };
 const nothingGiven = () => ({ conversation: null, summary: null, through: null });
 export const SideChatGiven = defineDoc<Given>({
 	kind: "pi2.sideChatGiven",
@@ -87,10 +87,10 @@ export async function resetSideChat(conv: Conversation, note: string | undefined
 	await conv.commit(async (tx) => {
 		const reset = await conv.submit(tx, { type: "write", entry: { kind: ResetEntry.kind, head: "self", ...model } });
 		const inbox = await tx.doc(InboxDoc, conv.id);
-		// A queued reset clears the cursor only when placed. If this commit also placed a question, it did so below.
-		if (!inbox.items.some((item) => item.id === reset) && (await tx.doc(SideChatGiven, conv.id)).reset !== Number(reset)) {
-			await tx.retireDoc(SideChatGiven, conv.id);
-		}
+		const given = await tx.doc(SideChatGiven, conv.id);
+		// A queued reset may leave the inbox at a boundary with no question, even before an engine restart.
+		if (inbox.items.some((item) => item.id === reset)) given.pendingReset = Number(reset);
+		else if (given.reset !== Number(reset)) await tx.retireDoc(SideChatGiven, conv.id);
 	}, context);
 }
 
@@ -467,10 +467,13 @@ export async function placeSideChatInput(tx: Tx, id: number, now: number): Promi
 	if (project === undefined || project.deletedAt !== undefined) return;
 	const chat = id as unknown as ConversationId;
 	const given = await tx.doc(SideChatGiven, chat);
-	// A queue boundary writes resets first, then places its questions, then removes those items from the inbox.
-	// Remember the reset's submission so only the first question at this boundary gets a full brief.
-	const reset = (await tx.doc(InboxDoc, chat)).items.findLast((item) => item.mode === "write" && item.entry.kind === ResetEntry.kind);
-	if (reset !== undefined && given.reset !== Number(reset.id)) Object.assign(given, nothingGiven(), { reset: Number(reset.id) });
+	// A boundary writes resets before its questions. The reset may still be in the inbox in this commit,
+	// or only in the cursor if it was placed at a boundary without a question.
+	const queued = (await tx.doc(InboxDoc, chat)).items.findLast((item) => item.mode === "write" && item.entry.kind === ResetEntry.kind);
+	const reset = queued === undefined ? given.pendingReset : Number(queued.id);
+	if (reset !== undefined && given.reset !== reset) Object.assign(given, nothingGiven(), { reset });
+	// Keep the handled ID: a second question at the same boundary can still see the reset in the inbox.
+	delete given.pendingReset;
 	const standing = await orchestratorStanding(tx, project, now, maskKeys);
 	const current = standing.conversation;
 	const one = current === null ? undefined : followed.get(current);

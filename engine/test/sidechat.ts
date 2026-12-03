@@ -436,17 +436,48 @@ try {
 	assert.equal(afterReset.slice(afterReset.indexOf("Its latest summary")), first.slice(order[2]!));
 	step("after a reset: the next question gets the same summary and turns as the first question");
 
+	await c.call("submit", { id: sc, text: "/slow What changed today?" });
+	await c.until("the side chat is answering before the reset", () => c.state(sc)?.busy === true);
+	await c.call("conversation.reset", { id: sc });
+	assert.equal(c.markers(sc, "Context reset").length, 1, "the second reset has not been placed yet");
+	await c.until("the queued reset placed with no question", () => c.state(sc)?.busy === false && c.markers(sc, "Context reset").length === 2);
+	c.close();
+	await stop(engine);
+	engine = boot();
+	c = client = await Client.connect(engine, home);
+	await c.until("the project is ready after restart", () => c.project(A));
+	await c.open(sc);
+	await c.open(oc);
+	// Keep the masking inputs the same across the restart so the two briefs can be compared exactly.
+	await c.call("variables.set", { agentId: worker, name: "SIDE_SECRET", value: SECRET });
+	await c.answer(sc, "Catch me up now that the side chat has reset.");
+	const afterQueuedReset = lastBrief(c, sc);
+	assert.doesNotMatch(afterQueuedReset, /Nothing new from the orchestrator/);
+	assert.match(afterQueuedReset, /Its latest summary/);
+	assert.equal(afterQueuedReset.slice(afterQueuedReset.indexOf("Its latest summary")), first.slice(order[2]!));
+	step("a reset placed without a queued question: the first question after restart gets the full brief");
+
 	await c.call("submit", { id: sc, text: "/slow What is happening in this project?" });
 	await c.until("the side chat is answering", () => c.state(sc)?.busy === true);
 	await c.call("conversation.reset", { id: sc });
-	assert.equal(c.markers(sc, "Context reset").length, 1, "the second reset has not been placed yet");
-	await c.answer(sc, "Catch me up after the queued reset.");
+	assert.equal(c.markers(sc, "Context reset").length, 2, "the third reset has not been placed yet");
+	const beforeQueued = briefs(c, sc).length;
+	const followUp = await c.call("submit", { id: sc, text: "Catch me up after the queued reset." });
+	const steer = await c.call("submit", { id: sc, text: "And what should I read first?", mode: "steer" });
+	await c.until("both queued questions answered", () => c.state(sc)?.busy === false && briefs(c, sc).length === beforeQueued + 2);
+	const firstPlaced = (await c.call("submission.get", { id: sc, submissionId: followUp.submissionId })).submission;
+	const secondPlaced = (await c.call("submission.get", { id: sc, submissionId: steer.submissionId })).submission;
+	assert.equal(firstPlaced.status, "done");
+	assert.equal(secondPlaced.status, "done");
+	assert.equal(firstPlaced.answer, secondPlaced.answer, "the follow-up and the steer are placed at the same boundary");
 	const queuedReset = c.markers(sc, "Context reset").at(-1)!;
-	assert.equal(c.markers(sc, "Context reset").length, 2);
-	assert.ok(briefs(c, sc).at(-1)!.id > queuedReset.id, "the queued question's brief follows the reset");
-	const queuedBrief = lastBrief(c, sc);
+	assert.equal(c.markers(sc, "Context reset").length, 3);
+	const [firstQueued, secondQueued] = briefs(c, sc).slice(-2);
+	assert.ok(firstQueued!.id > queuedReset.id, "the queued questions' briefs follow the reset");
+	const queuedBrief = firstQueued!.details.wake.text as string;
 	assert.equal(queuedBrief.slice(queuedBrief.indexOf("Its latest summary")), first.slice(order[2]!));
-	step("a reset and a question queued while answering: the question gets the full brief in the new context");
+	assert.match(secondQueued!.details.wake.text, /Nothing new from the orchestrator since your last question\./);
+	step("two questions placed with a queued reset: only the first gets the full brief");
 
 	// ---- The eleven sentences, with the orchestrator in each of its states
 
