@@ -137,6 +137,7 @@ The engine copies every item when the tool runs, before it answers, into the dat
 ```
 presented/<conversation>/blobs/<sha256>          each file's bytes, once, by content (a file shared by versions is kept once)
 presented/<conversation>/pages/<sha256>.json     a page's manifest: { "entry": "index.html", "files": { "<path>": { "sha256", "bytes", "type" } } }
+presented/<conversation>/phone/<sha256>          a picture's copy at a phone's size, by the original's SHA-256, made when a phone first asks (#1213)
 ```
 
 `<conversation>` is the conversation's id, or for a chat's versions the chat's (`chatIdOf`). A page's folder is the HTML file's own folder and everything below it, without hidden files or folders (`.git`), `node_modules`, and symbolic links, whether they lead out of the folder or not (as built: a link is never followed, so none is judged); paths in the manifest are relative, `/`-separated and normalised (no `.` or `..` part, no backslash or control character, 1,024 bytes at most and 255 a name, in UTF-8; a file whose path is not is left out). The item's own path is held to the same 1,024 bytes and 255 a name, and refused past them with a sentence. All of this is judged on real paths: the page's folder is the real path of the HTML file's folder, and the walk starts from it. A page whose real folder is the home folder's real path, one that holds it, or `~/Library` is refused before anything in it is read, however the path is written (a link to the home folder, at the page's folder or above it, is the home folder): walking it would read the person's whole Mac, and folders macOS asks before letting pi² read. The rest of `~/Library`, where agents' worktrees are, is not refused. During the walk, a folder that has become a link, or is no longer its own real path, is refused before it is listed, and every file opened must be the file at its path (the same device and inode) in a folder whose real path is under the page's, or the call is refused as changed while copied. A walk that opens more than 2,000 folders is refused as no mockup's.
@@ -234,8 +235,8 @@ The tool waits for the answer at most 20 seconds a page (pages of one call are d
 
 | Request | Who may send it (`answers.ts`) | |
 |---|---|---|
-| `presented.list { id }` | anyone; not a device, for now (the phone's card reads `presented.picture` alone) | `{ items: PresentationRecord[] }` for the window: every version |
-| `presented.picture { id, presentation, version, item }` | anyone; a device: reading | `{ mimeType, data }`: a picture, or a page's snapshot. Refused for a page whose snapshot is not drawn |
+| `presented.list { id }` | anyone; a device: reading (#1213) | `{ items: PresentationRecord[] }` for the window and the phone's card: every version |
+| `presented.picture { id, presentation, version, item }` | anyone; a device: reading | `{ mimeType, data }`: a picture, or a page's snapshot. Refused for a page whose snapshot is not drawn. A device is given only a copy the Mac makes at the phone's size ([below](#the-phone)) |
 | `presented.page { id, presentation, version, item }` | anyone; not a device, for now | `{ entry, files: [{ path, bytes, type }] }`: a page's list of files, its manifest, by path, for the page view before it asks `presented.file`; refused as `presented.file` is (a picture, a version or item the record lacks, a deleted conversation's). At most about 1.06 MB: 500 files of paths up to 1,024 bytes |
 | `presented.file { id, presentation, version, item, path }` | anyone; not a device, for now | `{ mimeType, data }`: one file of a page, by its manifest path; refused for a path the manifest does not have |
 | `presented.network { id, presentation, version, allow }` | the app only (a setting of the person's) | Stores that version's `network`, and the change with its time, in the record; says it in `engine.log`; sends `conversation.presented` |
@@ -245,7 +246,7 @@ The tool waits for the answer at most 20 seconds a page (pages of one call are d
 
 The event **`conversation.presented { id, record: PresentationRecord }`** goes to every connection subscribed to that conversation (as `conversation` events do) whenever a version is added, a snapshot drawn, the network switch changed, or a question ended. It follows every commit that changes `pi2.presented`, whatever made it, and carries each record that changed, whole.
 
-- **Not to a phone, as built.** A device session is sent only the events `TO_A_DEVICE` names (`remote.ts`, an owner's path), and this is not among them, so the phone's card knows a snapshot drawn later only from a later `presented.picture`; piece 6 decides whether to name it there, or to have the page ask again.
+- **To a phone too** (#1213): `TO_A_DEVICE` (`remote.ts`, an owner's path) names it, so a device session that has the conversation open is sent it, masked as every event, and so learns of a snapshot drawn later, a question answered and a new version.
 
 ### The transcript page
 
@@ -278,6 +279,8 @@ New messages from the page, each checked by `TranscriptAction` and `TranscriptBr
 ### The phone
 
 The phone's page shows the card from the same messages; its bridge gains `presentedImage` (an engine read, `presented.picture`, checked as `conversation.image` is) and nothing else. `expand` opens the page's lightbox instead of a window. A question is answered as any decision. A page is its snapshot. `presented.file` and a live page on the phone are for later.
+
+What the Mac sends a phone is option A of [iphone-presenting.md](iphone-presenting.md), the owner's choice (#1213): pictures only. A phone reads a conversation's records with `presented.list`, is sent `conversation.presented` while it has the conversation open, and gets each picture with `presented.picture` as a **copy the Mac makes from the pixels**, never the file an agent made: at most 2,048 pixels on its longer side, upright, a GIF's first frame, with none of the original's metadata, a PNG or a JPEG, made with macOS's `sips` the first time a phone asks, at most one at a time and for 20 seconds, then kept at `presented/<conversation>/phone/` and counted with the conversation's files. An SVG and a page's files are never sent to a phone. [iphone.md 5.7](../iphone.md#57-what-is-never-sent-to-a-phone) has the exact answers, bounds and refusals.
 
 ## A page an agent wrote is untrusted
 
