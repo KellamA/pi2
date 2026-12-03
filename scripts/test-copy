@@ -889,6 +889,24 @@ relay_payload_problem() {
 	fi
 }
 
+# Why the copy may not be paired, failing, or nothing, by devices.watch's answer $1: remote access must still be on as
+# start --remote left it, and its relay setting the copy's own relay on 127.0.0.1, or, with none, the relay switch off.
+# pair asks this before it starts anything (no revoke, no simulator, no pairing): devices.pairStart starts pi² Remote,
+# which registers the pairing at whatever relay the copy is set to, so a copy pointed at another relay with devices.set
+# would have contacted it before the code's address could be refused (#1307). Asked again just before pairStart.
+pair_setting_problem() {
+	local devices=$1 relay='!r.remote.relay' own="no relay"
+	if [[ -n ${RELAY_PORT-} ]]; then
+		relay="r.remote.relay && r.relay === 'ws://127.0.0.1:$RELAY_PORT/v1'"
+		own="its own relay, ws://127.0.0.1:$RELAY_PORT/v1"
+	fi
+	[[ $(from_json 'r.remote.on && r.remote.preview && r.remote.home && !r.remote.direct' <<<"$devices") == true ]] ||
+		{ echo "remote access is no longer on as start --remote left it in $SUFFIX: $(from_json r.remote <<<"$devices")"; return 1; }
+	[[ $(from_json "$relay" <<<"$devices") == true ]] ||
+		{ echo "the copy $SUFFIX is set to the relay $(from_json 'r.remote.relay ? r.relay : "none (switch off)"' <<<"$devices"), not $own"; return 1; }
+	[[ -z ${RELAY_PORT-} || -n $(relay_members) ]] || { echo "the copy's relay is down: scripts/test-copy relay-up $SUFFIX first"; return 1; }
+}
+
 # Lists the phone just paired at the copy's relay, through its door for a phone that joined no window (#681): a simulator
 # makes no App Attest attestation, so it never joins, and pi² Remote lists none without one. With its device key, from
 # the copy's engine, which checked the phone's claim; never a key from anywhere else.
@@ -1599,6 +1617,13 @@ JS
 			exit 0
 		fi
 
+		# Before anything is started or changed: the copy's remote access and its relay setting, so that nothing of the
+		# pairing reaches a relay but the copy's own (pair_setting_problem).
+		devices=$(engine_call devices.watch) || exit 1
+		if ! why=$(pair_setting_problem "$devices"); then
+			die "$why; nothing was started, and nothing was given to the phone"
+		fi
+
 		# A phone paired before is unpaired first, as the person would remove it on the Devices page: the fresh install
 		# below has no keys of it left.
 		if [[ -n $PHONE_DEVICE ]]; then
@@ -1616,12 +1641,14 @@ JS
 
 		# 1. A pairing, opened as the Devices page opens one: the payload the Mac would show as a QR code. pi² Remote starts
 		#    for it, and is held to 127.0.0.1 before the phone is given the code.
-		devices=$(engine_call devices.watch)
-		[[ $(from_json 'r.remote.on && r.remote.preview && r.remote.home && !r.remote.direct' <<<"$devices") == true ]] ||
-			die "remote access is no longer on as start --remote left it in $SUFFIX: $(from_json r.remote <<<"$devices")"
-		# A copy with a relay of its own pairs only while it is up: pi² Remote registers the first pairing there, and a
-		# development build that cannot reach it makes a pairing for the home path alone, which no relay will carry.
-		[[ -z $RELAY_PORT || -n $(relay_members) ]] || die "the copy's relay is down: scripts/test-copy relay-up $SUFFIX first"
+		# Asked again, since enrolling may have taken a minute: remote access as start --remote left it, the relay the
+		# copy's own, and up. A copy with a relay of its own pairs only while it is up: pi² Remote registers the first
+		# pairing there, and a development build that cannot reach it makes a pairing for the home path alone, which no
+		# relay will carry.
+		devices=$(engine_call devices.watch) || exit 1
+		if ! why=$(pair_setting_problem "$devices"); then
+			die "$why; no pairing was opened, and nothing was given to the phone"
+		fi
 		payload=$(engine_call devices.pairStart | from_json r.payload)
 		[[ $payload == pi2://pair\?* ]] || die "the copy's engine gave no pairing payload"
 		addresses=$(node -e 'console.log(new URL(process.argv[1]).searchParams.get("a"))' "$payload")
