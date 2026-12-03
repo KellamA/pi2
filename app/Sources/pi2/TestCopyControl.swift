@@ -87,6 +87,7 @@ struct TestCopyControl: NSViewRepresentable {
         /// wait for an agent's conversation of it named there.
         private var launchProject: ProjectCopyView?
         private var launchUntil = Date.distantFuture
+        private var checkedPresentationRequest = false
         /// Within test-copy's own thirty seconds, so it hears why rather than that nothing answered.
         private static let limit: TimeInterval = 20
 
@@ -145,6 +146,14 @@ struct TestCopyControl: NSViewRepresentable {
             guard let window, window.isVisible, model.engine.hasLoadedLibrary,
                   isDirectory(folder.deletingLastPathComponent()), isDirectory(folder),
                   let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+            if PresentationRequestCheck.asked, !checkedPresentationRequest,
+               let drawn = HubDrawn.current, drawn.fold == .boardFolded,
+               let need = model.engine.needs.first(where: {
+                   $0.blocking && $0.fromSubChat && $0.presentation != nil && $0.rootConversationId == drawn.conversation
+               }) {
+                checkedPresentationRequest = true
+                Task { await PresentationRequestCheck.run(engine: model.engine, need: need) }
+            }
             waiting = waiting.filter { wait in
                 if (TranscriptDrawn.drawings[wait.id] ?? 0) > wait.after {
                     answer(wait.dir, ["result": "Showing conversation #\(wait.id), drawn"])
