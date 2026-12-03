@@ -557,7 +557,7 @@ struct NeedCard: View {
                 UIAccessibility.post(notification: .announcement, argument: NeedAnswering.noReplyWords)
             case .taken, .kept:
                 answered = sent == .taken
-                kept = sent == .kept
+                if case .kept = sent { kept = true } else { kept = false }
                 words = ""
                 editingRule = false
                 if kept { UIAccessibility.post(notification: .announcement, argument: "Kept in the Outbox, for when your Mac can be reached.") }
