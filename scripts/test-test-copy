@@ -424,6 +424,29 @@ else
 	echo "FAIL: test-copy-relay.mjs start's refusals: $s1 $out1 / $s2 $out2 / $s3 $out3 / $s4 $out4"
 	failures=$((failures + 1))
 fi
+# The launcher gives Wrangler an empty --env-file, made anew in the copy's relay folder at each start, so that no .env
+# file of relay/ reaches Wrangler's environment or the Worker (#1307): on a stand-in for relay/scripts/isolated.mjs,
+# which records what it was given and stops, with a file of that name planted beforehand.
+mkdir -p "$T/envfile-root/scripts" "$T/envfile-root/relay/scripts" "$T/envfile-root/relay/node_modules/.bin" "$T/envfile-relay"
+cp "$(dirname -- "$script")/test-copy-relay.mjs" "$T/envfile-root/scripts/test-copy-relay.mjs"
+: >"$T/envfile-root/relay/node_modules/.bin/wrangler"
+printf '%s\n' "import { readFileSync, writeFileSync } from 'node:fs';" \
+	"const args = process.argv.slice(2), at = args.indexOf('--env-file'), file = at < 0 ? null : args[at + 1];" \
+	"writeFileSync('$T/envfile-asked', JSON.stringify({ args, file, content: file === null ? null : readFileSync(file, 'utf8') }));" \
+	'process.exit(3);' >"$T/envfile-root/relay/scripts/isolated.mjs"
+printf 'CLOUDFLARE_INCLUDE_PROCESS_ENV=true\n' >"$T/envfile-relay/empty.env"
+free=$(node -e 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });')
+out=$(node "$T/envfile-root/scripts/test-copy-relay.mjs" start "$T/envfile-relay" "$free" "$T/envfile-relay/relay.log" "$mark" 2>&1)
+if [[ $out == *"the relay stopped as it started (3)"* ]] && node -e '
+	const { args, file, content } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+	process.exit(args[0] === "wrangler" && args[1] === "dev" && file === process.argv[2] && content === "" && args.filter((a) => a === "--env-file").length === 1 ? 0 : 1);
+' "$T/envfile-asked" "$T/envfile-relay/empty.env" 2>/dev/null; then
+	echo "ok: test-copy-relay.mjs gives Wrangler an empty --env-file of its own, made anew at each start, so no .env file is read"
+else
+	echo "FAIL: test-copy-relay.mjs's --env-file: $out; Wrangler was given $(cat "$T/envfile-asked" 2>/dev/null || echo nothing)"
+	failures=$((failures + 1))
+fi
+
 # list says why the relay did not list the phone, and fails, when nothing answers.
 port=$(node -e 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });')
 out=$(launch list "$port" AAAAAAAAAAAAAAAAAAAAAA dev_AAAAAAAAAAAAAAAAAAAAAA key)
@@ -506,6 +529,49 @@ if [[ -n $payload_functions && $(named 55123 ws://127.0.0.1:55123/v1) == "named 
 	echo "ok: pair goes on only with a code that names the copy's own relay, or none"
 else
 	echo "FAIL: relay_payload_problem"
+	failures=$((failures + 1))
+fi
+
+# pair reads the copy's remote access and relay setting before it starts anything (#1307): devices.pairStart starts pi²
+# Remote, which registers the pairing at whatever relay the copy is set to, so a copy pointed at another relay with
+# devices.set is refused before that, not once the code names it. pair_setting_problem on devices.watch's answers, and
+# its place in pair: before the revoke, the simulator's face and devices.pairStart, and again just before pairStart.
+setting_functions=$(sed -n '/^pair_setting_problem() {$/,/^}$/p; /^from_json() {$/,/^}$/p' "$script")
+# setting <relay port, or none> <devices.watch's result> <up, or nothing for a relay that is down>: what it says.
+setting() {
+	(
+		RELAY_PORT=$1 SUFFIX=test-7 UP=$3
+		relay_members() { [[ -z $UP ]] || echo 4343; }
+		eval "$setting_functions"
+		pair_setting_problem "$(printf '{"id":1,"result":%s}' "$2")" && echo "set well"
+	) 2>&1
+}
+ok=1
+for case in "55123|$(answer_with true ws://127.0.0.1:55123/v1)|up|set well" \
+	"55123|$(answer_with true wss://relay.example.dev/v1)|up|is set to the relay wss://relay.example.dev/v1, not its own relay, ws://127.0.0.1:55123/v1" \
+	"55123|$(answer_with true ws://127.0.0.1:55124/v1)|up|is set to the relay ws://127.0.0.1:55124/v1, not its own relay" \
+	"55123|$(answer_with false ws://127.0.0.1:55123/v1)|up|is set to the relay none (switch off), not its own relay" \
+	"55123|$(answer_with true ws://127.0.0.1:55123/v1)||the copy's relay is down: scripts/test-copy relay-up test-7 first" \
+	"55123|{\"remote\":{\"on\":false,\"relay\":true,\"home\":true,\"direct\":false,\"preview\":true},\"relay\":\"ws://127.0.0.1:55123/v1\"}|up|remote access is no longer on as start --remote left it" \
+	"|$(answer_with false '')||set well" \
+	"|$(answer_with true wss://relay.example.dev/v1)||is set to the relay wss://relay.example.dev/v1, not no relay"; do
+	IFS='|' read -r s_port s_answer s_up s_want <<<"$case"
+	out=$(setting "$s_port" "$s_answer" "$s_up")
+	if [[ $s_want == "set well" ]]; then [[ $out == "set well" ]]; else [[ $out == *"$s_want"* && $out != *"set well"* ]]; fi ||
+		{ echo "FAIL: pair_setting_problem with port '${s_port:-none}', ${s_answer}, relay ${s_up:-down}: $out"; ok=0; }
+done
+line_of() { grep -n -F -- "$1" "$script" | sed -n "${2:-1}p" | cut -d: -f1; }
+p_first=$(line_of 'why=$(pair_setting_problem "$devices")' 1) p_again=$(line_of 'why=$(pair_setting_problem "$devices")' 2)
+p_revoke=$(line_of 'engine_call devices.revoke') p_start=$(line_of 'engine_call devices.pairStart')
+p_attach=$(line_of 'attach_phone 120 "$before" "$since"') p_enrol=$(grep -n -F 'face-id "$SIM" enrol' "$script" | cut -d: -f1 | awk -v before="$p_start" '$1 < before { last = $1 } END { print last }')
+if [[ -z $setting_functions || -z $p_first || -z $p_again || -z $p_revoke || -z $p_start || -z $p_enrol || -z $p_attach ]] ||
+	! ((p_attach < p_first && p_first < p_revoke && p_revoke < p_enrol && p_enrol < p_again && p_again < p_start)); then
+	echo "FAIL: pair does not ask pair_setting_problem first and again before devices.pairStart (lines: attach $p_attach, first $p_first, revoke $p_revoke, enrol $p_enrol, again $p_again, pairStart $p_start)"
+	ok=0
+fi
+if ((ok)); then
+	echo "ok: pair refuses a copy set to another relay, or remote access changed, before it starts anything, and again before pairStart"
+else
 	failures=$((failures + 1))
 fi
 

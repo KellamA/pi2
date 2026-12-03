@@ -49,6 +49,15 @@ export function listingUnattested(env: Env): boolean {
 	return (env as TestEnv).LIST_UNATTESTED === "on";
 }
 
+/**
+ * The most bytes the door reads of a request's body (#1307). A real one, `{ pairing, device, deviceKey }`, is about 200:
+ * a pairing id and a device id of 22 characters each, and a P-256 key's SPKI in base64url (122). Anything longer is
+ * refused unread past this, so a request cannot have the relay hold a body of any size. Not exported: workerd takes
+ * every export of a Worker's main module but a function for a handler, and refuses to start (test/unattested.test.ts
+ * holds the door to this number at its edge).
+ */
+const MOST_LIST_BODY = 4096;
+
 /** Most phones a pairing lists, as the relay's own `MAX_DEVICES`. */
 const MOST_LISTED = 5;
 
@@ -97,15 +106,41 @@ export class Pairing extends RelayPairing {
 }
 
 /**
- * The door's route, with `LIST_UNATTESTED` on; null for any other request. Not from a web page (an `Origin`), and only
- * a JSON body, which a page cannot send to another origin without asking first.
+ * The body of `request` as text, or null when it is longer than `most` bytes: refused by its `Content-Length` before
+ * anything is read, and, with none or a smaller one, read no further than one chunk past `most`.
+ */
+async function bodyAtMost(request: Request, most: number): Promise<string | null> {
+	const length = request.headers.get("Content-Length");
+	if (length !== null && !(/^[0-9]+$/.test(length) && Number(length) <= most)) return null;
+	if (request.body === null) return "";
+	const reader = request.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		size += value.byteLength;
+		if (size > most) {
+			await reader.cancel().catch(() => {});
+			return null;
+		}
+		chunks.push(value);
+	}
+	return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(concat(...chunks));
+}
+
+/**
+ * The door's route, with `LIST_UNATTESTED` on; null for any other request. Not from a web page (an `Origin`), only a
+ * JSON body, which a page cannot send to another origin without asking first, and no longer than `MOST_LIST_BODY`.
  */
 async function listRoute(request: Request, env: Env): Promise<Response | null> {
 	if (!listingUnattested(env) || new URL(request.url).pathname !== "/test-copy/list" || request.method !== "POST") return null;
 	if (request.headers.has("Origin") || request.headers.get("Content-Type") !== "application/json") return new Response(null, { status: 403 });
 	let body: unknown;
 	try {
-		body = await request.json();
+		const text = await bodyAtMost(request, MOST_LIST_BODY);
+		if (text === null) return new Response(null, { status: 413 });
+		body = JSON.parse(text);
 	} catch {
 		return Response.json({ why: "malformed" }, { status: 400 });
 	}
@@ -118,10 +153,16 @@ async function listRoute(request: Request, env: Env): Promise<Response | null> {
 	return why === "ok" ? Response.json({ listed: device }) : Response.json({ why }, { status: 409 });
 }
 
-/** The stand-in's routes, with `PUSH_STAND_IN` on; null for any other request. */
+/** The stand-in's routes, with `PUSH_STAND_IN` on; null for any other request. Not from a web page (an `Origin`), as the door. */
 function pushes(request: Request, env: Env): Response | null {
 	if (!standingIn(env) || request.headers.has("Upgrade")) return null;
 	const path = new URL(request.url).pathname;
+	// A page open in a browser on this Mac could otherwise read the pushes the copy's relay took (GET), or hold Apple's
+	// answers (POST, which a page sends to another origin without asking first): the copy's relay keeps these routes up
+	// as long as it runs (#1307).
+	if ((path === "/pushes" || path === "/pushes/hold" || path === "/pushes/release") && request.headers.has("Origin")) {
+		return new Response(null, { status: 403 });
+	}
 	if (path === "/pushes" && request.method === "GET") {
 		return Response.json(apple.pushes.map(({ environment, token, headers, payload }) => ({ environment, token, headers, payload })));
 	}
