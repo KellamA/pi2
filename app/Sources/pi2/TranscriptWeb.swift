@@ -20,12 +20,14 @@ struct ConversationTranscript: View {
     let state: ConversationState?
     /// Called once the page has come into view and drawn the conversation (#502).
     var onShown: () -> Void = {}
+    /// Set in a side chat's pane: Send to the Orchestrator on its messages (#1271).
+    @Environment(\.sideChatPage) private var sideChatPage
 
     var body: some View {
         if let folder = TranscriptPage.folder {
             TranscriptWebView(
                 folder: folder, engine: engine, conversationID: conversationID, items: items, earlier: earlier, older: older, state: state,
-                onShown: onShown,
+                onShown: onShown, sideChat: sideChatPage?.conversation == conversationID ? sideChatPage : nil,
                 changes: state?.projectChanges ?? [],
                 needs: engine.conversationNeeds.filter { $0.conversationId == conversationID },
                 inbox: engine.inbox.filter { $0.conversationId == conversationID }, names: names, chat: chat
@@ -65,9 +67,12 @@ struct ConversationTranscript: View {
         for app in TranscriptFeed.appsNamed(in: items, partial: state?.partial, inbox: engine.inbox) {
             apps[app] = ComputerController.name(of: app)
         }
+        // A side chat in its pane can send its messages on; one read in the Archive cannot.
+        let side = sideChatPage.flatMap { $0.conversation == conversationID ? TranscriptFeed.SideChatMarks(canSend: true, sent: $0.sent.sorted()) : nil }
+            ?? (state?.sideChat != nil ? TranscriptFeed.SideChatMarks(canSend: false, sent: []) : nil)
         return TranscriptFeed.Names(
             conversationId: conversationID, agentName: engine.agent(state?.agent.agentId)?.name ?? "",
-            mcp: mcp, agents: agents, apps: apps, folder: state?.agent.cwd?.hasPrefix("/") == true
+            mcp: mcp, agents: agents, apps: apps, folder: state?.agent.cwd?.hasPrefix("/") == true, sideChat: side
         )
     }
 }
@@ -87,6 +92,8 @@ struct TranscriptWebView: NSViewRepresentable {
     let older: TranscriptFeed.Older
     let state: ConversationState?
     let onShown: () -> Void
+    /// A side chat in its pane, whose messages can be sent to the orchestrator (#1271).
+    let sideChat: SideChatPage?
     /// The changes made in this conversation of a project, and the needs waiting from it, for their rows and cards.
     let changes: [ProjectChangeLine]
     let needs: [TranscriptFeed.Need]
@@ -106,6 +113,7 @@ struct TranscriptWebView: NSViewRepresentable {
         let openWindow = context.environment.openWindow
         context.coordinator.showOutput = { id in openWindow(id: BackgroundOutputScene.id, value: id) }
         context.coordinator.onShown = onShown
+        context.coordinator.sideChat = sideChat
         context.coordinator.show(conversationID: conversationID, items: items, earlier: earlier, older: older, state: state, changes: changes, needs: needs, inbox: inbox, names: names, chat: chat)
     }
 
@@ -139,6 +147,8 @@ final class TranscriptBridge {
     var showOutput: (String) -> Void = { _ in }
     /// Told once the page has come into view and drawn the conversation.
     var onShown: () -> Void = {}
+    /// A side chat in its pane: where Send to the Orchestrator goes (#1271). Nil for any other page.
+    var sideChat: SideChatPage?
     /// What `present` calls of this conversation showed (#946), by presentation, as `presented.list` and then
     /// `conversation.presented` gave them: what the page is sent, and what every message about a presentation is checked
     /// against.
@@ -169,6 +179,7 @@ final class TranscriptBridge {
         // Hidden until the page is ready, so opening a conversation never flashes an empty page.
         view.alphaValue = 0
         view.onMessage = { [weak self] body in
+            if let side = SideChatAction(message: body) { return self?.perform(side) ?? () }
             guard let action = TranscriptAction(message: body) else { return }
             self?.perform(action)
         }
@@ -425,6 +436,27 @@ final class TranscriptBridge {
             guard presentedChecks.allows(action) else { return }
             answerNeed(need, ["kind": "decision", "text": text])
         }
+    }
+
+    /// What a side chat's page asks (#1271); any other page's asking is let go.
+    private func perform(_ action: SideChatAction) {
+        switch action {
+        case .sendToOrchestrator(let entry):
+            sendToOrchestrator(entry)
+        case .messageMenu(let entry):
+            // After the right-click's `fileMenu`, which started the menu's items over: Send to the Orchestrator goes last.
+            guard let side = sideChat, side.conversation == conversationID, SideChatSend.text(for: entry, in: items) != nil else { return }
+            var menu = view?.fileMenuItems.map { Date().timeIntervalSince($0.at) < 5 ? $0.items : [] } ?? []
+            menu.append((title: "Send to the Orchestrator", choose: { [weak self] in self?.sendToOrchestrator(entry) }))
+            view?.fileMenuItems = (menu, Date())
+        }
+    }
+
+    /// Send to the Orchestrator on one of a side chat's messages: what is sent is worked out from the conversation's own
+    /// entries (`SideChatSend`), never taken from the page.
+    private func sendToOrchestrator(_ entry: Int) {
+        guard let side = sideChat, side.conversation == conversationID, let text = SideChatSend.text(for: entry, in: items) else { return }
+        side.send(entry, text)
     }
 
     /// `needs.answer` for a card's answer; the engine checks it again. Nothing is told back on success: the need leaves

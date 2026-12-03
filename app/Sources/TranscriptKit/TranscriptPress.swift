@@ -31,6 +31,9 @@ public enum TranscriptPress {
     static let mayFollow: Set<String> = [
         "ready", "older", "copy", "openChat", "fork", "retry", "edit", "version", "image", "output", "save", "savePicture",
         "saveDocument", "showFile", "fileMenu", "presentedImage", "expand",
+        // Send to the Orchestrator on a side chat's message (#1271): a message of the person's to the copy's own
+        // orchestrator, which the engine takes from any connection as it takes `submit`.
+        "sendToOrchestrator", "messageMenu",
     ]
 
     /// How long after the press's script returns the view still filters what the page posts: the page posts at once in

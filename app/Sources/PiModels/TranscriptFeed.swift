@@ -45,14 +45,31 @@ public struct TranscriptFeed: Sendable {
         public var apps: [String: String]
         /// Whether the conversation has a folder, in which a relative link in an answer names a file (#451).
         public var folder = false
+        /// A side chat (docs/projects.md, 6.7, #1271): in its pane on a project's hub, the page offers Send to the
+        /// Orchestrator on each message and marks those sent; read in the Archive, it sends nothing. Nil for any other
+        /// conversation.
+        public var sideChat: SideChatMarks? = nil
 
-        public init(conversationId: Int, agentName: String, mcp: [String: String], agents: [Agent], apps: [String: String], folder: Bool = false) {
+        public init(conversationId: Int, agentName: String, mcp: [String: String], agents: [Agent], apps: [String: String], folder: Bool = false, sideChat: SideChatMarks? = nil) {
             self.conversationId = conversationId
             self.agentName = agentName
             self.mcp = mcp
             self.agents = agents
             self.apps = apps
             self.folder = folder
+            self.sideChat = sideChat
+        }
+    }
+
+    /// What a side chat's page shows of Send to the Orchestrator (#1271): whether its messages can be sent on (in its
+    /// pane, not in the Archive's reader), and the entries already sent while its pane is open. A side chat has no Fork.
+    public struct SideChatMarks: Encodable, Equatable, Sendable {
+        public var canSend: Bool
+        public var sent: [Int]
+
+        public init(canSend: Bool, sent: [Int]) {
+            self.canSend = canSend
+            self.sent = sent
         }
     }
 

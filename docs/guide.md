@@ -11,6 +11,7 @@ This page is for the person using pi². It says what each part of the app is for
 - [The hub](#the-hub)
 - [The board's tabs](#the-boards-tabs)
 - [Panes](#panes)
+- [The side chat](#the-side-chat)
 - [The Dashboard](#the-dashboard)
 - [Needs you](#needs-you)
 - [What the orchestrator may do without asking](#what-the-orchestrator-may-do-without-asking)
@@ -96,6 +97,18 @@ Each project opens as you left it: which panels were folded, which tab, and its 
 
 The board's side of the hub can be split into panes, so you can watch and write to two or three agents at once beside the orchestrator. **View › Split Right** (⌘D) and **Split Down** (⇧⌘D) add a pane, which offers the project's working agents first, then its other conversations. **Close Pane** (⌃⌘W), **Next Pane** and **Previous Pane** (⌘] and ⌘[), **Even Out Panes** and the ready-made layouts work on them. A conversation opened with ⌥ held, or dragged from the sidebar, goes to a new pane. The board shows in one pane at most; closing the last pane brings it back.
 
+## The side chat
+
+A **side chat** is a place beside the orchestrator to ask about the project without telling the orchestrator: "what is #1264 waiting on?", "why did that pull request's checks fail?", "what did the reader say?". The orchestrator goes on with what it was doing, and its waits are not cut short.
+
+- **To open it**, click the button beside the orchestrator's message field (two speech bubbles, **Ask in a Side Chat**), choose **View › Side Chat** (⇧⌘J), or type "side chat" in the palette (⌘K): **Side Chat** for the project shown, or "*project* › Side Chat" for another, which opens that project's hub with it. It opens as a pane beside the focused one, so the orchestrator's conversation and the board stay in view; in a window too narrow for another pane it takes the focused pane's place, and a line says so. With the board folded, opening it shows the board's side again. When it is open already, each of these puts the keyboard in its field.
+- **What it knows.** Before each question it is told how the project stands at that moment (the board, what needs you, who is working, the reports not yet read), what the orchestrator is doing and waiting on, and what the orchestrator has said and done since it was last told: at the first question, the orchestrator's latest summary and its turns since. A folded line in the side chat, "pi² told the side chat how the project stands", opens to what it was given. It has the project's rules and notes, as the orchestrator does.
+- **What it can do: read, and nothing else.** It reads the project's files, and its work list, pull requests, sub-chats, reports and transcripts. It cannot change a file, run a command, keep the work list, hand work over or change the project; asked to, it says what you can do instead. It answers on the orchestrator's model, and what it spends is the project's, shown on Usage as the side chat's part of the project's day. It is never held back by the project's limits, since what you ask is your own message.
+- **What it never does: tell anyone.** Nothing asked or answered in it reaches the orchestrator or any agent, counts as news, or puts anything under Needs you. Reading a sub-chat's report there does not mark it read.
+- **Send to the Orchestrator** on one of its messages, on hover or in its menu, sends that message to the orchestrator as your own, as its message field would (steering it while it works): an answer goes under "From the side chat:". The message is marked **Sent to the orchestrator** while the pane is open. This is the only way anything in the side chat reaches the orchestrator.
+- **Stop** in its header stops an answer. Its close button, or **Close Pane** (⌃⌘W) while it has the focus, puts it away: it goes to the Archive, to read or delete, and is not brought back; the next one you open starts empty. A project has one side chat at a time; it comes back with the hub's panes while it is open.
+- The side chat is the Mac's for now: pi² Remote on a phone does not show it.
+
 ## The Dashboard
 
 <p align="center"><img src="images/dashboard.png" alt="The Dashboard: three projects, a column each" width="820"></p>
@@ -172,8 +185,8 @@ An agent allowed to schedule its own work can set a schedule when you ask it to 
 
 - **Templates**: the agents kept outside any project. Open one to change its settings, duplicate it or delete it; **New Template** makes one. A project's agents made from a template keep their own settings until you update them.
 - **Activity**: what keeps running apart from the agents: commands an agent left running in the background, each with **Output**, **Open** and **Stop**, and models running on this Mac. The agents at work are on each project's Now tab and on the Dashboard.
-- **Usage**: what was spent, by model, by agent, by project today and by conversation, the last 14 days, your plan's limits, and the **Daily budget**. Cost is an estimate for models you pay for by use; subscriptions and local models count tokens only.
-- **The Archive**: conversations put away, to read (**Open**), **Restore** or **Delete**; archived projects, to restore; and deleted projects, whose conversations can each be put back into the project of their folder with **Restore to a Project…**, which shows first what it would do. pi² can also archive conversations nothing has happened in for a week, a month, three months or a year ([archive.md](archive.md)).
+- **Usage**: what was spent, by model, by agent, by project today (with what each project's side chat spent of it) and by conversation, the last 14 days, your plan's limits, and the **Daily budget**. Cost is an estimate for models you pay for by use; subscriptions and local models count tokens only.
+- **The Archive**: conversations put away, to read (**Open**), **Restore** or **Delete**, and side chats put away, named by their project, to read or delete (a side chat is not restored); archived projects, to restore; and deleted projects, whose conversations can each be put back into the project of their folder with **Restore to a Project…**, which shows first what it would do. pi² can also archive conversations nothing has happened in for a week, a month, three months or a year ([archive.md](archive.md)).
 
 ## Chat mode
 
@@ -221,6 +234,7 @@ The copy holds every conversation, agent, project, note, rule and work item, and
 | ⌘N | A new conversation with one of the shown project's agents; a new chat in chat mode |
 | ⌥⌘[, ⌥⌘] | Fold the conversation, fold the board |
 | ⌘D, ⇧⌘D, ⌃⌘W | Split right, split down, close pane |
+| ⇧⌘J | The shown project's side chat |
 | ⌘], ⌘[ | Next pane, previous pane |
 | ⌥⌘0 | On the Dashboard: the first thing that needs you |
 | ⌥⌘1 to ⌥⌘9 | On the Dashboard: a column's message field |
