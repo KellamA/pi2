@@ -6,7 +6,9 @@
  * The phone's form (#1213, piece 3; docs/design/iphone-presenting.md, option A) differs in what the phone can do: a
  * page is only the picture the Mac drew of it, an SVG is never sent to a phone, pictures come only while the Mac can
  * be reached, and the page answers nothing, so the question's buttons ask the phone to open its own answer card. The
- * full-screen view steps between versions as the Mac's window does. None of it reaches the Mac's card.
+ * full-screen view steps between versions as the Mac's window does. A phone that opens pages itself (#1294, stage 2)
+ * says so (`livePages`), and a page item then has **Open the page** in place of the line. None of it reaches the Mac's
+ * card.
  *
  * What it reads is the app's `presented` message (each `PresentationRecord` of the conversation) or, while there is
  * no record, the call's own result (`details`: the `PresentedVersion` with its `presentation`). Anything it does not
@@ -46,6 +48,8 @@
 		outOfReach: "Pictures come when your Mac can be reached",
 		svg: "This picture is an SVG. Look at it on your Mac.",
 		words: "Or say it in words",
+		openPage: "Open the page",
+		pagesOutOfReach: "Pages open when your Mac can be reached.",
 	});
 
 	// MARK: - Reading
@@ -331,13 +335,44 @@
 		});
 		box.appendChild(frame);
 		if (item.caption) box.appendChild(make(doc, "figcaption", "", item.caption));
-		// The phone has only the picture the Mac drew of a page, and says so; the page itself runs on the Mac.
-		if (phone && item.kind === "page") {
+		// A phone that opens pages (#1294) has Open the page under a page's picture; one that does not has only the picture
+		// the Mac drew of it, and says so: the page itself runs on the Mac.
+		if (phone && item.kind === "page" && ui.livePages === true) box.appendChild(pageOpener(doc, v, index, ui));
+		else if (phone && item.kind === "page") {
 			const line = make(doc, "p", "pa-page-line", PHONE.pageLine);
 			line.setAttribute("data-nocopy", "");
 			box.appendChild(line);
 		}
 		return { box, frame };
+	}
+
+	/**
+	 * The message a phone's **Open the page** posts (#1294; docs/design/iphone-presenting.md, "Stage 2"): which item of
+	 * which version, and nothing else. The phone checks it against its own records and opens the page only within a second
+	 * of the person's touch; nothing the page posts by itself opens one.
+	 */
+	const openPage = (v, index) => ({ type: "openPage", presentation: v.presentation, version: v.version, item: index });
+
+	/**
+	 * **Open the page** for item `index` of `v`, on the card and in the full screen of a phone that opens pages
+	 * (`ui.livePages`): `ui.openPage(index)` when tapped; dimmed, with the line saying when pages open, while the Mac is
+	 * out of reach (`ui.outOfReach`), since the page's files come from it.
+	 */
+	function pageOpener(doc, v, index, ui) {
+		const item = v.items[index];
+		const away = ui.outOfReach === true;
+		const box = make(doc, "div", "pa-open");
+		box.setAttribute("data-nocopy", "");
+		const named = v.items.length > 1 && item.label;
+		const b = control(doc, "btn primary pa-open-page", named ? `${PHONE.openPage} ${item.label}` : null, PHONE.openPage);
+		b.disabled = away;
+		b.addEventListener("click", (event) => {
+			if (event && event.stopPropagation) event.stopPropagation();
+			if (!away) ui.openPage(index);
+		});
+		box.appendChild(b);
+		if (away) box.appendChild(make(doc, "p", "pa-open-note", PHONE.pagesOutOfReach));
+		return box;
 	}
 
 	/**
@@ -420,7 +455,8 @@
 	 * and not yet heard back; `glyph(name, className)`; `form(placeholder, disabled, send)`, the field for words, whose
 	 * `send(text)` says whether it went; and `expand(index, from)`, `select(index)`, `choose(id)`, `answer(text)`. On a
 	 * phone (`narrow`), also `outOfReach`, the Mac out of reach, and `open()`, which asks the phone to open its answer
-	 * card for the question; `choose`, `answer` and `form` are not used there.
+	 * card for the question; `choose`, `answer` and `form` are not used there. On a phone that opens pages (#1294),
+	 * `livePages` and `openPage(index)`, which asks the phone to open that page item.
 	 */
 	function card(doc, v, ui) {
 		const one = v.items.length === 1;
@@ -537,7 +573,8 @@
 	/**
 	 * The foot of the full-screen view on a phone, for item `index` of version `v` among `list` (from `versions`): which
 	 * item it is ("B · 2 of 3") and its caption, and, with several versions, "Version 2 of 3" between ‹ and ›, which
-	 * call `ui.step(-1)` and `ui.step(1)`. A swipe still steps between the items; these step between versions.
+	 * call `ui.step(-1)` and `ui.step(1)`. A swipe still steps between the items; these step between versions. A page's
+	 * item, on a phone that opens pages (`ui.livePages`), has **Open the page** under its caption, as on the card.
 	 */
 	function fullFoot(doc, v, index, list, ui) {
 		const item = v.items[index];
@@ -547,6 +584,7 @@
 			foot.appendChild(make(doc, "p", "pa-full-what", what));
 		}
 		if (item.caption) foot.appendChild(make(doc, "p", "pa-full-caption", item.caption));
+		if (item.kind === "page" && ui.livePages === true) foot.appendChild(pageOpener(doc, v, index, ui));
 		const place = list.findIndex((version) => version.version === v.version);
 		if (place >= 0 && list.length > 1) {
 			const bar = make(doc, "div", "pa-versions");
@@ -569,6 +607,6 @@
 
 	return {
 		readRecords, readVersion, forCall, asDetails, key, parseKey, fetchable, ahead, mayAsk, ratio, gridRatio, note, answerWords, copyText, pageMark,
-		placeholder, showPicture, openQuestion, card, versions, stepVersion, fullStatus, fullFoot, PHONE,
+		placeholder, showPicture, openQuestion, openPage, card, versions, stepVersion, fullStatus, fullFoot, PHONE,
 	};
 });

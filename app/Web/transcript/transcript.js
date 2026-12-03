@@ -87,6 +87,11 @@
 	 * pictures are not asked for and their frames say when they come (#1213). Never on the Mac, whose page is not narrow.
 	 */
 	let outOfReach = false;
+	/**
+	 * On a phone, whether the phone said it opens presented pages itself (`livePages: true`, #1294), so that a page item
+	 * has Open the page; until it does, and in a build without the live view, the card says the page runs on the Mac.
+	 */
+	let livePages = false;
 	let rendered = false;
 	/** A chat's own controls and what they need (chat.js); nothing for an agent's conversation. */
 	let chat = Ch.NONE;
@@ -158,6 +163,7 @@
 			outOfReach = !message.macReachable;
 			if (!outOfReach) for (const [key, picture] of [...presentedPictures]) if (picture.state !== "ready") presentedPictures.delete(key);
 		}
+		if (NARROW && typeof message.livePages === "boolean") livePages = message.livePages;
 		if (isObject(message.history)) {
 			more = message.history.more === true;
 			loading = message.history.loading === true;
@@ -284,7 +290,7 @@
 		if (isObject(message.image)) (isObject(message.image.presented) ? receivePresentedPicture : receivePicture)(message.image);
 		if (typeof message.notice === "string") showNotice(message.notice);
 		// The full screen open on a phone follows a version drawn, added or answered, and the Mac's reach.
-		if (gallery && (isObject(message.presented) || typeof message.macReachable === "boolean")) showGallery();
+		if (gallery && (isObject(message.presented) || typeof message.macReachable === "boolean" || typeof message.livePages === "boolean")) showGallery();
 
 		if (follow) pinned = true;
 		schedule();
@@ -926,7 +932,7 @@
 		for (const candidate of presented.values()) if (candidate.versions.some((version) => version.callId === call.callId)) record = candidate;
 		const view = presentedView(call);
 		const waiting = view && view.question && presentAnswering.has(view.question.need) ? 1 : 0;
-		return [rev(record), presentShown.get(call.callId) ?? 0, waiting, outOfReach ? 1 : 0].join(",");
+		return [rev(record), presentShown.get(call.callId) ?? 0, waiting, outOfReach ? 1 : 0, livePages ? 1 : 0].join(",");
 	}
 
 	/** The version a `present` call's card shows, or null for the plain row (none yet, or none this page understands). */
@@ -2006,6 +2012,9 @@
 				answer: (text) => answer({ type: "answer", need, text }),
 				// On a phone the page answers nothing: the phone opens its own answer card for the question (#1213).
 				open: () => post(Pr.openQuestion(need)),
+				// A phone that opens pages opens one on the person's tap (#1294).
+				livePages: NARROW && livePages,
+				openPage: (index) => post(Pr.openPage(view, index)),
 			}),
 		);
 		// The row reads the version the card shows, which is newer than the call's result once a snapshot is drawn or the
@@ -2202,7 +2211,8 @@
 		openLightbox(words === "" ? picture.url : "", label, gallery.from);
 		fullParts.status.textContent = words;
 		fullParts.status.hidden = words === "";
-		fullParts.foot.replaceChildren(Pr.fullFoot(document, view, index, list, { step: stepGalleryVersion }));
+		const opens = { livePages: NARROW && livePages, outOfReach: NARROW && outOfReach, openPage: (at) => post(Pr.openPage(view, at)) };
+		fullParts.foot.replaceChildren(Pr.fullFoot(document, view, index, list, { step: stepGalleryVersion, ...opens }));
 	}
 
 	function stepGallery(by) {

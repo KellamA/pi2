@@ -2,58 +2,105 @@ import SwiftUI
 import UIKit
 
 /// pi²'s page in the share sheet (docs/design/iphone.md, "What a phone adds"): what is being shared, where it goes (a
-/// project's orchestrator, an agent's conversation or a chat), a line of instructions, and Send, which hands the message
-/// to the app to send (`ShareModel.send`). In this shared folder so that the app can draw it too.
+/// project's orchestrator, an agent's conversation or a chat), a line of instructions, and Save for pi², which keeps
+/// the draft for the app to send. In this shared folder so that the app can draw it too.
 struct SharePage: View {
     @Bindable var model: ShareModel
     /// Closes the share sheet: `true` once the message is kept for the app.
     let finish: (Bool) -> Void
 
     @FocusState private var writing: Bool
+    @AccessibilityFocusState private var readingConfirmation: Bool
 
     var body: some View {
         NavigationStack {
-            Form {
-                if model.isSample {
-                    Section {
-                        Label("A sample, for a picture of this page: nothing here was shared by another app, and nothing came from your Mac.", systemImage: "info.circle")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                sharing
-                if model.destinations?.destinations.isEmpty == false {
-                    Section("Instructions") {
-                        TextField("Add a line of instructions (optional)", text: $model.instructions, axis: .vertical)
-                            .lineLimit(1...6)
-                            .focused($writing)
-                            .accessibilityLabel("Instructions")
-                    }
-                }
-                destination
-                if let problem = model.sendProblem {
-                    Section {
-                        Label(problem, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                    }
+            Group {
+                if let saved = model.confirmation {
+                    confirmation(saved)
+                } else {
+                    form
                 }
             }
-            .navigationTitle("Send to pi²")
+            .navigationTitle("Share")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { finish(false) }
+                if model.confirmation == nil {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { finish(false) }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Send") {
-                        if model.send() { finish(true) }
+                    if model.confirmation != nil {
+                        Button("Done") { finish(true) }
+                            .disabled(model.savingReminder)
+                    } else {
+                        Button(ShareModel.saveLabel) {
+                            writing = false
+                            Task { await model.save() }
+                        }
+                        .disabled(!model.canSave)
+                        .accessibilityHint(ShareModel.nextOpen)
                     }
-                    .disabled(!model.canSend)
-                    .accessibilityHint("Gives it to pi², which sends it to your Mac.")
                 }
             }
         }
         .tint(.shareAccent)
+    }
+
+    private var form: some View {
+        Form {
+            sampleNotice
+            if model.destinations?.destinations.isEmpty == false {
+                Section { Label(ShareModel.nextOpen, systemImage: "clock") }
+            }
+            sharing
+            if model.destinations?.destinations.isEmpty == false {
+                Section("Instructions") {
+                    TextField("Add a line of instructions (optional)", text: $model.instructions, axis: .vertical)
+                        .lineLimit(1...6)
+                        .focused($writing)
+                        .accessibilityLabel("Instructions")
+                }
+            }
+            destination
+            if let problem = model.saveProblem {
+                Section {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                }
+            }
+        }
+    }
+
+    private func confirmation(_ saved: ShareModel.Confirmation) -> some View {
+        Form {
+            sampleNotice
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(saved.message, systemImage: "checkmark.circle.fill")
+                        .font(.headline)
+                    if let reachability = saved.reachability {
+                        Text(reachability)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 8)
+                .accessibilityElement(children: .combine)
+                .accessibilityFocused($readingConfirmation)
+                .onAppear { readingConfirmation = true }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sampleNotice: some View {
+        if model.isSample {
+            Section {
+                Label("A sample, for a picture of this page: nothing here was shared by another app, and nothing came from your Mac.", systemImage: "info.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     // MARK: - What is shared
@@ -97,8 +144,6 @@ struct SharePage: View {
                 }
             } header: {
                 Text(model.destinations?.macName.map { "To, on \($0)" } ?? "To")
-            } footer: {
-                Text(how)
             }
         } else {
             Section("To") {
@@ -114,14 +159,6 @@ struct SharePage: View {
         }
     }
 
-    /// When it goes, said plainly: the extension writes it, the app sends it.
-    private var how: String {
-        let words = model.content.flatMap { ShareMessage.compose(instructions: model.instructions, content: $0) }
-        let onlyWords = words.map { $0.attachments.isEmpty && $0.text.count <= ShareLimits.mailboxCharacters } ?? true
-        return onlyWords
-            ? "pi² sends it the next time you open it. If your Mac can’t be reached then, it waits in the Outbox until it can."
-            : "pi² sends it the next time you open it. A photo or a file goes only while your Mac can be reached; until then it waits on this iPhone, for a day at most."
-    }
 }
 
 /// One thing shared, as the page lists it.
