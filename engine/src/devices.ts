@@ -1236,20 +1236,33 @@ function summaryLine(given: string, params: Params): string {
  */
 const NOT_SHOWN_IN_TEXT = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
 const CONTROL = /^\p{Cc}$/u;
+/**
+ * What draws as a blank, as RemoteKit's `ShownText.isBlank` has it (#1254, item 97): a space separator of any kind, and
+ * the characters Unicode's data names as blanks that are not (UnicodeData.txt of Unicode 18.0): U+2800 BRAILLE PATTERN
+ * BLANK, U+303F IDEOGRAPHIC HALF FILL SPACE, U+13441 and U+13442 EGYPTIAN HIEROGLYPH FULL and HALF BLANK, and U+1D159
+ * MUSICAL SYMBOL NULL NOTEHEAD; with them, a run of them. The Hangul fillers, U+180E, U+17B4 and U+17B5 are
+ * default-ignorable, so NOT_SHOWN_IN_TEXT takes them out first.
+ */
+const BLANKS = /[\p{Zs}\u2800\u303F\u{13441}\u{13442}\u{1D159}]+/gu;
 
 /**
  * `text` with nothing in it that would show other than as it reads (#902, #997), before the masks, so that nothing
  * invisible can split a key out of their sight: NOT_SHOWN_IN_TEXT taken out, but what breaks a line. On one line
  * (`"spaces"`, the log's), every control character, a line break among them, and a line or paragraph separator is a
- * space. With its lines (`"kept"`, a push's), a line break stays, a line or paragraph separator is one, a tab is a
- * space, and every other control character is taken out; so that two lines never read as one word.
+ * space; and then every run of blanks of any kind (BLANKS) is one ordinary space, with none at either end, so that a
+ * phone's words cannot push the rest of a line of the Mac's out of sight, or onto a line that reads as another entry
+ * (#1254, item 97: the phone's `ShownText.words` does the same, app/Sources/pi2-remote-check/vectors/shown-words.json
+ * holding both to it). With its lines (`"kept"`, a push's), a line break stays, a line or paragraph separator is one, a
+ * tab is a space, and every other control character is taken out; so that two lines never read as one word. Its blanks
+ * stay as they are: a push may show lines of its own, and a command's spaces are what it runs.
  */
 export function unhidden(text: string, lines: "spaces" | "kept" = "spaces"): string {
-	return text.replace(NOT_SHOWN_IN_TEXT, (found) => {
+	const cleaned = text.replace(NOT_SHOWN_IN_TEXT, (found) => {
 		if (found === "\n" || found === "\u2028" || found === "\u2029") return lines === "kept" ? "\n" : " ";
 		if (found === "\t") return " ";
 		return lines === "spaces" && CONTROL.test(found) ? " " : "";
 	});
+	return lines === "kept" ? cleaned : cleaned.replace(BLANKS, " ").trim();
 }
 
 /** A value a device gave, as words: an object or an array as "?", since `String` of one can throw (`{"toString": 1}`). */

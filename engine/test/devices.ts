@@ -52,6 +52,7 @@ import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
+import { unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
@@ -4794,6 +4795,27 @@ try {
 		const { shown: pushed } = await import("../src/pushes.ts");
 		for (const [what, character] of splitters) assert.equal(pushed(`a${character}b`, 100).text, "ab", `a push takes out ${what} too: one set`);
 		assert.equal(pushed("one\u2028two", 100).text, "one\ntwo", "and keeps its lines");
+		// What draws as a blank (#1254, item 97): on one line, a run of blanks of any kind is one ordinary space, and none is
+		// left at either end, so a phone's words cannot push the rest of a line out of sight or onto a line of its own: the
+		// same cases RemoteKit's ShownText.words is held to (pi2-remote-check), and the same blanks, every code point checked.
+		const sharedWords = JSON.parse(readFileSync(new URL("../../app/Sources/pi2-remote-check/vectors/shown-words.json", import.meta.url), "utf8")) as { blanks: string[]; cases: { about: string; given: string; shown: string }[] };
+		const sharedBlanks = new Set(sharedWords.blanks.map((hex) => Number.parseInt(hex, 16)));
+		assert.ok(sharedBlanks.size >= 20 && sharedWords.cases.length >= 10, "the shared vectors are read");
+		const blankUnlike: string[] = [];
+		for (let point = 0; point <= 0x10ffff; point++) {
+			if (point >= 0xd800 && point <= 0xdfff) continue;
+			// A blank between two letters is one space; anything else is as it was, taken out, or a space for a control or a
+			// line break, which are no blanks (the phone refuses them), so `a`, the character and `b` say which.
+			const character = String.fromCodePoint(point);
+			const blank = unhidden(`a${character}${character}b`) === "a b" && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(character);
+			if (blank !== sharedBlanks.has(point)) blankUnlike.push(point.toString(16));
+		}
+		assert.deepEqual(blankUnlike, [], "the log's one line takes exactly the shared blanks for blanks, RemoteKit's");
+		for (const { about, given, shown } of sharedWords.cases) assert.equal(unhidden(given), shown, about);
+		const posing = `That request was already answered.${"\u2800".repeat(60)}`;
+		assert.equal(summarize("conversation.rename", { title: posing }), "Renamed a conversation to “That request was already answered. ”", "60 braille blanks after a phone's title: one space");
+		assert.equal(summarize("conversation.rename", { title: `a\u2003\u2800\u3000 \u00A0\u3164\u00AD\u202Fb` }), "Renamed a conversation to “a b”", "a run of blanks of mixed kinds is one space");
+		assert.equal(pushed(`npm  test\u2800`, 100).text, "npm  test\u2800", "a push keeps its blanks: it shows lines of its own, and a command's spaces are what it runs");
 
 		// The log of a store of this test's own, for what only logDevice decides.
 		const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "log997-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);

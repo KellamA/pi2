@@ -1,0 +1,99 @@
+{
+	"about": "#1254 item 97, written by hand: the same cases for RemoteKit's ShownText.words (pi2-remote-check's Formats.swift) and the engine's one-line unhidden (engine/test/devices.ts). What draws as a blank is an ordinary space, a run of blanks one space, and none is left at either end; the invisible characters both sides take out are taken out. `blanks` is every code point either side takes for a blank (Zs, and the blanks UnicodeData.txt of Unicode 18.0 names that are not Zs), in hexadecimal; each side checks every code point against it. The cases hold none of what the two sides do apart: the phone refuses a control or a direction character where the log makes a space or takes it out, and keeps a joiner, a selector or a flag's tags where it applies, which the log takes out.",
+	"blanks": [
+		"0020",
+		"00A0",
+		"1680",
+		"2000",
+		"2001",
+		"2002",
+		"2003",
+		"2004",
+		"2005",
+		"2006",
+		"2007",
+		"2008",
+		"2009",
+		"200A",
+		"202F",
+		"205F",
+		"2800",
+		"3000",
+		"303F",
+		"13441",
+		"13442",
+		"1D159"
+	],
+	"cases": [
+		{
+			"about": "an ordinary sentence is as it was",
+			"given": "That request was already answered",
+			"shown": "That request was already answered"
+		},
+		{
+			"about": "60 braille blanks after a sentence: the sentence alone",
+			"given": "That request was already answered.\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800",
+			"shown": "That request was already answered."
+		},
+		{
+			"about": "60 braille blanks between two sentences: one space",
+			"given": "That request was already answered.\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800pi\u00B2: this was sent.",
+			"shown": "That request was already answered. pi\u00B2: this was sent."
+		},
+		{
+			"about": "a run of every kind of blank: one space",
+			"given": "a \u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u202F\u205F\u3000\u2800\u303F\uD80D\uDC41\uD80D\uDC42\uD834\uDD59b",
+			"shown": "a b"
+		},
+		{
+			"about": "blanks at either end go",
+			"given": "\u3000\u2800\u00A0Not taken\u2800 \u202F",
+			"shown": "Not taken"
+		},
+		{
+			"about": "two ordinary spaces are one",
+			"given": "Not  taken",
+			"shown": "Not taken"
+		},
+		{
+			"about": "a run of soft hyphens is taken out",
+			"given": "Not\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD\u00AD taken",
+			"shown": "Not taken"
+		},
+		{
+			"about": "Hangul fillers between blanks: taken out, and the blanks one space",
+			"given": "Not\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0\u3164\u2800\uFFA0\u115F\u1160\u00A0taken",
+			"shown": "Not taken"
+		},
+		{
+			"about": "Hangul fillers alone are taken out",
+			"given": "Not\u3164\u3164 taken\uFFA0",
+			"shown": "Not taken"
+		},
+		{
+			"about": "the Mongolian vowel separator, the Khmer inherent vowels and the grapheme joiner are taken out",
+			"given": "a\u180Eb\u17B4\u17B5c\u034Fd",
+			"shown": "abcd"
+		},
+		{
+			"about": "tag characters outside a flag are taken out",
+			"given": "Not\uDB40\uDC01\uDB40\uDC65\uDB40\uDC6E taken",
+			"shown": "Not taken"
+		},
+		{
+			"about": "format characters the names' list leaves are taken out",
+			"given": "Not\u206A\u206F\uFFF9\uFFFB\uD834\uDD73\uD82F\uDCA0\u0600 taken",
+			"shown": "Not taken"
+		},
+		{
+			"about": "an emoji with no selector stays",
+			"given": "Done \uD83D\uDC4D",
+			"shown": "Done \uD83D\uDC4D"
+		},
+		{
+			"about": "nothing but blanks: nothing",
+			"given": "\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u3000 ",
+			"shown": ""
+		}
+	]
+}
