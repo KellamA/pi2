@@ -88,7 +88,7 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { placeSideChatInput, refuseSideChatMessage, SIDE_CHAT_REFUSALS, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import { isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -1091,7 +1091,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		const note = typeof params.note === "string" && params.note.trim() !== "" ? params.note.trim() : undefined;
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
-		await conv.reset(note, context);
+		if (isSideChat(library.conversations[String(conv.id)])) await resetSideChat(conv, note, context);
+		else await conv.reset(note, context);
 		return {};
 	},
 	...settingsRequests,
@@ -1326,6 +1327,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		refuseInArchivedProject(params.id as number);
 		refuseEarlier(params.id as number);
 		refuseSideChatMessage(library.conversations[String(conv.id)]);
+		await sideChatReady(library.conversations[String(conv.id)]);
 		await takeSwitch(conv.id);
 		if (library.conversations[String(conv.id)]?.projectId === undefined) await conv.submit({ type: "continue" }, context);
 		else await harness.commit(async (tx) => {

@@ -320,7 +320,7 @@ try {
 	// Long enough that the turns pass the brief's 24,000 characters, short enough that no summary is made by itself.
 	const filler = "x".repeat(1_000);
 	for (let turn = 1; turn <= 24; turn++) await c.answer(oc, `Turn ${turn} since the summary. ${filler}`);
-	const long = `The long one: ${"y".repeat(5_000)}`;
+	const long = `The long one: ${"y".repeat(1_977)} ${SECRET}${"y".repeat(3_000)}`;
 	await c.answer(oc, long);
 	await c.answer(oc, `Keep ${SECRET} and ${KEY} to yourself.`);
 	// A report that woke nobody: a new project's reports wait to be read (8.2).
@@ -330,9 +330,38 @@ try {
 	const delivered = () => (c.events.reports?.projects?.[A] ?? []).find((report: Event) => report.conversationId === R)?.delivered;
 	await c.until("the project's spending counted", () => (c.events.usage?.projects ?? []).some((row: Event) => row.id === A && row.today.cost > 0.01));
 
+	// ---- History is loaded on demand, not at startup or as projects are created.
+
+	const unopened = await c.call("projects.create", { folder: null, name: "No side chat" });
+	assert.notEqual(unopened.conversation, oc);
+	const reads = (since: number) => [...readFileSync(engineLog, "utf8").slice(since).matchAll(/side chat: reading the orchestrator's conversation (\d+)/g)].map((match) => Number(match[1]));
+	assert.deepEqual(reads(0), [], "creating projects does not load their orchestrator history for side chats");
+	c.close();
+	await stop(engine);
+	// The demo compactor stores a short summary. Seed a longer one in the stopped engine's throwaway store.
+	const summaryPrefix = "The demo model's summary:\n";
+	const summary = `${summaryPrefix}${"s".repeat(15_990 - summaryPrefix.length)} ${KEY}${".".repeat(100)}`;
+	const db = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		assert.equal(db.prepare("UPDATE entries SET record = json_set(record, '$.model[0].content[0].text', ?) WHERE conversation_id = ? AND json_extract(record, '$.kind') = 'pi.compaction'").run(summary, oc).changes, 1);
+	} finally {
+		db.close();
+	}
+	const restartLog = readFileSync(engineLog, "utf8").length;
+	engine = boot();
+	c = client = await Client.connect(engine, home);
+	await c.until("both projects are ready", () => c.project(A) && c.project(unopened.id));
+	assert.deepEqual(reads(restartLog), [], "starting with two projects and no side chats loads neither history");
+
 	// ---- sideChat.open: one per project
 
 	const opened = await c.call("sideChat.open", { projectId: A });
+	assert.deepEqual(reads(restartLog), [oc], "opening a side chat loads only that project's orchestrator history");
+	await c.open(oc);
+	// The engine knows a variable's value once it has been saved or used in this process.
+	await c.call("variables.set", { agentId: worker, name: "SIDE_SECRET", value: SECRET });
+	await c.until("the report is still unread", () => delivered() === null);
+	step("orchestrator history is not read at startup; opening a side chat reads only its project's history");
 	assert.equal(opened.made, true);
 	const sc = opened.id as number;
 	assert.deepEqual(await c.call("sideChat.open", { projectId: A }), { id: sc, made: false }, "the open one is answered");
@@ -379,11 +408,45 @@ try {
 	assert.ok(turnsPart.length <= 24_000 + 500, `${turnsPart.length}`);
 	assert.ok(!turnsPart.includes("Before the summary"), "nothing from before the summary but the summary");
 	assert.match(turnsPart, /\] Orchestrator called delegate \(agent: “Worker”, task: “\/bash echo report says •••”, title: “Report R”\): done\n/);
-	assert.match(turnsPart, /\] The person: The long one: y{1985,1999} … \(3,0\d\d more characters\)\n/, "a message cut at 2,000 characters");
+	const longLine = turnsPart.split("\n").find((line) => line.includes("The person: The long one:"))!;
+	const secretAt = long.indexOf(SECRET);
+	assert.ok(secretAt < 2_000 && secretAt + SECRET.length > 2_000, "the saved value crosses the message cut");
+	assert.ok(!longLine.includes(SECRET.slice(0, 2_000 - secretAt)), "no prefix of the saved value survives the cut");
+	assert.match(longLine, /\] The person: The long one: y+ •••y+ … \(2,995 more characters\)$/);
+	step("the 2,000-character message cut masks a saved variable's value before cutting it");
+
+	const summaryPart = first.slice(order[2]!, order[3]!);
+	const summaryKeyAt = summary.indexOf(KEY);
+	assert.ok(summaryKeyAt < 16_000 && summaryKeyAt + KEY.length > 16_000, "the key crosses the summary cut");
+	assert.doesNotMatch(summaryPart, /ghp_/);
+	assert.match(summaryPart.slice(-180), /s+ \[key hidd\n\[103 more characters of the summary are not given:/);
+	step("the summary masks a key before cutting the text at 16,000 characters");
+
 	// Masked: a known secret's value, and a key's shape.
 	assert.ok(!first.includes(SECRET) && !first.includes(KEY), "nothing a phone would not be shown");
 	assert.ok(turnsPart.includes("Keep ••• and [key hidden] to yourself."), turnsPart.slice(-2_000));
 	step("the first brief: the time, the state block, the orchestrator now, its summary and its turns since, within the bounds and masked");
+
+	await c.call("conversation.reset", { id: sc });
+	await c.until("the reset marker", () => c.markers(sc, "Context reset").length === 1);
+	await c.answer(sc, "What is this project about after a reset?");
+	const afterReset = lastBrief(c, sc);
+	assert.doesNotMatch(afterReset, /Nothing new from the orchestrator/);
+	assert.match(afterReset, /Its latest summary/);
+	assert.equal(afterReset.slice(afterReset.indexOf("Its latest summary")), first.slice(order[2]!));
+	step("after a reset: the next question gets the same summary and turns as the first question");
+
+	await c.call("submit", { id: sc, text: "/slow What is happening in this project?" });
+	await c.until("the side chat is answering", () => c.state(sc)?.busy === true);
+	await c.call("conversation.reset", { id: sc });
+	assert.equal(c.markers(sc, "Context reset").length, 1, "the second reset has not been placed yet");
+	await c.answer(sc, "Catch me up after the queued reset.");
+	const queuedReset = c.markers(sc, "Context reset").at(-1)!;
+	assert.equal(c.markers(sc, "Context reset").length, 2);
+	assert.ok(briefs(c, sc).at(-1)!.id > queuedReset.id, "the queued question's brief follows the reset");
+	const queuedBrief = lastBrief(c, sc);
+	assert.equal(queuedBrief.slice(queuedBrief.indexOf("Its latest summary")), first.slice(order[2]!));
+	step("a reset and a question queued while answering: the question gets the full brief in the new context");
 
 	// ---- The eleven sentences, with the orchestrator in each of its states
 
@@ -481,16 +544,40 @@ try {
 
 	// Waiting on an approval.
 	await c.call("conversation.configure", { id: oc, access: "ask" });
-	await c.call("submit", { id: oc, text: "/bash echo approved" });
+	const approving = `echo approved ${"n".repeat(72)} ${KEY}`;
+	await c.call("submit", { id: oc, text: `/bash ${approving}` });
 	const approval = await c.until("its approval", () => c.events.inbox.items.find((item: Event) => item.conversationId === oc));
 	await untouched("waiting on an approval", async () => {
 		brief = await questions("waiting on an approval");
 	});
-	assert.match(brief, /: waiting for the person: an approval for Orchestrator's command `echo approved` \(conversation \d+\)\./, brief);
+	const maskedCommand = approving.replace(KEY, "[key hidden]");
+	const needsLine = brief.split("\n").find((line) => line.startsWith("Under Needs you:"))!;
+	const standingLine = brief.split("\n").find((line) => line.includes(": waiting for the person:"))!;
+	for (const line of [needsLine, standingLine]) {
+		assert.ok(line.includes(`an approval for Orchestrator's command \`${maskedCommand}\``), line);
+		assert.doesNotMatch(line, /ghp_/);
+	}
+	step("the brief's Needs you and orchestrator-standing lines mask the approval command before its cut");
 	await c.call("inbox.decide", { id: approval.id, decision: "once" });
 	await c.until("approved and done", () => c.state(oc)?.busy === false && c.items(oc, "tool").at(-1)?.text.includes("approved"));
 	await c.call("conversation.configure", { id: oc, access: "full" });
 	step("waiting on an approval: still waiting after the side chat's question and answer; nothing it does asks");
+
+	// Even after masking, this command is longer than the stored quote can hold.
+	await c.call("conversation.configure", { id: oc, access: "ask" });
+	await c.call("submit", { id: oc, text: `/bash echo ${"q".repeat(150)}` });
+	const longApproval = await c.until("the long command's approval", () => c.events.inbox.items.find((item: Event) => item.conversationId === oc));
+	await c.answer(sc, "What command is waiting for approval?");
+	const longNeedLines = lastBrief(c, sc).split("\n").filter((line) => line.startsWith("Under Needs you:") || line.includes(": waiting for the person:"));
+	assert.equal(longNeedLines.length, 2);
+	for (const line of longNeedLines) {
+		assert.match(line, /an approval for Orchestrator's command a command too long to quote here/);
+		assert.doesNotMatch(line, /qqqq/);
+	}
+	await c.call("inbox.decide", { id: longApproval.id, decision: "once" });
+	await c.until("its long command done", () => c.state(oc)?.busy === false && c.items(oc, "tool").at(-1)?.text.includes("qqqq"));
+	await c.call("conversation.configure", { id: oc, access: "full" });
+	step("a command already cut for display is replaced, not quoted, in the brief");
 
 	// In no list of the project, at any moment (9).
 	assert.ok(c.libraries.every((event) => event.conversations.every((row: Event) => row.id !== sc)), "never among the library's conversations");
@@ -513,9 +600,15 @@ try {
 
 	// ---- project_read: an item, transcript paging, refusals
 
-	const { id: itemId } = await c.call("work.create", { projectId: A, title: "Write the release notes" });
+	const itemText = `Work notes:\n${"w".repeat(3_974)}/${KEY}${".".repeat(50)}`;
+	const { id: itemId } = await c.call("work.create", { projectId: A, title: "Write the release notes", text: itemText });
 	const [item] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "item", id: itemId })}`);
 	assert.match(item!.text, new RegExp(`^#${itemId} open · .* · Write the release notes`));
+	const itemKeyAt = itemText.indexOf(KEY);
+	assert.ok(itemKeyAt < 4_000 && itemKeyAt + KEY.length > 4_000, "the key crosses the work item cut");
+	assert.doesNotMatch(item!.text, /ghp_/);
+	assert.match(item!.text.slice(-150), /w+\/\[key\n\[58 more characters of the text/, "work show cuts at the space in the replacement");
+	step("project_read item masks work show's text before its cut");
 	const pages: string[] = [];
 	let before: number | undefined;
 	for (let page = 0; page < 20; page++) {
