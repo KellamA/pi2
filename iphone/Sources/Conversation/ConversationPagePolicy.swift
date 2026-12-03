@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import PiModels
 import TranscriptKit
@@ -44,6 +45,13 @@ enum ConversationPageResponse: Equatable {
 }
 
 enum ConversationPagePolicy {
+    /// This phone-only message changes the screen's chrome, never anything on the Mac.
+    static func pictureFullscreen(_ message: Any) -> Bool? {
+        guard let fields = message as? [String: Any], fields["type"] as? String == "pictureFullscreen",
+              let open = fields["open"] as? NSNumber, CFGetTypeID(open) == CFBooleanGetTypeID() else { return nil }
+        return open.boolValue
+    }
+
     /// What a checked message from the page leads to. `subChats` are the conversations this conversation's hand-offs
     /// opened, as the engine named them; the page may ask to show only those. `items` are the entries the client has,
     /// which a picture asked for must be among.

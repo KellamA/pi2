@@ -367,6 +367,16 @@ func presenting(folder: URL, pictures: URL?) async {
             await js(page.view, "(() => { const c = document.querySelectorAll('.card.present')[2]; return c.querySelector('.pa-label')?.textContent === 'C' && c.querySelector('.pa-frame').classList.contains('ready') })()") as? Bool == true
         })
         check("a tab shows its item", shown)
+
+        page.posted.removeAll()
+        _ = await js(page.view, "document.querySelectorAll('.card.present')[2].querySelector('.expand').click()")
+        let backdrop = await js(page.view, "getComputedStyle(document.querySelector('#lightbox')).backgroundColor") as? String
+        check("the phone lightbox has an opaque backdrop", backdrop == "rgb(0, 0, 0)", backdrop ?? "no backdrop")
+        let lifecycle = { page.posted.filter { $0["type"] as? String == "pictureFullscreen" }.compactMap { $0["open"] as? Bool } }
+        _ = await until("the phone is told the lightbox opened", { lifecycle() == [true] })
+        _ = await js(page.view, "document.querySelector('#lightbox .lightbox-close').click()")
+        let closed = await until("the phone is told the lightbox closed", { lifecycle() == [true, false] })
+        check("the phone is told exactly when the lightbox opens and closes", closed)
     }
 
     if let pictures {

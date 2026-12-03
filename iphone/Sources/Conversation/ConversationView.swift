@@ -34,6 +34,8 @@ struct ConversationView: View {
     @State private var problem: String?
     @State private var link: URL?
     @State private var pageShown = false
+    @State private var pictureFullscreen = false
+    @State private var pageVisit = 0
     /// What agents presented here, as the Mac lists them (#1213): read while the screen shows the conversation.
     @State private var presentations = ConversationPresentations()
     /// A `present` question whose answer card is open over the conversation.
@@ -87,26 +89,35 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(uiColor: .systemBackground))
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                ConversationFooter(
-                    status: status, draft: data?.draft, pictures: pictures, steer: $steer,
-                    answerNotice: canAskForAnswerNotice || tellWhenAnswered ? $tellWhenAnswered : nil,
-                    connected: engine.status == .connected, problem: $problem,
-                    send: send, stop: stop, withdraw: withdraw, carryOn: carryOn, restore: restore,
-                    openNeeds: { openRoute(.needs(project: projectID)) },
-                    openOutbox: { openRoute(.outbox) }
-                )
+                if !pictureFullscreen {
+                    ConversationFooter(
+                        status: status, draft: data?.draft, pictures: pictures, steer: $steer,
+                        answerNotice: canAskForAnswerNotice || tellWhenAnswered ? $tellWhenAnswered : nil,
+                        connected: engine.status == .connected, problem: $problem,
+                        send: send, stop: stop, withdraw: withdraw, carryOn: carryOn, restore: restore,
+                        openNeeds: { openRoute(.needs(project: projectID)) },
+                        openOutbox: { openRoute(.outbox) }
+                    )
+                }
             }
-            .modifier(ConversationChrome(placement: placement, header: header(status)))
+            .modifier(ConversationChrome(placement: placement, header: header(status), hidden: pictureFullscreen))
             .onAppear {
                 engine.openConversation(conversationID)
                 ConversationShown.appeared(conversationID, in: engine)
             }
             .onDisappear {
                 ConversationShown.disappeared(conversationID, in: engine)
+                // A conversation kept in a navigation stack must not come back with an open lightbox.
+                if pictureFullscreen {
+                    pictureFullscreen = false
+                    pageShown = false
+                    pageVisit += 1
+                }
             }
             .onChange(of: conversationID) {
                 tellWhenAnswered = false
                 question = nil
+                pictureFullscreen = false
             }
             // The conversation's presentations, read each time the Mac is reached and followed while it is; a change sent
             // while it was not was missed.
@@ -180,8 +191,10 @@ struct ConversationView: View {
                             guard ConversationQuestion.waiting(need, in: conversationID, needs: waitingNeeds) != nil else { return false }
                             question = OpenedQuestion(id: need)
                             return true
-                        }
+                        },
+                        onPictureFullscreen: { pictureFullscreen = $0 }
                     )
+                    .id(pageVisit)
                     .accessibilityLabel("Conversation")
                 }
             }
@@ -331,12 +344,14 @@ struct ConversationView: View {
 private struct ConversationChrome: ViewModifier {
     let placement: Placement
     let header: ConversationHeader
+    let hidden: Bool
 
     func body(content: Content) -> some View {
         if placement == .screen {
             content
                 .navigationTitle(header.name)
                 .navigationBarTitleDisplayMode(.inline)
+                .toolbarVisibility(hidden ? .hidden : .automatic, for: .navigationBar)
                 .toolbar {
                     ToolbarItem(placement: .principal) { header }
                 }
