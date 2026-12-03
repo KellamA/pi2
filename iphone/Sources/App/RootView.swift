@@ -108,8 +108,7 @@ struct RootView: View {
             if item.isPending { return true }
             // Left in the Mac's mailbox, with no receipt yet: still the Outbox's to show (#1284).
             if case .inMailbox = item.state { return true }
-            if case .notSent = item.state { return true }
-            return false
+            return item.state.isSettled
         }
     }
 

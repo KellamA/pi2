@@ -135,10 +135,10 @@ struct MailboxTests {
         let d = try phone.outbox.add("abort", ["id": 2])
         #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id, b.id, c.id, d.id])
 
-        // Four days' worth of nothing for `d`: once its lifetime is past, it says so.
-        phone.clock.advance(86_400 + 1)
+        // Four days' worth of nothing for `d`: once the lifetime of its put is past, it says so.
+        phone.clock.advance(86_400 + OutboxItem.mailboxMargin + 1)
         phone.outbox.expire()
-        #expect(phone.outbox.items.last?.state == .notSent("Your Mac did not say whether it took this before it was too late. Check on your Mac before sending it again."))
+        #expect(phone.outbox.items.last?.state == .notKnown)
 
         let mailbox = phone.mailbox()
         let items = [
@@ -706,17 +706,17 @@ struct MailboxTests {
         #expect(await phone.outbox.send(through: Courier(.unreachable(MailboxCourier.relayDidNotTake), mailbox: true)).stopped != nil)
         let never = try phone.outbox.add("abort", ["id": 2])
         #expect(phone.outbox.items.map(\.mailbox) == [true, nil])
-        phone.clock.advance(86_400 + 1)
+        phone.clock.advance(86_400 + OutboxItem.mailboxMargin + 1)
         phone.outbox.expire()
-        #expect(phone.outbox.items.first { $0.id == marked.id }?.state == .notSent(OutboxItem.unsaid))
+        #expect(phone.outbox.items.first { $0.id == marked.id }?.state == .notKnown)
         #expect(phone.outbox.items.first { $0.id == never.id }?.state == .notSent(never.tooLate))
 
         // The same when a round finds it expired.
         let later = try phone.outbox.add("abort", ["id": 3])
         #expect(await phone.outbox.send(through: Courier(.unreachable(MailboxCourier.relayDidNotTake), mailbox: true)).stopped != nil)
-        phone.clock.advance(86_400 + 1)
+        phone.clock.advance(86_400 + OutboxItem.mailboxMargin + 1)
         #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).notSent == [later.id])
-        #expect(phone.outbox.items.first { $0.id == later.id }?.state == .notSent(OutboxItem.unsaid))
+        #expect(phone.outbox.items.first { $0.id == later.id }?.state == .notKnown)
     }
 
     // MARK: - Through a relay

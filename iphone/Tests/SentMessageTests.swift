@@ -178,8 +178,16 @@ struct SentMessageTests {
         _ = await outbox.send(through: mac)
         #expect(await requests.send("Never left", pictures: [], steer: false) == .sent)
 
-        // A day and a second on, a round marks both: the one in the mailbox as not known, the other as not sent.
+        // A day and a second on, the Mac can still take the one in the mailbox, from its put, a moment after it was written
+        // (#1254, item 128), and a round marks only the one that never left as not sent.
         clock.advance(86_401)
+        mac.otherwise = .unreachable
+        _ = await outbox.send(through: mac)
+        #expect(outbox.items.map(\.takenNotKnown) == [false, false])
+        #expect(status(app, outbox).chips.map(\.kind) == [.kept(.inRelay), .kept(.notSent)])
+
+        // Once its put's lifetime is over too, a round marks it as not known.
+        clock.advance(OutboxItem.mailboxMargin)
         mac.otherwise = .unreachable
         _ = await outbox.send(through: mac)
         #expect(outbox.items.map(\.takenNotKnown) == [true, false])
@@ -218,11 +226,14 @@ struct SentMessageTests {
         clock.advance(86_399)
         #expect(status(app, outbox).chips.map(\.kind) == [.kept(.inRelay), .kept(.waiting)])
 
-        // Past it, with no round run and no receipt: shown as the next round will mark them.
+        // Past it, with no round run and no receipt: shown as the next round will mark them. The one left in the relay
+        // stays there while the Mac can take it, a lifetime from its put (#1254, item 128).
         clock.advance(2)
+        #expect(status(app, outbox).chips.map(\.kind) == [.kept(.inRelay), .kept(.notSent)])
+        clock.advance(OutboxItem.mailboxMargin)
         #expect(status(app, outbox).chips.map(\.kind) == [.kept(.notKnown), .kept(.notSent)])
         #expect(line(outbox) == "Outbox: 1 not known to have reached your Mac, 1 not sent")
-        #expect(outbox.shown.map(\.state) == [.notSent(OutboxItem.unsaid), .notSent(try #require(outbox.items.last).tooLate)])
+        #expect(outbox.shown.map(\.state) == [.notKnown, .notSent(try #require(outbox.items.last).tooLate)])
         // Nothing kept changed: when and whether it is sent stays the rounds'.
         #expect(outbox.items.map { if case .inMailbox = $0.state { true } else { false } } == [true, false])
         #expect(outbox.items.last?.isPending == true)

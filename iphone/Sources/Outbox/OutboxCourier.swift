@@ -64,7 +64,14 @@ struct EngineOutboxCourier<Draft: MessageDraft>: OutboxCourier {
         self.engine = engine
     }
 
+    /// Why nothing went: the client was not on a connection, so `call` would refuse before it sends.
+    static var notConnected: String { "pi² is not connected to your Mac right now, so this waits on this iPhone." }
+
     func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+        // `call`'s own check, in the same turn: it refuses as unanswered with nothing sent, which would count the item as
+        // handed over with no answer, one the Mac may have taken (`OutboxItem.handedOnTheChannel`, #1254, item 129).
+        // Nothing left the phone, and nothing else would go now.
+        guard engine.transport != nil, engine.status == .connected else { return .notReady(Self.notConnected) }
         do {
             _ = try await engine.call(item.method, item.parameters)
             return .taken

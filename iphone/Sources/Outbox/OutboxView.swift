@@ -114,7 +114,7 @@ struct OutboxCard: View {
                 .lineLimit(item.kind == .message ? 6 : 2)
                 .textSelection(.enabled)
             OutboxStateLine(state: item.state, widens: item.widens)
-            if case .notSent = item.state {
+            if item.state.isSettled {
                 HStack(spacing: 12) {
                     Button("Send again") { act { try outbox.sendAgain(item.id) } }
                         .buttonStyle(.borderedProminent)
@@ -222,10 +222,10 @@ struct OutboxStateLine: View {
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
-        case .notSent(let why) where why == OutboxItem.unsaid:
-            // Not known to be sent or not (`OutboxItem.takenNotKnown`, #1254, item 123): its words say so, and so does
-            // its mark, which is not the one for what failed.
-            NotSentLine(why: why, symbol: "questionmark.circle")
+        case .notKnown:
+            // Not known to be sent or not (`OutboxItem.takenNotKnown`, #1254, items 123 and 130): its words say so, and
+            // so does its mark, which is not the one for what failed.
+            NotSentLine(why: OutboxItem.unsaid, symbol: "questionmark.circle")
         case .notSent(let why):
             NotSentLine(why: why)
         }
