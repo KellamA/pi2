@@ -100,12 +100,14 @@ struct RootView: View {
         }
     }
 
-    /// Whether the Outbox's line shows: something waits, or was not sent (`OutboxLine` counts both), or a share the share
-    /// sheet handed pi² was not sent (#1209).
+    /// Whether the Outbox's line shows: something waits, is left in the Mac's mailbox (#1284), or was not sent (`OutboxLine`
+    /// counts each), or a share the share sheet handed pi² was not sent (#1209).
     nonisolated static func outboxShows(_ items: [OutboxItem], sharesNotSent: Int = 0) -> Bool {
         if sharesNotSent > 0 { return true }
         return items.contains { item in
             if item.isPending { return true }
+            // Left in the Mac's mailbox, with no receipt yet: still the Outbox's to show (#1284).
+            if case .inMailbox = item.state { return true }
             if case .notSent = item.state { return true }
             return false
         }
