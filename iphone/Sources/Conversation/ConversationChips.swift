@@ -48,8 +48,8 @@ private struct ConversationChip: View {
                 case .queued:
                     EmptyView()
                 case .kept(let kept):
-                    Image(systemName: kept == .notSent ? "exclamationmark.triangle" : "tray.and.arrow.up")
-                        .foregroundStyle(kept == .notSent ? Color.orange : Color.secondary)
+                    Image(systemName: kept == .notSent ? "exclamationmark.triangle" : kept == .notKnown ? "questionmark.circle" : "tray.and.arrow.up")
+                        .foregroundStyle(kept == .notSent || kept == .notKnown ? Color.orange : Color.secondary)
                 }
                 Text(chip.label)
                     .foregroundStyle(.secondary)
