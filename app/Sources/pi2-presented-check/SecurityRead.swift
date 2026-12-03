@@ -5,13 +5,15 @@
 // document still gives a page, measured and said.
 //
 // The known limit (docs/design/presenting.md, "Network off"; #1309, measured): a link to this Mac's own address in a
-// closed shadow root the script taken away never sees made, sent a click that cannot be cancelled, is still connected
-// to ahead. Such a root is written in the page's HTML (`<template shadowrootmode="closed">`) or made with
+// closed shadow root the script taken away never sees made is still connected to ahead, on any click, the person's own
+// included. Such a root is written in the page's HTML (`<template shadowrootmode="closed">`) or made with
 // `setHTMLUnsafe`, needing no other trick, or made with the original `attachShadow` from a frame's first document (the
-// way said here). Every way of writing loopback reaches it (`localhost`, `127.1`, `2130706433`, `[::1]`,
+// way said here, whose probe sends a click that cannot be cancelled). Every way of writing loopback reaches it (`localhost`, `127.1`, `2130706433`, `[::1]`,
 // `[::ffff:127.0.0.1]`; not `0.0.0.0`). Over http, as here, nothing is sent; over https WebKit sends the opening of a
 // TLS handshake, about 1.5 KB over two connections, with nothing of the page's or the person's data in it beyond the
-// address and port. No other host is reached: names go to the dead-end proxy and are not looked up.
+// address and port. No other host was seen reached: names under `.localhost` went to the dead-end proxy and were not
+// looked up (`localhost` itself is connected to directly); local-network and link-local addresses and `.local` names
+// were not tried, to keep off the network.
 
 import AppKit
 import TranscriptKit
