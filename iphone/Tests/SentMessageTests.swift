@@ -143,10 +143,13 @@ struct SentMessageTests {
         mac.otherwise = .mailbox
         _ = await outbox.send(through: mac)
         #expect(status(app, outbox).chips.map(\.kind) == [.kept(.inRelay)])
-        #expect(status(app, outbox).chips.map(\.label) == ["In pi²’s relay for your Mac"])
+        #expect(status(app, outbox).chips.map(\.label) == ["Left in pi²’s relay for your Mac"])
         outbox.receipt(for: item.id, taken: false, why: "No longer waiting.")
         #expect(status(app, outbox).chips.map(\.kind) == [.kept(.notSent)])
         #expect(status(app, outbox).chips.map(\.label) == ["Not sent"])
+
+        // Refused, it is counted as not sent; the line's own count of what lies in the relay is the next test's.
+        #expect(RootView.outboxShows(outbox.items))
 
         // Sent again and taken: it leaves the Outbox, and its chip goes; the conversation shows it from then on.
         try outbox.sendAgain(item.id)
@@ -154,5 +157,34 @@ struct SentMessageTests {
         _ = await outbox.send(through: mac)
         #expect(outbox.items.isEmpty)
         #expect(status(app, outbox).chips.isEmpty)
+    }
+
+    @Test func aMessageLeftInTheMacsMailboxIsCountedByTheOutboxsLine() async throws {
+        // As the owner saw it on a phone (#1284): the Mac out of reach, the relay ready, a message kept and put in the
+        // Mac's mailbox. Until the Mac's receipt, the Outbox's line under the projects list shows and counts it, in words
+        // that say only what the phone knows: it left it there.
+        let (store, outbox, folder) = openStore()
+        defer { try? folder.remove() }
+        let app = AppSession()
+        app.start(CachedTransport(store.cache, outbox: outbox), as: .outOfReach(lastSeen: nil))
+        #expect(await Wait.until { app.engine.status == .connected })
+        #expect(await ConversationRequests(engine: app.engine, conversationID: 9).send("Outbox test", pictures: [], steer: false) == .sent)
+        #expect(RootView.outboxShows(outbox.items))
+        #expect(OutboxLine.words(waiting: outbox.waitingCount, notSent: 0, inRelay: outbox.inRelayCount) == "Outbox: 1 waits for your Mac")
+
+        let mac = StoreOutboxTests.StandInMac()
+        mac.otherwise = .mailbox
+        _ = await outbox.send(through: mac)
+        let item = try #require(outbox.items.first)
+        #expect(item.state != .waiting && !item.isPending, "in the mailbox: nothing more is sent of it")
+        #expect(RootView.outboxShows(outbox.items), "the line still shows")
+        #expect(outbox.waitingCount == 0 && outbox.inRelayCount == 1)
+        #expect(OutboxLine.words(waiting: outbox.waitingCount, notSent: 0, inRelay: outbox.inRelayCount) == "Outbox: 1 left in pi²’s relay for your Mac")
+        #expect(OutboxLine.words(waiting: 1, notSent: 1, inRelay: 2) == "Outbox: 1 waits for your Mac, 2 left in pi²’s relay for your Mac, 1 not sent")
+
+        // The Mac's receipt says it took it: gone from the Outbox, and the line with it.
+        outbox.receipt(for: item.id, taken: true)
+        #expect(outbox.items.isEmpty)
+        #expect(!RootView.outboxShows(outbox.items))
     }
 }

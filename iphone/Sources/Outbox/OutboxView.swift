@@ -246,13 +246,14 @@ struct OutboxLine: View {
 
     var body: some View {
         let waiting = outbox.waitingCount
+        let inRelay = outbox.inRelayCount
         let notSent = outbox.items.filter { if case .notSent = $0.state { true } else { false } }.count
-        if waiting > 0 || notSent > 0 || sharesNotSent > 0 {
+        if waiting > 0 || inRelay > 0 || notSent > 0 || sharesNotSent > 0 {
             HStack(spacing: 8) {
                 Image(systemName: notSent > 0 || sharesNotSent > 0 ? "exclamationmark.triangle" : "tray.and.arrow.up")
                     .foregroundStyle(notSent > 0 || sharesNotSent > 0 ? .orange : .secondary)
                     .accessibilityHidden(true)
-                Text(Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent))
+                Text(Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent, inRelay: inRelay))
                     .font(.subheadline)
                 Spacer(minLength: 0)
             }
@@ -263,9 +264,12 @@ struct OutboxLine: View {
         }
     }
 
-    static func words(waiting: Int, notSent: Int, sharesNotSent: Int = 0) -> String {
+    /// `inRelay`: put in the Mac's mailbox at pi²'s relay, with no receipt from the Mac yet (#1284). The phone knows it
+    /// left them there, not whether the Mac has taken them since, so the line says only that.
+    static func words(waiting: Int, notSent: Int, sharesNotSent: Int = 0, inRelay: Int = 0) -> String {
         var parts: [String] = []
         if waiting > 0 { parts.append(waiting == 1 ? "1 waits for your Mac" : "\(waiting) wait for your Mac") }
+        if inRelay > 0 { parts.append("\(inRelay) left in pi²’s relay for your Mac") }
         if notSent > 0 { parts.append("\(notSent) not sent") }
         if sharesNotSent > 0 { parts.append(sharesNotSent == 1 ? "1 share not sent" : "\(sharesNotSent) shares not sent") }
         return "Outbox: " + parts.joined(separator: ", ")

@@ -22,7 +22,7 @@ struct ConversationStatus: Equatable {
         enum Kept: Equatable {
             /// Not yet taken by the Mac: waiting, or being handed over.
             case waiting
-            /// Sealed in pi²'s relay, for the Mac to take when it wakes.
+            /// Left in the Mac's mailbox at pi²'s relay, with no receipt from the Mac yet.
             case inRelay
             /// Not sent: the Mac refused it, or it waited too long. Its text is in the Outbox, to send again.
             case notSent
@@ -152,7 +152,7 @@ struct ConversationStatus: Equatable {
         for item in mine {
             let (kind, label): (Chip.Kept, String) = switch item.state {
             case .waiting, .sending: (.waiting, "Waiting for your Mac")
-            case .inMailbox: (.inRelay, "In pi²’s relay for your Mac")
+            case .inMailbox: (.inRelay, "Left in pi²’s relay for your Mac")
             case .notSent: (.notSent, "Not sent")
             }
             status.chips.append(Chip(id: "kept-\(item.id)", kind: .kept(kind), label: label, summary: item.summary))
