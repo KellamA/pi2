@@ -152,6 +152,12 @@
 /app/Sources/TranscriptKit/PresentedPage.swift @KellamA
 /app/Sources/TranscriptKit/PresentedSchemeHandler.swift @KellamA
 /app/Sources/TranscriptKit/PresentedProcesses.swift @KellamA
+# From #1309's second security read (#1328): the offscreen drawing, which makes the view and ends its process; the
+# manifest that builds TranscriptKit, whose settings and dependencies decide what the walls above are built with (the
+# whole file, since a line of it cannot be named alone); and the phone's test that holds its build to none of the walls.
+/app/Sources/TranscriptKit/PresentedPageDrawing.swift @KellamA
+/app/Package.swift @KellamA
+/iphone/Tests/AppBinaryTests.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
 # and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.

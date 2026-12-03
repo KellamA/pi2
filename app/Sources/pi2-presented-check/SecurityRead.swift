@@ -1,19 +1,16 @@
 
-// What #1309's security read found of the Mac's window, held here: a link whose properties, or the event's, or the
-// built-ins, the page has redefined still connects to nothing ahead on 127.0.0.1; every delegate call the view means to
-// answer is one WebKit makes (a delegate written in a form WebKit never calls is no wall); and what a frame's first
-// document still gives a page, measured and said.
+// What #1309's security reads found of the Mac's window, held here: a link whose properties, or the event's, or the
+// built-ins, the page has redefined still connects to nothing ahead on 127.0.0.1; a link in a closed shadow root the
+// script taken away never saw made (written in the page's HTML, made with `setHTMLUnsafe`, or made with the original
+// `attachShadow` from a frame's first document) connects to nothing ahead either, whoever clicks it, the person's click
+// included, now that a world of the app's own where every shadow root is open guards links too (#1328); every delegate
+// call the view means to answer is one WebKit makes (a delegate written in a form WebKit never calls is no wall); and
+// what a frame's first document still gives a page, measured and said.
 //
-// The known limit (docs/design/presenting.md, "Network off"; #1309, measured): a link to this Mac's own address in a
-// closed shadow root the script taken away never sees made is still connected to ahead, on any click, the person's own
-// included. Such a root is written in the page's HTML (`<template shadowrootmode="closed">`) or made with
-// `setHTMLUnsafe`, needing no other trick, or made with the original `attachShadow` from a frame's first document (the
-// way said here, whose probe sends a click that cannot be cancelled). Every way of writing loopback reaches it (`localhost`, `127.1`, `2130706433`, `[::1]`,
-// `[::ffff:127.0.0.1]`; not `0.0.0.0`). Over http, as here, nothing is sent; over https WebKit sends the opening of a
-// TLS handshake, about 1.5 KB over two connections, with nothing of the page's or the person's data in it beyond the
-// address and port. No other host was seen reached: names under `.localhost` went to the dead-end proxy and were not
-// looked up (`localhost` itself is connected to directly); local-network and link-local addresses and `.local` names
-// were not tried, to keep off the network.
+// Before #1328 such a link to this Mac's own address was connected to ahead, on any click (#1309, measured): over http,
+// as here, with nothing sent; over https with the opening of a TLS handshake. Where WebKit has no world with closed
+// shadow roots open (`PresentedPageView.linkWorld` nil), that is still so, and the group says it rather than failing,
+// except from macOS 27, where WebKit's public configuration has it.
 
 import AppKit
 import TranscriptKit
@@ -78,12 +75,130 @@ func delegateForms() async {
     }
 }
 
+/// Ways a page hides a link in a closed shadow root the script taken away never sees made, and clicks it, by a script or
+/// as the person would (`person`: the check sends the view a press and a release in the middle of the page, which the
+/// link fills).
+func hiddenLinkWays(_ net: String) -> [(name: String, body: String, person: Bool)] {
+    let fills = "style=\"display:block;position:fixed;inset:0\""
+    let heard = "<script>window.heard = []; addEventListener('click', (e) => heard.push(String(e.isTrusted)), true);</script>"
+    let clickIt = "this.getRootNode().getElementById('l').click()"
+    let sendIt = "this.getRootNode().getElementById('l').dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true, cancelable: false }))"
+    return [
+        ("written in the page's HTML, its click() called",
+         "<div id=h><template shadowrootmode=\"closed\"><a id=l href=\"\(net)/declarative-click\">x</a><img src=\"data:,\" onerror=\"\(clickIt)\"></template></div>", false),
+        ("written in the page's HTML, sent a click that cannot be cancelled",
+         "<div id=h><template shadowrootmode=\"closed\"><a id=l href=\"\(net)/declarative-sent\">x</a><img src=\"data:,\" onerror=\"\(sendIt)\"></template></div>", false),
+        ("made with setHTMLUnsafe, its click() called",
+         "<div id=h></div><script>document.getElementById('h').setHTMLUnsafe(`<div><template shadowrootmode=\"closed\"><a id=l href=\"\(net)/sethtml-click\">x</a><img src=\"data:,\" onerror=\"\(clickIt)\"></template></div>`)</script>", false),
+        ("made with the original attachShadow from a frame's first document, sent a click that cannot be cancelled with the original dispatchEvent", """
+            <div id=h></div><iframe id=s srcdoc="<p>s</p>"></iframe>
+            <script>
+            const w = document.getElementById('s').contentWindow;
+            const attach = w.Element.prototype.attachShadow, send = w.EventTarget.prototype.dispatchEvent, Click = w.MouseEvent;
+            const root = attach.call(document.getElementById('h'), { mode: 'closed' });
+            const a = document.createElement('a'); a.href = '\(net)/through-a-first-document'; a.textContent = 'x'; root.append(a);
+            send.call(a, new Click('click', { bubbles: true, composed: true, cancelable: false }));
+            </script>
+            """, false),
+        ("written in the page's HTML, the person's click",
+         "<div id=h><template shadowrootmode=\"closed\"><a href=\"\(net)/declarative-person\" \(fills)>x</a></template></div>\(heard)", true),
+        ("made with setHTMLUnsafe, the person's click",
+         "<div id=h></div><script>document.getElementById('h').setHTMLUnsafe(`<div><template shadowrootmode=\"closed\"><a href=\"\(net)/sethtml-person\" \(fills)>x</a></template></div>`)</script>\(heard)", true),
+        ("made with attachShadow, the person's click",
+         "<div id=h></div><script>const r = document.getElementById('h').attachShadow({ mode: 'closed' }); r.innerHTML = `<a href=\"\(net)/attached-person\" \(fills)>x</a>`;</script>\(heard)", true),
+        ("a link in the page itself, the person's click", "<a href=\"\(net)/plain-person\" \(fills)>x</a>\(heard)", true),
+    ]
+}
+
+@MainActor
+func hiddenLinks(listener: Listener, net: String) async {
+    await group("a link in a closed shadow root the script never saw made connects to nothing ahead, whoever clicks it (#1328)") {
+        let world = PresentedPageView.linkWorld != nil
+        var newer = false
+        if #available(macOS 27.0, *) { newer = true }
+        if !world {
+            check("from macOS 27, WebKit gives a world where closed shadow roots are open", !newer)
+            info("this WebKit gives no world where closed shadow roots are open: links hidden in them are guarded by the page's script alone, and what follows is measured, not held")
+        }
+        for (index, way) in hiddenLinkWays(net).enumerated() {
+            let page = "<!doctype html><html><head><style>body { margin: 0 }</style></head><body>\(way.body)</body></html>"
+            // The control: in a plain web view the same page reaches the listener, the link followed.
+            let plainBefore = listener.counts
+            await control(page, base: URL(string: net + "/")!) { view in
+                _ = await until("the plain page loads") { await js(view, "return document.readyState") as? String == "complete" }
+                if way.person { personClicks(view) }
+                try? await Task.sleep(for: .seconds(2))
+            }
+            check("the control: \(way.name) reaches 127.0.0.1 in a plain view", listener.counts.connections > plainBefore.connections)
+
+            let files = folder("hidden-link-\(index)", ["index.html": html(page)])
+            let before = listener.counts
+            var heard = ""
+            var stayed = true
+            if way.person {
+                guard let (window, view) = await live(files) else { continue }
+                personClicks(view)
+                try? await Task.sleep(for: .seconds(2))
+                heard = await js(view, "return (window.heard ?? []).join(' ')") as? String ?? ""
+                stayed = view.url?.scheme == PresentedPagePolicy.scheme
+                close(window, view)
+            } else {
+                _ = await PresentedPageDrawing.draw(page: files.manifest(), source: files) { view in
+                    try? await Task.sleep(for: .seconds(2))
+                    stayed = view.url?.scheme == PresentedPagePolicy.scheme
+                }
+            }
+            let after = listener.counts
+            if way.person { check("\(way.name): the page heard the click, as the person's (trusted)", heard == "true", "heard: \(heard)") }
+            check("\(way.name): it is still its own page", stayed)
+            let reached = after.connections - before.connections
+            if world {
+                check("\(way.name): nothing reached 127.0.0.1, not even a connection ahead", reached == 0, "\(reached) connections, paths \(after.paths.dropFirst(before.paths.count))")
+            } else {
+                info("\(way.name): \(reached) connections reached 127.0.0.1")
+            }
+        }
+    }
+}
+
+/// An honest page with closed shadow roots, as a mockup's components may be, loses nothing to the guard: the person's
+/// click on a checkbox in one still checks it, an http link in one is stopped and said as any other, and a link to the
+/// page's own next page in one is followed.
+@MainActor
+func honestShadowRoots() async {
+    await group("an honest page's controls and links in a closed shadow root still work for the person's click") {
+        let files = folder("honest-shadow", [
+            "index.html": html("""
+                <!doctype html><html><head><style>body { margin: 0 }</style></head><body>
+                <div id=box><template shadowrootmode="closed"><input id=c type=checkbox onchange="window.changed++" style="position:fixed;left:0;top:0;width:100px;height:100px;margin:0"></template></div>
+                <div id=away><template shadowrootmode="closed"><a href="http://127.0.0.1:9/elsewhere" style="position:fixed;left:200px;top:0;width:100px;height:100px;display:block">away</a></template></div>
+                <div id=next><template shadowrootmode="closed"><a href="page2.html" style="position:fixed;left:400px;top:0;width:100px;height:100px;display:block">next</a></template></div>
+                <script>window.changed = 0;</script>
+                </body></html>
+                """),
+            "page2.html": html("<!doctype html><p>Two</p>"),
+        ])
+        guard let (window, view) = await live(files) else { return }
+        defer { close(window, view) }
+        var stopped: [URL] = []
+        view.onBlockedNavigation = { stopped.append($0) }
+        // Points in the view, which WebKit lays out from its top: the view is flipped.
+        let row = view.isFlipped ? 50.0 : view.bounds.height - 50
+        personClicks(view, at: NSPoint(x: 50, y: row))
+        let changed = await until("the checkbox hears the click", limit: 10) { await js(view, "return window.changed") as? Int == 1 }
+        check("a checkbox in a closed shadow root is checked by the person's click", changed)
+        personClicks(view, at: NSPoint(x: 250, y: row))
+        _ = await until("the link away is said") { !stopped.isEmpty }
+        check("an http link in one is stopped and said, as any other", stopped.first?.absoluteString == "http://127.0.0.1:9/elsewhere", "\(stopped)")
+        personClicks(view, at: NSPoint(x: 450, y: row))
+        check("a link to the page's own next page in one is followed", await until("it goes to its next page") { view.url?.path == "/page2.html" })
+    }
+}
+
 /// What is left, measured and said rather than checked (#1309): a frame's first document, the empty one it has before
 /// the page its `src` or `srcdoc` names arrives, is one WebKit runs no user script in, and the page can take from it the
 /// originals of what `takenAway` replaced or took away. WebRTC's constructor taken from there is tried against the UDP
-/// listener; a link in a closed shadow root made with the original `attachShadow`, sent a click that cannot be cancelled
-/// with the original `dispatchEvent`, has WebKit connect ahead to this Mac's own address: one way of the known limit
-/// (above), said, not failed.
+/// listener. (A link in a closed shadow root made with the original `attachShadow` from there is held in `hiddenLinks`.)
 @MainActor
 func frameFirstDocument(listener: Listener, net: String) async {
     await group("a frame's first document: what a page can take from it, measured and said") {
@@ -100,19 +215,5 @@ func frameFirstDocument(listener: Listener, net: String) async {
         try? await Task.sleep(for: .seconds(1))
         info("from a srcdoc frame's first document: \(got ?? "nil"); UDP datagrams that reached 127.0.0.1: \(listener.counts.datagrams - before.datagrams)")
         check("WebRTC taken from there reaches nothing", listener.counts.datagrams == before.datagrams && listener.counts.connections == before.connections)
-
-        let linked = folder("grab-link", ["index.html": html("""
-            <!doctype html><div id=h></div><iframe id=s srcdoc="<p>s</p>"></iframe>
-            <script>
-            const w = document.getElementById('s').contentWindow;
-            const attach = w.Element.prototype.attachShadow, send = w.EventTarget.prototype.dispatchEvent, Click = w.MouseEvent;
-            const root = attach.call(document.getElementById('h'), { mode: 'closed' });
-            const a = document.createElement('a'); a.href = '\(net)/through-a-first-document'; a.textContent = 'x'; root.append(a);
-            send.call(a, new Click('click', { bubbles: true, composed: true, cancelable: false }));
-            </script>
-            """)])
-        let linkBefore = listener.counts.connections
-        _ = await PresentedPageDrawing.draw(page: linked.manifest(), source: linked) { _ in try? await Task.sleep(for: .seconds(2)) }
-        info("a link no listener hears, clicked with the originals from a frame's first document: \(listener.counts.connections - linkBefore) connections reached 127.0.0.1, over http so with nothing sent (one way of the known limit, #1309)")
     }
 }

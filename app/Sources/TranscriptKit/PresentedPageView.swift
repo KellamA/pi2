@@ -67,6 +67,29 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     /// The world of the app's own, which the page's scripts cannot reach.
     static let world = WKContentWorld.world(name: "pi2-presented")
 
+    /// The world `PresentedPagePolicy.linkGuard` runs in: the app's own, which the page cannot reach, where every shadow
+    /// root is open, closed ones too, so that a link the page hid in one is seen (#1328). WebKit's public configuration
+    /// from macOS 27 (`WKContentWorldConfiguration.allowAccessingClosedShadowRoots`), else its own before that
+    /// (`_WKContentWorldConfiguration.allowAccessToClosedShadowRoots`, not public); both looked up when it runs, so that
+    /// the app builds with an older SDK too. Nil where neither is: the page's script is then the only guard of links, and
+    /// a link in a closed shadow root it never saw made is connected to ahead (docs/design/presenting.md, "Network off").
+    /// Made once and kept: a world made from a configuration cannot be found again.
+    public static let linkWorld: WKContentWorld? = openShadowRootWorld("WKContentWorldConfiguration", "allowAccessingClosedShadowRoots", "worldWithConfiguration:")
+        ?? openShadowRootWorld("_WKContentWorldConfiguration", "allowAccessToClosedShadowRoots", "_worldWithConfiguration:")
+
+    /// A world made from the configuration class `type` with its switch `key` on, by WebKit's factory `factory`; nil if
+    /// any of them is missing, or the switch did not take.
+    private static func openShadowRootWorld(_ type: String, _ key: String, _ factory: String) -> WKContentWorld? {
+        let make = NSSelectorFromString(factory)
+        guard let configurationType = NSClassFromString(type) as? NSObject.Type, WKContentWorld.responds(to: make) else { return nil }
+        let configuration = configurationType.init()
+        let setter = NSSelectorFromString("set" + key.prefix(1).uppercased() + key.dropFirst() + ":")
+        guard configuration.responds(to: setter) else { return nil }
+        configuration.setValue(true, forKey: key)
+        guard (configuration.value(forKey: key) as? Bool) == true else { return nil }
+        return WKContentWorld.perform(make, with: configuration)?.takeUnretainedValue() as? WKContentWorld
+    }
+
     /// A view for a page, its files from `source`, loading it. Throws if the network rules cannot be made: a page is
     /// never drawn without them.
     public static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode) async throws -> PresentedPageView {
@@ -123,6 +146,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         let content = configuration.userContentController
         content.add(rules)
         content.addUserScript(WKUserScript(source: PresentedPagePolicy.takenAway, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        if let linkWorld = Self.linkWorld {
+            content.addUserScript(WKUserScript(source: PresentedPagePolicy.linkGuard, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: linkWorld))
+        }
         if let log {
             content.add(log, contentWorld: .page, name: "pi2log")
             content.addUserScript(WKUserScript(source: PresentedPagePolicy.consoleScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
