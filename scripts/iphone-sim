@@ -184,15 +184,22 @@ clock() { date +%s; }
 # minutes after it started, so it costs the build's time as well before the run says so.
 boot_seconds=300
 
+# bootstatus can finish before launchd reliably answers about its jobs (#1312). Re-ask rather than spending the whole
+# wait on the first request, which sometimes never returns.
+discovery_seconds=120
+discovery_ask_seconds=10
+
 # Stops a process of the script's own and its children, by their pids, never by a name: TERM, then KILL should it still
-# run $stop_seconds later on the clock, then the wait that reaps it, which so cannot hang on one that ignores TERM
-# (#1165's read). Its turns are a tenth of a second, apart from the boot's and the look's fifths.
+# run $stop_seconds later on the clock (or at the caller's deadline, if sooner), then the wait that reaps it, which so
+# cannot hang on one that ignores TERM (#1165's read). Its turns are a tenth of a second, apart from the boot's and the
+# look's fifths.
 stop_seconds=5
 stop_pid() {
-	local pid=$1 limit
+	local pid=$1 deadline=${2:-} limit
 	pkill -P "$pid" 2>/dev/null
 	kill "$pid" 2>/dev/null
 	limit=$(($(clock) + stop_seconds))
+	if [[ -n $deadline ]] && ((deadline < limit)); then limit=$deadline; fi
 	# Bash reaps a background child as soon as it ends, so kill -0 fails once it has, and the id is then free: one
 	# reused in those few seconds would be named here, as main's TERM and pkill -P already named it. Ids are handed out
 	# in turn, so that needs the pid space to wrap meanwhile; `jobs -p` would be the guard should it ever matter.
@@ -263,28 +270,48 @@ trap stop_boot EXIT
 
 # Check the live domain, including when a caller brings a device that is already booted. Do not try to change a
 # running device: have the caller shut it down so the overrides can take effect before launchd starts again.
-check_discovery_jobs() {
-	local list checking deadline missing
+check_discovery_jobs() (
+	local list checking= started now deadline ask_deadline missing attempts=0 timed_out=0 errors=0 answered=0
 	list=$(mktemp "${PI2_SCRATCH:-${TMPDIR:-/tmp}}/iphone-sim-launchd.XXXXXX") || die "cannot make a temporary launchd listing"
-	xcrun simctl spawn "$udid" launchctl print-disabled system >"$list" &
-	checking=$!
-	deadline=$(($(clock) + 30))
-	while kill -0 "$checking" 2>/dev/null && (($(clock) < deadline)); do sleep 0.2; done
-	if kill -0 "$checking" 2>/dev/null; then stop_pid "$checking"; fi
-	if ! wait "$checking"; then
-		rm -f -- "$list"
-		die "could not check discovery jobs in $udid"
-	fi
+	started=$(clock)
+	now=$started
+	deadline=$((started + discovery_seconds))
+	trap 'if [[ -n $checking ]]; then stop_pid "$checking" "$deadline"; fi; rm -f -- "$list"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	while ((now < deadline)); do
+		((attempts += 1))
+		ask_deadline=$((now + discovery_ask_seconds))
+		if ((ask_deadline > deadline)); then ask_deadline=$deadline; fi
+		xcrun simctl spawn "$udid" launchctl print-disabled system >"$list" &
+		checking=$!
+		while kill -0 "$checking" 2>/dev/null && (($(clock) < ask_deadline)); do sleep 0.2; done
+		if kill -0 "$checking" 2>/dev/null; then
+			stop_pid "$checking" "$deadline"
+			checking=
+			((timed_out += 1))
+		elif wait "$checking"; then
+			checking=
+			answered=1
+			break
+		else
+			checking=
+			((errors += 1))
+			# Give launchd a moment after an error, instead of asking in a busy loop.
+			if (($(clock) < deadline)); then sleep 1; fi
+		fi
+		now=$(clock)
+	done
+	((answered)) || die "could not check discovery jobs in $udid (after $attempts attempts in $((now - started))s: $timed_out timed out, $errors exited with an error)"
 	missing=$(awk -v jobs="${discovery_jobs[*]}" '
 		$2 == "=>" && ($3 == "disabled" || $3 == "true") { disabled[$1] = 1 }
 		END {
 			n = split(jobs, job)
 			for (i = 1; i <= n; i++) if (!("\"" job[i] "\"" in disabled)) print job[i]
 		}
-	' "$list") || { rm -f -- "$list"; die "could not read discovery jobs in $udid"; }
-	rm -f -- "$list"
+	' "$list") || die "could not read discovery jobs in $udid"
 	[[ -z $missing ]] || die "discovery jobs not disabled in $udid (${missing//$'\n'/, }): scripts/iphone-sim shutdown $name, then try again"
-}
+)
 
 boot() {
 	if [[ $state != Booted ]]; then
@@ -302,7 +329,7 @@ boot() {
 		booting=
 		state=Booted
 	fi
-	check_discovery_jobs
+	check_discovery_jobs || exit
 }
 
 # The pid of the simulator's SpringBoard, or nothing while it is not running.
