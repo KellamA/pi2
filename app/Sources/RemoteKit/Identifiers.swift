@@ -108,7 +108,14 @@ public enum ShownText {
 	/// The other side's words as pi² shows them in a frame of its own, on one line (the Mac's after "Your Mac said:", #1254
 	/// item 97), or nil when they may not be shown: when they hold anything `isShowable` refuses but U+200C and U+200D,
 	/// every character that breaks a line or turns its direction among them. Otherwise nothing in them draws as a gap that
-	/// could make their tail read as a paragraph of pi²'s own, nor carries a run of invisible characters:
+	/// could make their tail read as a paragraph of pi²'s own, nor carries a run of invisible formatting characters:
+	/// - every code point with no character assigned (Cn, the noncharacters among them), every private-use one (Co, which
+	///   no font of the other side's need draw as the sender meant, and Apple's own of which draw nothing) and U+FFFC
+	///   OBJECT REPLACEMENT CHARACTER are taken out: which of them draws as a blank gap depends on the fonts a system has
+	///   (U+0E00 drew 3.3 pt of nothing on iOS 27.2, #1297's read), so none is kept. Swift's Unicode tables may be older
+	///   than the engine's (Node's): a character assigned since is taken out here and kept there, so the phone drops what
+	///   it may not be able to draw, and never shows more than the engine would. The shared vectors use only code points
+	///   unassigned in Unicode 18.0, and so in every version before it;
 	/// - every blank (`isBlank`: a space separator of any kind, U+2800 BRAILLE PATTERN BLANK, U+303F, U+13441, U+13442,
 	///   U+1D159) is an ordinary space, a run of them one space, and none is left at either end;
 	/// - every other format character and default-ignorable code point is taken out (U+00AD, U+180E, the Hangul fillers,
@@ -117,9 +124,12 @@ public enum ShownText {
 	///   but a keycap's digit, `#` or `*` before U+20E3); the tag characters of England's, Scotland's and Wales's flags;
 	///   and a zero-width non-joiner or joiner between two letters outside ASCII (the first's combining marks skipped, a
 	///   virama among them: Persian, Sorani, the Brahmic scripts), or a joiner between two emoji (the first's selector or
-	///   skin tone skipped), at most `keptJoiners` in all, as the engine counts non-joiners in a card
-	///   (`INVISIBLE_NON_JOINERS`). In ASCII none is kept: there it could split a key or a word with nothing to show.
-	/// The engine's one-line cleaner (`unhidden` in engine/src/devices.ts) turns the same blanks into one space;
+	///   skin tone skipped), or right after a virama, whatever follows (Malayalam's older chillu, a word's last letter),
+	///   at most `keptJoiners` in all, as the engine counts non-joiners in a card (`INVISIBLE_NON_JOINERS`). In ASCII none
+	///   is kept: there it could split a key or a word with nothing to show.
+	/// Combining marks are kept as they come, as `isShowable` keeps them: a long run of them on one base is not limited here.
+	/// The engine's one-line cleaner (`unhidden` and `blanksCollapsed` in engine/src/devices.ts) takes out the same code
+	/// points and turns the same blanks into one space;
 	/// app/Sources/pi2-remote-check/vectors/shown-words.json holds both to the same cases.
 	public static func words(_ text: String) -> String? {
 		let scalars = Array(text.unicodeScalars)
@@ -133,6 +143,7 @@ public enum ShownText {
 			at += 1
 			let joiner = scalar.value == 0x200C || scalar.value == 0x200D
 			if !joiner && !isShowable(String(scalar)) { return nil }
+			if unassigned(scalar) { continue }
 			if isBlank(scalar) {
 				gap = !shown.isEmpty
 				continue
@@ -152,7 +163,8 @@ public enum ShownText {
 				if joiner {
 					let letters = letter(beforeMarks(shown, gap: gap)) && letter(next)
 					let pictures = scalar.value == 0x200D && emoji(beforeEmojiParts(shown, gap: gap)) && emoji(next)
-					kept = (letters || pictures) && joiners < keptJoiners
+					let virama = before?.properties.canonicalCombiningClass == .virama
+					kept = (letters || pictures || virama) && joiners < keptJoiners
 					if kept { joiners += 1 }
 				} else if selector(scalar), let before {
 					let keycap = "0123456789#*".unicodeScalars.contains(before) && next?.value == 0x20E3
@@ -190,6 +202,14 @@ public enum ShownText {
 		name.unicodeScalars.map { Unicode.Scalar($0.value + 0xE0000)! } + [Unicode.Scalar(0xE007F)!]
 	}
 
+	/// A code point `words` takes out whatever is beside it: unassigned (Cn), private use (Co), or U+FFFC.
+	static func unassigned(_ scalar: Unicode.Scalar) -> Bool {
+		switch scalar.properties.generalCategory {
+		case .unassigned, .privateUse: true
+		default: scalar.value == 0xFFFC
+		}
+	}
+
 	static func invisible(_ scalar: Unicode.Scalar) -> Bool {
 		scalar.properties.generalCategory == .format || scalar.properties.isDefaultIgnorableCodePoint
 	}
@@ -200,7 +220,7 @@ public enum ShownText {
 
 	/// A letter outside ASCII: in ASCII, a joiner could split a key or a word with nothing to show for it.
 	static func letter(_ scalar: Unicode.Scalar?) -> Bool {
-		guard let scalar, !scalar.isASCII else { return false }
+		guard let scalar, !scalar.isASCII, !invisible(scalar) else { return false }
 		switch scalar.properties.generalCategory {
 		case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: return true
 		default: return false

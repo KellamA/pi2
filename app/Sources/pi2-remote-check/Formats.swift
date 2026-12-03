@@ -83,7 +83,7 @@ enum Formats {
 		// emoji with their joiners, selectors, skin tones, keycaps and the flags made of tags (#1254 item 52).
 		let persian = "می\u{200C}خواهم این کتاب\u{200C}ها را بخوانم."
 		let sorani = "ئه\u{200C}م خوێندنه\u{200C}وه پێشکه\u{200C}وتنێکی باشه."
-		let hindi = "क्\u{200D}ष क्\u{200C}ष"
+		let hindi = "क्\u{200D}ष क्\u{200C}ष ന്\u{200D} ന"
 		let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}"
 		let emoji = [
 			family, "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}", "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}", "\u{2764}\u{FE0F}", "1\u{FE0F}\u{20E3}",
@@ -103,10 +103,21 @@ enum Formats {
 			("کتێبه\u{200C} باشه\u{200C}", "کتێبه باشه"), ("\u{1F44D}\u{200D}\u{200D}\u{1F44D}", "\u{1F44D}\u{200D}\u{1F44D}"),
 			("a\u{FE0F}b", "ab"), ("\u{2764}\u{FE0F}\u{FE0F}\u{FE0E}", "\u{2764}\u{FE0F}"), ("\u{845B}" + String(repeating: "\u{E0100}", count: 60), "\u{845B}\u{E0100}"),
 			("ok \u{FE0F}\u{E0100}", "ok"), ("\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}", "\u{1F3F4}"), ("1\u{FE0F}2", "12"),
+			("ب\u{200C}\u{3164}x", "بx"), ("ന\u{0D4D}\u{200D}\u{200D} ", "ന\u{0D4D}\u{200D}"),
 		]
 		for (given, shown) in strays {
 			Check.that(ShownText.words(given) == shown, "a stray joiner, selector or tag is taken out: \(given.unicodeScalars.map { String($0.value, radix: 16) })")
 		}
+		// Every code point Swift's tables have no character for, every private-use one and U+FFFC is taken out, wherever it
+		// is (#1297's read: U+0E00 drew as a blank gap on iOS 27.2).
+		var keptUnassigned: [String] = []
+		for value in UInt32(0)...0x10FFFF {
+			guard let scalar = Unicode.Scalar(value) else { continue }
+			let category = scalar.properties.generalCategory
+			guard category == .unassigned || category == .privateUse || value == 0xFFFC else { continue }
+			if ShownText.words("a\(Character(scalar))b") != "ab" { keptUnassigned.append(String(value, radix: 16)) }
+		}
+		Check.that(keptUnassigned.isEmpty, "no unassigned or private-use code point, nor U+FFFC, is kept: \(keptUnassigned.prefix(10))")
 		// Nor is anything shown that a name may not hold, but the joiners: a control, a line or paragraph separator, a
 		// direction control, a zero-width space, a word joiner, a byte order mark.
 		for refused in ["two\nlines", "a\u{7}", "tab\there", "two\u{2028}lines", "two\u{2029}lines", "Allowed \u{202E}ylno ecno", "a\u{200E}b", "a\u{2067}b",

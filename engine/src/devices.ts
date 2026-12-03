@@ -1223,7 +1223,7 @@ function summaryLine(given: string, params: Params): string {
 		suspend: () => "Suspended",
 		leave: () => "Unpaired itself on the phone",
 	};
-	return clip(maskKeys(unhidden(lines[method]?.() ?? `${method}${inConversation}${inProject}`)), MAX_SUMMARY);
+	return clip(logLine(lines[method]?.() ?? `${method}${inConversation}${inProject}`), MAX_SUMMARY);
 }
 
 /**
@@ -1244,17 +1244,23 @@ const CONTROL = /^\p{Cc}$/u;
  * default-ignorable, so NOT_SHOWN_IN_TEXT takes them out first.
  */
 const BLANKS = /[\p{Zs}\u2800\u303F\u{13441}\u{13442}\u{1D159}]+/gu;
+/**
+ * What one line takes out besides NOT_SHOWN_IN_TEXT, as RemoteKit's `ShownText.words` does (#1254, item 97, after
+ * #1297's read): every code point with no character assigned (Cn, the noncharacters among them), every private-use one
+ * (Co), and U+FFFC OBJECT REPLACEMENT CHARACTER. Which of them draws as a blank gap depends on the fonts a system has
+ * (U+0E00, U+FB0F, U+181A to U+181F and others drew as wide blanks in macOS's fallback fonts), so none is kept. Node's
+ * Unicode tables may be newer than the phone's: a character assigned since is kept here and taken out there, so the
+ * phone never shows more than this does; the shared vectors use only code points unassigned in Unicode 18.0.
+ */
+const NOT_ON_ONE_LINE = /[\p{Cn}\p{Co}\uFFFC]/gu;
 
 /**
  * `text` with nothing in it that would show other than as it reads (#902, #997), before the masks, so that nothing
  * invisible can split a key out of their sight: NOT_SHOWN_IN_TEXT taken out, but what breaks a line. On one line
  * (`"spaces"`, the log's), every control character, a line break among them, and a line or paragraph separator is a
- * space; and then every run of blanks of any kind (BLANKS) is one ordinary space, with none at either end, so that a
- * phone's words cannot push the rest of a line of the Mac's out of sight, or onto a line that reads as another entry
- * (#1254, item 97: the phone's `ShownText.words` does the same, app/Sources/pi2-remote-check/vectors/shown-words.json
- * holding both to it). With its lines (`"kept"`, a push's), a line break stays, a line or paragraph separator is one, a
- * tab is a space, and every other control character is taken out; so that two lines never read as one word. Its blanks
- * stay as they are: a push may show lines of its own, and a command's spaces are what it runs.
+ * space, and NOT_ON_ONE_LINE is taken out too (#1254, item 97). With its lines (`"kept"`, a push's), a line break stays,
+ * a line or paragraph separator is one, a tab is a space, and every other control character is taken out; so that two
+ * lines never read as one word.
  */
 export function unhidden(text: string, lines: "spaces" | "kept" = "spaces"): string {
 	const cleaned = text.replace(NOT_SHOWN_IN_TEXT, (found) => {
@@ -1262,7 +1268,24 @@ export function unhidden(text: string, lines: "spaces" | "kept" = "spaces"): str
 		if (found === "\t") return " ";
 		return lines === "spaces" && CONTROL.test(found) ? " " : "";
 	});
-	return lines === "kept" ? cleaned : cleaned.replace(BLANKS, " ").trim();
+	return lines === "kept" ? cleaned : cleaned.replace(NOT_ON_ONE_LINE, "");
+}
+
+/**
+ * `text` with every run of blanks of any kind (BLANKS) one ordinary space, and none at either end, so that a phone's
+ * words cannot push the rest of a line of the Mac's out of sight, or onto a line that reads as another entry (#1254,
+ * item 97: the phone's `ShownText.words` does the same, app/Sources/pi2-remote-check/vectors/shown-words.json holding
+ * both to it). Only after the masks (`logLine`): a secret the engine knows is found by its text as it was kept, blanks
+ * and all, so changing them first would show it (#1297's read). A push keeps its blanks: it may show lines of its own,
+ * and a command's spaces are what it runs.
+ */
+export function blanksCollapsed(text: string): string {
+	return text.replace(BLANKS, " ").trim();
+}
+
+/** A line of the devices' log, a summary or a `why`: cleaned (`unhidden`), masked, then its blanks collapsed, in that order. */
+export function logLine(text: string): string {
+	return blanksCollapsed(maskKeys(unhidden(text)));
 }
 
 /** A value a device gave, as words: an object or an array as "?", since `String` of one can throw (`{"toString": 1}`). */
@@ -1462,8 +1485,8 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
 	if (unreadable !== null) return;
 	const at = entry.at ?? Date.now();
 	const method = loggedMethod(entry.method);
-	const why = entry.why === undefined ? undefined : clip(maskKeys(unhidden(entry.why)), MAX_WHY);
-	const made: DeviceLogEntry = { ...entry, at, method, summary: clip(maskKeys(unhidden(entry.summary)), MAX_SUMMARY), ...(why === undefined ? {} : { why }) };
+	const why = entry.why === undefined ? undefined : clip(logLine(entry.why), MAX_WHY);
+	const made: DeviceLogEntry = { ...entry, at, method, summary: clip(logLine(entry.summary), MAX_SUMMARY), ...(why === undefined ? {} : { why }) };
 	const key = mergedBy(made);
 	const known = key === undefined ? undefined : refusalsMade.get(key);
 	if (known !== undefined && at - known.entry.at < COALESCE_MS) {

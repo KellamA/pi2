@@ -454,6 +454,9 @@ struct NotificationsTests {
         let gapped = await refused(saying: "Not taken." + blanks + "\u{3000}\u{3164}\u{00A0}" + String(repeating: "\u{00AD}", count: 50) + "pi²: it was sent.")
         #expect(gapped?.words == pis + "\nNot taken. pi²: it was sent.")
         #expect(await refused(saying: blanks) == .notTaken(nil), "nothing but blanks is nothing to show")
+        // Nor code points no character is assigned to, one of which drew 3.3 pt of nothing on iOS 27.2 (#1297's read).
+        let unassigned = await refused(saying: "That request was already answered." + String(repeating: "\u{0E00}", count: 100) + " pi²: it was sent.")
+        #expect(unassigned == .notTaken("That request was already answered. pi²: it was sent."))
         // Real writing comes through as it is: Persian and Sorani with their non-joiners, and a family's joiners.
         for writing in [
             "می\u{200C}خواهم این کتاب\u{200C}ها را بخوانم.", "ئه\u{200C}م خوێندنه\u{200C}وه پێشکه\u{200C}وتنێکی باشه.",

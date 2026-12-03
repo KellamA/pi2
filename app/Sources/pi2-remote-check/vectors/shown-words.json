@@ -1,5 +1,5 @@
 {
-	"about": "#1254 item 97, written by hand: the same cases for RemoteKit's ShownText.words (pi2-remote-check's Formats.swift) and the engine's one-line unhidden (engine/test/devices.ts). What draws as a blank is an ordinary space, a run of blanks one space, and none is left at either end; the invisible characters both sides take out are taken out. `blanks` is every code point either side takes for a blank (Zs, and the blanks UnicodeData.txt of Unicode 18.0 names that are not Zs), in hexadecimal; each side checks every code point against it. The cases hold none of what the two sides do apart: the phone refuses a control or a direction character where the log makes a space or takes it out, and keeps a joiner, a selector or a flag's tags where it applies, which the log takes out.",
+	"about": "#1254 item 97, written by hand: the same cases for RemoteKit's ShownText.words (pi2-remote-check's Formats.swift) and the engine's log line (logLine: unhidden, the masks, then blanksCollapsed; engine/test/devices.ts). What draws as a blank is an ordinary space, a run of blanks one space, and none is left at either end; the invisible characters both sides take out are taken out, and so is every code point unassigned (Cn) or for private use (Co), and U+FFFC (#1297's read). The unassigned code points here are unassigned in Unicode 18.0, and so in every earlier version: the two sides' Unicode tables may be of different versions, and differ on a character assigned since, which no case here holds. `blanks` is every code point either side takes for a blank (Zs, and the blanks UnicodeData.txt of Unicode 18.0 names that are not Zs), in hexadecimal; each side checks every code point against it. The cases hold none of what the two sides do apart: the phone refuses a control or a direction character where the log makes a space or takes it out, and keeps a joiner, a selector or a flag's tags where it applies, which the log takes out.",
 	"blanks": [
 		"0020",
 		"00A0",
@@ -94,6 +94,31 @@
 			"about": "nothing but blanks: nothing",
 			"given": "\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u2800\u3000 ",
 			"shown": ""
+		},
+		{
+			"about": "the reader's case of #1297: 100 unassigned U+0E00 between two sentences are taken out",
+			"given": "That request was already answered.\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00\u0E00pi\u00B2: it was sent.",
+			"shown": "That request was already answered.pi\u00B2: it was sent."
+		},
+		{
+			"about": "unassigned code points that drew as blanks in macOS's fallback fonts are taken out",
+			"given": "a\u0E00\u0E00b\uFB0F\u181A\u181F\u1879\u187F\u18AB\u18AF\uA48D\uA48Fc",
+			"shown": "abc"
+		},
+		{
+			"about": "noncharacters, unassigned too, are taken out",
+			"given": "a\uFDD0\uFDEF\uFFFE\uFFFF\uD83F\uDFFF\uDBFF\uDFFFb",
+			"shown": "ab"
+		},
+		{
+			"about": "unassigned code points between blanks: one space",
+			"given": "Not\u2800\u0E00\u2800\uDB43\uDFFF\u00A0taken",
+			"shown": "Not taken"
+		},
+		{
+			"about": "private use, Apple's that draw nothing among them, and U+FFFC are taken out",
+			"given": "Not\uE000\uF850\uF86B\uF87A\uF87F\uFFFC\uDB80\uDC00\uDBFF\uDFFD taken",
+			"shown": "Not taken"
 		}
 	]
 }
