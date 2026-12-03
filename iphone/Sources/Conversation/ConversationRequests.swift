@@ -47,7 +47,8 @@ struct ConversationRequests {
         if !attachments.isEmpty { params["attachments"] = attachments }
         do {
             let result = try await engine.call("submit", params)
-            if result["submissionId"]?.intValue != nil { return .sent }
+            // Taken by the Mac, or kept in the Outbox (`CachedTransport`'s answer), whose chip then says so (#1284).
+            if result["submissionId"]?.intValue != nil || result["outbox"]?.stringValue != nil { return .sent }
         } catch let error as EngineError where !error.unanswered {
             return .refused(Self.sentence("Not sent.", error.localizedDescription))
         } catch {
