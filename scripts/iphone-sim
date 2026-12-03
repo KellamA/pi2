@@ -28,6 +28,8 @@ root="$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)"
 records="$root/iphone/build/simulators"
 project="$root/iphone/pi2.xcodeproj"
 bundle_id=dev.pi2.ios
+launchd_tmp=/private/var/tmp
+udid_pattern='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
 
 usage() {
 	cat <<'EOF'
@@ -161,6 +163,7 @@ resolve() {
 	[[ -f $record/udid ]] ||
 		refuse "no simulator named '$name' was made by this checkout: make one with scripts/iphone-sim create $name"
 	udid=$(cat "$record/udid")
+	[[ $udid =~ $udid_pattern ]] || refuse "invalid simulator id recorded for '$name'"
 	derived_data=$(cat "$record/derived-data" 2>/dev/null || default_derived_data)
 	json=$(devices) || exit 1
 	now=$(jq -r --arg u "$udid" '[.devices[][] | select(.udid == $u)] | first | if . == null then "" else .name end' <<<"$json")
@@ -201,12 +204,51 @@ stop_pid() {
 	wait "$pid" 2>/dev/null
 }
 
-# The boot started and not yet waited for: the pid of its `xcrun simctl bootstatus -b`, which boots the simulator and
-# ends once it is booted.
+# launchd_sim reads this device's disabled.plist before starting jobs. `simctl boot --disabledJob` did not stop
+# these jobs on iOS 27.2, and disabling them once booted could be too late for the Mac's Local Network prompt (#1286).
+# pi² does not use Apple TV remote discovery, Rapport's nearby-device discovery, or HomeKit accessories. Leave
+# sharingd (the share sheet), push, notifications, keychain, and ordinary networking and Bonjour alone.
+discovery_jobs=(com.apple.tvremoted com.apple.rapportd com.apple.homed)
+launchd_folder() {
+	[[ $udid =~ $udid_pattern ]] || refuse "invalid simulator id recorded for '$name'"
+	printf '%s/com.apple.CoreSimulator.SimDevice.%s\n' "$launchd_tmp" "$udid"
+}
+
+# Only while shut down: preserve every unrelated override, and rename a complete plist into place so launchd_sim
+# never reads a half-written one. `create` seeds it; a later boot also repairs it or seeds an older simulator.
+prepare_discovery_jobs() {
+	local folder file before='{}' after temp
+	folder=$(launchd_folder) || exit
+	[[ ! -L $folder ]] || die "not writing through a link: $folder"
+	[[ -d $folder ]] || mkdir -m 700 -- "$folder" || die "cannot make $folder"
+	file="$folder/disabled.plist"
+	[[ ! -L $file ]] || die "not writing through a link: $file"
+	if [[ -e $file ]]; then
+		[[ -f $file ]] || die "not a regular file: $file"
+		before=$(plutil -convert json -o - -- "$file") || die "cannot read $file"
+	fi
+	before=$(jq -ceS 'objects | select(all(.[]; type == "boolean"))' <<<"$before") || die "not a launchd overrides dictionary: $file"
+	after=$(jq -ceS 'reduce $ARGS.positional[] as $job (. ; .[$job] = true)' --args "${discovery_jobs[@]}" <<<"$before") ||
+		die "cannot set discovery overrides for $udid"
+	[[ $before != "$after" ]] || return 0
+	temp=$(mktemp "$folder/.disabled.plist.XXXXXX") || die "cannot write a temporary plist in $folder"
+	if ! plutil -convert xml1 -o "$temp" -- - <<<"$after" || ! mv -f -- "$temp" "$file"; then
+		rm -f -- "$temp"
+		die "cannot write $file"
+	fi
+}
+
+# The boot started and not yet waited for: the pid of its `xcrun simctl bootstatus`, which ends once it is booted.
 booting=
 start_boot() {
 	[[ $state == Booted || -n $booting ]] && return
-	xcrun simctl bootstatus "$udid" -b >/dev/null &
+	local boot_option=()
+	case $state in
+	Shutdown) prepare_discovery_jobs; boot_option=(-b) ;;
+	Booting) ;; # Wait on the current boot without rewriting its overrides or starting a new one.
+	*) die "cannot boot $udid in state '$state': wait for shutdown, then try again" ;;
+	esac
+	xcrun simctl bootstatus "$udid" ${boot_option[@]+"${boot_option[@]}"} >/dev/null &
 	booting=$!
 }
 
@@ -219,21 +261,48 @@ stop_boot() {
 }
 trap stop_boot EXIT
 
+# Check the live domain, including when a caller brings a device that is already booted. Do not try to change a
+# running device: have the caller shut it down so the overrides can take effect before launchd starts again.
+check_discovery_jobs() {
+	local list checking deadline missing
+	list=$(mktemp "${PI2_SCRATCH:-${TMPDIR:-/tmp}}/iphone-sim-launchd.XXXXXX") || die "cannot make a temporary launchd listing"
+	xcrun simctl spawn "$udid" launchctl print-disabled system >"$list" &
+	checking=$!
+	deadline=$(($(clock) + 30))
+	while kill -0 "$checking" 2>/dev/null && (($(clock) < deadline)); do sleep 0.2; done
+	if kill -0 "$checking" 2>/dev/null; then stop_pid "$checking"; fi
+	if ! wait "$checking"; then
+		rm -f -- "$list"
+		die "could not check discovery jobs in $udid"
+	fi
+	missing=$(awk -v jobs="${discovery_jobs[*]}" '
+		$2 == "=>" && ($3 == "disabled" || $3 == "true") { disabled[$1] = 1 }
+		END {
+			n = split(jobs, job)
+			for (i = 1; i <= n; i++) if (!("\"" job[i] "\"" in disabled)) print job[i]
+		}
+	' "$list") || { rm -f -- "$list"; die "could not read discovery jobs in $udid"; }
+	rm -f -- "$list"
+	[[ -z $missing ]] || die "discovery jobs not disabled in $udid (${missing//$'\n'/, }): scripts/iphone-sim shutdown $name, then try again"
+}
+
 boot() {
-	[[ $state == Booted ]] && return
-	start_boot
-	local deadline=$(($(clock) + boot_seconds))
-	while kill -0 "$booting" 2>/dev/null; do
-		if (($(clock) >= deadline)); then
-			stop_boot
-			die "$udid did not finish booting within ${boot_seconds}s: scripts/iphone-sim shutdown $name, then try again"
-		fi
-		# A fifth of a second: the run goes on at most that long after the boot.
-		sleep 0.2
-	done
-	wait "$booting" || { booting=; die "could not boot $udid"; }
-	booting=
-	state=Booted
+	if [[ $state != Booted ]]; then
+		start_boot
+		local deadline=$(($(clock) + boot_seconds))
+		while kill -0 "$booting" 2>/dev/null; do
+			if (($(clock) >= deadline)); then
+				stop_boot
+				die "$udid did not finish booting within ${boot_seconds}s: scripts/iphone-sim shutdown $name, then try again"
+			fi
+			# A fifth of a second: the run goes on at most that long after the boot.
+			sleep 0.2
+		done
+		wait "$booting" || { booting=; die "could not boot $udid"; }
+		booting=
+		state=Booted
+	fi
+	check_discovery_jobs
 }
 
 # The pid of the simulator's SpringBoard, or nothing while it is not running.
@@ -269,8 +338,9 @@ springboard() {
 settle_seconds=20
 settle_limit=120
 boot_and_settle() {
-	[[ $state == Booted ]] && return
+	local was_booted=$state
 	boot
+	[[ $was_booted != Booted ]] || return 0
 	local last= pid since= now start
 	start=$(clock)
 	while :; do
@@ -466,12 +536,13 @@ create)
 	mkdir "$records/$name" 2>/dev/null ||
 		refuse "this checkout has a simulator named '$name' already: scripts/iphone-sim delete $name first"
 	udid=$(xcrun simctl create "$name" "$type" ${runtime:+"$runtime"}) || udid=
-	if [[ ! $udid =~ ^[0-9A-Fa-f-]{36}$ ]]; then
+	if [[ ! $udid =~ $udid_pattern ]]; then
 		rm -rf -- "${records:?}/$name"
 		die "xcrun simctl create did not make the simulator"
 	fi
 	printf '%s\n' "$udid" >"$records/$name/udid"
 	printf '%s\n' "$folder" >"$records/$name/derived-data"
+	prepare_discovery_jobs
 	echo "iphone-sim: made '$name' ($type), its builds in $folder" >&2
 	printf '%s\n' "$udid"
 	;;
@@ -585,7 +656,8 @@ face-id)
 	enrol | match | no-match) ;;
 	*) refuse "face-id takes enrol, match or no-match, not '$2'" ;;
 	esac
-	resolve "$1"
+	name=$1
+	resolve "$name"
 	boot
 	# What Simulator's Features › Face ID menu does, by the notifications its items post inside the simulator. Nothing
 	# is asked of the Mac: notifyutil runs in the simulator's own launchd.
@@ -666,6 +738,7 @@ delete)
 	check_name "$name"
 	[[ -f $records/$name/udid ]] || refuse "no simulator named '$name' was made by this checkout"
 	udid=$(cat "$records/$name/udid")
+	launchd_dir=$(launchd_folder) || exit
 	json=$(devices) || exit 1
 	now=$(jq -r --arg u "$udid" '[.devices[][] | select(.udid == $u)] | first | if . == null then "" else .name end' <<<"$json")
 	if [[ -z $now ]]; then
@@ -675,6 +748,8 @@ delete)
 		state=$(jq -r --arg u "$udid" '[.devices[][] | select(.udid == $u)] | first | .state' <<<"$json")
 		[[ $state == Shutdown ]] || xcrun simctl shutdown "$udid" || die "could not shut down $udid"
 		xcrun simctl delete "$udid" || die "could not delete $udid"
+		# simctl leaves launchd's host-temp folder behind. No trailing slash: rm must not follow a symlink.
+		rm -rf -- "$launchd_dir" || die "deleted $udid but could not remove $launchd_dir"
 	fi
 	folder=$(cat "$records/$name/derived-data" 2>/dev/null || true)
 	rm -rf -- "${records:?}/$name"
