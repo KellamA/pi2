@@ -2083,8 +2083,9 @@ struct ConnectionTests {
 
     /// A path stopped while it still says ready, its client's word of the stop not heard yet (#1254, item 109, from
     /// #1280's read): a reader joined then begins no take (`takeIfDue`). The reader is held before every event from the
-    /// stop on, so the path stays ready. (The giver's same checks, in `giveIfDue`, are not held here: what they keep
-    /// back is a request to a client already stopping, which refuses it, so nothing outside the path can tell.)
+    /// stop on, so the path stays ready. A taker started there would begin no take either, its loop checking the stop
+    /// again, so it is the path's own count of the taker's starts (`takers`, a debug build's) that holds `takeIfDue`'s
+    /// start check (#1254, item 121), as `givers` holds the giver's below.
     @Test func aStoppedPathThatStillSaysReadyTakesNothing() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
@@ -2107,6 +2108,7 @@ struct ConnectionTests {
         path.read(with: NoMail())
         try await Task.sleep(for: .milliseconds(500))
         #expect(path.status.ready && path.isStopped, "stopped, and still saying ready")
+        #expect(path.takers.withLock { $0 } == 0, "no taker started on the stopped path")
         #expect(path.takes.withLock { $0 } == 0, "no take on the stopped path")
     }
 
@@ -2140,6 +2142,7 @@ struct ConnectionTests {
         try await Task.sleep(for: RelayPath.takePause * 2 + .seconds(1))
         #expect(path.status.ready && path.isStopped, "stopped, and still saying ready")
         #expect(path.takes.withLock { $0 } == 1, "no take begun on the stopped path")
+        #expect(path.takers.withLock { $0 } == 1, "the one taker, started at the ready, and no other")
     }
 
     /// The giver's own checks of a stop (`giveIfDue`, #1254, items 109 and 116), as the taker's above: a token given to a

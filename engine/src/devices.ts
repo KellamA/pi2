@@ -711,7 +711,15 @@ export function maskKeys(text: string): string {
  * with its mark.
  */
 export function maskKeysFrom(text: string, from: number): string {
-	const spans: [number, number, string][] = [];
+	return maskedBy(text, maskSpans(text), from);
+}
+
+/** A run of `text` a mask hides: where it starts, where it ends, and the mark it shows instead. */
+type MaskSpan = [number, number, string];
+
+/** Every run of `text` `maskKeys` hides, in no particular order: key shapes, private keys, known secrets. */
+function maskSpans(text: string): MaskSpan[] {
+	const spans: MaskSpan[] = [];
 	for (const { start, run, least, keep } of KEY_SHAPES) {
 		start.lastIndex = 0;
 		for (let found = start.exec(text); found !== null; found = start.exec(text)) {
@@ -753,6 +761,11 @@ export function maskKeysFrom(text: string, from: number): string {
 		PEM_BEGIN.lastIndex = end;
 	}
 	for (const [from, to] of secretSpans(text)) spans.push([from, to, SECRET_HIDDEN]);
+	return spans;
+}
+
+/** `text` from `from` on with `spans` hidden, as `maskKeysFrom` hides them. */
+function maskedBy(text: string, spans: MaskSpan[], from: number): string {
 	if (spans.length === 0) return from === 0 ? text : text.slice(from);
 	// By where each starts; a key's shape before a known value at the same place (`sort` keeps the order of equals).
 	spans.sort((a, b) => a[0] - b[0]);
@@ -1223,7 +1236,7 @@ function summaryLine(given: string, params: Params): string {
 		suspend: () => "Suspended",
 		leave: () => "Unpaired itself on the phone",
 	};
-	return clip(maskKeys(unhidden(lines[method]?.() ?? `${method}${inConversation}${inProject}`)), MAX_SUMMARY);
+	return clip(logLine(lines[method]?.() ?? `${method}${inConversation}${inProject}`), MAX_SUMMARY);
 }
 
 /**
@@ -1236,20 +1249,100 @@ function summaryLine(given: string, params: Params): string {
  */
 const NOT_SHOWN_IN_TEXT = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
 const CONTROL = /^\p{Cc}$/u;
+/**
+ * What draws as a blank, as RemoteKit's `ShownText.isBlank` has it (#1254, item 97): a space separator of any kind, and
+ * the characters Unicode's data names as blanks that are not (UnicodeData.txt of Unicode 18.0): U+2800 BRAILLE PATTERN
+ * BLANK, U+303F IDEOGRAPHIC HALF FILL SPACE, U+13441 and U+13442 EGYPTIAN HIEROGLYPH FULL and HALF BLANK, and U+1D159
+ * MUSICAL SYMBOL NULL NOTEHEAD; with them, a run of them. The Hangul fillers, U+180E, U+17B4 and U+17B5 are
+ * default-ignorable, so NOT_SHOWN_IN_TEXT takes them out first.
+ */
+const BLANKS = /[\p{Zs}\u2800\u303F\u{13441}\u{13442}\u{1D159}]+/gu;
+/**
+ * What one line takes out besides NOT_SHOWN_IN_TEXT, as RemoteKit's `ShownText.words` does (#1254, item 97, after
+ * #1297's read): every code point with no character assigned (Cn, the noncharacters among them), every private-use one
+ * (Co), and U+FFFC OBJECT REPLACEMENT CHARACTER. Which of them draws as a blank gap depends on the fonts a system has
+ * (U+0E00, U+FB0F, U+181A to U+181F and others drew as wide blanks in macOS's fallback fonts), so none is kept. Node's
+ * Unicode tables may be newer than the phone's: a character assigned since is kept here and taken out there, so the
+ * phone never shows more of these than this does; the shared vectors use only code points unassigned in Unicode 18.0.
+ */
+const NOT_ON_ONE_LINE = /[\p{Cn}\p{Co}\uFFFC]/gu;
 
 /**
  * `text` with nothing in it that would show other than as it reads (#902, #997), before the masks, so that nothing
  * invisible can split a key out of their sight: NOT_SHOWN_IN_TEXT taken out, but what breaks a line. On one line
  * (`"spaces"`, the log's), every control character, a line break among them, and a line or paragraph separator is a
- * space. With its lines (`"kept"`, a push's), a line break stays, a line or paragraph separator is one, a tab is a
- * space, and every other control character is taken out; so that two lines never read as one word.
+ * space, and NOT_ON_ONE_LINE is taken out too (#1254, item 97). With its lines (`"kept"`, a push's), a line break stays,
+ * a line or paragraph separator is one, a tab is a space, and every other control character is taken out; so that two
+ * lines never read as one word.
  */
 export function unhidden(text: string, lines: "spaces" | "kept" = "spaces"): string {
-	return text.replace(NOT_SHOWN_IN_TEXT, (found) => {
-		if (found === "\n" || found === "\u2028" || found === "\u2029") return lines === "kept" ? "\n" : " ";
-		if (found === "\t") return " ";
-		return lines === "spaces" && CONTROL.test(found) ? " " : "";
-	});
+	return text.replace(lines === "kept" ? NOT_SHOWN_IN_TEXT : ON_ONE_LINE, (found) => unhiddenAs(found, lines));
+}
+
+/** What `unhidden` takes out on one line: NOT_SHOWN_IN_TEXT and NOT_ON_ONE_LINE, in one pass. */
+const ON_ONE_LINE = new RegExp(`${NOT_SHOWN_IN_TEXT.source}|${NOT_ON_ONE_LINE.source}`, "gu");
+
+/** What `unhidden` puts in the place of one character it found: nothing, a space or a line break. */
+function unhiddenAs(found: string, lines: "spaces" | "kept"): string {
+	if (found === "\n" || found === "\u2028" || found === "\u2029") return lines === "kept" ? "\n" : " ";
+	if (found === "\t") return " ";
+	return lines === "spaces" && CONTROL.test(found) ? " " : "";
+}
+
+/**
+ * `unhidden(text, lines)` masked (`maskKeys`) by what the masks find in it and in `text` as it came, together (#1297's
+ * reads). In the cleaned text alone they miss a secret the engine knows whose head and foot held a character cleaning
+ * took out (a zero-width, private-use or unassigned one, U+FFFC), since it is found by its text as it was kept; and a
+ * key's shape a planted character made start a word that it no longer starts. In the text as it came alone they miss a
+ * key such a character splits, and masking it first and cleaning after would leave the key's tail behind the mark. So
+ * each run either finds is hidden in the cleaned text, a run found in `text` over the characters that came from it.
+ */
+export function maskedUnhidden(text: string, lines: "spaces" | "kept" = "spaces"): string {
+	const cleaned = unhidden(text, lines);
+	const before = maskSpans(text);
+	if (before.length === 0) return maskKeys(cleaned);
+	// For each UTF-16 unit of `cleaned`, where in `text` it came from: rising, so a span of `text` is a span of it.
+	const origin: number[] = [];
+	let at = 0;
+	for (const found of text.matchAll(lines === "kept" ? NOT_SHOWN_IN_TEXT : ON_ONE_LINE)) {
+		for (let unit = at; unit < found.index; unit++) origin.push(unit);
+		for (let unit = 0; unit < unhiddenAs(found[0], lines).length; unit++) origin.push(found.index);
+		at = found.index + found[0].length;
+	}
+	for (let unit = at; unit < text.length; unit++) origin.push(unit);
+	// The first unit of `cleaned` that came from `point` of `text` or after it.
+	const from = (point: number) => {
+		let low = 0;
+		let high = origin.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (origin[middle]! < point) low = middle + 1;
+			else high = middle;
+		}
+		return low;
+	};
+	const moved = before.map(([start, end, mark]): MaskSpan => [from(start), from(end), mark]).filter(([start, end]) => start < end);
+	return maskedBy(cleaned, [...moved, ...maskSpans(cleaned)], 0);
+}
+
+/**
+ * `text` with every run of blanks of any kind (BLANKS) one ordinary space, and none at either end, so that a phone's
+ * words cannot push the rest of a line of the Mac's out of sight, or onto a line that reads as another entry (#1254,
+ * item 97: the phone's `ShownText.words` does the same, app/Sources/pi2-remote-check/vectors/shown-words.json holding
+ * both to it). Only after the masks (`logLine`): a secret the engine knows is found by its text as it was kept, blanks
+ * and all, so changing them first would show it (#1297's read). A push keeps its blanks: it may show lines of its own,
+ * and a command's spaces are what it runs.
+ */
+export function blanksCollapsed(text: string): string {
+	return text.replace(BLANKS, " ").trim();
+}
+
+/**
+ * A line of the devices' log, a summary or a `why`: cleaned and masked (`maskedUnhidden`: what the masks find in the text
+ * as it came or once cleaned), then its blanks collapsed, never before the masks (#1297's reads).
+ */
+export function logLine(text: string): string {
+	return blanksCollapsed(maskedUnhidden(text));
 }
 
 /** A value a device gave, as words: an object or an array as "?", since `String` of one can throw (`{"toString": 1}`). */
@@ -1449,8 +1542,8 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
 	if (unreadable !== null) return;
 	const at = entry.at ?? Date.now();
 	const method = loggedMethod(entry.method);
-	const why = entry.why === undefined ? undefined : clip(maskKeys(unhidden(entry.why)), MAX_WHY);
-	const made: DeviceLogEntry = { ...entry, at, method, summary: clip(maskKeys(unhidden(entry.summary)), MAX_SUMMARY), ...(why === undefined ? {} : { why }) };
+	const why = entry.why === undefined ? undefined : clip(logLine(entry.why), MAX_WHY);
+	const made: DeviceLogEntry = { ...entry, at, method, summary: clip(logLine(entry.summary), MAX_SUMMARY), ...(why === undefined ? {} : { why }) };
 	const key = mergedBy(made);
 	const known = key === undefined ? undefined : refusalsMade.get(key);
 	if (known !== undefined && at - known.entry.at < COALESCE_MS) {

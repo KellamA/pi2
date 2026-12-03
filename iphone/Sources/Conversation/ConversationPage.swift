@@ -13,6 +13,12 @@ struct ConversationPageContent {
     var older: TranscriptFeed.Older = .none
     var state: ConversationState?
     var names: TranscriptFeed.Names
+    /// What agents presented in it, as the Mac listed them and then changed them (#1213), by presentation.
+    var presented: [String: PresentationRecord] = [:]
+    /// What the page's asks for presented pictures are checked against: the list above once the Mac has sent it.
+    var presentedAsks: PresentedPictureQueue.Records = .loading
+    /// Whether the Mac can be reached now (`macReachable`): while it cannot, the page asks for no presented picture.
+    var macReachable = true
 }
 
 /// A conversation's transcript on the phone: TranscriptKit's page in its UIKit view (docs/transcript.md, "On a phone"),
@@ -32,6 +38,12 @@ struct ConversationPage: UIViewRepresentable {
     /// of an entry's pictures, as the engine answers it (nil when it could not be had).
     var loadOlder: () -> Void = {}
     var fetchPicture: (_ entry: Int, _ index: Int) async -> (data: String, mimeType: String)? = { _, _ in nil }
+    /// A presented picture, as the Mac's copy for a phone, checked (`ConversationRequests.presentedPicture`): asked for
+    /// one at a time, and only once the bridge has checked it against `content.presented`.
+    var fetchPresented: @MainActor (PresentedPictureRef) async -> PresentedPicture? = { _ in nil }
+    /// A `present` question's button: opens the phone's own answer card for it, if it is one waiting in this
+    /// conversation, and says whether it did.
+    var openQuestion: @MainActor (String) -> Bool = { _ in false }
 
     func makeCoordinator() -> ConversationPageBridge {
         ConversationPageBridge()
@@ -49,6 +61,8 @@ struct ConversationPage: UIViewRepresentable {
         bridge.onFile = onFile
         bridge.loadOlder = loadOlder
         bridge.fetchPicture = fetchPicture
+        bridge.fetchPresented = fetchPresented
+        bridge.openQuestion = openQuestion
         bridge.show(content)
     }
 
@@ -59,7 +73,7 @@ struct ConversationPage: UIViewRepresentable {
 
 /// Between the page and the screen: sends the page what changed, as the Mac's `TranscriptBridge` does, and does what the
 /// page asks only as `ConversationPagePolicy` allows: nothing that acts through the engine (docs/iphone.md section 8),
-/// and two reads of this conversation.
+/// and three reads of this conversation.
 @MainActor
 final class ConversationPageBridge {
     private weak var view: TranscriptUIKitView?
@@ -76,6 +90,15 @@ final class ConversationPageBridge {
     var onFile: (String) -> Void = { _ in }
     var loadOlder: () -> Void = {}
     var fetchPicture: (_ entry: Int, _ index: Int) async -> (data: String, mimeType: String)? = { _, _ in nil }
+    var fetchPresented: @MainActor (PresentedPictureRef) async -> PresentedPicture? = { _ in nil }
+    var openQuestion: @MainActor (String) -> Bool = { _ in false }
+    /// The page's asks for presented pictures, checked and answered one at a time.
+    private lazy var presentedPictures = PresentedPictureQueue(
+        fetch: { [weak self] ref in await self?.fetchPresented(ref) },
+        deliver: { [weak self] ref, picture in self?.sendPresented(ref, picture) }
+    )
+    /// What the page was last told of its Mac's reach since it loaded; nil before it was told anything.
+    private var toldReachable: Bool?
 
     #if DEBUG
     /// The page last made, for `PI2_CONVERSATION_ACT`'s scrolling and tapping in it (`ConversationDebugAct`).
@@ -95,6 +118,10 @@ final class ConversationPageBridge {
         view.onReload = { [weak self] in
             self?.ready = false
             self?.hidden = true
+            self?.toldReachable = nil
+            // What the page that went had asked for goes nowhere; the new one asks again as its cards come on screen.
+            self?.presentedPictures.reset()
+            if let asks = self?.content?.presentedAsks { self?.presentedPictures.take(asks) }
             self?.view?.alpha = 0
         }
         view.onAppearanceChange = { [weak self] in self?.push() }
@@ -119,8 +146,11 @@ final class ConversationPageBridge {
         if let shown = self.content, shown.conversationID != content.conversationID {
             feed.restart()
             olderOnTheWay = false
+            presentedPictures.reset()
         }
         self.content = content
+        presentedPictures.take(content.presentedAsks)
+        tellReach()
         if hidden {
             push { [weak self] in self?.reveal() }
         } else {
@@ -157,10 +187,13 @@ final class ConversationPageBridge {
         let palette = ConversationPalette.colors(for: view.traitCollection)
         // No cards to answer: what waits for the person is shown and answered outside the page (section 8), and
         // changes are drawn without Undo.
+        // The presentations in the Mac's order of their numbers (p1, p2, …, p10), as the Mac's bridge sends them; the feed
+        // sends only those that changed since it last did.
+        let presented = content.presented.values.sorted { $0.id.count == $1.id.count ? $0.id < $1.id : $0.id.count < $1.id.count }
         guard let message = feed.update(
             items: content.items, earlier: content.earlier, older: content.older, state: content.state, inbox: [],
             changes: ConversationPagePolicy.changesWithoutUndo(content.state?.projectChanges ?? []), needs: [],
-            names: content.names, palette: palette, chat: .none, withOlder: !olderOnTheWay
+            names: content.names, palette: palette, chat: .none, presented: presented, withOlder: !olderOnTheWay
         ), let json = TranscriptFeed.json(message) else {
             drawn?()
             return
@@ -187,6 +220,9 @@ final class ConversationPageBridge {
             feed.restart()
             olderOnTheWay = false
             applyTextSize()
+            // The Mac's reach before the cards, so that a card drawn while it is out of reach asks for nothing.
+            toldReachable = nil
+            tellReach()
             push { [weak self] in self?.reveal() }
         case .copy(let text):
             UIPasteboard.general.string = text
@@ -214,11 +250,34 @@ final class ConversationPageBridge {
                 guard content?.conversationID == conversation else { return }
                 send(["image": picture])
             }
+        case .fetchPresented(let ref):
+            presentedPictures.ask(ref)
+        case .openQuestion(let need):
+            // The page names the question; whether it waits here, and what its card shows, is the Mac's list's to say.
+            if !openQuestion(need) { send(["notice": ConversationQuestion.notWaiting]) }
         case .notice(let text):
             send(["notice": text])
         case .ignore:
             break
         }
+    }
+
+    /// Tells the page whether its Mac can be reached, when that changed since it was last told: out of reach, its cards
+    /// ask for no picture; reached again, they ask for those that did not come.
+    private func tellReach() {
+        guard ready, let reachable = content?.macReachable, reachable != toldReachable else { return }
+        toldReachable = reachable
+        send(["macReachable": reachable])
+    }
+
+    /// A presented picture for the page, or that it could not be had: the page shows its failed picture then.
+    private func sendPresented(_ ref: PresentedPictureRef, _ picture: PresentedPicture?) {
+        var image: [String: Any] = ["presented": ref.json]
+        if let picture {
+            image["mimeType"] = picture.mimeType
+            image["data"] = picture.data
+        }
+        send(["image": image])
     }
 
     private static let pictureTypes: Set<String> = ["image/png", "image/jpeg", "image/gif", "image/webp"]

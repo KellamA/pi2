@@ -45,10 +45,14 @@ struct ConversationRequests {
             "requestId": UUID().uuidString, "tellWhenAnswered": true,
         ]
         if !attachments.isEmpty { params["attachments"] = attachments }
+        // Read in the turn the call is sent, as `NeedAnswering.deliver` reads it: nothing suspends before `call` sends.
+        let onThePhone = engine.transport is CachedTransport
         do {
             let result = try await engine.call("submit", params)
-            // Taken by the Mac, or kept in the Outbox (`CachedTransport`'s answer), whose chip then says so (#1284).
-            if result["submissionId"]?.intValue != nil || result["outbox"]?.stringValue != nil { return .sent }
+            // Taken by the Mac, or kept in the Outbox (`CachedTransport`'s answer), whose chip then says so (#1284). Only
+            // the phone's own cache answers `{ "outbox": id }`: from the Mac's channel it is not taken as kept (#1254,
+            // item 118), and a reply with no submission says it may have been sent, as before #1284.
+            if result["submissionId"]?.intValue != nil || (onThePhone && result["outbox"]?.stringValue != nil) { return .sent }
         } catch let error as EngineError where !error.unanswered {
             return .refused(Self.sentence("Not sent.", error.localizedDescription))
         } catch {
@@ -101,6 +105,32 @@ struct ConversationRequests {
         } catch {
             #if DEBUG
             ConversationDebugControls.note("picture \(entry)/\(index) not had: \(error.localizedDescription)")
+            #endif
+            return nil
+        }
+    }
+
+    /// The conversation's presentations (#1213): `presented.list`, a phone's reading request (docs/iphone.md 4.2, 5.7),
+    /// as the Mac's window reads them (`PresentedEngine.presentedList`). Each record the phone cannot read is left out.
+    func presentedList() async throws -> [PresentationRecord] {
+        let answer = try await engine.call("presented.list", ["id": conversationID])
+        return PresentationRecord.list(from: try JSONEncoder().encode(answer))
+    }
+
+    /// One presented picture, or a page's drawn picture, as the Mac's copy for a phone: `presented.picture`, checked
+    /// before the page sees it (`PresentedForPhone.picture`). Nil when it was refused, could not be had, or was not what
+    /// the contract says it is; the page then shows its failed picture.
+    func presentedPicture(_ ref: PresentedPictureRef) async -> PresentedPicture? {
+        do {
+            let answer = try await engine.call("presented.picture", ["id": conversationID, "presentation": ref.presentation, "version": ref.version, "item": ref.item])
+            let picture = PresentedForPhone.picture(from: answer)
+            #if DEBUG
+            if picture == nil { ConversationDebugControls.note("presented \(ref.presentation)/\(ref.version)/\(ref.item): the answer is not a picture a phone takes") }
+            #endif
+            return picture
+        } catch {
+            #if DEBUG
+            ConversationDebugControls.note("presented \(ref.presentation)/\(ref.version)/\(ref.item) not had: \(error.localizedDescription)")
             #endif
             return nil
         }

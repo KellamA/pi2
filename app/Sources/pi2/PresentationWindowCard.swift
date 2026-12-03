@@ -3,8 +3,8 @@ import PiModels
 import TranscriptKit
 import SwiftUI
 
-/// The pictures of a `present` question on its card under Needs you (docs/design/presenting.md, "Picking"): each item of
-/// the version asked about, small, from `presented.picture` (a page by its snapshot once drawn), with its label; a click
+/// The pictures of a `present` question on a decision card (docs/design/presenting.md, "Picking"): each item of the
+/// version asked about, small, from `presented.picture` (a page by its snapshot once drawn), with its label; a click
 /// opens the presentation's window at that item. The card's buttons and field are the decision's own.
 ///
 /// Which presentation and version a decision is about, the engine says in the need itself (`presentation`, for one that
@@ -66,6 +66,9 @@ private struct NeedPresentationThumb: View {
                     Theme.card
                     if let image {
                         Image(nsImage: image).resizable().interpolation(.medium).aspectRatio(contentMode: .fit)
+                            #if PI2_DEVELOPMENT
+                            .reportDecisionPart(.picture(index))
+                            #endif
                     } else {
                         Image(systemName: item.kind == .page ? "doc.richtext" : "photo").foregroundStyle(Theme.tx3)
                     }

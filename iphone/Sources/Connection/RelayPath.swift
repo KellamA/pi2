@@ -189,6 +189,10 @@ final class RelayPath: Sendable {
     /// whether a stopped path started its giver or began a request. Not in a release build at all.
     let givers = Mutex(0)
     let gives = Mutex(0)
+    /// How many times the taker was started (`takeIfDue`), as `givers` counts the giver's starts (#1254, item 121): a
+    /// taker started on a stopped path begins no take, its loop checking the stop again, so `takes` alone cannot tell
+    /// whether its start check held. Not in a release build at all.
+    let takers = Mutex(0)
     #endif
 
     init(
@@ -361,6 +365,9 @@ final class RelayPath: Sendable {
             return true
         }
         guard start else { return }
+        #if DEBUG
+        takers.withLock { $0 += 1 }
+        #endif
         let client = client
         Task {
             while true {

@@ -63,6 +63,14 @@ final class ProjectHubs {
     /// Projects whose conversation with the orchestrator is being made (`projects.startFresh`), and why it could not be.
     private(set) var starting: Set<String> = []
     private(set) var startProblems: [String: String] = [:]
+    /// Each project's open side chat, as `sideChat.open` named it (#1271, SideChat.swift): for the launch only, since the
+    /// panes keep the side chat's pane without its number and ask again as it comes back (docs/projects.md, 10.3).
+    var sideChats: [String: Int] = [:]
+    /// Projects whose side chat is being asked for, and why it could not be had.
+    var sideChatAsking: Set<String> = []
+    var sideChatProblems: [String: String] = [:]
+    /// The messages of each side chat sent to the orchestrator, by entry, marked so while its pane is open.
+    var sideChatSent: [Int: Set<Int>] = [:]
 
     static func key(_ id: String, _ what: String) -> String { "project.\(id).\(what)" }
 
@@ -310,7 +318,10 @@ extension AppModel {
     /// reason.
     var hubPaneConversations: Set<Int> {
         guard let id = shownProject, hubs.fold(id) != .boardFolded else { return [] }
-        return Set(hubs.layout(id).conversations)
+        let layout = hubs.layout(id)
+        // The side chat's too, while its pane shows it (#1271): it is in no list the app keeps open otherwise.
+        let side = layout.sideChat != nil ? hubs.sideChats[id] : nil
+        return Set(layout.conversations + (side.map { [$0] } ?? []))
     }
 
     /// The conversation the Conversation menu acts on (#632): with a hub shown, the one of its conversations that has the keyboard,
@@ -319,7 +330,8 @@ extension AppModel {
     var commandConversationID: Int? {
         if let id = shownProject {
             let orchestrator = engine.project(id)?.conversation
-            guard let keyed = hubs.keyboard[id], keyed == orchestrator || hubs.layout(id).conversations.contains(keyed) else { return orchestrator }
+            guard let keyed = hubs.keyboard[id], keyed == orchestrator || hubs.layout(id).conversations.contains(keyed)
+                    || (hubs.layout(id).sideChat != nil && keyed == hubs.sideChats[id]) else { return orchestrator }
             return keyed
         }
         return activeConversationID
@@ -353,6 +365,14 @@ struct HubCommands: View {
         }
         .keyboardShortcut("]", modifiers: [.command, .option])
         .disabled(project == nil)
+        // The project's side chat (#1271), beside the focused pane; shown already, its field takes the keyboard.
+        let refusal = model.sideChatRefusal(project)
+        Button("Side Chat") {
+            if let project { model.openSideChat(project) }
+        }
+        .keyboardShortcut("j", modifiers: [.command, .shift])
+        .disabled(refusal != nil)
+        .help(refusal ?? SideChatWords.help)
     }
 }
 
@@ -374,6 +394,8 @@ enum HubDrawn {
         let panes: Bool
         /// Every conversation the panes show, when the board's side shows.
         let shown: [Int]
+        /// The side chat in its pane, when the board's side shows it and its number is known (#1271).
+        var sideChat: Int? = nil
     }
 
     static var current: Shown?

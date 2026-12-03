@@ -13,7 +13,7 @@ import { library } from "./indexes.ts";
 import { lookUsageModel } from "./picturelook.ts";
 import { pictureUsageModel } from "./pictures.ts";
 import { allProjects } from "./projects.ts";
-import { type Amount, dayKey, noSpend, noteConversationSpend, type SpendDoc } from "./projectspend.ts";
+import { type Amount, dayKey, noSpend, noteConversationSpend, type SpendDoc, spendingProject } from "./projectspend.ts";
 import { DEMO_MODEL, DEMO_PROVIDER, type Providers } from "./providers.ts";
 import { Library, type Meta } from "./state.ts";
 import { testSwitch } from "./testswitches.ts";
@@ -78,7 +78,7 @@ export let usageTimer: ReturnType<typeof setTimeout> | undefined;
 export function usageRowsChanged(before: Record<string, Meta>, after: Record<string, Meta>): boolean {
 	const changed = (old: Meta | undefined, next: Meta | undefined) =>
 		(old === undefined) !== (next === undefined) || old?.title !== next?.title || old?.parent !== next?.parent ||
-		old?.agentId !== next?.agentId || old?.projectId !== next?.projectId || isChat(old) !== isChat(next) || isPutAway(old) !== isPutAway(next);
+		old?.agentId !== next?.agentId || spendingProject(old) !== spendingProject(next) || isChat(old) !== isChat(next) || isPutAway(old) !== isPutAway(next);
 	for (const [id, { totals }] of usageById) {
 		if (totals.tokens === 0) continue;
 		const meta = before[String(id)];
@@ -227,17 +227,21 @@ async function updateUsage(): Promise<void> {
 			doc.lastCost = total.cost;
 			doc.lastTokens = total.tokens;
 		}
-		// A plain copy: the document itself is only readable inside this commit.
-		const projects = new Map<string, Amount>();
-		for (const project of Object.values(allProjects())) if (project.deletedAt === undefined) projects.set(project.id, noSpend());
+		// A plain copy: the document itself is only readable inside this commit. A side chat's spending is its project's, and
+		// is said apart too (docs/projects.md 6.7).
+		const projects = new Map<string, { today: Amount; sideChat: Amount }>();
+		for (const project of Object.values(allProjects())) if (project.deletedAt === undefined) projects.set(project.id, { today: noSpend(), sideChat: noSpend() });
 		if (projects.size > 0) for (const [id, meta] of Object.entries((await tx.doc(Library)).conversations)) {
-			const sum = meta.projectId === undefined ? undefined : projects.get(meta.projectId);
+			const owner = spendingProject(meta);
+			const sum = owner === undefined ? undefined : projects.get(owner);
 			const used = doc.conversations?.[id];
 			if (sum === undefined || used?.day !== day) continue;
-			sum.cost += used.today.cost;
-			sum.tokens += used.today.tokens;
+			for (const amount of meta.sideChat === undefined ? [sum.today] : [sum.today, sum.sideChat]) {
+				amount.cost += used.today.cost;
+				amount.tokens += used.today.tokens;
+			}
 		}
-		return { days: JSON.parse(JSON.stringify(doc.days)) as Record<string, Amount>, projects: [...projects].map(([id, today]) => ({ id, today })) };
+		return { days: JSON.parse(JSON.stringify(doc.days)) as Record<string, Amount>, projects: [...projects].map(([id, sums]) => ({ id, ...sums })) };
 	}, context);
 	const today = spend.days[day] ?? noSpend();
 	todayCost = today.cost;
@@ -248,7 +252,8 @@ async function updateUsage(): Promise<void> {
 	const byConversation: { id: number; title: string; cost: number; tokens: number; chat: boolean }[] = [];
 	for (const [id, meta] of Object.entries(library.conversations)) {
 		const usage = usageById.get(Number(id) as unknown as ConversationId)?.totals;
-		if (usage === undefined || usage.tokens === 0) continue;
+		// A side chat is under no agent, not among chats or conversations: it is counted with its project alone (6.7).
+		if (usage === undefined || usage.tokens === 0 || meta.sideChat !== undefined) continue;
 		const agent = isChat(meta) ? chats : (byAgent.get(meta.agentId ?? "") ?? { cost: 0, tokens: 0 });
 		agent.cost += usage.cost;
 		agent.tokens += usage.tokens;

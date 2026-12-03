@@ -15,6 +15,9 @@ enum ConversationPlace: Equatable {
     case board(String)
     /// Chat mode, which is outside projects.
     case chat
+    /// A project's open side chat (docs/projects.md, 6.7, #1271): in its pane of that project's hub. One put away reads
+    /// in the Archive's reader.
+    case sideChat(String)
     /// The Archive's reader: a conversation of a deleted or an archived project, which the sidebar does not list, or of
     /// no project.
     case archive
@@ -37,6 +40,11 @@ extension AppModel {
         // and is known once it has come.
         Task {
             for _ in 0..<40 where !knows(id) { try? await Task.sleep(for: .milliseconds(50)) }
+            if !knows(id) {
+                // An open side chat is in no list (docs/projects.md, 6.7): only its state says whose it is.
+                engine.openConversation(id)
+                for _ in 0..<40 where !knows(id) { try? await Task.sleep(for: .milliseconds(50)) }
+            }
             go(to: id, from: parent, beside: beside)
         }
     }
@@ -46,12 +54,17 @@ extension AppModel {
         if engine.isChat(id) { return .chat }
         let listed = engine.conversations.first { $0.id == id }
         let archived = engine.archived.first { $0.id == id }
+        // A side chat is in no list while it is open: its state says whose it is (6.7).
+        if listed == nil, archived == nil, let state = engine.open[id]?.state, let side = state.sideChat {
+            guard state.archived != true, let project = engine.project(side.projectId), project.archivedAt == nil else { return .archive }
+            return .sideChat(side.projectId)
+        }
         if listed == nil, archived == nil, let up = engine.open[id]?.state?.agent.parent ?? parent, up != id {
             // A sub-chat of an archived conversation is in neither list: it shows where that conversation does, in place
             // of the board even if that is the orchestrator's.
             return switch place(of: up) {
             case .hub(let project), .board(let project): .board(project)
-            case .chat, .archive: .archive
+            case .chat, .archive, .sideChat: .archive
             }
         }
         guard let projectID = listed?.projectId ?? archived?.projectId, let project = engine.project(projectID), project.archivedAt == nil else {
@@ -79,6 +92,8 @@ extension AppModel {
             // has come, and the panel waits for that. It goes to the focused pane, or with ⌥ to a new one (#657).
             engine.openConversation(id)
             openAgent(id, in: project, beside: beside, from: parent)
+        case .sideChat(let project):
+            openSideChat(project, known: id)
         case .archive:
             engine.openConversation(id)
             selection = .archive
@@ -161,24 +176,33 @@ struct ArchiveReader: View {
         let listed = engine.conversations.first { $0.id == conversation }
         let archived = engine.archived.first { $0.id == conversation }
         let agent = engine.agent(listed?.runsAs ?? listed?.agentId ?? archived?.agentId ?? engine.open[conversation]?.state?.agent.agentId)
-        let projectID = listed?.projectId ?? archived?.projectId
+        // A side chat put away names its project in `sideChat`, not `projectId` (docs/projects.md, 6.7).
+        let side = archived?.sideChat ?? engine.open[conversation]?.state?.sideChat
+        let projectID = listed?.projectId ?? archived?.projectId ?? side?.projectId
         let project = projectID.flatMap { id in engine.projects.first { $0.id == id } }
         let title = engine.conversationTitle(conversation)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                AgentAvatar(agent: agent, size: 14)
-                Text(agent?.name ?? "Agent")
+                if side != nil {
+                    Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 11)).foregroundStyle(Theme.tx2)
+                } else {
+                    AgentAvatar(agent: agent, size: 14)
+                }
+                // A side chat's title is "Side chat" too: said once.
+                Text(side != nil ? "Side chat" : agent?.name ?? "Agent")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.tx)
                     .lineLimit(1)
                     .fixedSize()
-                Text(title)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.tx2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(title)
-                    .layoutPriority(1)
+                if side == nil {
+                    Text(title)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.tx2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(title)
+                        .layoutPriority(1)
+                }
                 if let project {
                     Text(project.deletedAt != nil ? "· of \(project.name), deleted" : project.archivedAt != nil ? "· of \(project.name), archived" : "· of \(project.name)")
                         .font(.system(size: 12))

@@ -5,6 +5,7 @@ import SwiftUI
 import Testing
 import UIKit
 import UniformTypeIdentifiers
+import UserNotifications
 @testable import pi2
 
 /// The share extension (#702), through `ShareExtension/Shared/`, which the app builds too: reading what another app
@@ -262,7 +263,10 @@ struct ShareTests {
         for draft in [photo, words] { try drop.add(draft) }
         let sender = StandInSender(answers: ["photo": .unreachable("Your Mac can’t be reached."), "words": .kept])
 
-        let report = await SharePickup.run(drop, through: sender, now: now)
+        let centre = StandInShareReminderCentre()
+        let report = await SharePickup.run(drop, through: sender, now: now, reminderCentre: centre)
+        #expect(centre.pendingRemoved == [["dev.pi2.ios.share.waiting"]])
+        #expect(centre.deliveredRemoved == [["dev.pi2.ios.share.waiting"]])
         #expect(report.stopped == "Your Mac can’t be reached.")
         #expect(sender.handed == ["photo"])
         #expect(drop.all() == [photo, words])
@@ -274,19 +278,22 @@ struct ShareTests {
 
     // MARK: The page
 
-    @Test func withoutAListThePageSendsNothing() async {
-        let model = ShareModel(drop: nil)
+    @Test func withoutAListThePageSavesNothing() async {
+        let centre = StandInShareReminderCentre(status: .authorized)
+        let model = ShareModel(drop: nil, reminderCentre: centre)
         #expect(model.destinations == nil)
         await model.prepare([.text("hello")])
-        #expect(!model.canSend)
-        #expect(!model.send())
+        #expect(!model.canSave)
+        #expect(await !model.save())
+        #expect(model.confirmation == nil)
+        #expect(centre.settingsReads == 0)
 
         let empty = ShareDrop(folder: Self.folder())
         let unknown = ShareModel(drop: empty)
         #expect(unknown.destinations == nil)
     }
 
-    @Test func sendWritesTheDraftAndRemembersWhereItWent() async throws {
+    @Test func saveWritesTheDraftAndRemembersWhereItWent() async throws {
         let drop = ShareDrop(folder: Self.folder())
         defer { drop.wipe() }
         try drop.writeDestinations(ShareDestinations(writtenAt: Date(), macName: "Studio", destinations: [Self.orchestrator, Self.chat]))
@@ -296,8 +303,11 @@ struct ShareTests {
         await model.prepare([.link(url, title: nil), .picture(name: "IMG_2", data: ShareSample.photo())])
         model.choice = Self.chat
         model.instructions = "What is this?"
-        #expect(model.canSend)
-        #expect(model.send())
+        #expect(model.canSave)
+        #expect(await model.save())
+        #expect(!model.canSave)
+        #expect(await !model.save(), "the confirmation cannot save the same draft twice")
+        #expect(drop.all().count == 1)
 
         let draft = try #require(drop.all().first)
         #expect(draft.destination == Self.chat)
@@ -314,7 +324,87 @@ struct ShareTests {
         let model = ShareModel(drop: drop)
         await model.prepare([.problem("pi² does not send videos or sound. Share a photo, a link, text or a file.")])
         #expect(model.holdBack == "Nothing here can be sent.")
-        #expect(!model.canSend)
+        #expect(!model.canSave)
+    }
+
+    @Test(arguments: [ShareSample.link, .photo])
+    func thePageSaysItIsSavedNotSent(sample: ShareSample) async throws {
+        let drop = ShareDrop(folder: Self.folder())
+        defer { drop.wipe() }
+        let model = try await Self.sampleModel(sample, in: drop)
+        #expect(ShareModel.saveLabel == "Save for pi²")
+        #expect(ShareModel.nextOpen == "pi² sends it to your Mac the next time you open pi².")
+        #expect(model.confirmation == nil)
+        #expect(await model.save())
+        let saved = try #require(model.confirmation)
+        #expect(saved.message == "Saved. It goes to your Mac when you next open pi².")
+        if sample == .photo {
+            #expect(saved.reachability == "It goes only while your Mac can be reached, and waits on this iPhone for a day at most.")
+        } else {
+            #expect(saved.reachability == nil)
+        }
+    }
+
+    @Test func theReminderReplacesOneRequestAndOnlyNamesTheKindAndCount() async throws {
+        let drop = ShareDrop(folder: Self.folder())
+        defer { drop.wipe() }
+        let now = Date()
+        try drop.writeDestinations(ShareDestinations(writtenAt: now, macName: "Private Mac", destinations: [Self.orchestrator]))
+        try drop.add(ShareDraft(writtenAt: now, destination: Self.orchestrator, text: "private", attachments: [], kind: .photo, state: .notSent("why")))
+        try drop.add(ShareDraft(writtenAt: now.addingTimeInterval(-90_000), destination: Self.orchestrator, text: "old", attachments: [], kind: .file))
+        let centre = StandInShareReminderCentre(status: .authorized)
+        let url = try #require(URL(string: "https://example.com/private"))
+        let shares: [(ShareRaw, String)] = [
+            (.link(url, title: "Private page"), "1 shared link waits. Open pi² to send it."),
+            (.link(url, title: nil), "2 shared links wait. Open pi² to send them."),
+            (.file(name: "Private file", text: "private"), "3 shares wait. Open pi² to send them."),
+        ]
+        for (raw, words) in shares {
+            let model = ShareModel(drop: drop, reminderCentre: centre, now: { now })
+            model.instructions = "Private instructions"
+            await model.prepare([raw])
+            #expect(await model.save())
+            let request = try #require(centre.requests.last)
+            #expect(request.identifier == "dev.pi2.ios.share.waiting")
+            #expect(request.trigger == nil, "send the reminder now, without a custom action")
+            #expect(request.content.body == words)
+            #expect(request.content.title.isEmpty)
+            #expect(request.content.subtitle.isEmpty)
+            #expect(request.content.userInfo.isEmpty)
+            #expect(request.content.attachments.isEmpty)
+            #expect(request.content.categoryIdentifier.isEmpty)
+        }
+        #expect(centre.requests.count == shares.count)
+    }
+
+    @Test(arguments: ShareKind.allCases)
+    func eachKindOfShareHasItsOwnNoun(kind: ShareKind) async throws {
+        let drop = ShareDrop(folder: Self.folder())
+        defer { drop.wipe() }
+        let now = Date()
+        let draft = ShareDraft(writtenAt: now, destination: Self.orchestrator, text: "private", attachments: [], kind: kind)
+        try drop.add(draft)
+        let centre = StandInShareReminderCentre(status: .authorized)
+        await ShareReminder.post(for: draft.id, in: drop, at: now, on: centre)
+        let noun = switch kind {
+        case .link: "link"
+        case .photo: "photo"
+        case .file: "file"
+        case .text: "text"
+        }
+        #expect(centre.requests.map(\.content.body) == ["1 shared \(noun) waits. Open pi² to send it."])
+    }
+
+    @Test(arguments: [UNAuthorizationStatus.notDetermined, .denied, .provisional, .ephemeral])
+    func noReminderWithoutPermission(status: UNAuthorizationStatus) async throws {
+        let drop = ShareDrop(folder: Self.folder())
+        defer { drop.wipe() }
+        let centre = StandInShareReminderCentre(status: status)
+        let model = try await Self.sampleModel(.link, in: drop, reminderCentre: centre)
+        #expect(await model.save())
+        #expect(model.confirmation != nil)
+        #expect(centre.settingsReads == 1)
+        #expect(centre.requests.isEmpty)
     }
 
     // MARK: Pictures of the page
@@ -332,7 +422,9 @@ struct ShareTests {
         for sample in ShareSample.allCases {
             for (look, style, size) in looks {
                 if folder == nil, look != "light" { continue }
-                let model = await sample.model()
+                let drop = ShareDrop(folder: Self.folder())
+                defer { drop.wipe() }
+                let model = try await Self.sampleModel(sample, in: drop)
                 let page = UIHostingController(rootView: SharePage(model: model) { _ in })
                 page.traitOverrides.preferredContentSizeCategory = size
                 let window = UIWindow(windowScene: scene)
@@ -354,11 +446,25 @@ struct ShareTests {
                     }
                     try Self.picture(window, into: folder, as: "\(sample.rawValue)-\(look)-end")
                 }
+                if folder != nil, sample == .link || sample == .photo {
+                    #expect(await model.save())
+                    try await Task.sleep(for: .milliseconds(600))
+                    try Self.picture(window, into: folder, as: "\(sample.rawValue)-saved-\(look)")
+                }
             }
         }
     }
 
     // MARK: Helpers
+
+    static func sampleModel(_ sample: ShareSample, in drop: ShareDrop,
+                            reminderCentre: (any ShareReminderCentre)? = nil) async throws -> ShareModel {
+        if let list = sample.destinations { try drop.writeDestinations(list) }
+        let model = ShareModel(drop: drop, isSample: true, reminderCentre: reminderCentre)
+        if sample == .link { model.instructions = "Read this and file an issue for what we should try." }
+        await model.prepare(sample.raw)
+        return model
+    }
 
     static func picture(_ window: UIWindow, into folder: URL?, as name: String) throws {
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
@@ -413,6 +519,26 @@ struct ShareTests {
             }
         }
     }
+}
+
+@MainActor
+final class StandInShareReminderCentre: ShareReminderCentre {
+    let status: UNAuthorizationStatus
+    private(set) var settingsReads = 0
+    private(set) var requests: [UNNotificationRequest] = []
+    private(set) var pendingRemoved: [[String]] = []
+    private(set) var deliveredRemoved: [[String]] = []
+
+    init(status: UNAuthorizationStatus = .denied) { self.status = status }
+
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        settingsReads += 1
+        return status
+    }
+
+    func add(_ request: UNNotificationRequest) async throws { requests.append(request) }
+    func removePending(_ identifiers: [String]) { pendingRemoved.append(identifiers) }
+    func removeDelivered(_ identifiers: [String]) { deliveredRemoved.append(identifiers) }
 }
 
 /// Stands in for the app's sender: answers by the draft's text, and notes what it was handed.

@@ -31,7 +31,7 @@ struct ProjectHubView: View {
             VStack(spacing: 0) {
                 HubBar(engine: engine, project: project)
                 if shown != fold {
-                    NarrowNote(agent: panes, split: layout.isSplit) { model.hubs.setFold(.conversationFolded, for: projectID) }
+                    NarrowNote(agent: panes, split: layout.isSplit, sideChat: !layout.isSplit && layout.sideChat != nil) { model.hubs.setFold(.conversationFolded, for: projectID) }
                 }
                 if let why = model.hubs.refusals[projectID] {
                     RefusalNote(text: why) { model.hubs.refusals[projectID] = nil }
@@ -54,7 +54,7 @@ struct ProjectHubView: View {
             .navigationSubtitle(layout.isSplit ? "Project · \(layout.panes.count) panes" : "Project")
             // The conversation with the keyboard, for the Conversation menu (#632): the focused pane's while it has it, else
             // the orchestrator's, which the strip writes to when its panel is folded.
-            .onChange(of: orchestratorKeyed ? project.conversation : layout.focusedConversation ?? project.conversation, initial: true) { _, keyed in
+            .onChange(of: orchestratorKeyed ? project.conversation : layout.focusedConversation ?? focusedSideChat(layout) ?? project.conversation, initial: true) { _, keyed in
                 model.hubs.setKeyboard(keyed, for: projectID)
             }
             .onChange(of: shown, initial: true) { _, shown in
@@ -75,7 +75,8 @@ struct ProjectHubView: View {
             }
             #if PI2_DEVELOPMENT
             .onChange(of: HubDrawn.Shown(project: project.id, tab: tab, fold: shown, narrow: narrow, conversation: shown == .conversationFolded ? nil : project.conversation,
-                                         agent: shown == .boardFolded ? nil : layout.focusedConversation, panes: panes, shown: shown == .boardFolded ? [] : layout.conversations), initial: true) { _, drawn in
+                                         agent: shown == .boardFolded ? nil : layout.focusedConversation, panes: panes, shown: shown == .boardFolded ? [] : layout.conversations,
+                                         sideChat: shown == .boardFolded || layout.sideChat == nil ? nil : model.hubs.sideChats[projectID]), initial: true) { _, drawn in
                 HubDrawn.current = drawn
             }
             // The hub of the next project can appear before this one goes.
@@ -91,6 +92,14 @@ struct ProjectHubView: View {
             .background(Theme.window)
             .navigationTitle("pi²")
         }
+    }
+}
+
+extension ProjectHubView {
+    /// The side chat, when its pane has the focus: the conversation the Conversation menu then acts on (#1271).
+    private func focusedSideChat(_ layout: HubLayout) -> Int? {
+        guard let side = layout.sideChat, side == layout.focused else { return nil }
+        return model.hubs.sideChats[projectID]
     }
 }
 
@@ -125,12 +134,15 @@ private struct NarrowNote: View {
     let agent: Bool
     /// Whether there are several panes, which then take the width.
     var split = false
+    /// Whether the one pane is the side chat's (#1271).
+    var sideChat = false
     let showBoard: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "rectangle.righthalf.inset.filled").foregroundStyle(Theme.tx3)
             Text(split ? "The window is too narrow for the conversation beside these panes, so the panes take the width."
+                       : sideChat ? "The window is too narrow for both panels, so the side chat takes the width."
                        : agent ? "The window is too narrow for both panels, so the agent’s conversation takes the width."
                        : "The window is too narrow for both panels, so the board is folded.")
                 .foregroundStyle(Theme.tx2)
@@ -393,7 +405,9 @@ private struct HubConversationPanel: View {
             }
             Group {
                 if let id = project.conversation {
-                    ChatView(engine: engine, id: id, active: active, focusRequest: focusRequest, onFocus: onFocus)
+                    // Beside its message field, the way to ask about the project without telling the orchestrator (#1271).
+                    ChatView(engine: engine, id: id, active: active, focusRequest: focusRequest, onFocus: onFocus,
+                             askAside: model.sideChatRefusal(project.id) == nil ? { model.openSideChat(project.id) } : nil)
                         .id(id)
                 } else {
                     StartingConversation(hubs: model.hubs, engine: engine, project: project)

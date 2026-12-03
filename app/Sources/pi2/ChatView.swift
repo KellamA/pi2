@@ -21,6 +21,11 @@ struct ChatView: View {
     var focusRequest = 0
     /// Called when the message field takes the keyboard while this is not the active pane.
     var onFocus: () -> Void = {}
+    /// The orchestrator's conversation on its hub: a button beside the message field opens the project's side chat
+    /// (#1271).
+    var askAside: (() -> Void)? = nil
+    /// A project's side chat in its pane (#1271): it names no agent, and asks about the project.
+    var sideChat = false
     @Environment(\.inSplitPane) private var inSplitPane
 
     @State private var steer = true
@@ -46,6 +51,8 @@ struct ChatView: View {
     /// The room either side, less in a pane.
     private var inset: CGFloat { inSplitPane ? 12 : 28 }
     private var isChat: Bool { chat || engine.isChat(id) }
+    /// A project's side chat, on its hub or put away in the Archive (docs/projects.md, 6.7): it is never restored.
+    private var isSideChat: Bool { sideChat || state?.sideChat != nil }
     /// Nothing in it yet, and nothing on its way: a message just sent counts, so its page shows it going.
     private var isEmpty: Bool { state != nil && items.isEmpty && !busy && state?.partial == nil && engine.outgoing[id] == nil }
 
@@ -123,7 +130,9 @@ struct ChatView: View {
                 transcript
                 if !requests.isEmpty {
                     ConversationRequests(requests, availableHeight: heightAboveComposer) { item in
-                        InboxCard(engine: engine, item: item, showsSource: true)
+                        // The Inbox calls a waiting `present` a question; Needs you sends its decision with the same id.
+                        let decision = engine.needs.first { $0.id == item.id && $0.blocking && $0.kind == "decision" }
+                        InboxCard(engine: engine, item: item, showsSource: true, decision: decision)
                             .padding(.horizontal, inset).padding(.top, 8)
                     }
                     .frame(maxWidth: isChat ? ChatColumn.width : .infinity)
@@ -138,7 +147,11 @@ struct ChatView: View {
     private var transcript: some View {
         // Until the conversation has come, the page loads beside the request, hidden, and says it is loading meanwhile
         // (ConversationTranscript), rather than show an empty pane that reads as broken.
-        if !isChat, let state, isEmpty {
+        if isSideChat, state != nil, isEmpty {
+            SideChatIntro()
+                .frame(minHeight: 0)
+                .clipped()
+        } else if !isChat, let state, isEmpty {
             AgentIntro(engine: engine, agent: state.agent, isSubChat: parent != nil, projectInstructions: state.projectInstructions, projectInstructionFiles: state.projectInstructionFiles)
                 // In a short pane the introduction gives way, so the message field stays in view.
                 .frame(minHeight: 0)
@@ -225,7 +238,11 @@ struct ChatView: View {
     private var archivedBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "archivebox").foregroundStyle(Theme.tx2)
-            if let root = state?.agent.parent, !engine.archived.contains(where: { $0.id == id }) {
+            if isSideChat {
+                // Put away for good: a new one is opened from the project's hub (docs/projects.md, 6.7).
+                Text("This side chat was put away. You can read it; to ask again, open a side chat from the project’s hub.").foregroundStyle(Theme.tx2)
+                Spacer()
+            } else if let root = state?.agent.parent, !engine.archived.contains(where: { $0.id == id }) {
                 Text("This sub-chat belongs to an archived conversation. Restore that conversation to carry on.").foregroundStyle(Theme.tx2)
                 Spacer()
                 Button("Restore") { engine.perform("conversation.unarchive", ["id": root]) }
@@ -376,9 +393,13 @@ struct ChatView: View {
         return "\(agentName) reads this after its current step."
     }
 
-    private var agentName: String { engine.agent(state?.agent.agentId)?.name ?? "the agent" }
+    private var agentName: String { isSideChat ? "the side chat" : engine.agent(state?.agent.agentId)?.name ?? "the agent" }
 
     private var placeholder: String {
+        if isSideChat {
+            if busy { return steer ? "Add to your question while it answers…" : "Ask next, once it has answered…" }
+            return SideChatWords.placeholder
+        }
         if busy { return steer ? "Steer \(agentName) while it works…" : "Queue a follow-up for \(agentName)…" }
         return parent == nil ? "Message \(agentName)…" : "Message \(agentName) directly…"
     }
@@ -397,7 +418,7 @@ struct ChatView: View {
     private var arrival: some View {
         // A chat's messages are always queued, and its line would only say so.
         if busy, !isChat, let waits = state?.messageWaits {
-            Text(waits.sentence(agent: engine.agent(state?.agent.agentId)?.name ?? "The agent", steer: steer, limit: state?.limitWait))
+            Text(waits.sentence(agent: isSideChat ? "The side chat" : engine.agent(state?.agent.agentId)?.name ?? "The agent", steer: steer, limit: state?.limitWait))
                 .font(.system(size: 11.5))
                 .foregroundStyle(Theme.tx3)
                 .lineLimit(2)
@@ -435,8 +456,11 @@ struct ChatView: View {
                 .foregroundStyle(Theme.tx2)
                 .help("Attach pictures or files. You can also paste them, or drop them on the conversation.")
                 .accessibilityLabel("Attach Files")
+                if let askAside {
+                    SideChatButton(action: askAside)
+                }
                 if isChat, let web = state?.web { ChatWebSwitch(engine: engine, id: id, on: web) }
-                if !isChat, let agent = engine.agent(state?.agent.agentId) {
+                if !isChat, !isSideChat, let agent = engine.agent(state?.agent.agentId) {
                     HStack(spacing: 6) {
                         AgentAvatar(agent: agent, size: 16)
                         // In a narrow pane the name gives way, so that Stop and Send keep their room (#657).

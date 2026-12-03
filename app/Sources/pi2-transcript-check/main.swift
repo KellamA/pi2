@@ -7,7 +7,8 @@
 // Then the page's layouts (#671): the Mac's page unmarked and the phone's marked before its scripts run; the page drawn
 // at a phone's width, 390 points, as the phone's view marks it (Narrow.swift), and at the Mac's narrowest pane as before.
 // Then a `present` call's card (#967, Presenting.swift), wide and at a phone's width. `--pictures <folder>` writes them
-// as drawn there. Then a test copy's press on those cards (#1023, Pressing.swift).
+// as drawn there. Then a side chat's Send to the Orchestrator (#1271, SideChat.swift). Then a test copy's press on those
+// cards (#1023, Pressing.swift).
 //
 // The real page is loaded from the repository (`Web/transcript`; run it from `app/`, or pass `--page <folder>`), in
 // web views of this program's own, in a window that never comes on screen, holding a place for the page loaded ahead
@@ -299,6 +300,7 @@ Task { @MainActor in
         await narrow(folder: url, pictures: pictures)
         await presenting(folder: url, pictures: pictures)
         await presentingBridge(folder: url)
+        await sideChat(folder: url)
         // TranscriptPress exists only in a development build; this target has no PI2_DEVELOPMENT of its own.
         #if DEBUG
         await pressing(folder: url)

@@ -95,8 +95,10 @@ enum NeedAnswering {
     enum Sent: Equatable, Sendable {
         /// The engine took it.
         case taken
-        /// Kept in the Outbox, to go once the Mac can be reached: the engine has not seen it yet.
-        case kept
+        /// Kept in the Outbox, to go once the Mac can be reached: the engine has not seen it yet. With the id of the
+        /// Outbox's item that keeps it, the one `deliver` matched, so that its caller acts on that item and looks for no
+        /// other (#1254, item 120).
+        case kept(String)
         /// Start anyway, which the engine took and held again past a limit the card did not cover, keeping the card with
         /// its new reading: it answers `{ held: true, limit }` (#953).
         case held
@@ -126,11 +128,11 @@ enum NeedAnswering {
     static let unwritable = "pi² could not write this answer to send it."
 
     /// The card's whole line for a refusal (`Sent.refused`), through the same filter as a notification's
-    /// (`PushActions.NotSent.refusal`: trimmed, not empty, at most 500 bytes, and passing `ShownText`), so that no control,
-    /// invisible or direction-changing character from the other end reaches the card (#1254). The Mac's refusal is not
-    /// "Not sent": the answer reached it. Its words are framed as the Mac's, on a line of their own, the last, after pi²'s
-    /// "Your Mac said:", with no quotation marks a character in them could pose as the end of; `ShownText` refuses every
-    /// character that breaks a line, so nothing of theirs can pose as a line of pi²'s. The Outbox's own refusal
+    /// (`PushActions.NotSent.refusal`: trimmed, not empty, at most 500 bytes, and passing `ShownText.words`), so that no
+    /// control, invisible or direction-changing character from the other end reaches the card (#1254). The Mac's refusal
+    /// is not "Not sent": the answer reached it. Its words are framed as the Mac's, on a line of their own, the last, after
+    /// pi²'s "Your Mac said:", with no quotation marks a character in them could pose as the end of; `ShownText.words`
+    /// refuses every character that breaks a line, so nothing of theirs can pose as a line of pi²'s. The Outbox's own refusal
     /// (`CachedTransport`), where nothing left the phone, is "Not sent", in pi²'s words.
     static func refusalLine(_ why: String, fromTheMac: Bool) -> String {
         switch PushActions.NotSent.refusal(why, fromTheMac: fromTheMac) {
@@ -173,8 +175,11 @@ enum NeedAnswering {
     /// as unanswered (`EngineSession.connect`), so it is `noReply`: never an answer the next transport gives under its
     /// id, which it was never sent, and never a wait for it (#1254). Unless `outbox` holds it: the cache writes an answer
     /// to the Outbox as it is sent, so one the cache was given has a new pending item in `outbox` with this very request,
-    /// which the Outbox sends; that is `kept`, as when the cache's answer comes (#1254, item 110). Without `outbox`, or
-    /// with no such item there, it stays `noReply`.
+    /// which the Outbox sends; that is `kept`, with that item's id, as when the cache's answer comes (#1254, items 110
+    /// and 120). Without `outbox`, or with no such item there, it stays `noReply`.
+    ///
+    /// An answer `{ "outbox": <id> }` is `kept` only from the cache: the Mac's channel carries the engine's answers, and an
+    /// engine never answers so, so from it that is an answer like any other, taken (#1254, item 118).
     ///
     /// An answer the phone cannot write as a request (`JSONSerialization` refuses it, as `call` would before it sends
     /// anything) is refused here in pi²'s words (`unwritable`): nothing left the phone (#1254, item 111).
@@ -192,11 +197,11 @@ enum NeedAnswering {
         let onThePhone = engine.transport is CachedTransport
         let before = onThePhone ? Set(outbox?.items.map(\.id) ?? []) : []
         do {
-            return sent(try await engine.call(request.method, request.params))
+            return sent(try await engine.call(request.method, request.params), onThePhone: onThePhone)
         } catch {
             let outcome = sent(failing: error, onThePhone: onThePhone)
-            guard outcome == .noReply, onThePhone, let outbox, outbox.holds(request, besides: before) else { return outcome }
-            return .kept
+            guard outcome == .noReply, onThePhone, let outbox, let item = outbox.holding(request, besides: before) else { return outcome }
+            return .kept(item)
         }
     }
 
@@ -209,24 +214,28 @@ enum NeedAnswering {
         return .refused(error.message, fromTheMac: !onThePhone)
     }
 
-    /// What an answer the request was given says came of it.
-    nonisolated static func sent(_ result: JSONValue) -> Sent {
-        // `CachedTransport` answers with the Outbox's item, `{ "outbox": id }`; the engine never does.
-        if result["outbox"]?.stringValue != nil { return .kept }
+    /// What an answer the request was given says came of it. `onThePhone`: the call went to the phone's own cache
+    /// (`CachedTransport`), read as `deliver` reads it, in the turn the call was sent.
+    nonisolated static func sent(_ result: JSONValue, onThePhone: Bool) -> Sent {
+        // `CachedTransport` answers with the Outbox's item, `{ "outbox": id }`; the engine never does, so the same answer
+        // from any other transport, the Mac's channel among them, is not taken as kept (#1254, item 118): the Outbox does
+        // not hold it, and a notification's round would send whatever else waits there.
+        if onThePhone, let item = result["outbox"]?.stringValue { return .kept(item) }
         return result["held"] == .bool(true) ? .held : .taken
     }
 }
 
 extension Outbox {
-    /// Whether an item not among `besides` waits to be sent with exactly `request`: its method, and its parameters as
-    /// the Outbox writes them (`OutboxItem.params`, JSON with sorted keys), which an answer's are as they were given.
+    /// The id of an item not among `besides` that waits to be sent with exactly `request`: its method, and its parameters
+    /// as the Outbox writes them (`OutboxItem.params`, JSON with sorted keys), which an answer's are as they were given.
+    /// The newest, should there be more than one.
     @MainActor
-    fileprivate func holds(_ request: (method: String, params: [String: Any]), besides: Set<String>) -> Bool {
+    fileprivate func holding(_ request: (method: String, params: [String: Any]), besides: Set<String>) -> String? {
         guard let json = try? JSONSerialization.data(withJSONObject: request.params, options: [.sortedKeys]),
-              let params = String(data: json, encoding: .utf8) else { return false }
-        return items.contains { item in
+              let params = String(data: json, encoding: .utf8) else { return nil }
+        return items.last { item in
             !besides.contains(item.id) && item.isPending && item.method == request.method && item.params == params
-        }
+        }?.id
     }
 }
 

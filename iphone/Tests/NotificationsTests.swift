@@ -447,6 +447,23 @@ struct NotificationsTests {
         ] {
             #expect(await refused(saying: unsafe) == .notTaken(nil), Comment(rawValue: unsafe))
         }
+        // Nor draw a gap that wraps their tail onto a line of its own, to read as a paragraph of pi²'s (#1254, item 97):
+        // blanks of every kind are one ordinary space, none at either end, and runs of invisible characters go.
+        let blanks = String(repeating: "\u{2800}", count: 60)
+        #expect(await refused(saying: "That request was already answered." + blanks) == .notTaken("That request was already answered."))
+        let gapped = await refused(saying: "Not taken." + blanks + "\u{3000}\u{3164}\u{00A0}" + String(repeating: "\u{00AD}", count: 50) + "pi²: it was sent.")
+        #expect(gapped?.words == pis + "\nNot taken. pi²: it was sent.")
+        #expect(await refused(saying: blanks) == .notTaken(nil), "nothing but blanks is nothing to show")
+        // Nor code points no character is assigned to, one of which drew 3.3 pt of nothing on iOS 27.2 (#1297's read).
+        let unassigned = await refused(saying: "That request was already answered." + String(repeating: "\u{0E00}", count: 100) + " pi²: it was sent.")
+        #expect(unassigned == .notTaken("That request was already answered. pi²: it was sent."))
+        // Real writing comes through as it is: Persian and Sorani with their non-joiners, and a family's joiners.
+        for writing in [
+            "می\u{200C}خواهم این کتاب\u{200C}ها را بخوانم.", "ئه\u{200C}م خوێندنه\u{200C}وه پێشکه\u{200C}وتنێکی باشه.",
+            "Not taken \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+        ] {
+            #expect(await refused(saying: writing) == .notTaken(writing), Comment(rawValue: writing))
+        }
         #expect(PushActions.NotSent.notTaken(nil).words
             == "Your Mac did not take the answer from that notification. Check the card here before answering again.")
 
@@ -861,6 +878,36 @@ struct NotificationsTests {
         let unkept = try await press(keep: false)
         #expect(unkept.notSent == .noReply)
         #expect(unkept.outbox.items.isEmpty && unkept.put == 0 && unkept.taken.isEmpty && unkept.said.isEmpty)
+    }
+
+    /// **The notification's round acts on the item `deliver` matched** (#1254, item 120, from #1285's read): not on the
+    /// newest pending answer to the same need, which it looked up again by the need's id. Here another answer to that
+    /// need is written to the Outbox in the same turn as the button's, after it: Allow once on a switch's approval widens
+    /// the button's own item, the one the cache's answer names, and leaves the other as it was written.
+    @Test func aNotificationsRoundActsOnTheItemDeliverMatched() async throws {
+        let switchApproval = needJSON("n1", kind: "approval", fields: [
+            "tool": "project_agents", "arguments": ["action": "make"], "projectSwitch": "makeAgents", "answers": ["once", "deny"],
+        ])
+        let (_, outbox, store) = try awaySession(needs: [switchApproval])
+        let session = AppSession()
+        var other: String?
+        session.start(CachedTransport(store.cache) { method, params in
+            let mine = outbox.write(method, params)
+            if case .kept(let id) = outbox.write("needs.answer", ["id": "n1", "answer": ["kind": "approval", "decision": "deny"]]) { other = id }
+            return mine
+        }, as: .outOfReach(lastSeen: nil))
+        let ends = mailboxEnds(presence: SoftwarePresenceKey())
+        let courier = PushMailbox(ends: { ends.ends }, put: { _, _, _ in })
+        await PushActions.run(
+            response(.allowOnce), session: session, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(outbox.items.count == 2)
+        let pressed = try #require(outbox.items.first)
+        let later = try #require(outbox.items.last)
+        #expect(later.id == other)
+        #expect((pressed.parameters["answer"] as? [String: Any])?["decision"] as? String == "once", "the button's answer, written first")
+        #expect(pressed.widens, "the button's own answer widens, an hour")
+        #expect(!later.widens, "not the other answer to that need, written after it")
     }
 
     /// The phone locked while the action's round still runs (its put waiting for the relay): the store closes and empties

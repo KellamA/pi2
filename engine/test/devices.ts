@@ -20,6 +20,7 @@ import { tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { crc32, deflateSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -38,10 +39,31 @@ import { forgetEverySecret, forgetSecrets, knowSecrets, LEAST_SECRET, RETIRED_KE
 const AIZA_RUN = `${"AIza"}SyD3noiseNoiseNoise0123456789abcdefg`;
 /** `text` made a whole number of base64's four characters. */
 const pad = (text: string) => text + "A".repeat((4 - (text.length % 4)) % 4);
+
+/** A black PNG of `width`×`height`, whole; or (`body` false) its header alone, which is all presenting reads of it. */
+function png(width: number, height: number, body = true): Buffer {
+	const chunk = (type: string, data: Buffer) => {
+		const length = Buffer.alloc(4);
+		length.writeUInt32BE(data.length);
+		const typed = Buffer.concat([Buffer.from(type, "latin1"), data]);
+		const check = Buffer.alloc(4);
+		check.writeUInt32BE(crc32(typed));
+		return Buffer.concat([length, typed, check]);
+	};
+	const header = Buffer.alloc(13);
+	header.writeUInt32BE(width, 0);
+	header.writeUInt32BE(height, 4);
+	header[8] = 8;
+	header[9] = 2;
+	const parts = [Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header)];
+	if (body) parts.push(chunk("IDAT", deflateSync(Buffer.alloc((width * 3 + 1) * height))));
+	parts.push(chunk("IEND", Buffer.alloc(0)));
+	return Buffer.concat(parts);
+}
 import { offerFolders } from "../src/answers.ts";
 import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { deviceRequestsListed, MAX_OTHER_FROM_A_DEVICE } from "../src/answers.ts";
-import { NOT_PRESENTED } from "../src/presented.ts";
+import { DELETED_TO_A_DEVICE, NO_SVG_TO_A_DEVICE, NOT_PRESENTED, pictureSize, tooLargeForAPhone } from "../src/presented.ts";
 import { forTheHelper } from "../src/answers.ts";
 import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
@@ -52,8 +74,10 @@ import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
+import { blanksCollapsed, logLine, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
+import { SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
 
 /**
@@ -258,16 +282,19 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	assert.equal(deviceMay("remote.presenceKey", {}, relay), "no");
 	step("a new Face ID key is accepted or refused on the Mac alone, by any path, and offered through pi² Remote alone");
 
-	// Presenting's requests (#963, design/presenting.md): a phone reads presented.picture alone, as conversation.image,
-	// with a channel and unlogged; the app's host role, the network switch, the window's list, a page's list of files and
+	// Presenting's requests (#963, design/presenting.md): a phone reads presented.picture and, since #1213, presented.list,
+	// as conversation.image, with a channel and unlogged; the app's host role, the network switch, a page's list of files and
 	// its files are the Mac's by every path. On the socket, the host role and the switch are the app's alone, the four reads open.
 	const picture = { id: 1, presentation: "p", version: 1, item: 0 };
-	assert.deepEqual(devicePlacement("presented.picture"), { list: "FROM_A_DEVICE", why: "reading: a picture an agent presented, or a page's snapshot, as conversation.image is (#946)" });
-	for (const path of ["relay", "home", "direct"] as const) assert.equal(deviceMay("presented.picture", picture, { ...relay, path }), "yes", `presented.picture by ${path}`);
-	assert.equal(deviceMay("presented.picture", picture, { ...relay, path: "mailbox" }), "no", "reading needs a channel");
-	assert.equal(deviceLogged("presented.picture", picture), false, "reading is not logged");
-	assert.equal(personOnly("presented.picture", picture), undefined);
-	const presentingMacOnly = { "present.register": "the app's host role", "present.drawn": "the app's host role", "presented.list": "presenting's window, the Mac's for now", "presented.file": "a presented page's files, the Mac's for now", "presented.page": "a presented page's list of files, the Mac's for now", "presented.network": "a presented page's network switch, the person's setting at the Mac" };
+	assert.deepEqual(devicePlacement("presented.picture"), { list: "FROM_A_DEVICE", why: "reading: a picture an agent presented, or a page's snapshot, as conversation.image is (#946); a phone is given a copy the Mac makes at its size, never the file (#1213)" });
+	assert.deepEqual(devicePlacement("presented.list"), { list: "FROM_A_DEVICE", why: "reading: a conversation's presentations, as its transcript shows them, for the phone's card (#1213)" });
+	for (const method of ["presented.picture", "presented.list"]) {
+		for (const path of ["relay", "home", "direct"] as const) assert.equal(deviceMay(method, picture, { ...relay, path }), "yes", `${method} by ${path}`);
+		assert.equal(deviceMay(method, picture, { ...relay, path: "mailbox" }), "no", `${method}: reading needs a channel`);
+		assert.equal(deviceLogged(method, picture), false, `${method}: reading is not logged`);
+		assert.equal(personOnly(method, picture), undefined);
+	}
+	const presentingMacOnly = { "present.register": "the app's host role", "present.drawn": "the app's host role", "presented.file": "a presented page's files, the Mac's for now", "presented.page": "a presented page's list of files, the Mac's for now", "presented.network": "a presented page's network switch, the person's setting at the Mac" };
 	for (const [method, why] of Object.entries(presentingMacOnly)) {
 		assert.deepEqual(devicePlacement(method), { list: "MAC_ONLY", why }, method);
 		for (const path of ["relay", "home", "direct", "mailbox"] as const) {
@@ -276,7 +303,7 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	}
 	for (const method of ["present.register", "present.drawn", "presented.network"]) assert.equal(personOnly(method, { ...picture, allow: false }), SETTINGS_ONLY_IN_THE_APP, `${method} on the socket is the app's alone`);
 	for (const method of ["presented.list", "presented.file", "presented.page"]) assert.equal(personOnly(method, picture), undefined, `${method} on the socket is open to any, as reading`);
-	step("presenting's requests: a phone may send presented.picture alone, with a channel, as reading; the other six are the Mac's by every path, and three the app's alone on the socket");
+	step("presenting's requests: a phone may send presented.picture and presented.list, with a channel, as reading; the other five are the Mac's by every path, and three the app's alone on the socket");
 }
 
 // ---- Readers, masking, what a device is sent
@@ -3870,6 +3897,51 @@ try {
 		assert.equal((await ask(method, params)).error, ONLY_ON_THE_MAC, method);
 	}
 	assert.deepEqual((await ask("agents.allowEverything", { id: "forge", on: false })).result, {}, "turning it off is the device's too");
+	// An open side chat is the Mac's for now (projects.md 6.7, #1271): every request of a device that names one, by its
+	// number or by a submission in it, is refused with the same words, before its handler; one put away is the Archive's.
+	const sideProject = await app.call("projects.create", { folder: null, name: "Side" });
+	const { id: sideChat } = await app.call("sideChat.open", { projectId: sideProject.id });
+	const { submissionId: sideSubmission } = await app.call("submit", { id: sideChat, text: "A question asked at the Mac." });
+	const naming: [string, Record<string, unknown>][] = [
+		["conversation.open", { id: sideChat }],
+		["conversation.older", { id: sideChat }],
+		["conversation.close", { id: sideChat }],
+		["conversation.image", { id: sideChat, entryId: 1, index: 0 }],
+		["conversation.export", { id: sideChat }],
+		["conversations.shown", { ids: [sideChat] }],
+		["submission.get", { id: sideChat, submissionId: sideSubmission }],
+		["submit", { id: sideChat, text: "From the phone" }],
+		["continue", { id: sideChat }],
+		["abort", { id: sideChat }],
+		["withdraw", { submissionId: sideSubmission }],
+		["conversation.compact", { id: sideChat }],
+		["conversation.reset", { id: sideChat }],
+		["conversation.edit", { id: sideChat, entryId: 1, text: "x" }],
+		["conversation.version", { id: sideChat, entryId: 1, version: 0 }],
+		["conversation.retry", { id: sideChat }],
+		["conversation.rename", { id: sideChat, title: "Renamed from the phone" }],
+		["conversation.pin", { id: sideChat, pinned: true }],
+		["conversation.dismissCompactionError", { id: sideChat, errorId: "x" }],
+		["conversation.carryOn", { id: sideChat, model: { provider: "demo", modelId: "demo-1" }, since: 0 }],
+		["conversation.archive", { id: sideChat }],
+		["conversation.configure", { id: sideChat, thinkingLevel: "low" }],
+		["conversation.fork", { id: sideChat, entryId: 1 }],
+		["conversation.unarchive", { id: sideChat }],
+		["conversation.delete", { id: sideChat }],
+		["files.preview", { id: sideChat, path: "README.md" }],
+		["presented.picture", { id: sideChat, presentation: "p1", version: 1, item: "i1" }],
+		["wakes.cancel", { conversationId: sideChat }],
+		["wakes.resume", { conversationId: sideChat }],
+		["reports.wake", { projectId: sideProject.id, chats: [sideChat], when: "each" }],
+		["projects.restoreConversation", { id: sideChat, dryRun: true }],
+		["chat.continueWithAgent", { id: sideChat, agentId: "forge" }],
+	];
+	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, SIDE_CHAT_REFUSALS.device, `${method} of an open side chat`);
+	assert.equal(app.events.library?.archived?.some((row: any) => row.id === sideChat), false, "none of it reached the side chat");
+	assert.ok("result" in (await ask("conversation.export", { id: sideProject.conversation })), "another conversation of the project is the device's as before");
+	await app.call("conversation.archive", { id: sideChat });
+	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
+	await ask("conversation.close", { id: sideChat });
 	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
 	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.
 	const forgeInstructions = app.events.agents?.agents?.find((agent: any) => agent.id === "forge")?.instructions;
@@ -4190,6 +4262,89 @@ try {
 		assert.notEqual(app.devicesEvents.at(-1).devices.find((one: any) => one.id === gone.id)?.revokedAt ?? null, null, "the replaced device is revoked");
 		await app.call("devices.revoke", { device: replacement.id });
 		step("a device replaced by a new pairing has the push settings stored for it dropped at once, as a revoked device's are");
+	}
+
+	// ---- What a phone is given of what an agent presented (#1213): the records, masked, the event while it has the
+	// conversation open, and each picture only as the Mac's copy, at most 2,048 pixels a side; never an SVG, nor a copy of
+	// an original past 67,108,864 pixels. A device that has not opened the conversation, or was revoked, is sent no event,
+	// and a deleted conversation's presentations are refused.
+	{
+		const attachNew = async (name: string) => {
+			const device = await pairNew(name);
+			const binding = randomBytes(32);
+			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+			const id = (await remote.call("remote.attach", { attach: device.attach({ pairing: remote.pairing, challenge, binding }), binding: b64url(binding), path: "relay" })).result.session as string;
+			await until(`${name}'s greeting`, () => remote.sessionLines.get(id)?.some((line) => line.event === "device"));
+			return { device, session: id };
+		};
+		const watcher = await attachNew("Watcher's iPhone");
+		const stranger = await attachNew("Stranger's iPhone");
+		const wide = join(work, "presented-wide.png");
+		writeFileSync(wide, png(3000, 1000));
+		const vector = join(work, "presented-vector.svg");
+		writeFileSync(vector, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>');
+		const huge = join(work, "presented-huge.png");
+		writeFileSync(huge, png(9000, 9000, false));
+		const presentIn = async (conversation: number, args: Record<string, unknown>) => {
+			const made = () => app.conversations.get(conversation)?.items.filter((item: any) => item.kind === "tool" && item.name === "present") ?? [];
+			const before = made().length;
+			await app.call("submit", { id: conversation, text: `/tool present ${JSON.stringify(args)}` });
+			const result = await app.until("the presentation", () => made()[before]);
+			assert.equal(result.isError, false, result.text);
+		};
+		const { id: showing } = await app.call("conversation.create", { agentId: "forge" });
+		await app.call("conversation.open", { id: showing });
+		await ask("conversation.open", { id: showing });
+		await remote.inSession(watcher.session, "conversation.open", { id: showing });
+		const eventsIn = (one: string, from = 0) => (remote.sessionLines.get(one) ?? []).slice(from).filter((line) => line.event === "conversation.presented");
+		await presentIn(showing, { title: "Three", items: [{ path: wide, caption: `caption ${AIZA_RUN}` }, { path: vector }, { path: huge }] });
+		const first = await until("the presentation's event on the phone", () => eventsIn(session).find((line) => line.id === showing && line.record.versions.length === 1));
+		assert.equal(first.record.id, "p1");
+		assert.equal(first.record.versions[0].items[0].caption, `caption ${KEY_HIDDEN}`, "masked as every event");
+		await until("the event on the watcher's phone, which has the conversation open", () => eventsIn(watcher.session).some((line) => line.id === showing));
+		assert.deepEqual(eventsIn(stranger.session), [], "and none on a phone that has not opened it");
+		// presented.list: the records the app reads, masked.
+		const listed = (await ask("presented.list", { id: showing })).result;
+		const onTheMac = await app.call("presented.list", { id: showing });
+		assert.equal(onTheMac.items[0].versions[0].items[0].caption, `caption ${AIZA_RUN}`);
+		assert.equal(JSON.stringify(listed), JSON.stringify(onTheMac).replace(AIZA_RUN, KEY_HIDDEN), "the Mac's answer, masked");
+		// presented.picture: the Mac's copy of the pixels, 2,048 on its longer side, kept with the conversation; the
+		// original to the Mac's app.
+		const ofShowing = { id: showing, presentation: "p1", version: 1 };
+		const copy = (await ask("presented.picture", { ...ofShowing, item: 0 })).result;
+		assert.equal(copy.mimeType, "image/png");
+		const copied = Buffer.from(copy.data, "base64");
+		assert.deepEqual(pictureSize(copied, "image/png"), { width: 2048, height: 683 }, "at most 2,048 pixels a side, in the original's proportions");
+		const original = readFileSync(wide);
+		assert.ok(!copied.equals(original), "not the original's bytes");
+		assert.ok(copied.equals(readFileSync(join(home, "presented", String(showing), "phone", createHash("sha256").update(original).digest("hex")))), "the copy kept with the conversation");
+		assert.deepEqual(await app.call("presented.picture", { ...ofShowing, item: 0 }), { mimeType: "image/png", data: original.toString("base64") }, "the Mac's app is given the original");
+		assert.equal((await ask("presented.picture", { ...ofShowing, item: 1 })).error, NO_SVG_TO_A_DEVICE, "an SVG is never sent to a phone");
+		assert.equal((await ask("presented.picture", { ...ofShowing, item: 2 })).error, tooLargeForAPhone(9000, 9000), "nor a copy made of an original over 67,108,864 pixels");
+		assert.equal((await app.call("presented.picture", { ...ofShowing, item: 2 })).mimeType, "image/png", "which the Mac's app is given");
+		// A presentation of another conversation is not this one's.
+		const { id: other } = await app.call("conversation.create", { agentId: "forge" });
+		await app.call("conversation.open", { id: other });
+		await presentIn(other, { title: "One", items: [{ path: wide }] });
+		await presentIn(other, { title: "Two", items: [{ path: wide }] });
+		assert.equal((await ask("presented.picture", { id: other, presentation: "p2", version: 1, item: 0 })).result.mimeType, "image/png");
+		assert.equal((await ask("presented.picture", { id: showing, presentation: "p2", version: 1, item: 0 })).error, NOT_PRESENTED, "p2 is the other conversation's");
+		assert.deepEqual(eventsIn(session).filter((line) => line.id === other), [], "nor is a phone that has not opened it sent its events");
+		// A new version reaches the phones that have the conversation open, but none revoked.
+		await app.call("devices.revoke", { device: watcher.device.id });
+		await until("the watcher's session closed", () => app.devicesEvents.at(-1)?.sessions.every((one: any) => one.session !== watcher.session));
+		const watcherBefore = remote.sessionLines.get(watcher.session)?.length ?? 0;
+		const phoneBefore = remote.sessionLines.get(session)!.length;
+		await presentIn(showing, { title: "Three, again", items: [{ path: wide }], update: "p1" });
+		await until("version 2's event on the phone", () => eventsIn(session, phoneBefore).some((line) => line.id === showing && line.record.versions.length === 2));
+		assert.deepEqual(eventsIn(watcher.session, watcherBefore), [], "a revoked device is sent nothing");
+		assert.deepEqual(eventsIn(stranger.session), [], "nor a phone that has not opened the conversation");
+		// A deleted conversation's presentations are refused to a phone; their files went with it.
+		await app.call("conversation.delete", { id: other });
+		assert.equal((await ask("presented.list", { id: other })).error, DELETED_TO_A_DEVICE);
+		assert.equal((await ask("presented.picture", { id: other, presentation: "p1", version: 1, item: 0 })).error, DELETED_TO_A_DEVICE);
+		await app.call("devices.revoke", { device: stranger.device.id });
+		step("from the phone: presented.list is the Mac's answer masked; presented.picture a copy of 2,048 pixels on its longer side, kept with the conversation, and the original to the Mac's app; an SVG, an original over 67,108,864 pixels, another conversation's presentation and a deleted conversation's refused; conversation.presented reaches the phones that have the conversation open, masked, and neither one that has not nor one revoked");
 	}
 
 	// ---- A request for more reach whose text hides a character (#1116, its read's 2.2): the engine's own gate, on a live
@@ -4794,6 +4949,59 @@ try {
 		const { shown: pushed } = await import("../src/pushes.ts");
 		for (const [what, character] of splitters) assert.equal(pushed(`a${character}b`, 100).text, "ab", `a push takes out ${what} too: one set`);
 		assert.equal(pushed("one\u2028two", 100).text, "one\ntwo", "and keeps its lines");
+		// What draws as a blank (#1254, item 97): on one line, a run of blanks of any kind is one ordinary space, and none is
+		// left at either end, so a phone's words cannot push the rest of a line out of sight or onto a line of its own: the
+		// same cases RemoteKit's ShownText.words is held to (pi2-remote-check), and the same blanks, every code point checked.
+		const sharedWords = JSON.parse(readFileSync(new URL("../../app/Sources/pi2-remote-check/vectors/shown-words.json", import.meta.url), "utf8")) as { blanks: string[]; cases: { about: string; given: string; shown: string }[] };
+		const sharedBlanks = new Set(sharedWords.blanks.map((hex) => Number.parseInt(hex, 16)));
+		assert.ok(sharedBlanks.size >= 20 && sharedWords.cases.length >= 10, "the shared vectors are read");
+		const blankUnlike: string[] = [];
+		for (let point = 0; point <= 0x10ffff; point++) {
+			if (point >= 0xd800 && point <= 0xdfff) continue;
+			// A blank between two letters is one space; anything else is as it was, taken out, or a space for a control or a
+			// line break, which are no blanks (the phone refuses them), so `a`, the character and `b` say which.
+			const character = String.fromCodePoint(point);
+			const blank = blanksCollapsed(unhidden(`a${character}${character}b`)) === "a b" && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(character);
+			if (blank !== sharedBlanks.has(point)) blankUnlike.push(point.toString(16));
+		}
+		assert.deepEqual(blankUnlike, [], "the log's one line takes exactly the shared blanks for blanks, RemoteKit's");
+		for (const { about, given, shown } of sharedWords.cases) assert.equal(logLine(given), shown, about);
+		// Every code point with no character assigned, every private-use one and U+FFFC is taken out of one line, wherever it
+		// is (#1297's read: U+0E00 drew as a blank gap); a push keeps them, as it keeps its blanks.
+		for (let point = 0; point <= 0x10ffff; point++) {
+			const character = String.fromCodePoint(point);
+			if ((point < 0xd800 || point > 0xdfff) && /[\p{Cn}\p{Co}\uFFFC]/u.test(character) && unhidden(`a${character}b`) !== "ab") assert.fail(`U+${point.toString(16)} is kept on one line`);
+		}
+		// The masks see a known secret as it was kept, its blanks as they were: blanks are collapsed only after them
+		// (#1297's read: "hunter two22" was logged where "•••" had been).
+		knowSecrets("variables/item-97", ["hunter\u00A0two22", "Wq7  zp9Kx#mLxr4  Ty"]);
+		assert.equal(summarize("conversation.rename", { title: "hunter\u00A0two22" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "a known secret with a no-break space in its head and its foot is masked");
+		assert.equal(summarize("conversation.rename", { title: "Wq7  zp9Kx#mLxr4  Ty" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "and one with two spaces in each");
+		forgetSecrets("variables/item-97");
+		// Nor does cleaning take out of a known secret, before the masks see it, a character it holds in its head and its foot
+		// (#1297's second read: "hunter\uF8FFtwo22" was logged as "huntertwo22"): the log's line is masked as it came first.
+		// A push too, for the zero-width one its own cleaning takes out.
+		for (const [what, inside] of [["U+F8FF, Apple's private-use logo", "\uF8FF"], ["U+E000, private use", "\uE000"], ["U+FFFC", "\uFFFC"], ["U+0378, unassigned", "\u0378"], ["U+200B, a zero-width space", "\u200B"]]) {
+			const value = `hunter${inside}two22`;
+			knowSecrets("variables/item-97-inside", [value]);
+			assert.equal(summarize("conversation.rename", { title: value }), `Renamed a conversation to “${SECRET_HIDDEN}”`, `a known secret holding ${what} is masked as a title`);
+			assert.equal(logLine(`Could not open ${value}`), `Could not open ${SECRET_HIDDEN}`, `and as a why (logDevice's \`logLine\`), ${what}`);
+			const inPush = pushed(value, 100);
+			assert.ok(inPush.text === SECRET_HIDDEN && inPush.masked, `and in a push, ${what}: ${JSON.stringify(inPush)}`);
+			forgetSecrets("variables/item-97-inside");
+		}
+		// A key no one told the engine of, which a planted private-use character keeps from starting a word once taken out.
+		assert.equal(logLine(`de\uE000${"sk"}-a1B2c3D4e5F6g7H8i9J0`), `de${KEY_HIDDEN}`, "an sk- key after a private-use character is masked");
+		// What the masks find in the text as it came never leaves part of a key behind its mark: a key a zero-width space
+		// splits, its head a key's shape alone, is hidden whole, as a line of the log and in a push (masking the text as it
+		// came, then cleaning it, would show "[key hidden]SplitByAZeroWidthSpace0123456789").
+		const splitKey = `${"sk"}-ant-api03-aKeyShapedString\u200BSplitByAZeroWidthSpace0123456789`;
+		assert.equal(logLine(`a ${splitKey} b`), `a ${KEY_HIDDEN} b`, "a split key's tail is hidden with it in the log");
+		assert.equal(pushed(`a ${splitKey} b`, 100).text, `a ${KEY_HIDDEN} b`, "and in a push");
+		const posing = `That request was already answered.${"\u2800".repeat(60)}`;
+		assert.equal(summarize("conversation.rename", { title: posing }), "Renamed a conversation to “That request was already answered. ”", "60 braille blanks after a phone's title: one space");
+		assert.equal(summarize("conversation.rename", { title: `a\u2003\u2800\u3000 \u00A0\u3164\u00AD\u202Fb` }), "Renamed a conversation to “a b”", "a run of blanks of mixed kinds is one space");
+		assert.equal(pushed(`npm  test\u2800`, 100).text, "npm  test\u2800", "a push keeps its blanks: it shows lines of its own, and a command's spaces are what it runs");
 
 		// The log of a store of this test's own, for what only logDevice decides.
 		const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "log997-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
@@ -5103,7 +5311,9 @@ try {
 		step("a picture whose base64 holds a key-shaped run comes back to the phone byte for byte from conversation.image, as to the Mac's app; the same run typed is still masked");
 	}
 
-	// ---- A presented picture whose base64 holds a key-shaped run comes to the phone whole too (#946, PICTURE_ANSWERS)
+	// ---- A presented picture whose base64 holds a key-shaped run comes to the phone whole too (#946, PICTURE_ANSWERS):
+	// the phone's copy the Mac keeps (#1213), here one put in its place whose base64 holds the run, since a copy sips
+	// makes cannot be made to hold it
 	{
 		// A PNG's signature and header (33 bytes) and three more, so that what follows starts a base64 group of its own.
 		const header = Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"), Buffer.from([0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0]), Buffer.alloc(4), Buffer.alloc(3)]);
@@ -5119,16 +5329,19 @@ try {
 		const result = await app.until("the presentation", () => tools()[0]);
 		assert.equal(result.isError, false, result.text);
 		const picture = { id: shown, presentation: "p1", version: 1, item: 0 };
+		const copy = Buffer.concat([header, Buffer.from(pad(AIZA_RUN), "base64"), randomBytes(3000)]);
+		mkdirSync(join(home, "presented", String(shown), "phone"), { recursive: true });
+		writeFileSync(join(home, "presented", String(shown), "phone", createHash("sha256").update(bytes).digest("hex")), copy);
 		const before = remote.sessionLines.get(session)!.length;
 		const got = await ask("presented.picture", picture);
 		assert.equal(got.result.mimeType, "image/png");
-		assert.ok(got.result.data === data, `byte for byte: ${got.result.data.length} characters of ${data.length}`);
-		assert.deepEqual(await app.call("presented.picture", picture), { mimeType: "image/png", data }, "as the Mac's app gets it");
+		assert.ok(got.result.data === copy.toString("base64"), `the kept copy, byte for byte: ${got.result.data.length} characters of ${copy.toString("base64").length}`);
+		assert.deepEqual(await app.call("presented.picture", picture), { mimeType: "image/png", data }, "and the Mac's app gets the original");
 		// What is not such a picture is masked as any answer: the item's caption, in what the phone is sent of the call.
 		await ask("conversation.open", { id: shown });
 		const line = await until("the presentation in the phone's transcript", () => remote.sessionLines.get(session)!.slice(before).find((one) => one.event === "conversation" && one.id === shown && JSON.stringify(one).includes("caption ")));
 		assert.ok(JSON.stringify(line).includes(`caption ${KEY_HIDDEN}`) && !JSON.stringify(line).includes(AIZA_RUN), "the caption's run is masked");
-		step("a presented picture whose base64 holds a key-shaped run comes to the phone byte for byte from presented.picture, as to the Mac's app; its caption's run is masked");
+		step("a presented picture's copy whose base64 holds a key-shaped run comes to the phone byte for byte from presented.picture, and the original to the Mac's app; its caption's run is masked");
 	}
 
 	// ---- A typed text over 64 MiB (#919), which since #924 only the Mac's own app may send: taken, and its echo to a
@@ -5320,14 +5533,16 @@ try {
 		step("from the phone: the folders offered, a project made from one by its exact text, refused by the device row from any other (a link to one, a parent) and by the handler from one gone since, a linked file shown masked, and logged");
 	}
 
-	// ---- Presenting's requests from the phone (#963, #946): presented.picture passes the device row to its handler, which
-	// answers as it answers the app (a conversation it does not know); the others are refused before any handler, with the
-	// words every request kept to the Mac gets, and logged as refused. engine/test/presented.ts has what the handlers do.
+	// ---- Presenting's requests from the phone (#963, #946, #1213): presented.list and presented.picture pass the device
+	// row to their handlers, which answer as they answer the app (a conversation they do not know); the others are refused
+	// before any handler, with the words every request kept to the Mac gets, and logged as refused. engine/test/presented.ts
+	// has what the handlers do.
 	{
 		const picture = { id: 99_999, presentation: "p1", version: 1, item: 0 };
-		assert.equal((await ask("presented.picture", picture)).error, "Unknown conversation: 99999", "presented.picture reaches its handler");
+		for (const method of ["presented.picture", "presented.list"]) assert.equal((await ask(method, picture)).error, "Unknown conversation: 99999", `${method} reaches its handler`);
 		assert.equal((await ask("presented.picture", { ...picture, id: plain })).error, NOT_PRESENTED, "and is refused by that conversation's record");
-		const macOnly = ["present.register", "present.drawn", "presented.list", "presented.file", "presented.page", "presented.network"];
+		assert.deepEqual((await ask("presented.list", { id: plain })).result, { items: [] }, "a conversation that presented nothing");
+		const macOnly = ["present.register", "present.drawn", "presented.file", "presented.page", "presented.network"];
 		for (const method of macOnly) assert.equal((await ask(method, { ...picture, path: "index.html", allow: true, requestId: "r", ok: true })).error, ONLY_ON_THE_MAC, method);
 		for (const method of ["presented.picture", "presented.list", "presented.file", "presented.page", "presented.network"]) {
 			await assert.rejects(app.call(method, { ...picture, path: "index.html", allow: true }), /^Error: Unknown conversation: 99999$/, `${method} from the app reaches its handler`);
@@ -5336,14 +5551,16 @@ try {
 		assert.deepEqual(await app.call("present.register"), {}, "and present.register");
 		const logged = (await app.call("devices.log", { device: phone.id })).entries;
 		for (const method of macOnly) assert.ok(logged.some((entry: any) => entry.method === method && entry.outcome === "refused" && entry.why === ONLY_ON_THE_MAC), `${method} logged as refused`);
-		assert.ok(!logged.some((entry: any) => entry.method === "presented.picture"), "presented.picture is reading, and not logged");
-		// Left in the mailbox, it is refused by its row: reading needs a channel.
-		const mailed = phone.item(remote.pairing, "presented.picture", { ...picture, id: plain });
-		const beforeMailed = remote.events.length;
-		assert.deepEqual((await remote.call("remote.mailboxIn", { device: phone.id, id: JSON.parse(mailed.signed).nonce, item: mailed })).result, { taken: true, outcome: "refused" }, "presented.picture by mailbox");
-		const mailedReceipt = await remote.event("mailboxOut", beforeMailed);
-		assert.deepEqual([mailedReceipt.item.body.method, mailedReceipt.item.body.outcome, mailedReceipt.item.body.why], ["presented.picture", "refused", ONLY_ON_THE_MAC]);
-		step("from the phone: presented.picture passes its row to its handler, unlogged, and is refused by the record; by mailbox, by its row; present.register, present.drawn, presented.list, presented.file, presented.page and presented.network are refused as the Mac's, and logged; the app reaches all seven handlers");
+		assert.ok(!logged.some((entry: any) => entry.method === "presented.picture" || entry.method === "presented.list"), "presented.picture and presented.list are reading, and not logged");
+		// Left in the mailbox, each is refused by its row: reading needs a channel.
+		for (const method of ["presented.picture", "presented.list"]) {
+			const mailed = phone.item(remote.pairing, method, { ...picture, id: plain });
+			const beforeMailed = remote.events.length;
+			assert.deepEqual((await remote.call("remote.mailboxIn", { device: phone.id, id: JSON.parse(mailed.signed).nonce, item: mailed })).result, { taken: true, outcome: "refused" }, `${method} by mailbox`);
+			const mailedReceipt = await remote.event("mailboxOut", beforeMailed);
+			assert.deepEqual([mailedReceipt.item.body.method, mailedReceipt.item.body.outcome, mailedReceipt.item.body.why], [method, "refused", ONLY_ON_THE_MAC]);
+		}
+		step("from the phone: presented.list and presented.picture pass their row to their handlers, unlogged, and are refused by the record; by mailbox, by their row; present.register, present.drawn, presented.file, presented.page and presented.network are refused as the Mac's, and logged; the app reaches all seven handlers");
 
 		// A present question's answer in words from the phone goes through needs.answer or inbox.answer, and so through
 		// #924's 1 MB check before any handler; under it, the record's own bound of 20,000 characters still holds.
@@ -5423,7 +5640,15 @@ try {
 	assert.equal((await remote.event("sessionClosed", ended)).session, session2);
 	assert.equal((await remote.inSession(session2, "engine.info")).error, OPEN_WITH_FACE_ID, "the session is closed at once");
 	assert.equal((await attach({ session: session2 })).reply.result.resume, false, "and cannot be resumed");
-	const { entries } = await app.call("devices.log", { device: phone.id });
+	// The device's whole log: `devices.log` answers the newest 200 entries a page, and older pages `before` the oldest's
+	// time. The phone has more than that by now (its pairing first of all), so every page is read.
+	const entries: any[] = [];
+	for (let before: number | undefined; ; ) {
+		const page = (await app.call("devices.log", { device: phone.id, ...(before === undefined ? {} : { before }) })).entries as any[];
+		if (page.length === 0) break;
+		entries.push(...page);
+		before = page.at(-1).at;
+	}
 	const kinds = entries.map((entry: any) => `${entry.method}:${entry.outcome}`);
 	for (const kind of ["pair:done", "attach:done", "resume:done", "resume:refused", "attach:refused", "suspend:done", "agents.allowEverything:refused", "providers.setKey:refused", "usage.setBudget:done", "submit:done"]) {
 		assert.ok(kinds.includes(kind), `the log has ${kind}: ${kinds.join(" ")}`);

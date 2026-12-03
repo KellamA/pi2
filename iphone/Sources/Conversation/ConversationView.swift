@@ -34,6 +34,10 @@ struct ConversationView: View {
     @State private var problem: String?
     @State private var link: URL?
     @State private var pageShown = false
+    /// What agents presented here, as the Mac lists them (#1213): read while the screen shows the conversation.
+    @State private var presentations = ConversationPresentations()
+    /// A `present` question whose answer card is open over the conversation.
+    @State private var question: OpenedQuestion?
 
     private var engine: EngineSession<MessageField> { session.engine }
     private var data: OpenConversation<MessageField>? { engine.open[conversationID] }
@@ -50,12 +54,31 @@ struct ConversationView: View {
         let status = ConversationStatus.make(
             conversationID: conversationID, state: state, agentName: agent?.name, outgoing: engine.outgoing[conversationID] ?? [],
             connected: engine.status == .connected, inbox: engine.inbox, needs: engine.conversationNeeds,
-            archivedInLibrary: archivedRow != nil, models: engine.allModels, chat: isChat, kept: outbox?.items ?? []
+            archivedInLibrary: archivedRow != nil, models: engine.allModels, chat: isChat, kept: outbox?.shown ?? []
         )
         #if DEBUG
         if let sample = ConversationSample.current { return sample.status(over: status) }
         #endif
         return status
+    }
+
+    /// Whether the Mac can be reached now, for presented pictures (`macReachable`): a picture comes only over a live
+    /// connection, never from the store's last state.
+    private var macReachable: Bool {
+        PresentedReach.macReachable(session.connection, engineConnected: engine.status == .connected)
+    }
+
+    /// What waits for the person, as the Mac listed it: a `present` question's card opens only for one of these.
+    private var waitingNeeds: [NeedItem] {
+        NeedsSource(engine).needs + sampleNeeds
+    }
+
+    /// A debug build's sample of a `present` question waiting here (`PI2_CONVERSATION_SAMPLE=presented`); none otherwise.
+    private var sampleNeeds: [NeedItem] {
+        #if DEBUG
+        if case .presented = ConversationSample.current { return ConversationSample.presentedNeeds(conversationID) }
+        #endif
+        return []
     }
 
     var body: some View {
@@ -81,7 +104,23 @@ struct ConversationView: View {
             .onDisappear {
                 ConversationShown.disappeared(conversationID, in: engine)
             }
-            .onChange(of: conversationID) { tellWhenAnswered = false }
+            .onChange(of: conversationID) {
+                tellWhenAnswered = false
+                question = nil
+            }
+            // The conversation's presentations, read each time the Mac is reached and followed while it is; a change sent
+            // while it was not was missed.
+            .task(id: PresentedFollow(conversation: conversationID, reachable: macReachable)) {
+                guard macReachable else { return }
+                guard PresentedReach.asksForTheList(session.connection) else { return presentations.unread(conversationID) }
+                let requests = requests
+                await presentations.follow(conversationID, list: { try await requests.presentedList() }, events: session.presentedEvents)
+            }
+            .sheet(item: $question) { opened in
+                ConversationQuestionCard(needID: opened.id, conversationID: conversationID, samples: sampleNeeds)
+                    .environment(session)
+                    .environment(outbox)
+            }
             .alert("Open this link?", isPresented: Binding(get: { link != nil }, set: { if !$0 { link = nil } }), presenting: link) { url in
                 Button("Open") { openURL(url) }
                 Button("Cancel", role: .cancel) {}
@@ -122,9 +161,10 @@ struct ConversationView: View {
                     ConversationPage(
                         folder: folder,
                         content: ConversationPageContent(
-                            conversationID: conversationID, items: data?.items ?? [], earlier: data?.earlier ?? 0,
+                            conversationID: conversationID, items: pageItems, earlier: data?.earlier ?? 0,
                             older: TranscriptFeed.Older(more: data?.more ?? false, loading: data?.loadingOlder ?? false), state: state,
-                            names: ConversationNames.page(conversationID: conversationID, state: state, engine: engine)
+                            names: ConversationNames.page(conversationID: conversationID, state: state, engine: engine),
+                            presented: presentedRecords, presentedAsks: presentedAsks, macReachable: macReachable
                         ),
                         onShown: {
                             pageShown = true
@@ -134,7 +174,13 @@ struct ConversationView: View {
                         onOpenConversation: { openRoute(.conversation($0)) },
                         onFile: { openRoute(.filePreview(conversation: conversationID, path: $0)) },
                         loadOlder: { engine.loadOlder(conversationID) },
-                        fetchPicture: { entry, index in await requests.picture(entry: entry, index: index) }
+                        fetchPicture: { entry, index in await requests.picture(entry: entry, index: index) },
+                        fetchPresented: { ref in await fetchPresented(ref) },
+                        openQuestion: { need in
+                            guard ConversationQuestion.waiting(need, in: conversationID, needs: waitingNeeds) != nil else { return false }
+                            question = OpenedQuestion(id: need)
+                            return true
+                        }
                     )
                     .accessibilityLabel("Conversation")
                 }
@@ -152,6 +198,39 @@ struct ConversationView: View {
     /// Nothing in it yet and nothing on its way.
     private func isEmpty(_ state: ConversationState) -> Bool {
         (data?.items.isEmpty ?? true) && !state.busy && state.partial == nil && engine.outgoing[conversationID] == nil
+    }
+
+    // MARK: What agents presented (#1213)
+
+    /// The entries the page is sent: the client's, and a debug build's sample of a presentation.
+    private var pageItems: [Item] {
+        var items = data?.items ?? []
+        #if DEBUG
+        if case .presented = ConversationSample.current { items += ConversationSample.presentedItems(after: items.last?.id ?? 0) }
+        #endif
+        return items
+    }
+
+    private var presentedRecords: [String: PresentationRecord] {
+        #if DEBUG
+        if case .presented = ConversationSample.current { return ConversationSample.presentedRecords }
+        #endif
+        return presentations.records
+    }
+
+    private var presentedAsks: PresentedPictureQueue.Records {
+        #if DEBUG
+        if case .presented = ConversationSample.current { return .read(ConversationSample.presentedRecords) }
+        #endif
+        return presentations.forAsks
+    }
+
+    /// A presented picture, from the Mac; a debug build's sample draws its own, checked as the Mac's answer is.
+    private func fetchPresented(_ ref: PresentedPictureRef) async -> PresentedPicture? {
+        #if DEBUG
+        if case .presented = ConversationSample.current { return await ConversationSample.presentedPicture(ref) }
+        #endif
+        return await requests.presentedPicture(ref)
     }
 
     /// The engine has sent its list of conversations, and this one is not in it: the client let the request go.

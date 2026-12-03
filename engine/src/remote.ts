@@ -52,6 +52,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
+import { deviceSideChatRefusal } from "./sidechat.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -901,6 +902,8 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"providers",
 	"conversation",
 	"conversation.older",
+	// A presentation's record changed (#1213): to a session that has the conversation open, masked as every event.
+	"conversation.presented",
 	"chat",
 	"compactionSettings",
 	"agentDefault",
@@ -1279,9 +1282,10 @@ function loggedSpent(device: string, now = Date.now()): void {
  * from the entry's own image block (`imagesOf`, transcript.ts) and sends only once `isPicture` (attachments.ts) finds
  * it base64 of a picture of its `mimeType`, one of PICTURE_TYPES. Masking would break the picture (a run of base64
  * can look like a key) and would hide nothing a person reads: a picture shows a key as pixels, if it shows one, and no
- * mask ever looked at those. And `presented.picture`'s (#946, presented.ts), `{ mimeType, data }` too: a presented
- * PNG, JPEG, GIF or WebP, or a page's PNG snapshot, read from the copy the engine kept and checked by its first bytes;
- * an SVG item is refused to a device before any answer, and its type is not in PICTURE_TYPES either.
+ * mask ever looked at those. And `presented.picture`'s (#946, presented.ts), `{ mimeType, data }` too: to a device,
+ * always the copy the Mac made at a phone's size from a presented picture's pixels, or a page's snapshot's, a PNG or a
+ * JPEG (#1213, `phoneCopy`), never the file an agent presented; an SVG item is refused to a device before any answer,
+ * and its type is not in PICTURE_TYPES either.
  */
 export const PICTURE_ANSWERS: ReadonlySet<string> = new Set(["conversation.image", "presented.picture"]);
 
@@ -1348,6 +1352,15 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		const why = answer !== "no" ? `Unknown method: ${method}` : allowsHiddenApproval(method, params as Params, gate) ? hiddenFromThePhone(method, params as Params) : ONLY_ON_THE_MAC;
 		answerOnce({ error: why });
 		record("refused", why);
+		return "refused";
+	}
+	// An open side chat is the Mac's for now (projects.md 6.7): refused here, for whatever request names one, so that a
+	// method added later is refused too (sidechat.ts, `deviceSideChatRefusal`).
+	// Logged as refused as any request the log keeps is; a read, which it does not keep (4.4), is not.
+	const sideChat = await deviceSideChatRefusal(method, params as Params);
+	if (sideChat !== undefined) {
+		answerOnce({ error: sideChat });
+		if (deviceLogged(method, params as Params)) record("refused", sideChat);
 		return "refused";
 	}
 	const logged = deviceLogged(method, params as Params);

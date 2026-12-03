@@ -78,6 +78,12 @@ expect "is not a suffix" remote-on ../pi2
 expect "'dev' is the suffix every development build has" remote-on dev
 expect "use: scripts/test-copy remote-off test-7" remote-off test-7 extra
 expect "use: scripts/test-copy remote-on test-7" remote-on test-7 --bogus
+expect "a suffix is required" relay-down
+expect "is not a suffix" relay-up ../pi2
+expect "'dev' is the suffix every development build has" relay-down dev
+expect "use: scripts/test-copy relay-down test-7" relay-down test-7 extra
+expect "use: scripts/test-copy relay-up test-7" relay-up test-7 --bogus
+expect "--out-of-reach goes with attach" pair test-7 --out-of-reach
 for command in show size sidebar choose press answer fill answer-of can-click pair attach; do
 	expect "a suffix is required" "$command"
 	expect "is not a suffix" "$command" ../pi2
@@ -230,6 +236,10 @@ rmdir "$root/app/build/test-copies/test-7" "$root/app/build/test-copies"
 # The stand-in build names no Node, which --fill needs to start the copy's engine before the app; refused before the
 # suffix is claimed.
 expect "does not say which Node runs its engine" start test-8 --fill 600
+# start --remote runs a relay of the copy's own from the checkout's relay/, whose packages the stand-in has not; refused
+# before the suffix is claimed. --no-relay leaves it out, and goes only with --remote.
+expect "whose packages are not installed: run npm --prefix relay ci, or pass --no-relay" start test-8 --remote
+expect "--no-relay goes with --remote" start test-8 --no-relay
 
 expect "no copy named test-7 was started from this checkout" send test-7 8 hello
 PI2_HOME="$T" expect "no copy named test-7 was started from this checkout" send test-7 8 hello
@@ -257,6 +267,9 @@ expect "no copy named test-7 was started from this checkout" can-click test-7
 expect "no copy named test-7 was started from this checkout" pair test-7
 expect "no copy named test-7 was started from this checkout" remote-off test-7
 expect "no copy named test-7 was started from this checkout" remote-on test-7
+expect "no copy named test-7 was started from this checkout" relay-down test-7
+expect "no copy named test-7 was started from this checkout" relay-up test-7
+expect "no copy named test-7 was started from this checkout" attach test-7 --out-of-reach
 PI2_HOME="$T" expect "no copy named test-7 was started from this checkout" pair test-7 --sim pi2-7 --show home --env PI2_HUB_ACT=send:Hello
 expect "no copy named test-7 was started from this checkout" attach test-7
 expect "no copy named test-7 was started from this checkout" call test-7 engine.info
@@ -352,6 +365,247 @@ elif [[ $(remote_on_with true) != *"did not turn remote access on as asked"* ]];
 else
 	echo "ok: start --remote turns the relay switch off and names no relay, so the copy's pi² Remote dials none"
 fi
+
+# ---- The copy's own relay (#681, docs/iphone.md 10): start --remote, pair, attach --out-of-reach, remote-on,
+# relay-down and relay-up, each part on stand-ins.
+
+# With a relay of its own, start --remote turns the switch on with the relay's address on 127.0.0.1, and refuses an
+# engine that keeps the switch off or names another relay.
+relay_on_with() {
+	(
+		RELAY_PORT=55123 ANSWER=$1
+		die() { echo "test-copy: $*"; exit 1; }
+		engine_call() {
+			printf '%s %s\n' "$1" "$2" >"$T/remote-calls"
+			printf '{"id":1,"result":%s}\n' "$ANSWER"
+		}
+		eval "$remote_functions"
+		remote_on
+		echo "went on"
+	) 2>&1
+}
+answer_with() { printf '{"remote":{"on":true,"relay":%s,"home":true,"direct":false,"preview":true},"relay":"%s"}' "$1" "$2"; }
+rm -f "$T/remote-calls"
+out=$(relay_on_with "$(answer_with true ws://127.0.0.1:55123/v1)")
+sent=$(cat "$T/remote-calls" 2>/dev/null)
+if [[ $out != "went on" ]] ||
+	! node -e 'const [m, p] = [process.argv[1], JSON.parse(process.argv[2])]; process.exit(m === "devices.set" && p.on === true && p.home === true && p.relay === true && p.relayAddress === "ws://127.0.0.1:55123/v1" ? 0 : 1)' "${sent%% *}" "${sent#* }"; then
+	echo "FAIL: start --remote with a relay of the copy's own does not ask for the relay switch on at its address: $out; sent: $sent"
+	failures=$((failures + 1))
+elif [[ $(relay_on_with "$(answer_with false ws://127.0.0.1:55123/v1)") != *"did not turn remote access on as asked"* ||
+	$(relay_on_with "$(answer_with true wss://relay.example.dev/v1)") != *"did not turn remote access on as asked"* ]]; then
+	echo "FAIL: start --remote goes on with an engine that keeps the relay off, or names a relay that is not the copy's"
+	failures=$((failures + 1))
+else
+	echo "ok: start --remote turns the relay switch on with the copy's own relay on 127.0.0.1, and nothing else"
+fi
+
+# The launcher refuses before it starts anything: a folder that is not absolute, a marker that is not one, a port that is
+# taken, and a checkout whose relay's packages are not installed (the stand-in checkout's). That the relay it starts is
+# the protocol test's Worker with its door switched on, and that nothing else names the switch, the relay's own tests
+# check (relay/test/unattested.test.ts), which read this launcher: this script reads nothing of relay/.
+cp "$(dirname -- "$script")/test-copy-relay.mjs" "$root/scripts/test-copy-relay.mjs"
+mark=test-7.0123456789abcdef0123456789abcdef
+launch() { node "$root/scripts/test-copy-relay.mjs" "$@" 2>&1; }
+node -e 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); }); setTimeout(() => s.close(), 20000);' >"$T/taken" &
+taker=$!
+for _ in $(seq 1 50); do [[ -s $T/taken ]] && break; sleep 0.1; done
+free=$(node -e 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });')
+out1=$(launch start relative "$free" "$T/relay.log" "$mark"); s1=$?
+out2=$(launch start "$T/relay" "$free" "$T/relay.log" not-a-marker); s2=$?
+out3=$(launch start "$T/relay" "$(cat "$T/taken")" "$T/relay.log" "$mark"); s3=$?
+out4=$(launch start "$T/relay" "$free" "$T/relay.log" "$mark"); s4=$?
+kill "$taker" 2>/dev/null; wait "$taker" 2>/dev/null
+if ((s1 == 2 && s2 == 2 && s3 == 1 && s4 == 1)) && [[ $out1 == *"absolute path"* && $out2 == *"is not a marker"* &&
+	$out3 == *"something else listens on 127.0.0.1:$(cat "$T/taken")"* &&
+	$out4 == *"relay's packages are not installed in this checkout: run npm --prefix relay ci"* && ! -e $T/relay ]]; then
+	echo "ok: test-copy-relay.mjs refuses a relative folder, a bad marker, a taken port and a checkout with no relay packages, starting nothing"
+else
+	echo "FAIL: test-copy-relay.mjs start's refusals: $s1 $out1 / $s2 $out2 / $s3 $out3 / $s4 $out4"
+	failures=$((failures + 1))
+fi
+# list says why the relay did not list the phone, and fails, when nothing answers.
+port=$(node -e 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });')
+out=$(launch list "$port" AAAAAAAAAAAAAAAAAAAAAA dev_AAAAAAAAAAAAAAAAAAAAAA key)
+if (($? == 1)) && [[ $out == *"the copy's relay on 127.0.0.1:$port did not answer"* ]]; then
+	echo "ok: test-copy-relay.mjs list fails, saying so, when the copy's relay does not answer"
+else
+	echo "FAIL: test-copy-relay.mjs list with no relay: $out"
+	failures=$((failures + 1))
+fi
+
+# The relay's processes are known by the marker in their environment, and stop_relay stops them and no other: a process
+# with another copy's marker, in a process group of its own as the relay's are, is left running.
+relay_functions=$(sed -n '/^relay_members() {$/,/^}$/p; /^stop_relay() {$/,/^}$/p' "$script")
+# standin <marker>: a Node that waits, in a new session with TEST_COPY_RELAY=<marker>, as the launcher starts the relay;
+# its pid. Not /bin/sleep: macOS shows no environment of a platform binary to ps -E.
+standin() {
+	node -e 'const c = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { detached: true, stdio: "ignore", env: { TEST_COPY_RELAY: process.argv[1] } }); console.log(c.pid); c.unref();' "$1"
+}
+ours=$(standin "$mark") theirs=$(standin test-8.fedcba9876543210fedcba9876543210)
+sleep 0.3
+out=$(
+	RELAY_MARK=$mark RELAY_PID=$ours STOP_LIMIT=5
+	die() { echo "test-copy: $*"; exit 1; }
+	save_state() { echo "saved: mark '$RELAY_MARK' pid '$RELAY_PID'"; }
+	eval "$relay_functions"
+	[[ $(relay_members) == "$ours" ]] && echo "found ours alone"
+	stop_relay
+) 2>&1
+if [[ -n $relay_functions && $out == *"found ours alone"* && $out == *"stopped the copy's relay ($ours)"* &&
+	$out == *"saved: mark '' pid ''"* && -z $(ps -o pid= -p "$ours") && -n $(ps -o pid= -p "$theirs") ]]; then
+	echo "ok: stop_relay stops the processes carrying the copy's relay's marker, and leaves another copy's relay running"
+else
+	echo "FAIL: stop_relay: $out; ours ($ours) $(ps -o pid= -p "$ours" >/dev/null && echo running || echo gone), theirs ($theirs) $(ps -o pid= -p "$theirs" >/dev/null && echo running || echo gone)"
+	failures=$((failures + 1))
+fi
+kill "$ours" "$theirs" 2>/dev/null
+
+# The relay is used only while every socket it listens on is on 127.0.0.1, one of them its port: relay_listen_problem,
+# as test-copy has it, on a stand-in lsof and relay.
+listen_functions=$(sed -n '/^relay_listen_problem() {$/,/^}$/p' "$script")
+relay_lsof_header='COMMAND    PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME'
+# listening <what the stand-in lsof prints, or nothing for a relay that is not running>: what relay_listen_problem says.
+listening() {
+	(
+		LSOF_OUT=$1 RELAY_PORT=55123 DIR=$T
+		tidy() { printf '%s' "$1"; }
+		relay_members() { [[ $LSOF_OUT == none ]] || echo 4343; }
+		lsof() { printf '%s\n' "$LSOF_OUT"; }
+		eval "$listen_functions"
+		relay_listen_problem && echo "held to 127.0.0.1"
+	) 2>&1
+}
+line() { printf 'workerd  4343 me   13u  IPv4 0x1      0t0  TCP %s (LISTEN)' "$1"; }
+ok=1
+for case in "*:55123|all addresses" "0.0.0.0:55123|0.0.0.0" "[::1]:55123|IPv6 loopback" "192.168.1.2:55123|a network's address"; do
+	given=${case%%|*} what=${case#*|}
+	out=$(listening "$relay_lsof_header"$'\n'"$(line 127.0.0.1:55123)"$'\n'"$(line "$given")")
+	[[ $out == *"listens on $given, which is not 127.0.0.1"* && $out != *"held to"* ]] || { echo "FAIL: relay_listen_problem on $what: $out"; ok=0; }
+done
+[[ $(listening "$relay_lsof_header"$'\n'"$(line 127.0.0.1:60001)") == *"no process of the copy's relay listens on 127.0.0.1:55123"* ]] ||
+	{ echo "FAIL: relay_listen_problem with nothing on the relay's port"; ok=0; }
+[[ $(listening none) == *"the copy's relay is not running"* ]] || { echo "FAIL: relay_listen_problem with no relay"; ok=0; }
+[[ $(listening "$relay_lsof_header"$'\n'"$(line 127.0.0.1:55123)"$'\n'"$(line 127.0.0.1:60001)") == "held to 127.0.0.1" ]] ||
+	{ echo "FAIL: relay_listen_problem refused a relay on 127.0.0.1 alone"; ok=0; }
+if [[ -n $listen_functions ]] && ((ok)); then
+	echo "ok: the copy's relay is used only while it listens on 127.0.0.1 alone, its port among them"
+else
+	failures=$((failures + 1))
+fi
+
+# pair gives the phone a code only if it names the copy's own relay, or, with none, the engine's placeholder for no relay.
+payload_functions=$(sed -n '/^relay_payload_problem() {$/,/^}$/p' "$script")
+named() { ( RELAY_PORT=$1; eval "$payload_functions"; relay_payload_problem "$2" && echo "named well" ) 2>&1; }
+if [[ -n $payload_functions && $(named 55123 ws://127.0.0.1:55123/v1) == "named well" &&
+	$(named 55123 ws://127.0.0.1:55124/v1) == *"not the copy's own (ws://127.0.0.1:55123/v1)"* &&
+	$(named 55123 wss://relay.example.dev/v1) == *"not the copy's own"* &&
+	$(named 55123 wss://no-relay.invalid/v1) == *"not the copy's own"* &&
+	$(named "" wss://no-relay.invalid/v1) == "named well" &&
+	$(named "" ws://127.0.0.1:55123/v1) == *"where the copy has none"* ]]; then
+	echo "ok: pair goes on only with a code that names the copy's own relay, or none"
+else
+	echo "FAIL: relay_payload_problem"
+	failures=$((failures + 1))
+fi
+
+# pair lists the phone at the copy's relay with the device key the copy's engine holds for it, and stops, saying so,
+# when the relay does not list it or the engine names no key: list_phone_at_relay, on a stand-in engine and launcher.
+list_functions=$(sed -n '/^list_phone_at_relay() {$/,/^}$/p; /^from_json() {$/,/^}$/p' "$script")
+mkdir -p "$T/list-root/scripts"
+printf '%s\n' "import { writeFileSync } from 'node:fs';" \
+	"writeFileSync('$T/list-asked', process.argv.slice(2).join(' '));" \
+	"if (process.env.LIST_REFUSES) { console.error(\"test-copy-relay: the copy's relay did not list it: exists\"); process.exit(1); }" \
+	"console.log('listed ' + process.argv[5]);" >"$T/list-root/scripts/test-copy-relay.mjs"
+# list_with <devices.watch's devices>: what list_phone_at_relay says; what the stand-in launcher was asked is in list-asked.
+list_with() {
+	rm -f "$T/list-asked"
+	(
+		DEVICES=$1 ROOT=$T/list-root RELAY_PORT=55123 PHONE_DEVICE=dev_phone NAME='pi² test-7'
+		die() { echo "test-copy: $*"; exit 1; }
+		engine_call() { [[ $1 == devices.watch ]] && printf '{"id":1,"result":{"pairing":"pairing1","devices":%s}}\n' "$DEVICES"; }
+		eval "$list_functions"
+		list_phone_at_relay
+	) 2>&1
+}
+phone='{"id":"dev_phone","deviceKey":"KEY1","revokedAt":null}'
+old='{"id":"dev_old","deviceKey":"KEY0","revokedAt":null}'
+out=$(list_with "[$old,$phone]")
+asked=$(cat "$T/list-asked" 2>/dev/null)
+out2=$(LIST_REFUSES=1 list_with "[$phone]")
+out3=$(list_with "[$old]")
+asked3=$(cat "$T/list-asked" 2>/dev/null)
+if [[ -n $list_functions && $out == *"Listed dev_phone at the copy's relay"* && $asked == "list 55123 pairing1 dev_phone KEY1" &&
+	$out2 == *"paired dev_phone, which reaches pi² test-7 at home, but the copy's relay did not list it: exists; pair again"* &&
+	$out3 == *"names no pairing or no device key for it"* && -z $asked3 ]]; then
+	echo "ok: pair lists the phone at the copy's relay with the key the copy's engine holds for it, and says plainly when it cannot"
+else
+	echo "FAIL: list_phone_at_relay: $out (asked: $asked) / $out2 / $out3 (asked: $asked3)"
+	failures=$((failures + 1))
+fi
+rm -rf -- "$T/list-root" "$T/list-asked"
+
+# attach --out-of-reach needs the copy's relay up and the Mac out of reach, and waits until the phone says it put its
+# Outbox in the Mac's mailbox; remote-on then lists what the Mac took from it.
+away_functions=$(sed -n '/^out_of_reach_problem() {$/,/^}$/p; /^wait_for_mailbox_put() {$/,/^}$/p; /^mailbox_taken() {$/,/^}$/p; /^from_json() {$/,/^}$/p' "$script")
+mkdir -p "$T/away-root/scripts" "$T/away-bin"
+printf '%s\n' '#!/bin/bash' 'exit 0' >"$T/away-root/scripts/iphone-sim"
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$AWAY_LOG"' >"$T/away-bin/xcrun"
+chmod +x "$T/away-root/scripts/iphone-sim" "$T/away-bin/xcrun"
+# away <relay port> <relay up: 1 or 0> <remote on: true or false> <the phone's log> <devices.log's entries> <step>
+away() {
+	(
+		RELAY_PORT=$1 UP=$2 ON=$3 AWAY_LOG=$4 ENTRIES=$5 ROOT=$T/away-root SIM=pi2-7 UDID=sim SUFFIX=test-7 NAME='pi² test-7' PHONE_DEVICE=dev_phone
+		export AWAY_LOG
+		PATH="$T/away-bin:$PATH"
+		die() { echo "test-copy: $*"; exit 1; }
+		sleep() { :; }
+		relay_members() { ((UP)) && echo 4343; return 0; }
+		engine_call() {
+			case $1 in
+				devices.watch) printf '{"id":1,"result":{"remote":{"on":%s}}}\n' "$ON" ;;
+				devices.log) printf '{"id":1,"result":{"entries":%s}}\n' "$ENTRIES" ;;
+			esac
+		}
+		eval "$away_functions"
+		case $6 in
+			check) out_of_reach_problem && echo "may go on" ;;
+			wait) wait_for_mailbox_put 0 4242 ;;
+			taken) mailbox_taken 5000 ;;
+		esac
+	) 2>&1
+}
+put_line='2026-12-03 01:56:58.1 Df pi2[4242:1] [dev.pi2.ios:connection] Outbox to the mailbox: 1 put, 0 not sent'
+none_line='2026-12-03 01:56:50.1 Df pi2[4242:1] [dev.pi2.ios:connection] Outbox to the mailbox: 0 put, 1 not sent'
+entry() { printf '{"at":%s,"device":"dev_phone","path":"%s","method":"%s","outcome":"%s"}' "$@"; }
+if [[ -n $away_functions &&
+	$(away "" 1 false "" "[]" check) == *"has no relay of its own (--no-relay)"* &&
+	$(away 55123 0 false "" "[]" check) == *"the copy's relay is down, so nothing can be kept there"* &&
+	$(away 55123 1 true "" "[]" check) == *"put it out of reach first with scripts/test-copy remote-off test-7"* &&
+	$(away 55123 1 false "" "[]" check) == "may go on" ]]; then
+	echo "ok: attach --out-of-reach needs the copy's relay up and the Mac out of reach"
+else
+	echo "FAIL: attach --out-of-reach's out_of_reach_problem"
+	failures=$((failures + 1))
+fi
+if [[ -n $away_functions &&
+	$(away 55123 1 false "$none_line"$'\n'"$put_line" "[]" wait) == *"put 1 item(s) of its Outbox in the Mac's mailbox at the copy's relay"* &&
+	$(away 55123 1 false "$none_line" "[]" wait) == *"the phone put nothing in the Mac's mailbox within 0 seconds"* &&
+	$(away 55123 1 false "" "[]" wait) == *"put nothing"* ]]; then
+	echo "ok: attach --out-of-reach waits for the phone to put something in the Mac's mailbox, and nothing less"
+else
+	echo "FAIL: attach --out-of-reach's wait_for_mailbox_put"
+	failures=$((failures + 1))
+fi
+out=$(away 55123 1 true "" "[$(entry 6000 mailbox submit done),$(entry 6100 relay attach done),$(entry 4000 mailbox answer done)]" taken)
+if [[ -n $away_functions && $out == *"took from its mailbox at the relay:"*"submit, done"* && $out != *answer* && $out != *attach* &&
+	$(away 55123 1 true "" "[$(entry 6100 relay attach done)]" taken) == *"has taken nothing from its mailbox"* ]]; then
+	echo "ok: remote-on lists what the Mac took from its mailbox at the relay since it went on, and nothing else"
+else
+	echo "FAIL: remote-on's mailbox_taken: $out"
+	failures=$((failures + 1))
+fi
+rm -rf -- "$T/away-root" "$T/away-bin"
 
 # pair gives the phone no code unless the copy's pi² Remote has sockets on 127.0.0.1 alone, and closes the pairing it
 # opened first (#681): its two functions, as test-copy has them, on a stand-in lsof, engine and helper pid.
@@ -756,13 +1010,18 @@ HOME="$T/home" expect "was not started with --remote" pair test-7
 HOME="$T/home" expect "was not started with --remote" attach test-7
 HOME="$T/home" expect "no remote access to turn off or on" remote-off test-7
 HOME="$T/home" expect "no remote access to turn off or on" remote-on test-7
+HOME="$T/home" expect "was not started with --remote, so it has no relay" relay-down test-7
+HOME="$T/home" expect "was not started with --remote, so it has no relay" relay-up test-7
 printf '%s\n' remote=1 >>"$root/app/build/test-copies/test-7/state"
+HOME="$T/home" expect "has no relay of its own (it was started with --no-relay)" relay-down test-7
+HOME="$T/home" expect "has no relay of its own (it was started with --no-relay)" relay-up test-7
+HOME="$T/home" expect "no phone was paired with test-7" attach test-7 --out-of-reach
 HOME="$T/home" expect "no phone was paired with test-7" attach test-7
 HOME="$T/home" expect "no simulator to pair: make one with scripts/iphone-sim create pi2-7" pair test-7
 HOME="$T/home" expect "no simulator to pair: make one with scripts/iphone-sim create pi2-other" pair test-7 --sim pi2-other
 out=$(HOME="$T/home" "$copy" status test-7 2>&1)
-if [[ $out == *"remote access     on (start --remote)"* ]]; then
-	echo "ok: test-copy status says a copy was started with --remote"
+if [[ $out == *"remote access     on (start --remote)"* && $out == *"relay             none (--no-relay)"* ]]; then
+	echo "ok: test-copy status says a copy was started with --remote, and with no relay of its own"
 else
 	echo "FAIL: test-copy status of a copy started with --remote said: $out"
 	failures=$((failures + 1))

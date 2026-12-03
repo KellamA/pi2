@@ -75,7 +75,8 @@ struct UsageView: View {
         return engine.projects.first { $0.id == id }?.name ?? "Deleted project"
     }
 
-    /// Today's spend of each project that spent anything, the most first, in its orchestrator's colour.
+    /// Today's spend of each project that spent anything, the most first, in its orchestrator's colour, with its side
+    /// chats' part of it noted when they spent anything.
     private func projectRows(_ projects: [UsageSummary.ProjectSpend]) -> [(name: String, note: String?, value: Int, detail: String, color: Color)] {
         projects
             .filter { $0.today.tokens > 0 || $0.today.cost > 0 }
@@ -83,7 +84,9 @@ struct UsageView: View {
             .map { row in
                 let project = engine.projectStore.project(row.id)
                 let name = project.map { $0.archivedAt == nil ? $0.name : "\($0.name) (archived)" } ?? "Deleted project"
-                return (name, nil, row.today.tokens, Formats.usage(tokens: row.today.tokens, cost: row.today.cost), AgentColor.color(engine.agent(project?.orchestratorId)?.color))
+                // How much of it the project's side chats spent (docs/projects.md, 6.7, #1271), beside its name.
+                let side = row.sideChat.flatMap { $0.tokens > 0 || $0.cost > 0 ? "side chat \(Formats.usage(tokens: $0.tokens, cost: $0.cost))" : nil }
+                return (name, side, row.today.tokens, Formats.usage(tokens: row.today.tokens, cost: row.today.cost), AgentColor.color(engine.agent(project?.orchestratorId)?.color))
             }
     }
 

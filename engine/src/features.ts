@@ -44,6 +44,7 @@ import { devicePushes } from "./pushes.ts";
 import { orchestrator, projectPrompt } from "./orchestrator.ts";
 import { projectRules, projectRulesPrompt } from "./projectrules.ts";
 import { projects } from "./projects.ts";
+import { sideChat } from "./sidechat.ts";
 import { reads } from "./reading.ts";
 import { reports } from "./reports.ts";
 import { runCode } from "./runcode.ts";
@@ -256,6 +257,8 @@ export const FEATURES: Feature[] = [
 	plan,
 	// The project section (#466), before the rules (6.1).
 	projectPrompt,
+	// The side chat (#1271): its `side_chat` section beside `project`, `project_read`, `sideChat.open`; no greeting.
+	sideChat,
 	projectRulesPrompt,
 	knowledge,
 	look,

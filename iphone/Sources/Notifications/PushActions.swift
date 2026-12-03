@@ -69,14 +69,18 @@ enum PushActions {
         static let refusalLength = 500
 
         /// A refusal, shown in its own words only when they are text a person may be shown from the Mac: not empty, not
-        /// longer than `refusalLength`, and passing RemoteKit's `ShownText`, as a Mac's name and a device's name must,
-        /// so that no control, invisible or direction-changing character from the other end reaches Needs you. The
+        /// longer than `refusalLength`, and passing RemoteKit's `ShownText.words`, which refuses what a Mac's name and a
+        /// device's name may not hold but a joiner between letters or emoji, so that no control, invisible or
+        /// direction-changing character from the other end reaches Needs you; and as it shows them, every blank an
+        /// ordinary space, a run of them one, and every other invisible character taken out (#1254, item 97). The
         /// Mac's (`fromTheMac`) are `notTaken`, framed as what the Mac said; the phone's own Outbox's are `notKept`.
-        /// `ShownText` refuses every character that breaks a line (the controls, U+2028 and U+2029), so the Mac's words
-        /// shown are one line, the last of `words`, with nothing of pi²'s after them to pose as.
+        /// `ShownText.words` refuses every character that breaks a line (the controls, U+2028 and U+2029), and leaves no
+        /// run of blanks to wrap as an empty line, so the Mac's words shown are one paragraph, the last of `words`, with
+        /// nothing of pi²'s after them to pose as.
         static func refusal(_ words: String, fromTheMac: Bool) -> NotSent {
             let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-            let shown = !trimmed.isEmpty && trimmed.utf8.count <= refusalLength && ShownText.isShowable(trimmed) ? trimmed : nil
+            let filtered = trimmed.utf8.count <= refusalLength ? ShownText.words(trimmed) : nil
+            let shown = filtered.flatMap { $0.isEmpty ? nil : $0 }
             return fromTheMac ? .notTaken(shown) : .notKept(shown)
         }
 
@@ -200,15 +204,13 @@ enum PushActions {
         switch await NeedAnswering.deliver(reply, to: need.id, through: session.engine, outbox: outbox) {
         case .taken, .held:
             await takeAway([need.id])
-        case .kept:
+        case .kept(let id):
             // The Mac is out of reach (or was, as the cache kept the answer before a change of transport lost its
             // reply): the Outbox keeps the answer, and what may wait in the mailbox goes to it now, sealed, rather than
-            // wait for a session that may not come (section 7, step 4).
-            guard let outbox, let mailbox else { return nil }
-            let mine = outbox.items.last(where: { item in
-                item.kind == .answer && item.isPending && item.parameters["id"] as? String == need.id
-            })
-            guard let item = mine else { return nil }
+            // wait for a session that may not come (section 7, step 4). The item is the one `deliver` matched, by its id
+            // (#1254, item 120), not another answer to the same need an earlier press left there. Only where it stands
+            // is read here: one no longer pending (settled meanwhile, or gone) is not sent or spoken of, as before.
+            guard let outbox, let mailbox, let item = outbox.items.first(where: { $0.id == id }), item.isPending else { return nil }
             // Allow once on an approval a project's switch asked for: the engine takes it as one that widens, within
             // the hour, unless the switch is one of the person's ordinary acts (`NARROW_SWITCHES`, answers.ts). The
             // request alone does not say a switch asked, so the Outbox cannot tell; the need here does. The phone keeps

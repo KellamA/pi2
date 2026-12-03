@@ -55,6 +55,48 @@ struct SentMessageTests {
         #expect(submits.count == 1, "only the new session's message: \(submits)")
     }
 
+    /// `stop()` forgets the session's waiting lines by itself (#1254, item 122, from #1287's read). In the test above the
+    /// client is on the session's transport, so its end at `stop()` closes the client, which lets the transport go
+    /// (`EngineSession.retry`), and `cancelled(_:)` empties the lines too: either alone passes it. Here no client was
+    /// started on the transport, so its end tells nobody and `cancelled(_:)` is never called: only `stop()` itself can
+    /// forget the line.
+    @Test func aLineWaitingForAChannelGoesAtStopWithNoClientToLetItGo() async throws {
+        let paired = try await ConnectionTests.paired(TestMac.Rules(takesMessages: true))
+        defer { paired.mac.stop() }
+        let connection = try ConnectionTests.connection(paired)
+        defer { connection.stop() }
+        let transport = connection.transport()
+        connection.start()
+        #expect(await Wait.until { ConnectionTests.isConnected(connection) && transport.isAttached })
+
+        paired.mac.rules.withLock { $0.unanswered = .max }
+        paired.mac.dropChannels()
+        #expect(await Wait.until { !ConnectionTests.isConnected(connection) })
+        let stale = "written-with-no-client"
+        var line = try JSONSerialization.data(withJSONObject: [
+            "id": 9_999, "method": "submit",
+            "params": ["id": 1, "text": "waits for a channel", "mode": "queue", "requestId": stale] as [String: Any],
+        ])
+        line.append(0x0A)
+        transport.send(line)
+
+        connection.stop()
+        #expect(transport.ended != nil)
+        paired.mac.rules.withLock { $0.unanswered = 0 }
+        let next = connection.transport()
+        #expect(next !== transport)
+        let app = AppSession()
+        app.start(next, as: .connecting)
+        connection.start()
+        #expect(await Wait.until { ConnectionTests.isConnected(connection) && app.engine.status == .connected })
+        let outcome = ConnectionTests.submit("typed in the next session", through: app)
+        #expect(await Wait.until { outcome() != nil })
+        #expect(outcome() == .sent)
+        let submits = paired.mac.state.withLock { $0.submits }
+        #expect(!submits.contains(stale), "the stopped session's line never reached the Mac: \(submits)")
+        #expect(submits.count == 1, "\(submits)")
+    }
+
     @Test func aLineWaitingForAChannelGoesWithTheCallsTheClientLetGo() async throws {
         // The channel drops; a message is sent and waits for a channel; the Mac is out of reach, and the client moves to
         // the store's last state, which fails the call and sends the message again into the Outbox (#1254). The person
@@ -104,11 +146,91 @@ struct SentMessageTests {
         return (store, Outbox(store: store), folder)
     }
 
+    /// As `ConversationView` reads it: the Outbox as it is shown now (`Outbox.shown`).
     private func status(_ app: AppSession, _ outbox: Outbox, conversation: Int = 9) -> ConversationStatus {
         ConversationStatus.make(
             conversationID: conversation, state: nil, agentName: "Orchestrator", outgoing: app.engine.outgoing[conversation] ?? [],
-            connected: app.engine.status == .connected, inbox: [], needs: [], archivedInLibrary: false, models: [], kept: outbox.items
+            connected: app.engine.status == .connected, inbox: [], needs: [], archivedInLibrary: false, models: [], kept: outbox.shown
         )
+    }
+
+    /// The Outbox's line under the projects list, as `OutboxLine` counts it.
+    private func line(_ outbox: Outbox) -> String {
+        OutboxLine.words(
+            waiting: outbox.waitingCount, notSent: outbox.notSentCount, inRelay: outbox.inRelayCount, notKnown: outbox.notKnownCount)
+    }
+
+    /// **A message left in the relay whose day ran out is not said to be unsent** (#1254, item 123, from #1287's read):
+    /// the Mac may have taken it, and a person who read "Not sent" and sent it again would send it twice. The chip and
+    /// the line say pi² can't tell; "Not sent" stays for what never left the phone.
+    @Test func aMessageLeftInTheRelayPastItsDayIsNotSaidToBeUnsent() async throws {
+        let (store, _, folder) = openStore()
+        defer { try? folder.remove() }
+        let clock = StoreOutboxTests.Clock()
+        let outbox = Outbox(store: store, now: { clock.date })
+        let app = AppSession()
+        app.start(CachedTransport(store.cache, outbox: outbox), as: .outOfReach(lastSeen: nil))
+        #expect(await Wait.until { app.engine.status == .connected })
+        let requests = ConversationRequests(engine: app.engine, conversationID: 9)
+        #expect(await requests.send("Left in the relay", pictures: [], steer: false) == .sent)
+        let mac = StoreOutboxTests.StandInMac()
+        mac.otherwise = .mailbox
+        _ = await outbox.send(through: mac)
+        #expect(await requests.send("Never left", pictures: [], steer: false) == .sent)
+
+        // A day and a second on, a round marks both: the one in the mailbox as not known, the other as not sent.
+        clock.advance(86_401)
+        mac.otherwise = .unreachable
+        _ = await outbox.send(through: mac)
+        #expect(outbox.items.map(\.takenNotKnown) == [true, false])
+        #expect(status(app, outbox).chips.map(\.kind) == [.kept(.notKnown), .kept(.notSent)])
+        #expect(status(app, outbox).chips.map(\.label) == ["Can’t tell if your Mac got it", "Not sent"])
+        #expect(line(outbox) == "Outbox: 1 not known to have reached your Mac, 1 not sent")
+        #expect(RootView.outboxShows(outbox.items))
+
+        // The Mac's receipt still settles it: taken, it goes.
+        outbox.receipt(for: try #require(outbox.items.first).id, taken: true)
+        #expect(status(app, outbox).chips.map(\.kind) == [.kept(.notSent)])
+    }
+
+    /// **"Left in pi²'s relay" ends with the day the Mac would take it** (#1254, item 124, from #1287's read): expiry is
+    /// marked only when a round of sending starts, so a relay that holds back the Mac's receipt (or a receipt lost) kept
+    /// the chip and the line on it past the day. They read the Outbox as it is shown now, on its own clock, so they say
+    /// what the next round will mark, before it runs; nothing kept changes until then.
+    @Test func leftInTheRelayIsNotShownPastTheDayTheMacWouldTakeIt() async throws {
+        let (store, _, folder) = openStore()
+        defer { try? folder.remove() }
+        let clock = StoreOutboxTests.Clock()
+        let outbox = Outbox(store: store, now: { clock.date })
+        let app = AppSession()
+        app.start(CachedTransport(store.cache, outbox: outbox), as: .outOfReach(lastSeen: nil))
+        #expect(await Wait.until { app.engine.status == .connected })
+        let requests = ConversationRequests(engine: app.engine, conversationID: 9)
+        #expect(await requests.send("Left in the relay", pictures: [], steer: false) == .sent)
+        let mac = StoreOutboxTests.StandInMac()
+        mac.otherwise = .mailbox
+        _ = await outbox.send(through: mac)
+        #expect(await requests.send("Still waiting", pictures: [], steer: false) == .sent)
+        #expect(status(app, outbox).chips.map(\.kind) == [.kept(.inRelay), .kept(.waiting)])
+        #expect(line(outbox) == "Outbox: 1 waits for your Mac, 1 left in pi²’s relay for your Mac")
+
+        // Within the day, as before.
+        clock.advance(86_399)
+        #expect(status(app, outbox).chips.map(\.kind) == [.kept(.inRelay), .kept(.waiting)])
+
+        // Past it, with no round run and no receipt: shown as the next round will mark them.
+        clock.advance(2)
+        #expect(status(app, outbox).chips.map(\.kind) == [.kept(.notKnown), .kept(.notSent)])
+        #expect(line(outbox) == "Outbox: 1 not known to have reached your Mac, 1 not sent")
+        #expect(outbox.shown.map(\.state) == [.notSent(OutboxItem.unsaid), .notSent(try #require(outbox.items.last).tooLate)])
+        // Nothing kept changed: when and whether it is sent stays the rounds'.
+        #expect(outbox.items.map { if case .inMailbox = $0.state { true } else { false } } == [true, false])
+        #expect(outbox.items.last?.isPending == true)
+        // And a round marks exactly what was shown.
+        let shown = outbox.shown
+        mac.otherwise = .unreachable
+        _ = await outbox.send(through: mac)
+        #expect(outbox.items == shown)
     }
 
     @Test func aMessageTheOutboxKeepsShowsWhereItWasWrittenUntilTheMacTakesIt() async throws {

@@ -87,6 +87,7 @@ struct TestCopyControl: NSViewRepresentable {
         /// wait for an agent's conversation of it named there.
         private var launchProject: ProjectCopyView?
         private var launchUntil = Date.distantFuture
+        private var checkedPresentationRequest = false
         /// Within test-copy's own thirty seconds, so it hears why rather than that nothing answered.
         private static let limit: TimeInterval = 20
 
@@ -145,9 +146,23 @@ struct TestCopyControl: NSViewRepresentable {
             guard let window, window.isVisible, model.engine.hasLoadedLibrary,
                   isDirectory(folder.deletingLastPathComponent()), isDirectory(folder),
                   let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+            if PresentationRequestCheck.asked, !checkedPresentationRequest,
+               let drawn = HubDrawn.current, drawn.fold == .boardFolded,
+               let need = model.engine.needs.first(where: {
+                   $0.blocking && $0.fromSubChat && $0.presentation != nil && $0.rootConversationId == drawn.conversation
+               }) {
+                checkedPresentationRequest = true
+                Task { await PresentationRequestCheck.run(engine: model.engine, need: need) }
+            }
             waiting = waiting.filter { wait in
                 if (TranscriptDrawn.drawings[wait.id] ?? 0) > wait.after {
                     answer(wait.dir, ["result": "Showing conversation #\(wait.id), drawn"])
+                } else if let open = model.engine.open[wait.id], open.state != nil, open.items.isEmpty, open.shown {
+                    // An empty one shows no page but its introduction, as a side chat just made does (#1271).
+                    answer(wait.dir, ["result": "Showing conversation #\(wait.id), empty"])
+                } else if Date() >= wait.until, model.engine.open[wait.id]?.state == nil,
+                          !model.engine.conversations.contains(where: { $0.id == wait.id }), !model.isArchived(wait.id) {
+                    answer(wait.dir, ["error": "no conversation #\(wait.id) in the copy's library, nor an open side chat"])
                 } else if Date() >= wait.until {
                     answer(wait.dir, ["result": "Showing conversation #\(wait.id), though its page had not drawn it after \(Int(Self.limit)) seconds"])
                 } else {
@@ -188,6 +203,7 @@ struct TestCopyControl: NSViewRepresentable {
                     launchProject = nil
                     model.showProject(id, tab: launch.tab.flatMap { HubTab(rawValue: $0.rawValue) }, fold: launch.hub.flatMap { HubFold(rawValue: $0.rawValue) })
                     if let conversation { model.openAgent(conversation, in: id, beside: false) }
+                    if launch.opensSideChat { model.openSideChat(id, known: launch.sideChatStandIn) }
                 }
             }
             for name in names.sorted() where name.hasPrefix("request-") {
@@ -257,6 +273,9 @@ struct TestCopyControl: NSViewRepresentable {
                 return ["error": "no project is shown to fold; name one with project:<name>"]
             }
             var conversation: Int?
+            if let standIn = view.sideChatStandIn, !model.engine.conversations.contains(where: { $0.id == standIn }) {
+                return ["error": "no conversation #\(standIn) in the copy's library to stand in for the side chat"]
+            }
             if let asked = view.agent {
                 switch model.agentChoice(asked, of: id) {
                 case .conversation(let found): conversation = found
@@ -268,6 +287,8 @@ struct TestCopyControl: NSViewRepresentable {
             let unfolded = conversation != nil && (fold ?? model.hubs.fold(id)) == .boardFolded
             model.showProject(id, tab: view.tab.flatMap { HubTab(rawValue: $0.rawValue) }, fold: fold)
             if let conversation { model.openAgent(conversation, in: id, beside: false) }
+            // The side chat's pane, beside the focused one, as its button and View › Side Chat open it (#1271).
+            if view.opensSideChat { model.openSideChat(id, known: view.sideChatStandIn) }
             hubWaiting.append((dir, view, id, unfolded, Date().addingTimeInterval(Self.limit)))
             return nil
         }
@@ -276,14 +297,18 @@ struct TestCopyControl: NSViewRepresentable {
         /// when its panel shows it; nil until then.
         private func hubDrawn(_ asked: ProjectCopyView, project: String, unfolded: Bool) -> String? {
             let fold = model.hubs.fold(project)
+            let name = model.engine.project(project)?.name ?? project
+            if asked.opensSideChat, let problem = model.hubs.sideChatProblems[project] {
+                return "Showing project \u{201C}\(name)\u{201D}; the side chat could not be opened: \(problem)"
+            }
+            if asked.opensSideChat, HubDrawn.current?.sideChat == nil { return nil }
             guard let drawn = HubDrawn.current, drawn.project == project, drawn.tab == model.hubs.tab(project),
                   drawn.fold == fold.shown(narrow: drawn.narrow, agent: drawn.panes),
                   drawn.agent == (fold == .boardFolded ? nil : model.hubs.agent(project)) else { return nil }
             // The page draws a conversation with entries; an empty one shows the agent's introduction once it has come.
-            for conversation in [drawn.conversation, drawn.agent].compactMap({ $0 }) where TranscriptDrawn.drawings[conversation] == nil {
+            for conversation in [drawn.conversation, drawn.agent, drawn.sideChat].compactMap({ $0 }) where TranscriptDrawn.drawings[conversation] == nil {
                 guard let open = model.engine.open[conversation], open.state != nil, open.items.isEmpty else { return nil }
             }
-            let name = model.engine.project(project)?.name ?? project
             let words = switch drawn.fold {
             case .both: "both panels"
             case .conversationFolded:
@@ -299,12 +324,19 @@ struct TestCopyControl: NSViewRepresentable {
                 // and `words` says so instead.
                 return "; the conversation with \(who)\(title) in place of the board\(unfolded && drawn.fold != .boardFolded ? ", which was unfolded" : "")"
             } ?? (asked.agent.map { "; no conversation of \($0) is in place of the board" } ?? "")
-            return "Showing project “\(name)”, \(drawn.tab.title), \(words), drawn\(agent)"
+            let layout = model.hubs.layout(project)
+            let side = drawn.sideChat.map { conversation in
+                let place = layout.isSplit ? "in a pane of \(layout.panes.count)" : "in place of the board"
+                return "; the side chat (conversation \(conversation)) \(place)"
+            } ?? ""
+            return "Showing project “\(name)”, \(drawn.tab.title), \(words), drawn\(agent)\(side)"
         }
 
         /// Shows conversation `id`, or nil when the answer is to wait for its page to draw.
         private func showConversation(_ id: Int, dir: URL, beside: Bool = false) -> [String: String]? {
-            guard model.engine.conversations.contains(where: { $0.id == id }) || model.isArchived(id) else {
+            // An open side chat is in neither list (docs/projects.md, 6.7): it is known only once it is open, which
+            // `openConversation` does for a number no list has, so it is let through and waited for as any other.
+            guard model.engine.conversations.contains(where: { $0.id == id }) || model.isArchived(id) || model.engine.hasLoadedLibrary else {
                 return ["error": "no conversation #\(id) in the copy's library"]
             }
             // It opens where it lives (#644): chat mode, a hub's panel or pane, or the Archive's reader. One already on
