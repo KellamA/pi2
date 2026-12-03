@@ -422,8 +422,8 @@ func panels(listener: Listener, net: String) async {
     let names = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "webkitSpeechRecognition", "SpeechRecognition",
                  "Notification", "PaymentRequest", "ApplePaySession", "PublicKeyCredential", "navigator.mediaDevices",
                  "navigator.geolocation", "navigator.clipboard", "navigator.credentials", "navigator.share", "navigator.getUserMedia",
-                 "navigator.webkitGetUserMedia", "navigator.serviceWorker"]
-    let probe = "(w) => Object.fromEntries(\(jsString(names.joined(separator: " "))).split(' ').map((n) => [n, n.startsWith('navigator.') ? typeof w.navigator[n.slice(10)] : typeof w[n]]))"
+                 "navigator.webkitGetUserMedia", "navigator.serviceWorker"] + macLoses
+    let probe = macProbe(names)
     let files = folder("panels", [
         "index.html": html("""
             <!doctype html><html><body><input id="file" type="file"><iframe id="same" src="frame.html"></iframe>

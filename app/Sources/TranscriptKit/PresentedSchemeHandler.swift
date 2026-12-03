@@ -1,4 +1,5 @@
-
+// The Mac's alone, as `PresentedPageView` is.
+#if os(macOS)
 import Foundation
 import WebKit
 
@@ -9,7 +10,9 @@ import WebKit
 @MainActor
 final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
     let origin: String
-    private let files: [String: PresentedFile]
+    /// By the bytes of each path: Swift's `String` compares canonically, so a decomposed `café.txt` would find
+    /// `café.txt`. A path is served only if it is the manifest's own text, byte for byte.
+    private let files: [[UInt8]: PresentedFile]
     private let source: any PresentedFiles
     /// Tasks WebKit has stopped: answering one after that raises an exception.
     private var stopped: Set<ObjectIdentifier> = []
@@ -17,28 +20,32 @@ final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
     var onNotFound: (String) -> Void = { _ in }
     /// The Content-Security-Policy every response carries: the network-off one unless the view was made with the network.
     let policy: String
+    /// Set when the view is closed: from then on every request is not found, and nothing more is asked of the files'
+    /// source.
+    var isClosed = false
 
     init(page: PresentedPage, source: any PresentedFiles, origin: String, policy: String = PresentedPagePolicy.contentSecurityPolicy) {
         self.origin = origin
         self.policy = policy
-        self.files = Dictionary(page.files.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        self.files = Dictionary(page.files.map { (Array($0.path.utf8), $0) }, uniquingKeysWith: { first, _ in first })
         self.source = source
     }
 
     /// Whether the manifest has a path.
-    func has(_ path: String) -> Bool { files[path] != nil }
+    func has(_ path: String) -> Bool { files[Array(path.utf8)] != nil }
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         stopped.remove(id)
+        guard !isClosed else { return respond(task, url: task.request.url ?? URL(string: "\(PresentedPagePolicy.scheme)://\(origin)/")!, status: 404, type: "text/plain", body: Data()) }
         guard let url = task.request.url else { return notFound(task, "(no address)") }
-        guard let path = PresentedPagePolicy.manifestPath(of: url, origin: origin), let file = files[path] else {
+        guard let path = PresentedPagePolicy.manifestPath(of: url, origin: origin), let file = files[Array(path.utf8)] else {
             return notFound(task, shown(url))
         }
         Task { @MainActor in
             let data = try? await source.bytes(of: file)
             guard !stopped.contains(id) else { return }
-            guard let data, data.count == file.size else { return notFound(task, path) }
+            guard !isClosed, let data, data.count == file.size else { return notFound(task, path) }
             respond(task, url: url, status: 200, type: file.mimeType, body: data)
         }
     }
@@ -78,3 +85,4 @@ final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
         return text.count > 200 ? String(text.prefix(200)) + "…" : text
     }
 }
+#endif

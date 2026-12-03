@@ -66,7 +66,10 @@ public struct PresentedPageFindings: Sendable {
     static let addresses = 20
 }
 
-/// The rules a presented page is drawn under, shared by the live view and the offscreen one, on the Mac and the phone.
+#if os(macOS)
+/// The rules a presented page is drawn under, shared by the live view and the offscreen one. The Mac's alone: the phone
+/// never runs a presented page (docs/design/iphone-presenting.md, "Stage 2"), so neither these rules nor the script
+/// taken away are in its build.
 public enum PresentedPagePolicy {
     /// The scheme a page is loaded from: `pi2-presented://<origin>/<path>`.
     public static let scheme = "pi2-presented"
@@ -180,64 +183,199 @@ public enum PresentedPagePolicy {
     /// (WebRTC reaches the network by itself), and what would put up something of the system's or ask for a permission
     /// (macOS asks for the camera or the microphone before the web view's delegate is asked, so a denial there comes too
     /// late). A frame the page makes empty (`about:blank`) gets this too, as WebKit injects it there.
+    ///
+    /// And, on the owner's word (#1294, "same on both"), what a presented page loses on the Mac as it would have on the
+    /// phone, where WebKit has no public setting for it: copying, cutting and pasting by the page's script (the command
+    /// is turned into text once, and that text is what WebKit is given), the page's own `copy` and `cut` listeners on the
+    /// person's Copy, a video's own full screen and picture in picture, speech, the wake lock, push, the app badge, the
+    /// media session and contacts. The file chooser and the page's full screen are held natively instead (the view's
+    /// `runOpenPanelWith` answering nothing, `isElementFullscreenEnabled` off), and media still plays.
+    ///
+    /// **A wall held by this script stops a page that is not trying.** It runs first in the page's own world and trusts
+    /// nothing the page can change afterwards: every built-in it calls is taken into its closure first, an element and an
+    /// event are read only through saved getters, and what it puts in place cannot be replaced. But a frame's first
+    /// document, the empty one a frame has before the page its `src` or `srcdoc` names arrives, is one WebKit runs no user
+    /// script in, and a page that takes the originals from it gets past every wall here (measured, #1309).
     static let takenAway = """
         (() => {
+          // The built-ins this script calls, taken before any script of the page's can change them.
+          const apply = Reflect.apply;
+          const describe = Object.getOwnPropertyDescriptor;
+          const define = Object.defineProperty;
+          const prototypeOf = Object.getPrototypeOf;
+          const hasOwn = Object.prototype.hasOwnProperty;
+          const text = String;
+          const lower = String.prototype.toLowerCase;
+          const slice = String.prototype.slice;
+          const later = queueMicrotask;
+          const get = (object, name) => { try { return describe(object, name).get; } catch { return undefined; } };
+          const localNameOf = get(Element.prototype, "localName");
+          const parentOf = get(Node.prototype, "parentNode");
+          const hostOf = get(ShadowRoot.prototype, "host");
+          const connected = get(Node.prototype, "isConnected");
+          const anchorHref = get(HTMLAnchorElement.prototype, "href");
+          const areaHref = get(HTMLAreaElement.prototype, "href");
+          const baseOf = get(Node.prototype, "baseURI");
+          const typeOf = get(Event.prototype, "type");
+          const cancelableOf = get(Event.prototype, "cancelable");
+          const composedPath = Event.prototype.composedPath;
+          const preventDefault = Event.prototype.preventDefault;
+          const stopImmediately = Event.prototype.stopImmediatePropagation;
+          const listen = EventTarget.prototype.addEventListener;
+          const hasAttribute = Element.prototype.hasAttribute;
+          const getAttribute = Element.prototype.getAttribute;
+          const setAttribute = Element.prototype.setAttribute;
+          const removeAttribute = Element.prototype.removeAttribute;
+          const UrlOf = URL;
+          const urlHref = get(URL.prototype, "href");
+          const topWindow = top;
+          const fixed = (object, name, value) => { try { define(object, name, { value, configurable: false, writable: false }); } catch {} };
+
+          // Deleted wherever it is on the object or its prototypes: some are on the object, some on its interface's.
+          const away = (object, name) => {
+            for (let at = object; at; at = prototypeOf(at)) {
+              try { if (apply(hasOwn, at, [name])) delete at[name]; } catch {}
+            }
+          };
           const gone = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription",
             "RTCIceCandidate", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver", "RTCDtlsTransport", "RTCIceTransport",
             "RTCSctpTransport", "RTCCertificate", "RTCDTMFSender", "RTCRtpScriptTransform", "MediaStreamTrackProcessor",
             "SpeechRecognition", "webkitSpeechRecognition", "Notification", "PaymentRequest", "ApplePaySession",
             "PublicKeyCredential", "IdentityCredential", "DigitalCredential", "showOpenFilePicker", "showSaveFilePicker",
-            "showDirectoryPicker", "EyeDropper"];
-          for (const name of gone) { try { delete globalThis[name]; } catch {} }
-          for (const name of ["mediaDevices", "geolocation", "clipboard", "credentials", "share", "canShare", "getUserMedia",
-            "webkitGetUserMedia", "requestMIDIAccess", "requestMediaKeySystemAccess", "serviceWorker"]) {
-            try { delete Navigator.prototype[name]; } catch {}
+            "showDirectoryPicker", "EyeDropper", "PushManager", "PushSubscription", "speechSynthesis",
+            "SpeechSynthesisUtterance", "MediaMetadata", "ContactsManager", "WakeLock", "WakeLockSentinel"];
+          for (let i = 0; i < gone.length; i++) away(globalThis, gone[i]);
+          const fromNavigator = ["mediaDevices", "geolocation", "clipboard", "credentials", "share", "canShare", "getUserMedia",
+            "webkitGetUserMedia", "requestMIDIAccess", "requestMediaKeySystemAccess", "serviceWorker", "wakeLock",
+            "setAppBadge", "clearAppBadge", "mediaSession", "contacts"];
+          for (let i = 0; i < fromNavigator.length; i++) away(navigator, fromNavigator[i]);
+          const fromVideo = ["webkitEnterFullscreen", "webkitEnterFullScreen", "webkitSetPresentationMode", "requestPictureInPicture"];
+          for (let i = 0; i < fromVideo.length; i++) away(HTMLVideoElement.prototype, fromVideo[i]);
+          fixed(window, "print", () => {});
+
+          // The pasteboard: no copy, cut or paste by a script, which WebKit counts as the person's when it follows a tap.
+          // The command is turned into text once, and that text is what WebKit is given.
+          const refused = (command) => {
+            const name = apply(lower, command, []);
+            return name === "copy" || name === "cut" || name === "paste";
+          };
+          const execCommand = Document.prototype.execCommand;
+          fixed(Document.prototype, "execCommand", function (command, showUI, value) {
+            const name = text(command);
+            return refused(name) ? false : apply(execCommand, this, [name, showUI, value]);
+          });
+          const queries = ["queryCommandSupported", "queryCommandEnabled"];
+          for (let i = 0; i < queries.length; i++) {
+            const original = Document.prototype[queries[i]];
+            fixed(Document.prototype, queries[i], function (command) {
+              const asked = text(command);
+              return refused(asked) ? false : apply(original, this, [asked]);
+            });
           }
-          try { Object.defineProperty(window, "print", { value: () => {}, configurable: false, writable: false }); } catch {}
+          // The person's Copy copies what is selected: the page's own listeners never hear it, so they cannot put
+          // something else on the pasteboard in its place.
+          const quiet = (event) => apply(stopImmediately, event, []);
+          apply(listen, window, ["copy", quiet, true]);
+          apply(listen, window, ["cut", quiet, true]);
+
+          // What an element is, read through the getters saved above: never through the element, whose properties the
+          // page can redefine. A getter refuses an element of another kind, which is then not that kind.
+          const localName = (node) => { try { return apply(localNameOf, node, []); } catch { return null; } };
+          const up = (node) => {
+            try { const parent = apply(parentOf, node, []); if (parent) return parent; } catch {}
+            try { return apply(hostOf, node, []); } catch { return null; }
+          };
 
           // A link to http or https that is followed connects to its server ahead (WebKit's preconnect on a click), before
           // the navigation delegate is asked and without the rule list: the data store's proxy takes that for any host but
-          // this Mac's own addresses, which no proxy is used for. So such a link is followed by a script's navigation
-          // instead, which connects to nothing ahead, and which the navigation delegate refuses and says.
+          // this Mac's own addresses, which no proxy is used for, whatever the proxy is told (measured, #1309). So such a
+          // link is followed by a script's navigation of the top frame instead, which connects to nothing ahead, and which
+          // the navigation delegate refuses and says. Known limit (#1309, measured): a link to this Mac's own address in
+          // a closed shadow root this script never sees made is still connected to ahead, on any click, the person's own
+          // included. Such a root is one the page writes in its HTML (`<template shadowrootmode="closed">`) or makes with
+          // `setHTMLUnsafe`, needing no other trick, or one made with the original `attachShadow` from a frame's first
+          // document, where WebKit runs no user script. Every way of writing loopback reaches it (`localhost`, `127.1`,
+          // `2130706433`, `[::1]`, `[::ffff:127.0.0.1]`; not `0.0.0.0`). Over http nothing is sent; over https WebKit
+          // sends the opening of a TLS handshake (about 1.5 KB over two connections), with nothing of the page's or the
+          // person's data in it beyond the address and port. No other host was seen reached: names under `.localhost`
+          // went to the dead-end proxy, not looked up (`localhost` itself is connected to directly); local-network and
+          // link-local addresses and `.local` names were not tried.
+          const addressOf = (link) => {
+            try { return apply(anchorHref, link, []); } catch {}
+            try { return apply(areaHref, link, []); } catch {}
+            // An SVG link.
+            try {
+              const written = apply(getAttribute, link, ["href"]) ?? apply(getAttribute, link, ["xlink:href"]);
+              return written === null ? "" : apply(urlHref, new UrlOf(written, apply(baseOf, link, [])), []);
+            } catch { return ""; }
+          };
           const outbound = (node) => {
-            // Up through shadow roots too: a click inside one still follows the link around it.
-            for (let at = node; at; at = at.parentNode ?? at.host) {
-              if ((at.localName === "a" || at.localName === "area") && at.hasAttribute?.("href")) {
-                return /^https?:$/i.test(at.protocol ?? "") ? at : null;
+            for (let at = node; at; at = up(at)) {
+              const name = localName(at);
+              if (name === "a" || name === "area") {
+                if (!apply(hasAttribute, at, ["href"]) && !apply(hasAttribute, at, ["xlink:href"])) return null;
+                const address = addressOf(at);
+                const scheme = apply(lower, apply(slice, address, [0, 6]), []);
+                return scheme === "https:" || apply(slice, scheme, [0, 5]) === "http:" ? { link: at, address } : null;
               }
             }
             return null;
           };
-          const follow = (link) => {
-            const target = (link.target || link.ownerDocument?.querySelector("base[target]")?.target || "_self").toLowerCase();
-            const from = link.ownerDocument?.defaultView ?? window;
-            if (target === "_self") from.location.href = link.href;
-            else if (target === "_parent") from.parent.location.href = link.href;
-            else if (target === "_top") from.top.location.href = link.href;
-            else from.open(link.href, target);
+          const follow = (address) => { try { topWindow.location.href = address; } catch {} };
+          // A click that cannot be cancelled would still be followed by WebKit: the link loses its address until the
+          // click is over, so there is nothing to follow.
+          const disarm = (link) => {
+            const names = ["href", "xlink:href"];
+            for (let i = 0; i < names.length; i++) {
+              const name = names[i];
+              const kept = apply(getAttribute, link, [name]);
+              if (kept === null) continue;
+              apply(removeAttribute, link, [name]);
+              later(() => apply(setAttribute, link, [name, kept]));
+            }
           };
-          const intercept = (event) => {
-            const link = outbound(event.composedPath?.()[0] ?? event.target);
-            if (!link) return;
-            event.preventDefault();
-            if (event.type === "click") follow(link);
+
+          // The person's click or a script's on a link: seen first, in the capture phase at the window and at every shadow
+          // root made, closed ones too, before anything of the page's.
+          const guard = (event) => {
+            const type = apply(typeOf, event, []);
+            const path = apply(composedPath, event, []);
+            const found = outbound(path.length > 0 ? path[0] : null);
+            if (!found) return;
+            apply(preventDefault, event, []);
+            if (!apply(cancelableOf, event, [])) disarm(found.link);
+            if (type === "click") follow(found.address);
           };
-          addEventListener("click", intercept, true);
-          addEventListener("auxclick", intercept, true);
-          // A link not in the document is clicked with no window to hear it.
+          const watch = (target) => {
+            apply(listen, target, ["click", guard, true]);
+            apply(listen, target, ["auxclick", guard, true]);
+          };
+          watch(window);
+          const attachShadow = Element.prototype.attachShadow;
+          fixed(Element.prototype, "attachShadow", function (options) {
+            const root = apply(attachShadow, this, [options]);
+            watch(root);
+            return root;
+          });
+
+          // `click()` and a sent click reach a link that is not in the document, where no listener hears them, and a
+          // click a script sends may not be cancelable.
           const click = HTMLElement.prototype.click;
-          HTMLElement.prototype.click = function () {
-            const link = this.isConnected ? null : outbound(this);
-            return link ? follow(link) : click.call(this);
-          };
-          // A click a script sends may not be cancelable, and a link not in the document has no window to hear it.
+          fixed(HTMLElement.prototype, "click", function () {
+            let leaving = null;
+            try { leaving = apply(connected, this, []) ? null : outbound(this); } catch {}
+            if (leaving) return follow(leaving.address);
+            return apply(click, this, []);
+          });
           const dispatch = EventTarget.prototype.dispatchEvent;
-          EventTarget.prototype.dispatchEvent = function (event) {
-            const link = event?.type === "click" || event?.type === "auxclick" ? outbound(this) : null;
-            if (!link) return dispatch.call(this, event);
-            if (event.type === "click") follow(link);
+          fixed(EventTarget.prototype, "dispatchEvent", function (event) {
+            let type = null;
+            try { type = apply(typeOf, event, []); } catch {}
+            const found = type === "click" || type === "auxclick" ? outbound(this) : null;
+            if (!found) return apply(dispatch, this, [event]);
+            if (type === "click") follow(found.address);
             return false;
-          };
+          });
         })();
         """
 
@@ -281,3 +419,4 @@ public enum PresentedPagePolicy {
         })();
         """
 }
+#endif

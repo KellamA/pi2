@@ -1,12 +1,11 @@
-
+// The Mac's alone: the phone shows a presented page as the picture the Mac drew of it and never runs one (the owner's
+// decision of 2 December 2026, docs/design/iphone-presenting.md, "Stage 2"), so none of this is in the phone's build,
+// nor the names of the WebKit calls that are not public that `end` uses.
+#if os(macOS)
+import AppKit
 import Foundation
 import Network
 import WebKit
-#if os(macOS)
-import AppKit
-#else
-import UIKit
-#endif
 
 /// The view a presented page is drawn in, live in its window and offscreen for its snapshot (docs/design/presenting.md,
 /// "A page an agent wrote is untrusted"). A page an agent wrote is drawn as a hostile page would have to be:
@@ -121,10 +120,6 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         configuration.allowsAirPlayForMediaPlayback = false
         configuration.mediaTypesRequiringUserActionForPlayback = .all
-        #if os(iOS)
-        configuration.dataDetectorTypes = []
-        configuration.allowsPictureInPictureMediaPlayback = false
-        #endif
         let content = configuration.userContentController
         content.add(rules)
         content.addUserScript(WKUserScript(source: PresentedPagePolicy.takenAway, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
@@ -140,9 +135,7 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         uiDelegate = self
         allowsLinkPreview = false
         allowsBackForwardNavigationGestures = false
-        #if os(macOS)
         allowsMagnification = false
-        #endif
         #if PI2_DEVELOPMENT
         isInspectable = true
         #endif
@@ -169,6 +162,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     public func close() {
         configuration.userContentController.removeAllScriptMessageHandlers()
         log?.view = nil
+        // No file is served or asked of the engine from now on, whatever the page goes on doing: a page whose process
+        // could not be ended (`end`) would otherwise go on asking (#1309).
+        schemeHandler.isClosed = true
         stopLoading()
     }
 
@@ -363,7 +359,13 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         return .deny
     }
 
-    #if os(macOS)
+    /// The location, from macOS 27, where WebKit asks: denied without asking, behind `takenAway`'s removal of it.
+    @available(macOS 27.0, *)
+    public func webView(_ webView: WKWebView, requestGeolocationPermissionFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo) async -> WKPermissionDecision {
+        record.answered("the location, denied")
+        return .deny
+    }
+
     public func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo) async -> [URL]? {
         record.answered("a file, not chosen")
         return nil
@@ -399,16 +401,6 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
 
     /// Nothing dropped on the page reaches it.
     override public func registerForDraggedTypes(_ newTypes: [NSPasteboard.PasteboardType]) {}
-    #else
-    public func webView(_ webView: WKWebView, requestDeviceOrientationAndMotionPermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo) async -> WKPermissionDecision {
-        record.answered("the device's motion, denied")
-        return .deny
-    }
-
-    public func webView(_ webView: WKWebView, contextMenuConfigurationFor elementInfo: WKContextMenuElementInfo) async -> UIContextMenuConfiguration? {
-        nil
-    }
-    #endif
 }
 
 /// What a page did that its findings report, each list capped as the design says.
@@ -504,3 +496,4 @@ enum PresentedDeadEnd {
         return UInt16(bigEndian: address.sin_port)
     }()
 }
+#endif
