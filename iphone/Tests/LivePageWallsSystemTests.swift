@@ -490,6 +490,17 @@ extension LivePageWalls {
                 ("a script that never yields", "<script>setTimeout(() => { for (;;) {} }, 300)</script>"),
                 ("a worker that spins", "<script>new Worker(URL.createObjectURL(new Blob(['for (;;) {}'], { type: 'text/javascript' })))</script>"),
                 ("a reload in a loop", "<script>setTimeout(() => location.reload(), 20)</script>"),
+                // Busy for four seconds, then asking for a file every 20 ms: closed while it is busy, and so said not
+                // to answer, it must still be asked nothing more once it comes back.
+                ("a script that never yields for a while, then asks for files", """
+                    <script>
+                    setTimeout(() => {
+                      const until = Date.now() + 4000;
+                      while (Date.now() < until) {}
+                      setInterval(() => fetch("index.html").catch(() => {}), 20);
+                    }, 300);
+                    </script>
+                    """),
             ] {
                 let channel = try CountingChannel(page: "<!doctype html><p>\(name)</p>\(body)")
                 defer { channel.remove() }
@@ -497,7 +508,7 @@ extension LivePageWalls {
                 _ = await WallWait.until(30) { webProcess(of: view) != nil }
                 if let pid = webProcess(of: view) { spun.append(pid) }
                 try await Task.sleep(for: .seconds(2))
-                if name == "a script that never yields" {
+                if name.hasPrefix("a script that never yields") {
                     #expect(await !view.answers(within: .seconds(1)), "\(name): seen not to answer")
                 } else if name == "a worker that spins" {
                     #expect(await view.answers(within: .seconds(2)), "\(name): its page still answers")
@@ -512,11 +523,11 @@ extension LivePageWalls {
                 let answering = await view.end()
                 view.removeFromSuperview()
                 #expect(ContinuousClock.now - done < .milliseconds(1500), "\(name): Done took \(ContinuousClock.now - done)")
-                #expect(answering == (name != "a script that never yields"), "\(name): end said \(answering)")
+                #expect(answering == !name.hasPrefix("a script that never yields"), "\(name): end said \(answering)")
                 #expect(view.isEnding)
                 let asked = channel.requests.count
-                try await Task.sleep(for: .seconds(1))
-                #expect(channel.requests.count == asked, "\(name): a closed page asked for more files")
+                try await Task.sleep(for: .seconds(name.contains("for a while") ? 4 : 1))
+                #expect(channel.requests.count == asked, "\(name): a closed page asked for more files (\(asked), then \(channel.requests.count))")
             }
         }
     }
