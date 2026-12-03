@@ -447,6 +447,23 @@ struct NotificationsTests {
         ] {
             #expect(await refused(saying: unsafe) == .notTaken(nil), Comment(rawValue: unsafe))
         }
+        // Nor draw a gap that wraps their tail onto a line of its own, to read as a paragraph of pi²'s (#1254, item 97):
+        // blanks of every kind are one ordinary space, none at either end, and runs of invisible characters go.
+        let blanks = String(repeating: "\u{2800}", count: 60)
+        #expect(await refused(saying: "That request was already answered." + blanks) == .notTaken("That request was already answered."))
+        let gapped = await refused(saying: "Not taken." + blanks + "\u{3000}\u{3164}\u{00A0}" + String(repeating: "\u{00AD}", count: 50) + "pi²: it was sent.")
+        #expect(gapped?.words == pis + "\nNot taken. pi²: it was sent.")
+        #expect(await refused(saying: blanks) == .notTaken(nil), "nothing but blanks is nothing to show")
+        // Nor code points no character is assigned to, one of which drew 3.3 pt of nothing on iOS 27.2 (#1297's read).
+        let unassigned = await refused(saying: "That request was already answered." + String(repeating: "\u{0E00}", count: 100) + " pi²: it was sent.")
+        #expect(unassigned == .notTaken("That request was already answered. pi²: it was sent."))
+        // Real writing comes through as it is: Persian and Sorani with their non-joiners, and a family's joiners.
+        for writing in [
+            "می\u{200C}خواهم این کتاب\u{200C}ها را بخوانم.", "ئه\u{200C}م خوێندنه\u{200C}وه پێشکه\u{200C}وتنێکی باشه.",
+            "Not taken \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+        ] {
+            #expect(await refused(saying: writing) == .notTaken(writing), Comment(rawValue: writing))
+        }
         #expect(PushActions.NotSent.notTaken(nil).words
             == "Your Mac did not take the answer from that notification. Check the card here before answering again.")
 

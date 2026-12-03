@@ -6,6 +6,7 @@ import Foundation
 enum Formats {
 	static func run() {
 		bytes()
+		shownWords()
 		json()
 		frames()
 		payload()
@@ -47,6 +48,82 @@ enum Formats {
 		Check.that(PublicKeys.signingKey(fromBase64URL: PublicKeys.text(key)) != nil, "an SPKI key reads")
 		Check.that(PublicKeys.signingKey(fromBase64URL: Base64URL.encode(key.x963Representation)) == nil, "a key that is not SPKI DER is refused")
 		Check.that(PublicKeys.signingKey(fromBase64URL: Base64URL.encode(key.compressedRepresentation)) == nil, "a compressed key is refused")
+	}
+
+	/// The other side's words as pi² shows them in its own frame (`ShownText.words`, #1254 item 97): the cases the engine's
+	/// one-line cleaner is held to as well (vectors/shown-words.json), then what the phone alone keeps or refuses.
+	static func shownWords() {
+		Check.section("Words shown from the other side")
+		do {
+			let shared = try Vectors.load("shown-words.json")
+			let blanks = Set(((shared["blanks"] as? [String]) ?? []).compactMap { UInt32($0, radix: 16) })
+			Check.that(blanks.count >= 20, "the shared blanks are read")
+			var unlike: [String] = []
+			for value in UInt32(0)...0x10FFFF {
+				guard let scalar = Unicode.Scalar(value) else { continue }
+				if ShownText.isBlank(scalar) != blanks.contains(value) { unlike.append(String(value, radix: 16)) }
+			}
+			Check.that(unlike.isEmpty, "ShownText.isBlank takes exactly the shared blanks, the engine's: \(unlike.prefix(10))")
+			let cases = (shared["cases"] as? [[String: String]]) ?? []
+			Check.that(cases.count >= 10, "the shared cases are read")
+			for one in cases {
+				let shown = one["given"].flatMap { ShownText.words($0) }
+				Check.that(shown != nil && shown == one["shown"], "\(one["about"] ?? "a case"): \(shown.map { String(reflecting: $0) } ?? "nil")")
+			}
+		} catch {
+			Check.that(false, "vectors/shown-words.json reads: \(error)")
+		}
+		// What fails without item 97: a sentence then 60 braille blanks then words that pose as pi²'s own, which wrapped to
+		// a line of their own after an empty one.
+		let posing = "That request was already answered." + String(repeating: "\u{2800}", count: 60)
+		Check.that(ShownText.isShowable(posing) && ShownText.words(posing) == "That request was already answered.",
+			"60 braille blanks after a sentence: the sentence alone, though a name may hold them")
+		Check.that(ShownText.words("a\u{2003}\u{2800}\u{3000} \u{00A0}\u{3164}\u{00AD}\u{202F}b") == "a b", "a run of blanks of mixed kinds, invisible ones among them, is one space")
+		// Real writing comes through as it is: Persian and Sorani with their non-joiners between letters, a virama's, and
+		// emoji with their joiners, selectors, skin tones, keycaps and the flags made of tags (#1254 item 52).
+		let persian = "می\u{200C}خواهم این کتاب\u{200C}ها را بخوانم."
+		let sorani = "ئه\u{200C}م خوێندنه\u{200C}وه پێشکه\u{200C}وتنێکی باشه."
+		let hindi = "क्\u{200D}ष क्\u{200C}ष ന്\u{200D} ന"
+		let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}"
+		let emoji = [
+			family, "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}", "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}", "\u{2764}\u{FE0F}", "1\u{FE0F}\u{20E3}",
+			"\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F468}", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}", "\u{845B}\u{E0100}",
+		]
+		for text in [persian, sorani, hindi, "Done " + emoji.joined(separator: " ")] {
+			Check.that(ShownText.words(text) == text, "real writing is as it was: \(text)")
+		}
+		Check.that(ShownText.words(String(repeating: family + " ", count: 10)) == String(String(repeating: family + " ", count: 10).dropLast()),
+			"ten families keep their 30 joiners")
+		let many = String(repeating: "کتاب\u{200C}ها ", count: 40)
+		Check.that(ShownText.words(many)?.unicodeScalars.filter { $0.value == 0x200C }.count == ShownText.keptJoiners,
+			"no more than \(ShownText.keptJoiners) joiners are kept in one text, the engine's count")
+		// A joiner, a selector or a tag where it applies to nothing is taken out: in ASCII, in a run, beside a blank.
+		let strays: [(String, String)] = [
+			("Not\u{200C}taken", "Nottaken"), ("sk-ab\u{200D}cd", "sk-abcd"), ("ب\u{200C}\u{200C}ه", "ب\u{200C}ه"),
+			("کتێبه\u{200C} باشه\u{200C}", "کتێبه باشه"), ("\u{1F44D}\u{200D}\u{200D}\u{1F44D}", "\u{1F44D}\u{200D}\u{1F44D}"),
+			("a\u{FE0F}b", "ab"), ("\u{2764}\u{FE0F}\u{FE0F}\u{FE0E}", "\u{2764}\u{FE0F}"), ("\u{845B}" + String(repeating: "\u{E0100}", count: 60), "\u{845B}\u{E0100}"),
+			("ok \u{FE0F}\u{E0100}", "ok"), ("\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}", "\u{1F3F4}"), ("1\u{FE0F}2", "12"),
+			("ب\u{200C}\u{3164}x", "بx"), ("ന\u{0D4D}\u{200D}\u{200D} ", "ന\u{0D4D}\u{200D}"),
+		]
+		for (given, shown) in strays {
+			Check.that(ShownText.words(given) == shown, "a stray joiner, selector or tag is taken out: \(given.unicodeScalars.map { String($0.value, radix: 16) })")
+		}
+		// Every code point Swift's tables have no character for, every private-use one and U+FFFC is taken out, wherever it
+		// is (#1297's read: U+0E00 drew as a blank gap on iOS 27.2).
+		var keptUnassigned: [String] = []
+		for value in UInt32(0)...0x10FFFF {
+			guard let scalar = Unicode.Scalar(value) else { continue }
+			let category = scalar.properties.generalCategory
+			guard category == .unassigned || category == .privateUse || value == 0xFFFC else { continue }
+			if ShownText.words("a\(Character(scalar))b") != "ab" { keptUnassigned.append(String(value, radix: 16)) }
+		}
+		Check.that(keptUnassigned.isEmpty, "no unassigned or private-use code point, nor U+FFFC, is kept: \(keptUnassigned.prefix(10))")
+		// Nor is anything shown that a name may not hold, but the joiners: a control, a line or paragraph separator, a
+		// direction control, a zero-width space, a word joiner, a byte order mark.
+		for refused in ["two\nlines", "a\u{7}", "tab\there", "two\u{2028}lines", "two\u{2029}lines", "Allowed \u{202E}ylno ecno", "a\u{200E}b", "a\u{2067}b",
+			"a\u{061C}b", "Allowed\u{200B}once", "a\u{2060}b", "a\u{FEFF}b"] {
+			Check.that(ShownText.words(refused) == nil, "not shown: \(refused.unicodeScalars.map { String($0.value, radix: 16) })")
+		}
 	}
 
 	static func json() {

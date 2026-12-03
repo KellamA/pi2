@@ -74,6 +74,7 @@ import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
+import { blanksCollapsed, logLine, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
@@ -4948,6 +4949,59 @@ try {
 		const { shown: pushed } = await import("../src/pushes.ts");
 		for (const [what, character] of splitters) assert.equal(pushed(`a${character}b`, 100).text, "ab", `a push takes out ${what} too: one set`);
 		assert.equal(pushed("one\u2028two", 100).text, "one\ntwo", "and keeps its lines");
+		// What draws as a blank (#1254, item 97): on one line, a run of blanks of any kind is one ordinary space, and none is
+		// left at either end, so a phone's words cannot push the rest of a line out of sight or onto a line of its own: the
+		// same cases RemoteKit's ShownText.words is held to (pi2-remote-check), and the same blanks, every code point checked.
+		const sharedWords = JSON.parse(readFileSync(new URL("../../app/Sources/pi2-remote-check/vectors/shown-words.json", import.meta.url), "utf8")) as { blanks: string[]; cases: { about: string; given: string; shown: string }[] };
+		const sharedBlanks = new Set(sharedWords.blanks.map((hex) => Number.parseInt(hex, 16)));
+		assert.ok(sharedBlanks.size >= 20 && sharedWords.cases.length >= 10, "the shared vectors are read");
+		const blankUnlike: string[] = [];
+		for (let point = 0; point <= 0x10ffff; point++) {
+			if (point >= 0xd800 && point <= 0xdfff) continue;
+			// A blank between two letters is one space; anything else is as it was, taken out, or a space for a control or a
+			// line break, which are no blanks (the phone refuses them), so `a`, the character and `b` say which.
+			const character = String.fromCodePoint(point);
+			const blank = blanksCollapsed(unhidden(`a${character}${character}b`)) === "a b" && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(character);
+			if (blank !== sharedBlanks.has(point)) blankUnlike.push(point.toString(16));
+		}
+		assert.deepEqual(blankUnlike, [], "the log's one line takes exactly the shared blanks for blanks, RemoteKit's");
+		for (const { about, given, shown } of sharedWords.cases) assert.equal(logLine(given), shown, about);
+		// Every code point with no character assigned, every private-use one and U+FFFC is taken out of one line, wherever it
+		// is (#1297's read: U+0E00 drew as a blank gap); a push keeps them, as it keeps its blanks.
+		for (let point = 0; point <= 0x10ffff; point++) {
+			const character = String.fromCodePoint(point);
+			if ((point < 0xd800 || point > 0xdfff) && /[\p{Cn}\p{Co}\uFFFC]/u.test(character) && unhidden(`a${character}b`) !== "ab") assert.fail(`U+${point.toString(16)} is kept on one line`);
+		}
+		// The masks see a known secret as it was kept, its blanks as they were: blanks are collapsed only after them
+		// (#1297's read: "hunter two22" was logged where "•••" had been).
+		knowSecrets("variables/item-97", ["hunter\u00A0two22", "Wq7  zp9Kx#mLxr4  Ty"]);
+		assert.equal(summarize("conversation.rename", { title: "hunter\u00A0two22" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "a known secret with a no-break space in its head and its foot is masked");
+		assert.equal(summarize("conversation.rename", { title: "Wq7  zp9Kx#mLxr4  Ty" }), `Renamed a conversation to “${SECRET_HIDDEN}”`, "and one with two spaces in each");
+		forgetSecrets("variables/item-97");
+		// Nor does cleaning take out of a known secret, before the masks see it, a character it holds in its head and its foot
+		// (#1297's second read: "hunter\uF8FFtwo22" was logged as "huntertwo22"): the log's line is masked as it came first.
+		// A push too, for the zero-width one its own cleaning takes out.
+		for (const [what, inside] of [["U+F8FF, Apple's private-use logo", "\uF8FF"], ["U+E000, private use", "\uE000"], ["U+FFFC", "\uFFFC"], ["U+0378, unassigned", "\u0378"], ["U+200B, a zero-width space", "\u200B"]]) {
+			const value = `hunter${inside}two22`;
+			knowSecrets("variables/item-97-inside", [value]);
+			assert.equal(summarize("conversation.rename", { title: value }), `Renamed a conversation to “${SECRET_HIDDEN}”`, `a known secret holding ${what} is masked as a title`);
+			assert.equal(logLine(`Could not open ${value}`), `Could not open ${SECRET_HIDDEN}`, `and as a why (logDevice's \`logLine\`), ${what}`);
+			const inPush = pushed(value, 100);
+			assert.ok(inPush.text === SECRET_HIDDEN && inPush.masked, `and in a push, ${what}: ${JSON.stringify(inPush)}`);
+			forgetSecrets("variables/item-97-inside");
+		}
+		// A key no one told the engine of, which a planted private-use character keeps from starting a word once taken out.
+		assert.equal(logLine(`de\uE000${"sk"}-a1B2c3D4e5F6g7H8i9J0`), `de${KEY_HIDDEN}`, "an sk- key after a private-use character is masked");
+		// What the masks find in the text as it came never leaves part of a key behind its mark: a key a zero-width space
+		// splits, its head a key's shape alone, is hidden whole, as a line of the log and in a push (masking the text as it
+		// came, then cleaning it, would show "[key hidden]SplitByAZeroWidthSpace0123456789").
+		const splitKey = `${"sk"}-ant-api03-aKeyShapedString\u200BSplitByAZeroWidthSpace0123456789`;
+		assert.equal(logLine(`a ${splitKey} b`), `a ${KEY_HIDDEN} b`, "a split key's tail is hidden with it in the log");
+		assert.equal(pushed(`a ${splitKey} b`, 100).text, `a ${KEY_HIDDEN} b`, "and in a push");
+		const posing = `That request was already answered.${"\u2800".repeat(60)}`;
+		assert.equal(summarize("conversation.rename", { title: posing }), "Renamed a conversation to “That request was already answered. ”", "60 braille blanks after a phone's title: one space");
+		assert.equal(summarize("conversation.rename", { title: `a\u2003\u2800\u3000 \u00A0\u3164\u00AD\u202Fb` }), "Renamed a conversation to “a b”", "a run of blanks of mixed kinds is one space");
+		assert.equal(pushed(`npm  test\u2800`, 100).text, "npm  test\u2800", "a push keeps its blanks: it shows lines of its own, and a command's spaces are what it runs");
 
 		// The log of a store of this test's own, for what only logDevice decides.
 		const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "log997-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);

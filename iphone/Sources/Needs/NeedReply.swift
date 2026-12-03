@@ -128,11 +128,11 @@ enum NeedAnswering {
     static let unwritable = "pi² could not write this answer to send it."
 
     /// The card's whole line for a refusal (`Sent.refused`), through the same filter as a notification's
-    /// (`PushActions.NotSent.refusal`: trimmed, not empty, at most 500 bytes, and passing `ShownText`), so that no control,
-    /// invisible or direction-changing character from the other end reaches the card (#1254). The Mac's refusal is not
-    /// "Not sent": the answer reached it. Its words are framed as the Mac's, on a line of their own, the last, after pi²'s
-    /// "Your Mac said:", with no quotation marks a character in them could pose as the end of; `ShownText` refuses every
-    /// character that breaks a line, so nothing of theirs can pose as a line of pi²'s. The Outbox's own refusal
+    /// (`PushActions.NotSent.refusal`: trimmed, not empty, at most 500 bytes, and passing `ShownText.words`), so that no
+    /// control, invisible or direction-changing character from the other end reaches the card (#1254). The Mac's refusal
+    /// is not "Not sent": the answer reached it. Its words are framed as the Mac's, on a line of their own, the last, after
+    /// pi²'s "Your Mac said:", with no quotation marks a character in them could pose as the end of; `ShownText.words`
+    /// refuses every character that breaks a line, so nothing of theirs can pose as a line of pi²'s. The Outbox's own refusal
     /// (`CachedTransport`), where nothing left the phone, is "Not sent", in pi²'s words.
     static func refusalLine(_ why: String, fromTheMac: Bool) -> String {
         switch PushActions.NotSent.refusal(why, fromTheMac: fromTheMac) {
