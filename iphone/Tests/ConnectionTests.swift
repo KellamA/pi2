@@ -2142,6 +2142,67 @@ struct ConnectionTests {
         #expect(path.takes.withLock { $0 } == 1, "no take begun on the stopped path")
     }
 
+    /// The giver's own checks of a stop (`giveIfDue`, #1254, items 109 and 116), as the taker's above: a token given to a
+    /// path stopped while it still says ready starts no giver. A stopped client would refuse its request before sending
+    /// it, so it is the path's own count (`givers`, a debug build's) that tells.
+    @Test func aStoppedPathThatStillSaysReadyStartsNoGiver() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        var record = paired.record
+        record.relay = "wss://relay.example.dev/v1"
+        let relay = PassingRelay(.connected(paired.mac))
+        let path = try RelayPath(
+            mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay,
+            options: RelayOptions(), changed: { _ in })
+        let held = EventsHeld()
+        RelayPath.$beforeEachEvent.withValue({ await held.before($0) }) { path.start() }
+        defer {
+            held.release()
+            path.stop()
+        }
+        #expect(await Wait.until(10) { path.status.ready })
+        #expect(path.givers.withLock { $0 } == 0, "nothing to give yet")
+        held.arm()
+        path.stop()
+        // A token, which is due at once on a ready path.
+        path.give(RelayPushToken(deviceToken: Self.firstToken, environment: .development))
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(path.status.ready && path.isStopped, "stopped, and still saying ready")
+        #expect(path.givers.withLock { $0 } == 0, "no giver started on the stopped path")
+        #expect(path.gives.withLock { $0 } == 0 && relay.tokens.withLock { $0.isEmpty })
+    }
+
+    /// The same for a giver already running when the path is stopped (#1254, items 109 and 116): its request, under way
+    /// and never answered, ends with the client's stop, and the next request due (a Live Activity's token) is not begun,
+    /// the path stopped though it still says ready.
+    @Test func aStoppedPathsRunningGiverBeginsNoOtherRequest() async throws {
+        let paired = try await Self.paired()
+        defer { paired.mac.stop() }
+        var record = paired.record
+        record.relay = "wss://relay.example.dev/v1"
+        let relay = LyingRelay(.neverAnswerTokens)
+        let path = try RelayPath(
+            mac: try record.mac(), keys: try #require(try paired.keys.keys()), build: RelayBuild("1")!, connector: relay,
+            options: RelayOptions(), changed: { _ in })
+        // Two requests due at the `ready`: the device token first, which the relay never answers, then an activity's.
+        path.give(RelayPushToken(deviceToken: Self.firstToken, environment: .development))
+        path.give(activities: RelayActivities(tokens: [ItemID.random(): RelayActivityToken(apns: Self.activityToken, environment: .development)]))
+        let held = EventsHeld()
+        RelayPath.$beforeEachEvent.withValue({ await held.before($0) }) { path.start() }
+        defer {
+            held.release()
+            path.stop()
+        }
+        #expect(await Wait.until(10) { path.status.ready && relay.tokens.withLock { $0.count } == 1 }, "ready, and the token under way")
+        #expect(path.givers.withLock { $0 } == 1 && path.gives.withLock { $0 } == 1)
+        held.arm()
+        path.stop()
+        try await Task.sleep(for: .seconds(1))
+        #expect(path.status.ready && path.isStopped, "stopped, and still saying ready")
+        #expect(path.gives.withLock { $0 } == 1, "no request begun on the stopped path")
+        #expect(relay.activities.withLock { $0.isEmpty })
+    }
+
     /// The client's buffer overflows in the middle of a session over the relay, its words that the socket dropped and that
     /// it opens the next lost with the rest, as on a phone whose relay path falls behind (#1254, from #1274's read; with
     /// room for a few hundred events, not the 100,000 of `routes()`). The session goes on as after any drop of its channel

@@ -463,6 +463,38 @@ struct NotificationsTests {
             == "pi² could not keep the answer from that notification. Check the card here before answering again.")
     }
 
+    /// **An answer the phone cannot write says so, not that it was not kept** (#1254, item 114, after item 111): `deliver`
+    /// refuses it in pi²'s words before anything is sent, on the channel and on the cache alike, and the notification's
+    /// line says what happened, as the card's does, never that the Outbox could not keep it. A Mac that refuses in those
+    /// very words is still the Mac, framed as the Mac's.
+    @Test func anAnswerThePhoneCannotWriteIsSaidSoNotNotKept() async throws {
+        var units: [unichar] = [0x4E, 0x6F, 0xD800]
+        let unwritable = NSString(characters: &units, length: units.count) as String
+        let card = [needJSON("n1", kind: "question", fields: ["question": "Q?"])]
+        let transport = CardTransport(needs: card)
+        let onTheChannel = await PushActions.run(
+            response(.reply, kind: "question", reply: unwritable), session: session(on: transport), isOpen: { true }, outbox: nil,
+            mailbox: nil, records: records, takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(onTheChannel == .notWritten)
+        #expect(answers(transport).isEmpty, "nothing left the phone")
+
+        let (away, outbox, _) = try awaySession(needs: card)
+        let onThePhone = await PushActions.run(
+            response(.reply, kind: "question", reply: unwritable), session: away, isOpen: { true }, outbox: outbox, mailbox: nil,
+            records: records, takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(onThePhone == .notWritten)
+        #expect(outbox.items.isEmpty, "nothing reached the Outbox")
+        #expect(PushActions.NotSent.notWritten.words
+            == "pi² could not write the answer from that notification to send it, so nothing was sent. Answer on the card here.")
+
+        // The Mac's refusal in the same words is the Mac's.
+        let posing = CardTransport(needs: card, refusal: NeedAnswering.unwritable)
+        #expect(await PushActions.run(
+            response(.reply, kind: "question", reply: "Everyone"), session: session(on: posing), isOpen: { true }, outbox: nil,
+            mailbox: nil, records: records, takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+            == .notTaken(NeedAnswering.unwritable))
+    }
+
     /// **Whose words a refusal is follows where the answer went, not the connection's state** (#1254): while a channel
     /// resumes the session says `connecting`, and while the Mac is out of reach with the store closed `outOfReach`, yet the
     /// client is still on the live channel and the answer goes to the Mac. Its refusal is the Mac's, and reads as the Mac's,
@@ -790,6 +822,45 @@ struct NotificationsTests {
         #expect(isInMailbox(answer))
         #expect(taken.withLock { $0 } == ["n1"], "the notification went")
         #expect(said.withLock { $0.isEmpty }, "nothing said of an answer in the mailbox: \(said.withLock { $0 })")
+    }
+
+    /// **An answer the Outbox kept, whose reply a change of transport lost, is kept from a notification too** (#1254, item
+    /// 114, as item 110 made it on the card): the cache wrote it to the Outbox as it was sent, and the client moved to the
+    /// channel before the cache's answer came. The button looks in the Outbox it was given, as the card does, so the answer
+    /// goes on as any the Outbox keeps, here to the mailbox, and is not said to have had no reply. With nothing written to
+    /// the Outbox, it is still no reply: never kept where nothing was kept.
+    @Test func anAnswerTheOutboxKeptBeforeItsTransportWasReplacedIsKeptFromANotification() async throws {
+        let card = [needJSON("n1", kind: "approval", fields: ["tool": "bash", "arguments": ["command": "npm test"]])]
+        /// A deny pressed on the cache, which writes it to the Outbox unless `keep` is false, then the client moved to the
+        /// channel before the cache's answer.
+        func press(keep: Bool) async throws -> (notSent: PushActions.NotSent?, outbox: Outbox, put: Int, taken: Set<String>, said: [String]) {
+            let (_, outbox, store) = try awaySession(needs: card)
+            let session = AppSession()
+            let mac = CardTransport(needs: card)
+            session.start(CachedTransport(store.cache) { method, params in
+                Task { @MainActor in session.start(mac, as: .connected(.home)) }
+                return keep ? outbox.write(method, params) : .kept("not-written")
+            }, as: .outOfReach(lastSeen: nil))
+            var put = 0
+            var taken: Set<String> = []
+            var said: [String] = []
+            let ends = mailboxEnds(presence: SoftwarePresenceKey())
+            let courier = PushMailbox(ends: { ends.ends }, put: { _, _, _ in put += 1 })
+            let notSent = await PushActions.run(
+                response(.deny), session: session, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
+                takeAway: { taken = $0 }, tell: { said.append($0) }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+            #expect(session.engine.transport === mac, "the transport was replaced under the answer")
+            #expect(answers(mac).isEmpty, "the channel was never sent it")
+            return (notSent, outbox, put, taken, said)
+        }
+        let kept = try await press(keep: true)
+        #expect(kept.notSent == nil, "kept, not \(String(describing: kept.notSent))")
+        #expect(kept.outbox.items.count == 1 && isInMailbox(kept.outbox.items.first), "it went on to the mailbox")
+        #expect(kept.put == 1 && kept.taken == ["n1"] && kept.said.isEmpty, "\(kept.said)")
+
+        let unkept = try await press(keep: false)
+        #expect(unkept.notSent == .noReply)
+        #expect(unkept.outbox.items.isEmpty && unkept.put == 0 && unkept.taken.isEmpty && unkept.said.isEmpty)
     }
 
     /// The phone locked while the action's round still runs (its put waiting for the relay): the store closes and empties

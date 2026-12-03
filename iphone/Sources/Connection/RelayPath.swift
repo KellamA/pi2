@@ -184,6 +184,11 @@ final class RelayPath: Sendable {
     /// sets it around `RemoteConnection.start()` reaches the tasks `start()` makes too, and any path started from them
     /// (none is today).
     @TaskLocal static var beforeEachEvent: (@Sendable (RelayEvent) async -> Void)? = nil
+    /// How many times the giver was started, and how many requests it began: for the checks, as `takes` counts the takes
+    /// (#1254, item 116). A stopped client refuses a request before it sends it, so nothing outside the path can tell
+    /// whether a stopped path started its giver or began a request. Not in a release build at all.
+    let givers = Mutex(0)
+    let gives = Mutex(0)
     #endif
 
     init(
@@ -455,6 +460,9 @@ final class RelayPath: Sendable {
             return true
         }
         guard start else { return }
+        #if DEBUG
+        givers.withLock { $0 += 1 }
+        #endif
         let client = client
         Task {
             while true {
@@ -467,6 +475,9 @@ final class RelayPath: Sendable {
                     return (request, state.giving.socket)
                 }
                 guard let next else { return }
+                #if DEBUG
+                self.gives.withLock { $0 += 1 }
+                #endif
                 do {
                     switch next.request {
                     case let .token(token):

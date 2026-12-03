@@ -326,10 +326,11 @@ struct NeedsTests {
         store.open(key: SymmetricKey(size: .bits256))
         defer { store.close() }
         let outbox = Outbox(store: store)
-        /// `reply` pressed on the cache, which writes `written` (by default the request itself) to the Outbox, then the
-        /// client moved to the channel before the cache's answer.
+        /// `reply` pressed on the cache, which writes `written` (by default the request itself) to the Outbox, and does
+        /// `then` with the item it wrote, then the client moved to the channel before the cache's answer.
         func press(
-            _ reply: NeedReply, writing written: (method: String, params: [String: Any])? = nil, keep: Bool = true, lookIn: Outbox?
+            _ reply: NeedReply, writing written: (method: String, params: [String: Any])? = nil, keep: Bool = true,
+            then: (@MainActor (String) -> Void)? = nil, lookIn: Outbox?
         ) async -> NeedAnswering.Sent? {
             let session = AppSession()
             let mac = SwappedInEnd(madeUp: nil)
@@ -337,7 +338,9 @@ struct NeedsTests {
             let cache = CachedTransport(store.cache) { method, params in
                 Task { @MainActor in session.start(mac, as: .connected(.home)) }
                 guard keep else { return .kept("not-written") }
-                return outbox.write(written?.method ?? method, written?.params ?? params)
+                let kept = outbox.write(written?.method ?? method, written?.params ?? params)
+                if case .kept(let id) = kept { then?(id) }
+                return kept
             }
             session.start(cache, as: .outOfReach(lastSeen: nil))
             guard await Wait.until(60, { session.engine.status == .connected }) else { return nil }
@@ -358,6 +361,15 @@ struct NeedsTests {
         #expect(await press(.decide(.deny), keep: false, lookIn: outbox) == .noReply)
         // Another answer to the same card written in its place: no reply.
         #expect(await press(.decide(.always), writing: NeedReply.decide(.rule).request(for: "134"), lookIn: outbox) == .noReply)
+        // Written, then settled before the reply was lost, so no longer pending: the Outbox does not send it, and it is
+        // not said to be kept (#1254, item 113). Here a receipt marks it not sent, as the Mac's refusal from its mailbox
+        // would.
+        let settled = await press(.limit(start: true), then: { id in
+            #expect(outbox.receipt(for: id, taken: false, why: "Your Mac did not take this."))
+        }, lookIn: outbox)
+        #expect(settled == .noReply)
+        let notSent = try #require(outbox.items.last)
+        #expect(notSent.method == "needs.answer" && notSent.state == .notSent("Your Mac did not take this."), "settled: \(notSent.state)")
         // Written, then no longer waiting (removed by the person): no reply.
         let session = AppSession()
         let mac = SwappedInEnd(madeUp: nil)
