@@ -464,6 +464,7 @@
 		const section = make(doc, "section", "card present pa" + (one ? " one" : ""));
 		section.setAttribute("role", "group");
 		section.setAttribute("aria-label", v.title);
+		if (ui.narrow) section.setAttribute("data-presentation-version", `${v.presentation}/${v.version}`);
 
 		const head = make(doc, "div", "card-head");
 		head.appendChild(make(doc, "span", "card-title", v.title));

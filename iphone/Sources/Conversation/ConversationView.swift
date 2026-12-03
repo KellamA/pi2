@@ -334,7 +334,16 @@ struct ConversationView: View {
             send: { sendText($0, steer: $1) },
             stop: stop, withdraw: withdraw, carryOn: carryOn, restore: restore,
             pictures: pictures,
-            page: { ConversationPageBridge.shown }
+            page: { ConversationPageBridge.shown },
+            latestPresented: {
+                if case .presented = ConversationSample.current {} else if PresentedReach.asksForTheList(session.connection) {
+                    if case .connecting = session.connection { return nil }
+                    if macReachable && presentations.reading == .notYet { return nil }
+                }
+                return presentedRecords.values.compactMap { record in
+                    record.latest.map { "\(record.id)/\($0.version)" }
+                }
+            }
         )
     }
     #endif

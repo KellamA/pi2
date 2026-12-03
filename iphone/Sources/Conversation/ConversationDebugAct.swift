@@ -20,9 +20,9 @@ import UIKit
 ///   is, and sends them with `<text>` once they are ready.
 /// - `older`: scrolls the page to its top, a few times, so that it asks for the entries before those it has.
 /// - `open-picture`: opens the last picture the page shows of an entry, as a tap on it does.
-/// - `open-presented`: scrolls to the last presentation's card, waits for its picture, and taps it, which opens it full
-///   screen. `open-question`: taps the first button of the last presentation's question, which asks the phone to open
-///   its answer card (#1213).
+/// - `open-presented[:p2/2]`: opens the last presentation's newest card, or an exact version, in full screen.
+/// - `next-picture`, `previous-picture`, `next-version`, `previous-version`, `close-picture`: work the open lightbox.
+/// - `open-question`: taps a presentation question's button to open the phone's own answer card.
 enum ConversationDebugAct: Equatable {
     case send(String)
     case steer(String)
@@ -34,8 +34,17 @@ enum ConversationDebugAct: Equatable {
     case pictures(count: Int, text: String)
     case older
     case openPicture
-    case openPresented
+    case openPresented(String?)
     case openQuestion
+    case lightbox(Lightbox)
+
+    enum Lightbox: String {
+        case nextPicture = "next-picture"
+        case previousPicture = "previous-picture"
+        case nextVersion = "next-version"
+        case previousVersion = "previous-version"
+        case close = "close-picture"
+    }
 
     static let current: [ConversationDebugAct] = parse(ProcessInfo.processInfo.environment["PI2_CONVERSATION_ACT"] ?? "")
 
@@ -55,13 +64,13 @@ enum ConversationDebugAct: Equatable {
         case "restore": return .restore
         case "older": return .older
         case "open-picture": return .openPicture
-        case "open-presented": return .openPresented
+        case "open-presented": return .openPresented(argument.isEmpty ? nil : argument)
         case "open-question": return .openQuestion
         case "pictures":
             let parts = argument.split(separator: ":", maxSplits: 1).map(String.init)
             guard let count = parts.first.flatMap({ Int($0) }), (1...ConversationPictureLimits.count).contains(count) else { return nil }
             return .pictures(count: count, text: parts.count > 1 ? parts[1] : "")
-        default: return nil
+        default: return Lightbox(rawValue: name).map(Self.lightbox)
         }
     }
 }
@@ -79,6 +88,8 @@ struct ConversationDebugControls {
     let restore: (Int?) -> Void
     let pictures: ConversationPictures
     let page: () -> TranscriptUIKitView?
+    /// Nil until a live list has arrived; an empty list allows result-only cards in the demo or on an older Mac.
+    let latestPresented: () -> [String]?
 
     private static let log = Logger(subsystem: "dev.pi2.ios", category: "conversation")
 
@@ -137,11 +148,19 @@ struct ConversationDebugControls {
                 guard await wait(for: "the page", { page()?.isReady == true }), let view = page() else { return }
                 let opened = try? await view.callAsyncJavaScript(Self.openPicture, contentWorld: .page)
                 Self.log.notice("open-picture: \(String(describing: opened), privacy: .public)")
-            case .openPresented, .openQuestion:
+            case .openPresented(let target):
+                guard await wait(for: "the page and presentations", { page()?.isReady == true && (target != nil || latestPresented() != nil) }),
+                      let view = page() else { return }
+                let done = try? await view.callAsyncJavaScript(Self.openPresented, arguments: ["versions": target.map { [$0] } ?? latestPresented() ?? []], contentWorld: .page)
+                Self.note("open-presented: \(String(describing: done))")
+            case .openQuestion:
                 guard await wait(for: "the page", { page()?.isReady == true }), let view = page() else { return }
-                let script = act == .openPresented ? Self.openPresented : Self.openQuestion
-                let done = try? await view.callAsyncJavaScript(script, contentWorld: .page)
-                Self.log.notice("\(act == .openPresented ? "open-presented" : "open-question", privacy: .public): \(String(describing: done), privacy: .public)")
+                let done = try? await view.callAsyncJavaScript(Self.openQuestion, contentWorld: .page)
+                Self.note("open-question: \(String(describing: done))")
+            case .lightbox(let action):
+                guard let view = page() else { return }
+                let done = try? await view.callAsyncJavaScript(Self.lightbox, arguments: ["action": action.rawValue], contentWorld: .page)
+                Self.note("\(action.rawValue): \(String(describing: done))")
             }
             // Long enough for the request's answer to be drawn before the next step looks at the screen.
             try? await Task.sleep(for: .seconds(1))
@@ -179,19 +198,40 @@ struct ConversationDebugControls {
         return 'opened ' + thumb.getAttribute('data-picture');
         """
 
-    /// Shows the last presentation's card, waits for its picture, and taps it.
-    private static let openPresented = """
-        for (let i = 0; i < 300 && document.querySelectorAll('.card.present').length === 0; i++) await new Promise((done) => setTimeout(done, 100));
-        const cards = document.querySelectorAll('.card.present');
-        if (cards.length === 0) return 'no presentation';
-        const card = cards[cards.length - 1];
-        card.scrollIntoView({ block: 'center' });
-        const frame = () => card.querySelector('.pa-frame');
-        for (let i = 0; i < 300 && frame() && !frame().classList.contains('ready') && !frame().classList.contains('failed'); i++) await new Promise((done) => setTimeout(done, 100));
-        if (!frame()) return 'no frame';
-        const state = frame().getAttribute('class');
-        frame().click();
-        return 'opened (' + state + ')';
+    /// An older card can be drawn from its result before the list arrives. And a record update can replace the whole
+    /// card while we wait for a picture: look the card up again after each wait, never tap a detached frame.
+    static let openPresented = """
+        const scrolled = new WeakSet();
+        for (let i = 0; i < 300; i++) {
+            const card = [...document.querySelectorAll('.card.present[data-presentation-version]')].findLast((c) =>
+                !c.closest('[hidden]') && c.getClientRects().length && (!versions.length || versions.includes(c.dataset.presentationVersion)));
+            if (card && !scrolled.has(card)) {
+                scrolled.add(card);
+                card.scrollIntoView({ block: 'center' });
+            }
+            const frame = card?.querySelector('.pa-frame');
+            if (frame && !frame.classList.contains('loading')) {
+                frame.click();
+                return 'opened ' + card.dataset.presentationVersion + ' (' + frame.className + ')';
+            }
+            await new Promise((done) => setTimeout(done, 100));
+        }
+        return 'no matching presentation frame ready';
+        """
+
+    private static let lightbox = """
+        const box = document.querySelector('#lightbox:not([hidden])');
+        if (!box) return 'no open lightbox';
+        if (action === 'next-picture' || action === 'previous-picture') {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: action === 'next-picture' ? 'ArrowRight' : 'ArrowLeft' }));
+        } else {
+            const label = action === 'next-version' ? 'Next version' : action === 'previous-version' ? 'Previous version' : 'Close';
+            const button = box.querySelector('button[aria-label="' + label + '"]:not(:disabled)');
+            if (!button) return 'no ' + label;
+            button.click();
+        }
+        if (box.hidden) return 'closed';
+        return [...box.querySelectorAll('.pa-version-place, .pa-full-what, .pa-full-caption')].map((e) => e.textContent).join(' / ');
         """
 
     /// Shows the last presentation's question, and taps its first button.

@@ -462,6 +462,48 @@ struct PresentedTests {
         #expect(notice == ConversationQuestion.notWaiting)
     }
 
+    #if DEBUG
+    @Test func debugOpenWaitsForTheRequestedVersionInsteadOfTheFirstCardDrawn() async throws {
+        let bridge = ConversationPageBridge()
+        let view = bridge.makeView(folder: try #require(TranscriptPage.folder))
+        view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        defer { view.close() }
+        let records = try Fixture.records()
+        let versions = try #require(Fixture.p1["versions"] as? [[String: Any]])
+        let first: [[String: Any]] = [
+            ["id": 1, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-1", "name": "present", "arguments": [:]]]],
+            ["id": 2, "kind": "tool", "callId": "call-1", "name": "present", "text": "Presented.", "details": versions[0].merging(["presentation": "p1"]) { $1 }],
+        ]
+        let second: [[String: Any]] = [
+            ["id": 3, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-2", "name": "present", "arguments": [:]]]],
+        ]
+        var content = ConversationPageContent(
+            conversationID: 9, items: try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: first)),
+            earlier: 0, state: try Self.state(), names: TranscriptFeed.Names(conversationId: 9, agentName: "Forge", mcp: [:], agents: [], apps: [:]),
+            macReachable: false
+        )
+        bridge.show(content)
+        try #require(try await eventually(Self.patience) { view.isReady })
+        for _ in 0..<100 {
+            if try await view.callAsyncJavaScript("return document.querySelectorAll('.card.present').length", contentWorld: .page) as? Int == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // Run the real act and add the waiting, result-less card only after it has looked at the old one.
+        let started = "window.actStarted = true;\n" + ConversationDebugControls.openPresented
+        let opening = Task { try await view.callAsyncJavaScript(started, arguments: ["versions": ["p1/2"]], contentWorld: .page) as? String }
+        defer { opening.cancel() }
+        for _ in 0..<100 {
+            if try await view.callAsyncJavaScript("return window.actStarted === true", contentWorld: .page) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        content.items += try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: second))
+        content.presented = records
+        bridge.show(content)
+        #expect(try await opening.value?.hasPrefix("opened p1/2") == true)
+        #expect(try await view.callAsyncJavaScript("return document.querySelector('.pa-version-place')?.textContent", contentWorld: .page) as? String == "Version 2 of 2")
+    }
+    #endif
+
     /// A PNG of one pixel.
     private static let onePixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
