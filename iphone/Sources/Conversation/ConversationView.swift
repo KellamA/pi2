@@ -23,6 +23,8 @@ struct ConversationView: View {
     @Environment(\.placement) private var placement
     @Environment(\.openRoute) private var openRoute
     @Environment(\.openURL) private var openURL
+    /// The phone's Outbox while the store is open: what it keeps of this conversation's messages shows above the field.
+    @Environment(Outbox.self) private var outbox: Outbox?
     @State private var steer = true
     @State private var tellWhenAnswered = false
 
@@ -48,7 +50,7 @@ struct ConversationView: View {
         let status = ConversationStatus.make(
             conversationID: conversationID, state: state, agentName: agent?.name, outgoing: engine.outgoing[conversationID] ?? [],
             connected: engine.status == .connected, inbox: engine.inbox, needs: engine.conversationNeeds,
-            archivedInLibrary: archivedRow != nil, models: engine.allModels, chat: isChat
+            archivedInLibrary: archivedRow != nil, models: engine.allModels, chat: isChat, kept: outbox?.shown ?? []
         )
         #if DEBUG
         if let sample = ConversationSample.current { return sample.status(over: status) }
@@ -67,7 +69,8 @@ struct ConversationView: View {
                     answerNotice: canAskForAnswerNotice || tellWhenAnswered ? $tellWhenAnswered : nil,
                     connected: engine.status == .connected, problem: $problem,
                     send: send, stop: stop, withdraw: withdraw, carryOn: carryOn, restore: restore,
-                    openNeeds: { openRoute(.needs(project: projectID)) }
+                    openNeeds: { openRoute(.needs(project: projectID)) },
+                    openOutbox: { openRoute(.outbox) }
                 )
             }
             .modifier(ConversationChrome(placement: placement, header: header(status)))

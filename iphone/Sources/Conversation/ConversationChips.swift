@@ -1,17 +1,28 @@
 import SwiftUI
 
 /// The messages on their way and in the conversation's queue, in a row above the message field, as on the Mac: one
-/// sent shows at once that it was taken; one queued can be taken back before the model reads it.
+/// sent shows at once that it was taken; one queued can be taken back before the model reads it; one the Outbox keeps
+/// says so where it was written, and opens the Outbox (#1284).
 struct ConversationChips: View {
     let chips: [ConversationStatus.Chip]
     /// Takes back a queued message, by its submission.
     let withdraw: (Int) -> Void
+    /// Opens the Outbox, for a message it keeps.
+    var openOutbox: () -> Void = {}
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(chips) { chip in
-                    ConversationChip(chip: chip, withdraw: withdraw)
+                    if case .kept = chip.kind {
+                        Button(action: openOutbox) {
+                            ConversationChip(chip: chip, withdraw: withdraw)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Kept in the Outbox on this iPhone. Opens the Outbox.")
+                    } else {
+                        ConversationChip(chip: chip, withdraw: withdraw)
+                    }
                 }
             }
             .padding(.horizontal, 16)
@@ -36,6 +47,9 @@ private struct ConversationChip: View {
                         .foregroundStyle(.green)
                 case .queued:
                     EmptyView()
+                case .kept(let kept):
+                    Image(systemName: kept == .notSent ? "exclamationmark.triangle" : kept == .notKnown ? "questionmark.circle" : "tray.and.arrow.up")
+                        .foregroundStyle(kept == .notSent || kept == .notKnown ? Color.orange : Color.secondary)
                 }
                 Text(chip.label)
                     .foregroundStyle(.secondary)

@@ -351,7 +351,8 @@ struct NeedsTests {
             .acceptRule(text: "Be brief.", binds: .orchestrator), .limit(start: false),
         ]
         for reply in replies {
-            #expect(await press(reply, lookIn: outbox) == .kept, "\(reply)")
+            let sent = await press(reply, lookIn: outbox)
+            #expect(sent == .kept(try #require(outbox.items.last).id), "\(reply): kept, with the item it matched")
         }
         #expect(outbox.items.count == replies.count && outbox.items.allSatisfy(\.isPending))
 
@@ -433,8 +434,9 @@ struct NeedsTests {
         let end = Date(timeIntervalSinceNow: 30)
         while session.engine.status != .connected, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
 
-        #expect(await NeedAnswering.deliver(.decide(.once), to: "134", through: session.engine) == .kept)
+        let kept = await NeedAnswering.deliver(.decide(.once), to: "134", through: session.engine)
         #expect(outbox.items.map(\.method) == ["inbox.decide"])
+        #expect(kept == .kept(try #require(outbox.items.first).id), "kept, with the item that keeps it")
         // The answer the cards of the older form read: no refusal, as before.
         #expect(await NeedAnswering.send(.question("Everyone"), to: "n1", through: session.engine) == nil)
         #expect(outbox.items.count == 2)
@@ -467,10 +469,78 @@ struct NeedsTests {
 
     /// Since #953 the engine says so itself: `{ held: true, limit }` for a start held again, `{}` for one taken.
     @Test func theEnginesAnswerSaysWhetherTheStartWasHeldAgain() {
-        #expect(NeedAnswering.sent(.object(["held": .bool(true), "limit": .object(["id": .string("r2"), "limit": .string("dailySpend")])])) == .held)
-        #expect(NeedAnswering.sent(.object([:])) == .taken)
-        #expect(NeedAnswering.sent(.object(["held": .bool(false)])) == .taken)
-        #expect(NeedAnswering.sent(.object(["outbox": .string("o1")])) == .kept)
+        #expect(NeedAnswering.sent(.object(["held": .bool(true), "limit": .object(["id": .string("r2"), "limit": .string("dailySpend")])]), onThePhone: false) == .held)
+        #expect(NeedAnswering.sent(.object([:]), onThePhone: false) == .taken)
+        #expect(NeedAnswering.sent(.object(["held": .bool(false)]), onThePhone: false) == .taken)
+        #expect(NeedAnswering.sent(.object(["outbox": .string("o1")]), onThePhone: true) == .kept("o1"))
+    }
+
+    /// **`{ "outbox": … }` is kept only from the phone's own cache** (#1254, item 118, from #1285's read): the Mac's
+    /// channel carries the engine's answers, and an engine never answers so. From it, an answer like any other, taken, so
+    /// that a notification's round does not take it for one the Outbox keeps and send whatever waits there.
+    @Test func anOutboxAnswerIsKeptOnlyFromThePhonesOwnCache() async throws {
+        #expect(NeedAnswering.sent(.object(["outbox": .string("o1")]), onThePhone: false) == .taken)
+        let session = AppSession()
+        session.start(OutboxAnswerEnd(), as: .connected(.home))
+        #expect(await Wait.until { session.engine.status == .connected })
+        #expect(await NeedAnswering.deliver(.decide(.deny), to: "134", through: session.engine) == .taken, "the Mac's answer, taken")
+        // A message asked to tell the person once answered: not "sent" on the Mac's word that an Outbox kept it.
+        let requests = ConversationRequests(engine: session.engine, conversationID: 9)
+        #expect(await requests.send("Hello", pictures: [], steer: false, tellWhenAnswered: true)
+            == .unconfirmed("The message may have been sent. Check the conversation before sending it again."))
+    }
+
+    /// A Mac that answers every request `{ "outbox": "o1" }`, as only the phone's cache should.
+    private final class OutboxAnswerEnd: EngineTransport, @unchecked Sendable {
+        private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+
+        func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+            self.handler = handler
+            Task { @MainActor in handler(.ready) }
+        }
+
+        func send(_ data: Data) {
+            guard let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = request["id"] as? Int else { return }
+            Task { @MainActor [weak self] in
+                var line = (try? JSONSerialization.data(withJSONObject: ["id": id, "result": ["outbox": "o1"]])) ?? Data()
+                line.append(0x0A)
+                self?.handler?(.received(line))
+            }
+        }
+
+        func cancel() { handler = nil }
+    }
+
+    /// **A line of an event the app does not know is never a reply** (#1254, item 117, from #1285's read): the cache keeps
+    /// such lines with all their keys and replays them as it starts, in the turn after the client moved to it. One with
+    /// a top-level `id` and an `error` answered the call made in that turn under the same number, so an answer the
+    /// cache had just written to the Outbox was said to be refused, in words the Mac had sent. It is kept now, as the
+    /// cache's own answer says.
+    @Test func aReplayedEventWithAnIdAnswersNoCall() async throws {
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+        defer { try? folder.remove() }
+        let store = PhoneStore(folder: folder)
+        store.open(key: SymmetricKey(size: .bits256))
+        defer { store.close() }
+        let outbox = Outbox(store: store)
+        var lines = Data()
+        for id in 0..<200 {
+            lines.append(try JSONSerialization.data(withJSONObject: ["event": "probe\(id)", "id": id, "error": "PROBE: refused"]))
+            lines.append(0x0A)
+        }
+        store.take(lines: lines)
+        #expect(String(decoding: store.cache.stateLines, as: UTF8.self).contains("PROBE"), "the cache keeps them, to replay")
+
+        // On a channel first, then moved to the cache, which stays `connected` across the move; the answer is sent at
+        // once, before the cache's replay.
+        let session = AppSession()
+        session.start(OutboxAnswerEnd(), as: .connected(.home))
+        #expect(await Wait.until { session.engine.status == .connected })
+        session.start(CachedTransport(store.cache, outbox: outbox), as: .outOfReach(lastSeen: nil))
+        let sent = await NeedAnswering.deliver(.question("Everyone"), to: "n1", through: session.engine, outbox: outbox)
+        let item = try #require(outbox.items.first)
+        #expect(sent == .kept(item.id), "\(sent)")
+        #expect(item.isPending)
     }
 
     /// `PI2_NEEDS_PRESS=<need id>:<answer>`: the answer named, as the card's own button sends it, for each kind.

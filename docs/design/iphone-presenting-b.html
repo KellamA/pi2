@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Presenting on the phone — B, pages drawn with scripts off</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+/* Mockups for docs/design/iphone-presenting.md (#1213), in the style of iphone-drafts.html. Self-contained: no scripts or fonts from elsewhere. */
+:root{
+  --page:#0b0c0f; --scr:#000; --bar:#121317; --card:#1c1d22; --card2:#26272e; --line:#ffffff16; --line2:#ffffff26;
+  --tx:#f2f2f6; --tx2:#a3a5b0; --tx3:#6e7080; --acc:#8b93ff; --accbg:#8b93ff26; --ok:#4cc38a; --okbg:#4cc38a22;
+  --warn:#f0b24a; --warnbg:#f0b24a1f; --bad:#f2647a; --badbg:#f2647a1f; --glass:#1c1d22e6;
+}
+body.light{
+  --page:#e9eaef; --scr:#f2f2f7; --bar:#f9f9fb; --card:#ffffff; --card2:#eeeef3; --line:#0000000f; --line2:#0000001f;
+  --tx:#111216; --tx2:#5b5d68; --tx3:#8e909c; --acc:#4b55e6; --accbg:#4b55e61a; --ok:#1f9a62; --okbg:#1f9a621a;
+  --warn:#b7790f; --warnbg:#f0b24a26; --bad:#d2334d; --badbg:#d2334d17; --glass:#ffffffe6;
+}
+*{box-sizing:border-box;margin:0}
+body{background:var(--page);color:var(--tx);font:13px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif;padding:28px 24px 60px;-webkit-font-smoothing:antialiased}
+header{max-width:1640px;margin:0 auto 16px}
+h1{font-size:22px;font-weight:650;letter-spacing:-.02em}
+header p{color:var(--tx2);margin-top:4px;max-width:860px}
+header a{color:var(--acc)}
+nav{display:flex;gap:6px;flex-wrap:wrap;margin-top:14px}
+nav a,nav button{font:inherit;color:var(--tx2);background:transparent;border:1px solid var(--line2);border-radius:999px;padding:6px 13px;cursor:pointer;text-decoration:none}
+nav .on{background:var(--tx);color:var(--page);border-color:var(--tx);font-weight:600}
+nav .theme{margin-left:auto}
+main{max-width:1640px;margin:0 auto}
+.cap{color:var(--tx2);margin:0 0 14px;max-width:900px}.cap b{color:var(--tx)}
+.row{display:flex;align-items:center;gap:8px}.col{display:flex;flex-direction:column}.sp{flex:1}.grow{flex:1;min-width:0}
+.t2{color:var(--tx2)}.t3{color:var(--tx3)}.sm{font-size:11.5px}.xs{font-size:10.5px}.b{font-weight:600}
+.phones{display:flex;gap:26px;flex-wrap:wrap;align-items:flex-start}
+.fig{display:flex;flex-direction:column;gap:8px;width:300px}
+.fig>.lbl{color:var(--tx2);font-size:12px}
+/* the phone */
+.ph{width:300px;height:640px;border-radius:44px;border:9px solid #2a2b31;background:var(--scr);position:relative;overflow:hidden;box-shadow:0 24px 60px #0007;display:flex;flex-direction:column}
+body.light .ph{border-color:#c9cad3}
+.island{position:absolute;top:9px;left:50%;transform:translateX(-50%);width:92px;height:26px;border-radius:14px;background:#000;z-index:5}
+.status{height:44px;flex:none;display:flex;align-items:flex-end;justify-content:space-between;padding:0 24px 6px;font-size:12px;font-weight:600}
+.nav{flex:none;padding:6px 14px 8px;display:flex;flex-direction:column;gap:4px}
+.nav .top{display:flex;align-items:center;gap:8px;color:var(--acc);font-size:13px}
+.nav h3{font-size:15px;font-weight:650;text-align:center}
+.body{flex:1;min-height:0;overflow:hidden;padding:0 12px;display:flex;flex-direction:column;gap:8px}
+.home{height:5px;width:110px;border-radius:3px;background:var(--tx);opacity:.8;margin:6px auto 7px;flex:none}
+.av{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;font-size:12px;font-weight:700;color:#111;flex:none}
+.a2{background:#ffb37a}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;border-radius:9px;padding:6px 10px;background:var(--card2);color:var(--tx);font-size:12px;font-weight:550;white-space:nowrap}
+.btn.pri{background:var(--acc);color:#fff}.btn.wide{flex:1}
+.a{font-size:12.5px;max-width:96%}
+.tool{border:1px solid var(--line);border-radius:10px;background:var(--card);padding:6px 9px;display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--tx2)}
+.field{flex:none;margin:6px 10px 0;border:1px solid var(--line2);border-radius:20px;background:var(--card);padding:7px 8px 7px 12px;display:flex;align-items:center;gap:8px;color:var(--tx3);font-size:12.5px}
+.field .ic{width:24px;height:24px;border-radius:12px;background:var(--card2);display:grid;place-items:center;font-size:12px;color:var(--tx2);flex:none}
+.pages{display:flex;gap:5px;justify-content:center;padding:2px 0}.pages i{width:6px;height:6px;border-radius:3px;background:var(--tx3);opacity:.5}.pages i.on{opacity:1;background:var(--tx)}
+.seg{display:flex;background:var(--card2);border-radius:9px;padding:2px;font-size:11.5px}
+.seg span{flex:1;text-align:center;padding:4px 0;border-radius:7px;color:var(--tx2)}.seg span.on{background:var(--card);color:var(--tx);font-weight:600;box-shadow:0 1px 2px #0003}
+.notes{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-top:22px}
+.notes div{border:1px solid var(--line);border-radius:10px;padding:10px 12px;color:var(--tx2)}
+.notes b{display:block;color:var(--tx);margin-bottom:3px}
+/* the presented card, as the conversation's page draws it on a phone */
+.pcard{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:9px 10px;display:flex;flex-direction:column;gap:7px}
+.pcard .head{display:flex;align-items:flex-start;gap:6px}
+.pcard .title{font-weight:650;font-size:12.5px}
+.pcard .expand{color:var(--acc);font-size:11px;white-space:nowrap}
+.ptabs{display:flex;gap:4px}
+.ptabs span{font-size:11px;font-weight:600;padding:2px 10px;border-radius:10px;background:var(--card2);color:var(--tx2)}
+.ptabs span.on{background:var(--tx);color:var(--scr)}
+.frame{border-radius:8px;overflow:hidden;border:1px solid var(--line2);position:relative}
+.frame .mark{position:absolute;bottom:6px;left:6px;background:#000b;color:#fff;font-size:9.5px;font-weight:600;border-radius:5px;padding:1px 6px}
+.q{font-size:12.5px;font-weight:600}
+.words{border:1px solid var(--line2);border-radius:9px;padding:6px 9px;color:var(--tx3);font-size:11.5px}
+/* the pictures shown: a mockup of a sign-in screen, drawn in its own light colours whatever the phone's appearance */
+.shot{aspect-ratio:16/10;background:#eef0f7;position:relative;display:flex;overflow:hidden}
+.shot .in{height:9px;background:#fff;border:1px solid #d5d8e6;border-radius:3px}
+.shot .go{height:10px;background:#4b55e6;border-radius:3px}
+.shot .ln{height:4px;background:#c9cce0;border-radius:2px}
+.shot.c .hero{width:52%;background:linear-gradient(150deg,#6a55e8,#2c2f8f);padding:12% 6%;display:flex;flex-direction:column;gap:5px}
+.shot.c .hero .ln{background:#ffffff88}.shot.c .hero .ln.big{height:8px;background:#fff}
+.shot.c .form{flex:1;padding:14% 7% 0;display:flex;flex-direction:column;gap:6px;background:#fff}
+/* a page drawn on the phone: pi²'s own bar above it, the page in its frame, pi²'s controls under it */
+.pbar{flex:none;margin:0 10px;display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--tx2);background:var(--card);border:1px solid var(--line);border-radius:9px;padding:5px 9px}
+.pbar .lock{width:12px;height:12px;border-radius:3px;background:var(--accbg);border:1px solid var(--acc);flex:none}
+.web{flex:1;min-height:0;margin:6px 10px 0;border-radius:10px;overflow:hidden;background:#fff;color:#1b1d2b;border:2px solid var(--line2);display:flex;flex-direction:column;font-size:11px}
+.web .hero{background:linear-gradient(150deg,#6a55e8,#2c2f8f);color:#fff;padding:16px 14px 18px;display:flex;flex-direction:column;gap:5px}
+.web .hero b{font-size:15px;letter-spacing:-.01em}
+.web .form{padding:12px 14px;display:flex;flex-direction:column;gap:7px}
+.web .wtabs{display:flex;border-bottom:1px solid #e1e3ee}
+.web .wtabs span{flex:1;text-align:center;padding:5px 0;color:#7a7e95}
+.web .wtabs span.on{color:#1b1d2b;font-weight:600;border-bottom:2px solid #4b55e6}
+.web label{font-size:10px;color:#5b5f78}
+.web .in{height:26px;border:1px solid #d5d8e6;border-radius:6px;padding:5px 8px;color:#9ea2bb}
+.web .go{height:28px;border-radius:6px;background:#4b55e6;color:#fff;display:grid;place-items:center;font-weight:600}
+.web .soc{height:26px;border:1px solid #d5d8e6;border-radius:6px;display:grid;place-items:center;flex:1}
+.web .blank{flex:1;display:grid;place-items:center;color:#c0c3d4}
+.under{flex:none;margin:6px 10px 0;display:flex;flex-direction:column;gap:6px}
+.fall{margin:0 10px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:7px}
+</style></head>
+<body>
+<header>
+  <h1>Presenting on the phone — B, pages drawn with scripts off</h1>
+  <p>Option B of <a href="iphone-presenting.md">the proposal</a> (#1213): everything in <a href="iphone-presenting-a.html">A</a>, and a page can also be opened on the phone, drawn from its own files with scripts and the network off. It scrolls and reflows at the phone's width; nothing in it moves or responds.</p>
+  <nav>
+    <a href="iphone-presenting-a.html">A · Pictures only</a>
+    <a class="on" href="iphone-presenting-b.html">B · Pages, scripts off</a>
+    <a href="iphone-presenting-c.html">C · Pages, scripts on</a>
+    <button class="theme" id="theme">Light</button>
+  </nav>
+</header>
+<main>
+  <p class="cap"><b>Where it differs from A: a page item has Open the page.</b> The card is A's. The page opens on a screen of its own, under a bar pi² draws, never inside the conversation's page.</p>
+  <div class="phones">
+    <div class="fig"><div class="lbl">1 · The card: a page item has Open the page</div>
+      <div class="ph"><div class="island"></div><div class="status"><span>9:41</span><span>●●●</span></div>
+        <div class="nav"><div class="top">‹ Now</div><div class="row"><span class="av a2">F</span><div class="col grow"><span class="b">Forge</span><span class="t3 xs">pi2 · sub-chat 214 · #1213</span></div></div></div>
+        <div class="body" style="gap:8px">
+          <div class="a">Here are three layouts. C is a page: open it to scroll it.</div>
+          <div class="pcard">
+            <div class="head"><div class="col grow"><span class="title">Sign-in screen, three layouts</span><span class="t3 xs">p2 · version 1 · waits for you</span></div><span class="expand">⤢ Expand</span></div>
+            <div class="ptabs"><span>A</span><span>B</span><span class="on">C</span></div>
+            <div class="frame"><div class="shot c"><div class="hero"><div class="ln big" style="width:80%"></div><div class="ln" style="width:90%"></div><div class="ln" style="width:60%"></div></div><div class="form"><div class="ln" style="width:50%;background:#9ea2bb"></div><div class="in"></div><div class="in"></div><div class="go"></div></div></div><span class="mark">▤ Page · 1280×2140</span></div>
+            <div class="sm t2">Split page: the product on the left, the form on the right</div>
+            <div class="row"><span class="btn pri wide">Open the page</span></div>
+            <div class="pages"><i></i><i></i><i class="on"></i></div>
+            <div class="q">Which layout should I build?</div>
+            <div class="row" style="gap:6px"><span class="btn wide">Use A</span><span class="btn wide">Use B</span><span class="btn wide">Use C</span></div>
+            <div class="words">Or say it in words</div>
+          </div>
+        </div>
+        <div class="field"><span class="ic">＋</span>Write to Forge</div>
+        <div class="home"></div></div>
+    </div>
+
+    <div class="fig"><div class="lbl">2 · The page on the phone, at the phone's width</div>
+      <div class="ph"><div class="island"></div><div class="status"><span>9:41</span><span>●●●</span></div>
+        <div class="nav"><div class="row"><span class="top">‹ Forge</span><span class="sp"></span><span class="b sm">C · Split page</span><span class="sp"></span><span class="top" style="visibility:hidden">‹ Forge</span></div></div>
+        <div class="pbar"><span class="lock"></span><span class="grow"><b>Forge</b>'s page · scripts off · network off</span></div>
+        <div class="web">
+          <div class="hero"><b>Everything your agents did, in one place</b><span style="opacity:.8">Sign in to pick up where they left off.</span></div>
+          <div class="form">
+            <div class="wtabs"><span class="on">Sign in</span><span>Create account</span></div>
+            <label>Email</label><div class="in">you@example.com</div>
+            <label>Password</label><div class="in">••••••••</div>
+            <div class="go">Sign in</div>
+            <div class="row" style="gap:6px"><div class="soc">Apple</div><div class="soc">Google</div></div>
+          </div>
+        </div>
+        <div class="under"><div class="seg"><span class="on">Phone</span><span>Desktop</span></div><div class="xs t3" style="text-align:center">Tabs and menus do not respond here: scripts are off. Use it live on your Mac.</div></div>
+        <div class="home"></div></div>
+    </div>
+
+    <div class="fig"><div class="lbl">3 · Another presentation: a page that draws itself with a script</div>
+      <div class="ph"><div class="island"></div><div class="status"><span>9:41</span><span>●●●</span></div>
+        <div class="nav"><div class="row"><span class="top">‹ Forge</span><span class="sp"></span><span class="b sm">Usage chart</span><span class="sp"></span><span class="top" style="visibility:hidden">‹ Forge</span></div></div>
+        <div class="pbar"><span class="lock"></span><span class="grow"><b>Forge</b>'s page · scripts off · network off</span></div>
+        <div class="fall" style="margin-top:6px">
+          <div class="sm"><b>This page draws itself with a script</b>, and scripts do not run on the phone, so it is blank here. This is how your Mac drew it.</div>
+          <div class="frame"><div class="shot c"><div class="hero"><div class="ln big" style="width:70%"></div><div class="ln" style="width:85%"></div></div><div class="form"><div class="ln" style="width:60%;background:#9ea2bb"></div><div class="ln" style="width:90%"></div><div class="ln" style="width:75%"></div><div class="ln" style="width:85%"></div></div></div><span class="mark">▤ Page · as drawn on the Mac</span></div>
+          <div class="xs t3">Use it live on your Mac.</div>
+        </div>
+        <div class="web" style="opacity:.35"><div class="blank">(blank: nothing drawn without scripts)</div></div>
+        <div class="home"></div></div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <div><b>What is sent, beyond A</b>When a page is opened: its list of files (at most about 1 MB) and the files it loads, up to 500 and 50 MB, about 67 MB on the channel. Only HTML, CSS and raster pictures: no scripts, no fonts. The HTML and CSS are masked as any agent's text on its way to a phone.</div>
+    <div><b>What a planted page can do</b>Be read and laid out by the phone's web engine, with scripts off. Look very much like pi²'s own screens inside its frame; its links lead nowhere and nothing leaves the phone. pi²'s bar above it, and the frame, are pi²'s own, outside the page.</div>
+    <div><b>What it takes to build</b>The Mac's walls round a page, rebuilt on the phone: its own web process and storage, no bridge to the app, its own address scheme serving only the page's files, every network address blocked, no navigation, no panels. Checked against hostile pages in a simulator, and read for security.</div>
+    <div><b>Data</b>Up to about 67 MB each time a large page is opened, of the phone's data and of the Mac's 500 MB a day through pi²'s relay. Typical mockup pages are tens to hundreds of KB.</div>
+  </div>
+</main>
+<script>
+// The address says the appearance (#light), so either can be linked to.
+let light = location.hash === '#light';
+function apply(){ document.body.classList.toggle('light', light); document.getElementById('theme').textContent = light ? 'Dark' : 'Light'; history.replaceState(null,'', light ? '#light' : location.pathname); }
+document.getElementById('theme').onclick = () => { light = !light; apply(); };
+apply();
+</script>
+</body></html>

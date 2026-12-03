@@ -37,7 +37,8 @@ usage() {
 Usage: scripts/test-copy <command> [arguments]
 
   start <suffix> [--show <what>] [--hub <fold>] [--menu <label>] [--appearance light|dark] [--welcome]
-                 [--no-app-nap] [--env NAME=VALUE] [--fill <entries> | --fill project[:<name|count>]] [--remote]
+                 [--no-app-nap] [--env NAME=VALUE] [--fill <entries> | --fill project[:<name|count>]]
+                 [--remote [--no-relay]]
                                    Copy app/build/pi² dev.app as dev.pi2.app.<suffix>, sign it and launch it on a
                                    data folder of its own, behind other windows, parked in a corner, without taking
                                    the focus. <what> is what the window opens on (PI2_SHOW, docs/development.md),
@@ -57,9 +58,11 @@ Usage: scripts/test-copy <command> [arguments]
                                    makes (a conversation of that many entries, or a demo project), then stops, so the
                                    first start finds it there. --remote turns on remote access for a phone in the
                                    simulator (pair): the copy's own development pi² Remote, on 127.0.0.1 alone, with
-                                   no Bonjour and no Keychain, its keys and devices in the copy's data folder, and the
-                                   relay switch off, which needs no relay's address: the phone pairs on its home
-                                   path.
+                                   no Bonjour and no Keychain, its keys and devices in the copy's data folder, and a
+                                   relay of the copy's own on 127.0.0.1, run from this checkout's relay/ (npm --prefix
+                                   relay ci first), its state in the copy's folder, with the relay switch on and that
+                                   address. --no-relay leaves the relay out and its switch off: the phone then
+                                   reaches the copy on its home path alone.
   pair <suffix> [--sim <name>] [--show <route>] [--env NAME=VALUE]
                                    Pair the debug build in a simulator of your own (scripts/iphone-sim create; pi2-N
                                    for a copy test-N unless --sim names another) with a copy started with --remote, with
@@ -73,11 +76,20 @@ Usage: scripts/test-copy <command> [arguments]
                                    --env's values), and answer its Face ID until it is attached to the copy again.
                                    An attach whose session has already ended (a launch value that locks or unpairs)
                                    counts, and is said so.
+  attach <suffix> --out-of-reach [--sim <name>] [--show <route>] [--env NAME=VALUE]
+                                   With the copy out of reach (remote-off) and its relay up: launch the app as attach
+                                   does, answer its Face ID, and wait until it has put what its Outbox holds in the
+                                   Mac's mailbox at the copy's relay, such as a message --env sends.
   remote-off <suffix>              Turn remote access off in a copy started with --remote, as Settings › Devices does:
-                                   its pi² Remote stops, and a paired phone is out of reach.
+                                   its pi² Remote stops, and a paired phone is out of reach. The copy's relay stays up
+                                   and keeps what the phone puts in the Mac's mailbox.
   remote-on <suffix>               Turn it on again, as start --remote left it. pi² Remote starts on a new port, so the
                                    port the paired phone knows is forwarded to it, on 127.0.0.1, until remote-off, pair
-                                   or stop; then Face ID is answered until the phone has come back, with no pairing.
+                                   or stop; then Face ID is answered until the phone has come back, with no pairing,
+                                   and what the Mac took from its mailbox at the relay meanwhile is listed.
+  relay-down <suffix>              Stop the copy's own relay (start --remote), keeping its state: the phone and the
+                                   copy's pi² Remote find it unreachable.
+  relay-up <suffix>                Start it again, on the same port with the same state: both find it again.
   reopen <suffix> [--show <what>] [--hub <fold>] [--appearance light|dark]
                                    Replace and launch the app from the latest development build in this checkout.
                                    Keep its engine, data, environment and previous --show, --hub and --appearance unless
@@ -146,9 +158,9 @@ Usage: scripts/test-copy <command> [arguments]
                                    Read the answer of a submission that was still running when send\'s wait ended, with
                                    the same JSON, statuses, exit codes and limit. Submits nothing, answers nothing and
                                    stops nothing.
-  stop <suffix>                    Stop the copy's app, then its engine and its pi² Remote, by their pids, and remove the
-                                   copy, its data folder, preferences, Keychain items, Launch Services registration
-                                   and the files its browser leaves.
+  stop <suffix>                    Stop the copy's app, then its engine, its pi² Remote and its relay, by their pids, and
+                                   remove the copy, its data folder, preferences, Keychain items, Launch Services
+                                   registration and the files its browser leaves.
   status [<suffix>]                What is recorded for a copy and whether it runs; without a suffix, every copy this
                                    checkout started.
 
@@ -287,6 +299,11 @@ PHONE_ADDRESS="" FORWARD_PID="" FORWARD_START="" FORWARD_EXE=""
 # claim with no App Attest attestation, which a simulator cannot make (devices.ts, docs/iphone.md 10). A development
 # engine alone honours it (testswitches.ts).
 REMOTE_ENV=PI2_PAIR_UNATTESTED=1
+# The copy's own relay (start --remote, relay-down, relay-up; docs/iphone.md 10): its port on 127.0.0.1, chosen once at
+# start and kept, since the paired phone knows the relay by it; the process that leads it, recorded as the app and engine
+# are; and the marker every process of it carries in its environment (TEST_COPY_RELAY), which is how its processes are
+# told from any other's, whatever their process group. Empty for a copy with no relay (--no-relay).
+RELAY_PORT="" RELAY_PID="" RELAY_START="" RELAY_EXE="" RELAY_MARK=""
 TEST_ENV=()
 # Only explicit demo switches may cross the clean launch boundary. Never accept an open-ended PI2_* prefix:
 # PI2_HOME and the Keychain service are owned by this script, and future switches may weaken isolation.
@@ -410,6 +427,11 @@ load_state() {
 			forward_pid) FORWARD_PID=$value ;;
 			forward_start) FORWARD_START=$value ;;
 			forward_exe) FORWARD_EXE=$value ;;
+			relay_port) RELAY_PORT=$value ;;
+			relay_pid) RELAY_PID=$value ;;
+			relay_start) RELAY_START=$value ;;
+			relay_exe) RELAY_EXE=$value ;;
+			relay_mark) RELAY_MARK=$value ;;
 			test_env) add_test_env "$value" ;;
 		esac
 	done <"$STATE"
@@ -417,6 +439,9 @@ load_state() {
 	[[ -z $ENGINE_PID || $ENGINE_PID =~ ^[0-9]+$ ]] || die "$STATE is damaged: engine_pid is '$ENGINE_PID'"
 	[[ -z $FORWARD_PID || $FORWARD_PID =~ ^[0-9]+$ ]] || die "$STATE is damaged: forward_pid is '$FORWARD_PID'"
 	[[ -z $PHONE_ADDRESS || $PHONE_ADDRESS =~ ^127\.0\.0\.1:[0-9]+$ ]] || die "$STATE is damaged: phone_address is '$PHONE_ADDRESS'"
+	[[ -z $RELAY_PORT || $RELAY_PORT =~ ^[1-9][0-9]{0,4}$ ]] || die "$STATE is damaged: relay_port is '$RELAY_PORT'"
+	[[ -z $RELAY_PID || $RELAY_PID =~ ^[0-9]+$ ]] || die "$STATE is damaged: relay_pid is '$RELAY_PID'"
+	[[ -z $RELAY_MARK || $RELAY_MARK =~ ^[a-z0-9-]+\.[0-9a-f]{32}$ ]] || die "$STATE is damaged: relay_mark is '$RELAY_MARK'"
 }
 
 save_state() {
@@ -424,7 +449,9 @@ save_state() {
 		"app_pid=$APP_PID" "app_start=$APP_START" "app_exe=$APP_EXE" \
 		"engine_pid=$ENGINE_PID" "engine_start=$ENGINE_START" "engine_exe=$ENGINE_EXE" \
 		"remote=$REMOTE" "phone_sim=$PHONE_SIM" "phone_device=$PHONE_DEVICE" "phone_address=$PHONE_ADDRESS" \
-		"forward_pid=$FORWARD_PID" "forward_start=$FORWARD_START" "forward_exe=$FORWARD_EXE" >"$STATE.new"
+		"forward_pid=$FORWARD_PID" "forward_start=$FORWARD_START" "forward_exe=$FORWARD_EXE" \
+		"relay_port=$RELAY_PORT" "relay_pid=$RELAY_PID" "relay_start=$RELAY_START" "relay_exe=$RELAY_EXE" \
+		"relay_mark=$RELAY_MARK" >"$STATE.new"
 	local pair
 	for pair in ${TEST_ENV[@]+"${TEST_ENV[@]}"}; do printf '%s\n' "test_env=$pair" >>"$STATE.new"; done
 	mv "$STATE.new" "$STATE"
@@ -492,6 +519,7 @@ stop_copy() {
 	done
 	stop_process engine "$ENGINE_PID" "$ENGINE_START" "$ENGINE_EXE"
 	stop_process "forwarder to pi² Remote" "$FORWARD_PID" "$FORWARD_START" "$FORWARD_EXE"
+	stop_relay
 	for pid in $(from_bundle); do
 		stop_process "process from the copy's bundle" "$pid" "$(started_at "$pid")" "$(executable "$pid")"
 	done
@@ -526,6 +554,7 @@ leftovers() {
 	[[ -z $(from_bundle) ]] || echo "  a process running from the copy's bundle"
 	is_recorded "$APP_PID" "$APP_START" "$APP_EXE" && echo "  the app, process $APP_PID"
 	is_recorded "$ENGINE_PID" "$ENGINE_START" "$ENGINE_EXE" && echo "  the engine, process $ENGINE_PID"
+	[[ -z $(relay_members) ]] || echo "  the copy's relay, processes $(relay_members | tr '\n' ' ')"
 	for p in "$DIR" "$DATA" "$PREFS" "${LEFT_BY_ID[@]}"; do
 		[[ -e $p || -L $p ]] && echo "  $(tidy "$p")"
 	done
@@ -752,16 +781,126 @@ from_json() {
 }
 
 # start --remote: remote access on in the copy's engine, as the person would turn it on in Settings › Devices, with the
-# preview on, Find on this network on (the home path, which a development pi² Remote holds on 127.0.0.1 alone),
-# Direct from any address off, and the relay off, with no address: with the switch off the engine needs none (#1169,
-# #1182), and the code it makes names no relay, so pi² Remote makes the pairing's id itself and dials none
-# (RelayEnd.register), and the phone pairs and attaches over the home path. pi² Remote itself starts only with a
-# pairing.
+# preview on, Find on this network on (the home path, which a development pi² Remote holds on 127.0.0.1 alone), and
+# Direct from any address off. The relay: with one of the copy's own (RELAY_PORT), its switch on and its address, on
+# 127.0.0.1, so that pi² Remote registers the pairing there and the code names it. With none (--no-relay), its switch
+# off, with no address: with the switch off the engine needs none (#1169, #1182), and the code it makes names no relay,
+# so pi² Remote makes the pairing's id itself and dials none (RelayEnd.register), and the phone pairs and attaches over
+# the home path alone. pi² Remote itself starts only with a pairing.
 remote_on() {
-	local out
-	out=$(engine_call devices.set "{\"on\":true,\"preview\":true,\"home\":true,\"direct\":false,\"relay\":false}")
-	[[ $(from_json 'r.remote.on && r.remote.preview && r.remote.home && !r.remote.direct && !r.remote.relay' <<<"$out") == true ]] ||
+	local out address relay='!r.remote.relay'
+	if [[ -n ${RELAY_PORT-} ]]; then
+		address="ws://127.0.0.1:$RELAY_PORT/v1"
+		out=$(engine_call devices.set "{\"on\":true,\"preview\":true,\"home\":true,\"direct\":false,\"relay\":true,\"relayAddress\":\"$address\"}")
+		relay="r.remote.relay && r.relay === '$address'"
+	else
+		out=$(engine_call devices.set "{\"on\":true,\"preview\":true,\"home\":true,\"direct\":false,\"relay\":false}")
+	fi
+	[[ $(from_json "r.remote.on && r.remote.preview && r.remote.home && !r.remote.direct && $relay" <<<"$out") == true ]] ||
 		die "the copy's engine did not turn remote access on as asked: $out"
+}
+
+# ---- The copy's own relay (#681, docs/iphone.md 10): this checkout's relay/ under Wrangler's local runtime, on
+# 127.0.0.1:$RELAY_PORT, started and stopped by scripts/test-copy-relay.mjs, its state in $DIR/relay/state.
+
+# The pids of the copy's relay: every process whose environment holds its marker, which its launcher gave it and which
+# whatever it starts (Wrangler, esbuild, workerd) inherits. A marker of 128 random bits is this relay's alone, so no
+# other process, another copy's relay among them, is ever taken for one of its own.
+relay_members() {
+	[[ -n ${RELAY_MARK-} ]] || return 0
+	LC_ALL=en_US.UTF-8 ps -E -axww -o pid=,command= 2>/dev/null | while read -r pid command; do
+		[[ " $command " == *" TEST_COPY_RELAY=$RELAY_MARK "* ]] && echo "$pid"
+	done
+	return 0
+}
+
+# Why the copy's relay may not be used, failing, or nothing: every socket any of its processes listens on must be on
+# 127.0.0.1, and one of them on its port. scripts/test-test-copy feeds it a stand-in lsof.
+relay_listen_problem() {
+	local pid names name found=0 pids
+	pids=$(relay_members)
+	[[ -n $pids ]] || { echo "the copy's relay is not running; $(tidy "$DIR")/relay/relay.log may say why"; return 1; }
+	for pid in $pids; do
+		names=$(lsof -nP -a -p "$pid" -i -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $9 }')
+		while read -r name; do
+			[[ -n $name ]] || continue
+			[[ $name =~ ^127\.0\.0\.1:[0-9]+$ ]] ||
+				{ echo "the copy's relay ($pid) listens on $name, which is not 127.0.0.1"; return 1; }
+			[[ $name != "127.0.0.1:$RELAY_PORT" ]] || found=1
+		done <<<"$names"
+	done
+	((found)) || { echo "no process of the copy's relay listens on 127.0.0.1:$RELAY_PORT"; return 1; }
+}
+
+# Starts the copy's relay on its port, recording it, and holds it to 127.0.0.1 before anything is told of it.
+start_relay() {
+	local pid why
+	[[ ! -L $DIR/relay ]] || die "refusing a symlink for the copy's relay folder"
+	mkdir -p "$DIR/relay"
+	# Recorded before it starts, so that a start that fails part way is stopped with the rest.
+	RELAY_MARK="$SUFFIX.$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')"
+	save_state
+	pid=$(node "$ROOT/scripts/test-copy-relay.mjs" start "$DIR/relay" "$RELAY_PORT" "$DIR/relay/relay.log" "$RELAY_MARK" 2>&1) ||
+		die "could not start the copy's relay: ${pid#test-copy-relay: }"
+	[[ $pid =~ ^[0-9]+$ ]] || die "the copy's relay did not say its process id: $pid"
+	RELAY_PID=$pid RELAY_START=$(started_at "$pid") RELAY_EXE=$(executable "$pid")
+	save_state
+	if ! why=$(relay_listen_problem); then
+		stop_relay >/dev/null
+		die "$why; the relay was stopped"
+	fi
+}
+
+# Stops every process of the copy's relay, TERM and then KILL, by pid, and forgets them; its state stays.
+stop_relay() {
+	[[ -n ${RELAY_MARK-} ]] || return 0
+	local pids all waited=0
+	pids=$(relay_members)
+	all=$(tr '\n' ' ' <<<"$pids" | sed 's/ *$//')
+	if [[ -n $pids ]]; then
+		# shellcheck disable=SC2086 # pids separated by white space
+		kill -TERM $pids 2>/dev/null || true
+		while [[ -n $(relay_members) ]] && ((waited < STOP_LIMIT * 10)); do
+			sleep 0.1
+			waited=$((waited + 1))
+		done
+		pids=$(relay_members)
+		if [[ -n $pids ]]; then
+			# shellcheck disable=SC2086
+			kill -KILL $pids 2>/dev/null || true
+			sleep 0.5
+		fi
+		[[ -z $(relay_members) ]] || die "the copy's relay ($(relay_members | tr '\n' ' ')) still runs after KILL"
+		echo "  stopped the copy's relay ($all)"
+	fi
+	RELAY_PID="" RELAY_START="" RELAY_EXE="" RELAY_MARK=""
+	save_state
+}
+
+# What the relay of a paired phone's code must be: the copy's own, or, with none, the engine's placeholder for no relay
+# (NO_RELAY in devices.ts), which names none. Anything else, a deployed relay above all, is refused before the phone is
+# given the code.
+relay_payload_problem() {
+	local named=$1
+	if [[ -n ${RELAY_PORT-} ]]; then
+		[[ $named == "ws://127.0.0.1:$RELAY_PORT/v1" ]] || { echo "the pairing names the relay $named, not the copy's own (ws://127.0.0.1:$RELAY_PORT/v1)"; return 1; }
+	else
+		[[ $named == wss://no-relay.invalid/v1 ]] || { echo "the pairing names the relay $named, where the copy has none"; return 1; }
+	fi
+}
+
+# Lists the phone just paired at the copy's relay, through its door for a phone that joined no window (#681): a simulator
+# makes no App Attest attestation, so it never joins, and pi² Remote lists none without one. With its device key, from
+# the copy's engine, which checked the phone's claim; never a key from anywhere else.
+list_phone_at_relay() {
+	local devices pairing key out
+	devices=$(engine_call devices.watch)
+	pairing=$(from_json 'r.pairing' <<<"$devices")
+	key=$(from_json "(r.devices.find((d) => d.id === '$PHONE_DEVICE' && d.revokedAt === null) || {}).deviceKey" <<<"$devices")
+	[[ -n $pairing && -n $key ]] || die "paired $PHONE_DEVICE, but the copy's engine names no pairing or no device key for it, so it was not listed at the copy's relay"
+	out=$(node "$ROOT/scripts/test-copy-relay.mjs" list "$RELAY_PORT" "$pairing" "$PHONE_DEVICE" "$key" 2>&1) ||
+		die "paired $PHONE_DEVICE, which reaches $NAME at home, but ${out#test-copy-relay: }; pair again to try once more"
+	echo "Listed $PHONE_DEVICE at the copy's relay, as its join would have (a simulator has no App Attest): it reaches $NAME through the relay too."
 }
 
 # Whether pid $1 is the copy's own pi² Remote (#944): run from the helper in this copy's bundle, the paths compared
@@ -902,11 +1041,56 @@ attach_phone() {
 	done
 }
 
+# Why attach --out-of-reach cannot go on, failing, or nothing: what the phone writes then must have somewhere to wait
+# for the Mac, the copy's relay, up, and the Mac must be out of its reach (remote-off).
+out_of_reach_problem() {
+	[[ -n ${RELAY_PORT-} ]] || { echo "the copy $SUFFIX has no relay of its own (--no-relay), so nothing the phone writes out of reach can be kept for it: start a copy without --no-relay"; return 1; }
+	[[ -n $(relay_members) ]] || { echo "the copy's relay is down, so nothing can be kept there: scripts/test-copy relay-up $SUFFIX first"; return 1; }
+	[[ $(engine_call devices.watch | from_json 'r.remote.on') == false ]] ||
+		{ echo "$NAME is in the phone's reach: put it out of reach first with scripts/test-copy remote-off $SUFFIX"; return 1; }
+}
+
+# attach --out-of-reach: answers the phone's Face ID, as attach_phone does, until the app (process $2 in the simulator)
+# says it put what its Outbox holds in the Mac's mailbox at the relay (RemoteConnection: "Outbox to the mailbox: N put",
+# with N at least one), within $1 seconds.
+wait_for_mailbox_put() {
+	local limit=$1 pid=$2 deadline logged put
+	deadline=$((SECONDS + limit))
+	while :; do
+		"$ROOT/scripts/iphone-sim" face-id "$SIM" match >/dev/null 2>&1 || true
+		sleep 2
+		logged=$(xcrun simctl spawn "$UDID" log show --last 10m --style compact \
+			--predicate "subsystem == \"dev.pi2.ios\" AND category == \"connection\" AND processID == $pid" 2>/dev/null || true)
+		put=$(grep -o 'Outbox to the mailbox: [1-9][0-9]* put' <<<"$logged" | tail -n 1 || true)
+		if [[ -n $put ]]; then
+			put=${put#Outbox to the mailbox: }
+			echo "The phone, with $NAME out of reach, put ${put% put} item(s) of its Outbox in the Mac's mailbox at the copy's relay. Bring the Mac back with scripts/test-copy remote-on $SUFFIX."
+			return 0
+		fi
+		((SECONDS < deadline)) ||
+			die "the phone put nothing in the Mac's mailbox within $limit seconds (was anything written, such as with --env PI2_CONVERSATION_ACT=send:<text>?); see it with scripts/iphone-sim shot $SIM <file.png>"
+	done
+}
+
+# remote-on: what the copy's engine took from the paired phone through the relay's mailbox since $1 (milliseconds), a
+# line for each, from its devices' log; a line saying there was none.
+mailbox_taken() {
+	local since=$1 taken
+	taken=$(engine_call devices.log "{\"device\":\"$PHONE_DEVICE\"}" |
+		from_json "r.entries.filter((e) => e.path === 'mailbox' && e.at >= $since).map((e) => '  ' + e.method + ', ' + e.outcome).join('\\n')")
+	if [[ -n $taken ]]; then
+		echo "$NAME took from its mailbox at the relay:"
+		echo "$taken"
+	else
+		echo "$NAME has taken nothing from its mailbox at the relay since remote access went on."
+	fi
+}
+
 cmd=${1-}; shift || true
 case $cmd in
 	start)
 		names "${1-}"; shift
-		no_app_nap=0
+		no_app_nap=0 no_relay=0
 		while (($#)); do
 			case $1 in
 				--no-app-nap) no_app_nap=1; shift ;;
@@ -918,14 +1102,22 @@ case $cmd in
 				--appearance) [[ -n ${2-} ]] || die "--appearance needs light or dark"; check_appearance "$2"; APPEARANCE=$2; shift 2 ;;
 				--fill) check_fill "${2-}"; FILLS+=("$2"); shift 2 ;;
 				--remote) REMOTE=1; shift ;;
+				--no-relay) no_relay=1; shift ;;
 				*) die "unknown option $1" ;;
 			esac
 		done
 		[[ $SHOW != *$'\n'* && $SHOW != *$'\r'* ]] || die "--show takes one line"
 		[[ $MENU != *$'\n'* ]] || die "--menu takes one line"
+		((no_relay == 0 || REMOTE)) || die "--no-relay goes with --remote: a copy without remote access has no relay"
 
 		require_source
 		((${#FILLS[@]} == 0)) || seed_node "$SOURCE" >/dev/null
+		if ((REMOTE && !no_relay)); then
+			[[ -x $ROOT/relay/node_modules/.bin/wrangler ]] ||
+				die "--remote runs a relay of the copy's own from this checkout's relay/, whose packages are not installed: run npm --prefix relay ci, or pass --no-relay for the home path alone"
+			RELAY_PORT=$(node -e 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });') ||
+				die "found no free port on 127.0.0.1 for the copy's relay"
+		fi
 
 		# Claim the suffix: first in this checkout, then on the Mac. mkdir succeeds for one caller only.
 		mkdir -p "$COPIES"
@@ -967,6 +1159,7 @@ case $cmd in
 		done
 		ENGINE_PID=$pid ENGINE_START=$(started_at "$pid") ENGINE_EXE=$(executable "$pid")
 		save_state
+		[[ -z $RELAY_PORT ]] || start_relay
 		((REMOTE == 0)) || remote_on
 		trap - EXIT
 
@@ -983,6 +1176,11 @@ case $cmd in
 		echo "  engine pid        $ENGINE_PID"
 		if ((REMOTE)); then
 			echo "  remote access     on, for a phone in the simulator: pi² Remote starts with a pairing, on 127.0.0.1 alone"
+			if [[ -n $RELAY_PORT ]]; then
+				echo "  relay             ws://127.0.0.1:$RELAY_PORT/v1, the copy's own (pid $RELAY_PID; its pushes at http://127.0.0.1:$RELAY_PORT/pushes)"
+			else
+				echo "  relay             none (--no-relay): the phone reaches the copy on its home path alone"
+			fi
 			echo "Pair a simulator's app with it with scripts/test-copy pair $SUFFIX [--sim <name>]."
 		fi
 		echo "Capture it with scripts/test-copy shot $SUFFIX <file.png>; stop it with scripts/test-copy stop $SUFFIX."
@@ -1358,9 +1556,10 @@ JS
 		;;
 	pair|attach)
 		names "${1-}"; shift
-		sim="" route="" phone_env=(--env PI2_TRANSPORT=remote)
+		sim="" route="" phone_env=(--env PI2_TRANSPORT=remote) away=0
 		while (($#)); do
 			case $1 in
+				--out-of-reach) [[ $cmd == attach ]] || die "--out-of-reach goes with attach, once a phone is paired"; away=1; shift ;;
 				--env)
 					[[ ${2-} =~ ^[A-Z][A-Z0-9_]*=. ]] || die "--env needs NAME=VALUE for the phone's app, such as PI2_HUB_ACT=send:Hello"
 					case ${2%%=*} in
@@ -1382,6 +1581,9 @@ JS
 
 		if [[ $cmd == attach ]]; then
 			[[ $SIM == "$PHONE_SIM" ]] || die "the phone paired with $SUFFIX is in the simulator $PHONE_SIM, not $SIM"
+			if ((away)) && ! why=$(out_of_reach_problem); then
+				die "$why"
+			fi
 			# The simulator forgets its enrolled face when it shuts down: enrolled again, the phone's presence key still
 			# signs under its Face ID there.
 			"$ROOT/scripts/iphone-sim" face-id "$SIM" enrol >/dev/null || die "could not enrol a face in $SIM"
@@ -1389,7 +1591,11 @@ JS
 			since=$(($(date +%s) * 1000))
 			pid=$(launch_phone "${phone_env[@]}")
 			echo "Launched the app in $SIM (process $pid); answering its Face ID with a matching face."
-			attach_phone 120 "$before" "$since"
+			if ((away)); then
+				wait_for_mailbox_put 120 "$pid"
+			else
+				attach_phone 120 "$before" "$since"
+			fi
 			exit 0
 		fi
 
@@ -1413,12 +1619,20 @@ JS
 		devices=$(engine_call devices.watch)
 		[[ $(from_json 'r.remote.on && r.remote.preview && r.remote.home && !r.remote.direct' <<<"$devices") == true ]] ||
 			die "remote access is no longer on as start --remote left it in $SUFFIX: $(from_json r.remote <<<"$devices")"
+		# A copy with a relay of its own pairs only while it is up: pi² Remote registers the first pairing there, and a
+		# development build that cannot reach it makes a pairing for the home path alone, which no relay will carry.
+		[[ -z $RELAY_PORT || -n $(relay_members) ]] || die "the copy's relay is down: scripts/test-copy relay-up $SUFFIX first"
 		payload=$(engine_call devices.pairStart | from_json r.payload)
 		[[ $payload == pi2://pair\?* ]] || die "the copy's engine gave no pairing payload"
 		addresses=$(node -e 'console.log(new URL(process.argv[1]).searchParams.get("a"))' "$payload")
 		[[ $addresses =~ ^127\.0\.0\.1:[0-9]+$ ]] || { engine_call devices.pairCancel >/dev/null; die "the pairing names addresses other than 127.0.0.1 ($addresses); nothing was given to the phone"; }
+		named=$(node -e 'console.log(new URL(process.argv[1]).searchParams.get("u"))' "$payload")
+		if ! why=$(relay_payload_problem "$named"); then
+			engine_call devices.pairCancel >/dev/null
+			die "$why; the pairing was closed, and nothing was given to the phone"
+		fi
 		require_loopback_helper
-		echo "Opened a pairing on $NAME; its pi² Remote listens on $addresses alone."
+		echo "Opened a pairing on $NAME; its pi² Remote listens on $addresses alone, and its code names the relay $named."
 
 		# 2. The code, as the phone would scan it: a fresh install of the debug build, given it in PI2_PAIR, which it takes
 		#    as scanned.
@@ -1465,6 +1679,7 @@ JS
 		PHONE_SIM=$SIM PHONE_ADDRESS=$addresses
 		save_state
 		echo "Paired $PHONE_DEVICE with $NAME."
+		[[ -z $RELAY_PORT ]] || list_phone_at_relay
 
 		# 5. Attached: the app goes on by itself after "Paired", and asks Face ID for its session.
 		attach_phone 120 "" "$since"
@@ -1490,6 +1705,7 @@ JS
 				waited=$((waited + 1))
 			done
 			echo "Remote access is off in $NAME, and its pi² Remote has stopped${PHONE_DEVICE:+: the phone paired with it is out of reach}. Turn it on again with scripts/test-copy remote-on $SUFFIX."
+			[[ -z $RELAY_PORT ]] || echo "The copy's relay stays up, and keeps what the phone puts in the Mac's mailbox meanwhile."
 			exit 0
 		fi
 		before=$(engine_call devices.watch | from_json "r.sessions.map((s) => s.session).join(' ')")
@@ -1517,6 +1733,23 @@ JS
 		"$ROOT/scripts/iphone-sim" face-id "$SIM" enrol >/dev/null || die "could not enrol a face in $SIM"
 		echo "Remote access is on in $NAME; waiting for the phone to come back (it tries again within a minute), answering its Face ID with a matching face."
 		attach_phone 120 "$before" "$since"
+		[[ -z $RELAY_PORT ]] || mailbox_taken "$since"
+		;;
+	relay-down|relay-up)
+		names "${1-}"; shift
+		(($# == 0)) || die "use: scripts/test-copy $cmd $SUFFIX"
+		require_copy
+		((REMOTE)) || die "the copy $SUFFIX was not started with --remote, so it has no relay: stop it, and start it again with --remote"
+		[[ -n $RELAY_PORT ]] || die "the copy $SUFFIX has no relay of its own (it was started with --no-relay): stop it, and start it again with --remote alone"
+		if [[ $cmd == relay-down ]]; then
+			[[ -n $(relay_members) ]] || die "the copy's relay is down already: scripts/test-copy relay-up $SUFFIX starts it"
+			stop_relay
+			echo "The relay of $NAME is down, its state kept in $(tidy "$DIR")/relay/state: the phone and the copy's pi² Remote find ws://127.0.0.1:$RELAY_PORT/v1 unreachable. Bring it back with scripts/test-copy relay-up $SUFFIX."
+		else
+			[[ -z $(relay_members) ]] || die "the copy's relay is up already, on ws://127.0.0.1:$RELAY_PORT/v1"
+			start_relay
+			echo "The relay of $NAME is up again on ws://127.0.0.1:$RELAY_PORT/v1 (pid $RELAY_PID), with the state it had: the phone and the copy's pi² Remote connect again by themselves, each within a minute."
+		fi
 		;;
 	stop)
 		names "${1-}"
@@ -1551,6 +1784,15 @@ JS
 		echo "  engine pid        $(state "$ENGINE_PID" "$ENGINE_START" "$ENGINE_EXE")"
 		((REMOTE == 0)) || echo "  remote access     on (start --remote)${PHONE_DEVICE:+; paired with $PHONE_DEVICE in the simulator $PHONE_SIM}"
 		[[ -z $FORWARD_PID ]] || echo "  forwarder         $(state "$FORWARD_PID" "$FORWARD_START" "$FORWARD_EXE"), from $PHONE_ADDRESS, the address the phone knows"
+		if [[ -n $RELAY_PORT ]]; then
+			if [[ -n $(relay_members) ]]; then
+				echo "  relay             ws://127.0.0.1:$RELAY_PORT/v1, up (pid $RELAY_PID)"
+			else
+				echo "  relay             ws://127.0.0.1:$RELAY_PORT/v1, down (scripts/test-copy relay-up $SUFFIX)"
+			fi
+		elif ((REMOTE)); then
+			echo "  relay             none (--no-relay)"
+		fi
 		;;
 	""|-h|--help|help) usage ;;
 	*) usage >&2; exit 1 ;;

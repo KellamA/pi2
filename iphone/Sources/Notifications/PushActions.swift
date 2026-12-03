@@ -204,15 +204,13 @@ enum PushActions {
         switch await NeedAnswering.deliver(reply, to: need.id, through: session.engine, outbox: outbox) {
         case .taken, .held:
             await takeAway([need.id])
-        case .kept:
+        case .kept(let id):
             // The Mac is out of reach (or was, as the cache kept the answer before a change of transport lost its
             // reply): the Outbox keeps the answer, and what may wait in the mailbox goes to it now, sealed, rather than
-            // wait for a session that may not come (section 7, step 4).
-            guard let outbox, let mailbox else { return nil }
-            let mine = outbox.items.last(where: { item in
-                item.kind == .answer && item.isPending && item.parameters["id"] as? String == need.id
-            })
-            guard let item = mine else { return nil }
+            // wait for a session that may not come (section 7, step 4). The item is the one `deliver` matched, by its id
+            // (#1254, item 120), not another answer to the same need an earlier press left there. Only where it stands
+            // is read here: one no longer pending (settled meanwhile, or gone) is not sent or spoken of, as before.
+            guard let outbox, let mailbox, let item = outbox.items.first(where: { $0.id == id }), item.isPending else { return nil }
             // Allow once on an approval a project's switch asked for: the engine takes it as one that widens, within
             // the hour, unless the switch is one of the person's ordinary acts (`NARROW_SWITCHES`, answers.ts). The
             // request alone does not say a switch asked, so the Outbox cannot tell; the need here does. The phone keeps

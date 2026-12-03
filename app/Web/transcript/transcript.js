@@ -82,6 +82,16 @@
 	/** Whether the phone's view marked the page (TranscriptLayout.phone), which it does before any script runs. */
 	const NARROW = document.documentElement.classList.contains("narrow");
 	const TOUCH = document.documentElement.classList.contains("touch");
+	/**
+	 * On a phone, whether the phone told the page its Mac is out of reach (`macReachable: false`), so that presented
+	 * pictures are not asked for and their frames say when they come (#1213). Never on the Mac, whose page is not narrow.
+	 */
+	let outOfReach = false;
+	/**
+	 * On a phone, whether the phone said it opens presented pages itself (`livePages: true`, #1294), so that a page item
+	 * has Open the page; until it does, and in a build without the live view, the card says the page runs on the Mac.
+	 */
+	let livePages = false;
 	let rendered = false;
 	/** A chat's own controls and what they need (chat.js); nothing for an agent's conversation. */
 	let chat = Ch.NONE;
@@ -147,6 +157,13 @@
 				}
 			}
 		}
+		// The phone's word on its Mac (#1213): out of reach, presented pictures wait; reached again, those that did not come
+		// are asked for again as their frames come on screen. The Mac's page reads nothing of it.
+		if (NARROW && typeof message.macReachable === "boolean" && message.macReachable === outOfReach) {
+			outOfReach = !message.macReachable;
+			if (!outOfReach) for (const [key, picture] of [...presentedPictures]) if (picture.state !== "ready") presentedPictures.delete(key);
+		}
+		if (NARROW && typeof message.livePages === "boolean") livePages = message.livePages;
 		if (isObject(message.history)) {
 			more = message.history.more === true;
 			loading = message.history.loading === true;
@@ -272,6 +289,8 @@
 		if (isObject(message.palette)) applyPalette(message.palette);
 		if (isObject(message.image)) (isObject(message.image.presented) ? receivePresentedPicture : receivePicture)(message.image);
 		if (typeof message.notice === "string") showNotice(message.notice);
+		// The full screen open on a phone follows a version drawn, added or answered, and the Mac's reach.
+		if (gallery && (isObject(message.presented) || typeof message.macReachable === "boolean" || typeof message.livePages === "boolean")) showGallery();
 
 		if (follow) pinned = true;
 		schedule();
@@ -913,7 +932,7 @@
 		for (const candidate of presented.values()) if (candidate.versions.some((version) => version.callId === call.callId)) record = candidate;
 		const view = presentedView(call);
 		const waiting = view && view.question && presentAnswering.has(view.question.need) ? 1 : 0;
-		return [rev(record), presentShown.get(call.callId) ?? 0, waiting].join(",");
+		return [rev(record), presentShown.get(call.callId) ?? 0, waiting, outOfReach ? 1 : 0, livePages ? 1 : 0].join(",");
 	}
 
 	/** The version a `present` call's card shows, or null for the plain row (none yet, or none this page understands). */
@@ -1978,6 +1997,7 @@
 		row.appendChild(
 			Pr.card(document, view, {
 				narrow: NARROW,
+				outOfReach: NARROW && outOfReach,
 				shown: presentShown.get(call.callId) ?? 0,
 				picture: (key) => presentedPictures.get(key),
 				answering: need !== "" && presentAnswering.has(need),
@@ -1990,6 +2010,11 @@
 				},
 				choose: (choice) => answer({ type: "choose", need, choice }),
 				answer: (text) => answer({ type: "answer", need, text }),
+				// On a phone the page answers nothing: the phone opens its own answer card for the question (#1213).
+				open: () => post(Pr.openQuestion(need)),
+				// A phone that opens pages opens one on the person's tap (#1294).
+				livePages: NARROW && livePages,
+				openPage: (index) => post(Pr.openPage(view, index)),
 			}),
 		);
 		// The row reads the version the card shows, which is newer than the call's result once a snapshot is drawn or the
@@ -2040,23 +2065,24 @@
 		if (picture && picture.state === "failed") b.title = "The picture could not be loaded.";
 	}
 
-	const pictureObserver = new IntersectionObserver(
-		(entries) => {
-			for (const entry of entries) {
-				if (!entry.isIntersecting) continue;
-				pictureObserver.unobserve(entry.target);
-				if (entry.target.hasAttribute("data-presented")) requestPresented(entry.target.getAttribute("data-presented"));
-				else requestPicture(entry.target.getAttribute("data-picture"));
-			}
-		},
-		{ rootMargin: "400px 0px" },
-	);
+	function picturesSeen(entries, observer) {
+		for (const entry of entries) {
+			if (!entry.isIntersecting) continue;
+			observer.unobserve(entry.target);
+			if (entry.target.hasAttribute("data-presented")) requestPresented(entry.target.getAttribute("data-presented"));
+			else requestPicture(entry.target.getAttribute("data-picture"));
+		}
+	}
+
+	const pictureObserver = new IntersectionObserver(picturesSeen, { rootMargin: "400px 0px" });
+	/** Presented pictures: on a phone only once on screen, never ahead (`PiPresented.ahead`); on the Mac, as the rest. */
+	const presentedObserver = NARROW ? new IntersectionObserver(picturesSeen, { rootMargin: Pr.ahead(true) }) : pictureObserver;
 
 	function observePictures(root) {
 		for (const b of root.querySelectorAll("[data-picture], [data-presented]")) {
 			if (b.__observed || b.closest("[hidden]")) continue;
 			b.__observed = true;
-			pictureObserver.observe(b);
+			(b.hasAttribute("data-presented") ? presentedObserver : pictureObserver).observe(b);
 		}
 	}
 
@@ -2089,6 +2115,8 @@
 	function requestPresented(key) {
 		const at = Pr.parseKey(key);
 		if (!at || presentedPictures.has(key)) return;
+		// While a phone's Mac is out of reach nothing is asked for; the card is drawn again when it is reached, and asks then.
+		if (!Pr.mayAsk({ phone: NARROW, outOfReach })) return;
 		presentedPictures.set(key, { state: "loading" });
 		post({ type: "presentedImage", presentation: at.presentation, version: at.version, item: at.item });
 	}
@@ -2112,7 +2140,7 @@
 		if (old && old.url) URL.revokeObjectURL(old.url);
 		presentedPictures.set(key, picture);
 		for (const frame of document.querySelectorAll("[data-presented]")) if (frame.getAttribute("data-presented") === key) Pr.showPicture(frame, picture);
-		if (gallery && Pr.key(gallery.view, gallery.index) === key && picture.state === "ready") showGallery();
+		if (gallery && Pr.key(gallery.view, gallery.index) === key) showGallery();
 	}
 
 	// MARK: Lightbox
@@ -2125,8 +2153,15 @@
 
 	function openLightbox(url, label, from) {
 		const image = lightbox.querySelector("img");
-		image.src = url;
+		// Only a phone's full screen opens with no picture yet (`showGallery`), which says why in its place.
+		if (url) image.src = url;
+		else image.removeAttribute("src");
+		image.hidden = !url;
 		image.alt = label;
+		if (fullParts) {
+			fullParts.foot.hidden = fullParts.status.hidden = !gallery;
+			lightbox.classList.toggle("gallery", !!gallery);
+		}
 		lightbox.setAttribute("aria-label", label);
 		lightbox.hidden = false;
 		lightboxReturn = from;
@@ -2137,24 +2172,47 @@
 
 	/**
 	 * On a phone, Expand opens a presentation's items in the lightbox, a swipe left or right stepping between them
-	 * (#946): `{ view, index, from }` while it does.
+	 * (#946), and ‹ › at its foot between versions, at the same item (#1213): `{ view, index, from }` while it does.
 	 */
 	let gallery = null;
 
+	/** The full screen's foot and what it says in place of a picture, made the first time a phone opens it. */
+	let fullParts = null;
+
 	function openGallery(view, index, from) {
 		gallery = { view, index, from };
+		if (!fullParts) {
+			const status = el("p", "lightbox-status");
+			status.setAttribute("role", "status");
+			const foot = el("div", "lightbox-foot");
+			lightbox.append(status, foot);
+			fullParts = { status, foot };
+		}
 		showGallery();
 	}
 
-	/** Shows the gallery's item once its picture is there, asking for it if need be. */
+	/**
+	 * Shows the gallery's item: its picture once it is there, asked for if need be (the item shown alone), or why it is
+	 * not; which item and version it is, read again from the presentation's record, which may have changed meanwhile.
+	 */
 	function showGallery() {
-		const { view, index, from } = gallery;
+		const list = Pr.versions(presented, gallery.view.presentation);
+		const view = list.find((version) => version.version === gallery.view.version) ?? gallery.view;
+		const index = Math.min(Math.max(gallery.index, 0), view.items.length - 1);
+		gallery.view = view;
+		gallery.index = index;
 		const item = view.items[index];
 		const key = Pr.key(view, index);
-		if (Pr.fetchable(item)) requestPresented(key);
+		if (Pr.fetchable(item, NARROW)) requestPresented(key);
 		const picture = presentedPictures.get(key);
+		const where = NARROW ? { phone: true, outOfReach } : {};
+		const words = Pr.fullStatus(item, picture, where);
 		const label = [item.label, item.caption].filter(Boolean).join(": ") || view.title;
-		if (picture && picture.state === "ready") openLightbox(picture.url, label, from);
+		openLightbox(words === "" ? picture.url : "", label, gallery.from);
+		fullParts.status.textContent = words;
+		fullParts.status.hidden = words === "";
+		const opens = { livePages: NARROW && livePages, outOfReach: NARROW && outOfReach, openPage: (at) => post(Pr.openPage(view, at)) };
+		fullParts.foot.replaceChildren(Pr.fullFoot(document, view, index, list, { step: stepGalleryVersion, ...opens }));
 	}
 
 	function stepGallery(by) {
@@ -2162,6 +2220,16 @@
 		const next = gallery.index + by;
 		if (next < 0 || next >= gallery.view.items.length) return;
 		gallery.index = next;
+		showGallery();
+	}
+
+	/** ‹ or › in the full screen: the version before or after, at the same item, as the Mac's window steps. */
+	function stepGalleryVersion(by) {
+		if (!gallery || lightbox.hidden) return;
+		const next = Pr.stepVersion(Pr.versions(presented, gallery.view.presentation), gallery.view, gallery.index, by);
+		if (!next) return;
+		gallery.view = next.view;
+		gallery.index = next.index;
 		showGallery();
 	}
 
