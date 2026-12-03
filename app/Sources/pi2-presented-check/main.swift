@@ -234,6 +234,7 @@ func run(pictures: URL?) async {
     await honestShadowRoots()
     await delegateForms()
     await frameFirstDocument(listener: listener, net: net)
+    await refusedInFirstDocuments()
     await messageHandlers()
     await processEnds()
     await networkSwitch(listener: listener, net: net)

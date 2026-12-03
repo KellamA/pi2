@@ -195,6 +195,57 @@ func honestShadowRoots() async {
     }
 }
 
+/// What a page could use to ask the person or put up the system's own sheets, refused on the owner's word (#1328) and
+/// never called here: sharing, the clipboard, notifications, speech recognition, the location and credentials. WebKit's
+/// own switches take them out of every document of the page (`PresentedPageView.switchedOff`), a frame's first document
+/// included, where the script taken away never runs; the probe only asks `typeof`, which cannot put anything up.
+let refusedEverywhere = [
+    "navigator.share", "navigator.canShare", "navigator.clipboard", "Clipboard", "Notification", "webkitSpeechRecognition",
+    "SpeechRecognition", "navigator.geolocation", "Geolocation", "navigator.credentials", "CredentialsContainer",
+    "PublicKeyCredential", "IdentityCredential", "DigitalCredential", "navigator.serviceWorker", "ServiceWorkerRegistration",
+]
+
+@MainActor
+func refusedInFirstDocuments() async {
+    await group("what could ask the person is not there in any document, a frame's first document included (#1328)") {
+        let off = PresentedPageView.switchOff(WKPreferences())
+        let missing = PresentedPageView.switchedOff.filter { !off.contains($0) }
+        info("held by WebKit's own switches on this Mac: \(off.joined(separator: ", ")); by the script alone: \(missing.isEmpty ? "none" : missing.joined(separator: ", "))")
+        var newer = false
+        if #available(macOS 27.0, *) { newer = true }
+        if newer { check("from macOS 27, WebKit has every switch", missing.isEmpty, missing.joined(separator: ", ")) }
+        let files = folder("refused-first", [
+            "index.html": html("""
+                <!doctype html><iframe id=s srcdoc="<p>s</p>"></iframe><iframe id=f src="frame.html"></iframe>
+                <script>
+                const probe = \(macProbe(refusedEverywhere));
+                const all = (w) => Object.assign(probe(w), { 'ServiceWorkerRegistration.showNotification': typeof w.ServiceWorkerRegistration?.prototype?.showNotification });
+                window.found = { main: all(window), srcdocFirst: all(document.getElementById('s').contentWindow), srcFirst: all(document.getElementById('f').contentWindow) };
+                window.probeAll = all;
+                window.scriptHeld = (\(macProbe(["navigator.mediaDevices", "navigator.getUserMedia", "navigator.webkitGetUserMedia", "PaymentRequest", "ApplePaySession", "RTCPeerConnection", "showOpenFilePicker", "EyeDropper"])))(document.getElementById('s').contentWindow);
+                </script>
+                """),
+            "frame.html": html("<!doctype html><p>frame</p>"),
+        ])
+        guard let (window, view) = await live(files) else { return }
+        defer { close(window, view) }
+        let text = await js(view, """
+            await new Promise((r) => setTimeout(r, 300));
+            const blank = document.createElement('iframe'); document.body.append(blank);
+            return JSON.stringify(Object.assign(window.found, { srcdoc: probeAll(document.getElementById('s').contentWindow),
+              src: probeAll(document.getElementById('f').contentWindow), blank: probeAll(blank.contentWindow) }));
+            """) as? String ?? "{}"
+        let frames = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: [String: String]]) ?? [:]
+        check("every kind of document was probed", Set(frames.keys) == ["main", "srcdocFirst", "srcFirst", "srcdoc", "src", "blank"], text)
+        let held = await js(view, "return JSON.stringify(window.scriptHeld)") as? String ?? "?"
+        info("what the script alone takes away, as a srcdoc frame's first document has it (typeof, nothing called): \(held)")
+        for (frame, found) in frames.sorted(by: { $0.key < $1.key }) {
+            let there = found.filter { $0.value != "undefined" }.keys.sorted()
+            check("\(frame): none of them", there.isEmpty, "there: \(there.joined(separator: ", "))")
+        }
+    }
+}
+
 /// What is left, measured and said rather than checked (#1309): a frame's first document, the empty one it has before
 /// the page its `src` or `srcdoc` names arrives, is one WebKit runs no user script in, and the page can take from it the
 /// originals of what `takenAway` replaced or took away. WebRTC's constructor taken from there is tried against the UDP

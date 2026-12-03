@@ -18,7 +18,8 @@ import WebKit
 /// - the network off: a content rule list that blocks every load but the scheme's own, a Content-Security-Policy on
 ///   every response, a proxy where nothing listens for whatever WebKit connects to by itself, links to http followed
 ///   by a script so that WebKit connects to nothing ahead of them, and WebRTC and the APIs that ask for a permission or
-///   put up the system's own panels taken away in every frame before the page's scripts run;
+///   put up the system's own panels taken away before the page's scripts run: those WebKit has a switch for turned off
+///   for every document of the page (`switchedOff`), the rest by the script in every frame;
 /// - no navigation away from its origin, no new windows, no downloads, no full screen, no panels: an alert, a
 ///   confirmation, a prompt, a file picker, a camera, a microphone are each answered at once without anything shown.
 ///
@@ -76,6 +77,39 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     /// Made once and kept: a world made from a configuration cannot be found again.
     public static let linkWorld: WKContentWorld? = openShadowRootWorld("WKContentWorldConfiguration", "allowAccessingClosedShadowRoots", "worldWithConfiguration:")
         ?? openShadowRootWorld("_WKContentWorldConfiguration", "allowAccessToClosedShadowRoots", "_worldWithConfiguration:")
+
+    /// WebKit's own switches for what a page could use to ask the person or put up the system's own sheets: sharing, the
+    /// asynchronous clipboard, notifications, speech recognition, the location, and passkeys and other credentials
+    /// (#1328, on the owner's word: refused, never measured); and service workers, whose registration could show a
+    /// notification and which `takenAway` took away already. Turned off, the API is not there in any document of the
+    /// page, a frame's first document included, where WebKit runs no user script and `takenAway` cannot reach; so a
+    /// page cannot get it back. They are not public (`WKPreferences._features`, `_setEnabled:forFeature:`) and are
+    /// looked up when the view is made: one this WebKit lacks is left to `takenAway`, which takes the same away in every
+    /// frame but a first document.
+    public static let switchedOff = [
+        "WebShareEnabled", "WebShareFileAPIEnabled", "AsyncClipboardAPIEnabled", "NotificationsEnabled", "SpeechRecognitionEnabled",
+        "GeolocationAPIEnabled", "WebAuthenticationEnabled", "WebAuthenticationASEnabled", "DigitalCredentialsEnabled",
+        "ServiceWorkersEnabled",
+    ]
+
+    /// Turns `switchedOff` off in `preferences`, and says which of them are off now.
+    @discardableResult
+    public static func switchOff(_ preferences: WKPreferences) -> [String] {
+        typealias SetEnabled = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        typealias IsEnabled = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        let list = NSSelectorFromString("_features"), set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:")
+        guard WKPreferences.responds(to: list), preferences.responds(to: set), preferences.responds(to: get),
+              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [NSObject] else { return [] }
+        let setEnabled = unsafeBitCast(preferences.method(for: set), to: SetEnabled.self)
+        let isEnabled = unsafeBitCast(preferences.method(for: get), to: IsEnabled.self)
+        var off: [String] = []
+        for feature in features {
+            guard let key = feature.value(forKey: "key") as? String, switchedOff.contains(key) else { continue }
+            setEnabled(preferences, set, false, feature)
+            if !isEnabled(preferences, get, feature) { off.append(key) }
+        }
+        return off.sorted()
+    }
 
     /// A world made from the configuration class `type` with its switch `key` on, by WebKit's factory `factory`; nil if
     /// any of them is missing, or the switch did not take.
@@ -139,6 +173,7 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         configuration.setURLSchemeHandler(handler, forURLScheme: PresentedPagePolicy.scheme)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isElementFullscreenEnabled = false
+        Self.switchOff(configuration.preferences)
         // Safe Browsing's lookups go to the network; a page here loads nothing from it to look up.
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         configuration.allowsAirPlayForMediaPlayback = false
