@@ -66,12 +66,36 @@ final class Outbox {
     /// The items, oldest first.
     var items: [OutboxItem] { store.outbox }
 
-    /// How many wait to be sent: what a badge or the connection bar counts.
-    var waitingCount: Int { items.filter(\.isPending).count }
+    /// The items as the person is shown them now, oldest first (#1254, item 124): one whose lifetime has ended is shown
+    /// as the next round will mark it (`OutboxItem.lateState`), read on the Outbox's clock each time this is read, so
+    /// that a receipt the relay holds back, or one that is lost, cannot keep "Left in pi²'s relay for your Mac" up past
+    /// the time the Mac would take it, nor "Waiting for your Mac" past the time it can still go. It changes nothing kept:
+    /// when and whether an item is sent stays the rounds' (`send(through:)`). One being handed over by a round under
+    /// way is shown as it is; the round settles it.
+    var shown: [OutboxItem] {
+        let date = now()
+        return items.map { item in
+            guard !(sending && item.state == .sending), let late = item.lateState(at: date) else { return item }
+            var shown = item
+            shown.state = late
+            return shown
+        }
+    }
+
+    /// How many wait to be sent: what a badge or the connection bar counts. As shown (`shown`): not one whose lifetime
+    /// has ended (#1254, item 124).
+    var waitingCount: Int { shown.filter(\.isPending).count }
 
     /// How many lie in the Mac's mailbox at the relay with no receipt yet: not pending (nothing more is sent of them),
-    /// but not known to be taken either, so the line counts them too (#1284).
-    var inRelayCount: Int { items.filter { if case .inMailbox = $0.state { true } else { false } }.count }
+    /// but not known to be taken either, so the line counts them too (#1284). As shown: not one whose lifetime has ended,
+    /// which the Mac can no longer take (#1254, item 124).
+    var inRelayCount: Int { shown.filter { if case .inMailbox = $0.state { true } else { false } }.count }
+
+    /// How many were not sent: refused, or past their lifetime without leaving the phone. As shown.
+    var notSentCount: Int { shown.filter { if case .notSent = $0.state { !$0.takenNotKnown } else { false } }.count }
+
+    /// How many the phone cannot tell whether the Mac took (`OutboxItem.takenNotKnown`, #1254, item 123). As shown.
+    var notKnownCount: Int { shown.filter(\.takenNotKnown).count }
 
     // MARK: - Writing
 
@@ -278,17 +302,10 @@ final class Outbox {
 
     private func expire(into report: inout Report) {
         let date = now()
-        for item in items where item.isExpired(at: date) {
-            switch item.state {
-            case .waiting, .sending:
-                if update(item.id, { $0.state = .notSent($0.expired) }) { report.notSent.append(item.id) }
-            case .inMailbox:
-                if update(item.id, { $0.state = .notSent(OutboxItem.unsaid) }) {
-                    report.notSent.append(item.id)
-                }
-            case .notSent:
-                break
-            }
+        for item in items {
+            // The same reading as `shown`, so that what is drawn before a round is what the round marks.
+            guard let late = item.lateState(at: date) else { continue }
+            if update(item.id, { $0.state = late }) { report.notSent.append(item.id) }
         }
     }
 

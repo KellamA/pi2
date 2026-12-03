@@ -863,6 +863,36 @@ struct NotificationsTests {
         #expect(unkept.outbox.items.isEmpty && unkept.put == 0 && unkept.taken.isEmpty && unkept.said.isEmpty)
     }
 
+    /// **The notification's round acts on the item `deliver` matched** (#1254, item 120, from #1285's read): not on the
+    /// newest pending answer to the same need, which it looked up again by the need's id. Here another answer to that
+    /// need is written to the Outbox in the same turn as the button's, after it: Allow once on a switch's approval widens
+    /// the button's own item, the one the cache's answer names, and leaves the other as it was written.
+    @Test func aNotificationsRoundActsOnTheItemDeliverMatched() async throws {
+        let switchApproval = needJSON("n1", kind: "approval", fields: [
+            "tool": "project_agents", "arguments": ["action": "make"], "projectSwitch": "makeAgents", "answers": ["once", "deny"],
+        ])
+        let (_, outbox, store) = try awaySession(needs: [switchApproval])
+        let session = AppSession()
+        var other: String?
+        session.start(CachedTransport(store.cache) { method, params in
+            let mine = outbox.write(method, params)
+            if case .kept(let id) = outbox.write("needs.answer", ["id": "n1", "answer": ["kind": "approval", "decision": "deny"]]) { other = id }
+            return mine
+        }, as: .outOfReach(lastSeen: nil))
+        let ends = mailboxEnds(presence: SoftwarePresenceKey())
+        let courier = PushMailbox(ends: { ends.ends }, put: { _, _, _ in })
+        await PushActions.run(
+            response(.allowOnce), session: session, isOpen: { true }, outbox: outbox, mailbox: courier, records: records,
+            takeAway: { _ in }, faceIDWithin: .milliseconds(200), cardWithin: .seconds(5))
+        #expect(outbox.items.count == 2)
+        let pressed = try #require(outbox.items.first)
+        let later = try #require(outbox.items.last)
+        #expect(later.id == other)
+        #expect((pressed.parameters["answer"] as? [String: Any])?["decision"] as? String == "once", "the button's answer, written first")
+        #expect(pressed.widens, "the button's own answer widens, an hour")
+        #expect(!later.widens, "not the other answer to that need, written after it")
+    }
+
     /// The phone locked while the action's round still runs (its put waiting for the relay): the store closes and empties
     /// its Outbox in memory, but the answer never left the phone, so the notification stays and the person is told it is
     /// not sent yet (#1254's security read of item 27). An item the closed store no longer lists is not one delivered.

@@ -78,7 +78,8 @@ struct OutboxScreen: View {
                     ContentUnavailableView("Nothing waits for your Mac", systemImage: "tray", description: Text("What you write while it can't be reached waits here."))
                         .padding(.top, 40)
                 } else {
-                    ForEach(outbox.items) { item in
+                    // As shown now: one past its lifetime says so before the next round marks it (#1254, item 124).
+                    ForEach(outbox.shown) { item in
                         OutboxCard(item: item, problem: $problem, outbox: outbox)
                     }
                 }
@@ -221,6 +222,10 @@ struct OutboxStateLine: View {
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
+        case .notSent(let why) where why == OutboxItem.unsaid:
+            // Not known to be sent or not (`OutboxItem.takenNotKnown`, #1254, item 123): its words say so, and so does
+            // its mark, which is not the one for what failed.
+            NotSentLine(why: why, symbol: "questionmark.circle")
         case .notSent(let why):
             NotSentLine(why: why)
         }
@@ -230,9 +235,10 @@ struct OutboxStateLine: View {
 /// Why something did not go, in a line: the Outbox's own, and a share the share sheet could not send (#1209).
 struct NotSentLine: View {
     let why: String
+    var symbol = "exclamationmark.triangle"
 
     var body: some View {
-        Label(why, systemImage: "exclamationmark.triangle")
+        Label(why, systemImage: symbol)
             .font(.footnote)
             .foregroundStyle(.orange)
     }
@@ -245,15 +251,19 @@ struct OutboxLine: View {
     var sharesNotSent: Int = 0
 
     var body: some View {
+        // Counted as shown now (`Outbox.shown`): one past its lifetime is counted as the next round will mark it (#1254,
+        // item 124).
         let waiting = outbox.waitingCount
         let inRelay = outbox.inRelayCount
-        let notSent = outbox.items.filter { if case .notSent = $0.state { true } else { false } }.count
-        if waiting > 0 || inRelay > 0 || notSent > 0 || sharesNotSent > 0 {
+        let notSent = outbox.notSentCount
+        let notKnown = outbox.notKnownCount
+        let warns = notSent > 0 || notKnown > 0 || sharesNotSent > 0
+        if waiting > 0 || inRelay > 0 || warns {
             HStack(spacing: 8) {
-                Image(systemName: notSent > 0 || sharesNotSent > 0 ? "exclamationmark.triangle" : "tray.and.arrow.up")
-                    .foregroundStyle(notSent > 0 || sharesNotSent > 0 ? .orange : .secondary)
+                Image(systemName: warns ? "exclamationmark.triangle" : "tray.and.arrow.up")
+                    .foregroundStyle(warns ? .orange : .secondary)
                     .accessibilityHidden(true)
-                Text(Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent, inRelay: inRelay))
+                Text(Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent, inRelay: inRelay, notKnown: notKnown))
                     .font(.subheadline)
                 Spacer(minLength: 0)
             }
@@ -265,11 +275,14 @@ struct OutboxLine: View {
     }
 
     /// `inRelay`: put in the Mac's mailbox at pi²'s relay, with no receipt from the Mac yet (#1284). The phone knows it
-    /// left them there, not whether the Mac has taken them since, so the line says only that.
-    static func words(waiting: Int, notSent: Int, sharesNotSent: Int = 0, inRelay: Int = 0) -> String {
+    /// left them there, not whether the Mac has taken them since, so the line says only that. `notKnown`: left there,
+    /// and their lifetime ended with no word from the Mac (`OutboxItem.takenNotKnown`): not counted as not sent, since
+    /// the Mac may have taken them (#1254, item 123).
+    static func words(waiting: Int, notSent: Int, sharesNotSent: Int = 0, inRelay: Int = 0, notKnown: Int = 0) -> String {
         var parts: [String] = []
         if waiting > 0 { parts.append(waiting == 1 ? "1 waits for your Mac" : "\(waiting) wait for your Mac") }
         if inRelay > 0 { parts.append("\(inRelay) left in pi²’s relay for your Mac") }
+        if notKnown > 0 { parts.append("\(notKnown) not known to have reached your Mac") }
         if notSent > 0 { parts.append("\(notSent) not sent") }
         if sharesNotSent > 0 { parts.append(sharesNotSent == 1 ? "1 share not sent" : "\(sharesNotSent) shares not sent") }
         return "Outbox: " + parts.joined(separator: ", ")
