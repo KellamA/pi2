@@ -207,6 +207,10 @@ final class ConversationPresentations {
             followed = conversation
             records = [:]
             reading = .notYet
+        } else if reading == .refused {
+            // Asked again, once the Mac is reached again: what the page asks meanwhile waits for this answer, rather than
+            // being refused for the last one.
+            reading = .notYet
         }
         let updates = events.follow(conversation)
         do {

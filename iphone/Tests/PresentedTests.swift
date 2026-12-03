@@ -253,6 +253,23 @@ struct PresentedTests {
         defer { other.cancel() }
         #expect(try await eventually { refused.reading == .refused })
         #expect(refused.forAsks == .unread)
+
+        // Read again once the Mac is reached again: what the page asks meanwhile waits for that answer, rather than being
+        // refused for the last one.
+        other.cancel()
+        let seen = Seen()
+        let again = Task {
+            await refused.follow(9, list: {
+                await withCheckedContinuation { seen.waiters.append($0) }
+                return [try Fixture.record(Fixture.p1)]
+            }, events: session.presentedEvents)
+        }
+        defer { again.cancel() }
+        #expect(try await eventually { seen.waiters.count == 1 })
+        #expect(refused.forAsks == .loading)
+        seen.waiters.removeFirst().resume()
+        #expect(try await eventually { refused.reading == .read })
+        #expect(refused.records.keys.sorted() == ["p1"])
     }
 
     /// The page is told its Mac can be reached only while it is connected to it, by any path, and the client with it.
