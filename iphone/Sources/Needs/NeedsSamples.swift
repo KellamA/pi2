@@ -10,7 +10,7 @@ import SwiftUI
 ///
 /// Read from the environment at launch (`xcrun simctl launch` passes `SIMCTL_CHILD_<NAME>` as `<NAME>`):
 ///
-/// - `PI2_NEEDS_SAMPLES=all`, or a list of samples, `reach,rule,limit,switch,long,hidden,held,unknown,noinbox`; with
+/// - `PI2_NEEDS_SAMPLES=all`, or a list of samples, `reach,rule,limit,switch,long,hidden,held,unknown,noinbox,presented`; with
 ///   `only:` before it (`only:hidden,long`), the recording's own cards are left out.
 /// - `PI2_NEEDS_OPEN=<need id>` opens that card on a screen of its own once it is shown.
 /// - `PI2_NEEDS_PRESS=<need id>` presses the card's first answer once it is shown (`<need id>:edit` starts editing a
@@ -22,6 +22,8 @@ import SwiftUI
 ///   before the channel has attached, which keeps the answer in the Outbox. With `PI2_NEEDS_OPEN`, the opened card is
 ///   the one pressed: the list draws only the cards on screen, so open one further down to press it.
 /// - `PI2_NEEDS_SCROLL=bottom` opens the list scrolled to its end, for a picture of what is below the screen.
+/// - `PI2_NEEDS_PICTURE=<need id>:<index>` opens that picture full screen (counting from 1), once the list comes.
+///   Append `:close` to close it two seconds after the viewer appears.
 struct NeedsSamples {
     let only: Bool
     let needs: [NeedItem]
@@ -78,6 +80,32 @@ struct NeedsSamples {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    @MainActor static var pictureOpened = false
+    private static let picture = ProcessInfo.processInfo.environment["PI2_NEEDS_PICTURE"]
+
+    @MainActor static func pictureAction(for needID: String, opened: Bool) -> (index: Int, closes: Bool)? {
+        guard !pictureOpened, open == nil || opened, let picture else { return nil }
+        let closes = picture.hasSuffix(":close")
+        let target = closes ? picture.dropLast(":close".count) : picture[...]
+        guard let colon = target.lastIndex(of: ":"), target[..<colon] == needID,
+              let index = Int(target[target.index(after: colon)...]), index > 0 else { return nil }
+        return (index - 1, closes)
+    }
+
+    static func hasPictures(for need: NeedItem) -> Bool {
+        current?.needs.contains { $0.id == need.id && $0.presentation == need.presentation && $0.presentation != nil } == true
+    }
+
+    @MainActor static func pictureRequests(_ session: AppSession) -> NeedPictures.Requests {
+        .init(reachable: {
+            PresentedReach.macReachable(session.connection, engineConnected: session.engine.status == .connected)
+        }, list: { _ in
+            Array(ConversationSample.presentedRecords.values)
+        }, picture: { _, ref in
+            await ConversationSample.presentedPicture(ref)
+        })
     }
 
     private static let project = "p-bae6908c-84e6-4971-94f5-3a00f06625da"
@@ -168,7 +196,7 @@ struct NeedsSamples {
                 (try? JSONSerialization.data(withJSONObject: object)).flatMap { try? decoder.decode(T.self, from: $0) }
             }
         }
-        self.needs = decode(needs, as: NeedItem.self)
+        self.needs = decode(needs, as: NeedItem.self) + (wanted("presented") ? ConversationSample.presentedNeeds(9) : [])
         self.inbox = decode(inbox, as: InboxItem.self)
     }
 }
