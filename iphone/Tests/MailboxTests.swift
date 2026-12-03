@@ -31,6 +31,8 @@ struct MailboxTests {
         let mac: PairedMac
         let software: SoftwarePhoneKeys
         let clock: Clock
+        /// The session's cache key, which a relaunch opens the store with again.
+        let key: SymmetricKey
 
         var pairing: PairingID { mac.pairing }
         var device: DeviceID { mac.device }
@@ -52,11 +54,30 @@ struct MailboxTests {
         let paired = try await ConnectionTests.paired(rules)
         let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
         let store = PhoneStore(folder: folder, now: { clock.date })
-        store.open(key: SymmetricKey(size: .bits256))
+        let key = SymmetricKey(size: .bits256)
+        store.open(key: key)
         let outbox = Outbox(store: store, now: { clock.date })
         return Phone(
             paired: paired, store: store, outbox: outbox, folder: folder, mac: try paired.record.mac(),
-            software: try #require(paired.keys.software), clock: clock)
+            software: try #require(paired.keys.software), clock: clock, key: key)
+    }
+
+    /// The same phone after a relaunch: a new store on the same folder, opened with the same cache key, its Outbox, and a
+    /// new mailbox.
+    static func relaunched(_ phone: Phone) -> (store: PhoneStore, outbox: Outbox, mailbox: PhoneMailbox) {
+        let clock = phone.clock
+        let software = phone.software
+        let store = PhoneStore(folder: phone.folder, now: { clock.date })
+        store.open(key: phone.key)
+        let outbox = Outbox(store: store, now: { clock.date })
+        let mailbox = PhoneMailbox(store: store, outbox: outbox, recordKey: { software.record }, now: { clock.date })
+        return (store, outbox, mailbox)
+    }
+
+    /// Puts a folder where a store's file goes, so that writing the file fails as a full or broken disk's would.
+    static func blockWrites(to name: String, in folder: StoreFolder) throws {
+        try folder.remove(name)
+        try FileManager.default.createDirectory(at: folder.url.appending(path: "\(name)/held", directoryHint: .isDirectory), withIntermediateDirectories: true)
     }
 
     /// A Mac item for the phone, signed and sealed as pi² Remote leaves one (`RelayEnd.leave`), or as a relay or someone
@@ -276,6 +297,122 @@ struct MailboxTests {
         #expect(kept.done == [moved.id] && !kept.genuine)
         #expect(phone.outbox.items.map(\.id) == [a.id] && mailbox.counts.dropped == 1 && mailbox.counts.receipts == 0)
     }
+
+    // MARK: - The item memory across launches (#1254, item 28)
+
+    /// What a take kept is remembered in the store before `keep` returns, so before anything is acknowledged, and a
+    /// relaunch remembers it: the relay handing it over again is acknowledged, and nothing is acted on again.
+    @Test func whatWasKeptIsRememberedAcrossALaunch() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id])
+        let receipt = try Self.item(phone, body: Self.receipt(a.id, "refused", why: Self.noLongerWaiting, method: "abort"))
+        let forged = try Self.item(phone, body: Self.receipt(a.id, method: "abort"), identity: P256.Signing.PrivateKey())
+
+        let mailbox = phone.mailbox()
+        #expect(!phone.folder.has(PhoneStore.memoryFile))
+        let kept = try mailbox.keep(RelayTaken(items: [receipt, forged], state: nil, repeats: 0), mac: phone.mac)
+        #expect(kept.done == [receipt.id, forged.id] && kept.remember == [receipt])
+        // Written by the time `keep` returns, which is before the take's `took`.
+        #expect(phone.folder.has(PhoneStore.memoryFile))
+        #expect(phone.store.itemMemory.contains(receipt, at: Self.ms(phone.clock.date)))
+        #expect(!phone.store.itemMemory.contains(forged, at: Self.ms(phone.clock.date)), "what did not verify is never remembered")
+        #expect(mailbox.itemMemory == phone.store.itemMemory, "handed to the next relay connection")
+        phone.store.close()
+        #expect(mailbox.itemMemory.count == 0, "nothing while the store is closed")
+
+        // Relaunched, an hour later: the same receipt again changes nothing, and is acknowledged.
+        phone.clock.advance(3_600)
+        let later = Self.relaunched(phone)
+        defer { later.store.close() }
+        #expect(later.mailbox.itemMemory.contains(receipt, at: Self.ms(phone.clock.date)), "read as the store opened")
+        let again = try later.mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac)
+        #expect(again.done == [receipt.id] && again.remember.isEmpty && !again.genuine)
+        #expect(later.mailbox.counts == PhoneMailbox.Counts(repeats: 1), "not opened or kept again")
+        #expect(later.outbox.items.map(\.id) == [a.id])
+
+        // Twenty-five hours after it was kept, the memory has let it go, and the age limit refuses it instead.
+        phone.clock.advance(TimeInterval(RelayItemMemory.keptFor) / 1_000 - 3_600 + 1)
+        let old = try later.mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac)
+        #expect(old.done == [receipt.id] && later.mailbox.counts.stale == 1)
+    }
+
+    /// The memory and what was kept are two writes: what was kept first, then the memory. A memory that cannot be written
+    /// acknowledges nothing; what was kept stays kept, and the next take keeps it again, harmlessly, and remembers it.
+    @Test func aMemoryThatCannotBeWrittenAcknowledgesNothing() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        let b = try phone.outbox.add("abort", ["id": 2])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id, b.id])
+        let receipt = try Self.item(phone, body: Self.receipt(a.id, method: "abort"))
+        let mailbox = phone.mailbox()
+
+        try Self.blockWrites(to: PhoneStore.memoryFile, in: phone.folder)
+        #expect(throws: MailboxNotNow.notKept) { try mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac) }
+        #expect(phone.outbox.items.map(\.id) == [b.id], "what was kept stays kept")
+        #expect(phone.store.itemMemory.count == 0)
+
+        // As a phone that ended between the two writes finds it: kept, not remembered. Taken again, it changes nothing,
+        // and is remembered and acknowledged this time.
+        try phone.folder.remove(PhoneStore.memoryFile)
+        let again = try mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac)
+        #expect(again.done == [receipt.id] && again.remember == [receipt] && !again.genuine)
+        #expect(phone.outbox.items.map(\.id) == [b.id])
+        #expect(phone.store.itemMemory.contains(receipt, at: Self.ms(phone.clock.date)))
+    }
+
+    /// The other order is never taken: an item whose keeping failed is not remembered, so a later take is not dropped as a
+    /// repeat and acknowledged without it having been kept.
+    @Test func whatWasNotKeptIsNeverRemembered() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        let b = try phone.outbox.add("abort", ["id": 2])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id, b.id])
+        let receipt = try Self.item(phone, body: Self.receipt(a.id, method: "abort"))
+        let mailbox = phone.mailbox()
+
+        // The Outbox cannot be written: the receipt is not kept, and neither is the memory.
+        try Self.blockWrites(to: PhoneStore.outboxFile, in: phone.folder)
+        #expect(throws: MailboxNotNow.notKept) { try mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac) }
+        #expect(phone.store.itemMemory.count == 0 && !phone.folder.has(PhoneStore.memoryFile))
+
+        // Once it can be, the receipt is kept, then remembered.
+        try phone.folder.remove(PhoneStore.outboxFile)
+        let kept = try mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac)
+        #expect(kept.genuine && phone.outbox.items.map(\.id) == [b.id])
+        #expect(phone.store.itemMemory.contains(receipt, at: Self.ms(phone.clock.date)))
+    }
+
+    /// Through the connection after a relaunch: the relay handing over again what was kept before it (its `took` lost,
+    /// say) is acknowledged and not kept again, whether the relay client drops it (given the store's memory) or the
+    /// mailbox does.
+    @Test func theRelayRemembersAcrossALaunchThroughTheConnection() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let a = try phone.outbox.add("abort", ["id": 1])
+        #expect(await phone.outbox.send(through: Courier(.inMailbox, mailbox: true)).inMailbox == [a.id])
+        let receipt = try Self.item(phone, body: Self.receipt(a.id, "refused", why: Self.noLongerWaiting, method: "abort"))
+        #expect(try phone.mailbox().keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac).genuine)
+        phone.store.close()
+
+        // Relaunched: a relay that hands the same receipt over again, as if its `took` had been lost.
+        let later = Self.relaunched(phone)
+        defer { later.store.close() }
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: true))
+        relay.forPhone.withLock { $0.items = [receipt] }
+        let (connection, mailbox) = try Self.connection(phone, relay: relay, mailbox: later.mailbox)
+        connection.start()
+        defer { connection.stop() }
+        #expect(await Wait.until { relay.tooks.withLock { $0 } == [[receipt.id.text]] }, "acknowledged")
+        #expect(mailbox.counts.receipts == 0 && mailbox.counts.dropped == 0, "and not kept again")
+        #expect(later.outbox.items.first?.state == .notSent(Self.noLongerWaiting))
+    }
+
+    /// What `RelayItemMemory` counts time in.
+    static func ms(_ date: Date) -> Int64 { Int64((date.timeIntervalSince1970 * 1_000).rounded(.down)) }
 
     @Test func aReceiptIsReadStrictly() {
         let nonce = ItemID.random().text
