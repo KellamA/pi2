@@ -901,6 +901,8 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"providers",
 	"conversation",
 	"conversation.older",
+	// A presentation's record changed (#1213): to a session that has the conversation open, masked as every event.
+	"conversation.presented",
 	"chat",
 	"compactionSettings",
 	"agentDefault",
@@ -1279,9 +1281,10 @@ function loggedSpent(device: string, now = Date.now()): void {
  * from the entry's own image block (`imagesOf`, transcript.ts) and sends only once `isPicture` (attachments.ts) finds
  * it base64 of a picture of its `mimeType`, one of PICTURE_TYPES. Masking would break the picture (a run of base64
  * can look like a key) and would hide nothing a person reads: a picture shows a key as pixels, if it shows one, and no
- * mask ever looked at those. And `presented.picture`'s (#946, presented.ts), `{ mimeType, data }` too: a presented
- * PNG, JPEG, GIF or WebP, or a page's PNG snapshot, read from the copy the engine kept and checked by its first bytes;
- * an SVG item is refused to a device before any answer, and its type is not in PICTURE_TYPES either.
+ * mask ever looked at those. And `presented.picture`'s (#946, presented.ts), `{ mimeType, data }` too: to a device,
+ * always the copy the Mac made at a phone's size from a presented picture's pixels, or a page's snapshot's, a PNG or a
+ * JPEG (#1213, `phoneCopy`), never the file an agent presented; an SVG item is refused to a device before any answer,
+ * and its type is not in PICTURE_TYPES either.
  */
 export const PICTURE_ANSWERS: ReadonlySet<string> = new Set(["conversation.image", "presented.picture"]);
 

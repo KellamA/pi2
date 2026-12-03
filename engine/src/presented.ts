@@ -19,16 +19,18 @@
 //   `present.draw`, and takes `present.drawn` only from that connection, for a draw it asked for, once, within bounds.
 // - The requests the app and the phone read with: `presented.list`, `presented.picture`, `presented.file`,
 //   `presented.network`, and the event `conversation.presented` to the connections that have the conversation open.
+// - A phone's copy of each picture (#1213): what `presented.picture` gives a device, made from the pixels on the Mac,
+//   never the file an agent presented ("A picture's copy for a phone" below).
 //
 // Who may send each request is answers.ts's (#963); this file checks again what it serves: whole numbers found only in
 // that conversation's record, a blob named only by the record and read only under that conversation's folder, a path of
-// a page only as its manifest has it, and nothing but PNG, JPEG, GIF and WebP to a phone.
+// a page only as its manifest has it, and nothing but the Mac's PNG or JPEG copy of a picture to a phone.
 
 import { awaitWithContext, type Context } from "@earendil-works/chord/context";
 import { AgentDoc, type CommitChange, type ConversationId, defineDoc, defineTool, type ToolExecutionApi, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +41,7 @@ import type { Engine, Feature } from "./features.ts";
 import { unlessMessaged } from "./heed.ts";
 import { chatOf, versions } from "./indexes.ts";
 import { MAX_CHOICE, MAX_CHOICES, MAX_QUESTION, MIN_CHOICES, onPresentationEnded, type PresentationEnd, type PresentedAnswer, putNeed } from "./needs.ts";
+import { runOffThread } from "./offthread.ts";
 import { inProject } from "./projects.ts";
 import { conversationScratch, scratchPath } from "./scratch.ts";
 import { testSwitch } from "./testswitches.ts";
@@ -159,6 +162,15 @@ export const LIMITS = {
 	pendingDraws: 200,
 } as const;
 
+/**
+ * The copy of a picture a phone is given in place of the file (#1213, docs/iphone.md 5.7): at most `side` pixels on its
+ * longer side; made only of an original whose header gives at most `pixels` (8,192 × 8,192, some 256 MB once decoded
+ * at four bytes a pixel), so that what the decoder makes room for is bounded by what was checked; a PNG, or a JPEG past
+ * `png` bytes; never kept or sent past `bytes`; each made in at most `ms`, one at a time, with at most `waiting` asked for
+ * and not yet made.
+ */
+export const PHONE = { side: 2_048, pixels: 2 ** 26, png: 2 * MB, bytes: 8 * MB, ms: 20_000, waiting: 8 } as const;
+
 /** The size the app draws a page at, in points: a card's, and its snapshot is a PNG of twice that. */
 export const DRAW_WIDTH = 1280;
 export const DRAW_HEIGHT = 800;
@@ -187,6 +199,13 @@ class Refusal extends Error {}
 export const NOT_PRESENTED = "This conversation has no such presentation.";
 export const NOT_DRAWN = "That page has not been drawn yet: pi² draws it while it is open on this Mac. Try again once it has been drawn.";
 export const NO_SVG_TO_A_DEVICE = "An SVG picture is shown on the Mac only: it is not sent to a phone. Look at it in pi² on the Mac.";
+/** What a phone is told of a deleted conversation's presentations, whose files went with it (#1213). */
+export const DELETED_TO_A_DEVICE = "That conversation was deleted, and what it presented with it.";
+export const tooLargeForAPhone = (width: number, height: number) =>
+	`This picture is ${count(width)}×${count(height)} pixels: pi² makes a copy for a phone only of a picture of at most ${count(PHONE.pixels)} pixels (8,192 × 8,192). Look at it in pi² on the Mac.`;
+export const SIZE_UNREADABLE_FOR_A_PHONE = "The size of this picture cannot be read, so pi² makes no copy of it for a phone. Look at it in pi² on the Mac.";
+export const NO_PHONE_COPY = "pi² could not make a copy of this picture for the phone. Look at it in pi² on the Mac.";
+export const PHONE_COPIES_BUSY = "The Mac is making copies of other pictures for the phone. Try again in a moment.";
 
 // ---- Reading what the agent gave, once and without following a link
 
@@ -477,7 +496,7 @@ export const presentedRoot = (home: string) => join(home, "presented");
  * The folder `part` (`blobs` or `pages`) of conversation `folder`'s files, made if `make`, and checked to be a folder at
  * each step from `presented` down, none of them a link: what is read or written there is under the data folder only.
  */
-function partFolder(home: string, folder: number, part: "blobs" | "pages", make: boolean): string {
+function partFolder(home: string, folder: number, part: "blobs" | "pages" | "phone", make: boolean): string {
 	if (!Number.isSafeInteger(folder) || folder < 0) throw new Error(NOT_PRESENTED);
 	const steps = [presentedRoot(home), join(presentedRoot(home), String(folder)), join(presentedRoot(home), String(folder), part)];
 	for (const step of steps) {
@@ -527,10 +546,10 @@ export function readKept(home: string, folder: number, part: "blobs" | "pages", 
 	return bytes;
 }
 
-/** How many bytes conversation `folder` keeps, of both parts. */
+/** How many bytes conversation `folder` keeps, of every part: the copies made for a phone too (#1213). */
 function folderBytes(home: string, folder: number): number {
 	let total = 0;
-	for (const part of ["blobs", "pages"]) {
+	for (const part of ["blobs", "pages", "phone"]) {
 		const path = join(presentedRoot(home), String(folder), part);
 		let names: string[];
 		try {
@@ -564,6 +583,169 @@ export function presentedStorage(home: string): { bytes: number; conversations: 
 		conversations += 1;
 	}
 	return { bytes, conversations };
+}
+
+// ---- A picture's copy for a phone (#1213, docs/iphone.md 5.7)
+//
+// A phone is never given the file an agent presented, only a picture the Mac drew from its pixels: a crafted picture is a
+// known way into a phone, and the phone then reads only bytes the Mac wrote. The decoder that reads the agent's bytes
+// runs here instead, so it is bounded: only a file presenting kept (20 MB at most, checked against its SHA-256 as it is
+// read) of at most PHONE.pixels by its header, in a process of its own (macOS's `sips`, whose JavaScript canvas draws the
+// picture into a new one; nothing to install, and no permission asked, since it reads and writes only in the data
+// folder), at a lower priority, with an empty environment, one at a time and killed at PHONE.ms, and what it wrote is
+// checked by its first bytes and its header before it is kept or sent.
+
+/**
+ * The pixels a decoder of `bytes` makes room for, from the header: the picture's size, and for a GIF its first frame's
+ * as well, whose descriptor may say more than the GIF's screen. Undefined when the header cannot be read.
+ */
+export function decodedSize(bytes: Buffer, mimeType: string): { width: number; height: number; pixels: number } | undefined {
+	const size = pictureSize(bytes, mimeType);
+	if (size === undefined) return undefined;
+	let pixels = size.width * size.height;
+	if (mimeType === "image/gif") {
+		const frame = gifFirstFrame(bytes);
+		if (frame === undefined) return undefined;
+		pixels = Math.max(pixels, frame.width * frame.height);
+	}
+	return { ...size, pixels };
+}
+
+/** A GIF's first image's size, from its descriptor: after the screen's colour table and any extensions before it. */
+function gifFirstFrame(bytes: Buffer): { width: number; height: number } | undefined {
+	try {
+		const packed = bytes[10];
+		if (packed === undefined) return undefined;
+		let at = 13 + ((packed & 0x80) !== 0 ? 3 * 2 ** ((packed & 7) + 1) : 0);
+		while (at < bytes.length) {
+			const block = bytes[at];
+			if (block === 0x2c) return { width: bytes.readUInt16LE(at + 5), height: bytes.readUInt16LE(at + 7) };
+			if (block !== 0x21) return undefined;
+			at += 2;
+			for (;;) {
+				const length = bytes[at];
+				if (length === undefined) return undefined;
+				at += 1 + length;
+				if (length === 0) break;
+			}
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
+
+/** A copy's type, if it is one a phone may be given: a PNG or a JPEG, at most PHONE.side a side and PHONE.bytes. */
+export function phoneCopyType(bytes: Buffer): "image/png" | "image/jpeg" | undefined {
+	if (bytes.length === 0 || bytes.length > PHONE.bytes) return undefined;
+	const type = pictureType(bytes.subarray(0, 16))?.mimeType;
+	if (type !== "image/png" && type !== "image/jpeg") return undefined;
+	const size = pictureSize(bytes, type);
+	if (size === undefined || size.width < 1 || size.height < 1 || size.width > PHONE.side || size.height > PHONE.side) return undefined;
+	return type;
+}
+
+/**
+ * What `sips -j` runs: the first picture it read drawn into a new canvas, upright by its EXIF orientation (the eight
+ * transforms are the EXIF standard's), at most PHONE.side on its longer side and never enlarged, on white for a JPEG,
+ * written as `name`. A canvas holds pixels alone, so nothing of the original's file but those is written.
+ */
+const copyScript = (name: string, white: boolean) => `"use strict";
+const SIDE = ${PHONE.side}, NAME = ${JSON.stringify(name)}, WHITE = ${white};
+const image = sips.images[0];
+if (image !== undefined) {
+	const given = Number(image.getProperty("Orientation"));
+	const orientation = Number.isInteger(given) && given >= 1 && given <= 8 ? given : 1;
+	const turned = orientation >= 5;
+	const across = turned ? image.size.height : image.size.width;
+	const down = turned ? image.size.width : image.size.height;
+	const scale = Math.min(1, SIDE / Math.max(across, down));
+	const width = Math.min(SIDE, Math.max(1, Math.round(across * scale)));
+	const height = Math.min(SIDE, Math.max(1, Math.round(down * scale)));
+	const context = new Canvas(width, height).getContext("2d");
+	if (WHITE) {
+		context.fillStyle = "#ffffff";
+		context.fillRect(0, 0, width, height);
+	}
+	const t = [[1, 0, 0, 1, 0, 0], [-1, 0, 0, 1, width, 0], [-1, 0, 0, -1, width, height], [1, 0, 0, -1, 0, height], [0, 1, 1, 0, 0, 0], [0, 1, -1, 0, width, 0], [0, -1, -1, 0, width, height], [0, -1, 1, 0, 0, height]][orientation - 1];
+	context.transform(t[0], t[1], t[2], t[3], t[4], t[5]);
+	context.drawImage(image, 0, 0, turned ? height : width, turned ? width : height);
+	new Output(context, NAME).addToQueue();
+}
+`;
+
+/** How a copy is drawn: a program run on `script` and `input`, writing into `folder`; replaced in a test. */
+export type CopyRun = (script: string, input: string, folder: string, ms: number) => Promise<{ error: (Error & { killed?: boolean }) | null }>;
+
+/** macOS's `sips`, at a lower priority, with no environment, killed at `ms`; started off the engine's thread. */
+const sips: CopyRun = (script, input, folder, ms) =>
+	runOffThread("/usr/bin/nice", ["-n", "10", "/usr/bin/sips", "-j", script, input, "-o", folder], { cwd: folder, env: {}, timeout: ms, killSignal: "SIGKILL", maxBuffer: 64 * 1024 });
+
+const ENDING: Record<string, string> = { "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp" };
+
+/**
+ * A phone's copy of the picture `bytes` of `mimeType`, made in `work`, a folder of the caller's that the caller removes:
+ * a PNG, or a JPEG for a JPEG or once the PNG is over PHONE.png. Throws NO_PHONE_COPY, with why as its `cause`.
+ */
+export async function makePhoneCopy(bytes: Buffer, mimeType: string, work: string, run: CopyRun = sips, ms: number = PHONE.ms): Promise<{ mimeType: "image/png" | "image/jpeg"; bytes: Buffer }> {
+	const failed = (why: string) => new Error(NO_PHONE_COPY, { cause: why });
+	const ending = ENDING[mimeType];
+	if (ending === undefined) throw failed(`${mimeType} is not a picture a phone's copy is made of`);
+	const input = join(work, `original${ending}`);
+	writeFileSync(input, bytes, { flag: "wx", mode: 0o600 });
+	for (const kind of mimeType === "image/jpeg" ? ["jpeg"] : ["png", "jpeg"]) {
+		const name = kind === "png" ? "copy.png" : "copy.jpg";
+		const script = join(work, `${kind}.js`);
+		writeFileSync(script, copyScript(name, kind === "jpeg"), { flag: "wx", mode: 0o600 });
+		const ran = await run(script, input, work, ms);
+		if (ran.error !== null) throw failed(ran.error.killed === true ? `it took more than ${ms / 1000} seconds and was stopped` : `the program failed: ${ran.error.message.slice(0, 300)}`);
+		const written = lstatSync(join(work, name), { throwIfNoEntry: false });
+		if (written === undefined || !written.isFile()) throw failed("no picture was written: the file may be damaged");
+		if (kind === "png" && written.size > PHONE.png) continue;
+		let made: Buffer;
+		try {
+			made = readOnce(join(work, name), PHONE.bytes, "The copy", (size) => `the copy is ${sizeText(size)}`);
+		} catch (error) {
+			throw failed((error as Error).message);
+		}
+		const type = phoneCopyType(made);
+		if (type === undefined) throw failed(`what was written is not a PNG or JPEG of at most ${count(PHONE.side)} pixels a side`);
+		return { mimeType: type, bytes: made };
+	}
+	throw failed("the copy was too large");
+}
+
+/** The copy kept for a phone of the original of SHA-256 `sha`, if there is one still fit to send; else undefined. */
+export function readPhoneCopy(home: string, folder: number, sha: string): { mimeType: "image/png" | "image/jpeg"; bytes: Buffer } | undefined {
+	if (!SHA256.test(sha)) throw new Error(NOT_PRESENTED);
+	let bytes: Buffer;
+	try {
+		bytes = readOnce(join(partFolder(home, folder, "phone", false), sha), PHONE.bytes, "The copy", () => "too large");
+	} catch {
+		return undefined;
+	}
+	const mimeType = phoneCopyType(bytes);
+	return mimeType === undefined ? undefined : { mimeType, bytes };
+}
+
+/** Keep a phone's copy by its original's SHA-256, written whole before it takes its name. */
+function keepPhoneCopy(home: string, folder: number, sha: string, bytes: Buffer): void {
+	const target = join(partFolder(home, folder, "phone", true), sha);
+	const partial = `${target}.${randomBytes(6).toString("hex")}.partial`;
+	writeFileSync(partial, bytes, { flag: "wx", mode: 0o600 });
+	renameSync(partial, target);
+}
+
+/** The folders a copy was being made in when the engine stopped: removed as it starts. */
+function clearMaking(home: string, folder: string): void {
+	const phone = join(presentedRoot(home), folder, "phone");
+	let names: string[];
+	try {
+		names = readdirSync(phone);
+	} catch {
+		return;
+	}
+	for (const name of names) if (name.startsWith(".making-") || name.endsWith(".partial")) rmSync(join(phone, name), { recursive: true, force: true });
 }
 
 // ---- The record
@@ -1216,6 +1398,64 @@ export const presented: Feature = (host: Host, engine: Engine) => {
 		return { id, folder: chatOf(id), doc: await read(id) };
 	};
 	const device = (connection: object | undefined) => (connection as Client | undefined)?.device !== undefined;
+	/** Whether conversation `folder` was deleted, or is a sub-chat of one that was: its files went with it (`sweep`). */
+	const deleted = (folder: number) => {
+		const conversations = engine.library().conversations;
+		const meta = conversations[String(folder)];
+		return meta?.deleted === true || (meta?.parent !== undefined && conversations[String(meta.parent)]?.deleted === true);
+	};
+	/** A conversation a phone asks of: refused once deleted, before its record is read. */
+	const conversationFor = async (params: Record<string, unknown>, connection: object | undefined) => {
+		const found = await conversationOf(params);
+		if (device(connection) && deleted(found.folder)) throw new Error(DELETED_TO_A_DEVICE);
+		return found;
+	};
+
+	/** The copies for a phone asked for and not yet made, by conversation and original, so that two asks make one. */
+	const copying = new Map<string, Promise<{ mimeType: string; bytes: Buffer }>>();
+	/** The copy being made: each waits for the one before, so that one decoder runs at a time. */
+	let copies: Promise<unknown> = Promise.resolve();
+
+	/** Make and keep a phone's copy of `original`, in a folder of its own under the conversation's `phone/`, removed after. */
+	const makeAndKeep = async (folder: number, sha: string, original: Buffer, mimeType: string) => {
+		const work = mkdtempSync(join(partFolder(home, folder, "phone", true), ".making-"));
+		try {
+			const copy = await makePhoneCopy(original, mimeType, work);
+			keepPhoneCopy(home, folder, sha, copy.bytes);
+			return copy;
+		} catch (error) {
+			const why = error instanceof Error ? (typeof error.cause === "string" ? error.cause : error.message) : String(error);
+			engine.log("present: could not make a phone's copy of a picture of conversation", folder, "-", why);
+			throw new Error(NO_PHONE_COPY);
+		} finally {
+			rmSync(work, { recursive: true, force: true });
+		}
+	};
+
+	/**
+	 * What `presented.picture` gives a phone: the copy kept for it, or one made now from the original, which is read and
+	 * checked as for the Mac and refused past PHONE.pixels before any decoder sees it.
+	 */
+	const phoneCopy = async (folder: number, served: { part: "blobs"; sha256: string; mimeType: string }): Promise<{ mimeType: string; data: string }> => {
+		const kept = readPhoneCopy(home, folder, served.sha256);
+		if (kept !== undefined) return { mimeType: kept.mimeType, data: kept.bytes.toString("base64") };
+		const key = `${folder}/${served.sha256}`;
+		let job = copying.get(key);
+		if (job === undefined) {
+			const original = readKept(home, folder, served.part, served.sha256);
+			if (pictureType(original.subarray(0, 16))?.mimeType !== served.mimeType) throw new Error("The presented file is not the picture it was kept as.");
+			const size = decodedSize(original, served.mimeType);
+			if (size === undefined) throw new Error(SIZE_UNREADABLE_FOR_A_PHONE);
+			if (size.pixels > PHONE.pixels) throw new Error(tooLargeForAPhone(size.width, size.height));
+			if (copying.size >= PHONE.waiting) throw new Error(PHONE_COPIES_BUSY);
+			const made = copies.then(() => makeAndKeep(folder, served.sha256, original, served.mimeType));
+			copies = made.catch(() => {});
+			job = made.finally(() => copying.delete(key));
+			copying.set(key, job);
+		}
+		const copy = await job;
+		return { mimeType: copy.mimeType, data: copy.bytes.toString("base64") };
+	};
 	/** A page item's manifest, for `presented.file` and `presented.page`: the Mac's alone, found only in that conversation's record. */
 	const manifestOf = async (params: Record<string, unknown>, connection: object | undefined): Promise<{ folder: number; manifest: PageManifest }> => {
 		if (device(connection)) throw new Error("A presented page's files are the Mac's.");
@@ -1242,6 +1482,7 @@ export const presented: Feature = (host: Host, engine: Engine) => {
 			} catch {}
 			for (const name of names) {
 				const id = Number(name);
+				clearMaking(home, name);
 				for (const conversation of [id, ...Object.keys(versions.chats[name]?.lines ?? {}).map(Number).filter((one) => one !== id)]) {
 					try {
 						const doc = await read(conversation);
@@ -1317,16 +1558,18 @@ export const presented: Feature = (host: Host, engine: Engine) => {
 			},
 			/** `{ id }`: every presentation of the conversation, every version, for the window. */
 			"presented.list": async (params, connection) => {
-				if (device(connection)) throw new Error("Presenting's window is the Mac's.");
-				const { doc } = await conversationOf(params);
+				// A phone reads it too (#1213), masked as every answer to one is (remote.ts).
+				const { doc } = await conversationFor(params, connection);
 				const items = Object.values(doc?.items ?? {}).sort((a, b) => Number(a.id.slice(1)) - Number(b.id.slice(1)));
 				return { items };
 			},
 			/** `{ id, presentation, version, item }`: a picture, or a page's snapshot once drawn. */
 			"presented.picture": async (params, connection) => {
-				const { folder, doc } = await conversationOf(params);
+				const { folder, doc } = await conversationFor(params, connection);
 				const { item } = findItem(doc, params.presentation, params.version, params.item);
 				const served = servedPicture(item, device(connection));
+				// A phone is given the Mac's copy, never the file (#1213); the Mac's app, the original.
+				if (device(connection)) return phoneCopy(folder, served);
 				const bytes = readKept(home, folder, served.part, served.sha256);
 				// What is sent is what its first bytes say: a raster picture is checked again as it was when kept.
 				if (served.mimeType !== "image/svg+xml" && pictureType(bytes.subarray(0, 16))?.mimeType !== served.mimeType) throw new Error("The presented file is not the picture it was kept as.");

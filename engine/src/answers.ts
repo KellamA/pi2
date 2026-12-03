@@ -528,7 +528,8 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"local.status": { why: "reading", reading: true },
 	"projects.folders": { why: "reading: the folders the Mac offers for a new project, those already used with pi², never a listing of the disk (folders.ts)", reading: true },
 	"files.preview": { why: "reading a text file the conversation links to, under its folder, not ignored by git, at most 256 KB; logged, since it copies a file out (4.4, 5.7)" },
-	"presented.picture": { why: "reading: a picture an agent presented, or a page's snapshot, as conversation.image is (#946)", reading: true },
+	"presented.picture": { why: "reading: a picture an agent presented, or a page's snapshot, as conversation.image is (#946); a phone is given a copy the Mac makes at its size, never the file (#1213)", reading: true },
+	"presented.list": { why: "reading: a conversation's presentations, as its transcript shows them, for the phone's card (#1213)", reading: true },
 	// Messages, starts and stops.
 	submit: {
 		why: "a message, as the person sends one at the Mac",
@@ -759,9 +760,8 @@ const MAC_ONLY: Record<string, string> = {
 	"browser.result": "the app's host role",
 	"present.register": "the app's host role",
 	"present.drawn": "the app's host role",
-	// Presenting (#946): the phone reads presented.picture alone (FROM_A_DEVICE), for now.
+	// Presenting (#946): the phone reads presented.list and presented.picture (FROM_A_DEVICE, #1213), pictures only.
 	"presented.network": "a presented page's network switch, the person's setting at the Mac",
-	"presented.list": "presenting's window, the Mac's for now",
 	"presented.file": "a presented page's files, the Mac's for now",
 	"presented.page": "a presented page's list of files, the Mac's for now",
 	// The Mac's upkeep.
