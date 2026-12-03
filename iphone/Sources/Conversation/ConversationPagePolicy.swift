@@ -5,10 +5,12 @@ import TranscriptKit
 /// What the phone does with a message from the transcript page (docs/iphone.md section 8; docs/transcript.md, "On a
 /// phone"). The page shows what agents wrote, so whatever it posts is believed only as far as this goes: **no message
 /// from the page acts through the engine.** Answers, messages and stops are made only by the screen's own controls,
-/// outside the page. Two reads of this same conversation are the only requests a page message leads to, as the owner
-/// decided for #687: its older entries (`conversation.older`) and one of its entries' pictures (`conversation.image`),
-/// each checked against what the conversation holds before it is asked. Any other would have to be a new case here,
-/// read in review. A file link opens the file's own screen (#698), as a hand-off's opens its sub-chat's: that screen asks
+/// outside the page. Three reads of this same conversation are the only requests a page message leads to, as the owner
+/// decided for #687 and #1213: its older entries (`conversation.older`), one of its entries' pictures
+/// (`conversation.image`), and one of its presented pictures (`presented.picture`), each checked against what the
+/// conversation holds before it is asked (the last by `PresentedPictureQueue`, against the Mac's list). A `present`
+/// question's buttons open the phone's own answer card, outside the page, for a question the Mac's list has waiting
+/// here (`ConversationQuestion`); the person answers there. Any other would have to be a new case here, read in review. A file link opens the file's own screen (#698), as a hand-off's opens its sub-chat's: that screen asks
 /// the engine for the file by the link's text (`files.preview`), and the engine shows only a file this conversation's
 /// agent linked to, under its folder.
 enum ConversationPageResponse: Equatable {
@@ -29,6 +31,12 @@ enum ConversationPageResponse: Equatable {
     /// Ask the engine for one of an entry's pictures (`conversation.image`) and hand it to the page: a read of this
     /// conversation, for an entry that holds that many pictures.
     case fetchPicture(entry: Int, index: Int)
+    /// Ask the Mac for a presented picture (`presented.picture`) and hand it to the page: a read of this conversation,
+    /// once `PresentedPictureQueue` has checked it against the conversation's presentations as the Mac listed them.
+    case fetchPresented(PresentedPictureRef)
+    /// Open the phone's own answer card for this `present` question, once `ConversationQuestion` finds it waiting in this
+    /// conversation in the Mac's list; otherwise say it no longer waits. Nothing is answered from the page.
+    case openQuestion(String)
     /// A short line at the foot of the page, saying where to do what was asked.
     case notice(String)
     /// Nothing to do.
@@ -56,9 +64,13 @@ enum ConversationPagePolicy {
         case .older:
             // Whether there is more, and whether a part is on its way, is the client's to say (`loadOlder`).
             return .loadOlder
-        case .presentedImage, .expand:
-            // A `present` call's card is not sent to the phone's page yet (#946's piece 6).
+        case .presentedImage(let presentation, let version, let item):
+            return .fetchPresented(PresentedPictureRef(presentation: presentation, version: version, item: item))
+        case .expand:
+            // The page opens its own full screen on a phone; there is no window to open.
             return .ignore
+        case .openQuestion(let need):
+            return .openQuestion(need)
         case .decide, .answer, .answerNeed, .choose, .answerPresented:
             // The page is sent no cards to answer on the phone; what waits is answered under Needs you.
             return .notice("Answer it under Needs you, above the message field.")

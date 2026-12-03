@@ -424,6 +424,9 @@ final class TranscriptBridge {
         case .answerPresented(let need, let text):
             guard presentedChecks.allows(action) else { return }
             answerNeed(need, ["kind": "decision", "text": text])
+        case .openQuestion:
+            // The phone's alone (#1213): the Mac's page answers its questions in the card itself, and never posts it.
+            break
         }
     }
 

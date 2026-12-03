@@ -1,0 +1,2 @@
+### Added
+- pi² for iPhone shows what an agent presents in a conversation: each picture, and a page as the picture your Mac drew of it, in the card and full screen, with every version. A question's buttons open the same answer card Needs you has, so you can choose there, even while your Mac is asleep. Pictures come only while your Mac can be reached, as copies your Mac makes at the phone's size, and are not kept on the phone.

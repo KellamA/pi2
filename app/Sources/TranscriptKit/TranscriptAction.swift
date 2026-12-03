@@ -54,6 +54,9 @@ public enum TranscriptAction: Equatable {
     case choose(need: String, choice: String)
     /// An answer in the person's words to a `present` question, by its need's id.
     case answerPresented(need: String, text: String)
+    /// On a phone, any of a `present` question's buttons (#1213): open the phone's own answer card for the question, by
+    /// its need's id as the record names it. It names no choice, and answers nothing. The Mac's page never posts it.
+    case openQuestion(need: String)
 
     static let copyLimit = 20_000_000
     static let answerLimit = 100_000
@@ -162,6 +165,10 @@ public enum TranscriptAction: Equatable {
         case "choose":
             guard let need = Self.identifier(body["need"]), let choice = Self.choiceID(body["choice"]) else { return nil }
             self = .choose(need: need, choice: choice)
+        case "openQuestion":
+            // The need's id and nothing else: a message that carries more (a choice, words) is not this one.
+            guard body.count == 2, let need = Self.needID(body["need"]) else { return nil }
+            self = .openQuestion(need: need)
         default:
             return nil
         }
@@ -175,6 +182,16 @@ public enum TranscriptAction: Equatable {
         guard let text = value as? String, PresentationRecord.isID(text) else { return nil }
         return text
     }
+
+    /// A need's id as the engine makes them (an Inbox item's or a stored need's): short printable text. Whether it is one
+    /// waiting in the conversation is for whoever acts on it to say, from the engine's own list.
+    static func needID(_ value: Any?) -> String? {
+        guard let text = value as? String, (1...Self.needIDLimit).contains(text.utf16.count),
+              text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return text
+    }
+
+    static let needIDLimit = 200
 
     /// A choice's id: short printable text. The engine makes them "c1", "c2", …; whether it is one of the question's
     /// is `PresentedChecks`'s to say.
