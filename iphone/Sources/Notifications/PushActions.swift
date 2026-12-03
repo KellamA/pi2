@@ -61,6 +61,9 @@ enum PushActions {
         case notConnected
         /// Refused on the phone, while the Mac is out of reach: the Outbox did not keep it, in pi²'s own words.
         case notKept(String?)
+        /// The phone could not write the answer as a request (`NeedAnswering.unwritable`), so nothing left it, on any
+        /// transport: told apart from `notKept`, since the Outbox played no part (#1254, item 114).
+        case notWritten
 
         /// The longest refusal shown in its own words, in UTF-8 bytes: longer, and the fixed line says it.
         static let refusalLength = 500
@@ -109,6 +112,8 @@ enum PushActions {
                 "pi² could not keep the answer from that notification: \(Self.sentence(why)) Check the card here before answering again."
             case .notKept(nil):
                 "pi² could not keep the answer from that notification. Check the card here before answering again."
+            case .notWritten:
+                "pi² could not write the answer from that notification to send it, so nothing was sent. Answer on the card here."
             }
         }
 
@@ -190,13 +195,15 @@ enum PushActions {
         }
         guard records.take(token) else { return nil }
         let agent = need.agentName
-        // The card's own call, and its outcome as the card reads it (#1254).
-        switch await NeedAnswering.deliver(reply, to: need.id, through: session.engine) {
+        // The card's own call, and its outcome as the card reads it (#1254): with the Outbox, so that an answer the cache
+        // kept there before a change of transport lost its reply is kept here too, as on the card (items 110 and 114).
+        switch await NeedAnswering.deliver(reply, to: need.id, through: session.engine, outbox: outbox) {
         case .taken, .held:
             await takeAway([need.id])
         case .kept:
-            // The Mac is out of reach: the Outbox keeps the answer, and what may wait in the mailbox goes to it
-            // now, sealed, rather than wait for a session that may not come (section 7, step 4).
+            // The Mac is out of reach (or was, as the cache kept the answer before a change of transport lost its
+            // reply): the Outbox keeps the answer, and what may wait in the mailbox goes to it now, sealed, rather than
+            // wait for a session that may not come (section 7, step 4).
             guard let outbox, let mailbox else { return nil }
             let mine = outbox.items.last(where: { item in
                 item.kind == .answer && item.isPending && item.parameters["id"] as? String == need.id
@@ -222,6 +229,9 @@ enum PushActions {
                 await tellOnce(line, pairing: record.pairing)
             }
         case .refused(let why, let fromTheMac):
+            // An answer the phone could not write, which `deliver` refuses in pi²'s own words before anything is sent: said
+            // as what happened, not as the Outbox not keeping it (#1254, item 114). Never words that came from the Mac.
+            if !fromTheMac, why == NeedAnswering.unwritable { return .notWritten }
             // Refused: the record is taken, so the notification answers no more, and Needs you says why, in the words that
             // came back when they may be shown, as the Mac's when they are (#1254).
             return .refusal(why, fromTheMac: fromTheMac)
