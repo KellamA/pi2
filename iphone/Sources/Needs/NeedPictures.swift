@@ -2,10 +2,11 @@ import Foundation
 import ImageIO
 import Observation
 import PiModels
+import UniformTypeIdentifiers
 
 /// A checked phone copy and its small drawing. Keep the compressed bytes for drawing the selected item again at a
 /// larger size, not six decoded full-screen images.
-struct NeedPicture {
+struct NeedPicture: Sendable {
     static let thumbnailLimit = 320
     static let fullScreenLimit = 2_048
     static let headerLimit = 4_096
@@ -13,12 +14,17 @@ struct NeedPicture {
     let thumbnail: CGImage
     private let bytes: Data
 
-    init?(_ picture: PresentedPicture, draw: (CGImageSource, Int) -> CGImage? = Self.draw) {
-        // `presentedPicture` already checked the type, length and first bytes. ImageIO reads the header without
-        // decoding the image; do not hand it to a pixel decoder at all until both dimensions are bounded.
+    init?(
+        _ picture: PresentedPicture,
+        readProperties: (CGImageSource, Int, CFDictionary?) -> CFDictionary? = CGImageSourceCopyPropertiesAtIndex,
+        draw: (CGImageSource, Int) -> CGImage? = Self.draw
+    ) {
+        // The reply's signature was checked, but ImageIO must also recognize it as PNG or JPEG before reading
+        // properties. Do not hand it to a pixel decoder until both dimensions are bounded.
         guard let bytes = Data(base64Encoded: picture.data),
               let source = Self.source(bytes),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let type = CGImageSourceGetType(source) as String?, type == UTType.png.identifier || type == UTType.jpeg.identifier,
+              let properties = readProperties(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...Self.headerLimit).contains(width),
               let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...Self.headerLimit).contains(height),
               let thumbnail = draw(source, Self.thumbnailLimit) else { return nil }
@@ -41,6 +47,19 @@ struct NeedPicture {
             kCGImageSourceThumbnailMaxPixelSize: limit,
             kCGImageSourceShouldCacheImmediately: true,
         ] as CFDictionary)
+    }
+}
+
+/// Serializes native decoding without blocking the main actor, including when the viewer changes items quickly.
+actor NeedPictureDecoder {
+    static let shared = NeedPictureDecoder()
+
+    func thumbnail(_ picture: PresentedPicture) -> NeedPicture? {
+        Task.isCancelled ? nil : NeedPicture(picture)
+    }
+
+    func fullScreen(_ picture: NeedPicture) -> CGImage? {
+        Task.isCancelled ? nil : picture.fullScreen()
     }
 }
 
@@ -76,9 +95,13 @@ final class NeedPictures {
     @ObservationIgnored private var records: [String: PresentationRecord] = [:]
     @ObservationIgnored private var visible: Set<Int> = []
     @ObservationIgnored private(set) var worker: Task<Void, Never>?
-    private let prepare: (PresentedPicture) -> NeedPicture?
+    private let prepare: @MainActor (PresentedPicture) async -> NeedPicture?
 
-    init(prepare: @escaping (PresentedPicture) -> NeedPicture? = { NeedPicture($0) }) {
+    init() {
+        prepare = { await NeedPictureDecoder.shared.thumbnail($0) }
+    }
+
+    init(prepare: @escaping @MainActor (PresentedPicture) async -> NeedPicture?) {
         self.prepare = prepare
     }
 
@@ -136,8 +159,10 @@ final class NeedPictures {
             let ref = PresentedPictureRef(presentation: presentation.presentation, version: presentation.version, item: index)
             guard PresentedForPhone.item(ref, in: records) != nil else { continue }
             let picture = await visit.requests.picture(conversation, ref)
+            guard visit.id == self.visit?.id, visit.requests.reachable() else { return true }
+            let drawing: NeedPicture? = if let picture { await prepare(picture) } else { nil }
             if visit.id == self.visit?.id, visit.requests.reachable() {
-                pictures[index] = picture.flatMap(prepare).map(Picture.drawn) ?? .refused
+                pictures[index] = drawing.map(Picture.drawn) ?? .refused
             }
             return true
         }

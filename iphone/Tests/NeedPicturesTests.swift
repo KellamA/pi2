@@ -83,6 +83,22 @@ struct NeedPicturesTests {
         }
     }
 
+    @Test func imageIOThatCannotNameTheTypeNeverReadsPropertiesOrDraws() throws {
+        // One byte past the PNG signature is enough for the transport check, but not for ImageIO to name it.
+        let bytes = Data(Self.png.prefix(9))
+        let checked = try #require(PresentedForPhone.picture(from: answer("image/png", bytes)))
+        let source = try #require(CGImageSourceCreateWithData(bytes as CFData, nil))
+        #expect(CGImageSourceGetType(source) == nil)
+        let picture = NeedPicture(checked, readProperties: { _, _, _ in
+            Issue.record("properties were read for a source with no recognized type")
+            return [kCGImagePropertyPixelWidth: 1, kCGImagePropertyPixelHeight: 1] as CFDictionary
+        }, draw: { _, _ in
+            Issue.record("a source with no recognized type reached the pixel decoder")
+            return nil
+        })
+        #expect(picture == nil)
+    }
+
     @Test func unreadableAndOversizedHeadersNeverReachThePixelDecoder() throws {
         for bytes in [Data(Self.png.prefix(9)), Self.png(width: 4_097, height: 1), Self.png(width: 1, height: 4_097)] {
             // The PNG reply passes the transport check. A dimension above the bound or absent must still stop it.
@@ -142,6 +158,25 @@ struct NeedPicturesTests {
         await pictures.worker?.value
         #expect(mac.asked == [ref(0), ref(1)])
         #expect(pictures.pictures.isEmpty)
+    }
+
+    @Test func leavingWhileDecodingDiscardsTheDrawing() async throws {
+        let mac = Mac(records: [record(version(1, [item("A")]))])
+        let (held, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var decoding = false
+        let pictures = NeedPictures(prepare: { picture in
+            decoding = true
+            for await _ in held {}
+            return await NeedPictureDecoder.shared.thumbnail(picture)
+        })
+        pictures.show(try presentation(), requests: mac.requests)
+        pictures.seeing([0])
+        try await waitUntil { decoding }
+        pictures.stop()
+        release.finish()
+        await pictures.worker?.value
+        #expect(pictures.pictures.isEmpty && pictures.items.isEmpty)
     }
 
     @MainActor

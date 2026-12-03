@@ -23,6 +23,7 @@ import SwiftUI
 ///   the one pressed: the list draws only the cards on screen, so open one further down to press it.
 /// - `PI2_NEEDS_SCROLL=bottom` opens the list scrolled to its end, for a picture of what is below the screen.
 /// - `PI2_NEEDS_PICTURE=<need id>:<index>` opens that picture full screen (counting from 1), once the list comes.
+///   Append `:close` to close it two seconds after the viewer appears.
 struct NeedsSamples {
     let only: Bool
     let needs: [NeedItem]
@@ -84,10 +85,13 @@ struct NeedsSamples {
     @MainActor static var pictureOpened = false
     private static let picture = ProcessInfo.processInfo.environment["PI2_NEEDS_PICTURE"]
 
-    @MainActor static func pictureIndex(for needID: String, opened: Bool) -> Int? {
-        guard !pictureOpened, open == nil || opened, let picture, let colon = picture.lastIndex(of: ":"),
-              picture[..<colon] == needID, let index = Int(picture[picture.index(after: colon)...]), index > 0 else { return nil }
-        return index - 1
+    @MainActor static func pictureAction(for needID: String, opened: Bool) -> (index: Int, closes: Bool)? {
+        guard !pictureOpened, open == nil || opened, let picture else { return nil }
+        let closes = picture.hasSuffix(":close")
+        let target = closes ? picture.dropLast(":close".count) : picture[...]
+        guard let colon = target.lastIndex(of: ":"), target[..<colon] == needID,
+              let index = Int(target[target.index(after: colon)...]), index > 0 else { return nil }
+        return (index - 1, closes)
     }
 
     static func hasPictures(for need: NeedItem) -> Bool {

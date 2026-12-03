@@ -15,6 +15,9 @@ struct NeedPictureStrip: View {
     @State private var thumbnails: Set<Int> = []
     @State private var fullScreen = false
     @State private var selection = 0
+    #if DEBUG
+    @State private var closeForPicture = false
+    #endif
 
     private var reachable: Bool {
         PresentedReach.macReachable(session.connection, engineConnected: session.engine.status == .connected)
@@ -82,15 +85,26 @@ struct NeedPictureStrip: View {
         .onChange(of: selection) { seePictures() }
         .fullScreenCover(isPresented: $fullScreen, onDismiss: {
             if appeared { seePictures() } else { pictures.stop() }
+            #if DEBUG
+            closeForPicture = false
+            #endif
         }) {
-            NeedPictureCover(pictures: pictures, selection: $selection)
+            NeedPictureCover(pictures: pictures, selection: $selection, close: close)
+                #if DEBUG
+                .task {
+                    guard closeForPicture else { return }
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    close()
+                }
+                #endif
         }
         #if DEBUG
         .onChange(of: pictures.state) {
-            guard pictures.state == .ready, let index = NeedsSamples.pictureIndex(for: needID, opened: opened),
-                  pictures.items.indices.contains(index) else { return }
+            guard pictures.state == .ready, let action = NeedsSamples.pictureAction(for: needID, opened: opened),
+                  pictures.items.indices.contains(action.index) else { return }
             NeedsSamples.pictureOpened = true
-            open(index)
+            closeForPicture = action.closes
+            open(action.index)
         }
         #endif
     }
@@ -111,6 +125,8 @@ struct NeedPictureStrip: View {
         fullScreen = true
         seePictures()
     }
+
+    private func close() { fullScreen = false }
 
     private func thumbnail(_ item: PresentedItem, at index: Int) -> some View {
         Button { open(index) } label: {
@@ -173,7 +189,7 @@ private struct NeedPictureDrawing: View {
 private struct NeedPictureCover: View {
     let pictures: NeedPictures
     @Binding var selection: Int
-    @Environment(\.dismiss) private var dismiss
+    let close: () -> Void
     @State private var drawing: Result?
 
     private struct Target: Equatable {
@@ -196,7 +212,7 @@ private struct NeedPictureCover: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 Spacer(minLength: 8)
-                Button("Close") { dismiss() }.buttonStyle(.bordered)
+                Button("Close", action: close).buttonStyle(.bordered)
             }
             .padding()
             TabView(selection: $selection) {
@@ -210,12 +226,14 @@ private struct NeedPictureCover: View {
         .foregroundStyle(.white)
         .tint(.white)
         .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .task(id: target) {
             guard !Task.isCancelled else { return }
             drawing = nil
             if case .drawn(let picture) = pictures.pictures[target.index] {
-                drawing = Result(index: target.index, image: picture.fullScreen())
+                let image = await NeedPictureDecoder.shared.fullScreen(picture)
+                guard !Task.isCancelled, selection == target.index else { return }
+                drawing = Result(index: target.index, image: image)
             }
         }
     }
