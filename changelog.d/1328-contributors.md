@@ -1,0 +1,2 @@
+### For contributors
+- `pi2-presented-check` sends the presented view a click as AppKit makes a mouse's, to check what the person's own click does, and has two measurements that run only when given their flag, never in CI: `--measure-first-document` (`--list` says what it would call and what each may put on the screen) and `--measure-lan <address>`. Each waits for the Mac's owner to allow it; the header of `Measure.swift` says why.

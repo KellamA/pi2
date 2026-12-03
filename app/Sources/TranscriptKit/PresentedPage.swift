@@ -193,7 +193,8 @@ public enum PresentedPagePolicy {
     ///
     /// **A wall held by this script stops a page that is not trying.** It runs first in the page's own world and trusts
     /// nothing the page can change afterwards: every built-in it calls is taken into its closure first, an element and an
-    /// event are read only through saved getters, and what it puts in place cannot be replaced. But a frame's first
+    /// event are read only through saved getters, and what it puts in place cannot be replaced (a page's script that
+    /// assigns one is ignored, and in strict mode throws a `TypeError`: presenting.md, "Scripts run"). But a frame's first
     /// document, the empty one a frame has before the page its `src` or `srcdoc` names arrives, is one WebKit runs no user
     /// script in, and a page that takes the originals from it gets past every wall here (measured, #1309).
     static let takenAway = """

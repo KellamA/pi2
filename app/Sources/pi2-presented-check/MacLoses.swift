@@ -122,6 +122,28 @@ func macLosesHold() async {
         info("asked whether Copy can be done (\(enabled)), WebKit ran the page's beforecopy listener \(asked) times, and the selection is now “\(after)”: \(asked > 0 && after.contains("Swapped") ? "the page moved what the Copy would take" : "the page did not move it")")
     }
 
+    await group("what the walls put in place cannot be replaced: ignored without strict mode, a TypeError with it") {
+        // docs/design/presenting.md, "Scripts run": what a page's author is told.
+        let page = """
+            <!doctype html><p>Replacing</p>
+            <script>
+            window.sloppy = (() => { const before = HTMLElement.prototype.click; HTMLElement.prototype.click = () => 'mine'; window.print = () => 'mine'; return String(HTMLElement.prototype.click === before) + ' ' + String(window.print() === 'mine'); })();
+            </script>
+            <script>
+            'use strict';
+            window.strict = [() => { HTMLElement.prototype.click = () => 'mine'; }, () => { document.createElement('a').click = () => 'mine'; }, () => { Document.prototype.execCommand = () => true; }]
+              .map((f) => { try { f(); return 'assigned'; } catch (e) { return e.name; } }).join(' ');
+            </script>
+            """
+        let files = folder("replacing", ["index.html": html(page)])
+        guard let (window, view) = await live(files) else { return }
+        defer { close(window, view) }
+        let sloppy = await js(view, "return window.sloppy") as? String
+        let strict = await js(view, "return window.strict") as? String
+        check("without strict mode, the assignment is ignored: the original stays", sloppy == "true false", sloppy ?? "nil")
+        check("in strict mode, it throws a TypeError, on the prototype and on an element", strict == "TypeError TypeError TypeError", strict ?? "nil")
+    }
+
     await group("on the Mac a video still plays, and cannot take the screen") {
         let page = """
             <!doctype html><canvas id=c width=32 height=32></canvas><video id=v width=100 height=60></video>
