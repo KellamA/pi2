@@ -128,6 +128,10 @@ final class RemoteConnection {
     @ObservationIgnored private var current: ChannelTransport?
     @ObservationIgnored private var session: SessionID?
     @ObservationIgnored private var lastSeen: Date?
+    /// The client's lines written while no channel carried the session, sent first on the next channel that carries the
+    /// same session. They are that session's alone: when it ends (`forgetSession`, which `stop` calls too), they go with
+    /// it, and their calls fail with its transport. Kept past a stop, they went at the first attach of a later Face ID
+    /// session, minutes or hours on, with no call waiting for their answers and nothing on the screen (#1284).
     @ObservationIgnored private var waiting: [Data] = []
     @ObservationIgnored private var lastAcked: UInt64 = 0
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "connection")
@@ -224,7 +228,8 @@ final class RemoteConnection {
     /// Ends the session (4.5): says so on the channel (`sessionEnd`), closes it and the relay's connection, and tries no
     /// more until `start`. An attach not yet sent never goes; one waiting for the Mac's answer, a move's or the
     /// connection's own, is answered, and a session the Mac opened or resumed on it ended there (#1139, #1169), the relay's
-    /// connection kept open for it if it went over the relay, for the answer's limit at most.
+    /// connection kept open for it if it went over the relay, for the answer's limit at most. The client's lines still
+    /// waiting for a channel never go: they were the session's (#1284).
     func stop() {
         runner?.cancel()
         runner = nil
@@ -245,8 +250,7 @@ final class RemoteConnection {
             try? move.to.send(.sessionEnd)
             move.to.close()
         }
-        session = nil
-        current?.end("The session ended.")
+        forgetSession("The session ended.")
         // An attach sent over the relay that waits for the Mac's answer reads it through the relay's connection, and ends
         // there the session the Mac opened on it (#1169); a channel over the relay sends its `sessionEnd` through it. The
         // connection stays open until both are done, at most for the answer's limit and a second, and nothing else goes
