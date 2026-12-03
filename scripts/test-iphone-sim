@@ -16,9 +16,10 @@ trap 'rm -rf "$T"' EXIT
 T=$(cd -P -- "$T" && pwd -P)
 
 mkdir -p "$T/repo/scripts" "$T/repo/iphone/pi2.xcodeproj" "$T/bin" "$T/home/Library" "$T/scratch" "$T/launchd-tmp"
-# Redirect only the test copy; the real script must not accept a caller's override of the deletion root.
+# Redirect only the test copy; the real script must not accept a caller's override of the deletion root or patience.
 sim="$T/repo/scripts/iphone-sim"
-sed 's|^launchd_tmp=/private/var/tmp$|launchd_tmp="$LAUNCHD_TMP"|' "$script" >"$sim"
+sed -e 's|^launchd_tmp=/private/var/tmp$|launchd_tmp="$LAUNCHD_TMP"|' \
+	-e 's|^discovery_seconds=120$|discovery_seconds=${DISCOVERY_SECONDS:-120}|' "$script" >"$sim"
 chmod +x "$sim"
 if grep -Fq '/private/var/tmp' "$sim"; then
 	echo "test-iphone-sim: the test copy still names the real launchd folder" >&2
@@ -62,6 +63,8 @@ reset_devices() {
 # never ends ignores TERM, and ends by itself after 30 seconds instead of 600. `spawn launchctl list` names SpringBoard with the pid each line of
 # $T/springboard gives in turn, the last one for good (100 with no file): a crash is a pid that changes; and takes the
 # seconds $T/spawn-seconds says on the clock, none without it; $T/spawn-hangs makes it never end.
+# $T/discovery-replies gives each `spawn launchctl print-disabled` a reply in turn, the last one for good:
+# hang, error (print a good listing but exit non-zero), missing (leave homed out), or good (the default).
 #
 # The clock: `date +%s` says the seconds in $T/clock, which only `sleep` and a slow spawn move on, so that every wait the
 # script bounds by the clock is checked in no time at all.
@@ -121,7 +124,19 @@ install | uninstall | ui) ;;
 # notifyutil -g answers with the state set last, as the simulator's own does.
 spawn)
 	if [[ $3 == launchctl && $4 == print-disabled && $5 == system ]]; then
-		jq -r 'to_entries[] | "\"\(.key)\" => \(if .value then "disabled" else "enabled" end)"' "$DEVICES.$2.running-overrides"
+		replies=${LOG%/*}/discovery-replies
+		reply=good
+		if [[ -s $replies ]]; then
+			IFS= read -r reply <"$replies"
+			(($(wc -l <"$replies") < 2)) || { tail -n +2 "$replies" >"$replies.new" && mv "$replies.new" "$replies"; }
+		fi
+		if [[ $reply == hang ]]; then
+			printf '%s\n' "$$" >>"${LOG%/*}/discovery-pids"
+			hang discovery-pid
+		fi
+		jq -r --arg reply "$reply" 'if $reply == "missing" then del(."com.apple.homed") else . end |
+			to_entries[] | "\"\(.key)\" => \(if .value then "disabled" else "enabled" end)"' "$DEVICES.$2.running-overrides" || exit
+		[[ $reply != error ]] || exit 1
 	elif [[ $3 == launchctl && $4 == list ]]; then
 		[[ ! -f $(dirname "$LOG")/spawn-hangs ]] || hang spawn-pid
 		slow=$(dirname "$LOG")/spawn-seconds
@@ -196,7 +211,9 @@ fail() {
 # run <description> <arguments...>: runs the script from $T with a clean log, as the caller would.
 case_name=
 status=0
+cases=0
 run() {
+	cases=$((cases + 1))
 	case_name=$1
 	shift
 	: >"$LOG"
@@ -362,6 +379,53 @@ expect_no_log "launchctl list"
 expect_log "launchctl print-disabled system"
 expect_log "nice -n 15 xcodebuild build-for-testing"
 expect_log "nice -n 15 xcodebuild test-without-building"
+# The live discovery check retries hangs and errors, but never accepts a failed listing or retries a missing job.
+expect_asks() {
+	local asks
+	asks=$(grep -c 'launchctl print-disabled system' "$LOG")
+	[[ $asks == "$1" ]] || fail "asked about discovery jobs $asks times, not $1"
+	! compgen -G "$T/scratch/iphone-sim-launchd.*" >/dev/null || fail "left a temporary launchd listing"
+}
+expect_stopped_asks() {
+	local pid
+	[[ $(wc -l <"$T/discovery-pids") -eq $1 ]] || fail "did not record $1 hung asks"
+	while IFS= read -r pid; do
+		! kill -0 "$pid" 2>/dev/null || fail "left a discovery ask running ($pid)"
+	done <"$T/discovery-pids"
+}
+echo 1 >"$T/sleep-seconds"
+: >"$T/discovery-pids"
+printf '%s\n' hang hang good >"$T/discovery-replies"
+run "discovery jobs answer after two hangs" appearance pi2-1 dark
+expect_status 0
+expect_asks 3
+expect_stopped_asks 2
+expect_log "simctl ui"
+: >"$T/discovery-pids"
+printf '%s\n' hang >"$T/discovery-replies"
+touch "$T/ignores-term"
+began=$(cat "$T/clock")
+DISCOVERY_SECONDS=23 run "discovery jobs never answer" appearance pi2-1 dark
+expect_status 1
+expect_err "could not check discovery jobs in $U1 (after 2 attempts in 23s: 2 timed out, 0 exited with an error)"
+expect_asks 2
+expect_stopped_asks 2
+[[ $(($(cat "$T/clock") - began)) == 23 ]] || fail "the last ask did not stop at the total deadline"
+expect_no_log "simctl ui"
+rm -f "$T/sleep-seconds" "$T/discovery-pids" "$T/ignores-term"
+printf '%s\n' error missing good >"$T/discovery-replies"
+run "discovery jobs answer with a job missing" appearance pi2-1 dark
+expect_status 1
+expect_err "discovery jobs not disabled in $U1 (com.apple.homed)"
+expect_asks 2
+expect_no_log "simctl ui"
+printf '%s\n' error good >"$T/discovery-replies"
+run "discovery jobs answer after an error" appearance pi2-1 dark
+expect_status 0
+expect_asks 2
+expect_log "simctl ui"
+rm "$T/discovery-replies"
+
 # An older device's overrides may be missing or have been put right by its runtime: preserve unrelated entries.
 run "shut down before checking an old device" shutdown pi2-1
 expect_status 0
@@ -377,6 +441,7 @@ run "boot when launchd ignores overrides" appearance pi2-1 dark
 expect_status 1
 expect_err "discovery jobs not disabled"
 expect_err "com.apple.tvremoted"
+expect_asks 1
 expect_no_log "simctl ui"
 rm "$T/ignore-overrides"
 run "shut down before checking a linked override file" shutdown pi2-1
@@ -795,4 +860,4 @@ if ((failures)); then
 	echo "test-iphone-sim: $failures failed" >&2
 	exit 1
 fi
-echo "test-iphone-sim: all passed"
+echo "test-iphone-sim: all $cases command cases passed"
