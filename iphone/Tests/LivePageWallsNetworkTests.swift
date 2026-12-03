@@ -218,7 +218,7 @@ extension LivePageWalls {
                     plain.navigationDelegate = asked
                     host.hold(plain)
                     plain.loadHTMLString(html, baseURL: URL(string: "http://127.0.0.1:9/")!)
-                    _ = await WallWait.until { await pageScript(plain, "return document.readyState") as? String == "complete" }
+                    await waitLoaded(plain)
                     _ = await pageScript(plain, script)
                     _ = await WallWait.until(10) { !asked.asked.isEmpty }
                     // A file: address from a page on the network is refused by WebKit before any delegate is asked.
@@ -264,7 +264,7 @@ extension LivePageWalls {
                 plain.uiDelegate = asked
                 host.hold(plain)
                 plain.loadHTMLString(html, baseURL: URL(string: "http://127.0.0.1:9/")!)
-                _ = await WallWait.until { await pageScript(plain, "return document.readyState") as? String == "complete" }
+                await waitLoaded(plain)
                 _ = await pageScript(plain, script)
                 _ = await WallWait.until(10) { asked.windows > 0 }
                 #expect(asked.windows > 0, "the control: \(name) asked for a window")
@@ -308,7 +308,7 @@ extension LivePageWalls {
                 plain.navigationDelegate = asked
                 host.hold(plain)
                 plain.loadHTMLString(html, baseURL: URL(string: "http://127.0.0.1:9/")!)
-                _ = await WallWait.until { await pageScript(plain, "return document.readyState") as? String == "complete" }
+                await waitLoaded(plain)
                 _ = await pageScript(plain, script)
                 _ = await WallWait.until(10) { asked.downloads > 0 }
                 #expect(asked.downloads > 0, "the control: \(name) was a download (\(asked.asked))")

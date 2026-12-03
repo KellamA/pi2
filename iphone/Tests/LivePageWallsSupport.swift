@@ -68,6 +68,7 @@ final class CountingChannel: PresentedFiles, @unchecked Sendable {
         case "png": "image/png"
         case "svg": "image/svg+xml"
         case "txt": "text/plain"
+        case "mp4": "video/mp4"
         default: "application/octet-stream"
         }
     }
@@ -329,8 +330,16 @@ func plainPage(_ html: String, base: URL, in host: WallHost, configure: (WKWebVi
     let view = WKWebView(frame: host.pageFrame, configuration: configuration)
     host.hold(view)
     view.loadHTMLString(html, baseURL: base)
-    _ = await WallWait.until { await pageScript(view, "return document.readyState") as? String == "complete" }
+    _ = await waitLoaded(view)
     return view
+}
+
+/// Waits until the page asked for has loaded: not the empty document a new web view starts with, which is complete
+/// before anything is loaded into it (a control's script run in that one finds nothing to act on).
+@MainActor
+@discardableResult
+func waitLoaded(_ view: WKWebView) async -> Bool {
+    await WallWait.until { await pageScript(view, "return document.readyState === 'complete' && location.href !== 'about:blank'") as? Bool == true }
 }
 
 /// The id of a view's web content process, through WebKit's `_webProcessIdentifier`, which is not public: in the test

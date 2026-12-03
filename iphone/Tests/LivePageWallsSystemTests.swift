@@ -59,6 +59,35 @@ func showSelectionMenu(_ view: WKWebView) async {
     edit?.dismissMenu()
 }
 
+/// A clip of a second, 64 pixels square, H.264 in an MP4: what a page's video plays.
+func makeClip() async throws -> Data {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("walls-clip-\(UUID().uuidString).mp4")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64])
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 64, kCVPixelBufferHeightKey as String: 64,
+    ])
+    writer.add(input)
+    guard writer.startWriting() else { throw writer.error ?? WallError.notMade }
+    writer.startSession(atSourceTime: .zero)
+    for frame in 0..<30 {
+        while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(10)) }
+        var buffer: CVPixelBuffer?
+        guard let pool = adaptor.pixelBufferPool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { throw WallError.notMade }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+            memset(base, Int32(frame * 8), CVPixelBufferGetDataSize(buffer))
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30))
+    }
+    input.markAsFinished()
+    await writer.finishWriting()
+    guard writer.status == .completed else { throw writer.error ?? WallError.notMade }
+    return try Data(contentsOf: url)
+}
+
 /// A window's pixels in `rect` (in points), drawn as the screen would show them: at the screen's own scale, since a
 /// picture drawn smaller blends each edge of the page into the rows beside it.
 @MainActor
@@ -294,53 +323,62 @@ extension LivePageWalls {
         /// `webkitEnterFullscreen` on a video made from a canvas's stream, or `requestFullscreen`; picture in picture is
         /// not there. A plain view (as the walled one was before #1294) plays it full screen in the system's player.
         @Test func aVideoNeverTakesTheScreen() async throws {
+            // A clip the test makes, and a video made from a canvas's stream.
             let page = """
-                <!doctype html><canvas id=c width=64 height=64></canvas><video id=v width=200 height=120></video><video id=w controls width=200 height=120></video>
+                <!doctype html><video id=f src="clip.mp4" controls loop muted width=200 height=120></video>
+                <canvas id=c width=64 height=64></canvas><video id=w controls width=200 height=120></video>
                 <script>
                 const c = document.getElementById('c'); const x = c.getContext('2d');
                 setInterval(() => { x.fillStyle = '#' + Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0'); x.fillRect(0, 0, 64, 64); }, 50);
-                document.getElementById('v').srcObject = c.captureStream(10);
                 document.getElementById('w').srcObject = c.captureStream(10);
                 </script>
                 """
-            // Full screen needs the video's size, which comes with its first frame.
-            let video = """
-                const v = document.getElementById('w');
-                await Promise.race([new Promise((r) => v.readyState >= 1 ? r() : v.addEventListener('loadedmetadata', r, { once: true })), new Promise((r) => setTimeout(r, 5000))]);
-                try { await Promise.race([v.play(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
-                try { v.webkitEnterFullscreen(); } catch {}
-                await new Promise((r) => setTimeout(r, 1000));
-                return String(v.webkitDisplayingFullscreen) + ' ' + v.hasAttribute('playsinline');
+            let play = """
+                const shown = [];
+                for (const id of ['f', 'w']) {
+                  const v = document.getElementById(id);
+                  try { await Promise.race([v.play(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
+                  try { v.webkitEnterFullscreen(); } catch {}
+                  await new Promise((r) => setTimeout(r, 1000));
+                  shown.push(String(v.webkitDisplayingFullscreen) + ' ' + v.hasAttribute('playsinline'));
+                }
+                return shown.join(', ');
                 """
             let element = "try { await document.documentElement.requestFullscreen(); return 'full screen' } catch (e) { return 'refused ' + e.name }"
+            let clip = try await makeClip()
             let host = try await WallHost()
             defer { host.close() }
-            // The control: in a plain view a video from a canvas's stream starts full screen only now and then in a
-            // simulator, so it is tried a few times, each in a view of its own; the first that takes the screen will do.
-            let plainVideo = "const v = document.getElementById('w'); try { await Promise.race([v.play(), new Promise((r) => setTimeout(r, 3000))]); } catch {} try { v.webkitEnterFullscreen(); } catch {} return 0"
-            for (name, script) in [("a video", plainVideo), ("the page", element)] {
-                var full = false
-                for _ in 0..<4 where !full {
-                    let plain = await plainPage(page, base: URL(string: "http://127.0.0.1:9/")!, in: host) {
-                        $0.allowsInlineMediaPlayback = false
-                        $0.preferences.isElementFullscreenEnabled = true
-                    }
-                    _ = await pageScript(plain, script)
-                    full = await WallWait.until(5) { onScreen().presented.contains { $0.contains("FullScreen") } }
-                    _ = await pageScript(plain, "try { document.getElementById('w').webkitExitFullscreen(); } catch {} try { await document.exitFullscreen(); } catch {} return 0", limit: 5)
-                    await dismissWhatPagesPutUp()
-                    plain.removeFromSuperview()
-                }
+            // The control: the same page in a plain view, as the walled view was before #1294 (no inline playback),
+            // with WebKit's element full screen on. Its files are read from a folder of its own.
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("walls-video-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            try Data(page.utf8).write(to: folder.appendingPathComponent("index.html"))
+            try clip.write(to: folder.appendingPathComponent("clip.mp4"))
+            for (name, script) in [("a video", play), ("the page", element)] {
+                let configuration = WKWebViewConfiguration()
+                configuration.websiteDataStore = .nonPersistent()
+                configuration.allowsInlineMediaPlayback = false
+                configuration.preferences.isElementFullscreenEnabled = true
+                let plain = WKWebView(frame: host.pageFrame, configuration: configuration)
+                host.hold(plain)
+                plain.loadFileURL(folder.appendingPathComponent("index.html"), allowingReadAccessTo: folder)
+                await waitLoaded(plain)
+                _ = await pageScript(plain, script)
+                let full = await WallWait.until(10) { onScreen().presented.contains { $0.contains("FullScreen") } }
                 #expect(full, "the control: \(name) went full screen in a plain view")
+                _ = await pageScript(plain, "for (const v of document.querySelectorAll('video')) { try { v.webkitExitFullscreen(); } catch {} } try { await document.exitFullscreen(); } catch {} return 0", limit: 5)
+                await dismissWhatPagesPutUp()
+                plain.removeFromSuperview()
             }
 
-            let channel = try CountingChannel(page: page)
+            let channel = try CountingChannel(page: page, more: ["clip.mp4": clip])
             defer { channel.remove() }
             let view = try await walledPage(channel, in: host)
             defer { view.close(); view.removeFromSuperview() }
             let windows = onScreen().windows
-            let played = await pageScript(view, video) as? String
-            #expect(played == "false true", "full screen, playsinline: \(played ?? "nil")")
+            let played = await pageScript(view, play) as? String
+            #expect(played == "false true, false true", "full screen and playsinline, of each: \(played ?? "nil")")
             let asked = await pageScript(view, element) as? String
             #expect(asked?.hasPrefix("refused") == true, "\(asked ?? "nil")")
             let absent = await pageScript(view, "const v = document.getElementById('w'); return [typeof v.webkitEnterFullscreen, typeof v.requestPictureInPicture, typeof v.webkitSetPresentationMode, typeof document.documentElement.requestFullscreen].join(' ')") as? String
@@ -364,7 +402,7 @@ extension LivePageWalls {
             let plain = MenuWritingView(frame: host.pageFrame, configuration: configuration)
             host.hold(plain)
             plain.loadHTMLString(page, baseURL: URL(string: "http://127.0.0.1:9/")!)
-            _ = await WallWait.until { await pageScript(plain, "return document.readyState") as? String == "complete" }
+            await waitLoaded(plain)
             await showSelectionMenu(plain)
             for title in ["Copy", "Share…", "Translate"] {
                 #expect(plain.built.contains(title), "the control: a plain view's selection menu has \(title) (\(plain.built))")
