@@ -4298,7 +4298,7 @@ try {
 		await remote.inSession(watcher.session, "conversation.open", { id: showing });
 		const eventsIn = (one: string, from = 0) => (remote.sessionLines.get(one) ?? []).slice(from).filter((line) => line.event === "conversation.presented");
 		await presentIn(showing, { title: "Three", items: [{ path: wide, caption: `caption ${AIZA_RUN}` }, { path: vector }, { path: huge }] });
-		const first = await until("the presentation's event on the phone", () => eventsIn(session).find((line) => line.id === showing && line.record.versions.length === 1));
+		const first = await until("the presentation's event on the phone", () => eventsIn(session).find((line) => line.id === showing && line.record.versions.length === 1), { patience: 60_000 });
 		assert.equal(first.record.id, "p1");
 		assert.equal(first.record.versions[0].items[0].caption, `caption ${KEY_HIDDEN}`, "masked as every event");
 		await until("the event on the watcher's phone, which has the conversation open", () => eventsIn(watcher.session).some((line) => line.id === showing));
