@@ -20,6 +20,7 @@ struct ConversationView: View {
     }
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var linkToMac: PhoneLink?
     @Environment(\.placement) private var placement
     @Environment(\.openRoute) private var openRoute
     @Environment(\.openURL) private var openURL
@@ -119,13 +120,16 @@ struct ConversationView: View {
                 question = nil
                 pictureFullscreen = false
             }
-            // The conversation's presentations, read each time the Mac is reached and followed while it is; a change sent
-            // while it was not was missed.
-            .task(id: PresentedFollow(conversation: conversationID, reachable: macReachable)) {
-                guard macReachable else { return }
+            // Wait for the initial transcript state so the store has a conversation to keep the list with. Read again
+            // on reconnect: a change sent while the Mac was out of reach was missed.
+            .task(id: PresentedFollow(conversation: conversationID, reachable: macReachable && state != nil)) {
+                guard macReachable, state != nil else { return }
                 guard PresentedReach.asksForTheList(session.connection) else { return presentations.unread(conversationID) }
                 let requests = requests
-                await presentations.follow(conversationID, list: { try await requests.presentedList() }, events: session.presentedEvents)
+                let store = linkToMac?.store
+                await presentations.follow(conversationID, list: { try await requests.presentedList() }, events: session.presentedEvents) {
+                    store?.keepPresentations($0, in: conversationID)
+                }
             }
             .sheet(item: $question) { opened in
                 ConversationQuestionCard(needID: opened.id, conversationID: conversationID, samples: sampleNeeds)
@@ -228,10 +232,11 @@ struct ConversationView: View {
         #if DEBUG
         if case .presented = ConversationSample.current { return ConversationSample.presentedRecords }
         #endif
-        return presentations.records
+        return presentations.forPage(conversationID, reachable: macReachable, store: linkToMac?.store)
     }
 
     private var presentedAsks: PresentedPictureQueue.Records {
+        guard macReachable else { return .unread }
         #if DEBUG
         if case .presented = ConversationSample.current { return .read(ConversationSample.presentedRecords) }
         #endif

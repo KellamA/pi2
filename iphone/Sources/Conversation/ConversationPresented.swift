@@ -167,8 +167,8 @@ final class PresentedPictureQueue {
 }
 
 /// A conversation's presentations as the Mac lists them (`presented.list`) and then changes them
-/// (`conversation.presented`), for the page's cards and for checking what the page asks. Kept while the screen shows the
-/// conversation, and read again each time the Mac is reached, since a change sent while it was not was missed.
+/// (`conversation.presented`), for the page's cards and for checking what the page asks. Only this live list authorizes
+/// picture requests. The store keeps records separately for drawing the cards when the Mac can't be reached.
 @MainActor
 @Observable
 final class ConversationPresentations {
@@ -182,6 +182,12 @@ final class ConversationPresentations {
     private(set) var records: [String: PresentationRecord] = [:]
     private(set) var reading = Reading.notYet
     @ObservationIgnored private var followed: Int?
+
+    /// What the page can draw. A sealed snapshot is not authority to fetch a picture; only the live list is.
+    func forPage(_ conversation: Int, reachable: Bool, store: PhoneStore?) -> [String: PresentationRecord] {
+        if !reachable, let store { return store.presentations(in: conversation) }
+        return followed == conversation ? records : [:]
+    }
 
     /// What the page's asks are checked against.
     var forAsks: PresentedPictureQueue.Records {
@@ -202,7 +208,10 @@ final class ConversationPresentations {
     /// Reads the list and follows its changes until the task is cancelled (the screen goes, or the Mac is out of reach).
     /// The changes are followed before the list is asked for, so that one made while it is read is not missed: what they
     /// bring is newer than the list.
-    func follow(_ conversation: Int, list: () async throws -> [PresentationRecord], events: ConversationPresentedEvents) async {
+    func follow(
+        _ conversation: Int, list: () async throws -> [PresentationRecord], events: ConversationPresentedEvents,
+        keep: ([String: PresentationRecord]) -> Void = { _ in }
+    ) async {
         if followed != conversation {
             followed = conversation
             records = [:]
@@ -218,13 +227,18 @@ final class ConversationPresentations {
             guard !Task.isCancelled else { return }
             records = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             reading = .read
+            keep(records)
         } catch {
             guard !Task.isCancelled else { return }
             // A list read before stays: it is the Mac's, and the changes that follow still come.
             if reading != .read { reading = .refused }
         }
         for await record in updates {
+            guard !Task.isCancelled else { return }
             records[record.id] = record
+            // The store's recording transport also sees events. An event buffered while the list was read may have
+            // arrived at the store first; put the newer records back after keeping the list.
+            if reading == .read { keep(records) }
         }
     }
 }

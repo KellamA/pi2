@@ -1,3 +1,4 @@
+import CryptoKit
 import EngineKit
 import Foundation
 import PiModels
@@ -410,19 +411,26 @@ struct PresentedTests {
             window.isHidden = true
         }
 
+        let (folderOnDisk, key, beforeRelaunch) = makeStore()
+        defer { try? folderOnDisk.remove() }
+        cacheConversation(in: beforeRelaunch)
         let records = try Fixture.records()
-        let versions = try #require(Fixture.p1["versions"] as? [[String: Any]])
-        let details = versions[1]
+        beforeRelaunch.keepPresentations(records, in: 9)
+        beforeRelaunch.close()
+        let relaunched = PhoneStore(folder: folderOnDisk)
+        relaunched.open(key: key)
+        let offlineRecords = ConversationPresentations().forPage(9, reachable: false, store: relaunched)
+        #expect(offlineRecords == records)
         let entries: [[String: Any]] = [
             ["id": 1, "kind": "user", "text": "Show me the sign-in screen."],
+            // Still waiting: there is no completed result from which the page could rebuild this card.
             ["id": 2, "kind": "assistant", "text": "", "toolCalls": [["callId": "call-2", "name": "present", "arguments": ["title": "Sign-in screen"]]]],
-            ["id": 3, "kind": "tool", "callId": "call-2", "name": "present", "isError": false, "text": "Presented.", "details": details.merging(["presentation": "p1"]) { $1 }],
         ]
         let items = try JSONDecoder().decode([Item].self, from: JSONSerialization.data(withJSONObject: entries))
         var content = ConversationPageContent(
             conversationID: 9, items: items, earlier: 0, state: try Self.state(),
             names: TranscriptFeed.Names(conversationId: 9, agentName: "Forge", mcp: [:], agents: [], apps: [:]),
-            presented: records, presentedAsks: .read(records), macReachable: false
+            presented: offlineRecords, presentedAsks: .unread, macReachable: false
         )
         bridge.show(content)
         try #require(try await eventually(Self.patience) { view.isReady }, "the page never said it was ready")
@@ -442,6 +450,7 @@ struct PresentedTests {
         #expect(seen.fetched.isEmpty, "nothing asked for while the Mac is out of reach")
 
         content.macReachable = true
+        content.presentedAsks = .read(records)
         bridge.show(content)
         #expect(try await eventually { seen.fetched == [ref("p1", 2, 0)] })
         var state = ""
@@ -460,6 +469,73 @@ struct PresentedTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(notice == ConversationQuestion.notWaiting)
+    }
+
+    @Test func liveRecordsStayWithTheirConversationWhenReachIsLost() async throws {
+        let (folder, _, store) = makeStore()
+        defer { try? folder.remove() }
+        cacheConversation(in: store)
+        let before = ConversationPresentations()
+        let records = try Fixture.records()
+        let events = ConversationPresentedEvents()
+        let read = Task {
+            await before.follow(9, list: { Array(records.values) }, events: events) {
+                store.keepPresentations($0, in: 9)
+            }
+        }
+        defer { read.cancel() }
+        try #require(try await eventually { before.reading == .read })
+        #expect(before.forPage(9, reachable: true, store: store) == records)
+        let line = try JSONSerialization.data(withJSONObject: ["event": "conversation.presented", "id": 9, "record": Fixture.p2])
+        store.take(lines: line)
+        read.cancel()
+        #expect(before.forPage(9, reachable: false, store: store) == ["p1": try Fixture.record(Fixture.p1), "p2": try Fixture.record(Fixture.p2)])
+        #expect(before.forPage(30, reachable: false, store: store).isEmpty)
+        #expect(!String(decoding: store.cache.stateLines, as: UTF8.self).contains("conversation.presented"), "a conversation's records are not global replay events")
+    }
+
+    @Test(arguments: [PhoneStore.Wipe.unpaired, .revoked]) func unlinkForgetsPresentations(reason: PhoneStore.Wipe) throws {
+        let (folder, key, store) = makeStore()
+        defer { try? folder.remove() }
+        cacheConversation(in: store)
+        let records = try Fixture.records()
+        store.keepPresentations(records, in: 9)
+        store.saveNow()
+        let sealed = try Data(contentsOf: folder.url.appending(path: PhoneStore.cacheFile))
+        #expect(sealed.range(of: Data("Sign-in screen".utf8)) == nil)
+        #expect(store.presentations(in: 9) == records)
+        store.wipe(reason)
+        store.keepPresentations(records, in: 9)
+        #expect(store.presentations(in: 9).isEmpty)
+        let relaunched = PhoneStore(folder: folder)
+        relaunched.open(key: key)
+        #expect(relaunched.presentations(in: 9).isEmpty)
+        #expect(!folder.has(PhoneStore.cacheFile))
+    }
+
+    @Test func archivedRecordsStayButUnlistedRecordsGo() throws {
+        let (folder, _, store) = makeStore()
+        defer { try? folder.remove() }
+        cacheConversation(in: store)
+        let records = try Fixture.records()
+        store.keepPresentations(records, in: 9)
+        store.take(lines: Data(#"{"event":"library","conversations":[],"archived":[{"id":9}]}"#.utf8))
+        #expect(store.presentations(in: 9) == records)
+        store.take(lines: Data(#"{"event":"library","conversations":[],"archived":[]}"#.utf8))
+        store.keepPresentations(records, in: 9) // An in-flight list must not bring a deleted conversation back.
+        #expect(store.presentations(in: 9).isEmpty)
+    }
+
+    private func makeStore() -> (StoreFolder, SymmetricKey, PhoneStore) {
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        let key = SymmetricKey(size: .bits256)
+        let store = PhoneStore(folder: folder)
+        store.open(key: key)
+        return (folder, key, store)
+    }
+
+    private func cacheConversation(in store: PhoneStore) {
+        store.take(lines: Data(#"{"event":"conversation","id":9,"reset":true,"items":[],"state":{}}"#.utf8))
     }
 
     #if DEBUG

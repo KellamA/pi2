@@ -74,7 +74,7 @@ The contract keeps the conversation's page from answering anything: it shows wha
 - **Recommended: a button opens the phone's own answer card.** Tapping "Use B" (or any of the card's buttons) opens, over the conversation, the same card Needs you has for that question. The phone draws it from the Mac's list of what waits, never from the page, with the choices as buttons, a field for words, and the pictures small. The person taps their choice there. That is the second tap, and it is pi²'s own. The page names only which question; the phone checks it is one waiting in this conversation.
 - **Under Needs you**, the same card shows the presentation's pictures small, as the Mac's does, and a tap on one opens it full screen.
 - **A notification** for the question is a decision's, as today: it opens pi² on the card.
-- **While the Mac is asleep**, the card shows the question and its choices from the phone's last copy, without pictures, and the answer waits in the relay's mailbox for a day, as any decision's does.
+- **While the Mac is asleep**, the card shows the question and its choices from the phone's last sealed records, even after relaunch. A picture fetched in the current visit may still be there; pictures are not written to the store. The answer waits in the Outbox and can go through the relay's mailbox for a day, as any decision's does.
 - **Not recommended:** leaving the card's buttons to say "Answer it under Needs you" (today's behaviour), which sends the person away from the pictures to answer.
 
 ## Versions
