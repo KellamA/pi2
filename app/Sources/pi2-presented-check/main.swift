@@ -17,6 +17,9 @@
 //   printing are answered at once, with the person's click too; what would ask for a permission or put up the
 //   system's own sheets is not there to call, in any frame. It never calls the camera, the microphone or the location
 //   itself, so that a page that could would not put a prompt on this Mac's screen during the check.
+// - What the phone added (#1294): push, speech, the wake lock, the badge, the media session and contacts are not there;
+//   `execCommand` copies, cuts and pastes nothing; a video plays inline with no way to full screen; a file input asks
+//   for no file by any way a page has, while each reaches a plain view's delegate (Phone.swift).
 // - The live view has no message handler; the offscreen one's takes strings from its own main frame alone.
 // - A page draws, with its own files, scripts, inline styles and storage; a blank one is said to be blank; a page whose
 //   process ends is drawn again once.
@@ -211,6 +214,7 @@ func run(pictures: URL?) async {
     await navigations(listener: listener, net: net)
     await dnsPrefetch()
     await panels(listener: listener, net: net)
+    await phoneAdditionsHold()
     await messageHandlers()
     await processEnds()
     await networkSwitch(listener: listener, net: net)

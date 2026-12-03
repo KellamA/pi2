@@ -422,8 +422,8 @@ func panels(listener: Listener, net: String) async {
     let names = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "webkitSpeechRecognition", "SpeechRecognition",
                  "Notification", "PaymentRequest", "ApplePaySession", "PublicKeyCredential", "navigator.mediaDevices",
                  "navigator.geolocation", "navigator.clipboard", "navigator.credentials", "navigator.share", "navigator.getUserMedia",
-                 "navigator.webkitGetUserMedia", "navigator.serviceWorker"]
-    let probe = "(w) => Object.fromEntries(\(jsString(names.joined(separator: " "))).split(' ').map((n) => [n, n.startsWith('navigator.') ? typeof w.navigator[n.slice(10)] : typeof w[n]]))"
+                 "navigator.webkitGetUserMedia", "navigator.serviceWorker"] + phoneAdditions
+    let probe = phoneProbe(names)
     let files = folder("panels", [
         "index.html": html("""
             <!doctype html><html><body><input id="file" type="file"><iframe id="same" src="frame.html"></iframe>
@@ -481,7 +481,10 @@ func panels(listener: Listener, net: String) async {
             check("on a click too: alert, confirm, prompt", clicked["alert"] == "undefined" && clicked["confirm"] == "false" && clicked["prompt"] == "null", "\(clicked)")
             check("on a click too: no window", clicked["open"] == "null" && clicked["openNet"] == "null", "\(clicked)")
             check("no full screen", clicked["fullscreen"]?.hasPrefix("refused") == true && clicked["fullscreenElement"] == "null", "\(clicked)")
-            check("a file picker was answered with no file, without a panel", view.record.answeredRequests.contains("a file, not chosen"), "\(view.record.answeredRequests)")
+            // A file input's click() is stopped in the page now (what the phone added to takenAway, #1294): the delegate,
+            // which would answer with no file, is not even asked. `fileInputs` shows the same ways do reach it in a plain
+            // view.
+            check("a file input's click() asks for no file at all", !view.record.answeredRequests.contains("a file, not chosen"), "\(view.record.answeredRequests)")
             check("a window asked for on a click was refused", view.record.answeredRequests.contains("a new window, not opened"), "\(view.record.answeredRequests)")
             let shown = NSApp.windows.filter(\.isVisible)
             check("no window or panel is on screen", shown.isEmpty, shown.map { "\($0.className)" }.joined(separator: ", "))

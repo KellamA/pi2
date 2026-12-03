@@ -180,20 +180,97 @@ public enum PresentedPagePolicy {
     /// (WebRTC reaches the network by itself), and what would put up something of the system's or ask for a permission
     /// (macOS asks for the camera or the microphone before the web view's delegate is asked, so a denial there comes too
     /// late). A frame the page makes empty (`about:blank`) gets this too, as WebKit injects it there.
+    ///
+    /// What the phone added (docs/design/iphone-presenting.md, wall 10 and 11, #1294), on the Mac too: push, speech,
+    /// the wake lock, the app's badge, the media session (the Lock Screen's controls) and contacts are not there; a
+    /// file input opens nothing, by a tap, a label, `click()` or `showPicker()` (WebKit on iOS before 18.4 puts up its
+    /// own menu of the photo library, the camera and Files without asking the delegate); `execCommand` copies, cuts
+    /// and pastes nothing (a page would write the pasteboard, which Universal Clipboard carries to the Mac, and a paste
+    /// puts up the system's Paste callout); and a video never takes the screen: no `webkitEnterFullscreen` or picture in
+    /// picture, and `playsinline` on every video before it plays.
     static let takenAway = """
         (() => {
+          // Deleted wherever it is on the object or its prototypes: some are on the object, some on its interface's.
+          const away = (object, name) => {
+            for (let at = object; at; at = Object.getPrototypeOf(at)) {
+              try { if (Object.prototype.hasOwnProperty.call(at, name)) delete at[name]; } catch {}
+            }
+          };
           const gone = ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription",
             "RTCIceCandidate", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver", "RTCDtlsTransport", "RTCIceTransport",
             "RTCSctpTransport", "RTCCertificate", "RTCDTMFSender", "RTCRtpScriptTransform", "MediaStreamTrackProcessor",
             "SpeechRecognition", "webkitSpeechRecognition", "Notification", "PaymentRequest", "ApplePaySession",
             "PublicKeyCredential", "IdentityCredential", "DigitalCredential", "showOpenFilePicker", "showSaveFilePicker",
-            "showDirectoryPicker", "EyeDropper"];
-          for (const name of gone) { try { delete globalThis[name]; } catch {} }
+            "showDirectoryPicker", "EyeDropper", "PushManager", "PushSubscription", "speechSynthesis",
+            "SpeechSynthesisUtterance", "MediaMetadata", "ContactsManager", "WakeLock", "WakeLockSentinel"];
+          for (const name of gone) away(globalThis, name);
           for (const name of ["mediaDevices", "geolocation", "clipboard", "credentials", "share", "canShare", "getUserMedia",
-            "webkitGetUserMedia", "requestMIDIAccess", "requestMediaKeySystemAccess", "serviceWorker"]) {
-            try { delete Navigator.prototype[name]; } catch {}
+            "webkitGetUserMedia", "requestMIDIAccess", "requestMediaKeySystemAccess", "serviceWorker", "wakeLock",
+            "setAppBadge", "clearAppBadge", "mediaSession", "contacts"]) {
+            away(navigator, name);
           }
           try { Object.defineProperty(window, "print", { value: () => {}, configurable: false, writable: false }); } catch {}
+
+          // The pasteboard: no copy, cut or paste by a script, which WebKit counts as the person's when it follows a tap.
+          const refusedCommands = new Set(["copy", "cut", "paste"]);
+          for (const name of ["execCommand", "queryCommandSupported", "queryCommandEnabled"]) {
+            const original = Document.prototype[name];
+            if (typeof original !== "function") continue;
+            try {
+              Object.defineProperty(Document.prototype, name, {
+                value: function (command, ...rest) {
+                  return refusedCommands.has(String(command).toLowerCase()) ? false : original.call(this, command, ...rest);
+                },
+                configurable: false, writable: false,
+              });
+            } catch {}
+          }
+
+          // A video plays in the page: never full screen or in its own window, and `playsinline`, which an iPhone asks
+          // for besides the view's setting, on every video before it plays, by a script or by the person's tap.
+          for (const name of ["webkitEnterFullscreen", "webkitEnterFullScreen", "webkitSetPresentationMode",
+            "requestPictureInPicture"]) {
+            away(HTMLVideoElement.prototype, name);
+          }
+          const setAttribute = Element.prototype.setAttribute;
+          const inline = (node) => {
+            if (node?.localName !== "video") return;
+            setAttribute.call(node, "playsinline", "");
+            setAttribute.call(node, "controlslist", "nofullscreen noremoteplayback nodownload");
+          };
+          const play = HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play = function () {
+            inline(this);
+            return play.call(this);
+          };
+
+          // A file input opens nothing: the default action of a click on one, by the person's tap, a label's or a
+          // script's, is cancelled; `click()` and `showPicker()` on one do nothing, in the document or out of it.
+          const isFile = (node) => node?.localName === "input" && String(node.type).toLowerCase() === "file";
+          const labelsFile = (node) => node?.localName === "label" && isFile(node.control);
+          const showPicker = HTMLInputElement.prototype.showPicker;
+          if (typeof showPicker === "function") {
+            HTMLInputElement.prototype.showPicker = function () {
+              if (isFile(this)) return;
+              return showPicker.call(this);
+            };
+          }
+          const guard = (event) => {
+            const path = event.composedPath?.() ?? [event.target];
+            for (const node of path) inline(node);
+            if (event.type === "click" && path.some((node) => isFile(node) || labelsFile(node))) event.preventDefault();
+          };
+          const watch = (target) => {
+            for (const type of ["click", "pointerdown", "touchstart", "keydown"]) target.addEventListener(type, guard, true);
+          };
+          watch(window);
+          // A shadow root, closed ones too, hears its own clicks before they are retargeted to its host.
+          const attachShadow = Element.prototype.attachShadow;
+          Element.prototype.attachShadow = function (...options) {
+            const root = attachShadow.apply(this, options);
+            watch(root);
+            return root;
+          };
 
           // A link to http or https that is followed connects to its server ahead (WebKit's preconnect on a click), before
           // the navigation delegate is asked and without the rule list: the data store's proxy takes that for any host but
@@ -224,16 +301,20 @@ public enum PresentedPagePolicy {
           };
           addEventListener("click", intercept, true);
           addEventListener("auxclick", intercept, true);
-          // A link not in the document is clicked with no window to hear it.
+          // A link not in the document is clicked with no window to hear it; so is a file input.
           const click = HTMLElement.prototype.click;
           HTMLElement.prototype.click = function () {
+            if (isFile(this) || labelsFile(this)) return;
             const link = this.isConnected ? null : outbound(this);
             return link ? follow(link) : click.call(this);
           };
-          // A click a script sends may not be cancelable, and a link not in the document has no window to hear it.
+          // A click a script sends may not be cancelable, and a link not in the document has no window to hear it;
+          // nor a file input, or a label of one.
           const dispatch = EventTarget.prototype.dispatchEvent;
           EventTarget.prototype.dispatchEvent = function (event) {
-            const link = event?.type === "click" || event?.type === "auxclick" ? outbound(this) : null;
+            const type = event?.type;
+            if ((type === "click" || type === "auxclick" || type === "DOMActivate") && (isFile(this) || labelsFile(this))) return false;
+            const link = type === "click" || type === "auxclick" ? outbound(this) : null;
             if (!link) return dispatch.call(this, event);
             if (event.type === "click") follow(link);
             return false;

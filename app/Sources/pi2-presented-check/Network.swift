@@ -218,9 +218,9 @@ func networkSwitch(listener: Listener, net: String) async {
         let clicked = await js(view, "try { await document.documentElement.requestFullscreen(); return 'full screen'; } catch (e) { return 'refused'; }") as? String
         check("no full screen", clicked == "refused", clicked ?? "")
         _ = await js(view, "return window.gesture()")
-        _ = await until("the file picker and the download are answered", {
-            view.record.answeredRequests.contains("a file, not chosen") && view.record.answeredRequests.contains("a download, not made")
-        })
+        _ = await until("the download is answered", { view.record.answeredRequests.contains("a download, not made") })
+        // The file input is stopped in the page (what the phone added, #1294): no file is even asked for.
+        check("no file is asked for", !view.record.answeredRequests.contains("a file, not chosen"), "\(view.record.answeredRequests)")
         let before = listener.counts
         _ = await js(view, "location.href = \(jsString(net + "/away")); return 0")
         guard await until("the navigation away is stopped and said", { !stopped.isEmpty }) else { return }

@@ -17,6 +17,9 @@ final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
     var onNotFound: (String) -> Void = { _ in }
     /// The Content-Security-Policy every response carries: the network-off one unless the view was made with the network.
     let policy: String
+    /// Set when the view is closed: from then on every request is not found, and nothing more is asked of the files'
+    /// source, whatever the page goes on doing (a page that spins or reloads itself may outlive its view).
+    var isClosed = false
 
     init(page: PresentedPage, source: any PresentedFiles, origin: String, policy: String = PresentedPagePolicy.contentSecurityPolicy) {
         self.origin = origin
@@ -31,6 +34,7 @@ final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         stopped.remove(id)
+        guard !isClosed else { return respond(task, url: task.request.url ?? URL(string: "\(PresentedPagePolicy.scheme)://\(origin)/")!, status: 404, type: "text/plain", body: Data()) }
         guard let url = task.request.url else { return notFound(task, "(no address)") }
         guard let path = PresentedPagePolicy.manifestPath(of: url, origin: origin), let file = files[path] else {
             return notFound(task, shown(url))
@@ -38,7 +42,7 @@ final class PresentedSchemeHandler: NSObject, WKURLSchemeHandler {
         Task { @MainActor in
             let data = try? await source.bytes(of: file)
             guard !stopped.contains(id) else { return }
-            guard let data, data.count == file.size else { return notFound(task, path) }
+            guard !isClosed, let data, data.count == file.size else { return notFound(task, path) }
             respond(task, url: url, status: 200, type: file.mimeType, body: data)
         }
     }
