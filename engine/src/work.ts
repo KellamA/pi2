@@ -524,6 +524,22 @@ function showAnswer(item: WorkItem, name: (id: string) => string): string {
 	return lines.join("\n");
 }
 
+/**
+ * `work` `list` and `show` as the orchestrator is answered them, with the same `states`, `cursor` and `id`: for a side
+ * chat's `project_read` (sidechat.ts, docs/projects.md 6.7), which reads the work list and changes nothing. `show` cuts
+ * an item's text and notes: they are given `mask` first, so that a key across a cut is masked whole. `list` cuts nothing.
+ */
+export async function readWork(engine: Engine, project: Project, action: "list" | "show", args: { states?: unknown; cursor?: unknown; id?: unknown }, mask: (text: string) => string): Promise<string> {
+	const names = (id: string) => engine.agents()[id]?.name ?? id;
+	if (action === "show") {
+		const item = await backendFor(engine, project).show(project, numberId(args.id));
+		const masked = { ...item, title: mask(item.title), text: mask(item.text), result: item.result === null ? null : mask(item.result), notes: item.notes.map((note) => ({ ...note, text: mask(note.text) })) };
+		return showAnswer(masked, names);
+	}
+	const asked = listAsked(project, args.states, args.cursor);
+	return listAnswer(project, await backendFor(engine, project).list(project, { states: asked.work }), names, asked);
+}
+
 const tierWords = (item: WorkItem) => isWorkTier(item.tier) ? `tier ${item.tier}` : "no tier";
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 

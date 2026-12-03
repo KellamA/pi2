@@ -573,6 +573,44 @@ function keepInListing(project: Project, item?: WorkItem, pull?: PullRequest): v
 	announce();
 }
 
+/** How many characters of a pull request's text, and of each of its last five comments, a side chat is given (6.7). */
+const PULL_TEXT_SHOWN = 4_000;
+const PULL_COMMENT_SHOWN = 1_000;
+const PULL_COMMENTS_SHOWN = 5;
+
+/**
+ * One pull request of `project`'s repository, read as `github.show { pull: true }` reads it, in plain lines: for a side
+ * chat's `project_read` (sidechat.ts, docs/projects.md 6.7). It writes nothing but the listing's cache (github.json).
+ * Its text and each comment are given `mask` before they are cut, so that a key across a cut is masked whole.
+ */
+export async function pullLines(project: Project, number: number, mask: (text: string) => string): Promise<string> {
+	const read = await noting(project, viewPull(project, number));
+	await readMirror();
+	const pull = pullOf(read, intentsOf(project), mirror.projects[project.id]?.openedBy);
+	keepInListing(project, undefined, pull);
+	const clip = (text: string, most: number) => (text.length <= most ? text : `${text.slice(0, most).trimEnd()} … (${text.length - most} more characters)`);
+	const state = pull.state === "open" ? (pull.draft ? "open, a draft" : "open") : pull.state;
+	const checks = pull.checks === "none" ? "no checks" : `checks ${pull.checks}`;
+	const newest = [...pull.findings].sort((one, other) => one.at - other.at).at(-1);
+	const review = newest === undefined ? "no review from an agent" : `${VERDICTS[newest.verdict].toLowerCase()} by ${newest.agentName}`;
+	const mergeable = pull.mergeable === "yes" ? "it can be merged" : pull.mergeable === "no" ? "it cannot be merged as it is (a conflict)" : "whether it can be merged is not known yet";
+	const lines = [
+		`#${pull.number} ${pull.title.replace(/\s+/g, " ").trim()}`,
+		`${state}; ${pull.head} into ${pull.base}; by ${pull.author || "someone"}; ${pull.url}`,
+		`${checks}; ${review}; ${mergeable}.`,
+		...pull.failingChecks.map((check) => `Failed: ${check.name}${check.url === "" ? "" : ` ${check.url}`}`),
+	];
+	const body = (read.body ?? "").trim();
+	lines.push("", body === "" ? "(no text)" : clip(mask(body), PULL_TEXT_SHOWN));
+	const comments = (read.comments ?? []).slice(-PULL_COMMENTS_SHOWN);
+	if (comments.length > 0) {
+		const all = read.comments?.length ?? 0;
+		lines.push("", all > comments.length ? `The last ${comments.length} of its ${all} comments:` : `Its comments (${comments.length}):`);
+		for (const comment of comments) lines.push(`- ${comment.author?.login ?? "someone"}, ${comment.createdAt ?? ""}: ${clip(mask((comment.body ?? "").trim()), PULL_COMMENT_SHOWN)}`);
+	}
+	return lines.join("\n");
+}
+
 // ---- The listing (github.json)
 
 let listingFile = "";

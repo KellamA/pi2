@@ -517,11 +517,28 @@ public final class EngineSession<Draft: MessageDraft> {
 
     private struct Envelope: Decodable {
         let event: String?
+        /// Whether the line has an `event` key at all, whatever its value: such a line is an event, never a reply, though
+        /// it carries an `id` (#1254, item 117).
+        let carriesEvent: Bool
         let id: Int?
         let error: String?
         /// Beside `error`, what a refusal carries for the app to act on (docs/projects.md, 4.1).
         let data: [String: JSONValue]?
         let result: JSONValue?
+
+        private enum CodingKeys: String, CodingKey {
+            case event, id, error, data, result
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            carriesEvent = container.contains(.event)
+            event = try container.decodeIfPresent(String.self, forKey: .event)
+            id = try container.decodeIfPresent(Int.self, forKey: .id)
+            error = try container.decodeIfPresent(String.self, forKey: .error)
+            data = try container.decodeIfPresent([String: JSONValue].self, forKey: .data)
+            result = try container.decodeIfPresent(JSONValue.self, forKey: .result)
+        }
     }
     private struct LibraryEvent: Decodable {
         let conversations: [ConversationSummary]
@@ -757,7 +774,11 @@ public final class EngineSession<Draft: MessageDraft> {
                     extras["local"] = local.replacingDownload(download)
                 }
             default:
-                guard let id = envelope.id, let continuation = pending.removeValue(forKey: id) else { return }
+                // A reply is a line with no `event`. An event this app does not know (a newer engine's, or one the phone's
+                // cache kept and replays) may carry a top-level `id`, and must not settle the call that has that number
+                // (#1254, item 117): the engine's own events with one (`conversation`, `conversation.older`,
+                // `conversation.presented`) each have a case above, and none of them is a reply.
+                guard !envelope.carriesEvent, let id = envelope.id, let continuation = pending.removeValue(forKey: id) else { return }
                 if let error = envelope.error {
                     continuation.resume(throwing: EngineError(message: error, data: envelope.data))
                 } else {

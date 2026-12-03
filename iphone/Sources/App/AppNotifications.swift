@@ -54,6 +54,9 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// A tap or a button opens pi² on the card it came from; doing what a button chose is P22's (#691).
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        // A local share reminder just brings pi² forward, where the usual share pickup runs.
+        let request = response.notification.request
+        if request.identifier == ShareReminder.identifier, request.trigger == nil { return }
         let tapped = PushResponse(response)
         await MainActor.run {
             surfaces?.pushTapped(tapped)

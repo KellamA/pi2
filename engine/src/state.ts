@@ -166,6 +166,11 @@ export type Meta = {
 	 * its agent's; a scripted caller, a test say, can. An engine before #726 reads past it.
 	 */
 	ownModel?: true;
+	/**
+	 * A side chat of this project (docs/projects.md 6.7, #1271, sidechat.ts): then no `agentId`, `projectId`, `parent` or
+	 * `chat`, so that nothing that reads `projectId` takes it for one of the project's conversations.
+	 */
+	sideChat?: { projectId: string };
 };
 
 /**

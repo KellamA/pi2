@@ -130,7 +130,9 @@ struct ChatView: View {
                 transcript
                 if !requests.isEmpty {
                     ConversationRequests(requests, availableHeight: heightAboveComposer) { item in
-                        InboxCard(engine: engine, item: item, showsSource: true)
+                        // The Inbox calls a waiting `present` a question; Needs you sends its decision with the same id.
+                        let decision = engine.needs.first { $0.id == item.id && $0.blocking && $0.kind == "decision" }
+                        InboxCard(engine: engine, item: item, showsSource: true, decision: decision)
                             .padding(.horizontal, inset).padding(.top, 8)
                     }
                     .frame(maxWidth: isChat ? ChatColumn.width : .infinity)

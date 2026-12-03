@@ -2101,6 +2101,147 @@ html.narrow .pa-item figcaption {
 	font-size: 13px;
 }
 
+/*
+ * The phone's form of a presentation (#1213): the line under a page's picture, the question's button for words, which
+ * opens the phone's answer card as the choices do, and the full screen's foot with its versions. The Mac's page never
+ * has these elements.
+ */
+.pa-page-line,
+.pa-open-note {
+	margin: 4px 0 0;
+	font-size: 12px;
+	line-height: 1.4;
+	color: var(--tx3);
+}
+
+.present-words {
+	display: block;
+	width: 100%;
+	min-height: 38px;
+	margin-top: 8px;
+	padding: 8px 11px;
+	border: 1px solid var(--line2);
+	border-radius: 9px;
+	background: transparent;
+	color: var(--tx3);
+	font: inherit;
+	font-size: 15px;
+	text-align: left;
+	cursor: pointer;
+}
+
+/* A phone that opens pages (#1294): Open the page under a page's picture, dimmed while the Mac is out of reach. */
+.pa-open {
+	margin-top: 8px;
+}
+
+.pa-open .pa-open-page {
+	display: block;
+	width: 100%;
+	min-height: 38px;
+	border-radius: 9px;
+	font-size: 15px;
+}
+
+#lightbox .pa-open .pa-open-page {
+	border-color: transparent;
+	background: var(--acc);
+	color: var(--on-acc);
+	font-weight: 600;
+}
+
+#lightbox .pa-open .pa-open-page:disabled {
+	opacity: 0.45;
+	cursor: default;
+}
+
+#lightbox .pa-open-note {
+	color: rgba(255, 255, 255, 0.75);
+}
+
+html.narrow #lightbox.gallery {
+	padding-bottom: calc(132px + env(safe-area-inset-bottom));
+}
+
+/* Room for Open the page in the foot, and the line under it while the Mac is out of reach. */
+html.narrow #lightbox.gallery:has(.pa-open) {
+	padding-bottom: calc(184px + env(safe-area-inset-bottom));
+}
+
+html.narrow #lightbox.gallery:has(.pa-open-note) {
+	padding-bottom: calc(206px + env(safe-area-inset-bottom));
+}
+
+#lightbox .lightbox-status {
+	max-width: 280px;
+	margin: 0;
+	color: rgba(255, 255, 255, 0.75);
+	font-size: 15px;
+	line-height: 1.45;
+	text-align: center;
+}
+
+#lightbox .lightbox-foot {
+	position: absolute;
+	left: 14px;
+	right: 14px;
+	bottom: calc(14px + env(safe-area-inset-bottom));
+	color: #fff;
+	cursor: default;
+}
+
+.pa-full {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.pa-full p {
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+.pa-full-what {
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.pa-full-caption {
+	font-size: 14px;
+	line-height: 1.4;
+	color: rgba(255, 255, 255, 0.8);
+	white-space: pre-wrap;
+}
+
+.pa-versions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 4px;
+	padding: 4px;
+	border-radius: 10px;
+	background: rgba(255, 255, 255, 0.1);
+}
+
+.pa-version-place {
+	flex: 1;
+	font-size: 14px;
+	font-weight: 500;
+	text-align: center;
+}
+
+#lightbox .pa-version-step {
+	min-width: 44px;
+	min-height: 36px;
+	font-size: 18px;
+	line-height: 1;
+}
+
+#lightbox .pa-version-step:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+
 html.narrow #notice {
 	max-width: calc(100% - 24px);
 }

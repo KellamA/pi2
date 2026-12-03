@@ -88,8 +88,9 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
+import { placeSideChatInput, refuseSideChatMessage, SIDE_CHAT_REFUSALS, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
-import { conversationSpend, dayKey, noSpend } from "./projectspend.ts";
+import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
 import { engineBuild, ignoredLine, ignoredTestSwitches, testCopySuffix, testSwitch } from "./testswitches.ts";
@@ -223,6 +224,7 @@ const host: Host = {
 	browser,
 	scratchFolder: () => workspace,
 	changesThings: (name) => mcp.changesThings(name),
+	toolRefusal: (id, name, model) => toolRefusal(chatOf(id), name, model),
 	agent: (id) => (id === undefined ? undefined : agents[id]),
 	// A chat's version is the chat, as for `meta`.
 	agentOf: (id) => agentOf(library.conversations[String(chatOf(id))], agents),
@@ -359,6 +361,25 @@ function toolsFor(access: Access, agent: AgentProfile | undefined, subChat: bool
 		.filter((t) => t !== undefined);
 }
 
+/** What to tell a model that still sees a tool the person or a server took away. */
+function toolRefusal(id: number, name: string, model: ModelRef | undefined): string | undefined {
+	const meta = library.conversations[String(id)];
+	if (meta === undefined) return undefined;
+	if (name.startsWith("mcp__") && tool(name) === undefined) return "it is no longer offered by a connected MCP server";
+	if (isChat(meta)) return !chatWeb(id) && chatToolNames(true).includes(name) && !chatToolNames(false).includes(name) ? "web access is off for this chat" : undefined;
+	const own = agentOf(meta, agents);
+	if (own !== undefined && toolsLeftOut(own).has(name)) return "it is turned off in the agent’s settings";
+	const where = { conversationId: id, model };
+	const subChat = isSubChat(meta);
+	if (toolsFor(meta.access, own, subChat, where).some((tool) => tool.name === name)) return undefined;
+	if ((meta.access === "none" || meta.access === "read") && toolsFor("full", own, subChat, where).some((tool) => tool.name === name)) {
+		return meta.access === "none" ? "this conversation’s tool access is off" : "this conversation’s tool access is read-only";
+	}
+	// An agent that was deleted or removed keeps its setup (syncTools).
+	if (own !== undefined && tool(name) !== undefined) return "it is not enabled for this agent now";
+	return undefined;
+}
+
 /** The tools that could do nothing right now, such as making pictures with no picture model: offered to no one. */
 function withheld(): string[] {
 	return host.features.flatMap((feature) => feature.withheld?.() ?? []);
@@ -459,6 +480,8 @@ const harness = await Harness.open(
 			placeInput: async (tx, id, now) => {
 				await followAgent(tx, id as unknown as number);
 				await placeInput(tx, id as unknown as number, now);
+				// A side chat's question gets its brief in front of it (sidechat.ts, docs/projects.md 6.7); anywhere else, nothing.
+				await placeSideChatInput(tx, id as unknown as number, now);
 			},
 			retry: {
 				host: (message: Parameters<typeof retryLocalEngine>[0], attempt: number, id: unknown, localRetries = 0, network?: NetworkWait, now = Date.now()) => {
@@ -572,6 +595,16 @@ async function syncTools(conv: Conversation): Promise<void> {
 	const meta = library.conversations[String(id)];
 	const own = agentOf(meta, agents);
 	if (meta === undefined) return;
+	// A side chat's tools are fixed, whatever any agent's settings say (sidechat.ts, docs/projects.md 6.7).
+	if (meta.sideChat !== undefined) {
+		const agent = await harness.snapshot(AgentDoc, conv.id, context);
+		const wanted = keepingOrder(agent?.tools, sideChatToolsNow());
+		const names = wanted.map((t) => t.name);
+		if (Array.isArray(agent?.tools) && agent.tools.length === names.length && agent.tools.every((name, index) => name === names[index])) return;
+		await conv.configure({ tools: wanted }, context);
+		for (const client of clients) client.subscriptions.get(id)?.push();
+		return;
+	}
 	// An agent that was deleted or removed keeps its setup, except work, which follows the project.
 	if (own === undefined && !isChat(meta)) {
 		if (meta.projectId !== undefined) await harness.commit((tx) => syncWorkForInput(tx, conv.id, meta), context);
@@ -595,6 +628,8 @@ async function syncTools(conv: Conversation): Promise<void> {
  * orchestrator, one whose agent was deleted or removed, and one given a model of its own through the socket (`ownModel`).
  */
 function followedModel(id: number, meta: Meta | undefined): { model: ModelRef; thinkingLevel: string | null } | undefined {
+	// A side chat takes the orchestrator's (docs/projects.md 6.7, "Its model"); one put away keeps the model it has.
+	if (meta?.sideChat !== undefined) return isPutAway(meta) ? undefined : sideChatModel(meta.sideChat.projectId);
 	if (meta === undefined || meta.ownModel === true || isChat(meta) || meta.version === true || isPutAway(meta)) return undefined;
 	if (meta.parent !== undefined && isPutAway(library.conversations[String(meta.parent)])) return undefined;
 	const project = inProject(id);
@@ -605,6 +640,27 @@ function followedModel(id: number, meta: Meta | undefined): { model: ModelRef; t
 	const model = own ? agent.model! : defaultNow;
 	return { model, thinkingLevel: agent.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
 }
+
+/**
+ * The model and thinking level a side chat of project `projectId` takes at its next question (docs/projects.md 6.7): what
+ * the project's current conversation with its orchestrator would take at its next message (`followedModel`), else what a
+ * new conversation of the orchestrator agent would start on: its own model while its provider offers it, else the
+ * default for agents as it is now.
+ */
+function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: string | null } {
+	const project = allProjects()[projectId];
+	const current = project?.conversation ?? null;
+	const orchestrating = current === null ? undefined : followedModel(current, library.conversations[String(current)]);
+	if (orchestrating !== undefined) return orchestrating;
+	const agent = project === undefined ? undefined : agents[project.orchestratorId];
+	const own = agent?.model != null && providers.models.getModel(agent.model.provider, agent.model.modelId) !== undefined;
+	const model = own ? agent!.model! : defaultNow;
+	return { model, thinkingLevel: agent?.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
+}
+
+/** A side chat's tools, as registered (sidechat.ts): the same five, whatever any agent's settings say. */
+const sideChatToolsNow = () => sideChatTools().flatMap((name) => tool(name) ?? []);
+wireSideChat({ tools: sideChatToolsNow, model: sideChatModel, workspace });
 
 /**
  * In commit `tx`, conversation `id` takes its agent's model and thinking level (`followedModel`) when it is not working:
@@ -980,6 +1036,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	"conversation.fork": async (params) => {
 		const conv = await conversation(params.id);
 		const sourceId = chatOf(conv.id);
+		if (library.conversations[String(sourceId)]?.sideChat !== undefined) throw new Error(SIDE_CHAT_REFUSALS.fork);
 		refuseIfPutAway(sourceId);
 		refuseInArchivedProject(sourceId);
 		const source = library.conversations[String(sourceId)];
@@ -1108,6 +1165,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	"conversation.unarchive": async (params) => {
 		const conv = await conversation(params.id);
 		if (isDeleted(library.conversations[String(params.id)])) throw new Error("That conversation was deleted");
+		if (library.conversations[String(params.id)]?.sideChat !== undefined) throw new Error(SIDE_CHAT_REFUSALS.unarchive);
 		await editMeta(conv.id, (meta) => void delete meta.archivedAt);
 		return {};
 	},
@@ -1123,6 +1181,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	"conversation.configure": async (params, client) => {
 		const conv = await conversation(params.id);
 		const id = chatOf(conv.id);
+		if (library.conversations[String(id)]?.sideChat !== undefined) throw new Error(SIDE_CHAT_REFUSALS.configure);
 		const chat = isChat(library.conversations[String(id)]);
 		// A chat has no folder and no tool access to choose: its tools are the assistant's (chat.ts).
 		if (chat && params.cwd !== undefined) throw new Error("A chat has no folder");
@@ -1200,6 +1259,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		refuseIfPutAway(params.id as number);
 		refuseInArchivedProject(params.id as number);
 		refuseEarlier(params.id as number);
+		refuseSideChatMessage(library.conversations[String(conv.id)]);
+		await sideChatReady(library.conversations[String(conv.id)]);
 		const attachments = validateAttachments(params.attachments);
 		// Attachments can be the whole message.
 		const content = attachments.length > 0 && params.text === undefined ? "" : text(params, "text");
@@ -1264,6 +1325,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		refuseIfPutAway(params.id as number);
 		refuseInArchivedProject(params.id as number);
 		refuseEarlier(params.id as number);
+		refuseSideChatMessage(library.conversations[String(conv.id)]);
 		await takeSwitch(conv.id);
 		if (library.conversations[String(conv.id)]?.projectId === undefined) await conv.submit({ type: "continue" }, context);
 		else await harness.commit(async (tx) => {
@@ -1457,7 +1519,8 @@ wireProjectSpend(async (tx, projectId) => {
 	const day = dayKey();
 	let cost = 0;
 	for (const [key, meta] of Object.entries(conversations)) {
-		if (meta.projectId !== projectId) continue;
+		// A side chat's spending is its project's (docs/projects.md 6.7).
+		if (spendingProject(meta) !== projectId) continue;
 		const id = Number(key) as unknown as ConversationId;
 		const dirty = dirtyUsage.get(id);
 		const total = dirtyUsage.has(id) && dirty !== "read" ? usageTotals(dirty) : usageById.get(id)?.totals ?? noSpend();

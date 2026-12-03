@@ -124,6 +124,8 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
 		chat: isChat(meta),
 		// A chat's web switch (#287): whether its next message may read the web. Null for any other conversation.
 		web: isChat(meta) ? chatWeb(id) : null,
+		// A side chat (docs/projects.md 6.7): the project it is beside, which also says one put away is a side chat.
+		sideChat: meta?.sideChat === undefined ? null : { projectId: meta.sideChat.projectId },
 		archived: isArchived(meta) || (meta?.parent !== undefined && isArchived(library.conversations[String(meta.parent)])),
 		queued: (inbox.items ?? [])
 			.filter((item) => item.mode !== "write")
@@ -337,7 +339,8 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 		const results: { conversationId: number; title: string; entryId: number; role: string; snippet: string; archived: boolean; chat: boolean }[] = [];
 		// Archived conversations are searched too: finding something again is what they are kept for.
 		const ids = Object.entries(library.conversations)
-			.filter(([, meta]) => !isDeleted(meta) && meta.parent === undefined)
+			// A side chat's messages are never found (docs/projects.md 6.7).
+			.filter(([, meta]) => !isDeleted(meta) && meta.parent === undefined && meta.sideChat === undefined)
 			.sort(([, x], [, y]) => y.updatedAt - x.updatedAt)
 			.map(([id]) => Number(id));
 		for (const id of ids) {

@@ -460,6 +460,18 @@ export async function unreadReports(conversationId: number, chats: number[] | un
 	return found;
 }
 
+/**
+ * The report of sub-chat `chat`'s latest run in project `projectId`, as `reports` `read` would give it, without `settle`:
+ * for a side chat's `project_read` (sidechat.ts, docs/projects.md 6.7), which leaves it as it was, delivered or not, and
+ * its news with it. `going` for a run not ended; undefined for a sub-chat with no report kept.
+ */
+export async function reportAsRead(projectId: string, chat: number): Promise<{ going: true } | { text: string; delivered: boolean } | undefined> {
+	const report = (mirror.projects[projectId] ?? []).filter((each) => each.conversationId === chat).sort((a, b) => b.submissionId - a.submissionId)[0];
+	if (report === undefined) return undefined;
+	if (report.ended === null) return { going: true };
+	return { text: textOf(await arrival(report)), delivered: report.delivered !== null };
+}
+
 // ---- Choosing when runs going now wake the orchestrator (5.6, and the person's `reports.wake`)
 
 const NUMBERS = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];

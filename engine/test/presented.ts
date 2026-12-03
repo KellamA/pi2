@@ -9,30 +9,42 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { crc32, deflateSync } from "node:zlib";
+import { crc32, deflateSync, inflateSync } from "node:zlib";
 import { restoreBackup } from "../src/backup.ts";
 import { GONE } from "../src/needs.ts";
+import { runOffThread } from "../src/offthread.ts";
 import {
 	checkDrawn,
 	consoleWords,
+	type CopyRun,
+	decodedSize,
+	DELETED_TO_A_DEVICE,
 	errorsIn,
 	checkGiven,
 	copyItem,
 	findItem,
 	isSvg,
+	makePhoneCopy,
 	pathFits,
+	NO_PHONE_COPY,
 	NO_SVG_TO_A_DEVICE,
 	NOT_DRAWN,
 	NOT_PRESENTED,
+	PHONE,
+	PHONE_COPIES_BUSY,
+	phoneCopyType,
 	pictureSize,
 	presented,
+	presentedStorage,
 	readKept,
 	readOnce,
+	SIZE_UNREADABLE_FOR_A_PHONE,
 	svgSize,
+	tooLargeForAPhone,
 	walkPage,
 } from "../src/presented.ts";
 import { scratchFolder } from "../src/scratch.ts";
@@ -77,6 +89,127 @@ function png(width: number, height: number, body = true): Buffer {
 	if (body) parts.push(chunk("IDAT", deflateSync(Buffer.alloc((width * 3 + 1) * height))));
 	parts.push(chunk("IEND", Buffer.alloc(0)));
 	return Buffer.concat(parts);
+}
+
+/** A PNG of `width`×`height` whose rows of RGB are `row(y)`. */
+function pngOf(width: number, height: number, row: (y: number) => Buffer): Buffer {
+	const whole = png(width, height, false);
+	const raw = Buffer.concat(Array.from({ length: height }, (_, y) => Buffer.concat([Buffer.from([0]), row(y)])));
+	const data = deflateSync(raw);
+	const chunk = Buffer.alloc(8 + data.length + 4);
+	chunk.writeUInt32BE(data.length);
+	chunk.write("IDAT", 4, "latin1");
+	data.copy(chunk, 8);
+	chunk.writeUInt32BE(crc32(chunk.subarray(4, 8 + data.length)), 8 + data.length);
+	return Buffer.concat([whole.subarray(0, 33), chunk, whole.subarray(33)]);
+}
+
+/** A PNG of random pixels, which no PNG makes small. */
+const noisy = (width: number, height: number) => pngOf(width, height, () => randomBytes(width * 3));
+
+/** The colours at `points` of an 8-bit PNG, RGB or RGBA, as sips writes one: a small reader of the test's own. */
+function colours(bytes: Buffer, points: [number, number][]): number[][] {
+	let at = 8;
+	let width = 0;
+	let channels = 0;
+	const data: Buffer[] = [];
+	while (at < bytes.length) {
+		const length = bytes.readUInt32BE(at);
+		const type = bytes.subarray(at + 4, at + 8).toString("latin1");
+		const body = bytes.subarray(at + 8, at + 8 + length);
+		if (type === "IHDR") {
+			width = body.readUInt32BE(0);
+			assert.equal(body[8], 8, "8 bits a sample");
+			assert.equal(body[12], 0, "not interlaced");
+			channels = body[9] === 6 ? 4 : body[9] === 2 ? 3 : 0;
+			assert.ok(channels > 0, `colour type ${body[9]}`);
+		}
+		if (type === "IDAT") data.push(body);
+		at += 12 + length;
+	}
+	const raw = inflateSync(Buffer.concat(data));
+	const stride = width * channels;
+	const rows: Buffer[] = [];
+	for (let y = 0; y * (stride + 1) < raw.length; y++) {
+		const filter = raw[y * (stride + 1)]!;
+		const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+		const above = rows[y - 1] ?? Buffer.alloc(stride);
+		for (let x = 0; x < stride; x++) {
+			const a = x >= channels ? line[x - channels]! : 0;
+			const b = above[x]!;
+			const c = x >= channels ? above[x - channels]! : 0;
+			const p = a + b - c;
+			const paeth = Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c) ? a : Math.abs(p - b) <= Math.abs(p - c) ? b : c;
+			const predicted = [0, a, b, (a + b) >> 1, paeth][filter]!;
+			line[x] = (line[x]! + predicted) & 0xff;
+		}
+		rows.push(line);
+	}
+	return points.map(([x, y]) => [...rows[y]!.subarray(x * channels, x * channels + 3)]);
+}
+
+/** A JPEG made a PNG by sips, to read its colours. */
+function sipsPng(folder: string, jpeg: Buffer): Buffer {
+	const from = join(folder, `read-${randomBytes(4).toString("hex")}.jpg`);
+	writeFileSync(from, jpeg);
+	execFileSync("/usr/bin/sips", ["-s", "format", "png", from, "--out", `${from}.png`], { stdio: "ignore" });
+	return readFileSync(`${from}.png`);
+}
+
+/**
+ * A JPEG of 3,000×1,000 stored with its left half red and its right half blue, and an EXIF block that says to turn it a
+ * quarter clockwise (orientation 6) and names its maker "SECRET MAKE": shown upright, it is 1,000×3,000, red on top.
+ */
+function jpegTurned(folder: string): Buffer {
+	const red = Buffer.alloc(1500 * 3);
+	const blue = Buffer.alloc(1500 * 3);
+	for (let x = 0; x < 1500; x++) {
+		red[x * 3] = 255;
+		blue[x * 3 + 2] = 255;
+	}
+	const row = Buffer.concat([red, blue]);
+	const from = join(folder, "turned.png");
+	writeFileSync(from, pngOf(3000, 1000, () => row));
+	execFileSync("/usr/bin/sips", ["-s", "format", "jpeg", from, "--out", `${from}.jpg`], { stdio: "ignore" });
+	const plain = readFileSync(`${from}.jpg`);
+	const tiff = Buffer.concat([
+		Buffer.from("4d4d002a00000008", "hex"),
+		Buffer.from("0002", "hex"),
+		Buffer.from("010f00020000000c00000026", "hex"),
+		Buffer.from("011200030000000100060000", "hex"),
+		Buffer.from("00000000", "hex"),
+		Buffer.from("SECRET MAKE\0", "latin1"),
+	]);
+	const exif = Buffer.concat([Buffer.from("Exif\0\0", "latin1"), tiff]);
+	const length = Buffer.alloc(2);
+	length.writeUInt16BE(exif.length + 2);
+	return Buffer.concat([plain.subarray(0, 2), Buffer.from([0xff, 0xe1]), length, exif, plain.subarray(2)]);
+}
+
+/**
+ * A GIF of 2×1 with two frames, the first red and the second green; with `firstSide`, its first frame's descriptor says
+ * it is that many pixels a side, past the GIF's own screen.
+ */
+function twoFrames(firstSide?: number): Buffer {
+	const descriptor = (side?: number) => {
+		const bytes = Buffer.from("2c000000000200010000", "hex");
+		if (side !== undefined) {
+			bytes.writeUInt16LE(side, 5);
+			bytes.writeUInt16LE(side, 7);
+		}
+		return bytes;
+	};
+	return Buffer.concat([
+		Buffer.from("GIF89a", "latin1"),
+		Buffer.from("02000100800000", "hex"),
+		Buffer.from("ff000000ff00", "hex"),
+		// Each frame: its descriptor, then its two pixels as LZW of two-bit codes (clear, the colour twice, end).
+		descriptor(firstSide),
+		Buffer.from("0202040a00", "hex"),
+		descriptor(),
+		Buffer.from("02024c0a00", "hex"),
+		Buffer.from("3b", "hex"),
+	]);
 }
 const pad = (bytes: Buffer, size: number) => Buffer.concat([bytes, Buffer.alloc(size - bytes.length)]);
 function jpeg(width: number, height: number): Buffer {
@@ -425,11 +558,13 @@ const refusalOf = (run: () => unknown): string => {
 			},
 		},
 	};
+	const library: { conversations: Record<string, { deleted?: boolean; parent?: number }> } = { conversations: {} };
+	const logged: string[] = [];
 	const feature = presented({ inbox: {}, scratchFolder: () => home } as never, {
 		home,
-		log: () => {},
+		log: (...words: unknown[]) => void logged.push(words.join(" ")),
 		context: () => undefined,
-		library: () => ({ conversations: {} }),
+		library: () => library,
 		conversation: async (id: unknown) => {
 			if (id !== 7) throw new Error(`Unknown conversation: ${String(id)}`);
 			return { id: 7 };
@@ -439,15 +574,152 @@ const refusalOf = (run: () => unknown): string => {
 	const picture = feature.handlers!["presented.picture"]!;
 	const phone = { device: { id: "d1", session: "s1" } };
 	const mac = {};
-	const ask = (connection: object, item: number) => picture({ id: 7, presentation: "p1", version: 1, item }, connection);
+	const ask = (connection: object, item: number) => picture({ id: 7, presentation: "p1", version: 1, item }, connection) as Promise<{ mimeType: string; data: string }>;
 	await assert.rejects(ask(phone, 0), (error: Error) => error.message === NO_SVG_TO_A_DEVICE, "an SVG is refused to a phone, not converted");
 	assert.deepEqual(await ask(mac, 0), { mimeType: "image/svg+xml", data: svgBytes.toString("base64") }, "and handed to the Mac");
-	assert.deepEqual(await ask(phone, 1), { mimeType: "image/png", data: pngBytes.toString("base64") });
+	// A phone is given the Mac's copy (#1213), made from the pixels and kept with the conversation; the Mac, the file.
+	assert.deepEqual(await ask(mac, 1), { mimeType: "image/png", data: pngBytes.toString("base64") }, "the Mac is handed the file");
+	const copied = await ask(phone, 1);
+	assert.equal(copied.mimeType, "image/png");
+	const copiedBytes = Buffer.from(copied.data, "base64");
+	assert.ok(!copiedBytes.equals(pngBytes), "a phone is handed a copy, not the file");
+	assert.deepEqual(pictureSize(copiedBytes, "image/png"), { width: 3, height: 3 }, "at its own size: a small picture is not enlarged");
+	assert.ok(copiedBytes.equals(readFileSync(join(home, "presented", "7", "phone", sha(pngBytes)))), "kept with the conversation, by the original's SHA-256");
+	assert.equal(presentedStorage(home).bytes, [svgBytes, pngBytes, snapshotBytes, copiedBytes].reduce((sum, one) => sum + one.length, 0), "and counted in its storage");
 	await assert.rejects(ask(phone, 2), (error: Error) => error.message === NOT_DRAWN, "a page not drawn yet is refused");
-	assert.deepEqual(await ask(phone, 3), { mimeType: "image/png", data: snapshotBytes.toString("base64") }, "a page's snapshot is a PNG");
+	const snapshotCopy = await ask(phone, 3);
+	assert.equal(snapshotCopy.mimeType, "image/png", "a page's snapshot, as a copy");
+	assert.ok(!Buffer.from(snapshotCopy.data, "base64").equals(snapshotBytes));
+	assert.deepEqual(pictureSize(Buffer.from(snapshotCopy.data, "base64"), "image/png"), { width: 5, height: 5 });
 	await assert.rejects(picture({ id: 8, presentation: "p1", version: 1, item: 1 }, phone), /Unknown conversation: 8/);
-	assert.deepEqual(await picture({ id: 7, presentation: "p1", version: 1, item: 1, sha256: sha(svgBytes) }, phone), { mimeType: "image/png", data: pngBytes.toString("base64") }, "a sha256 in the request is not read");
-	for (const method of ["presented.list", "presented.file", "presented.page"]) await assert.rejects(feature.handlers![method]!({ id: 7, presentation: "p1", version: 1, item: 3, path: "index.html" }, phone), /the Mac's/, `${method} from a phone`);
+	assert.deepEqual(await picture({ id: 7, presentation: "p1", version: 1, item: 1, sha256: sha(svgBytes) }, phone), copied, "a sha256 in the request is not read");
+	// A copy kept that is no longer fit to send is made again.
+	writeFileSync(join(home, "presented", "7", "phone", sha(pngBytes)), png(3000, 3, false));
+	assert.deepEqual(pictureSize(Buffer.from((await ask(phone, 1)).data, "base64"), "image/png"), { width: 3, height: 3 }, "a copy kept past 2,048 a side is made again");
+	for (const method of ["presented.file", "presented.page"]) await assert.rejects(feature.handlers![method]!({ id: 7, presentation: "p1", version: 1, item: 3, path: "index.html" }, phone), /the Mac's/, `${method} from a phone`);
+	const list = feature.handlers!["presented.list"]!;
+	assert.deepEqual(await list({ id: 7 }, phone), { items: [record.items.p1] }, "presented.list from a phone, as from the Mac (#1213)");
+	// A deleted conversation's, or a sub-chat's of one deleted, is refused to a phone; the Mac's app still reads it.
+	for (const conversations of [{ "7": { deleted: true } }, { "7": { parent: 6 }, "6": { deleted: true } }] as (typeof library)["conversations"][]) {
+		library.conversations = conversations;
+		await assert.rejects(list({ id: 7 }, phone), (error: Error) => error.message === DELETED_TO_A_DEVICE);
+		await assert.rejects(ask(phone, 1), (error: Error) => error.message === DELETED_TO_A_DEVICE);
+		assert.deepEqual(await list({ id: 7 }, mac), { items: [record.items.p1] });
+	}
+	library.conversations = { "7": { parent: 6 } };
+	assert.equal((await ask(phone, 1)).mimeType, "image/png", "a sub-chat of a conversation not deleted is read");
+	library.conversations = {};
+	step("a phone: presented.picture hands it the Mac's copy of a picture or a page's snapshot, kept with the conversation and counted, made again once unfit; presented.list as the Mac's; a deleted conversation's, or a sub-chat's of one, refused");
+
+	// The copy's bounds, with sips itself: at most 2,048 a side in the original's proportions, upright, the first frame of
+	// a GIF, none of the file's metadata, a JPEG past 2 MB of PNG; and what the decoder is never given.
+	const extra: Buffer[] = [];
+	const add = (bytes: Buffer, mimeType: string) => {
+		extra.push(bytes);
+		record.items.p1.versions[0]!.items.push({ ...item, mimeType, name: `x${extra.length}`, sha256: keepBlob(bytes) });
+		return record.items.p1.versions[0]!.items.length - 1;
+	};
+	const copyOf = async (bytes: Buffer, mimeType: string) => {
+		const got = await ask(phone, add(bytes, mimeType));
+		return { mimeType: got.mimeType as string, bytes: Buffer.from(got.data, "base64") };
+	};
+	for (const [width, height, wanted] of [
+		[3000, 1000, { width: 2048, height: 683 }],
+		[500, 4000, { width: 256, height: 2048 }],
+		[2048, 2048, { width: 2048, height: 2048 }],
+		[2049, 7, { width: 2048, height: 7 }],
+		[5000, 1, { width: 2048, height: 1 }],
+	] as const) {
+		const got = await copyOf(png(width, height), "image/png");
+		assert.deepEqual(pictureSize(got.bytes, "image/png"), wanted, `${width}×${height}`);
+	}
+	const photo = jpegTurned(home);
+	const upright = await copyOf(photo, "image/jpeg");
+	assert.equal(upright.mimeType, "image/jpeg", "a JPEG's copy is a JPEG");
+	assert.deepEqual(pictureSize(upright.bytes, "image/jpeg"), { width: 683, height: 2048 }, "turned upright: 3,000×1,000 turned a quarter");
+	assert.ok(photo.includes("SECRET MAKE") && !upright.bytes.includes("SECRET MAKE"), "with none of the file's metadata");
+	const [top, bottom] = colours(sipsPng(home, upright.bytes), [[341, 10], [341, 2038]]);
+	assert.ok(top![0] > 150 && top![2] < 100 && bottom![2] > 150 && bottom![0] < 100, `the left half, red, now on top: ${JSON.stringify([top, bottom])}`);
+	const firstFrame = await copyOf(twoFrames(), "image/gif");
+	assert.equal(firstFrame.mimeType, "image/png");
+	const [frame] = colours(firstFrame.bytes, [[0, 0]]);
+	assert.ok(frame![0] > 150 && frame![1] < 100, `a GIF's first frame, red, not its second, green: ${JSON.stringify(frame)}`);
+	const noise = await copyOf(noisy(1200, 1200), "image/png");
+	assert.equal(noise.mimeType, "image/jpeg", "a copy over 2 MB as a PNG is a JPEG");
+	assert.ok(noise.bytes.length <= PHONE.bytes);
+	step("the copy, made by sips: at most 2,048 pixels on its longer side, in proportion and never enlarged; a JPEG turned upright by its EXIF orientation, none of its metadata kept; a GIF's first frame; a JPEG once a PNG would pass 2 MB");
+
+	// What the decoder is never given: a picture over 67,108,864 pixels by its header, a GIF whose first frame is, one
+	// whose size its header does not give; and an SVG (above).
+	const phoneFolder = join(home, "presented", "7", "phone");
+	const neverCopied = [png(9000, 9000, false), png(16_384, 4_097, false), twoFrames(9000), Buffer.concat([png(3, 3).subarray(0, 12), Buffer.from("IHDX"), png(3, 3).subarray(16)])];
+	await assert.rejects(ask(phone, add(neverCopied[0]!, "image/png")), (error: Error) => error.message === tooLargeForAPhone(9000, 9000));
+	await assert.rejects(ask(phone, add(neverCopied[1]!, "image/png")), (error: Error) => error.message === tooLargeForAPhone(16_384, 4_097), "a pixel over");
+	await assert.rejects(ask(phone, add(neverCopied[2]!, "image/gif")), (error: Error) => error.message === tooLargeForAPhone(2, 1), "a GIF of 2×1 whose first frame says 9,000×9,000");
+	await assert.rejects(ask(phone, add(neverCopied[3]!, "image/png")), (error: Error) => error.message === SIZE_UNREADABLE_FOR_A_PHONE);
+	for (const bytes of neverCopied) assert.ok(!existsSync(join(phoneFolder, sha(bytes))), "no copy made of any of them");
+	assert.deepEqual(readdirSync(phoneFolder).filter((name) => name.startsWith(".") || name.endsWith(".partial")), [], "and nothing left of making one");
+	// At the edge, 16,384×4,096 (its header alone here, so the decoder draws nothing) is given to the decoder.
+	const edge = await ask(phone, add(png(16_384, 4_096, false), "image/png")).then(
+		(got) => got,
+		(error: Error) => error,
+	);
+	assert.ok(!(edge instanceof Error) || edge.message === NO_PHONE_COPY, `67,108,864 pixels is given to the decoder: ${String(edge)}`);
+	assert.deepEqual(decodedSize(twoFrames(9000), "image/gif"), { width: 2, height: 1, pixels: 81_000_000 });
+	assert.equal(decodedSize(twoFrames().subarray(0, 20), "image/gif"), undefined, "a GIF cut before its first frame");
+	assert.deepEqual(decodedSize(twoFrames(9000), "image/gif"), { width: 2, height: 1, pixels: 81_000_000 });
+	assert.equal(decodedSize(twoFrames().subarray(0, 20), "image/gif"), undefined, "a GIF cut before its first frame");
+	// Damaged past its header: the decoder fails or draws nothing, and the phone is told so in fixed words.
+	const damaged = Buffer.concat([png(40, 40).subarray(0, 33), Buffer.from("not a picture's data")]);
+	const damagedCopy = await ask(phone, add(damaged, "image/png")).then(
+		(got) => got,
+		(error: Error) => error,
+	);
+	if (damagedCopy instanceof Error) assert.equal(damagedCopy.message, NO_PHONE_COPY);
+	else assert.ok(pictureSize(Buffer.from(damagedCopy.data, "base64"), damagedCopy.mimeType)!.width <= 40, "or a copy of what it could draw");
+	// At most PHONE.waiting copies asked for and not yet made, two asks of one picture making one.
+	const many = Array.from({ length: PHONE.waiting }, (_, n) => add(png(1500 + n, 1500), "image/png"));
+	const asked = [...many, many[0]!, add(png(1400, 1400), "image/png")].map((index) => ask(phone, index).then((got) => got, (error: Error) => error));
+	const answers = await Promise.all(asked);
+	assert.ok(answers.slice(0, PHONE.waiting + 1).every((one) => !(one instanceof Error)), String(answers.find((one) => one instanceof Error)));
+	assert.deepEqual(answers[PHONE.waiting], answers[0], "two asks of one picture: one copy");
+	assert.equal((answers.at(-1) as Error).message, PHONE_COPIES_BUSY, "a ninth picture while eight are being made");
+	assert.equal((await ask(phone, record.items.p1.versions[0]!.items.length - 1)).mimeType, "image/png", "and made once they are");
+	step("never decoded: a picture over 67,108,864 pixels by its header, or a GIF whose first frame is, or whose size cannot be read; a damaged one refused in fixed words; eight copies at most asked for and not yet made, two asks of one picture making one");
+
+	// The decoder's own bounds, with stand-ins for sips: killed at its time, and what it wrote checked before it is kept.
+	const workIn = () => mkdtempSync(join(home, "work-"));
+	const slow: CopyRun = (_script, _input, _folder, ms) => runOffThread("/bin/sleep", ["30"], { timeout: ms, killSignal: "SIGKILL" });
+	const started = Date.now();
+	await assert.rejects(makePhoneCopy(pngBytes, "image/png", workIn(), slow, 300), (error: Error) => error.message === NO_PHONE_COPY && /took more than 0.3 seconds and was stopped/.test(String(error.cause)));
+	assert.ok(Date.now() - started < 10_000, `stopped at its time: ${Date.now() - started} ms`);
+	const writing =
+		(png: Buffer, jpeg?: Buffer): CopyRun =>
+		async (script, _input, folder) => {
+			const out = script.endsWith("png.js") ? png : jpeg;
+			if (out !== undefined) writeFileSync(join(folder, script.endsWith("png.js") ? "copy.png" : "copy.jpg"), out);
+			return { error: null };
+		};
+	const refusedFor = async (run: CopyRun, why: RegExp) => assert.rejects(makePhoneCopy(pngBytes, "image/png", workIn(), run), (error: Error) => error.message === NO_PHONE_COPY && why.test(String(error.cause)), String(why));
+	await refusedFor(writing(png(2049, 3, false)), /not a PNG or JPEG of at most 2,048 pixels a side/);
+	await refusedFor(writing(svgBytes), /not a PNG or JPEG/);
+	await refusedFor(writing(Buffer.from("GIF89a")), /not a PNG or JPEG/);
+	await refusedFor(async () => ({ error: null }), /no picture was written/);
+	await refusedFor(async () => ({ error: Object.assign(new Error("exit 1"), { killed: false }) }), /the program failed: exit 1/);
+	const bigPng = Buffer.concat([png(10, 10, false), Buffer.alloc(PHONE.png)]);
+	const smallJpeg = Buffer.concat([Buffer.from("ffd8ffc0001108000a000a03", "hex"), Buffer.alloc(32)]);
+	assert.deepEqual(await makePhoneCopy(pngBytes, "image/png", workIn(), writing(bigPng, smallJpeg)), { mimeType: "image/jpeg", bytes: smallJpeg }, "a PNG over 2 MB, made again as a JPEG");
+	await refusedFor(writing(bigPng, Buffer.concat([smallJpeg, Buffer.alloc(PHONE.bytes)])), /the copy is/);
+	assert.equal(phoneCopyType(Buffer.concat([png(2048, 2048, false)])), "image/png");
+	assert.equal(phoneCopyType(png(0, 3, false)), undefined, "no side of 0");
+	step("the decoder's bounds: killed at its time; what it wrote is a PNG or a JPEG of at most 2,048 a side and 8 MB, or nothing is kept; a PNG past 2 MB made again as a JPEG");
+	// A phone's copies are read and written under that conversation's own folder only, never through a link.
+	rmSync(join(home, "presented", "7", "phone"), { recursive: true });
+	mkdirSync(join(home, "planted"));
+	writeFileSync(join(home, "planted", sha(pngBytes)), png(7, 7));
+	symlinkSync(join(home, "planted"), join(home, "presented", "7", "phone"));
+	await assert.rejects(ask(phone, 1), /is not a folder pi² made/, "a copy planted behind a link is not read");
+	rmSync(join(home, "presented", "7", "phone"));
 	// The blob is read under that conversation's folder only, never through a link, and must still be what was kept.
 	writeFileSync(join(home, "presented", "7", "blobs", sha(pngBytes)), png(3, 4));
 	await assert.rejects(ask(mac, 1), /has changed on disk since it was kept/);
@@ -457,7 +729,7 @@ const refusalOf = (run: () => unknown): string => {
 	symlinkSync(join(home, "elsewhere"), join(home, "presented", "7", "blobs"));
 	await assert.rejects(ask(mac, 1), /is not a folder pi² made/);
 	assert.throws(() => readKept(home, 7, "blobs", "../../elsewhere"), (error: Error) => error.message === NOT_PRESENTED);
-	step("a phone: presented.picture hands it PNG, JPEG, GIF or WebP alone, an SVG refused with a sentence, a page only once drawn; the blob named by the record, under that conversation's folder, no link followed");
+	step("presented.picture: an SVG refused to a phone with a sentence, a page only once drawn; the blob named by the record and a phone's copy read under that conversation's folder only, no link followed");
 }
 
 // ---- A real engine

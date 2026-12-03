@@ -49,6 +49,7 @@ function ui(over = {}) {
 		select: (index) => asked.push(["select", index]),
 		choose: (id) => asked.push(["choose", id]),
 		answer: (text) => asked.push(["answer", text]),
+		open: (...args) => asked.push(["open", ...args]),
 		...over,
 	};
 }
@@ -264,8 +265,10 @@ test("narrow: the labels as tabs, one item at a time, the dots, and a swipe to t
 	fire(end, "touchstart", { touches: [{ clientX: 300, clientY: 100 }] });
 	fire(end, "touchend", { changedTouches: [{ clientX: 100, clientY: 100 }] });
 	assert.deepEqual(last.asked, []);
-	// A shown index out of range is the nearest item.
-	assert.equal(one(Pr.card(document, v, ui({ narrow: true, shown: 9 })), "pa-frame").getAttribute("data-presented"), "p2/1/2");
+	// A shown index out of range is the nearest item (C, an SVG, which a phone is never sent: nothing to ask for).
+	const nearest = Pr.card(document, v, ui({ narrow: true, shown: 9 }));
+	assert.equal(one(nearest, "pa-label").textContent, "C");
+	assert.equal(one(nearest, "pa-frame").getAttribute("data-presented"), null);
 });
 
 test("everything an agent wrote is text: no markup, no link, no address", () => {
@@ -368,4 +371,251 @@ test("the page's Content-Security-Policy is unchanged, and nothing frames or wri
 	}
 	const source = readFileSync(new URL("presented.js", folder), "utf8");
 	assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(source.replace(/^\s*(\/\/|\*).*$/gm, "")));
+});
+
+// MARK: - The phone's form (#1213, piece 3; docs/design/iphone-presenting.md, option A)
+
+const PAGE_LINE = "A picture of the page as your Mac drew it. Use it live on your Mac.";
+const OUT_OF_REACH = "Pictures come when your Mac can be reached";
+
+test("phone: a page shows as the Mac's picture of it, marked Page, with the line saying so", () => {
+	const v = Pr.forCall(records([record([version(1, "c1"), version(2, "c2")])]), "c1", null);
+	const onPage = Pr.card(document, v, ui({ narrow: true, shown: 1 }));
+	assert.equal(one(onPage, "page-mark").textContent, "Page");
+	assert.equal(one(onPage, "pa-page-line").textContent, PAGE_LINE);
+	assert.equal(one(onPage, "pa-page-line").hasAttribute("data-nocopy"), true, "pi²'s words, not the agent's: not copied");
+	// Under the picture and its caption.
+	const figure = elements(onPage).find((e) => e.localName === "figure");
+	assert.deepEqual(figure.children.map((e) => e.localName), ["button", "figcaption", "p"]);
+	// A picture has no such line.
+	assert.equal(byClass(Pr.card(document, v, ui({ narrow: true, shown: 0 })), "pa-page-line").length, 0);
+	// A page alone has it too.
+	const alone = Pr.forCall(new Map(), "c9", { presentation: "p4", ...version(1, "c9", { items: [ITEMS[1]] }) });
+	assert.equal(one(Pr.card(document, alone, ui({ narrow: true })), "pa-page-line").textContent, PAGE_LINE);
+	// The Mac's card: neither the line nor the plain mark.
+	const mac = Pr.card(document, v, ui());
+	assert.equal(byClass(mac, "pa-page-line").length, 0);
+	assert.equal(one(mac, "page-mark").textContent, "Page · 1280×900");
+	// An older version says a newer one is below on the phone too.
+	assert.equal(one(onPage, "present-newer").textContent, "A newer version is below.");
+});
+
+test("phone: a picture not come yet waits for the Mac out of reach, shows an ordinary wait while fetched, and an SVG says to look on the Mac", () => {
+	const v = Pr.forCall(records([record([version(1, "c1")])]), "c1", null);
+	const frameOf = (over) => one(Pr.card(document, v, ui({ narrow: true, ...over })), "pa-frame");
+	// Out of reach, nothing come: the frame says when pictures come.
+	const away = frameOf({ outOfReach: true, shown: 0 });
+	assert.equal(one(away, "pa-status").textContent, OUT_OF_REACH);
+	assert.equal(away.className, "pa-frame failed", "no shimmer: nothing is on its way");
+	// A page's snapshot too, drawn or still drawing on the Mac.
+	assert.equal(one(frameOf({ outOfReach: true, shown: 1 }), "pa-status").textContent, OUT_OF_REACH);
+	const pendingPage = Pr.forCall(records([record([version(1, "c1", { items: [page("B", "b/index.html", "", { state: "pending" }, null)] })])]), "c1", null);
+	assert.equal(one(Pr.card(document, pendingPage, ui({ narrow: true, outOfReach: true })), "pa-status").textContent, OUT_OF_REACH);
+	// One that came before the Mac went is still shown.
+	const kept = frameOf({ outOfReach: true, shown: 0, picture: () => ({ state: "ready", url: "blob:pi2/1" }) });
+	assert.equal(kept.className, "pa-frame ready");
+	assert.equal(one(kept, "pa-status").textContent, "");
+	// One that comes back failed while out of reach still says when pictures come.
+	Pr.showPicture(away, { state: "failed" });
+	assert.equal(one(away, "pa-status").textContent, OUT_OF_REACH);
+	// Reached and fetching: the ordinary wait, with nothing said.
+	const fetching = frameOf({ shown: 0, picture: () => ({ state: "loading" }) });
+	assert.equal(fetching.className, "pa-frame loading");
+	assert.equal(one(fetching, "pa-status").textContent, "");
+	assert.equal(fetching.getAttribute("data-presented"), "p2/1/0");
+	// An SVG is never sent to a phone: nothing to ask for, and its frame says where to look, reached or not.
+	for (const outOfReach of [false, true]) {
+		const svg = frameOf({ outOfReach, shown: 2 });
+		assert.equal(svg.getAttribute("data-presented"), null);
+		assert.equal(one(svg, "pa-status").textContent, "This picture is an SVG. Look at it on your Mac.");
+	}
+	assert.equal(Pr.fetchable(ITEMS[2], true), false);
+	assert.equal(Pr.fetchable(ITEMS[0], true), true);
+	// One item at a time: only the item shown is asked for.
+	const card = Pr.card(document, v, ui({ narrow: true, shown: 1 }));
+	assert.deepEqual(elements(card).filter((e) => e.hasAttribute("data-presented")).map((e) => e.getAttribute("data-presented")), ["p2/1/1"]);
+	// Asked for only once on screen, never ahead, and not while the Mac is out of reach; the Mac as before.
+	assert.equal(Pr.ahead(true), "0px");
+	assert.equal(Pr.ahead(false), "400px 0px");
+	assert.equal(Pr.mayAsk({ phone: true, outOfReach: true }), false);
+	assert.equal(Pr.mayAsk({ phone: true, outOfReach: false }), true);
+	assert.equal(Pr.mayAsk({}), true);
+	// The Mac's card knows nothing of reach, nor of SVGs kept from it.
+	const mac = byClass(Pr.card(document, v, ui({ outOfReach: true })), "pa-frame");
+	assert.deepEqual(mac.map((f) => one(f, "pa-status").textContent), ["", "", ""]);
+	assert.equal(mac[2].getAttribute("data-presented"), "p2/1/2");
+});
+
+test("phone: full screen says Version 2 of 3 and steps between versions with ‹ › at the same item", () => {
+	const two = [ITEMS[0], ITEMS[1]];
+	const map = records([record([version(1, "c1"), version(2, "c2", { items: two }), version(3, "c3", { question: QUESTION })])]);
+	const list = Pr.versions(map, "p2");
+	assert.deepEqual(list.map((v) => [v.version, v.items.length, v.latest]), [[1, 3, 3], [2, 2, 3], [3, 3, 3]]);
+	assert.deepEqual(Pr.versions(map, "p9"), [], "no record: nothing to step between");
+	// A version the page does not understand is passed over.
+	const odd = records([record([version(1, "c1"), { ...version(2, "c2"), items: [{ kind: "video" }] }, version(3, "c3")])]);
+	assert.deepEqual(Pr.versions(odd, "p2").map((v) => v.version), [1, 3]);
+	// The same item in the next version, or its last when it has fewer; nothing past either end.
+	assert.deepEqual(Object.entries(Pr.stepVersion(list, list[0], 1, 1)).map(([k, v]) => [k, k === "view" ? v.version : v]), [["view", 2], ["index", 1]]);
+	assert.equal(Pr.stepVersion(list, list[0], 2, 1).index, 1, "C is not in version 2: its last item");
+	assert.equal(Pr.stepVersion(list, list[1], 1, 1).index, 1);
+	assert.equal(Pr.stepVersion(list, list[0], 0, -1), null);
+	assert.equal(Pr.stepVersion(list, list[2], 0, 1), null);
+	// The foot: which item, its caption, and the versions.
+	const steps = [];
+	const foot = Pr.fullFoot(document, list[1], 1, list, { step: (by) => steps.push(by) });
+	assert.equal(one(foot, "pa-full-what").textContent, "B · 2 of 2");
+	assert.equal(one(foot, "pa-full-caption").textContent, ITEMS[1].caption);
+	assert.equal(one(foot, "pa-version-place").textContent, "Version 2 of 3");
+	const [back, on] = byClass(foot, "pa-version-step");
+	assert.deepEqual([back.textContent, on.textContent], ["‹", "›"]);
+	assert.deepEqual([back.getAttribute("aria-label"), on.getAttribute("aria-label")], ["Previous version", "Next version"]);
+	fire(back, "click");
+	fire(on, "click");
+	assert.deepEqual(steps, [-1, 1]);
+	// At the ends, the way past it is off.
+	const first = Pr.fullFoot(document, list[0], 0, list, { step: (by) => steps.push(by) });
+	assert.equal(one(first, "pa-version-place").textContent, "Version 1 of 3");
+	const [none, next] = byClass(first, "pa-version-step");
+	assert.deepEqual([none.disabled, next.disabled], [true, false]);
+	fire(none, "click");
+	assert.deepEqual(steps, [-1, 1], "nothing before the first");
+	assert.equal(byClass(Pr.fullFoot(document, list[2], 2, list, { step() {} }), "pa-version-step")[1].disabled, true);
+	// One version: no bar to step with; one item: no place among the items.
+	const alone = Pr.versions(records([record([version(1, "c1", { items: [ITEMS[0]] })])]), "p2");
+	const single = Pr.fullFoot(document, alone[0], 0, alone, { step() {} });
+	assert.equal(byClass(single, "pa-versions").length, 0);
+	assert.equal(byClass(single, "pa-full-what").length, 0);
+	// What it says in place of the picture.
+	const phone = { phone: true, outOfReach: false };
+	assert.equal(Pr.fullStatus(ITEMS[0], { state: "ready", url: "blob:x" }, phone), "");
+	assert.equal(Pr.fullStatus(ITEMS[0], { state: "loading" }, phone), "Loading…");
+	assert.equal(Pr.fullStatus(ITEMS[0], undefined, { phone: true, outOfReach: true }), OUT_OF_REACH);
+	assert.equal(Pr.fullStatus(ITEMS[2], undefined, phone), "This picture is an SVG. Look at it on your Mac.");
+	assert.equal(Pr.fullStatus(ITEMS[0], { state: "failed" }, phone), "Not available");
+});
+
+test("phone: the question's buttons answer nothing; each asks the phone to open its own answer card for that question", () => {
+	const v = Pr.forCall(records([record([version(2, "c2", { question: QUESTION })])]), "c2", null);
+	const handlers = ui({ narrow: true });
+	const card = Pr.card(document, v, handlers);
+	assert.equal(one(card, "card-question").textContent, "Which one should I build?");
+	assert.equal(one(card, "card-note").textContent, "p2 · version 2 · waits for you");
+	const buttons = elements(one(card, "card-buttons")).filter((e) => e.localName === "button");
+	assert.deepEqual(buttons.map((b) => b.textContent), ["Use A", "Use B", "Use C"]);
+	assert.equal(byClass(card, "card-answer").length, 0, "no field that would send words from the page");
+	const words = one(card, "present-words");
+	assert.equal(words.textContent, "Or say it in words");
+	assert.equal(words.localName, "button");
+	fire(buttons[1], "click");
+	fire(buttons[1], "click");
+	fire(buttons[2], "click");
+	fire(words, "click");
+	// Each press opens the card again (it may have been closed unanswered), naming nothing the page chooses.
+	assert.deepEqual(handlers.asked, [["open"], ["open"], ["open"], ["open"]]);
+	assert.ok(buttons.every((b) => !b.disabled) && !words.disabled);
+	// The message the page posts for it: the question's need, and nothing else.
+	assert.deepEqual(Pr.openQuestion("q-7"), { type: "openQuestion", need: "q-7" });
+	assert.deepEqual(Object.keys(Pr.openQuestion("q-7")), ["type", "need"]);
+	// Answered, it says what was answered, as on the Mac, with nothing to press.
+	const answered = Pr.forCall(records([record([version(2, "c2", { question: { ...QUESTION, answer: { chose: "Use B" } } })])]), "c2", null);
+	const done = Pr.card(document, answered, ui({ narrow: true }));
+	assert.equal(one(done, "present-answer").textContent, "You chose B.");
+	assert.equal(byClass(done, "card-buttons").length + byClass(done, "present-words").length, 0);
+});
+
+// MARK: - Open the page (#1294, piece 3; docs/design/iphone-presenting.md, "Stage 2: pages on the phone")
+
+const PAGES_AWAY = "Pages open when your Mac can be reached.";
+
+test("phone that opens pages: a page item has Open the page in place of the line, and a tap asks for that item", () => {
+	const v = Pr.forCall(records([record([version(3, "c3")])]), "c3", null);
+	const opened = [];
+	const card = Pr.card(document, v, ui({ narrow: true, shown: 1, livePages: true, openPage: (index) => opened.push(index) }));
+	assert.equal(byClass(card, "pa-page-line").length, 0, "A's line gives way to the button");
+	const button = one(card, "pa-open-page");
+	assert.equal(button.localName, "button");
+	assert.equal(button.textContent, "Open the page");
+	assert.equal(button.getAttribute("aria-label"), "Open the page B", "which item, among several");
+	assert.equal(button.disabled, false);
+	assert.equal(byClass(card, "pa-open-note").length, 0);
+	assert.equal(one(card, "pa-open").hasAttribute("data-nocopy"), true, "pi²'s control, not the agent's: not copied");
+	// Under the picture and its caption, before the dots.
+	const figure = elements(card).find((e) => e.localName === "figure");
+	assert.deepEqual(figure.children.map((e) => e.className || e.localName), ["pa-frame loading page", "figcaption", "pa-open"]);
+	fire(button, "click");
+	fire(button, "click");
+	assert.deepEqual(opened, [1, 1], "each tap asks again: the page may have been closed");
+	// The message the page posts for it: the item of the version shown, and nothing else.
+	assert.deepEqual(Pr.openPage(v, 1), { type: "openPage", presentation: "p2", version: 3, item: 1 });
+	assert.deepEqual(Object.keys(Pr.openPage(v, 1)), ["type", "presentation", "version", "item"]);
+	// A picture has no button; a page alone has one, named by the card.
+	assert.equal(byClass(Pr.card(document, v, ui({ narrow: true, shown: 0, livePages: true })), "pa-open").length, 0);
+	const alone = Pr.forCall(new Map(), "c9", { presentation: "p4", ...version(1, "c9", { items: [ITEMS[1]] }) });
+	const single = one(Pr.card(document, alone, ui({ narrow: true, livePages: true })), "pa-open-page");
+	assert.equal(single.getAttribute("aria-label"), null);
+	// A page whose picture failed or is still drawing on the Mac opens all the same: the page is not its picture.
+	const undrawn = Pr.forCall(records([record([version(1, "c1", { items: [page("A", "a/index.html", "", { state: "pending" }, null), page("B", "b/index.html", "", { state: "failed", reason: "Too slow" }, null)] })])]), "c1", null);
+	for (const shown of [0, 1]) assert.equal(one(Pr.card(document, undrawn, ui({ narrow: true, shown, livePages: true })), "pa-open-page").disabled, false);
+});
+
+test("phone that opens pages: dimmed while the Mac is out of reach, with the line saying when pages open", () => {
+	const v = Pr.forCall(records([record([version(1, "c1")])]), "c1", null);
+	const opened = [];
+	const card = Pr.card(document, v, ui({ narrow: true, shown: 1, livePages: true, outOfReach: true, openPage: (index) => opened.push(index) }));
+	const button = one(card, "pa-open-page");
+	assert.equal(button.disabled, true);
+	assert.equal(one(card, "pa-open-note").textContent, PAGES_AWAY);
+	assert.deepEqual(one(card, "pa-open").children.map((e) => e.localName), ["button", "p"], "the line under the button");
+	fire(button, "click");
+	assert.deepEqual(opened, [], "nothing asked while the Mac is out of reach");
+	// The frame still says when the picture comes, as in A.
+	assert.equal(one(card, "pa-status").textContent, OUT_OF_REACH);
+});
+
+test("only a phone that said livePages: true has the button; livePages false, or never said, keeps A's line", () => {
+	const v = Pr.forCall(records([record([version(1, "c1")])]), "c1", null);
+	const live = Pr.card(document, v, ui({ narrow: true, shown: 1, livePages: true, openPage() {} }));
+	assert.equal(byClass(live, "pa-open-page").length, 1);
+	for (const livePages of ["true", 1, {}]) {
+		const odd = Pr.card(document, v, ui({ narrow: true, shown: 1, livePages, openPage: () => assert.fail("no button to press") }));
+		assert.equal(one(odd, "pa-page-line").textContent, PAGE_LINE, "only true itself");
+	}
+	for (const livePages of [false, undefined]) {
+		for (const outOfReach of [false, true]) {
+			const card = Pr.card(document, v, ui({ narrow: true, shown: 1, livePages, outOfReach, openPage: () => assert.fail("no button to press") }));
+			assert.equal(one(card, "pa-page-line").textContent, PAGE_LINE);
+			assert.equal(byClass(card, "pa-open").length + byClass(card, "pa-open-page").length + byClass(card, "pa-open-note").length, 0);
+		}
+		const list = Pr.versions(records([record([version(1, "c1")])]), "p2");
+		const foot = Pr.fullFoot(document, list[0], 1, list, { step() {}, livePages, outOfReach: false, openPage: () => assert.fail("no button") });
+		assert.equal(byClass(foot, "pa-open").length, 0, "the full screen as in A");
+	}
+});
+
+test("phone that opens pages: the full screen has Open the page under a page's caption, dimmed out of reach", () => {
+	const map = records([record([version(1, "c1"), version(2, "c2")])]);
+	const list = Pr.versions(map, "p2");
+	const opened = [];
+	const foot = Pr.fullFoot(document, list[1], 1, list, { step() {}, livePages: true, outOfReach: false, openPage: (index) => opened.push(index) });
+	assert.deepEqual(foot.children.map((e) => e.className), ["pa-full-what", "pa-full-caption", "pa-open", "pa-versions"]);
+	const button = one(foot, "pa-open-page");
+	assert.equal(button.textContent, "Open the page");
+	fire(button, "click");
+	assert.deepEqual(opened, [1]);
+	// A picture's foot has none.
+	assert.equal(byClass(Pr.fullFoot(document, list[1], 0, list, { step() {}, livePages: true, openPage() {} }), "pa-open").length, 0);
+	// Out of reach: dimmed, with the line, and nothing asked.
+	const away = Pr.fullFoot(document, list[1], 1, list, { step() {}, livePages: true, outOfReach: true, openPage: (index) => opened.push(index) });
+	assert.equal(one(away, "pa-open-page").disabled, true);
+	assert.equal(one(away, "pa-open-note").textContent, PAGES_AWAY);
+	fire(one(away, "pa-open-page"), "click");
+	assert.deepEqual(opened, [1]);
+});
+
+test("the Mac's card has no Open the page, whatever it is given; the phone's, given the same, has", () => {
+	const v = Pr.forCall(records([record([version(1, "c1")])]), "c1", null);
+	assert.equal(byClass(Pr.card(document, v, ui({ narrow: true, shown: 1, livePages: true, openPage() {} })), "pa-open-page").length, 1);
+	const mac = Pr.card(document, v, ui({ livePages: true, outOfReach: true, openPage: () => assert.fail("not on the Mac") }));
+	assert.equal(byClass(mac, "pa-open").length + byClass(mac, "pa-page-line").length, 0);
 });

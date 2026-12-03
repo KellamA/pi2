@@ -54,6 +54,28 @@ enum ShareAttachment: Codable, Equatable, Sendable {
     }
 }
 
+/// The only detail about the draft, besides its existence, that may go on the Lock Screen.
+enum ShareKind: String, CaseIterable, Codable, Sendable {
+    case link, photo, file, text
+
+    func words(count: Int) -> String {
+        "\(count) shared \(rawValue)\(count == 1 ? "" : "s")"
+    }
+
+    static func of(_ content: ShareContent) -> ShareKind? {
+        let kinds: Set<ShareKind> = Set(content.pieces.compactMap { piece in
+            switch piece {
+            case .link: .link
+            case .picture: .photo
+            case .file: .file
+            case .text: .text
+            case .problem: nil
+            }
+        })
+        return kinds.count == 1 ? kinds.first : nil
+    }
+}
+
 /// A message the share extension made, for the app to send (docs/iphone-app.md, "The extensions"). The extension has
 /// no connection to the Mac of its own, so it writes the draft into the shared folder (`ShareDrop`), and the app picks
 /// it up as it starts and each time it comes back to the front (`SharePickup`): it sends it to the Mac when it can reach
@@ -76,14 +98,18 @@ struct ShareDraft: Codable, Identifiable, Equatable, Sendable {
     /// The message: the person's instructions, then the links and short texts shared.
     let text: String
     let attachments: [ShareAttachment]
+    /// Nil for a mix of kinds, or a draft made by an older build.
+    let kind: ShareKind?
     var state: State
 
-    init(id: String = UUID().uuidString, writtenAt: Date, destination: ShareDestination, text: String, attachments: [ShareAttachment], state: State = .waiting) {
+    init(id: String = UUID().uuidString, writtenAt: Date, destination: ShareDestination, text: String,
+         attachments: [ShareAttachment], kind: ShareKind? = nil, state: State = .waiting) {
         self.id = id
         self.writtenAt = writtenAt
         self.destination = destination
         self.text = text
         self.attachments = attachments
+        self.kind = kind
         self.state = state
     }
 

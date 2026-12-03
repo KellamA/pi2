@@ -342,7 +342,9 @@ export const carryOver: Feature = (host, engine) => {
 		const harness = engine.harness();
 		const context = engine.context();
 		const library = tx === undefined ? await harness.snapshot(Library, context) : await tx.doc(Library);
-		const conversations = library?.conversations ?? {};
+		// A side chat (docs/projects.md 6.7) has no `projectId` and is in no project, and is never carried into one: the plan
+		// never sees it. A plain copy of the rest, not the document's own (`tx`).
+		const conversations = Object.fromEntries(Object.entries(library?.conversations ?? {}).filter(([, meta]) => meta.sideChat === undefined));
 		const folders: Record<string, string | null> = {};
 		for (const [id, meta] of Object.entries(conversations)) {
 			if (meta.parent !== undefined || meta.chat === true || meta.version === true || meta.deleted === true || meta.projectId !== undefined) continue;
@@ -705,7 +707,7 @@ export const carryOver: Feature = (host, engine) => {
 		if (!(await updated())) return;
 		const conversations = (await engine.harness().snapshot(Library, engine.context()))?.conversations ?? {};
 		const left = Object.entries(conversations)
-			.filter(([, meta]) => meta.parent === undefined && meta.chat !== true && meta.version !== true && meta.deleted !== true && meta.projectId === undefined)
+			.filter(([, meta]) => meta.parent === undefined && meta.chat !== true && meta.version !== true && meta.deleted !== true && meta.projectId === undefined && meta.sideChat === undefined)
 			.map(([id]) => Number(id))
 			.sort((a, b) => a - b);
 		for (const id of left) {
