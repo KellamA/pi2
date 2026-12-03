@@ -198,8 +198,18 @@ public enum PresentedPagePolicy {
     /// and contacts are not there; a file input opens nothing by a tap, a label, `click()`, `showPicker()` or a click
     /// sent to it (WebKit on iOS before 18.4 puts up its own menu of the photo library, the camera and Files without
     /// asking the delegate); `execCommand` copies, cuts and pastes nothing; and the page's own `copy` and `cut`
-    /// listeners never hear the person's Copy, so what is copied is what was selected. A video's full screen and picture
-    /// in picture are taken away too, but what holds wall 11 is native: media playback is suspended.
+    /// listeners never hear the person's Copy, so what is copied is what was selected. On the phone alone, a video's full
+    /// screen and picture in picture are taken away too, but what holds wall 11 there is native: media playback is
+    /// suspended. On the Mac a page's videos play, full screen included, as they always have.
+    /// Whether this is the phone, for what `takenAway` does there alone.
+    static let onPhone: Bool = {
+        #if os(iOS)
+        true
+        #else
+        false
+        #endif
+    }()
+
     static let takenAway = """
         (() => {
           // The built-ins this script calls, taken before any script of the page's can change them.
@@ -255,8 +265,10 @@ public enum PresentedPagePolicy {
             "webkitGetUserMedia", "requestMIDIAccess", "requestMediaKeySystemAccess", "serviceWorker", "wakeLock",
             "setAppBadge", "clearAppBadge", "mediaSession", "contacts"];
           for (let i = 0; i < fromNavigator.length; i++) away(navigator, fromNavigator[i]);
-          const fromVideo = ["webkitEnterFullscreen", "webkitEnterFullScreen", "webkitSetPresentationMode", "requestPictureInPicture"];
-          for (let i = 0; i < fromVideo.length; i++) away(HTMLVideoElement.prototype, fromVideo[i]);
+          if (\(onPhone)) {
+            const fromVideo = ["webkitEnterFullscreen", "webkitEnterFullScreen", "webkitSetPresentationMode", "requestPictureInPicture"];
+            for (let i = 0; i < fromVideo.length; i++) away(HTMLVideoElement.prototype, fromVideo[i]);
+          }
           fixed(window, "print", () => {});
 
           // The pasteboard: no copy, cut or paste by a script, which WebKit counts as the person's when it follows a tap.

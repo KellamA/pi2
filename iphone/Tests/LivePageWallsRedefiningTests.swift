@@ -205,9 +205,10 @@ extension LivePageWalls {
             }
         }
 
-        /// The sixth, for the file input: the original `showPicker` from a frame's first document reaches WebKit. On iOS
-        /// 18.4 and later the view's `runOpenPanelWith` answers with no file and nothing comes up; on 18.0 to 18.3, which
-        /// have no such call, WebKit's own menu would (not measured: no runtime of those here). Known issue.
+        /// The sixth, for the file input: the original `showPicker` from a frame's first document reaches WebKit, which
+        /// asks the view (`runOpenPanelWith`), which answers with no file: nothing comes up. That is native, and why the
+        /// live view exists only from iOS 18.4 (`PresentedPageView.liveAvailable`): below it WebKit asks nothing and puts
+        /// up its own menu.
         @Test func theOriginalShowPickerFromAFramesFirstDocument() async throws {
             let host = try await WallHost()
             defer { host.close() }
@@ -222,9 +223,8 @@ extension LivePageWalls {
             _ = await pageScript(view, "try { window.original.call(document.getElementById('f')); } catch {} return 0")
             try await Task.sleep(for: .seconds(1))
             #expect(onScreen().words.subtracting(shown.words).intersection(["Photo Library", "Choose File"]).isEmpty, "WebKit's menu came up")
-            withKnownIssue("a frame's first document gives the page the original showPicker: only runOpenPanelWith (iOS 18.4+) stands behind it (#1309)") {
-                #expect(!view.record.answeredRequests.contains("a file, not chosen"))
-            }
+            #expect(onScreen().presented.isEmpty, "\(onScreen().presented)")
+            #expect(view.record.answeredRequests.contains("a file, not chosen"), "the view's own answer held it: \(view.record.answeredRequests)")
             await dismissWhatPagesPutUp()
         }
 

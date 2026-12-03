@@ -18,7 +18,7 @@
 //   system's own sheets is not there to call, in any frame. It never calls the camera, the microphone or the location
 //   itself, so that a page that could would not put a prompt on this Mac's screen during the check.
 // - What the phone added (#1294): push, speech, the wake lock, the badge, the media session and contacts are not there;
-//   `execCommand` copies, cuts and pastes nothing; no video plays and none has a way to full screen; a file input asks
+//   `execCommand` copies, cuts and pastes nothing; a video still plays on the Mac, as before; a file input asks
 //   for no file by any way a page has, while each reaches a plain view's delegate; a page that redefines what the
 //   script reads steps over none of it; and what a frame's first document still gives a page, said (Phone.swift).
 // - The live view has no message handler; the offscreen one's takes strings from its own main frame alone.

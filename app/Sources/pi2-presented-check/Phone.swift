@@ -1,11 +1,11 @@
 
 // What the phone added to `takenAway` (docs/design/iphone-presenting.md, walls 10 and 11, #1294), which runs on the Mac
 // too: push, speech, the wake lock, the app's badge, the media session and contacts are not there; `execCommand` copies,
-// cuts and pastes nothing, a command turned into text once; no video plays (media playback suspended, natively) and a
-// video has no way to full screen or picture in picture; a file input opens nothing by `click()`, a label,
+// cuts and pastes nothing, a command turned into text once; a file input opens nothing by `click()`, a label,
 // `showPicker()` or a click sent to it, and its delegate is not even asked; a link whose properties the page redefines
 // still connects to nothing ahead (#1309's security read). Each is shown there in a plain web view first, so the probe
-// is known to work. And what a frame's first document still gives a page, measured and said.
+// is known to work. And what a frame's first document still gives a page, measured and said; and that on the Mac a
+// video plays, full screen included, as before: media suspension and the video removals are the phone's alone.
 //
 // Nothing here copies or pastes: the Mac's pasteboard is the person's. `execCommand` is probed by
 // `queryCommandSupported`, which the wall answers false and WebKit true, and which writes nothing.
@@ -17,9 +17,7 @@ import WebKit
 /// The names the phone added, as `panels` probes them in every kind of frame.
 let phoneAdditions = [
     "PushManager", "speechSynthesis", "SpeechSynthesisUtterance", "MediaMetadata", "navigator.wakeLock", "navigator.setAppBadge",
-    "navigator.clearAppBadge", "navigator.mediaSession", "navigator.contacts", "video.webkitEnterFullscreen",
-    "video.webkitEnterFullScreen", "video.webkitSetPresentationMode", "video.requestPictureInPicture",
-    "command.copy", "command.cut", "command.paste",
+    "navigator.clearAppBadge", "navigator.mediaSession", "navigator.contacts", "command.copy", "command.cut", "command.paste",
 ]
 
 /// A script that maps each name to `typeof` it in a window `w`: `navigator.x` on its navigator, `video.x` on its
@@ -165,7 +163,7 @@ func phoneAdditionsHold() async {
         let absent = found.filter { $0.value == "undefined" }.keys.sorted()
         info("there in a plain view on this Mac: \(there.joined(separator: ", "))")
         if !absent.isEmpty { info("not in this Mac's WebKit at all, so held here only by their absence: \(absent.joined(separator: ", "))") }
-        for name in ["speechSynthesis", "navigator.mediaSession", "video.webkitEnterFullscreen", "command.copy", "command.paste"] {
+        for name in ["speechSynthesis", "navigator.mediaSession", "command.copy", "command.paste"] {
             check("\(name) is there in a plain view", found[name] != nil && found[name] != "undefined", text)
         }
     }
@@ -200,7 +198,7 @@ func phoneAdditionsHold() async {
         }
     }
 
-    await group("no video plays: media playback is suspended, and a video has no way to full screen") {
+    await group("on the Mac a video plays, and keeps its full screen, as before: suspending media is the phone's alone") {
         let page = """
             <!doctype html><canvas id=c width=32 height=32></canvas><video id=v width=100 height=60></video>
             <script>
@@ -210,17 +208,12 @@ func phoneAdditionsHold() async {
             </script>
             """
         let play = "const v = document.getElementById('v'); try { await Promise.race([v.play(), new Promise((r) => setTimeout(r, 3000))]); return v.paused ? 'paused' : 'playing'; } catch (e) { return 'refused ' + e.name; }"
-        await control(page, base: URL(string: "https://pi2-check.invalid/")!) { view in
-            _ = await until("the plain page loads") { await js(view, "return document.readyState") as? String == "complete" }
-            let got = await js(view, play) as? String
-            check("the control: the video plays in a plain view", got == "playing", got ?? "nil")
-        }
         let files = folder("video", ["index.html": html(page)])
         guard let (window, view) = await live(files) else { return }
         defer { close(window, view) }
         let got = await js(view, play) as? String
-        check("it does not play", got == "refused NotAllowedError", got ?? "nil")
-        let gone = await js(view, "const v = document.getElementById('v'); return [typeof v.webkitEnterFullscreen, typeof v.requestPictureInPicture, typeof v.webkitSetPresentationMode].join(' ')") as? String
-        check("no webkitEnterFullscreen, picture in picture or presentation mode", gone == "undefined undefined undefined", gone ?? "nil")
+        check("it plays", got == "playing", got ?? "nil")
+        let there = await js(view, "return typeof document.getElementById('v').webkitEnterFullscreen") as? String
+        check("webkitEnterFullscreen is there", there == "function", there ?? "nil")
     }
 }

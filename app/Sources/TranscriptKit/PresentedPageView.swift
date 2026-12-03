@@ -31,7 +31,7 @@ import UIKit
 /// wall, before that), media playback is suspended so that no video can take the screen, a long press shows no menu,
 /// the selection's menu keeps only what edits, and no WebKit call that is not public is compiled in: what `end` does
 /// on the Mac with one is left out, and a closed page is not known to have stopped unless WebKit says its process
-/// ended. On both, media playback is suspended for every page.
+/// ended. The live view exists only from iOS 18.4 (`liveAvailable`).
 ///
 /// "Allow network for this page" is a live view made with `network: true`, the person's choice in the window alone,
 /// for one view: its rule list lets https and secure WebSockets through (never plain http or ws) but to this Mac and the
@@ -95,7 +95,26 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         try await make(page: page, source: source, mode: mode, network: false, loadEnded: loadEnded)
     }
 
+    /// Whether a page may be drawn here at all: on the phone, from iOS 18.4, the first version where WebKit asks the view
+    /// about a file input (`runOpenPanelWith`) instead of putting up its own menu of the photo library, the camera and
+    /// Files. Below it the only wall there would be `takenAway`, which a page can step over (#1309), so the phone shows
+    /// a page as its picture and offers no live view, and `make` refuses rather than make a weaker one. Always true on
+    /// the Mac.
+    public static var liveAvailable: Bool {
+        #if os(iOS)
+        liveAvailable(onIOS: ProcessInfo.processInfo.operatingSystemVersion)
+        #else
+        true
+        #endif
+    }
+
+    /// The rule, for a version of iOS: 18.4 and later.
+    public static func liveAvailable(onIOS version: OperatingSystemVersion) -> Bool {
+        (version.majorVersion, version.minorVersion) >= (18, 4)
+    }
+
     private static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode, network: Bool, loadEnded: ((String?) -> Void)?) async throws -> PresentedPageView {
+        guard liveAvailable else { throw PresentedRulesError.notOnThisVersion }
         // Only a live view, in the window, is ever drawn with the network: never one drawn offscreen for the engine.
         let network = network && mode == .live && PresentedPagePolicy.networkCanBeAllowed
         let rules = try await PresentedRules.shared(network: network)
@@ -171,13 +190,16 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         loadEntry()
     }
 
-    /// No video or sound of the page's ever plays, by its scripts or by the person (wall 11): WebKit's own suspension,
-    /// which nothing in the page can lift. A video that never plays never takes the screen: measured on iOS 27.2 with
-    /// a video's own `play()`, one from another script world, the person's tap on its controls standing in, and
-    /// `webkitEnterFullscreen` on a paused one (#1294). A page's videos and sounds are not even sent to a phone; on the
-    /// Mac they show their first frame. Asked again after the page's process ends and it is loaded anew.
+    /// On the phone, no video or sound of the page's ever plays, by its scripts or by the person (wall 11): WebKit's own
+    /// suspension, which nothing in the page can lift. A video that never plays never takes the screen: measured on
+    /// iOS 27.2 with a video's own `play()`, one from another script world, the person's tap on its controls standing
+    /// in, and `webkitEnterFullscreen` on a paused one (#1294). A page's videos and sounds are not even sent to a phone.
+    /// On the Mac a page's videos play as they always have: its window is its own. Asked again after the page's process
+    /// ends and it is loaded anew.
     private func suspendMedia() {
+        #if os(iOS)
         setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        #endif
     }
 
     @available(*, unavailable)
@@ -628,6 +650,8 @@ enum PresentedRules {
 enum PresentedRulesError: Error {
     case noStore
     case noDeadEnd
+    /// Below iOS 18.4: see `PresentedPageView.liveAvailable`.
+    case notOnThisVersion
 }
 
 /// A port on 127.0.0.1 where nothing listens, kept so for as long as the app runs: a socket bound to it that never

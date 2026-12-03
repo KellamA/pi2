@@ -269,6 +269,19 @@ extension LivePageWalls {
             #expect(channel.requests.count == asked, "an ended page asked for more files")
         }
 
+        /// The live view exists only from iOS 18.4, where WebKit asks the view about a file input (#1309): below it the
+        /// phone shows a page as its picture, and `make` refuses. This runtime is above it, so the refusal itself is
+        /// not reached here; the rule is held by its versions.
+        @Test func theLiveViewOnlyFromIOS18Point4() throws {
+            for (version, available) in [((18, 0), false), ((18, 3), false), ((17, 9), false), ((18, 4), true), ((18, 5), true), ((19, 0), true), ((27, 2), true)] {
+                let given = OperatingSystemVersion(majorVersion: version.0, minorVersion: version.1, patchVersion: 9)
+                #expect(PresentedPageView.liveAvailable(onIOS: given) == available, "iOS \(version.0).\(version.1)")
+            }
+            let here = ProcessInfo.processInfo.operatingSystemVersion
+            #expect(PresentedPageView.liveAvailable == PresentedPageView.liveAvailable(onIOS: here))
+            #expect(PresentedPageView.liveAvailable, "this simulator runs iOS \(here.majorVersion).\(here.minorVersion), where the view's tests run")
+        }
+
         /// Wall 16: the app holds no name of a WebKit call that is not public. The Mac's view ends a page's process with
         /// two (`end`); on the phone they are compiled out, and only this test bundle, which never ships, uses one. The
         /// control: the same search finds a name the view does hold.
