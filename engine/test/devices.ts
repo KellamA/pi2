@@ -5586,7 +5586,15 @@ try {
 	assert.equal((await remote.event("sessionClosed", ended)).session, session2);
 	assert.equal((await remote.inSession(session2, "engine.info")).error, OPEN_WITH_FACE_ID, "the session is closed at once");
 	assert.equal((await attach({ session: session2 })).reply.result.resume, false, "and cannot be resumed");
-	const { entries } = await app.call("devices.log", { device: phone.id });
+	// The device's whole log: `devices.log` answers the newest 200 entries a page, and older pages `before` the oldest's
+	// time. The phone has more than that by now (its pairing first of all), so every page is read.
+	const entries: any[] = [];
+	for (let before: number | undefined; ; ) {
+		const page = (await app.call("devices.log", { device: phone.id, ...(before === undefined ? {} : { before }) })).entries as any[];
+		if (page.length === 0) break;
+		entries.push(...page);
+		before = page.at(-1).at;
+	}
 	const kinds = entries.map((entry: any) => `${entry.method}:${entry.outcome}`);
 	for (const kind of ["pair:done", "attach:done", "resume:done", "resume:refused", "attach:refused", "suspend:done", "agents.allowEverything:refused", "providers.setKey:refused", "usage.setBudget:done", "submit:done"]) {
 		assert.ok(kinds.includes(kind), `the log has ${kind}: ${kinds.join(" ")}`);
