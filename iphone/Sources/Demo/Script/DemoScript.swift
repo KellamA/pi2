@@ -16,6 +16,7 @@ enum DemoScript {
         conversations,  // Script/ConversationAnswers.swift (#684, #687): open, close, shown, older, submit, abort, withdraw,
                         // continue, conversation.image
         needs,          // Script/NeedsAnswers.swift (#684, #686): needs.list, needs.answer, inbox.decide, inbox.answer
+        presented,      // Script/PresentedAnswers.swift (#1319): presented.list, presented.picture
         library,        // Script/LibraryAnswers.swift (#685, #687): conversation.create (a chat), .pin, .archive, .unarchive,
                         // search
         projects,       // Script/ProjectAnswers.swift (#685, #688): projects.set, .rename, .archive, .startFresh, .watch

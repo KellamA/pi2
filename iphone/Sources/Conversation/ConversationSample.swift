@@ -167,30 +167,7 @@ enum ConversationSample {
     @MainActor
     static func presentedPicture(_ ref: PresentedPictureRef) async -> PresentedPicture? {
         try? await Task.sleep(for: .milliseconds(400))
-        let size = CGSize(width: ref.item == 1 ? 1280 : 1440, height: 900)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let hues: [CGFloat] = [0.62, 0.08, 0.36]
-        let hue = hues[ref.item % hues.count]
-        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
-            UIColor(hue: hue, saturation: 0.25, brightness: 0.96, alpha: 1).setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            let card = CGRect(x: size.width / 2 - 260, y: 170, width: 520, height: 560)
-            UIColor.white.setFill()
-            UIBezierPath(roundedRect: card, cornerRadius: 24).fill()
-            let title: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 44, weight: .bold), .foregroundColor: UIColor.darkGray]
-            ("Sign in" as NSString).draw(at: CGPoint(x: card.minX + 48, y: card.minY + 44), withAttributes: title)
-            UIColor(white: 0.9, alpha: 1).setFill()
-            for row in 0..<2 {
-                UIBezierPath(roundedRect: CGRect(x: card.minX + 48, y: card.minY + 150 + CGFloat(row) * 100, width: card.width - 96, height: 64), cornerRadius: 12).fill()
-            }
-            // The buttons grow in version 2, as asked.
-            let button = CGFloat(ref.version >= 2 ? 84 : 60)
-            UIColor(hue: hue, saturation: 0.7, brightness: 0.75, alpha: 1).setFill()
-            UIBezierPath(roundedRect: CGRect(x: card.minX + 48, y: card.maxY - 48 - button, width: card.width - 96, height: button), cornerRadius: button / 2).fill()
-            let label: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 34, weight: .semibold), .foregroundColor: UIColor(white: 0.35, alpha: 1)]
-            ("\(["A", "B", "C"][ref.item % 3]) · version \(ref.version)" as NSString).draw(at: CGPoint(x: 40, y: size.height - 80), withAttributes: label)
-        }
+        let image = SignInMockup.draw(item: ref.item, version: ref.version)
         return PresentedForPhone.picture(mimeType: "image/png", data: image.pngData()?.base64EncodedString())
     }
 

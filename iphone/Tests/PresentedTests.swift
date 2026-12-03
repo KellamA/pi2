@@ -282,12 +282,8 @@ struct PresentedTests {
         #expect(!PresentedReach.macReachable(.outOfReach(lastSeen: nil), engineConnected: true), "the store's last state answers no picture")
         #expect(!PresentedReach.macReachable(.connecting, engineConnected: true))
         #expect(!PresentedReach.macReachable(.notPaired, engineConnected: false))
-        // The demo answers no `presented.list` yet: it is not asked, and a picture asked for there is refused at once.
-        #expect(PresentedReach.asksForTheList(.connected(.home)))
-        #expect(!PresentedReach.asksForTheList(.demo))
-        let demo = ConversationPresentations()
-        demo.unread(9)
-        #expect(demo.forAsks == .unread)
+        #expect(!PresentedReach.macReachable(.demo, engineConnected: false))
+        #expect(!PresentedReach.macReachable(.notPaired, engineConnected: true), "a client status alone cannot bring pictures")
     }
 
     // MARK: The answer card

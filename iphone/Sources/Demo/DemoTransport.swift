@@ -27,6 +27,7 @@ final class DemoTransport: EngineTransport {
 
     init(recording: String, now: Date = Date()) {
         world = DemoWorld(recording: recording, now: now)
+        DemoPresentation.seed(world, now: now)
     }
 
     func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {

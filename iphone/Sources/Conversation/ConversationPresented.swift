@@ -198,13 +198,6 @@ final class ConversationPresentations {
         }
     }
 
-    /// No list will come for `conversation` (the demo): what the page asks for is refused.
-    func unread(_ conversation: Int) {
-        followed = conversation
-        records = [:]
-        reading = .refused
-    }
-
     /// Reads the list and follows its changes until the task is cancelled (the screen goes, or the Mac is out of reach).
     /// The changes are followed before the list is asked for, so that one made while it is read is not missed: what they
     /// bring is newer than the list.
@@ -272,8 +265,8 @@ final class ConversationPresentedEvents {
     }
 }
 
-/// Whether the page is told its Mac can be reached (`macReachable`): connected to it, by any path, or the demo, and the
-/// client connected. Reaching for it, or out of reach with the store's last state, is not: no picture could come.
+/// Whether the page can read presentations and pictures (`macReachable`): the client is connected to its Mac by any
+/// path, or to the demo. Reaching for the Mac or showing the store's last state cannot bring a picture.
 enum PresentedReach {
     static func macReachable(_ connection: AppSession.Connection, engineConnected: Bool) -> Bool {
         switch connection {
@@ -282,12 +275,6 @@ enum PresentedReach {
         }
     }
 
-    /// Whether the screen asks for the conversation's presentations: from a Mac, not from the demo, whose script does
-    /// not answer `presented.list` yet (#1213's piece 5 adds it, and this case with it). In the demo the list counts as
-    /// not read, so a picture asked for there is refused at once rather than waiting.
-    static func asksForTheList(_ connection: AppSession.Connection) -> Bool {
-        if case .demo = connection { false } else { true }
-    }
 }
 
 /// The check before the phone opens its own answer card for a `present` question the page named (#1213): the need must
