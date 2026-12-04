@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
@@ -28,9 +28,11 @@ import {
 	copyItem,
 	findItem,
 	isSvg,
+	LIMITS,
 	makePhoneCopy,
 	pathFits,
 	NO_PHONE_COPY,
+	NO_ROOM_FOR_A_PHONE_COPY,
 	NO_SVG_TO_A_DEVICE,
 	NOT_DRAWN,
 	NOT_PRESENTED,
@@ -40,6 +42,7 @@ import {
 	pictureSize,
 	presented,
 	presentedStorage,
+	presentedWith,
 	readKept,
 	readOnce,
 	SIZE_UNREADABLE_FOR_A_PHONE,
@@ -669,14 +672,11 @@ const refusalOf = (run: () => unknown): string => {
 	assert.equal(decodedSize(twoFrames().subarray(0, 20), "image/gif"), undefined, "a GIF cut before its first frame");
 	assert.deepEqual(decodedSize(twoFrames(9000), "image/gif"), { width: 2, height: 1, pixels: 81_000_000 });
 	assert.equal(decodedSize(twoFrames().subarray(0, 20), "image/gif"), undefined, "a GIF cut before its first frame");
-	// Damaged past its header: the decoder fails or draws nothing, and the phone is told so in fixed words.
+	// Damaged past its header: sips reads it as 0×0 and draws nothing, and the phone is told so in fixed words, not given
+	// a blank copy of 1×1 (#1310).
 	const damaged = Buffer.concat([png(40, 40).subarray(0, 33), Buffer.from("not a picture's data")]);
-	const damagedCopy = await ask(phone, add(damaged, "image/png")).then(
-		(got) => got,
-		(error: Error) => error,
-	);
-	if (damagedCopy instanceof Error) assert.equal(damagedCopy.message, NO_PHONE_COPY);
-	else assert.ok(pictureSize(Buffer.from(damagedCopy.data, "base64"), damagedCopy.mimeType)!.width <= 40, "or a copy of what it could draw");
+	await assert.rejects(ask(phone, add(damaged, "image/png")), (error: Error) => error.message === NO_PHONE_COPY, "a picture sips cannot read");
+	assert.ok(!existsSync(join(phoneFolder, sha(damaged))), "and no copy kept of it");
 	// At most PHONE.waiting copies asked for and not yet made, two asks of one picture making one.
 	const many = Array.from({ length: PHONE.waiting }, (_, n) => add(png(1500 + n, 1500), "image/png"));
 	const asked = [...many, many[0]!, add(png(1400, 1400), "image/png")].map((index) => ask(phone, index).then((got) => got, (error: Error) => error));
@@ -705,20 +705,35 @@ const refusalOf = (run: () => unknown): string => {
 	await refusedFor(writing(svgBytes), /not a PNG or JPEG/);
 	await refusedFor(writing(Buffer.from("GIF89a")), /not a PNG or JPEG/);
 	await refusedFor(async () => ({ error: null }), /no picture was written/);
-	await refusedFor(async () => ({ error: Object.assign(new Error("exit 1"), { killed: false }) }), /the program failed: exit 1/);
+	await refusedFor(async () => ({ error: Object.assign(new Error("exit 1"), { killed: false, code: 1 }) }), /the program failed: exit 1/);
+	await refusedFor(async () => ({ error: Object.assign(new Error("spawn ENOENT"), { killed: false, code: "ENOENT" }) }), /the program could not be run: spawn ENOENT/);
+	// The script's own bound, with sips itself: it draws only what sips reads at no more pixels than the header checked
+	// (here 3×3, 9 pixels), whatever file sips is then handed. A run that hands it another file stands in for a header
+	// that lies in a way the header's check does not see.
+	const handing =
+		(other: Buffer): CopyRun =>
+		async (script, _input, folder, ms) => {
+			const swapped = join(folder, "swapped.png");
+			writeFileSync(swapped, other);
+			return runOffThread("/usr/bin/sips", ["-j", script, swapped, "-o", folder], { cwd: folder, env: {}, timeout: ms, killSignal: "SIGKILL" });
+		};
+	assert.deepEqual(pictureSize((await makePhoneCopy(pngBytes, "image/png", workIn(), handing(png(9, 1)))).bytes, "image/png"), { width: 9, height: 1 }, "9 pixels read for 9 checked: drawn");
+	await refusedFor(handing(png(10, 1)), /no picture was written/);
+	await refusedFor(handing(png(4, 4)), /no picture was written/);
 	const bigPng = Buffer.concat([png(10, 10, false), Buffer.alloc(PHONE.png)]);
 	const smallJpeg = Buffer.concat([Buffer.from("ffd8ffc0001108000a000a03", "hex"), Buffer.alloc(32)]);
 	assert.deepEqual(await makePhoneCopy(pngBytes, "image/png", workIn(), writing(bigPng, smallJpeg)), { mimeType: "image/jpeg", bytes: smallJpeg }, "a PNG over 2 MB, made again as a JPEG");
 	await refusedFor(writing(bigPng, Buffer.concat([smallJpeg, Buffer.alloc(PHONE.bytes)])), /the copy is/);
 	assert.equal(phoneCopyType(Buffer.concat([png(2048, 2048, false)])), "image/png");
 	assert.equal(phoneCopyType(png(0, 3, false)), undefined, "no side of 0");
-	step("the decoder's bounds: killed at its time; what it wrote is a PNG or a JPEG of at most 2,048 a side and 8 MB, or nothing is kept; a PNG past 2 MB made again as a JPEG");
+	step("the decoder's bounds: killed at its time; nothing drawn of a picture sips reads at more pixels than its header was checked for; what it wrote is a PNG or a JPEG of at most 2,048 a side and 8 MB, or nothing is kept; a PNG past 2 MB made again as a JPEG");
 	// A phone's copies are read and written under that conversation's own folder only, never through a link.
 	rmSync(join(home, "presented", "7", "phone"), { recursive: true });
 	mkdirSync(join(home, "planted"));
 	writeFileSync(join(home, "planted", sha(pngBytes)), png(7, 7));
 	symlinkSync(join(home, "planted"), join(home, "presented", "7", "phone"));
-	await assert.rejects(ask(phone, 1), /is not a folder pi² made/, "a copy planted behind a link is not read");
+	await assert.rejects(ask(phone, 1), (error: Error) => error.message === NO_PHONE_COPY, "a copy planted behind a link is not read, and the phone is told so in fixed words, with no path");
+	assert.ok(logged.some((line) => line.includes("is not a folder pi² made")), "why, in the log");
 	rmSync(join(home, "presented", "7", "phone"));
 	// The blob is read under that conversation's folder only, never through a link, and must still be what was kept.
 	writeFileSync(join(home, "presented", "7", "blobs", sha(pngBytes)), png(3, 4));
@@ -730,6 +745,307 @@ const refusalOf = (run: () => unknown): string => {
 	await assert.rejects(ask(mac, 1), /is not a folder pi² made/);
 	assert.throws(() => readKept(home, 7, "blobs", "../../elsewhere"), (error: Error) => error.message === NOT_PRESENTED);
 	step("presented.picture: an SVG refused to a phone with a sentence, a page only once drawn; the blob named by the record and a phone's copy read under that conversation's folder only, no link followed");
+}
+
+// ---- A phone's copies: what #1302's security read left (#1310)
+
+{
+	/** A stand-in engine whose conversation 7 has one version, of the pictures `add` keeps, and a phone that asks for them. */
+	const standIn = (run?: CopyRun) => {
+		/** The feature's monotonic clock, moved by the test alone. */
+		const time = { ms: 0 };
+		const home = mkdtempSync(join(work, "home-"));
+		const items: Record<string, unknown>[] = [];
+		const record = { next: 2, items: { p1: { id: "p1", versions: [{ version: 1, callId: "c", createdAt: 0, title: "t", question: null, network: { allowed: false, changes: [] }, items }] } } };
+		const logged: string[] = [];
+		const feature = (run === undefined ? presented : presentedWith(run, () => time.ms))({ inbox: {}, scratchFolder: () => home } as never, {
+			home,
+			log: (...words: unknown[]) => void logged.push(words.join(" ")),
+			context: () => undefined,
+			library: () => ({ conversations: {} }),
+			conversation: async (id: unknown) => {
+				if (id !== 7) throw new Error(`Unknown conversation: ${String(id)}`);
+				return { id: 7 };
+			},
+			harness: () => ({ snapshot: async () => structuredClone(record) }),
+		} as never);
+		const blobs = join(home, "presented", "7", "blobs");
+		const add = (bytes: Buffer, mimeType = "image/png") => {
+			mkdirSync(blobs, { recursive: true });
+			writeFileSync(join(blobs, sha(bytes)), bytes);
+			items.push({ label: "A", caption: null, kind: "picture", name: `x${items.length}`, mimeType, sha256: sha(bytes), bytes: bytes.length, files: 1, width: null, height: null, snapshot: null, drawn: null });
+			return items.length - 1;
+		};
+		const ask = (item: number) =>
+			(feature.handlers!["presented.picture"]!({ id: 7, presentation: "p1", version: 1, item }, { device: { id: "d1", session: "s1" } }) as Promise<{ mimeType: string; data: string }>).then(
+				(got) => got,
+				(error: Error) => error,
+			);
+		const phoneFolder = join(home, "presented", "7", "phone");
+		/** What making a copy leaves in `phone/` until the engine starts again: its folder, or a partial copy. */
+		const leftOver = () => (existsSync(phoneFolder) ? readdirSync(phoneFolder).filter((name) => name.startsWith(".") || name.endsWith(".partial")) : []);
+		return { home, feature, add, ask, logged, blobs, phoneFolder, leftOver, time };
+	};
+	/** A stand-in for sips that writes `copy` as its PNG after `wait` ms, running `during` first; it counts its runs, and the most at once. */
+	const drawing = (copy: Buffer, wait = 0, during?: () => Promise<void>) => {
+		const seen = { runs: 0, running: 0, most: 0 };
+		const run: CopyRun = async (_script, _input, folder) => {
+			seen.runs += 1;
+			seen.running += 1;
+			seen.most = Math.max(seen.most, seen.running);
+			try {
+				await during?.();
+				await new Promise((resolve) => setTimeout(resolve, wait));
+				writeFileSync(join(folder, "copy.png"), copy);
+				return { error: null };
+			} finally {
+				seen.running -= 1;
+			}
+		};
+		return { run, seen };
+	};
+	const copy = png(3, 3);
+	const failed = (answer: unknown) => (answer instanceof Error ? answer.message : `a copy: ${JSON.stringify(answer).slice(0, 80)}`);
+
+	// 1. A JPEG that lies: real files from sips, one with a frame header of 1×1 put before its real one, and one whose
+	// frame header says a height of 0. Neither is presented, nor given to the decoder for a phone.
+	const folder = mkdtempSync(join(work, "jpeg-"));
+	writeFileSync(join(folder, "real.png"), pngOf(640, 480, () => Buffer.alloc(640 * 3, 0x80)));
+	execFileSync("/usr/bin/sips", ["-s", "format", "jpeg", join(folder, "real.png"), "--out", join(folder, "real.jpg")], { stdio: "ignore" });
+	const real = readFileSync(join(folder, "real.jpg"));
+	/** Where a JPEG's frame header is, by its segments. */
+	const frameAt = (jpeg: Buffer) => {
+		for (let at = 2; ; at += 2 + jpeg.readUInt16BE(at + 2)) if (jpeg[at + 1]! >= 0xc0 && jpeg[at + 1]! <= 0xc2) return at;
+	};
+	const oneByOne = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+	const lying = Buffer.concat([real.subarray(0, 2), oneByOne, real.subarray(2)]);
+	const zero = Buffer.from(real);
+	zero.writeUInt16BE(0, frameAt(zero) + 5);
+	writeFileSync(join(folder, "lying.jpg"), lying);
+	writeFileSync(join(folder, "zero.jpg"), zero);
+	assert.match(execFileSync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", join(folder, "lying.jpg")], { encoding: "utf8" }), /pixelWidth: 640\s+pixelHeight: 480/, "the decoder reads the lying JPEG at its real size, not the 1×1 put first");
+	assert.deepEqual(pictureSize(real, "image/jpeg"), { width: 640, height: 480 });
+	for (const [bytes, what] of [
+		[lying, "two frame headers"],
+		[zero, "a height of 0"],
+	] as const) {
+		assert.equal(pictureSize(bytes, "image/jpeg"), undefined, what);
+		assert.equal(decodedSize(bytes, "image/jpeg"), undefined, what);
+	}
+	for (const name of ["lying.jpg", "zero.jpg"]) assert.match(refusalOf(() => copyItem(join(folder, name), name)), /starts as a JPEG picture but its size cannot be read/, `${name} is not presented`);
+	// Still read: a frame header inside a segment (an EXIF thumbnail's), and another picture after the end (a gain map's).
+	const exif = Buffer.concat([Buffer.from("Exif\0\0", "latin1"), jpeg(160, 120)]);
+	const app1 = Buffer.concat([Buffer.from([0xff, 0xe1, (exif.length + 2) >> 8, (exif.length + 2) & 255]), exif]);
+	assert.deepEqual(pictureSize(Buffer.concat([real.subarray(0, 2), app1, real.subarray(2), jpeg(9000, 9000)]), "image/jpeg"), { width: 640, height: 480 });
+	const lies = standIn();
+	for (const bytes of [lying, zero]) {
+		assert.equal(failed(await lies.ask(lies.add(bytes, "image/jpeg"))), SIZE_UNREADABLE_FOR_A_PHONE);
+		assert.ok(!existsSync(join(lies.phoneFolder, sha(bytes))), "no copy of it");
+	}
+	const realCopy = await lies.ask(lies.add(real, "image/jpeg"));
+	assert.ok(!(realCopy instanceof Error), failed(realCopy));
+	assert.deepEqual(pictureSize(Buffer.from(realCopy.data, "base64"), "image/jpeg"), { width: 640, height: 480 }, "the real JPEG copied");
+	step("a JPEG with two frame headers (one of 1×1 before its real one) or a side of 0 is refused as it is presented, and to a phone before any decoder sees it; a frame inside a segment or after the end is no second one");
+
+	// 3. A phone's copy is kept within the conversation's 500 MB, as what `present` keeps is: one that would pass it is
+	// refused in fixed words, nothing kept, and, since the decoder ran for it, not decoded again for ten minutes; at the
+	// edge it is kept.
+	{
+		const { run, seen } = drawing(copy);
+		const s = standIn(run);
+		const [a, b, c] = [png(10, 10), png(11, 11), png(12, 12)];
+		const [first, second, third] = [s.add(a), s.add(b), s.add(c)];
+		const filler = join(s.blobs, "filler");
+		const fill = (total: number) => {
+			writeFileSync(filler, "");
+			truncateSync(filler, total - (a.length + b.length + c.length));
+		};
+		fill(LIMITS.conversation - copy.length + 1);
+		for (let ask = 0; ask < 5; ask++) assert.equal(failed(await s.ask(first)), NO_ROOM_FOR_A_PHONE_COPY, "a copy a byte past the 500 MB");
+		assert.equal(seen.runs, 1, "five asks, one decoder run: no room found after the decoder ran is remembered");
+		assert.ok(!existsSync(join(s.phoneFolder, sha(a))), "is not kept");
+		assert.deepEqual(s.leftOver(), []);
+		fill(LIMITS.conversation - copy.length);
+		const atTheEdge = await s.ask(second);
+		assert.ok(!(atTheEdge instanceof Error), failed(atTheEdge));
+		assert.equal(presentedStorage(s.home).bytes, LIMITS.conversation, "one that takes it to the 500 MB exactly is kept");
+		const runs = seen.runs;
+		assert.equal(failed(await s.ask(third)), NO_ROOM_FOR_A_PHONE_COPY, "and none past it, then");
+		assert.equal(seen.runs, runs, "refused before any decoder runs");
+		s.time.ms += PHONE.stoppedFor + 1_000;
+		assert.equal(failed(await s.ask(third)), NO_ROOM_FOR_A_PHONE_COPY);
+		assert.equal(seen.runs, runs, "every time, by the check before the decoder, which costs nothing and is not remembered");
+		assert.ok(s.logged.some((line) => line.includes("would take its presented files past 500 MB")));
+	}
+	step("a phone's copy kept only within its conversation's 500 MB, counted as present counts: past it refused in fixed words, nothing kept, not decoded again for ten minutes, and no decoder run once the 500 MB are reached");
+
+	// 4. What the picture itself decided is not decided again on every ask: the phone is told so at once. What was not
+	// the picture's fault is tried again; a copy stopped at its time, after ten minutes.
+	{
+		let runs = 0;
+		const s = standIn(async () => {
+			runs += 1;
+			return { error: Object.assign(new Error("exit 1"), { killed: false, code: 1, signal: null }) };
+		});
+		const [one, two] = [s.add(png(4, 4)), s.add(png(5, 5))];
+		for (let ask = 0; ask < 3; ask++) assert.equal(failed(await s.ask(one)), NO_PHONE_COPY);
+		assert.equal(runs, 1, "sips ended with a code on one picture once, and was not run on it again");
+		assert.equal(failed(await s.ask(two)), NO_PHONE_COPY);
+		assert.equal(runs, 2, "another picture's is tried");
+		assert.deepEqual(s.leftOver(), [], "the folder each was made in removed as it failed, not at the next start");
+		assert.equal(s.logged.filter((line) => line.includes("the program failed: exit 1")).length, 2, "why, in the log, once each");
+	}
+	/** Ask twice for one picture with `act` standing in for sips, and say how many times it ran. */
+	const runsForTwoAsks = async (act: (script: string, folder: string) => Awaited<ReturnType<CopyRun>>) => {
+		let runs = 0;
+		const s = standIn(async (script, _input, folder) => {
+			runs += 1;
+			return act(script, folder);
+		});
+		const one = s.add(png(4, 4));
+		for (let ask = 0; ask < 2; ask++) assert.equal(failed(await s.ask(one)), NO_PHONE_COPY);
+		/** Ask once more, `ms` later by the feature's clock, and say how many times it has run. */
+		const later = async (ms: number) => {
+			s.time.ms += ms;
+			await s.ask(one);
+			return runs;
+		};
+		return { runs, s, later };
+	};
+	/** sips ended by `signal`, not by our own time limit. */
+	const ended = (signal: string) => () => ({ error: Object.assign(new Error(`killed by ${signal}`), { killed: false, code: null, signal }) });
+	for (const signal of ["SIGSEGV", "SIGBUS", "SIGABRT", "SIGILL", "SIGTRAP", "SIGFPE"]) {
+		const crashed = await runsForTwoAsks(ended(signal));
+		assert.equal(crashed.runs, 1, `sips crashed on the bytes (${signal}): the decoder's verdict, remembered`);
+		assert.equal(await crashed.later(PHONE.stoppedFor + 1_000), 1, `${signal}: until the engine starts again`);
+	}
+	for (const signal of ["SIGKILL", "SIGTERM"]) {
+		const killed = await runsForTwoAsks(ended(signal));
+		assert.equal(killed.runs, 1, `sips killed from outside (${signal}): not made again at once`);
+		assert.equal(await killed.later(PHONE.stoppedFor - 60_000), 1, `${signal}: nor within ten minutes`);
+		assert.equal(await killed.later(61_000), 2, `${signal}: but after them, since it is not the picture's verdict`);
+	}
+	const wroteNothing = await runsForTwoAsks(() => ({ error: null }));
+	assert.equal(wroteNothing.runs, 1, "sips wrote nothing (it read 0×0, or more pixels than were checked): remembered");
+	const notStarted = await runsForTwoAsks(() => ({ error: Object.assign(new Error("spawn /usr/bin/nice EAGAIN"), { killed: false, code: "EAGAIN", signal: null }) }));
+	assert.equal(notStarted.runs, 2, "a program that could not be started is tried again");
+	const workerLost = await runsForTwoAsks(() => ({ error: Object.assign(new Error("the engine's worker for programs stopped"), { killed: false, code: null, signal: null }) }));
+	assert.equal(workerLost.runs, 2, "nor is the engine's worker for programs stopping the picture's fault");
+	// A work file that cannot be written, as on a full disk: here the JPEG's script, after the PNG came out over 2 MB.
+	const notWritten = await runsForTwoAsks((_script, folder) => {
+		writeFileSync(join(folder, "copy.png"), Buffer.concat([png(10, 10, false), Buffer.alloc(PHONE.png)]));
+		mkdirSync(join(folder, "jpeg.js"));
+		return { error: null };
+	});
+	assert.equal(notWritten.runs, 2, "a work file that could not be written is tried again");
+	assert.ok(notWritten.s.logged.some((line) => line.includes("EEXIST")), notWritten.s.logged.join(" | "));
+	// Stopped at its time: remembered for ten minutes, then tried again.
+	const stopped = await runsForTwoAsks(() => ({ error: Object.assign(new Error("killed"), { killed: true, code: null, signal: "SIGKILL" }) }));
+	assert.equal(stopped.runs, 1, "a copy stopped at its time is not made again at once");
+	assert.equal(await stopped.later(PHONE.stoppedFor - 60_000), 1, "nor within ten minutes, by the feature's monotonic clock");
+	assert.equal(await stopped.later(61_000), 2, "but after them");
+	// A refusal by the header is the picture's, and its bytes cannot change: the second ask reads no file. Here the file
+	// is gone before it, which a read would answer otherwise.
+	{
+		const { run, seen } = drawing(copy);
+		const s = standIn(run);
+		const huge = png(9000, 9000, false);
+		const unreadable = Buffer.concat([png(3, 3).subarray(0, 12), Buffer.from("IHDX"), png(3, 3).subarray(16)]);
+		for (const [bytes, words] of [
+			[huge, tooLargeForAPhone(9000, 9000)],
+			[unreadable, SIZE_UNREADABLE_FOR_A_PHONE],
+		] as const) {
+			const item = s.add(bytes);
+			assert.equal(failed(await s.ask(item)), words);
+			rmSync(join(s.blobs, sha(bytes)));
+			assert.equal(failed(await s.ask(item)), words, "answered again without reading the file");
+		}
+		assert.equal(seen.runs, 0);
+	}
+	step("what the picture decided is remembered for it until the engine starts again (sips's end with a code or a crash's signal, nothing written, a header refused, its file not read again); a copy stopped at its time or killed from outside for ten minutes, by a monotonic clock; a failed start and a work file not written are tried again");
+
+	// 5. A copy that cannot be begun, as on a full disk: the phone is told in fixed words, with no path, and it is tried
+	// again later.
+	{
+		const { run, seen } = drawing(copy);
+		const s = standIn(run);
+		const one = s.add(png(6, 6));
+		mkdirSync(s.phoneFolder, { recursive: true });
+		chmodSync(s.phoneFolder, 0o500);
+		const refused = await s.ask(one);
+		chmodSync(s.phoneFolder, 0o700);
+		assert.equal(failed(refused), NO_PHONE_COPY, "no folder could be made to make the copy in");
+		assert.ok(!failed(refused).includes("/") && !failed(refused).includes(s.home) && !failed(refused).includes(homedir()), "no path in what the phone is told");
+		assert.ok(
+			s.logged.some((line) => line.startsWith("present: could not make a phone's copy") && line.includes("EACCES") && line.includes(s.phoneFolder)),
+			`why, in the log, as the copy's own failure, from within its making: ${s.logged.join(" | ")}`,
+		);
+		assert.ok(!s.logged.some((line) => line.startsWith("present: could not give a phone")), "not left to the handler's last catch");
+		assert.equal(seen.runs, 0);
+		const again = await s.ask(one);
+		assert.ok(!(again instanceof Error), `tried again once it can be: ${failed(again)}`);
+	}
+	// The handler's last catch: an error from reading the original, which names the data folder, reaches a phone as
+	// fixed words alone. Here the conversation's `blobs` is behind a link.
+	{
+		const s = standIn(drawing(copy).run);
+		const original = png(6, 6);
+		const one = s.add(original);
+		const elsewhere = mkdtempSync(join(work, "elsewhere-"));
+		writeFileSync(join(elsewhere, sha(original)), original);
+		rmSync(s.blobs, { recursive: true });
+		symlinkSync(elsewhere, s.blobs);
+		const refused = await s.ask(one);
+		assert.equal(failed(refused), NO_PHONE_COPY, "the original behind a link is not read");
+		assert.ok(!failed(refused).includes("/") && !failed(refused).includes(s.home), "and the phone is told no path");
+		assert.ok(s.logged.some((line) => line.startsWith("present: could not give a phone") && line.includes("is not a folder pi² made")), `why, in the log: ${s.logged.join(" | ")}`);
+	}
+	step("a copy that cannot be begun (a folder that cannot be written, as a full disk) refused to the phone in fixed words with no path, said in the log, and tried again; an original that cannot be read (behind a link) refused in fixed words, no path");
+
+	// 6. A fork made while a copy is made takes the conversation's files, but nothing of that copy.
+	{
+		let s!: ReturnType<typeof standIn>;
+		const { run } = drawing(copy, 0, async () => {
+			assert.ok(s.leftOver().some((name) => name.startsWith(".making-")), "a copy is being made");
+			await s.feature.forked!(7, 9);
+		});
+		s = standIn(run);
+		const original = png(7, 7);
+		const one = s.add(original);
+		writeFileSync(join(s.blobs, `${sha(original)}.0123456789ab.partial`), "half a file");
+		const made = await s.ask(one);
+		assert.ok(!(made instanceof Error), failed(made));
+		const fork = join(s.home, "presented", "9");
+		assert.ok(readFileSync(join(fork, "blobs", sha(original))).equals(original), "the fork has the original");
+		const inFork = (part: string) => (existsSync(join(fork, part)) ? readdirSync(join(fork, part)) : []);
+		assert.deepEqual(inFork("phone"), [], "and nothing of the copy being made");
+		assert.deepEqual(inFork("blobs"), [sha(original)], "nor a file half written");
+	}
+	step("a fork made during a copy clones neither the folder the copy is made in nor a file half written");
+
+	// 7. One copy made at a time, whatever is asked at once.
+	{
+		const { run, seen } = drawing(copy, 50);
+		const s = standIn(run);
+		const asked = [8, 9, 10, 11].map((side) => s.add(png(side, side)));
+		const answers = await Promise.all(asked.map((item) => s.ask(item)));
+		assert.ok(answers.every((one) => !(one instanceof Error)), answers.map(failed).join("; "));
+		assert.equal(seen.runs, 4);
+		assert.equal(seen.most, 1, "one decoder at a time");
+	}
+	step("four copies asked for at once are made one at a time");
+
+	// 8. A copy that cannot be kept leaves no partial file, nor its folder, for the next start.
+	{
+		const { run } = drawing(copy);
+		const s = standIn(run);
+		const original = png(12, 12);
+		const one = s.add(original);
+		mkdirSync(join(s.phoneFolder, sha(original), "in the way"), { recursive: true });
+		assert.equal(failed(await s.ask(one)), NO_PHONE_COPY, "a folder where the copy goes");
+		assert.deepEqual(s.leftOver(), [], "nothing left of making it");
+	}
+	step("a copy that could not be kept leaves neither a partial file nor the folder it was made in");
 }
 
 // ---- A real engine
