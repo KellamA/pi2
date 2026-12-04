@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import PiModels
 import os
+import RemoteKit
 import UIKit
 
 /// The phone's store (docs/iphone.md 3.6, 12.1: P23's): what the phone keeps of its Mac between launches, and nothing
@@ -14,6 +15,7 @@ import UIKit
 /// | `cache.sealed` | the last state the Mac sent, and its newest conversations (`StateCache`) | with the cache key | until 7 days without the Mac |
 /// | `outbox.sealed` | what the person wrote that the Mac has not taken (`OutboxItem`) | with the cache key | until taken, removed, or 7 days untouched |
 /// | `notices.sealed` | what the notification extension kept for the current pairing (`PushInbox.Entry`) | with the cache key | newest 200, up to 7 days old |
+/// | `memory.sealed` | the relay mailbox's item memory: the ids of the Mac's items taken and kept, and when (`RelayItemMemory`) | with the cache key | until 25 hours after it was last written |
 ///
 /// **The cache key behind the session.** The sealed parts open only with the cache key (`StoreSeal`), which `Keys/`
 /// reads under the authentication context Face ID evaluated for the session: `open(key:)` when the session opens,
@@ -28,6 +30,15 @@ import UIKit
 /// sent with it. Such a build neither reads nor sweeps `notices.sealed`, which stays sealed with the cache key until the
 /// store is wiped, and drops `newestNoticeAt` when it writes the manifest; back on this build, a notices file with no
 /// date is swept at the first launch. The notices are a copy of what the Mac's mailbox holds, so losing them loses no need.
+/// `memory.sealed` came the same way (#1254, item 28), with `itemMemoryAt`: losing it only lets the relay hand over
+/// again, once, items the phone applies so that a repeat changes nothing.
+///
+/// **The mailbox's item memory** (`itemMemory`, #1254, item 28): what `PhoneMailbox` took from the relay's mailbox and
+/// kept, so that the relay handing an item over again, after a relaunch too, is dropped (remotekit.md). Read with the
+/// other parts as the store opens, forgotten as it closes, and written at once by `setItemMemory(_:)`, which the
+/// mailbox calls after what it kept is written and before the take is acknowledged. It goes with every wipe, and the
+/// sweep removes it once it was last written 25 hours ago (`RelayItemMemory.keptFor`), when it remembers nothing the
+/// relay could still hand over.
 ///
 /// Nothing the store is given is kept in the clear: `StoreInTheClearTests`, the owner's, holds every way in to that.
 ///
@@ -53,16 +64,24 @@ import UIKit
 /// not at once: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is
 /// not taken for a broken store, and the wipe waits until the store has stayed unreadable with the phone unlocked for
 /// `unreadableWait` unbroken (#1246, #1254), so that a phone that has just locked, and still says unlocked, is not taken
-/// for one either. The minute is measured on the system's uptime, which a change of the clock does not move, and the
-/// first sighting is forgotten whenever the phone is seen locked (a read that finds protected data unavailable, or
-/// `protectedDataWillBecomeUnavailable`), as it is unlocked (`protectedDataDidBecomeAvailable`), and when a read
-/// succeeds. Meanwhile pi² goes on without its store, and says why: `cannotReadUnlocked` is true, for a screen to
-/// read, and the log says so at the first sighting (#1254). A sighting made just before the process was suspended is not
-/// forgotten for the suspension alone (#1254, items 37 and 57): a resumed process comes back through a path of its own
-/// (the foreground's `sweep()`, a background push's handler, the app refresh task's), but none says whether the phone
-/// locked meanwhile, and the notices of a lock and an unlock that came meanwhile are not delivered to it; forgetting the
-/// sighting at every resume would start the minute again at each visit, and a store that truly cannot be read would
-/// almost never be wiped.
+/// for one either. The minute is measured on the time since the system started, sleep included (`CLOCK_MONOTONIC`),
+/// which a change of the clock does not move, and the first sighting is forgotten whenever the phone is seen locked (a
+/// read that finds protected data unavailable, or `protectedDataWillBecomeUnavailable`), as it is unlocked
+/// (`protectedDataDidBecomeAvailable`), and when a read succeeds. Meanwhile pi² goes on without its store, and says why:
+/// `cannotReadUnlocked` is true, for a screen to read, and the log says so at the first sighting (#1254).
+///
+/// A sighting made just before the process was suspended is not forgotten for the suspension alone (#1254, items 37 and
+/// 57): a resumed process comes back through a path of its own (the foreground's `sweep()`, a background push's handler,
+/// the app refresh task's), but none says whether the phone locked meanwhile, and the notices of a lock and an unlock
+/// that came meanwhile are not delivered to it; forgetting the sighting at every resume would start the minute again at
+/// each visit, and a store that truly cannot be read would almost never be wiped. What it does forget is a sighting
+/// more than `unreadableGap` (two minutes) before the next (#1254, item 54): a process that was not there to see it
+/// cannot say the phone stayed unlocked between them, so the minute starts again from the later one, and a process
+/// suspended after one sighting and woken much later, in the lag after a later lock, wipes nothing. Sightings come at
+/// most `unreadableRetry` (20 seconds) apart while the app runs, since the store reads itself again that often while it
+/// is there and unreadable with the phone unlocked: so a store that truly cannot be read is still wiped a minute after
+/// it is first seen, with the phone unlocked and pi² running all that time, and the minute starts again only across a
+/// time pi² did not run. The clock counts sleep, so that a night asleep is not taken for a moment's gap.
 ///
 /// **A store read, then the phone locked.** `open(key:)` reads every sealed part before it takes any: one that is there
 /// and cannot be read with the phone locked (looked at after the reads) leaves the store closed, so an empty cache or
@@ -80,6 +99,7 @@ final class PhoneStore {
     static let cacheFile = "cache.sealed"
     static let outboxFile = "outbox.sealed"
     static let noticesFile = "notices.sealed"
+    static let memoryFile = "memory.sealed"
 
     /// Why the store was wiped.
     enum Wipe: String, Sendable {
@@ -101,15 +121,24 @@ final class PhoneStore {
     /// Whether the store's files can be read now: `UIApplication.isProtectedDataAvailable`, or a test's.
     @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
     @ObservationIgnored private let log = Logger(subsystem: "dev.pi2.ios", category: "store")
-    /// The system's uptime, which a change of the clock does not move: what `unreadableWait` is measured on (#1254).
+    /// The time since the system started, sleep included, which a change of the clock does not move: what
+    /// `unreadableWait` and `unreadableGap` are measured on (#1254).
     @ObservationIgnored private let uptime: @MainActor () -> TimeInterval
+    /// How long after a sighting of the store unreadable with the phone unlocked it is read again, while the app runs.
+    @ObservationIgnored private let unreadableRetry: Duration
+    /// The read that `unreadableRetry` makes, while one waits.
+    @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private var unlockObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var lockObserver: (any NSObjectProtocol)?
     /// When, in `uptime`, a read first found the store unreadable with the phone unlocked, in the spell unlocked that
     /// is going on: the wipe waits until `unreadableWait` after it. Forgotten whenever the phone is seen locked (a read
     /// that finds protected data unavailable, `protectedDataWillBecomeUnavailable`), as it is unlocked again
-    /// (`protectedDataDidBecomeAvailable`), and when a read succeeds (#1254). Observed, for `cannotReadUnlocked`.
+    /// (`protectedDataDidBecomeAvailable`), and when a read succeeds (#1254); begun again by a sighting more than
+    /// `unreadableGap` after the last (#1254, item 54). Observed, for `cannotReadUnlocked`.
     private var unreadableSince: TimeInterval?
+    /// When, in `uptime`, the store was last seen unreadable with the phone unlocked: a sighting more than
+    /// `unreadableGap` after it starts the minute again (#1254, item 54). Forgotten with `unreadableSince`.
+    @ObservationIgnored private var unreadableLast: TimeInterval?
     /// Where a wipe the read makes, of a store this build cannot read, is reported as it happens: the `swept` given to
     /// `sweepWhenUnlocked`, which the app calls once, at launch, just after its first sweep (#1254).
     @ObservationIgnored private var report: (@MainActor @Sendable (Set<StorePart>) -> Void)?
@@ -121,6 +150,20 @@ final class PhoneStore {
     /// How long a manifest that cannot be read with the phone unlocked is left before it is wiped as unreadable: past any
     /// lag between the phone locking and `isProtectedDataAvailable` saying so (#1246).
     static let unreadableWait: TimeInterval = 60
+    /// How far apart two sightings of the store unreadable may be and still count as one spell unlocked (#1254, item 54).
+    /// Twice the minute: past the 20 seconds between the reads the store makes itself while the app runs
+    /// (`defaultUnreadableRetry`), with room for a main actor held up, and past the minute itself, so that sightings at
+    /// either end of it still wipe. No longer, since all it lets through is a process suspended after one sighting and
+    /// woken within it, in the lag after another lock: the shorter, the rarer that is.
+    static let unreadableGap: TimeInterval = 120
+    /// How long the store waits, while the app runs, to read itself again after a sighting that wiped nothing.
+    static let defaultUnreadableRetry: Duration = .seconds(20)
+
+    /// The system's time since it started, sleep included (`CLOCK_MONOTONIC` counts sleep on Darwin, where
+    /// `ProcessInfo.systemUptime` does not), in seconds: a process suspended overnight sees the night go by.
+    static func timeSinceBoot() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
+    }
 
     /// What is unsealed: read at once, at every launch, or once the phone is unlocked (`isRead`). A new store's while
     /// unread, which nothing writes.
@@ -138,6 +181,8 @@ final class PhoneStore {
     private(set) var outbox: [OutboxItem] = []
     /// Notices from the extension, oldest first. Empty while closed. Not a source of notification action authority.
     private(set) var notices: [PushInbox.Entry] = []
+    /// The relay mailbox's item memory, as last kept (`setItemMemory(_:)`, #1254, item 28). Empty while closed.
+    @ObservationIgnored private(set) var itemMemory = RelayItemMemory()
     /// Why the store was last wiped, while this launch lasts, for a screen that says so.
     private(set) var lastWipe: Wipe?
     /// Whether the store is there and cannot be read with the phone unlocked: pi² goes on without it (no last state, no
@@ -156,12 +201,14 @@ final class PhoneStore {
         folder: StoreFolder = .standard,
         now: @escaping @MainActor () -> Date = { Date() },
         protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
-        uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        uptime: @escaping @MainActor () -> TimeInterval = { PhoneStore.timeSinceBoot() },
+        unreadableRetry: Duration = PhoneStore.defaultUnreadableRetry
     ) {
         self.folder = folder
         self.now = now
         self.protectedDataAvailable = protectedDataAvailable
         self.uptime = uptime
+        self.unreadableRetry = unreadableRetry
         manifest = StoreManifest()
         read()
     }
@@ -176,7 +223,7 @@ final class PhoneStore {
             // believed while locked either: the folder's names may not list then (#1246).
             guard protectedDataAvailable() else {
                 // Seen locked: an unreadable spell begins again from the next sighting unlocked.
-                unreadableSince = nil
+                forgetUnreadable()
                 log.notice("The store cannot be read while the phone is locked: it is read once it is unlocked.")
                 return false
             }
@@ -197,22 +244,32 @@ final class PhoneStore {
             // stayed so for `unreadableWait` unbroken, on a clock that does not jump, past a lock the phone does not say
             // yet (#1246, #1254). Asked again here, as a folder that does not list comes this way unasked.
             guard protectedDataAvailable() else {
-                unreadableSince = nil
+                forgetUnreadable()
                 log.notice("The store cannot be read while the phone is locked: it is read once it is unlocked.")
                 return false
             }
-            let since = unreadableSince ?? uptime()
+            let at = uptime()
+            // Far from the last sighting: nothing says the phone stayed unlocked between the two, so the minute starts
+            // again from this one (#1254, item 54). Measured from the last sighting, not the first, so that sightings
+            // that come steadily never start it again.
+            if let last = unreadableLast, at - last > Self.unreadableGap {
+                unreadableSince = nil
+                log.notice("The store was last seen unreadable \(Int(at - last), privacy: .public) s ago: its minute unlocked starts again.")
+            }
+            unreadableLast = at
+            let since = unreadableSince ?? at
             if unreadableSince == nil {
                 unreadableSince = since
                 log.error("The store cannot be read with the phone unlocked: pi² goes on without it, with no last state and no Outbox, until it reads, or until it has stayed so for a minute unlocked, when it is wiped and starts again empty.")
             }
-            let waited = uptime() - since
+            let waited = at - since
             guard waited >= Self.unreadableWait else {
                 log.notice("The store still cannot be read with the phone unlocked, \(Int(waited), privacy: .public) s of the \(Int(Self.unreadableWait), privacy: .public) before it is wiped.")
+                readAgainSoon()
                 return false
             }
         }
-        unreadableSince = nil
+        forgetUnreadable()
         let readManifest: StoreManifest? = if case .manifest(let manifest) = found { manifest } else { nil }
         isRead = true
         manifest = readManifest ?? StoreManifest()
@@ -242,6 +299,34 @@ final class PhoneStore {
         if let report { report(parts) } else { wipedUnread = parts }
     }
 
+    /// Forgets a sighting of the store unreadable with the phone unlocked, and the read again it was waiting for.
+    private func forgetUnreadable() {
+        unreadableSince = nil
+        unreadableLast = nil
+        retry?.cancel()
+        retry = nil
+    }
+
+    /// Reads the store again `unreadableRetry` from now, if nothing has read it meanwhile, so that while the app runs a
+    /// store unreadable with the phone unlocked is seen steadily, and wiped once its minute is up, whether or not the
+    /// person leaves pi² and comes back (#1254, item 54). A process suspended meanwhile reads when it is resumed, which
+    /// then counts as a sighting after a gap. What the read wipes is reported as a read's wipe always is (`wipeUnread`);
+    /// what the sweep after it wipes as seven days old goes to `report` too, or, before there is one, to the launch's
+    /// first `sweep()`.
+    private func readAgainSoon() {
+        guard retry == nil else { return }
+        let wait = unreadableRetry
+        retry = Task { [weak self] in
+            try? await Task.sleep(for: wait)
+            guard !Task.isCancelled, let self else { return }
+            self.retry = nil
+            guard !self.isRead, self.unreadableSince != nil else { return }
+            let expired = self.sweepDue()
+            guard !expired.isEmpty else { return }
+            if let report = self.report { report(expired) } else { self.wipedUnread.formUnion(expired) }
+        }
+    }
+
     /// Sweeps each time protected data becomes available (the phone is unlocked), handing what was wiped to `swept`: a
     /// store a locked launch could not read is read then, and the seven days counted at once (#1240). From now on a
     /// wipe of a store this build cannot read is handed to `swept` as it happens, `open(key:)`'s too (#1254). A lock
@@ -259,12 +344,12 @@ final class PhoneStore {
         unlockObserver = center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.unreadableSince = nil
+                self.forgetUnreadable()
                 swept(self.sweep())
             }
         }
         lockObserver = center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.unreadableSince = nil }
+            MainActor.assumeIsolated { self?.forgetUnreadable() }
         }
     }
 
@@ -284,8 +369,9 @@ final class PhoneStore {
     }
 
     /// Wipes what has gone seven days without the Mac: the cache once the Mac has not been heard from for seven days,
-    /// the notices once their newest is seven days old, and the Outbox once it has not changed for seven days.
-    /// Needs no key, so the session's owner calls it at every
+    /// the notices once their newest is seven days old, and the Outbox once it has not changed for seven days; and the
+    /// mailbox's item memory once it was last written 25 hours ago, when it remembers nothing a relay could still hand
+    /// over (#1254, item 28). Needs no key, so the session's owner calls it at every
     /// launch and every return to the foreground, before Face ID. Returns what it wiped.
     ///
     /// A store not read yet is read first; while it cannot be (the phone is locked), nothing is wiped: its dates are
@@ -309,14 +395,17 @@ final class PhoneStore {
         let hasCache = folder.has(Self.cacheFile) || !cache.isEmpty
         let hasOutbox = folder.has(Self.outboxFile) || !outbox.isEmpty
         let hasNotices = folder.has(Self.noticesFile) || !notices.isEmpty
+        let hasMemory = folder.has(Self.memoryFile) || itemMemory.count > 0
+        let memoryLimit = now().addingTimeInterval(-TimeInterval(RelayItemMemory.keptFor) / 1_000)
         var wiped: Set<StorePart> = []
         // A part with no date has nothing to wait for.
         if hasCache, (manifest.lastHeard ?? .distantPast) < limit { wiped.insert(.cache) }
         if hasOutbox, (manifest.outboxChangedAt ?? .distantPast) < limit { wiped.insert(.outbox) }
         if hasNotices, (manifest.newestNoticeAt ?? .distantPast) < limit { wiped.insert(.notices) }
+        if hasMemory, (manifest.itemMemoryAt ?? .distantPast) < memoryLimit { wiped.insert(.memory) }
         guard !wiped.isEmpty else { return [] }
         if (!hasCache || wiped.contains(.cache)) && (!hasOutbox || wiped.contains(.outbox))
-            && (!hasNotices || wiped.contains(.notices)) {
+            && (!hasNotices || wiped.contains(.notices)) && (!hasMemory || wiped.contains(.memory)) {
             // Nothing would be left: the whole store goes, its folder too.
             wipe(.expired)
             return wiped
@@ -341,6 +430,12 @@ final class PhoneStore {
             notices = []
             try? folder.remove(Self.noticesFile)
             manifest.newestNoticeAt = nil
+            try? manifest.write(folder)
+        }
+        if wiped.contains(.memory) {
+            itemMemory = RelayItemMemory()
+            try? folder.remove(Self.memoryFile)
+            manifest.itemMemoryAt = nil
             try? manifest.write(folder)
         }
         return wiped
@@ -383,14 +478,17 @@ final class PhoneStore {
         let cacheFound = folder.load(Self.cacheFile)
         let outboxFound = folder.load(Self.outboxFile)
         let noticesFound = folder.load(Self.noticesFile)
-        if [cacheFound, outboxFound, noticesFound].contains(.unreadable), !protectedDataAvailable() {
+        let memoryFound = folder.load(Self.memoryFile)
+        if [cacheFound, outboxFound, noticesFound, memoryFound].contains(.unreadable), !protectedDataAvailable() {
             log.notice("The store was not opened: the phone has locked since it was read.")
             return Opened()
         }
         // With the phone saying it is unlocked, a part that is there and did not read is taken as empty, as before. A phone
         // just locked that still says unlocked (the lag #1246 allows for) makes that wrong, so the log names each such
         // part, by its name alone (#1254, item 58).
-        let found: [(StorePart, StoreFolder.Loaded)] = [(.cache, cacheFound), (.outbox, outboxFound), (.notices, noticesFound)]
+        let found: [(StorePart, StoreFolder.Loaded)] = [
+            (.cache, cacheFound), (.outbox, outboxFound), (.notices, noticesFound), (.memory, memoryFound),
+        ]
         let unread = found.filter { $0.1 == .unreadable }.map(\.0.rawValue)
         if !unread.isEmpty {
             log.error("Parts of the store are there and could not be read with the phone unlocked, and are taken as empty: \(unread.joined(separator: ", "), privacy: .public)")
@@ -417,6 +515,19 @@ final class PhoneStore {
                 outbox = []
                 try? folder.remove(Self.outboxFile)
                 manifest.outboxChangedAt = nil
+            }
+        }
+        itemMemory = RelayItemMemory()
+        if case .data(let data) = memoryFound {
+            do {
+                // Read strictly: every entry must be an item's writer and id, at most `RelayItemMemory.most` of them.
+                itemMemory = try Self.decoder.decode(RelayItemMemory.self, from: StoreSeal.open(data, part: StorePart.memory.rawValue, version: manifest.version, key: key))
+            } catch {
+                // Lost, the memory only lets the relay hand over once more what the phone applies so that a repeat
+                // changes nothing.
+                opened.unreadable.insert(.memory)
+                try? folder.remove(Self.memoryFile)
+                manifest.itemMemoryAt = nil
             }
         }
         notices = []
@@ -446,6 +557,7 @@ final class PhoneStore {
         cache = StateCache()
         outbox = []
         notices = []
+        itemMemory = RelayItemMemory()
     }
 
     // MARK: - Notices
@@ -590,6 +702,26 @@ final class PhoneStore {
         try manifest.write(folder)
     }
 
+    // MARK: - The mailbox's item memory (Connection/'s `PhoneMailbox` decides what goes in it)
+
+    /// Keeps the relay mailbox's item memory, sealed, and writes it at once (#1254, item 28): `PhoneMailbox` calls it
+    /// once what a take kept is written, and before the take is acknowledged, so that a relaunch remembers what was
+    /// kept. Throws, keeping nothing new in memory either, while the store is closed or when the memory or its date
+    /// cannot be written: the take then acknowledges nothing, and the relay hands its items over again.
+    ///
+    /// The memory first, then its date: a date not written leaves the older one (or none), which only makes the sweep
+    /// take the memory sooner.
+    func setItemMemory(_ memory: RelayItemMemory) throws {
+        guard let key, isOpen else { throw StoreError("Open pi² with Face ID first.") }
+        let data = try StoreSeal.seal(Self.encoder.encode(memory), part: StorePart.memory.rawValue, version: manifest.version, key: key)
+        try folder.write(data, as: Self.memoryFile)
+        var next = manifest
+        next.itemMemoryAt = now()
+        try next.write(folder)
+        manifest = next
+        itemMemory = memory
+    }
+
     // MARK: - Writing
 
     /// Writes the cache and the manifest now, if they changed: when the app leaves the foreground, and before the
@@ -646,10 +778,11 @@ final class PhoneStore {
         cacheWipes += 1
         outbox = []
         notices = []
+        itemMemory = RelayItemMemory()
         manifest = StoreManifest()
         // Nothing is left to read: the store starts new.
         isRead = true
-        unreadableSince = nil
+        forgetUnreadable()
         lastWipe = reason
         do {
             try folder.remove()
@@ -684,4 +817,6 @@ enum StorePart: String, CaseIterable, Sendable {
     case cache
     case outbox
     case notices
+    /// The relay mailbox's item memory (#1254, item 28).
+    case memory
 }

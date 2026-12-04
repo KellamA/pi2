@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import RemoteKit
 import Testing
 @testable import pi2
 
@@ -12,7 +13,8 @@ import Testing
 /// It gives the store one marker through every way the store takes content — the Mac's lines (the cache: the state, a
 /// conversation, and its older entries sent after it with `conversation.older`), a state from the mailbox (its lines and
 /// its number), the Outbox (what the person wrote, and the Mac's receipt saying why it was not taken), and the
-/// notification extension's notices merged in as the store opens — then reads everything under the store's folder,
+/// notification extension's notices merged in as the store opens, and the relay mailbox's item memory, whose ids it looks
+/// for too (#1254, item 28) — then reads everything under the store's folder,
 /// while it is open and once it is closed: only the reviewed files may be there, each a plain file directly in it, and
 /// no folder, whose name alone could hold what the store was given (#1254). What it cannot see: a way in that it does
 /// not call (a new one is added here when it is made), a file written outside the store's folder, and the marker
@@ -23,9 +25,9 @@ struct StoreInTheClearTests {
     static let marker = "pi2ClearMarker7Kq9Zx"
     /// The manifest's keys, as reviewed: each holds a date or a number. A new key fails this test until it is added
     /// here, in a pull request the owner reviews.
-    static let manifestKeys: Set<String> = ["version", "lastHeard", "outboxChangedAt", "newestNoticeAt", "shownState"]
+    static let manifestKeys: Set<String> = ["version", "lastHeard", "outboxChangedAt", "newestNoticeAt", "itemMemoryAt", "shownState"]
     /// The files the store may hold, as reviewed: the manifest, and the parts sealed with the cache key.
-    static let storeFiles: Set<String> = ["manifest.json", "cache.sealed", "outbox.sealed", "notices.sealed"]
+    static let storeFiles: Set<String> = ["manifest.json", "cache.sealed", "outbox.sealed", "notices.sealed", "memory.sealed"]
 
     private let root = FileManager.default.temporaryDirectory.appending(path: "store-in-the-clear-\(UUID())", directoryHint: .isDirectory)
     private let key = SymmetricKey(size: .bits256)
@@ -71,10 +73,17 @@ struct StoreInTheClearTests {
         try outbox.add("inbox.answer", ["id": "need-1", "text": "\(marker) answer"])
         let refused = try outbox.add("needs.answer", ["id": "need-2", "answer": ["text": "\(marker) other answer"]])
         outbox.receipt(for: refused.id, taken: false, why: "\(marker) why")
+        // The relay mailbox's item memory: the ids of the Mac's items taken and kept.
+        let taken = RelayMailItem(from: .mac, id: .random(), item: Data(), presence: false)
+        var memory = RelayItemMemory()
+        let remembered = memory.remember(taken, at: Int64(now.timeIntervalSince1970 * 1_000))
+        #expect(remembered)
+        try store.setItemMemory(memory)
         store.saveNow()
 
         // First, before anything reads the files (a store that opens a part it cannot read removes it).
         try expectNothingInTheClear("while the store is open")
+        try expectNoFileHolds(taken.id.text)
         // The extension's own file holds the notice in the clear until it is merged, and nothing once it is.
         #expect(((FileManager.default.enumerator(atPath: inbox.folder.path)?.allObjects) ?? []).isEmpty, "the merged notice is left in the extension's file")
         store.close()
@@ -93,6 +102,15 @@ struct StoreInTheClearTests {
         #expect(reopened.outbox.contains { $0.state == .notSent("\(marker) why") })
         #expect(reopened.notices.map(\.title) == ["\(marker) title"])
         #expect(reopened.manifest.shownState == 42)
+        #expect(reopened.itemMemory == memory)
+    }
+
+    /// No file of the store holds `text` in UTF-8.
+    private func expectNoFileHolds(_ text: String) throws {
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.url.path) {
+            let data = try Data(contentsOf: folder.url.appending(path: name))
+            #expect(data.range(of: Data(text.utf8)) == nil, "\(name) holds an item's id in the clear")
+        }
     }
 
     /// The store holds all its reviewed files, and nothing in the clear (`findings`).

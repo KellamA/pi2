@@ -15,6 +15,9 @@ struct StoreManifest: Codable, Equatable, Sendable {
     var outboxChangedAt: Date?
     /// The date of the newest notice kept, so an expired notices file can go without opening it.
     var newestNoticeAt: Date?
+    /// When the relay mailbox's item memory was last written (#1254, item 28), so that it goes 25 hours later, once it
+    /// remembers nothing a relay could still hand over, without opening it.
+    var itemMemoryAt: Date?
     /// The highest number of a Mac's state the phone has shown (5.3, RemoteKit's `StateNumbers.shown`): a state with a
     /// lower one is refused, so a relay cannot hand back an old one, after a restart too.
     var shownState: Int64?

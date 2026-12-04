@@ -74,10 +74,10 @@ struct StoreLockedTests {
     var inbox: PushInbox { PushInbox(folder: root.appending(path: "Push", directoryHint: .isDirectory)) }
 
     /// The store as a launch makes it, on this phone.
-    func launch() -> PhoneStore {
+    func launch(retry: Duration = PhoneStore.defaultUnreadableRetry) -> PhoneStore {
         PhoneStore(
             folder: folder, now: { [clock] in clock.date }, protectedDataAvailable: { [phone] in !phone.locked },
-            uptime: { [clock] in clock.uptime })
+            uptime: { [clock] in clock.uptime }, unreadableRetry: retry)
     }
 
     func line(_ object: [String: Any]) -> Data {
@@ -606,6 +606,130 @@ struct StoreLockedTests {
         phone.failNext(2)
         #expect(broken.sweep() == Set(StorePart.allCases))
         #expect(broken.lastWipe == .unreadable && !broken.folder.exists)
+    }
+
+    // MARK: - Sightings far apart (#1254, item 54)
+
+    /// Sightings of a store unreadable with the phone unlocked that come within `unreadableGap` of each other are one
+    /// spell: the store is wiped once the first is a minute old, however few the sightings between.
+    @Test func sightingsCloseTogetherStillWipeAfterTheMinute() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        phone.failNext(2)
+        let store = launch()
+        #expect(store.cannotReadUnlocked)
+        // The next sighting as late as it may come and still be the same spell: past the minute, so wiped.
+        clock.advance(PhoneStore.unreadableGap)
+        phone.failNext(2)
+        #expect(store.sweep() == Set(StorePart.allCases))
+        #expect(store.lastWipe == .unreadable && !store.folder.exists)
+    }
+
+    /// A sighting more than `unreadableGap` after the last starts the minute again: a process suspended after one
+    /// sighting and woken much later, in the lag after a later lock, does not wipe a store it could not see unlocked all
+    /// that time.
+    @Test func sightingsFarApartStartTheMinuteAgain() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        phone.failNext(2)
+        let store = launch()
+        #expect(store.cannotReadUnlocked)
+        // Suspended, a night asleep and a lock and an unlock it was not told of, then woken in a lag after a lock.
+        clock.advance(PhoneStore.unreadableGap + 1)
+        phone.failNext(2)
+        #expect(store.sweep().isEmpty)
+        #expect(store.lastWipe == nil && store.folder.exists && store.cannotReadUnlocked)
+        // The lag over, the phone locked: forgotten, and the store as it was.
+        phone.locked = true
+        #expect(store.sweep().isEmpty && !store.cannotReadUnlocked)
+        phone.locked = false
+        #expect(store.sweep().isEmpty)
+        #expect(store.isRead && store.lastWipe == nil && store.manifest.shownState == 7)
+
+        // Started again, it is a minute from the later sighting.
+        phone.failNext(2)
+        let broken = launch()
+        clock.advance(PhoneStore.unreadableGap + 1)
+        phone.failNext(2)
+        #expect(broken.sweep().isEmpty)
+        clock.advance(PhoneStore.unreadableWait - 1)
+        phone.failNext(2)
+        #expect(broken.sweep().isEmpty && broken.lastWipe == nil)
+        clock.advance(1)
+        phone.failNext(2)
+        #expect(broken.sweep() == Set(StorePart.allCases))
+        #expect(broken.lastWipe == .unreadable)
+    }
+
+    /// A store that truly cannot be read, seen steadily, is wiped a minute after it was first seen: sightings that come
+    /// steadily never start the minute again, since the gap is measured from the last sighting, not the first; nor does
+    /// one far gap once the sightings come steadily again.
+    @Test func aStoreSeenSteadilyIsWipedWhateverCameBefore() throws {
+        defer { cleanUp() }
+        _ = try fill()
+        phone.failNext(2)
+        let store = launch()
+        // Far apart, twice: started again each time.
+        for _ in 0..<2 {
+            clock.advance(PhoneStore.unreadableGap * 3)
+            phone.failNext(2)
+            #expect(store.sweep().isEmpty && store.lastWipe == nil)
+        }
+        // Then a sighting every 20 seconds, as the store's own reads come while the app runs: wiped at the minute.
+        for second in stride(from: 20, through: Int(PhoneStore.unreadableWait), by: 20) {
+            clock.advance(20)
+            phone.failNext(2)
+            let wiped = store.sweep()
+            if TimeInterval(second) < PhoneStore.unreadableWait {
+                #expect(wiped.isEmpty && store.lastWipe == nil, "\(second) s")
+            } else {
+                #expect(wiped == Set(StorePart.allCases), "\(second) s")
+            }
+        }
+        #expect(store.lastWipe == .unreadable && !store.folder.exists)
+
+        // Seen a little under the gap apart for good: the second sighting past the minute wipes.
+        _ = try fill()
+        phone.failNext(2)
+        let slow = launch()
+        clock.advance(PhoneStore.unreadableGap - 1)
+        phone.failNext(2)
+        #expect(slow.sweep() == Set(StorePart.allCases))
+    }
+
+    /// While the app runs, the store reads itself again after a sighting (`unreadableRetry`), with no return to the
+    /// foreground or unlock to call it: a store that truly cannot be read is wiped once its minute is up, and the wipe is
+    /// reported as a read's is. Once the phone is seen locked, it stops.
+    @Test func whileTheAppRunsTheStoreReadsItselfAgain() async throws {
+        defer { cleanUp() }
+        _ = try fill()
+        let swept = Swept()
+        let center = NotificationCenter()
+
+        // Seen locked after a sighting: no read of its own, so nothing comes of the minute passing.
+        phone.failNext(2)
+        let locked = launch(retry: .milliseconds(50))
+        locked.sweepWhenUnlocked(center: center) { swept.parts.append($0) }
+        phone.locked = true
+        #expect(locked.sweep().isEmpty)
+        phone.locked = false
+        phone.failNext(1_000)
+        clock.advance(PhoneStore.unreadableWait)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(locked.lastWipe == nil && swept.parts.isEmpty)
+
+        // Unlocked and unreadable: read again every 50 ms here, a minute of uptime passing meanwhile.
+        phone.failNext(1_000)
+        let store = launch(retry: .milliseconds(50))
+        store.sweepWhenUnlocked(center: NotificationCenter()) { swept.parts.append($0) }
+        #expect(store.cannotReadUnlocked)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(store.lastWipe == nil, "not before its minute")
+        clock.advance(PhoneStore.unreadableWait)
+        #expect(await Wait.until { store.lastWipe == .unreadable })
+        #expect(swept.parts == [Set(StorePart.allCases)])
+        #expect(!store.folder.exists)
+        phone.failNext(0)
     }
 
     /// Posts `name` on `center` and waits until the observers on the main queue have had it: a second notice posted
