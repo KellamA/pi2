@@ -122,10 +122,10 @@ struct OutboxCard: View {
                         .buttonStyle(.bordered)
                 }
                 .controlSize(.small)
-            } else if item.state == .waiting, outbox.putsWaitForThePerson {
+            } else if outbox.offersSendNow(item) {
                 // Each put in pi²'s relay asks Face ID here (4.3's fallback), so nothing goes there unless the person asks
-                // (#1254, item 64).
-                Text(Self.waitsForYou)
+                // (#1254, item 64): what is marked for the relay goes no other way, whether the Mac is away or not.
+                Text(item.mailbox == true ? Self.waitsForTheRelay : Self.waitsForYou)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 12) {
@@ -147,8 +147,12 @@ struct OutboxCard: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// What a waiting item says while each put in the relay asks Face ID (`Outbox.putsWaitForThePerson`).
+    /// What a waiting item not marked for the relay says while each put in the relay asks Face ID and the Mac is out of
+    /// reach (`Outbox.putsWaitForThePerson`): the channel carries it once the Mac can be reached.
     static let waitsForYou = "On this iPhone, Face ID is asked for each thing left in pi²’s relay, so this goes there only when you tap Send now. It also goes once your Mac can be reached."
+    /// What an item marked for the relay says while each put there asks Face ID (`OutboxItem.mailbox`): it goes no other
+    /// way, and may be there already, its put unanswered; the Mac takes it once either way.
+    static let waitsForTheRelay = "pi² may already have left this in its relay, and it goes no other way. Face ID is asked for each thing left there, so tap Send now to leave it there again. Your Mac takes it only once."
 
     private var kindTitle: String {
         switch item.kind {

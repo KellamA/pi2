@@ -519,9 +519,10 @@ final class RemoteConnection {
         // In Face ID's fallback mode a put asks Face ID, so a round puts only what the person asked for just now (#1254,
         // item 64): one they did not start (the relay coming ready, the Mac's word changing, a retry) puts nothing, and
         // the Outbox's screen offers Send now for what waits.
-        let faceIDEachPut = putsAskFaceID?() ?? keys.presence.asksFaceIDEachSignature
-        if let outbox = mailbox?.outbox, outbox.putsWaitForThePerson != (faceIDEachPut && macAway) {
-            outbox.putsWaitForThePerson = faceIDEachPut && macAway
+        let faceIDEachPut = self.faceIDEachPut
+        if let outbox = mailbox?.outbox {
+            if outbox.putsAskFaceID != faceIDEachPut { outbox.putsAskFaceID = faceIDEachPut }
+            if outbox.putsWaitForThePerson != (faceIDEachPut && macAway) { outbox.putsWaitForThePerson = faceIDEachPut && macAway }
         }
         guard mailboxOpen, let mailbox, mailbox.store.isOpen else { return }
         if trigger == .relayReady || trigger == .retry {
@@ -529,9 +530,13 @@ final class RemoteConnection {
             mailboxSettled = []
         }
         guard !mailboxHeld else { return }
-        let courier = ConnectionMailboxCourier(inner: mailboxCourier(mailbox), asksFaceID: faceIDEachPut)
         let outbox = mailbox.outbox
-        let goes = { (item: OutboxItem) in item.isPending && courier.carries(item) && (!faceIDEachPut || outbox.isAsked(item)) }
+        let courier = ConnectionMailboxCourier(
+            inner: mailboxCourier(mailbox), outbox: outbox, asksFaceID: { [weak self] in self?.faceIDEachPut ?? true })
+        let goes = { (item: OutboxItem) in
+            item.isPending && courier.carries(item)
+                && (!faceIDEachPut || outbox.isAsked(item) || courier.putsWithoutSigning(item))
+        }
         let carried = Set(outbox.items.filter(goes).map(\.id))
         guard !carried.isEmpty, !carried.isSubset(of: mailboxSettled) else { return }
         guard !mailboxRound else {
@@ -577,17 +582,37 @@ final class RemoteConnection {
             now: mailbox.now, sealed: mailbox.sealed)
     }
 
-    /// `MailboxCourier`, saying whether each of its puts asks Face ID (#1254, item 64), so that the Outbox hands it only
-    /// what the person asked for just now while it does.
+    /// Whether each put in the mailbox asks Face ID now (#1254, item 64).
+    private var faceIDEachPut: Bool {
+        putsAskFaceID?() ?? keys.presence.asksFaceIDEachSignature
+    }
+
+    /// `MailboxCourier`, saying whether each of its puts asks Face ID, read at each item (#1254, item 64), so that the
+    /// Outbox hands it only what the person asked for just now while it does, or what it would put again with the bytes
+    /// it sealed before (`MailboxSealed`), which asks no signature.
     private struct ConnectionMailboxCourier: OutboxCourier {
         let inner: MailboxCourier
-        let asksFaceID: Bool
+        let outbox: Outbox
+        let asksFaceID: @MainActor () -> Bool
+
+        static let notAsked = "Face ID is asked for each thing left in pi²’s relay, so this waits for you to send it."
 
         var putsInMailbox: Bool { inner.putsInMailbox }
         func readyToPut() async -> String? { await inner.readyToPut() }
         func carries(_ item: OutboxItem) -> Bool { inner.carries(item) }
-        func putsAskFaceID() async -> Bool { asksFaceID }
-        func deliver(_ item: OutboxItem) async -> OutboxDelivery { await inner.deliver(item) }
+        func putsAskFaceID() async -> Bool { asksFaceID() }
+
+        func putsWithoutSigning(_ item: OutboxItem) -> Bool {
+            guard let presenceKey = try? inner.keys.presence.presencePublicKeyDER() else { return false }
+            return inner.sealed?.item(for: item.id, presenceKey: presenceKey) != nil
+        }
+
+        func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+            // Checked again as it goes, `item` being as the round chose it, before its mark: no put that would sign, and
+            // so ask Face ID, for what the person did not just ask for.
+            if asksFaceID(), !outbox.isAsked(item), !putsWithoutSigning(item) { return .notCarried(Self.notAsked) }
+            return await inner.deliver(item)
+        }
     }
 
     /// One Outbox item, sealed, into the Mac's mailbox on the session's relay path.

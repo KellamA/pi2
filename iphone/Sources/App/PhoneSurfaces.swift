@@ -485,6 +485,8 @@ extension PushMailbox {
             ready: { [weak link] in
                 await link?.connection?.relayReady(within: PushActions.relayLimit) ?? false
             },
+            // Whether each put asks Face ID, from the session itself (#1254, item 64): nil, counted as yes, with no link.
+            mode: { [weak link] in link?.keyring.session.asksFaceIDEachSignature },
             put: { [weak link] item, id, presence in
                 // Nil: nothing went to the relay (no connection, or its relay not ready), so the item keeps no mark;
                 // false: it may have reached the relay, its answer lost (#1207).

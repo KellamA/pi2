@@ -135,9 +135,22 @@ final class Outbox {
         return since >= 0 && since <= Self.askedFor
     }
 
-    /// Set by the connection: while the Mac is out of reach, each put in its mailbox asks Face ID (4.3's fallback), so
-    /// what waits goes there only when the person asks (`sendNow`), and the Outbox's screen says so.
+    /// Set by the connection: each put in the Mac's mailbox asks Face ID (4.3's fallback), so what is marked for the
+    /// mailbox (`OutboxItem.mailbox`), which goes no other way, goes there again only when the person asks (`sendNow`),
+    /// unless a sealed copy of it is kept that asks no signature (#1254, item 64).
+    var putsAskFaceID = false
+
+    /// Set by the connection: as `putsAskFaceID`, and the Mac is out of reach, so that what waits unmarked goes to the
+    /// mailbox only when the person asks, or on the channel once the Mac can be reached.
     var putsWaitForThePerson = false
+
+    /// Whether the Outbox's screen offers Send now on `item` (#1254, item 64): while puts ask Face ID, every pending item
+    /// marked for the mailbox, wherever the Mac is, one left `sending` by a restart among them; and one not marked while
+    /// the Mac is out of reach. Not one a round is handing over now.
+    func offersSendNow(_ item: OutboxItem) -> Bool {
+        guard putsAskFaceID, item.isPending, !(sending && item.state == .sending) else { return false }
+        return item.mailbox == true || putsWaitForThePerson
+    }
 
     /// The person asks for an item that waits to go now (the Outbox's Send now): where each put asks Face ID, it is put
     /// in the mailbox by the next round, and asks Face ID once for it (#1254, item 64).
@@ -246,14 +259,18 @@ final class Outbox {
         expire(into: &report)
         var handed: Set<String> = []
         let mailbox = courier.putsInMailbox
-        // Where each put asks Face ID, only what the person asked for just now goes (#1254, item 64): the rest waits, as
-        // it is, for their next act or for the channel.
-        let onlyAsked = mailbox ? await courier.putsAskFaceID() : false
+        // Where each put asks Face ID, only what the person asked for just now goes, or what the courier would put again
+        // with no new signature (#1254, item 64): the rest waits, as it is, for their next act or for the channel. Read
+        // before each item, so that a session that falls back to that mode during the round stops at the next.
+        var onlyAsked = false
         let goes = { [unowned self] (item: OutboxItem) in
-            item.isPending && courier.carries(item) && (!onlyAsked || self.isAsked(item))
+            item.isPending && courier.carries(item)
+                && (!onlyAsked || self.isAsked(item) || courier.putsWithoutSigning(item))
         }
         // Read afresh each time: the person may add or remove items while one is on its way.
-        while let found = items.first(where: { !handed.contains($0.id) && goes($0) }) {
+        while true {
+            onlyAsked = mailbox ? await courier.putsAskFaceID() : false
+            guard let found = items.first(where: { !handed.contains($0.id) && goes($0) }) else { break }
             handed.insert(found.id)
             // Past its own lifetime nothing more is handed over: marked as `expire` marks it.
             if found.isExpired(at: now()) {

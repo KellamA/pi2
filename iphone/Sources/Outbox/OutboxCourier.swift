@@ -25,14 +25,21 @@ protocol OutboxCourier {
     /// For a courier that `putsInMailbox`: whether each item it puts asks Face ID, as every presence signature does in
     /// Face ID's fallback mode (4.3, `PresenceSession.Mode.checkPerConnection`). The Outbox then hands it only what the
     /// person asked for just now (`Outbox.isAsked`, #1254, item 64), so that Face ID is never asked for something they did
-    /// not just do. Asked once, as a round begins. By default, no.
+    /// not just do. Asked before each item, so that a session that falls back to that mode during a round stops at the
+    /// next. A courier that cannot tell says yes. By default, no.
     func putsAskFaceID() async -> Bool
+    /// For a courier whose puts ask Face ID: whether it would put `item` with no new presence signature, so asking no
+    /// Face ID (a sealed copy of it kept for the current presence key, `MailboxSealed`). The Outbox hands it such an item
+    /// without the person's act (#1254, item 64): a put again after one that went unanswered. By default, no.
+    func putsWithoutSigning(_ item: OutboxItem) -> Bool
 }
 
 extension OutboxCourier {
     var putsInMailbox: Bool { false }
 
     func putsAskFaceID() async -> Bool { false }
+
+    func putsWithoutSigning(_ item: OutboxItem) -> Bool { false }
 
     func readyToPut() async -> String? { nil }
 
@@ -88,6 +95,11 @@ struct EngineOutboxCourier<Draft: MessageDraft>: OutboxCourier {
         // handed over with no answer, one the Mac may have taken (`OutboxItem.handedOnTheChannel`, #1254, item 129).
         // Nothing left the phone, and nothing else would go now.
         guard engine.transport != nil, engine.status == .connected else { return .notReady(Self.notConnected) }
+        // The client moved to the phone's cache since the round began (the Mac went out of reach between two items): the
+        // cache would keep the item again as a new one, with a new id and the person's mark, which the mailbox's next
+        // round would put asking Face ID with nobody there, and a Stop that went unanswered would go twice (#1254). It
+        // waits as it is, for the mailbox's courier or the channel.
+        guard !(engine.transport is CachedTransport) else { return .notReady(Self.notConnected) }
         do {
             _ = try await engine.call(item.method, item.parameters)
             return .taken

@@ -36,14 +36,20 @@ struct PushMailbox: OutboxCourier {
     /// Waits for the relay to be ready, within its limit: whether it is.
     private let ready: @MainActor () async -> Bool
     private let put: @MainActor (_ item: Data, _ id: ItemID, _ presence: Bool) async throws -> Void
+    /// Whether each presence signature asks Face ID, read from the session itself (`link.keyring.session`), not through
+    /// `ends`, whose key reads can fail (#1254, item 64); nil when it cannot be read, which counts as yes. Without it,
+    /// read through `ends`, a failed read counting as yes too.
+    private let mode: (@MainActor () -> Bool?)?
 
     init(
         ends: @escaping @MainActor () async -> Ends?,
         ready: @escaping @MainActor () async -> Bool = { true },
+        mode: (@MainActor () -> Bool?)? = nil,
         put: @escaping @MainActor (_ item: Data, _ id: ItemID, _ presence: Bool) async throws -> Void
     ) {
         self.ends = ends
         self.ready = ready
+        self.mode = mode
         self.put = put
     }
 
@@ -63,8 +69,10 @@ struct PushMailbox: OutboxCourier {
 
     /// In Face ID's fallback mode each put asks Face ID, so the round puts only what the person asked for just now: the
     /// answer they tapped, not the rest of the Outbox (#1254, item 64).
+    /// Read before each item. When it cannot be read, it counts as asking: only the answer pressed goes.
     func putsAskFaceID() async -> Bool {
-        await ends()?.presence.asksFaceIDEachSignature ?? false
+        if let mode { return mode() ?? true }
+        return await ends()?.presence.asksFaceIDEachSignature ?? true
     }
 
     /// The relay not ready within `ready`'s wait: the round stops before the mark, with the words `notReady` gives.
