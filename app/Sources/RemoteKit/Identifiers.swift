@@ -120,25 +120,31 @@ public enum ShownText {
 	///   U+1D159) is an ordinary space, a run of them one space, and none is left at either end;
 	/// - every other format character and default-ignorable code point is taken out (U+00AD, U+180E, the Hangul fillers,
 	///   U+17B4 and U+17B5, U+034F, the tag characters …), but for what real writing needs, one at a time (#1254 item 52):
-	///   a variation selector right after a character it can follow (not a blank, not another invisible one, nor ASCII
-	///   but a keycap's digit, `#` or `*` before U+20E3); the tag characters of England's, Scotland's and Wales's flags;
-	///   and a zero-width non-joiner or joiner between two letters outside ASCII (the first's combining marks skipped, a
-	///   virama among them: Persian, Sorani, the Brahmic scripts), or a joiner between two emoji (the first's selector or
-	///   skin tone skipped), or right after a virama, whatever follows (Malayalam's older chillu, a word's last letter),
-	///   at most `keptJoiners` in all, as the engine counts non-joiners in a card (`INVISIBLE_NON_JOINERS`). In ASCII none
-	///   is kept: there it could split a key or a word with nothing to show.
-	/// Combining marks are kept as they come, as `isShowable` keeps them: a long run of them on one base is not limited here.
-	/// The engine's one-line cleaner (`unhidden` and `blanksCollapsed` in engine/src/devices.ts) takes out the same code
-	/// points and turns the same blanks into one space;
-	/// app/Sources/pi2-remote-check/vectors/shown-words.json holds both to the same cases.
+	///   a variation selector right after a character it applies to, by the engine's rule for an approval's card
+	///   (`readsOtherwise` in engine/src/devices.ts, #1254 item 134; `selectorApplies`); the tag characters of England's,
+	///   Scotland's and Wales's flags; and a zero-width non-joiner or joiner between two letters outside ASCII (the
+	///   first's combining marks skipped, a virama among them: Persian, Sorani, the Brahmic scripts), or a joiner between
+	///   two emoji (the first's selector or skin tone skipped), or right after a virama, whatever follows (Malayalam's
+	///   older chillu, a word's last letter), at most `keptJoiners` in all, as the engine counts non-joiners in a card
+	///   (`INVISIBLE_NON_JOINERS`). In ASCII none is kept: there it could split a key or a word with nothing to show;
+	/// - at most `keptMarks` combining marks are kept on one character, so that a stack of them cannot draw over the lines
+	///   around it (#1254 item 133); those after them are taken out, and an invisible character taken out or kept between
+	///   them does not start the count again.
+	/// The engine's one-line cleaner (`unhidden`, `blanksCollapsed` and `marksBounded` in engine/src/devices.ts) takes out
+	/// the same code points, turns the same blanks into one space and keeps as many marks;
+	/// app/Sources/pi2-remote-check/vectors/shown-words.json holds both to the same cases, and this side's selectors to
+	/// the engine's rule.
 	public static func words(_ text: String) -> String? {
 		let scalars = Array(text.unicodeScalars)
 		var shown = String.UnicodeScalarView()
 		var gap = false
 		var joiners = 0
+		var approximated = 0
+		var marks = 0
 		var at = 0
 		while at < scalars.count {
 			let scalar = scalars[at]
+			let previous = at > 0 ? scalars[at - 1] : nil
 			let next = at + 1 < scalars.count ? scalars[at + 1] : nil
 			at += 1
 			let joiner = scalar.value == 0x200C || scalar.value == 0x200D
@@ -151,6 +157,7 @@ public enum ShownText {
 			if scalar.value == 0x1F3F4, let flag = flags.first(where: { scalars[at...].starts(with: $0) }) {
 				if gap { shown.append(" ") }
 				gap = false
+				marks = 0
 				shown.append(scalar)
 				shown.append(contentsOf: flag)
 				at += flag.count
@@ -166,17 +173,28 @@ public enum ShownText {
 					let virama = before?.properties.canonicalCombiningClass == .virama
 					kept = (letters || pictures || virama) && joiners < keptJoiners
 					if kept { joiners += 1 }
-				} else if selector(scalar), let before {
-					let keycap = "0123456789#*".unicodeScalars.contains(before) && next?.value == 0x20E3
-					kept = !invisible(before) && (!before.isASCII || keycap)
+				} else if selector(scalar), let before, before == previous {
+					// Right after what it follows, as the engine judges it: nothing taken out between.
+					let counted = !(0xFE0E...0xFE0F).contains(scalar.value)
+					kept = selectorApplies(scalar, after: before, next: next) && (!counted || approximated < approximatedSelectors)
+					if kept && counted { approximated += 1 }
 				} else {
 					kept = false
 				}
 				if kept { shown.append(scalar) }
 				continue
 			}
-			if gap { shown.append(" ") }
+			if gap {
+				shown.append(" ")
+				marks = 0
+			}
 			gap = false
+			if mark(scalar) {
+				if marks >= keptMarks { continue }
+				marks += 1
+			} else {
+				marks = 0
+			}
 			shown.append(scalar)
 		}
 		return String(shown)
@@ -184,6 +202,55 @@ public enum ShownText {
 
 	/// The most zero-width joiners and non-joiners `words` keeps in one text: the engine's `INVISIBLE_NON_JOINERS`.
 	public static let keptJoiners = 32
+
+	/// The most combining marks `words` keeps on one character: the engine's `MARKS_ON_ONE`, four, as a letter carries
+	/// (the most the engine skips to find the letter beside a non-joiner, and `beforeMarks` here).
+	public static let keptMarks = 4
+
+	/// The most selectors `words` keeps in one text where they are taken by approximation (VS1 to VS14, VS17 to VS256):
+	/// the engine's `APPROXIMATED_SELECTORS` for a card.
+	public static let approximatedSelectors = 4
+
+	/// Whether `selector` applies right after `before`, by the engine's rule (`readsOtherwise`, #1116, #1254 item 134):
+	/// - VS15 or VS16 after an emoji character, a digit, `#` or `*` only as a keycap's base, before U+20E3;
+	/// - VS1 to VS14 after a character Unicode's StandardizedVariants.txt has sequences for, taken by kind as the engine
+	///   takes it (`STANDARDIZED_BASE`): a CJK unified ideograph or stroke, a character of the Myanmar, Phags-pa,
+	///   Egyptian hieroglyph or Manichaean scripts (their ranges in Unicode 18.0's Scripts.txt), or a mathematical symbol
+	///   outside ASCII;
+	/// - VS17 to VS256 after a CJK unified ideograph (the Ideographic Variation Database).
+	/// vectors/shown-words.json lists every base of each kind, as the engine has them, and both sides check every code
+	/// point against it.
+	static func selectorApplies(_ selector: Unicode.Scalar, after before: Unicode.Scalar, next: Unicode.Scalar?) -> Bool {
+		if invisible(before) { return false }
+		switch selector.value {
+		case 0xFE0E, 0xFE0F: return before.properties.isEmoji && (!before.isASCII || next?.value == 0x20E3)
+		case 0xFE00...0xFE0D: return standardizedBase(before)
+		default: return before.properties.isUnifiedIdeograph
+		}
+	}
+
+	/// The engine's `STANDARDIZED_BASE`: a CJK unified ideograph or stroke, Myanmar, Phags-pa, Egyptian hieroglyphs,
+	/// Manichaean, or a mathematical symbol outside ASCII. Swift has no scripts, so theirs are ranges, from Scripts.txt
+	/// of Unicode 18.0 (a code point there that Swift's tables leave unassigned is taken out before it is a base).
+	static func standardizedBase(_ scalar: Unicode.Scalar) -> Bool {
+		if scalar.properties.isUnifiedIdeograph { return true }
+		if !scalar.isASCII && scalar.properties.generalCategory == .mathSymbol { return true }
+		switch scalar.value {
+		case 0x1000...0x109F, 0xA9E0...0xA9FE, 0xAA60...0xAA7F, 0x116D0...0x116E3: return true // Myanmar
+		case 0xA840...0xA877: return true // Phags-pa
+		case 0x13000...0x13455, 0x13460...0x143FA: return true // Egyptian hieroglyphs
+		case 0x10AC0...0x10AE6, 0x10AEB...0x10AF6: return true // Manichaean
+		case 0x31C0...0x31EF: return true // CJK strokes
+		default: return false
+		}
+	}
+
+	static func mark(_ scalar: Unicode.Scalar) -> Bool {
+		switch scalar.properties.generalCategory {
+		case .nonspacingMark, .spacingMark, .enclosingMark: true
+		default: false
+		}
+	}
 
 	/// What draws as a blank: a space separator (Zs: U+0020, U+00A0, U+1680, U+2000 to U+200A, U+202F, U+205F, U+3000),
 	/// and the characters Unicode's data names as blanks that are not (UnicodeData.txt of Unicode 18.0): U+2800 BRAILLE
@@ -232,7 +299,8 @@ public enum ShownText {
 		return !scalar.isASCII && scalar.properties.isEmoji && !invisible(scalar)
 	}
 
-	/// The last of `shown` before the combining marks at its end (four at most, as a letter carries; a virama among them).
+	/// The last of `shown` before the combining marks at its end (`keptMarks` at most, as a letter carries; a virama among
+	/// them).
 	static func beforeMarks(_ shown: String.UnicodeScalarView, gap: Bool) -> Unicode.Scalar? {
 		guard !gap else { return nil }
 		var index = shown.endIndex

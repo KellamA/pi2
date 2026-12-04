@@ -1,5 +1,5 @@
 {
-	"about": "#1254 item 97, written by hand: the same cases for RemoteKit's ShownText.words (pi2-remote-check's Formats.swift) and the engine's log line (logLine: unhidden, the masks, then blanksCollapsed; engine/test/devices.ts). What draws as a blank is an ordinary space, a run of blanks one space, and none is left at either end; the invisible characters both sides take out are taken out, and so is every code point unassigned (Cn) or for private use (Co), and U+FFFC (#1297's read). The unassigned code points here are unassigned in Unicode 18.0, and so in every earlier version: the two sides' Unicode tables may be of different versions, and differ on a character assigned since, which no case here holds. `blanks` is every code point either side takes for a blank (Zs, and the blanks UnicodeData.txt of Unicode 18.0 names that are not Zs), in hexadecimal; each side checks every code point against it. The cases hold none of what the two sides do apart: the phone refuses a control or a direction character where the log makes a space or takes it out, and keeps a joiner, a selector or a flag's tags where it applies, which the log takes out.",
+	"about": "#1254 item 97, written by hand: the same cases for RemoteKit's ShownText.words (pi2-remote-check's Formats.swift) and the engine's log line (logLine: unhidden, the masks, then blanksCollapsed; engine/test/devices.ts). What draws as a blank is an ordinary space, a run of blanks one space, and none is left at either end; the invisible characters both sides take out are taken out, and so is every code point unassigned (Cn) or for private use (Co), and U+FFFC (#1297's read). The unassigned code points here are unassigned in Unicode 18.0, and so in every earlier version: the two sides' Unicode tables may be of different versions, and differ on a character assigned since, which no case here holds. `blanks` is every code point either side takes for a blank (Zs, and the blanks UnicodeData.txt of Unicode 18.0 names that are not Zs), in hexadecimal; each side checks every code point against it. The cases hold none of what the two sides do apart: the phone refuses a control or a direction character where the log makes a space or takes it out, and keeps a joiner, a selector or a flag's tags where it applies, which the log takes out. Both keep at most four combining marks (Mn, Mc, Me) on one character, an invisible character taken out between them counting for nothing (#1254 item 133). `selectors` (#1254 item 134) holds the phone's selectors to the engine's rule for an approval's card (`readsOtherwise`): `bases` lists, in hexadecimal and by the engine's Unicode 18.0 tables, every code point X after which the selector reads as it runs, X then VS16 (and VS15) for `emoji`, X then VS1 (to VS14) for `standardized`, X then VS17 (to VS256) for `ideographic`; the engine checks every code point against them, the phone every code point its own tables assign but a blank, which it shows as a space with nothing invisible kept after it (U+13441 and U+13442 are Egyptian hieroglyphs to the engine). Each of its cases is what the phone shows, and the engine finds that the text reads otherwise than it runs exactly when that is not the text as given.",
 	"blanks": [
 		"0020",
 		"00A0",
@@ -119,6 +119,100 @@
 			"about": "private use, Apple's that draw nothing among them, and U+FFFC are taken out",
 			"given": "Not\uE000\uF850\uF86B\uF87A\uF87F\uFFFC\uDB80\uDC00\uDBFF\uDFFD taken",
 			"shown": "Not taken"
+		},
+		{
+			"about": "five combining marks on one letter: the first four",
+			"given": "a\u0301\u0302\u0303\u0304\u0305b",
+			"shown": "a\u0301\u0302\u0303\u0304b"
+		},
+		{
+			"about": "60 marks stacked on one letter: four",
+			"given": "Z\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D\u030D done",
+			"shown": "Z\u030D\u030D\u030D\u030D done"
+		},
+		{
+			"about": "real writing with its marks is as it was: Vietnamese decomposed, Tibetan's stack of three, Hindi's nukta, vowel sign and anusvara on one letter",
+			"given": "Vie\u0323\u0302t Nam \u0F56\u0F66\u0F92\u0FB2\u0F74\u0F56\u0F66 \u091C\u093C\u093F\u0902\u0926\u0917\u0940",
+			"shown": "Vie\u0323\u0302t Nam \u0F56\u0F66\u0F92\u0FB2\u0F74\u0F56\u0F66 \u091C\u093C\u093F\u0902\u0926\u0917\u0940"
+		},
+		{
+			"about": "a soft hyphen or an unassigned code point taken out between marks does not start the count again",
+			"given": "a\u0301\u0301\u0301\u00AD\u0301\u0301\u0301 b\u0300\u0300\u0300\u0E00\u0300\u0300\u0300",
+			"shown": "a\u0301\u0301\u0301\u0301 b\u0300\u0300\u0300\u0300"
+		},
+		{
+			"about": "marks on nothing at the start, and after a blank, count from there",
+			"given": "\u0301\u0301\u0301\u0301\u0301\u0301a\u0300\u0300\u2800\u0300\u0300\u0300\u0300\u0300\u0300",
+			"shown": "\u0301\u0301\u0301\u0301a\u0300\u0300 \u0300\u0300\u0300\u0300"
 		}
-	]
+	],
+	"selectors": {
+		"bases": {
+			"emoji": ["A9", "AE", "203C", "2049", "2122", "2139", "2194-2199", "21A9-21AA", "231A-231B", "2328", "23CF", "23E9-23F3", "23F8-23FA", "24C2", "25AA-25AB", "25B6", "25C0", "25FB-25FE", "2600-2604", "260E", "2611", "2614-2615", "2618", "261D", "2620", "2622-2623", "2626", "262A", "262E-262F", "2638-263A", "2640", "2642", "2648-2653", "265F-2660", "2663", "2665-2666", "2668", "267B", "267E-267F", "2692-2697", "2699", "269B-269C", "26A0-26A1", "26A7", "26AA-26AB", "26B0-26B1", "26BD-26BE", "26C4-26C5", "26C8", "26CE-26CF", "26D1", "26D3-26D4", "26E9-26EA", "26F0-26F5", "26F7-26FA", "26FD", "2702", "2705", "2708-270D", "270F", "2712", "2714", "2716", "271D", "2721", "2728", "2733-2734", "2744", "2747", "274C", "274E", "2753-2755", "2757", "2763-2764", "2795-2797", "27A1", "27B0", "27BF", "2934-2935", "2B05-2B07", "2B1B-2B1C", "2B50", "2B55", "3030", "303D", "3297", "3299", "1F004", "1F0CF", "1F170-1F171", "1F17E-1F17F", "1F18E", "1F191-1F19A", "1F1E6-1F1FF", "1F201-1F202", "1F21A", "1F22F", "1F232-1F23A", "1F250-1F251", "1F300-1F321", "1F324-1F393", "1F396-1F397", "1F399-1F39B", "1F39E-1F3F0", "1F3F3-1F3F5", "1F3F7-1F4FD", "1F4FF-1F53D", "1F549-1F54E", "1F550-1F567", "1F56F-1F570", "1F573-1F57A", "1F587", "1F58A-1F58D", "1F590", "1F595-1F596", "1F5A4-1F5A5", "1F5A8", "1F5B1-1F5B2", "1F5BC", "1F5C2-1F5C4", "1F5D1-1F5D3", "1F5DC-1F5DE", "1F5E1", "1F5E3", "1F5E8", "1F5EF", "1F5F3", "1F5FA-1F64F", "1F680-1F6C5", "1F6CB-1F6D2", "1F6D5-1F6D9", "1F6DC-1F6E5", "1F6E9", "1F6EB-1F6EC", "1F6F0", "1F6F3-1F6FC", "1F7E0-1F7EB", "1F7F0", "1F90C-1F93A", "1F93C-1F945", "1F947-1F9FF", "1FA70-1FA7C", "1FA80-1FAC6", "1FAC8", "1FACC-1FADD", "1FADF-1FAEB", "1FAEF-1FAFA"],
+			"standardized": ["AC", "B1", "D7", "F7", "3F6", "606-608", "1000-109F", "2044", "2052", "207A-207C", "208A-208C", "2118", "2140-2144", "214B", "2190-2194", "219A-219B", "21A0", "21A3", "21A6", "21AE", "21CE-21CF", "21D2", "21D4", "21F4-22FF", "2320-2321", "237C", "239B-23B3", "23DC-23E1", "25B7", "25C1", "25F8-25FF", "266F", "27C0-27C4", "27C7-27E5", "27F0-27FF", "2900-2982", "2999-29D7", "29DC-29FB", "29FE-2AFF", "2B30-2B44", "2B47-2B4C", "31C0-31EF", "3400-4DBF", "4E00-9FFF", "A840-A877", "A9E0-A9FE", "AA60-AA7F", "FA0E-FA0F", "FA11", "FA13-FA14", "FA1F", "FA21", "FA23-FA24", "FA27-FA29", "FB29", "FE62", "FE64-FE66", "FF0B", "FF1C-FF1E", "FF5C", "FF5E", "FFE2", "FFE9-FFEC", "10AC0-10AE6", "10AEB-10AF6", "10D8E-10D8F", "116D0-116E3", "13000-1342F", "13440-13455", "13460-143FA", "1CEDD-1CEDF", "1CEF0-1CEFD", "1D6C1", "1D6DB", "1D6FB", "1D715", "1D735", "1D74F", "1D76F", "1D789", "1D7A9", "1D7C3", "1DB00-1DB1C", "1EEF0-1EEF1", "1F8D0-1F8D8", "20000-2A6DF", "2A700-2B81E", "2B820-2CEAD", "2CEB0-2EBE0", "2EBF0-2EE5D", "30000-3134A", "31350-33479"],
+			"ideographic": ["3400-4DBF", "4E00-9FFF", "FA0E-FA0F", "FA11", "FA13-FA14", "FA1F", "FA21", "FA23-FA24", "FA27-FA29", "20000-2A6DF", "2A700-2B81E", "2B820-2CEAD", "2CEB0-2EBE0", "2EBF0-2EE5D", "30000-3134A", "31350-33479"]
+		},
+		"cases": [
+			{
+				"about": "VS16 and VS15 after an emoji character stay",
+				"given": "\u2764\uFE0F \u263A\uFE0E \u00A9\uFE0F",
+				"shown": "\u2764\uFE0F \u263A\uFE0E \u00A9\uFE0F"
+			},
+			{
+				"about": "a keycap's digit, # or * keeps its VS16",
+				"given": "1\uFE0F\u20E3 #\uFE0F\u20E3 *\uFE0F\u20E3",
+				"shown": "1\uFE0F\u20E3 #\uFE0F\u20E3 *\uFE0F\u20E3"
+			},
+			{
+				"about": "VS16 after a digit that is no keycap is taken out",
+				"given": "1\uFE0F2",
+				"shown": "12"
+			},
+			{
+				"about": "VS16 and VS15 after a letter outside ASCII that is no emoji are taken out",
+				"given": "\u00E9\uFE0F \u0436\uFE0E",
+				"shown": "\u00E9 \u0436"
+			},
+			{
+				"about": "VS1 after a mathematical symbol, a Myanmar letter and a CJK ideograph stays",
+				"given": "\u2264\uFE00 \u1000\uFE00 \u845B\uFE00",
+				"shown": "\u2264\uFE00 \u1000\uFE00 \u845B\uFE00"
+			},
+			{
+				"about": "VS1 to VS14 after a Latin or Cyrillic letter are taken out",
+				"given": "\u00E9\uFE00 \u0436\uFE0D",
+				"shown": "\u00E9 \u0436"
+			},
+			{
+				"about": "VS17 after a CJK unified ideograph stays",
+				"given": "\u845B\uDB40\uDD00\u57CE",
+				"shown": "\u845B\uDB40\uDD00\u57CE"
+			},
+			{
+				"about": "VS17 to VS256 after anything but a CJK unified ideograph are taken out: a Latin letter, an emoji, a compatibility ideograph",
+				"given": "\u00E9\uDB40\uDD00 \u2764\uDB40\uDDEF \uF900\uDB40\uDD00",
+				"shown": "\u00E9 \u2764 \uF900"
+			},
+			{
+				"about": "four selectors taken by approximation stay, the fifth is taken out, VS1 and VS17 counted together",
+				"given": "\u845B\uDB40\uDD00\u2264\uFE00\u845B\uDB40\uDD01\u1000\uFE00\u845B\uDB40\uDD02",
+				"shown": "\u845B\uDB40\uDD00\u2264\uFE00\u845B\uDB40\uDD01\u1000\uFE00\u845B"
+			},
+			{
+				"about": "VS16 after emoji is not counted: six hearts keep theirs",
+				"given": "\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F",
+				"shown": "\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F\u2764\uFE0F"
+			},
+			{
+				"about": "a selector applies only right after its base: one after a soft hyphen taken out is taken out too",
+				"given": "\u2764\u00AD\uFE0F",
+				"shown": "\u2764"
+			},
+			{
+				"about": "a selector after a combining mark is taken out",
+				"given": "\u845B\u0301\uDB40\uDD00",
+				"shown": "\u845B\u0301"
+			}
+		]
+	}
 }

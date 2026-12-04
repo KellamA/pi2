@@ -70,6 +70,42 @@ enum Formats {
 				let shown = one["given"].flatMap { ShownText.words($0) }
 				Check.that(shown != nil && shown == one["shown"], "\(one["about"] ?? "a case"): \(shown.map { String(reflecting: $0) } ?? "nil")")
 			}
+			// A variation selector stays where the engine's rule for a card says it reads as it runs, and nowhere else (#1254
+			// item 134): after every base the engine lists, and after no other code point Swift's tables assign. A blank is no
+			// base here whatever the engine says (the Egyptian blanks are hieroglyphs to it): the phone shows a space for it, and
+			// keeps nothing invisible after a space.
+			let selectors = shared["selectors"] as? [String: Any]
+			let bases = (selectors?["bases"] as? [String: [String]]) ?? [:]
+			func listed(_ kind: String) -> Set<UInt32> {
+				var values = Set<UInt32>()
+				for range in bases[kind] ?? [] {
+					let ends = range.split(separator: "-").compactMap { UInt32($0, radix: 16) }
+					if let first = ends.first, let last = ends.last, first <= last { values.formUnion(first...last) }
+				}
+				return values
+			}
+			for (kind, selector) in [("emoji", 0xFE0F), ("emoji", 0xFE0E), ("standardized", 0xFE00), ("ideographic", 0xE0100)] as [(String, UInt32)] {
+				let ranges = listed(kind)
+				Check.that(!ranges.isEmpty, "the shared \(kind) bases are read")
+				let after = Unicode.Scalar(selector)!
+				var unlike: [String] = []
+				for value in UInt32(0)...0x10FFFF {
+					guard let scalar = Unicode.Scalar(value), scalar.properties.generalCategory != .unassigned, !ShownText.isBlank(scalar) else { continue }
+					var given = String.UnicodeScalarView()
+					given.append(scalar)
+					given.append(after)
+					let kept = ShownText.words(String(given)).map { Array($0.unicodeScalars) == Array(given) } ?? false
+					if kept != ranges.contains(value) { unlike.append(String(value, radix: 16)) }
+				}
+				Check.that(unlike.isEmpty, "U+\(String(selector, radix: 16)) stays after exactly the engine's \(kind) bases: \(unlike.prefix(10))")
+			}
+			let selectorCases = (selectors?["cases"] as? [[String: String]]) ?? []
+			Check.that(selectorCases.count >= 10, "the shared selector cases are read")
+			for one in selectorCases {
+				let shown = one["given"].flatMap { ShownText.words($0) }
+				let same = shown.map { Array($0.unicodeScalars) == Array((one["shown"] ?? "").unicodeScalars) } ?? false
+				Check.that(same, "\(one["about"] ?? "a selector case"): \(shown.map { String(reflecting: $0) } ?? "nil")")
+			}
 		} catch {
 			Check.that(false, "vectors/shown-words.json reads: \(error)")
 		}
