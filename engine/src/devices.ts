@@ -1290,40 +1290,63 @@ function unhiddenAs(found: string, lines: "spaces" | "kept"): string {
 }
 
 /**
- * `unhidden(text, lines)` masked (`maskKeys`) by what the masks find in it and in `text` as it came, together (#1297's
- * reads). In the cleaned text alone they miss a secret the engine knows whose head and foot held a character cleaning
- * took out (a zero-width, private-use or unassigned one, U+FFFC), since it is found by its text as it was kept; and a
- * key's shape a planted character made start a word that it no longer starts. In the text as it came alone they miss a
- * key such a character splits, and masking it first and cleaning after would leave the key's tail behind the mark. So
- * each run either finds is hidden in the cleaned text, a run found in `text` over the characters that came from it.
+ * `unhidden(text, lines)` masked (`maskKeys`) by what the masks find in it, in `text` as it came, and, on one line, in
+ * `text` cleaned as a line with its lines kept is (NOT_SHOWN_IN_TEXT alone, `midway`), all together (#1297's reads). In
+ * the cleaned text alone they miss a secret the engine knows whose head and foot held a character cleaning took out (a
+ * zero-width, private-use or unassigned one, U+FFFC), since it is found by its text as it was kept; and a key's shape a
+ * planted character made start a word that it no longer starts. In the text as it came alone they miss a key such a
+ * character splits, and masking it first and cleaning after would leave the key's tail behind the mark. In both they
+ * miss a known secret holding a private-use, unassigned or U+FFFC character that was written with zero-width
+ * characters beside it (#1254, item 131): `midway` finds it, as the log did before #1297. So each run any of the three
+ * finds is hidden in the cleaned text, a run found in `text` or `midway` over the characters that came from it, and the
+ * log's line masks at least what it masked before.
  */
 export function maskedUnhidden(text: string, lines: "spaces" | "kept" = "spaces"): string {
 	const cleaned = unhidden(text, lines);
-	const before = maskSpans(text);
-	if (before.length === 0) return maskKeys(cleaned);
-	// For each UTF-16 unit of `cleaned`, where in `text` it came from: rising, so a span of `text` is a span of it.
+	const asCame = maskSpans(text);
+	// With its lines kept, the cleaned text is `midway` already.
+	const midway = lines === "spaces" ? text.replace(NOT_SHOWN_IN_TEXT, (found) => unhiddenAs(found, lines)) : cleaned;
+	const inMidway = midway === cleaned ? [] : maskSpans(midway);
+	// Nothing found but in the cleaned text, as for most lines: no positions to carry over.
+	if (asCame.length === 0 && inMidway.length === 0) return maskKeys(cleaned);
+	const toCleaned = firstUnitFrom(origins(text, lines === "kept" ? NOT_SHOWN_IN_TEXT : ON_ONE_LINE, lines));
+	const spans = asCame.map(([start, end, mark]): MaskSpan => [toCleaned(start), toCleaned(end), mark]);
+	if (inMidway.length > 0) {
+		// A span of `midway` is the span of `text` from its first unit's origin to the origin of the unit after its last.
+		const fromMidway = origins(text, NOT_SHOWN_IN_TEXT, lines);
+		const inText = (unit: number) => (unit < fromMidway.length ? fromMidway[unit]! : text.length);
+		for (const [start, end, mark] of inMidway) spans.push([toCleaned(inText(start)), toCleaned(inText(end)), mark]);
+	}
+	return maskedBy(cleaned, [...spans.filter(([start, end]) => start < end), ...maskSpans(cleaned)], 0);
+}
+
+/**
+ * For each UTF-16 unit of `text` with what `pattern` finds put as `unhiddenAs` puts it, where in `text` it came from:
+ * rising, so that a span of `text` is a span of it.
+ */
+function origins(text: string, pattern: RegExp, lines: "spaces" | "kept"): number[] {
 	const origin: number[] = [];
 	let at = 0;
-	for (const found of text.matchAll(lines === "kept" ? NOT_SHOWN_IN_TEXT : ON_ONE_LINE)) {
+	for (const found of text.matchAll(pattern)) {
 		for (let unit = at; unit < found.index; unit++) origin.push(unit);
 		for (let unit = 0; unit < unhiddenAs(found[0], lines).length; unit++) origin.push(found.index);
 		at = found.index + found[0].length;
 	}
 	for (let unit = at; unit < text.length; unit++) origin.push(unit);
-	// The first unit of `cleaned` that came from `point` of `text` or after it.
-	const from = (point: number) => {
-		let low = 0;
-		let high = origin.length;
-		while (low < high) {
-			const middle = (low + high) >> 1;
-			if (origin[middle]! < point) low = middle + 1;
-			else high = middle;
-		}
-		return low;
-	};
-	const moved = before.map(([start, end, mark]): MaskSpan => [from(start), from(end), mark]).filter(([start, end]) => start < end);
-	return maskedBy(cleaned, [...moved, ...maskSpans(cleaned)], 0);
+	return origin;
 }
+
+/** Of a text whose units came from `origin` (`origins`), the first unit that came from `point` or after it. */
+const firstUnitFrom = (origin: number[]) => (point: number) => {
+	let low = 0;
+	let high = origin.length;
+	while (low < high) {
+		const middle = (low + high) >> 1;
+		if (origin[middle]! < point) low = middle + 1;
+		else high = middle;
+	}
+	return low;
+};
 
 /**
  * `text` with every run of blanks of any kind (BLANKS) one ordinary space, and none at either end, so that a phone's
@@ -1338,11 +1361,27 @@ export function blanksCollapsed(text: string): string {
 }
 
 /**
+ * The most combining marks (Mn, Mc and Me) a line of the devices' log keeps on one character, as RemoteKit's
+ * `ShownText.words` keeps on the phone (#1254, item 133): four, as a letter carries, the most `besideNonJoiner` skips to
+ * find the letter a ZWNJ stands beside. Real writing stays (Vietnamese, Thai, Hebrew's points, Tibetan's stacks, a
+ * Devanagari letter with its nukta, vowel sign and anusvara); a stack of dozens on one letter, which draws over the lines
+ * around it, keeps its first four. Marks that stand on nothing, at the line's start, are counted alike.
+ */
+export const MARKS_ON_ONE = 4;
+const MARKS_PAST = new RegExp(`(\\p{M}{${MARKS_ON_ONE}})\\p{M}+`, "gu");
+
+/** `text` with no more than MARKS_ON_ONE combining marks in a row: those after them taken out. */
+export function marksBounded(text: string): string {
+	return text.replace(MARKS_PAST, "$1");
+}
+
+/**
  * A line of the devices' log, a summary or a `why`: cleaned and masked (`maskedUnhidden`: what the masks find in the text
- * as it came or once cleaned), then its blanks collapsed, never before the masks (#1297's reads).
+ * as it came or once cleaned), then its blanks collapsed and its marks bounded, never before the masks (#1297's reads):
+ * a secret the engine knows is found by its text as it was kept, marks and all.
  */
 export function logLine(text: string): string {
-	return blanksCollapsed(maskedUnhidden(text));
+	return marksBounded(blanksCollapsed(maskedUnhidden(text)));
 }
 
 /** A value a device gave, as words: an object or an array as "?", since `String` of one can throw (`{"toString": 1}`). */

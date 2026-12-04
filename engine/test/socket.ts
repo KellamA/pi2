@@ -8,7 +8,7 @@ import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_SOCKET_PATH, socketPathFor } from "../src/socket.ts";
-import { listening, stop } from "./patience.ts";
+import { listening, stop, testKeychain } from "./patience.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -78,7 +78,7 @@ try {
 	const main = join(import.meta.dirname, "..", "src", "main.ts");
 	// The engine keeps the PATH this test has, and reads nobody's shell profile (src/shellpath.ts).
 	process.env.PI2_LOGIN_SHELL ??= "off";
-	const keychain = process.env.PI2_TEST_KEYCHAIN_SERVICE ?? "dev.pi2.credentials.test";
+	const keychain = process.env.PI2_TEST_KEYCHAIN_SERVICE ?? testKeychain(`dev.pi2.credentials.test-socket-${process.pid}`);
 	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: keychain }, stdio: ["ignore", "ignore", "inherit"] });
 	try {
 		// Through the link: the short path is the one `listening` connects to.

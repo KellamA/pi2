@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ASK_COMMAND, adoptLoginPath, askShell, FROM_SHELL, folders, fromShell, loginShell, readPath, readSocket, usualFolders } from "../src/shellpath.ts";
 import { socketPathFor } from "../src/socket.ts";
-import { EngineClient, PATIENT_MS, standInApp, stop } from "./patience.ts";
+import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -174,7 +174,7 @@ try {
 			PI2_LOGIN_SHELL: shell,
 			PI2_LOGIN_SHELL_TIMEOUT_SECONDS: patientSeconds,
 			PI2_HOME: home,
-			PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-shellpath",
+			PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-shellpath-${process.pid}`),
 			PI2_DEMO_TOKENS_PER_SECOND: "1000",
 		},
 		stdio: ["ignore", "ignore", "inherit"],

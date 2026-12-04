@@ -10,7 +10,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { aProject, EngineClient, exited, PATIENT_MS, running, standInApp, stop, until } from "./patience.ts";
+import { aProject, EngineClient, exited, PATIENT_MS, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 if (process.platform !== "darwin") {
 	// The look outside a command's group is made on macOS alone (docs/background.md): elsewhere a stop is as it was.
@@ -24,7 +24,7 @@ const main = join(import.meta.dirname, "..", "src", "main.ts");
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "1000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 process.env.PI2_APP_BUNDLE = standInApp();
-const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-background-outside", PI2_COMMAND_TIMEOUT_SECONDS: "3" };
+const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-background-outside-${process.pid}`), PI2_COMMAND_TIMEOUT_SECONDS: "3" };
 const engineLog = join(home, "engine.log");
 /** The grace between SIGTERM and SIGKILL in a stop, and a margin for a busy Mac. */
 const AFTER_GRACE_MS = 3_000 + 2_000;

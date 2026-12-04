@@ -20,7 +20,7 @@ import { defaultProjectSettings, type Project, type ProjectsDoc, projects } from
 import { type Report, type ReportsDoc, type ReportWake, reports, settle } from "../src/reports.ts";
 import { Inbox, type Meta } from "../src/state.ts";
 import type { Watch, WakesDoc } from "../src/wakes.ts";
-import { EngineClient, exited, running, standInApp, stop } from "./patience.ts";
+import { EngineClient, exited, running, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -28,7 +28,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 const home = mkdtempSync(join(tmpdir(), "pi2-rep-"));
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-rep-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-reports-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-reports-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE };

@@ -11,12 +11,12 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-github-"));
 const ghFolder = mkdtempSync(join(tmpdir(), "pi2-github-gh-"));
 const folder = realpathSync(mkdtempSync(join(tmpdir(), "pi2-github-repo-")));
-const service = `dev.pi2.credentials.test-github-${process.pid}`;
+const service = testKeychain(`dev.pi2.credentials.test-github-${process.pid}`);
 const state = join(ghFolder, "state.json");
 const shim = join(ghFolder, "gh");
 // Each says its process id first, which `exec` keeps, so that the test can wait for the last of them to end (#707).

@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { forgetRun, type NewRun, newRun, newRunMarker, RUN_VARIABLE, stopLeftOver, sweepRuns, useRunFolder } from "../src/processes.ts";
 import { type BranchInfo, containedIn, inspect, linesIn, parseShortstat, parseStatus, statusPaths, suggestBranch, unquotePath, whyKeepWorktree } from "../src/worktrees.ts";
-import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // This test is about conversations in no project, made with the agents of no project: its engines carry nothing into
 // projects (`PI2_CARRY_NEVER`, carryover.ts), as the last version with the switch never on did (#715). It stays so
@@ -250,7 +250,7 @@ syncBuiltinESMExports();
 /** What the engines this test started have logged, line by line. Their log is passed on to the test's own as it comes. */
 const logged: string[] = [];
 const startEngine = (): ChildProcess => {
-	const child = spawn(process.execPath, ["--import", cutRm, main], { env: { ...process.env, PATH: `${gitBin}:${process.env.PATH}`, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-worktrees" }, stdio: ["ignore", "ignore", "pipe"] });
+	const child = spawn(process.execPath, ["--import", cutRm, main], { env: { ...process.env, PATH: `${gitBin}:${process.env.PATH}`, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-worktrees-${process.pid}`) }, stdio: ["ignore", "ignore", "pipe"] });
 	let rest = "";
 	child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
 		process.stderr.write(chunk);

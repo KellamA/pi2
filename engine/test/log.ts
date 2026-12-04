@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stamp, timeLines } from "../src/log.ts";
+import { testKeychain } from "./patience.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -94,7 +95,7 @@ function standIn() {
 	try {
 		const result = spawnSync(process.execPath, [join(import.meta.dirname, "..", "src", "main.ts"), "--restore", join(home, "not-a-backup")], {
 			encoding: "utf8",
-			env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-log", PI2_LOGIN_SHELL: "off" },
+			env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-log-${process.pid}`), PI2_LOGIN_SHELL: "off" },
 		});
 		assert.notEqual(result.status, 0);
 		assert.ok(result.stderr.trim() !== "" && !/^\d{4}-/.test(result.stderr), result.stderr);

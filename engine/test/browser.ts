@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 const probePath = join(import.meta.dirname, "..", "..", "app", ".build", "debug", "pi2-browser-probe");
 if (!existsSync(probePath)) {
@@ -33,7 +33,7 @@ process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "1000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 // This client answers approvals as the app does (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
-const KEYCHAIN_SERVICE = process.env.PI2_TEST_KEYCHAIN_SERVICE ?? "dev.pi2.credentials.test";
+const KEYCHAIN_SERVICE = process.env.PI2_TEST_KEYCHAIN_SERVICE ?? testKeychain(`dev.pi2.credentials.test-browser-${process.pid}`);
 
 type Item = { id: number; kind: string; text: string; isError?: boolean };
 type InboxItem = { id: string; tool: string; conversationId: number; question: string | null; site?: string };

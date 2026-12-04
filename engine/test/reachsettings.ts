@@ -15,13 +15,13 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { checkRequestClasses, ONLY_IN_THE_APP, SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { socketPathFor } from "../src/socket.ts";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 process.env.PI2_LOGIN_SHELL ??= "off";
 const home = mkdtempSync(join(tmpdir(), "pi2-reach-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-reach-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-reach-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-reach-${process.pid}`);
 
 // The processes the stand-in takes for the app, one process id a line; the test names only itself, so a connection from
 // any other process (a command an agent runs, a script) is not the app's.

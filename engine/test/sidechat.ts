@@ -25,7 +25,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { entryLines } from "../src/sidechat.ts";
-import { EngineClient, exited, running, standInApp, stop } from "./patience.ts";
+import { EngineClient, exited, running, standInApp, stop, testKeychain } from "./patience.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -60,7 +60,7 @@ function step(name: string): void {
 const home = mkdtempSync(join(tmpdir(), "pi2-side-"));
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-side-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-sidechat-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-sidechat-${process.pid}`);
 const engineLog = join(home, "engine.log");
 const folder = join(scratch, "project");
 const work = join(scratch, "work");

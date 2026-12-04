@@ -1,0 +1,262 @@
+#!/bin/bash
+# Removes what engine tests stopped part way left behind (#1311): the test Keychain items and the folders their own
+# records name, and nothing else.
+#
+# Every engine test that imports engine/test/patience.ts writes down, in a record of its own, each Keychain service it
+# names (testKeychain) and each stand-in folder it makes, before anything is made under them, and removes them and its
+# record when it exits, a stop by SIGTERM or SIGINT included. A test killed outright (SIGKILL), or whose Node crashed,
+# leaves them, and its record says what they are. This script reads those records:
+#
+#   scripts/clean-test-leftovers [<temporary folder>]
+#
+# The records are the files in <temporary folder>/pi2-test-records; the folder is $TMPDIR (or /tmp) unless named,
+# which is where the tests made them. For each record of a test process that is no longer running it removes:
+#   - every Keychain item of each service it names, one `security delete-generic-password -s <service>` at a time until
+#     none is left, and only for a service named dev.pi2.credentials.test-… in letters, digits, '.', '_' and '-';
+#   - each folder it names, and only one directly in <temporary folder>, named pi2-<what>-<that run's pid>-<6 letters or
+#     digits>, this user's own and not a link;
+# then the record itself. It prints each thing it removed. It never guesses a name, never takes a pattern, and looks
+# nowhere else: with no record it removes nothing. A record that names anything else is refused whole: nothing of it is
+# removed, it is kept, and the script exits 1. A record of a test still running, or whose pid is in use again, is left.
+# A run counts as over only when `/bin/ps -p <pid>` says plainly that there is no such process (exit 1, nothing
+# printed): if ps cannot run or answers anything else, the record is kept, the script says why and exits 1. Each
+# `security` call has 10 seconds: one that does not answer in time is stopped, and the record is kept.
+#
+# CLEAN_TEST_LEFTOVERS_TEST=<folder> is for its tests alone (scripts/test-clean-test-leftovers and
+# engine/test/leftovers.ts): <folder>/bin/security stands in for /usr/bin/security, so that no test reaches a Keychain,
+# and <folder>/bin/ps for /bin/ps; CLEAN_TEST_LEFTOVERS_LIMIT then sets the time a call has, in tenths of a second.
+
+set -uo pipefail
+export LC_ALL=C
+
+usage() {
+	echo "Usage: scripts/clean-test-leftovers [<temporary folder>]" >&2
+	echo "Removes the test Keychain items and folders that the records of stopped engine test runs name." >&2
+}
+refuse() {
+	echo "clean-test-leftovers: $*" >&2
+	exit 1
+}
+
+case ${1:-} in
+-h | --help)
+	usage
+	exit 0
+	;;
+-*) usage; exit 2 ;;
+esac
+(($# <= 1)) || {
+	usage
+	exit 2
+}
+
+if [[ -n ${CLEAN_TEST_LEFTOVERS_TEST:-} ]]; then
+	[[ -d $CLEAN_TEST_LEFTOVERS_TEST && ! -L $CLEAN_TEST_LEFTOVERS_TEST ]] || refuse "CLEAN_TEST_LEFTOVERS_TEST is not a folder"
+	security=$CLEAN_TEST_LEFTOVERS_TEST/bin/security
+	ps=$CLEAN_TEST_LEFTOVERS_TEST/bin/ps
+	limit=${CLEAN_TEST_LEFTOVERS_LIMIT:-100}
+	[[ $limit =~ ^[1-9][0-9]{0,3}$ ]] || refuse "CLEAN_TEST_LEFTOVERS_LIMIT is not a number of tenths of a second"
+else
+	security=/usr/bin/security
+	ps=/bin/ps
+	limit=100
+fi
+# Elsewhere than on a Mac there is no Keychain: the engine keeps its test credentials in its data folder instead.
+keychain=1
+[[ $security == /usr/bin/security && ! -x $security ]] && keychain=0
+
+temporary=${1:-${TMPDIR:-/tmp}}
+while [[ $temporary == */ && $temporary != / ]]; do temporary=${temporary%/}; done
+[[ -d $temporary ]] || refuse "$temporary is not a folder"
+temporary_real=$(cd -P -- "$temporary" && pwd -P) || refuse "$temporary cannot be read"
+records=$temporary/pi2-test-records
+
+if [[ ! -e $records && ! -L $records ]]; then
+	echo "No record of a stopped test run in $temporary: nothing to remove."
+	exit 0
+fi
+# Another user's folder, or a link, could name what is removed here.
+[[ -d $records && ! -L $records && -O $records ]] || refuse "$records is not a folder of this user's own: nothing removed"
+
+failures=0
+found=0
+# What `security` exits with when the service has no item left (errSecItemNotFound), as engine/src/credentials.ts reads it.
+not_found=44
+
+# Reads a record into pid, services and folders, or sets why it cannot be acted on.
+read_record() { # read_record <path> <name>
+	local path=$1 name=$2 line kind value base parent n=0
+	why=
+	pid=
+	services=()
+	folders=()
+	[[ -f $path && ! -L $path && -O $path ]] || {
+		why="it is not a file of this user's own"
+		return
+	}
+	[[ $name =~ ^run-([0-9]+)-[0-9a-f]+$ ]] || {
+		why="its name is not a record's"
+		return
+	}
+	local named_pid=${BASH_REMATCH[1]}
+	while IFS= read -r line || [[ -n $line ]]; do
+		n=$((n + 1))
+		if ((n == 1)); then
+			[[ $line == "pi2 test record 1" ]] || {
+				why="it does not begin as a record does"
+				return
+			}
+			continue
+		fi
+		kind=${line%% *}
+		value=${line#* }
+		[[ $line == *" "* ]] || value=
+		case $kind in
+		pid)
+			[[ -z $pid && $value =~ ^[0-9]+$ && $value == "$named_pid" ]] || {
+				why="its pid line is not the pid it is named after"
+				return
+			}
+			pid=$value
+			;;
+		service)
+			[[ $value =~ ^dev\.pi2\.credentials\.test-[A-Za-z0-9._-]+$ ]] || {
+				why="it names a Keychain service that is not a test's: '$value'"
+				return
+			}
+			services+=("$value")
+			;;
+		folder)
+			base=${value##*/}
+			parent=${value%/*}
+			[[ $value == /* && -n $pid && $base =~ ^pi2-[a-z0-9-]+-${pid}-[A-Za-z0-9]{6}$ ]] || {
+				why="it names a folder that is not one of that run's own: '$value'"
+				return
+			}
+			# As text first, so that a record cannot make this look into any other folder.
+			[[ ($parent == "$temporary" || $parent == "$temporary_real") && $(cd -P -- "$parent" 2>/dev/null && pwd -P) == "$temporary_real" ]] || {
+				why="it names a folder outside $temporary: '$value'"
+				return
+			}
+			if [[ -e $value || -L $value ]]; then
+				[[ -d $value && ! -L $value && -O $value ]] || {
+					why="it names something that is not a folder of this user's own: '$value'"
+					return
+				}
+			fi
+			folders+=("$value")
+			;;
+		*)
+			why="it has a line that is not a record's"
+			return
+			;;
+		esac
+	done <"$path"
+	[[ -n $pid ]] || why="it names no pid"
+}
+
+# limited <command...>: runs it, with nothing it prints kept, for at most $limit tenths of a second. Its exit status;
+# stopped is 1 when it was stopped for taking longer.
+limited() {
+	local child waited=0
+	stopped=0
+	"$@" >/dev/null 2>&1 &
+	child=$!
+	while kill -0 "$child" 2>/dev/null; do
+		if ((waited >= limit)); then
+			kill -KILL "$child" 2>/dev/null
+			wait "$child" 2>/dev/null
+			stopped=1
+			return 1
+		fi
+		sleep 0.1
+		waited=$((waited + 1))
+	done
+	wait "$child"
+}
+
+# Whether the run with pid $1 is over, still going, or cannot be told: sets run to over, going or unknown, and why.
+run_state() {
+	local answer status
+	answer=$("$ps" -p "$1" -o pid= 2>&1)
+	status=$?
+	if ((status == 1)) && [[ -z $answer ]]; then
+		run=over
+	elif ((status == 0)) && [[ $answer =~ ^[[:space:]]*$1[[:space:]]*$ ]]; then
+		run=going
+	else
+		run=unknown
+		why="$ps exited $status"
+		[[ -n $answer ]] && why+=" and said: ${answer//$'\n'/ }"
+	fi
+}
+
+for path in "$records"/*; do
+	[[ -e $path || -L $path ]] || continue # the folder is empty
+	name=${path##*/}
+	found=$((found + 1))
+	read_record "$path" "$name"
+	if [[ -n $why ]]; then
+		echo "Refused the record $path: $why. Nothing it names was removed, and it is kept." >&2
+		failures=$((failures + 1))
+		continue
+	fi
+	run_state "$pid"
+	if [[ $run == going ]]; then
+		echo "Left the record $name: the run with pid $pid is still going, or its pid is in use again."
+		continue
+	elif [[ $run == unknown ]]; then
+		echo "Kept the record $name: could not tell whether the run with pid $pid is over ($why). Nothing it names was removed." >&2
+		failures=$((failures + 1))
+		continue
+	fi
+	whole=1
+	for service in ${services[@]+"${services[@]}"}; do
+		if ((!keychain)); then
+			echo "No Keychain on this system: nothing to remove for $service"
+			continue
+		fi
+		removed=0
+		while :; do
+			limited "$security" delete-generic-password -s "$service"
+			status=$?
+			if ((status == 0)); then
+				removed=$((removed + 1))
+				((removed < 1000)) && continue
+				echo "Kept the record $name: $service still had Keychain items after 1000 were removed." >&2
+				whole=0
+			elif ((stopped)); then
+				echo "Kept the record $name: security did not answer within $((limit / 10)).$((limit % 10)) seconds about $service, and was stopped." >&2
+				whole=0
+			elif ((status != not_found)); then
+				echo "Kept the record $name: security could not remove the Keychain items of $service (exit $status)." >&2
+				whole=0
+			fi
+			break
+		done
+		if ((removed > 0)); then
+			echo "Removed $removed Keychain item(s) of $service"
+		elif ((whole)); then
+			echo "No Keychain item was left under $service"
+		fi
+	done
+	for folder in ${folders[@]+"${folders[@]}"}; do
+		[[ -e $folder || -L $folder ]] || continue
+		if rm -rf -- "$folder"; then
+			echo "Removed the folder $folder"
+		else
+			echo "Kept the record $name: $folder could not be removed." >&2
+			whole=0
+		fi
+	done
+	if ((whole)); then
+		rm -f -- "$path" && echo "Removed the record $name (the run with pid $pid)"
+	else
+		failures=$((failures + 1))
+	fi
+done
+
+((found > 0)) || echo "No record of a stopped test run in $temporary: nothing to remove."
+# The folder of records too, once empty, as the tests leave it.
+rmdir -- "$records" 2>/dev/null
+((failures == 0))

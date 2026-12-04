@@ -43,7 +43,7 @@ import {
 	tooLarge,
 } from "../src/folders.ts";
 import { scratchRoot } from "../src/scratch.ts";
-import { EngineClient, standInApp } from "./patience.ts";
+import { EngineClient, standInApp, testKeychain } from "./patience.ts";
 
 // Repositories made here use a fixed identity and none of the person's own git settings.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -60,7 +60,7 @@ mkdirSync(home);
 const standHome = join(work, "stand-home");
 mkdirSync(standHome);
 const standScratch = scratchRoot(standHome);
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-folders-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-folders-${process.pid}`);
 let engine: ChildProcess | undefined;
 process.on("SIGTERM", () => process.exit(143));
 process.on("SIGINT", () => process.exit(130));

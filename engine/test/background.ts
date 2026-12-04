@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { backgroundMarker, backgroundMarkerDetails, commandLine, elapsed, MAX_WAIT_SECONDS } from "../src/background.ts";
-import { aProject, EngineClient, exited, PATIENT_MS, running, standInApp, stop, until } from "./patience.ts";
+import { aProject, EngineClient, exited, PATIENT_MS, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // Commits made here use a fixed identity and none of the person's own git settings.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -31,7 +31,7 @@ const OUTPUT_WAIT_SECONDS = (2 * PATIENT_MS) / 1000;
 const env = {
 	...process.env,
 	PI2_HOME: home,
-	PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-background",
+	PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-background-${process.pid}`),
 	PI2_COMMAND_TIMEOUT_SECONDS: "2",
 	PI2_OUTPUT_WAIT_SECONDS: String(OUTPUT_WAIT_SECONDS),
 };

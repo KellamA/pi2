@@ -15,7 +15,7 @@ import { KeychainObjects } from "../src/credentials.ts";
 import { McpServers, serverVariablesAccount } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
 import { refusal, VariableValues } from "../src/variables.ts";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -23,7 +23,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-mcpvariables-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 // This run's own, never the real one, so that runs side by side do not share values.
-const SERVICE = `dev.pi2.credentials.test-mcpvariables-${process.pid}`;
+const SERVICE = testKeychain(`dev.pi2.credentials.test-mcpvariables-${process.pid}`);
 const engines: ChildProcess[] = [];
 /** Every server process started, from the file the servers write: name and process number. */
 const startsFile = join(scratch, "starts");

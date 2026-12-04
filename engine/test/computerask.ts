@@ -7,7 +7,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 process.env.PI2_LOGIN_SHELL ??= "off";
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
@@ -16,7 +16,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 
 const home = mkdtempSync(join(tmpdir(), "pi2-computerask-"));
 const repos = realpathSync(mkdtempSync(join(tmpdir(), "pi2-computerask-repos-")));
-const service = `dev.pi2.credentials.test-computerask-${process.pid}`;
+const service = testKeychain(`dev.pi2.credentials.test-computerask-${process.pid}`);
 const start = () => spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts")], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service }, stdio: ["ignore", "ignore", "inherit"] });
 const engine = start();
 process.on("exit", () => {

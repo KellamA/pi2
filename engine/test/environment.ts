@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { commandEnvironment, passedOn } from "../src/environment.ts";
 import { describeScratch, scratchFolder, scratchGone, scratchRoot, sweepScratch } from "../src/scratch.ts";
 import { refusal, variablesAccount } from "../src/variables.ts";
-import { aProject, EngineClient, standInApp, stop, until } from "./patience.ts";
+import { aProject, EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
@@ -71,7 +71,7 @@ const MARKER = "0123456789abcdef0123456789abcdef";
 const PI2_OWN = {
 	PI2_HOME: home,
 	// This run's own, never the real one, so that runs side by side do not share the agents' values.
-	PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-environment-${process.pid}`,
+	PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-environment-${process.pid}`),
 	PI2_LOGIN_SHELL: "off",
 	PI2_DEMO_TOKENS_PER_SECOND: "1000",
 	PI2_SHOW: "inbox",

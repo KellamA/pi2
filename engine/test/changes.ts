@@ -14,13 +14,13 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ASKED_CHANGED, CHANGED_SINCE } from "../src/changes.ts";
-import { EngineClient, leaveOut, standInApp, stop } from "./patience.ts";
+import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-changes-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-changes-work-")));
 const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "pi2-changes-elsewhere-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-changes-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-changes-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 // This client answers approvals and Needs you as the app does (#504).

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFauxCore } from "@earendil-works/pi-ai/providers/faux";
 import { automaticCompactionReady, SUMMARY_TOKENS, summaryThinking, taskBeginning } from "../src/compaction.ts";
-import { aProject, EngineClient, standInApp, stop } from "./patience.ts";
+import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
@@ -18,7 +18,7 @@ const gate = join(work, "summary");
 const log = join(home, "engine.log");
 const fd = openSync(log, "a");
 const engine = spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts")], {
-	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-compact-${process.pid}`, PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_DEMO_COMPACTION_GATE: gate },
+	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-compact-${process.pid}`), PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_DEMO_COMPACTION_GATE: gate },
 	stdio: ["ignore", fd, fd],
 });
 closeSync(fd);

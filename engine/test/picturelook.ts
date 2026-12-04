@@ -17,7 +17,7 @@ import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
@@ -74,7 +74,7 @@ function newHome(name: string): string {
 }
 
 async function start(name: string, home = newHome(name)): Promise<{ client: Client; engine: ChildProcess }> {
-	const service = `dev.pi2.credentials.test-look-${name}-${process.pid}`;
+	const service = testKeychain(`dev.pi2.credentials.test-look-${name}-${process.pid}`);
 	services.push(service);
 	const engine = spawn(process.execPath, [main], {
 		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, PI2_DEMO_TEXT_MODEL: "1" },

@@ -27,7 +27,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { join, relative, resolve } from "node:path";
 import { ONLY_FROM_THE_HELPER, PERSON_REQUESTS, personOnly } from "../src/answers.ts";
 import type { Client } from "../src/clients.ts";
-import { EngineClient, stop } from "./patience.ts";
+import { EngineClient, stop, testKeychain } from "./patience.ts";
 
 process.env.PI2_LOGIN_SHELL ??= "off";
 // The bundle that judges a connection is worked out as mayanswer.ts loads: this test's has none, as an engine started
@@ -748,7 +748,7 @@ const ONLY_IN_TEST_COPIES = ["test-copy.fillProject"];
 
 {
 	const home = mkdtempSync(join(work, "home-"));
-	const env: NodeJS.ProcessEnv = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-mayanswer-${process.pid}` };
+	const env: NodeJS.ProcessEnv = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-mayanswer-${process.pid}`) };
 	const engine = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
 	engines.push(engine);
 	const client = await EngineClient.connect(engine, home);
@@ -796,7 +796,7 @@ const ONLY_IN_TEST_COPIES = ["test-copy.fillProject"];
 {
 	const home = mkdtempSync(join(work, "unplaced-"));
 	let errors = "";
-	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-mayanswer-${process.pid}`, PI2_UNPLACED_HANDLER: "mayanswer.unplaced" }, stdio: ["ignore", "ignore", "pipe"] });
+	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-mayanswer-${process.pid}`), PI2_UNPLACED_HANDLER: "mayanswer.unplaced" }, stdio: ["ignore", "ignore", "pipe"] });
 	engines.push(engine);
 	engine.stderr!.setEncoding("utf8").on("data", (text: string) => (errors += text));
 	const code = await new Promise<number | null>((resolve) => engine.once("exit", resolve));
@@ -815,7 +815,7 @@ const ONLY_IN_TEST_COPIES = ["test-copy.fillProject"];
 {
 	const home = mkdtempSync(join(work, "proto-"));
 	let errors = "";
-	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-mayanswer-${process.pid}`, PI2_UNPLACED_HANDLER: "__proto__" }, stdio: ["ignore", "ignore", "pipe"] });
+	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-mayanswer-${process.pid}`), PI2_UNPLACED_HANDLER: "__proto__" }, stdio: ["ignore", "ignore", "pipe"] });
 	engines.push(engine);
 	engine.stderr!.setEncoding("utf8").on("data", (text: string) => (errors += text));
 	const code = await new Promise<number | null>((resolve) => engine.once("exit", resolve));

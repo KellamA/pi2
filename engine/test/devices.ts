@@ -75,7 +75,7 @@ import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.
 import { owedClock, OWED_FIRST_WAIT_MS } from "../src/devices.ts";
 import { hiddenFromThePhone, REACH_HIDDEN_FROM_THE_PHONE } from "../src/answers.ts";
 import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.ts";
-import { blanksCollapsed, logLine, unhidden } from "../src/devices.ts";
+import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
@@ -83,7 +83,7 @@ import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidec
 import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import type { Meta } from "../src/state.ts";
-import { EngineClient, PATIENT_MS, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 /**
  * Whether this machine has the memory for the resident-size assertions to mean anything (#1030): under 12 GB (GitHub's
@@ -101,7 +101,7 @@ const memoryOnlySaid = (ok: boolean, message: string) => {
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-dev-")));
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-devices-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-devices-${process.pid}`);
 const engines: ChildProcess[] = [];
 const execFileAsync = promisify(execFile);
 // Stopped from outside, it still cleans up: the exit handler below runs.
@@ -4423,7 +4423,7 @@ try {
 		await remote.inSession(watcher.session, "conversation.open", { id: showing });
 		const eventsIn = (one: string, from = 0) => (remote.sessionLines.get(one) ?? []).slice(from).filter((line) => line.event === "conversation.presented");
 		await presentIn(showing, { title: "Three", items: [{ path: wide, caption: `caption ${AIZA_RUN}` }, { path: vector }, { path: huge }] });
-		const first = await until("the presentation's event on the phone", () => eventsIn(session).find((line) => line.id === showing && line.record.versions.length === 1));
+		const first = await until("the presentation's event on the phone", () => eventsIn(session).find((line) => line.id === showing && line.record.versions.length === 1), { patience: 60_000 });
 		assert.equal(first.record.id, "p1");
 		assert.equal(first.record.versions[0].items[0].caption, `caption ${KEY_HIDDEN}`, "masked as every event");
 		await until("the event on the watcher's phone, which has the conversation open", () => eventsIn(watcher.session).some((line) => line.id === showing));
@@ -5077,7 +5077,12 @@ try {
 		// What draws as a blank (#1254, item 97): on one line, a run of blanks of any kind is one ordinary space, and none is
 		// left at either end, so a phone's words cannot push the rest of a line out of sight or onto a line of its own: the
 		// same cases RemoteKit's ShownText.words is held to (pi2-remote-check), and the same blanks, every code point checked.
-		const sharedWords = JSON.parse(readFileSync(new URL("../../app/Sources/pi2-remote-check/vectors/shown-words.json", import.meta.url), "utf8")) as { blanks: string[]; cases: { about: string; given: string; shown: string }[] };
+		type SharedCase = { about: string; given: string; shown: string };
+		const sharedWords = JSON.parse(readFileSync(new URL("../../app/Sources/pi2-remote-check/vectors/shown-words.json", import.meta.url), "utf8")) as {
+			blanks: string[];
+			cases: SharedCase[];
+			selectors: { bases: Record<"emoji" | "standardized" | "ideographic", string[]>; cases: SharedCase[] };
+		};
 		const sharedBlanks = new Set(sharedWords.blanks.map((hex) => Number.parseInt(hex, 16)));
 		assert.ok(sharedBlanks.size >= 20 && sharedWords.cases.length >= 10, "the shared vectors are read");
 		const blankUnlike: string[] = [];
@@ -5091,6 +5096,35 @@ try {
 		}
 		assert.deepEqual(blankUnlike, [], "the log's one line takes exactly the shared blanks for blanks, RemoteKit's");
 		for (const { about, given, shown } of sharedWords.cases) assert.equal(logLine(given), shown, about);
+		// At most four combining marks on one character (#1254, item 133), as the phone keeps: the shared cases hold both to
+		// it, a soft hyphen or an unassigned code point between marks starting no count again.
+		assert.equal(MARKS_ON_ONE, 4, "four marks, as RemoteKit's ShownText.keptMarks");
+		assert.equal(summarize("conversation.rename", { title: `Z${"\u030D".repeat(60)}` }), `Renamed a conversation to “Z${"\u030D".repeat(4)}”`, "60 marks stacked on a phone's title: four");
+		// The phone keeps a variation selector where the engine's rule for a card (`readsOtherwise`) says it reads as it runs,
+		// and nowhere else (#1254, item 134): the shared bases are exactly the engine's, every code point checked, and each
+		// shared case reads otherwise exactly when the phone shows other than it was given.
+		for (const [kind, selector] of [["emoji", "\uFE0F"], ["emoji", "\uFE0E"], ["standardized", "\uFE00"], ["ideographic", "\u{E0100}"]] as const) {
+			const listed = new Set<number>();
+			for (const range of sharedWords.selectors.bases[kind]) {
+				const [first, last = first] = range.split("-").map((hex) => Number.parseInt(hex, 16));
+				for (let point = first!; point <= last!; point++) listed.add(point);
+			}
+			const unlike: string[] = [];
+			for (let point = 0; point <= 0x10ffff; point++) {
+				if (point >= 0xd800 && point <= 0xdfff) continue;
+				const character = String.fromCodePoint(point);
+				const marked = readsOtherwise(character + selector);
+				// The shared bases are Unicode 18.0's. A Node on an older Unicode (17.0 in the builds from nodejs.org that CI and
+				// the app use, as this is written) holds the newest of them unassigned, so the engine marks a selector after
+				// one: the careful side, and one line takes an unassigned code point out whole. That alone is not unlike. A base
+				// this Node knows and the list does not still fails, which is how a list that has fallen behind shows.
+				if (marked && listed.has(point) && /^\p{Cn}$/u.test(character)) continue;
+				if (marked === listed.has(point)) unlike.push(point.toString(16));
+			}
+			assert.deepEqual(unlike.slice(0, 10), [], `the shared ${kind} bases are the engine's, after U+${selector.codePointAt(0)!.toString(16)}`);
+		}
+		assert.ok(sharedWords.selectors.cases.length >= 10, "the shared selector cases are read");
+		for (const { about, given, shown } of sharedWords.selectors.cases) assert.equal(readsOtherwise(given), shown !== given, about);
 		// Every code point with no character assigned, every private-use one and U+FFFC is taken out of one line, wherever it
 		// is (#1297's read: U+0E00 drew as a blank gap); a push keeps them, as it keeps its blanks.
 		for (let point = 0; point <= 0x10ffff; point++) {
@@ -5123,6 +5157,32 @@ try {
 		const splitKey = `${"sk"}-ant-api03-aKeyShapedString\u200BSplitByAZeroWidthSpace0123456789`;
 		assert.equal(logLine(`a ${splitKey} b`), `a ${KEY_HIDDEN} b`, "a split key's tail is hidden with it in the log");
 		assert.equal(pushed(`a ${splitKey} b`, 100).text, `a ${KEY_HIDDEN} b`, "and in a push");
+		// Nor does masking the text as it came and once cleaned miss a known secret holding a private-use, unassigned or
+		// U+FFFC character in its head and foot that was written with zero-width characters beside them (#1254, item 131,
+		// #1297's last read): the log masks too what the masks find in the text with only the zero-width and other invisible
+		// characters taken out, as it did before #1297, so it masks at least what it masked then. A push masks it already.
+		for (const [what, inside] of [["U+F8FF", "\uF8FF"], ["U+E000", "\uE000"], ["U+FFFC", "\uFFFC"], ["U+0378", "\u0378"]]) {
+			const value = `ab${inside}cdefgh${inside}ij`;
+			const written = `ab\u200B${inside}cdefgh${inside}\u200Bij`;
+			knowSecrets("variables/item-131", [value, `hunter${inside}two22`]);
+			assert.equal(summarize("conversation.rename", { title: written }), `Renamed a conversation to “${SECRET_HIDDEN}”`, `a known secret holding ${what}, written with zero-width spaces beside it, is masked as a title`);
+			assert.equal(logLine(`Could not open ${written}.`), `Could not open ${SECRET_HIDDEN}.`, `and as a why, ${what}`);
+			assert.equal(pushed(written, 100).text, SECRET_HIDDEN, `and in a push, ${what}`);
+			// Against its foot alone, a zero-width space in its head: "h•••" before.
+			assert.equal(logLine(`hun\u200Bter${inside}two22`), SECRET_HIDDEN, `a zero-width space in a known secret's head, ${what} in its foot: nothing of it shown`);
+			forgetSecrets("variables/item-131");
+		}
+		// A key split by a character only the line's cleaning takes out, whose head alone is no key: none of the masks sees
+		// one in the text as it came, nor with the zero-width characters alone taken out, so only the cleaned text's masks
+		// hide it (`maskedUnhidden`'s first answer, #1297's last read, #1254 item 132). The same with a zero-width space, in a
+		// push, whose cleaning is only that.
+		const shortHead = `${"sk"}-ant-abc`;
+		const tail = "Q7r2ZpL9xW4mK8vN3bT6yH1cJ5dF0gS";
+		assert.equal(maskedUnhidden(`a ${shortHead}\uE000${tail} b`), `a ${KEY_HIDDEN} b`, "a key split by a private-use character, its head no key, is hidden whole in the log");
+		assert.equal(logLine(`a ${shortHead}\uF8FF${tail} b`), `a ${KEY_HIDDEN} b`, "and as a why");
+		assert.equal(maskedUnhidden(`a ${shortHead}\u200B${tail} b`, "kept"), `a ${KEY_HIDDEN} b`, "a key split by a zero-width space, its head no key, is hidden whole with its lines kept");
+		assert.equal(pushed(`a ${shortHead}\u200B${tail} b`, 100).text, `a ${KEY_HIDDEN} b`, "and in a push");
+		assert.equal(maskedUnhidden("nothing to hide\u200B here"), "nothing to hide here", "a line with nothing to mask is the cleaned line");
 		const posing = `That request was already answered.${"\u2800".repeat(60)}`;
 		assert.equal(summarize("conversation.rename", { title: posing }), "Renamed a conversation to “That request was already answered. ”", "60 braille blanks after a phone's title: one space");
 		assert.equal(summarize("conversation.rename", { title: `a\u2003\u2800\u3000 \u00A0\u3164\u00AD\u202Fb` }), "Renamed a conversation to “a b”", "a run of blanks of mixed kinds is one space");

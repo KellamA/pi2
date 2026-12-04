@@ -14,7 +14,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Grouping, scheduleCopies } from "../src/carryplan.ts";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -27,7 +27,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 const home = mkdtempSync(join(tmpdir(), "pi2-psched-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-psched-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-projectschedules-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-projectschedules-${process.pid}`);
 
 let engine: ChildProcess | undefined;
 process.on("exit", () => {

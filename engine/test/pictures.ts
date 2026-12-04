@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -112,7 +112,7 @@ function newHome(name: string): string {
 }
 
 async function start(name: string, extra: Record<string, string>, home = newHome(name)): Promise<{ client: Client; engine: ChildProcess }> {
-	const service = `dev.pi2.credentials.test-pictures-${name}-${process.pid}`;
+	const service = testKeychain(`dev.pi2.credentials.test-pictures-${name}-${process.pid}`);
 	services.push(service);
 	const engine = spawn(process.execPath, [main], { env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, ...extra }, stdio: ["ignore", "ignore", "inherit"] });
 	engines.push(engine);

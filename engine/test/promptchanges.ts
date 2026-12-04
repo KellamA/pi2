@@ -19,7 +19,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { foldsPromptChanges, PROMPT_CHANGE_NOTE, promptChangesInPlace } from "../src/promptchanges.ts";
 import { Providers } from "../src/providers.ts";
-import { aProject, EngineClient, standInApp, stop } from "./patience.ts";
+import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 // The engine takes an agent's settings only from its app's connection (#513): this test's connection stands for it.
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -233,7 +233,7 @@ try {
 	const log = openSync(engineLog, "a");
 	try {
 		engine = spawn(process.execPath, [join(import.meta.dirname, "..", "src", "main.ts")], {
-			env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-promptchanges-${process.pid}` },
+			env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-promptchanges-${process.pid}`) },
 			stdio: ["ignore", "ignore", log],
 		});
 	} finally {
