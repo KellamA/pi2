@@ -21,14 +21,20 @@ protocol PresenceSigning: Sendable {
     /// The public half, SPKI DER, 91 bytes; nil if the phone has no presence key (not paired).
     func presencePublicKeyDER() throws -> Data?
     /// The presence key's signature over `data`, 64 raw bytes as the device key's. Throws `KeysError.sessionNotOpen`
-    /// if no session is open, and, where each new connection asks Face ID again (4.3's fallback), shows Face ID and
-    /// throws `KeysError.faceIDNotPassed` if it does not pass.
-    func signPresence(_ data: Data) async throws -> Data
+    /// if no session is open. In 4.3's fallback, asks Face ID only if this operation allows a fresh check.
+    func signPresence(_ data: Data, allowingFaceID: Bool) async throws -> Data
     /// Whether the presence key was made after Face ID was enrolled again and waits for the person to accept it on the
     /// Mac (3.2): while it does, the connection offers it and never attaches with it (#891).
     func presenceKeyWaits() throws -> Bool
     /// The Mac answered an offer of the key `presenceKeyAccepted`: it is the key in use, and attaches are signed with it.
     func presenceKeyWasAccepted() throws
+}
+
+extension PresenceSigning {
+    /// An attach, resume or key offer may ask for its own Face ID. Mailbox items give their permission explicitly.
+    func signPresence(_ data: Data) async throws -> Data {
+        try await signPresence(data, allowingFaceID: true)
+    }
 }
 
 /// Removing every key: on unpairing (3.6), on a revocation the Mac signed, before pairing with another Mac.
