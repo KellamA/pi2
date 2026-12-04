@@ -15,8 +15,8 @@
 //   latest summary once, and its turns since what this side chat was given last (`pi2.sideChatGiven`).
 //
 // A commit that places an input may read documents but not tables (engine/scripts/patch-inputs.ts), and the brief needs
-// the orchestrator's entries. So this file follows each project's current conversation with its orchestrator as it is
-// committed (`followed`): the entries since its latest summary, each kept as the line the brief writes for it, read once
+// the orchestrator's entries. So once a side chat opens or is asked, this file follows its project's current
+// conversation with its orchestrator as it is committed (`followed`): the entries since its latest summary, each kept as the line the brief writes for it, read once
 // from the store as the conversation is first followed and then from each commit. The brief reads that, and documents.
 //
 // Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
@@ -26,10 +26,13 @@ import type { Context } from "@earendil-works/chord/context";
 import {
 	type AgentChange,
 	type CommitChange,
+	type Conversation,
 	type ConversationId,
 	defineDoc,
 	defineTool,
 	type EntryRecord,
+	InboxDoc,
+	ResetEntry,
 	section,
 	type ToolExecutionApi,
 	type ToolExecutionResult,
@@ -66,16 +69,30 @@ export const sideChatTools = (): string[] => [...SIDE_CHAT_TOOLS];
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
 
 /** What this side chat was last given of the orchestrator's conversation: which one, its summary, and its last entry (6.7). */
-export type Given = { conversation: number | null; summary: number | null; through: number | null };
+type Given = { conversation: number | null; summary: number | null; through: number | null; reset?: number; pendingReset?: number };
+const nothingGiven = () => ({ conversation: null, summary: null, through: null });
 export const SideChatGiven = defineDoc<Given>({
 	kind: "pi2.sideChatGiven",
 	version: 1,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
-	initial: () => ({ conversation: null, summary: null, through: null }),
+	initial: nothingGiven,
 	checkpointWhen: () => true,
 });
+
+/** A reset ends the context that had the earlier briefs, though its transcript and documents survive. */
+export async function resetSideChat(conv: Conversation, note: string | undefined, context: Context): Promise<void> {
+	const model = note === undefined ? {} : { model: [{ role: "user" as const, content: note, timestamp: Date.now() }] };
+	await conv.commit(async (tx) => {
+		const reset = await conv.submit(tx, { type: "write", entry: { kind: ResetEntry.kind, head: "self", ...model } });
+		const inbox = await tx.doc(InboxDoc, conv.id);
+		const given = await tx.doc(SideChatGiven, conv.id);
+		// A queued reset may leave the inbox at a boundary with no question, even before an engine restart.
+		if (inbox.items.some((item) => item.id === reset)) given.pendingReset = Number(reset);
+		else if (given.reset !== Number(reset)) await tx.retireDoc(SideChatGiven, conv.id);
+	}, context);
+}
 
 // The bounds of 6.7: about a tenth of what the orchestrator's context holds since its summary.
 const SUMMARY_CHARS = 16_000;
@@ -317,6 +334,7 @@ function follow(id: number): Promise<void> {
 	followed.set(id, one);
 	const running = engine;
 	one.ready = (async () => {
+		running.log("side chat: reading the orchestrator's conversation", id);
 		const conv = await running.harness().conversation(id as unknown as ConversationId, running.context());
 		const newestFirst: EntryRecord[] = [];
 		if (conv !== undefined) {
@@ -352,11 +370,11 @@ export async function sideChatReady(meta: Meta | undefined): Promise<void> {
 	if (current !== null) await follow(current);
 }
 
-/** Follow every project's current conversation with its orchestrator, and let go of the others. */
-function followCurrent(doc: Pick<ProjectsDoc, "projects">): void {
-	const current = new Set(Object.values(doc.projects).filter((project) => project.deletedAt === undefined && project.conversation !== null).map((project) => project.conversation!));
-	for (const id of [...followed.keys()]) if (!current.has(id)) followed.delete(id);
-	for (const id of current) void follow(id);
+/** Let go of conversations that are no longer current. Only opening or asking starts a read. */
+function forgetEarlier(doc: ProjectsDoc): void {
+	if (followed.size === 0) return;
+	const current = new Set(Object.values(doc.projects).filter((project) => project.deletedAt === undefined && project.archivedAt === undefined).map((project) => project.conversation));
+	for (const id of followed.keys()) if (!current.has(id)) followed.delete(id);
 }
 
 function heard(entry: EntryRecord): void {
@@ -447,7 +465,15 @@ export async function placeSideChatInput(tx: Tx, id: number, now: number): Promi
 	if (meta?.sideChat === undefined) return;
 	const project = allProjects()[meta.sideChat.projectId];
 	if (project === undefined || project.deletedAt !== undefined) return;
-	const given = await tx.doc(SideChatGiven, id as unknown as ConversationId);
+	const chat = id as unknown as ConversationId;
+	const given = await tx.doc(SideChatGiven, chat);
+	// A boundary writes resets before its questions. The reset may still be in the inbox in this commit,
+	// or only in the cursor if it was placed at a boundary without a question.
+	const queued = (await tx.doc(InboxDoc, chat)).items.findLast((item) => item.mode === "write" && item.entry.kind === ResetEntry.kind);
+	const reset = queued === undefined ? given.pendingReset : Number(queued.id);
+	if (reset !== undefined && given.reset !== reset) Object.assign(given, nothingGiven(), { reset });
+	// Keep the handled ID: a second question at the same boundary can still see the reset in the inbox.
+	delete given.pendingReset;
 	const standing = await orchestratorStanding(tx, project, now, maskKeys);
 	const current = standing.conversation;
 	const one = current === null ? undefined : followed.get(current);
@@ -707,6 +733,7 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	if (typeof params.projectId !== "string") throw new Error("projectId must be a project's id");
 	const projectId = params.projectId;
 	const project = liveProjectOf({ projects: allProjects() }, projectId);
+	if (project.conversation !== null) await follow(project.conversation);
 	const known = openOf(engine!.library().conversations, projectId);
 	if (known !== undefined) return { id: known, made: false };
 	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
@@ -848,7 +875,7 @@ export const sideChat: Feature = (given, running) => {
 						if (change.type === "entry") heard(change.value as EntryRecord);
 						else if (change.type === "document" && change.kind === "change" && change.record.kind === "pi2.projects") {
 							const doc = change.value as unknown as ProjectsDoc;
-							followCurrent(doc);
+							forgetEarlier(doc);
 							sweep(doc.projects);
 						}
 					}
@@ -856,10 +883,7 @@ export const sideChat: Feature = (given, running) => {
 				end: () => {},
 			});
 			// Once every feature has started, the projects among them.
-			void given.ready.then(() => {
-				followCurrent({ projects: allProjects() });
-				sweep(allProjects());
-			});
+			void given.ready.then(() => sweep(allProjects()));
 		},
 		handlers: {
 			"sideChat.open": async (params) => openSideChat(params),
