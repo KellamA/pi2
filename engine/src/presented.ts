@@ -168,9 +168,10 @@ export const LIMITS = {
  * at four bytes a pixel), and drawn only if the decoder reads it as no more than its header was checked for (a JPEG can
  * carry a second, larger frame header, #1310; `copyScript`); a PNG, or a JPEG past
  * `png` bytes; never kept or sent past `bytes`; each made in at most `ms`, one at a time, with at most `waiting` asked for
- * and not yet made; and the newest `failures` that could not be made remembered, so that they are not made again.
+ * and not yet made; and the newest `failures` refused for the picture's own sake remembered, so that they are not made
+ * again: one stopped at `ms` for `stoppedFor` only.
  */
-export const PHONE = { side: 2_048, pixels: 2 ** 26, png: 2 * MB, bytes: 8 * MB, ms: 20_000, waiting: 8, failures: 1_000 } as const;
+export const PHONE = { side: 2_048, pixels: 2 ** 26, png: 2 * MB, bytes: 8 * MB, ms: 20_000, waiting: 8, failures: 1_000, stoppedFor: 10 * 60_000 } as const;
 
 /** The size the app draws a page at, in points: a card's, and its snapshot is a PNG of twice that. */
 export const DRAW_WIDTH = 1280;
@@ -637,7 +638,8 @@ export function presentedStorage(home: string): { bytes: number; conversations: 
 // (macOS's `sips`, whose JavaScript canvas draws the picture into a new one; nothing to install, and no permission asked,
 // since it reads and writes only in the data folder), at a lower priority, with an empty environment, one at a time and
 // killed at PHONE.ms, and what it wrote is checked by its first bytes and its header before it is kept, within the
-// conversation's 500 MB, or sent. A copy that could not be made is not made again until the engine starts again.
+// conversation's 500 MB, or sent. A picture refused for its own sake is not read or decoded again for a phone until the
+// engine starts again (one stopped at its time, for ten minutes); a failure that is not the picture's is tried again.
 
 /**
  * The pixels a decoder of `bytes` makes room for, from the header: the picture's size, and for a GIF its first frame's
@@ -723,7 +725,22 @@ if (image !== undefined && image.size.width >= 1 && image.size.height >= 1 && im
 `;
 
 /** How a copy is drawn: a program run on `script` and `input`, writing into `folder`; replaced in a test. */
-export type CopyRun = (script: string, input: string, folder: string, ms: number) => Promise<{ error: (Error & { killed?: boolean }) | null }>;
+export type CopyRun = (
+	script: string,
+	input: string,
+	folder: string,
+	ms: number,
+) => Promise<{ error: (Error & { killed?: boolean; code?: number | string | null; signal?: string | null }) | null }>;
+
+/**
+ * What a copy's failure says of the picture (#1310): `picture`, the decoder's own verdict on it (`sips` ended with a code
+ * or a signal on work files written whole, or wrote nothing: read as 0×0, or as more pixels than its header was checked
+ * for), which no second try changes; `stopped`, killed at its time, which a busy Mac can cause too. Without one, the
+ * failure was not the picture's (a work file not written, the program not started, the disk) and is tried again.
+ */
+export type CopyVerdict = "picture" | "stopped";
+/** The verdict a failure of `makePhoneCopy` carries, if any. */
+export const verdictOf = (error: unknown): CopyVerdict | undefined => (error instanceof Error ? (error as Error & { verdict?: CopyVerdict }).verdict : undefined);
 
 /** macOS's `sips`, at a lower priority, with no environment, killed at `ms`; started off the engine's thread. */
 const sips: CopyRun = (script, input, folder, ms) =>
@@ -736,11 +753,11 @@ const ENDING: Record<string, string> = { "image/png": ".png", "image/jpeg": ".jp
  * a PNG, or a JPEG for a JPEG or once the PNG is over PHONE.png. Throws NO_PHONE_COPY, with why as its `cause`.
  */
 export async function makePhoneCopy(bytes: Buffer, mimeType: string, work: string, run: CopyRun = sips, ms: number = PHONE.ms): Promise<{ mimeType: "image/png" | "image/jpeg"; bytes: Buffer }> {
-	const failed = (why: string) => new Error(NO_PHONE_COPY, { cause: why });
+	const failed = (why: string, verdict?: CopyVerdict) => Object.assign(new Error(NO_PHONE_COPY, { cause: why }), verdict === undefined ? {} : { verdict });
 	const ending = ENDING[mimeType];
 	if (ending === undefined) throw failed(`${mimeType} is not a picture a phone's copy is made of`);
 	const size = decodedSize(bytes, mimeType);
-	if (size === undefined || size.pixels > PHONE.pixels) throw failed("its header gives no size, or one past the pixels a copy is made of");
+	if (size === undefined || size.pixels > PHONE.pixels) throw failed("its header gives no size, or one past the pixels a copy is made of", "picture");
 	const input = join(work, `original${ending}`);
 	writeFileSync(input, bytes, { flag: "wx", mode: 0o600 });
 	for (const kind of mimeType === "image/jpeg" ? ["jpeg"] : ["png", "jpeg"]) {
@@ -748,9 +765,15 @@ export async function makePhoneCopy(bytes: Buffer, mimeType: string, work: strin
 		const script = join(work, `${kind}.js`);
 		writeFileSync(script, copyScript(name, kind === "jpeg", size.pixels), { flag: "wx", mode: 0o600 });
 		const ran = await run(script, input, work, ms);
-		if (ran.error !== null) throw failed(ran.error.killed === true ? `it took more than ${ms / 1000} seconds and was stopped` : `the program failed: ${ran.error.message.slice(0, 300)}`);
+		if (ran.error !== null) {
+			if (ran.error.killed === true) throw failed(`it took more than ${ms / 1000} seconds and was stopped`, "stopped");
+			// An end with a code or a signal is the decoder's; one with neither (a system error's code, such as ENOENT, or the
+			// engine's worker lost) is a start that failed.
+			const ended = typeof ran.error.code === "number" || (typeof ran.error.signal === "string" && ran.error.signal !== "");
+			throw failed(`the program ${ended ? "failed" : "could not be run"}: ${ran.error.message.slice(0, 300)}`, ended ? "picture" : undefined);
+		}
 		const written = lstatSync(join(work, name), { throwIfNoEntry: false });
-		if (written === undefined || !written.isFile()) throw failed("no picture was written: the file may be damaged, or larger than its header says");
+		if (written === undefined || !written.isFile()) throw failed("no picture was written: the file may be damaged, or larger than its header says", "picture");
 		if (kind === "png" && written.size > PHONE.png) continue;
 		let made: Buffer;
 		try {
@@ -1470,19 +1493,25 @@ export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Eng
 	/** The copy being made: each waits for the one before, so that one decoder runs at a time. */
 	let copies: Promise<unknown> = Promise.resolve();
 	/**
-	 * The copies that could not be made, by conversation and original, with what the phone was told: told so again at once
-	 * rather than made again in full on every ask, until the engine starts again (#1310). Only what the original decides is
-	 * kept here, the decoder's failure and the conversation's room; a full disk is not, and is tried again.
+	 * What the picture itself decided, by conversation and original, with what the phone was told: told so again at once,
+	 * without the file read again or a decoder run, so that a phone cannot keep the engine or the decoder busy with one bad
+	 * picture (#1310). Kept until the engine starts again: a header refused (no size, or too large) and the decoder's own
+	 * verdict (`CopyVerdict` "picture"). A copy stopped at its time until PHONE.stoppedFor has passed, since a busy Mac
+	 * stops a good picture's too. Never a failure that is not the picture's: a work file not written, the program not
+	 * started, the disk, no room in the conversation.
 	 */
-	const failures = new Map<string, string>();
+	const failures = new Map<string, { words: string; until: number }>();
+	const remember = (key: string, words: string, forMs = Number.POSITIVE_INFINITY) => {
+		failures.delete(key);
+		if (failures.size >= PHONE.failures) failures.delete(failures.keys().next().value!);
+		failures.set(key, { words, until: Date.now() + forMs });
+	};
 
-	/** A refusal to a phone, said in the engine's log with why; remembered for that original if `remember`. */
-	const refusedCopy = (key: string, folder: number, words: string, why: string, remember: boolean): PhoneRefusal => {
+	/** A refusal to a phone, said in the engine's log with why; remembered for that original as `verdict` says. */
+	const refusedCopy = (key: string, folder: number, words: string, why: string, verdict?: CopyVerdict): PhoneRefusal => {
 		engine.log("present: could not make a phone's copy of a picture of conversation", folder, "-", why);
-		if (remember) {
-			if (failures.size >= PHONE.failures) failures.delete(failures.keys().next().value!);
-			failures.set(key, words);
-		}
+		if (verdict === "picture") remember(key, words);
+		if (verdict === "stopped") remember(key, words, PHONE.stoppedFor);
 		return new PhoneRefusal(words);
 	};
 	const whyOf = (error: unknown) => (error instanceof Error ? (typeof error.cause === "string" ? error.cause : error.message) : String(error));
@@ -1493,7 +1522,7 @@ export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Eng
 	 */
 	const makeAndKeep = async (key: string, folder: number, sha: string, original: Buffer, mimeType: string) => {
 		const roomFor = (bytes: number) => folderBytes(home, folder) + bytes <= LIMITS.conversation;
-		if (!roomFor(1)) throw refusedCopy(key, folder, NO_ROOM_FOR_A_PHONE_COPY, `its presented files are at ${megabytes(LIMITS.conversation)}`, true);
+		if (!roomFor(1)) throw refusedCopy(key, folder, NO_ROOM_FOR_A_PHONE_COPY, `its presented files are at ${megabytes(LIMITS.conversation)}`);
 		let work: string | undefined;
 		try {
 			// Within the try: what fails here (a full disk) names the data folder, which is never said to a phone (#1310).
@@ -1502,14 +1531,14 @@ export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Eng
 			try {
 				copy = await makePhoneCopy(original, mimeType, work, run);
 			} catch (error) {
-				throw refusedCopy(key, folder, NO_PHONE_COPY, whyOf(error), true);
+				throw refusedCopy(key, folder, NO_PHONE_COPY, whyOf(error), verdictOf(error));
 			}
-			if (!roomFor(copy.bytes.length)) throw refusedCopy(key, folder, NO_ROOM_FOR_A_PHONE_COPY, `a copy of ${sizeText(copy.bytes.length)} would take its presented files past ${megabytes(LIMITS.conversation)}`, true);
+			if (!roomFor(copy.bytes.length)) throw refusedCopy(key, folder, NO_ROOM_FOR_A_PHONE_COPY, `a copy of ${sizeText(copy.bytes.length)} would take its presented files past ${megabytes(LIMITS.conversation)}`);
 			keepPhoneCopy(home, folder, sha, copy.bytes);
 			return copy;
 		} catch (error) {
 			if (error instanceof PhoneRefusal) throw error;
-			throw refusedCopy(key, folder, NO_PHONE_COPY, whyOf(error), false);
+			throw refusedCopy(key, folder, NO_PHONE_COPY, whyOf(error));
 		} finally {
 			if (work !== undefined) {
 				try {
@@ -1530,14 +1559,20 @@ export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Eng
 		if (kept !== undefined) return { mimeType: kept.mimeType, data: kept.bytes.toString("base64") };
 		const key = `${folder}/${served.sha256}`;
 		const failed = failures.get(key);
-		if (failed !== undefined) throw new PhoneRefusal(failed);
+		if (failed !== undefined && Date.now() < failed.until) throw new PhoneRefusal(failed.words);
+		if (failed !== undefined) failures.delete(key);
 		let job = copying.get(key);
 		if (job === undefined) {
 			const original = readKept(home, folder, served.part, served.sha256);
 			if (pictureType(original.subarray(0, 16))?.mimeType !== served.mimeType) throw new PhoneRefusal("The presented file is not the picture it was kept as.");
+			// The header's verdict is the picture's own, and its bytes cannot change (they are kept by their SHA-256): kept, so
+			// that a phone asking again costs no second read or walk of up to 20 MB on the engine's thread (#1310).
 			const size = decodedSize(original, served.mimeType);
-			if (size === undefined) throw new PhoneRefusal(SIZE_UNREADABLE_FOR_A_PHONE);
-			if (size.pixels > PHONE.pixels) throw new PhoneRefusal(tooLargeForAPhone(size.width, size.height));
+			const refused = size === undefined ? SIZE_UNREADABLE_FOR_A_PHONE : size.pixels > PHONE.pixels ? tooLargeForAPhone(size.width, size.height) : undefined;
+			if (refused !== undefined) {
+				remember(key, refused);
+				throw new PhoneRefusal(refused);
+			}
 			if (copying.size >= PHONE.waiting) throw new PhoneRefusal(PHONE_COPIES_BUSY);
 			const made = copies.then(() => makeAndKeep(key, folder, served.sha256, original, served.mimeType));
 			copies = made.catch(() => {});
