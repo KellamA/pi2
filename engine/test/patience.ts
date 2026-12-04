@@ -11,7 +11,7 @@ import { spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scratchRoot } from "../src/scratch.ts";
@@ -53,8 +53,14 @@ const SECURITY = "/usr/bin/security";
 /** What `security` exits with when there is no such item (errSecItemNotFound), as src/credentials.ts reads it. */
 const NOT_FOUND = 44;
 
-/** What this run made that is still there: each Keychain service with the `security` that removes its items, and folders. */
-const made = { services: new Map<string, string>(), folders: new Set<string>() };
+/** How long one `security` call at exit may take: a Keychain that does not answer must not hold a test, or a CI job. */
+const SECURITY_LIMIT_MS = 10_000;
+
+/**
+ * What this run made that is still there: each Keychain service with the `security` that removes its items and how long
+ * one call may take, and folders.
+ */
+const made = { services: new Map<string, { security: string; limitMs: number }>(), folders: new Set<string>() };
 let record: { folder: string; name: string } | undefined;
 
 /**
@@ -87,25 +93,34 @@ function writeRecord(): void {
  * Removes every item of `service`, one `security delete-generic-password -s` at a time, until there is none. True once
  * none is left; false if `security` said anything else, and the record is then kept for the clean-up script.
  */
-function removeItems(service: string, security: string): boolean {
+function removeItems(service: string, { security, limitMs }: { security: string; limitMs: number }): boolean {
 	// Elsewhere than on a Mac the engine keeps no Keychain items (src/testcredentials.ts), and there is no `security`.
 	if (security === SECURITY && process.platform !== "darwin") return true;
 	for (let tries = 0; tries < 1000; tries++) {
-		const result = spawnSync(security, ["delete-generic-password", "-s", service], { stdio: "ignore" });
+		const result = spawnSync(security, ["delete-generic-password", "-s", service], { stdio: "ignore", timeout: limitMs, killSignal: "SIGKILL" });
 		if (result.status === NOT_FOUND) return true;
 		if (result.status !== 0) {
-			console.error(`Could not remove the Keychain items of ${service} (security ${result.error?.message ?? `exited ${result.status}`}): scripts/clean-test-leftovers removes them once this run is over.`);
+			const why =
+				(result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
+					? `security did not answer within ${limitMs / 1000} seconds`
+					: `security ${result.error?.message ?? `exited ${result.status}`}`;
+			console.error(`Could not remove the Keychain items of ${service} (${why}).`);
 			return false;
 		}
 	}
 	return false;
 }
 
+/** The status of the signal that stopped the test, once one has. */
+let stoppedWith: number | undefined;
+
 // Last of all, however the test ends but SIGKILL: what it made, then its record.
-process.on("exit", () => {
+process.on("exit", (code) => {
+	// A test that was stopped never ends as a pass, even when its own end came first (#1311).
+	if (stoppedWith !== undefined && code === 0) process.exitCode = stoppedWith;
 	let whole = true;
-	for (const [service, security] of made.services) {
-		if (removeItems(service, security)) made.services.delete(service);
+	for (const [service, how] of made.services) {
+		if (removeItems(service, how)) made.services.delete(service);
 		else whole = false;
 	}
 	for (const folder of made.folders) {
@@ -117,7 +132,11 @@ process.on("exit", () => {
 		}
 	}
 	if (record === undefined) return;
-	if (!whole) return writeRecord();
+	if (!whole) {
+		writeRecord();
+		console.error(`Kept ${join(record.folder, record.name)}, which names what is left: scripts/clean-test-leftovers removes it once this run is over.`);
+		return;
+	}
 	rmSync(join(record.folder, record.name), { force: true });
 	// The folder of records too, once it holds no other run's: a run's temporary folder is left as it was found.
 	try {
@@ -129,37 +148,62 @@ process.on("exit", () => {
 
 // A stop by SIGTERM (a timeout, a runner stopping its files) or SIGINT (^C) ends the test through `exit`, so that what is
 // above runs, with the status the signal would have given. A test that listens for the signal itself ends itself as it
-// chooses, which runs `exit` too; this then leaves it to that.
+// chooses, which runs `exit` too; this then leaves it to that. Either way it does not end with 0 (above).
 for (const [signal, status] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
 	process.on(signal, () => {
+		stoppedWith ??= status;
 		if (process.listenerCount(signal) <= 1) process.exit(status);
 	});
 }
+// A signal that came while the test's last synchronous call ran (`spawnSync`, `execFileSync`) is only read on the next
+// turn of the event loop, and a test with nothing left to do would end before that turn, with 0 (#1311). One more turn,
+// the first time the loop empties, reads it.
+let turned = false;
+process.on("beforeExit", () => {
+	if (turned) return;
+	turned = true;
+	setImmediate(() => {});
+});
 
 /**
  * The Keychain service a test names in `PI2_KEYCHAIN_SERVICE`, recorded before any engine can make an item under it,
  * and whose items are removed when the test exits, by a signal too. Refuses any name that is not
  * `dev.pi2.credentials.test-…`, so that no test can reach the person's own service, `dev.pi2.credentials`. `security`
- * is for engine/test/leftovers.ts alone, which names a stand-in.
+ * and `limitMs` (how long one call may take) are for engine/test/leftovers.ts alone, which names a stand-in.
  */
-export function testKeychain(service: string, security = SECURITY): string {
+export function testKeychain(service: string, security = SECURITY, limitMs = SECURITY_LIMIT_MS): string {
 	if (!TEST_SERVICE.test(service)) throw new Error(`Not a test Keychain service: ${JSON.stringify(service)}. A test names one beginning ${TEST_SERVICE_PREFIX}`);
 	if (!made.services.has(service)) {
-		made.services.set(service, security);
+		made.services.set(service, { security, limitMs });
 		writeRecord();
 	}
 	return service;
 }
 
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
 /**
  * A folder of the test's own in the temporary folder, named with its pid so that a run's folders can be told from
- * another's, recorded, and removed when the test exits, by a signal too.
+ * another's (`<name>-<pid>-<6 letters or digits>`, as mkdtemp names one), recorded before it is made, and removed when
+ * the test exits, by a signal too.
  */
 function folderOfOwn(name: string): string {
-	const folder = mkdtempSync(join(tmpdir(), `${name}-${process.pid}-`));
-	made.folders.add(folder);
-	writeRecord();
-	return folder;
+	for (;;) {
+		const folder = join(tmpdir(), `${name}-${process.pid}-${Array.from(randomBytes(6), (byte) => LETTERS[byte % LETTERS.length]).join("")}`);
+		made.folders.add(folder);
+		writeRecord();
+		try {
+			mkdirSync(folder, { mode: 0o700 });
+			return folder;
+		} catch (error) {
+			// Taken already, by a folder that is not this run's: never removed as if it were.
+			made.folders.delete(folder);
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+				writeRecord();
+				throw error;
+			}
+		}
+	}
 }
 
 /**

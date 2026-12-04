@@ -1,9 +1,12 @@
 #!/bin/bash
 # Checks scripts/clean-test-leftovers (#1311) in a temporary folder of its own, with a stand-in for security
 # (CLEAN_TEST_LEFTOVERS_TEST) that writes down every call and keeps its "items" in files, so that no Keychain is read or
-# changed: what it removes for the record of a stopped run, what it leaves (a run still going, no record), every record
-# it refuses whole (a service that is not a test's, the person's own among them; a folder outside the temporary folder,
-# of another run, a link; a record that is a link, or not one), and a security that fails, which keeps the record.
+# changed, and a stand-in for ps that says which pids are running from a list the test keeps, so that its verdicts are
+# the test's own wherever the real ps cannot run: what it removes for the record of a stopped run, what it leaves (a
+# run still going, no record), every record it refuses whole (a service that is not a test's, the person's own among
+# them; a folder outside the temporary folder, of another run, a link; a record that is a link, or not one), a ps that
+# fails, is missing or answers nonsense, which keeps the record of a run still going, and a security that fails or does
+# not answer in time, which keeps the record.
 #
 #   scripts/test-clean-test-leftovers
 #
@@ -36,10 +39,24 @@ file="$T/items/\$3"
 [[ -f \$file ]] || exit 44
 n=\$(cat "\$file")
 [[ \$n == locked ]] && exit 36
+[[ \$n == stuck ]] && exec sleep 600
 ((n > 0)) || exit 44
 echo \$((n - 1)) >"\$file"
 EOF
 chmod +x "$T/stand-in/bin/security"
+# The stand-in ps: answers ps -p <pid> -o pid= from $T/live, the pids the test calls running, or as $T/ps-mode says.
+cat >"$T/stand-in/bin/ps" <<EOF
+#!/bin/bash
+[[ \$# == 4 && \$1 == -p && \$3 == -o && \$4 == pid= ]] || { echo "ps: not asked as clean-test-leftovers asks" >&2; exit 2; }
+case \$(cat "$T/ps-mode" 2>/dev/null) in
+fail) echo "ps: Operation not permitted" >&2; exit 2 ;;
+nonsense) echo "  PID TTY"; exit 0 ;;
+esac
+grep -qx "\$2" "$T/live" 2>/dev/null || exit 1
+printf '%5s\n' "\$2"
+EOF
+chmod +x "$T/stand-in/bin/ps"
+: >"$T/live"
 
 tmp=$T/tmp
 records=$tmp/pi2-test-records
@@ -47,7 +64,8 @@ out=
 status=0
 clean() { # clean [<arguments>...]: runs the script on the stand-in, its output in $out and its exit status in $status
 	: >"$T/calls"
-	out=$(CLEAN_TEST_LEFTOVERS_TEST="$T/stand-in" TMPDIR="$tmp" "$script" "$@" 2>&1)
+	# The stand-ins are first on PATH too, so that a script that ran "ps" from PATH would meet the same answers.
+	out=$(PATH="$T/stand-in/bin:$PATH" CLEAN_TEST_LEFTOVERS_TEST="$T/stand-in" CLEAN_TEST_LEFTOVERS_LIMIT=5 TMPDIR="$tmp" "$script" "$@" 2>&1)
 	status=$?
 }
 calls() { cat "$T/calls"; }
@@ -122,11 +140,31 @@ clean
 if ((status == 0)) && says "nothing to remove" && [[ -z $(calls) ]] && [[ ! -e $records ]]; then pass "run again: nothing left to do, and the empty folder of records taken away"; else bad "run again: exit $status, $out"; fi
 
 # ---- A run still going ----
+# This test's own pid, which is running, and which the stand-in ps says is.
+echo $$ >"$T/live"
 echo 1 >"$T/items/dev.pi2.credentials.test-running-$$"
 live=$(folder $$ stand-in-app)
 path=$(record $$ "service dev.pi2.credentials.test-running-$$" "folder $live")
 clean
 if ((status == 0)) && [[ -z $(calls) && -f $path && -d $live ]] && says "still going"; then pass "the record of a run still going is left, and so is what it names"; else bad "a run still going: exit $status, $out, calls: $(calls)"; fi
+# A ps that cannot tell: the record of that same run still going is kept, and the script says so and fails.
+ps_cannot() { # ps_cannot <what> <what it should say>
+	clean
+	if ((status == 1)) && [[ -z $(calls) && -f $path && -d $live && $(cat "$T/items/dev.pi2.credentials.test-running-$$") == 1 ]] && says "could not tell whether the run with pid $$ is over" && says "$2"; then
+		pass "$1: the record of a run still going is kept, nothing removed, and the script says why and exits 1"
+	else
+		bad "$1: exit $status, calls: $(calls)"$'\n'"$out"
+	fi
+}
+echo fail >"$T/ps-mode"
+ps_cannot "a ps that fails" "exited 2 and said: ps: Operation not permitted"
+echo nonsense >"$T/ps-mode"
+ps_cannot "a ps that answers nonsense" "exited 0 and said:   PID TTY"
+rm -f "$T/ps-mode"
+mv "$T/stand-in/bin/ps" "$T/ps-away"
+ps_cannot "a ps that is not there" "exited 127"
+mv "$T/ps-away" "$T/stand-in/bin/ps"
+: >"$T/live"
 rm -rf -- "$path" "$live"
 
 # ---- Records refused whole ----
@@ -205,6 +243,14 @@ if ((status == 1)) && [[ -f $path && ! -e $gone ]] && says "could not remove the
 echo 1 >"$T/items/dev.pi2.credentials.test-locked-$pid"
 clean
 if ((status == 0)) && [[ ! -e $path ]] && says "Removed 1 Keychain item(s) of dev.pi2.credentials.test-locked-$pid"; then pass "and a later run removes what is left"; else bad "after security answers again: exit $status, $out"; fi
+pid=$(dead_pid)
+echo stuck >"$T/items/dev.pi2.credentials.test-stuck-$pid"
+path=$(record "$pid" "service dev.pi2.credentials.test-stuck-$pid")
+clean
+if ((status == 1)) && [[ -f $path ]] && says "security did not answer within 0.5 seconds about dev.pi2.credentials.test-stuck-$pid, and was stopped"; then pass "a security that does not answer is stopped at its limit, and the record kept"; else bad "a stuck security: exit $status, $out"; fi
+echo 0 >"$T/items/dev.pi2.credentials.test-stuck-$pid"
+clean
+if ((status == 0)) && [[ ! -e $path ]]; then pass "and a later run, answered, removes the record"; else bad "after the stuck security: exit $status, $out"; fi
 
 # ---- Its own arguments ----
 pid=$(dead_pid)
