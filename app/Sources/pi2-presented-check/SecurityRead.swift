@@ -269,35 +269,44 @@ final class OtherShapePreferences: NSObject {
 
 /// An honest page with closed shadow roots, as a mockup's components may be, loses nothing to the guard: the person's
 /// click on a checkbox in one still checks it, an http link in one is stopped and said as any other, and a link to the
-/// page's own next page in one is followed.
+/// page's own next page in one is followed. A page and a view for each, the control filling the page and clicked in its
+/// middle, as `hiddenLinkWays` does: on CI's macOS 26 runner a second click sent to the same view, at another point,
+/// did nothing the check could see, with the link world and without it, where one click on a fresh view does (#1334).
 @MainActor
 func honestShadowRoots() async {
     await group("an honest page's controls and links in a closed shadow root still work for the person's click") {
-        let files = folder("honest-shadow", [
-            "index.html": html("""
-                <!doctype html><html><head><style>body { margin: 0 }</style></head><body>
-                <div id=box><template shadowrootmode="closed"><input id=c type=checkbox onchange="window.changed++" style="position:fixed;left:0;top:0;width:100px;height:100px;margin:0"></template></div>
-                <div id=away><template shadowrootmode="closed"><a href="http://127.0.0.1:9/elsewhere" style="position:fixed;left:200px;top:0;width:100px;height:100px;display:block">away</a></template></div>
-                <div id=next><template shadowrootmode="closed"><a href="page2.html" style="position:fixed;left:400px;top:0;width:100px;height:100px;display:block">next</a></template></div>
-                <script>window.changed = 0;</script>
-                </body></html>
-                """),
-            "page2.html": html("<!doctype html><p>Two</p>"),
-        ])
-        guard let (window, view) = await live(files) else { return }
-        defer { close(window, view) }
-        var stopped: [URL] = []
-        view.onBlockedNavigation = { stopped.append($0) }
-        // Points in the view, which WebKit lays out from its top: the view is flipped.
-        let row = view.isFlipped ? 50.0 : view.bounds.height - 50
-        personClicks(view, at: NSPoint(x: 50, y: row))
-        let changed = await until("the checkbox hears the click", limit: 10) { await js(view, "return window.changed") as? Int == 1 }
-        check("a checkbox in a closed shadow root is checked by the person's click", changed)
-        personClicks(view, at: NSPoint(x: 250, y: row))
-        _ = await until("the link away is said") { !stopped.isEmpty }
-        check("an http link in one is stopped and said, as any other", stopped.first?.absoluteString == "http://127.0.0.1:9/elsewhere", "\(stopped)")
-        personClicks(view, at: NSPoint(x: 450, y: row))
-        check("a link to the page's own next page in one is followed", await until("it goes to its next page") { view.url?.path == "/page2.html" })
+        let fills = "style=\"display:block;position:fixed;inset:0;width:100%;height:100%;margin:0\""
+        let heard = "<script>window.changed = 0; window.heard = []; addEventListener('click', (e) => heard.push(String(e.isTrusted)), true);</script>"
+        func page(_ inside: String) -> Data {
+            html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><div id=h><template shadowrootmode=\"closed\">\(inside)</template></div>\(heard)</body></html>")
+        }
+        /// One page, one view, one click in its middle; `holds` is what the click must bring, and what the page heard and
+        /// where the view is are said if it does not.
+        @MainActor func clicked(_ name: String, _ inside: String, _ what: String, _ holds: @MainActor (PresentedPageView, [URL]) async -> Bool) async {
+            let files = folder("honest-shadow-\(name)", ["index.html": page(inside), "page2.html": html("<!doctype html><p>Two</p>")])
+            guard let (window, view) = await live(files) else { return }
+            defer { close(window, view) }
+            var stopped: [URL] = []
+            view.onBlockedNavigation = { stopped.append($0) }
+            personClicks(view)
+            let start = Date()
+            var held = false
+            while !held, Date().timeIntervalSince(start) < 30 {
+                held = await holds(view, stopped)
+                if !held { try? await Task.sleep(for: .milliseconds(50)) }
+            }
+            let said = held ? "" : "the page heard: \(await js(view, "return (window.heard ?? []).join(' ')") as? String ?? "nothing it could say"); the view is at \(view.url?.absoluteString ?? "no address"); stopped: \(stopped)"
+            check(what, held, said)
+        }
+        await clicked("checkbox", "<input type=checkbox onchange=\"window.changed++\" \(fills)>", "a checkbox in a closed shadow root is checked by the person's click") { view, _ in
+            await js(view, "return window.changed") as? Int == 1
+        }
+        await clicked("away", "<a href=\"http://127.0.0.1:9/elsewhere\" \(fills)>away</a>", "an http link in one is stopped and said, as any other") { _, stopped in
+            stopped.first?.absoluteString == "http://127.0.0.1:9/elsewhere"
+        }
+        await clicked("next", "<a href=\"page2.html\" \(fills)>next</a>", "a link to the page's own next page in one is followed") { view, _ in
+            view.url?.path == "/page2.html"
+        }
     }
 }
 
