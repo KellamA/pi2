@@ -92,6 +92,21 @@ final class Answer {
     }
 }
 
+/// The person's click, as near as a program can come without the Mac's own events: a press and a release of the left
+/// button, made as AppKit makes them and handed to the view itself, at a point of it (the middle, unless given). WebKit
+/// takes them as it takes a mouse's (a click the page sees as trusted, `isTrusted` true). Nothing goes to the system or
+/// to another app: no Accessibility is used, and the window stays offscreen and is never shown.
+@MainActor
+func personClicks(_ view: WKWebView, at point: NSPoint? = nil) {
+    guard let window = view.window else { return }
+    let at = view.convert(point ?? NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        guard let event = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+        if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+    }
+}
+
 /// What the page put in `window.results`, once it says it is done.
 @MainActor
 func results(_ view: WKWebView) async -> [String: String] {
@@ -215,8 +230,14 @@ func run(pictures: URL?) async {
     await panels(listener: listener, net: net)
     await macLosesHold()
     await redefinedLinks(listener: listener, net: net)
+    await hiddenLinks(listener: listener, net: net)
+    await connectedAhead(listener: listener, net: net)
+    await honestShadowRoots()
     await delegateForms()
     await frameFirstDocument(listener: listener, net: net)
+    await refusedInFirstDocuments()
+    await switchShapes()
+    await measurementAddresses()
     await messageHandlers()
     await processEnds()
     await networkSwitch(listener: listener, net: net)
@@ -239,6 +260,11 @@ Task { @MainActor in
     let arguments = CommandLine.arguments
     let pictures = arguments.firstIndex(of: "--pictures").flatMap { arguments.indices.contains($0 + 1) ? URL(fileURLWithPath: arguments[$0 + 1], isDirectory: true) : nil }
     if let pictures { try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true) }
+    // A measurement that waits for the owner's word (Measure.swift), run only when its flag is given: never by CI.
+    if let status = await measurement(arguments) {
+        try? FileManager.default.removeItem(at: root)
+        exit(status)
+    }
     await run(pictures: pictures)
     try? FileManager.default.removeItem(at: root)
     print(failures == 0 ? "all checks passed" : "\(failures) checks failed")

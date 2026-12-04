@@ -14,7 +14,7 @@ command -v jq >/dev/null || { echo "test-check-protected-targets: needs jq" >&2;
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
-# A package description as `swift package dump-package` writes app/Package.swift's: the ten protected targets as they
+# A package description as `swift package dump-package` writes app/Package.swift's: the protected targets as they
 # are, and two others with what only other targets may have (a setting, unsafe flags, a product).
 jq -n '{
 	name: "pi2",
@@ -44,6 +44,9 @@ jq -n '{
 		{name: "pi2-peer", path: "Sources/pi2-peer", type: "executable", dependencies: [{byName: ["PeerKit", null]}],
 			exclude: [], resources: [], settings: [], packageAccess: true},
 		{name: "pi2-peer-check", path: "Sources/pi2-peer-check", type: "executable", dependencies: [{byName: ["PeerKit", null]}],
+			exclude: [], resources: [], settings: [], packageAccess: true},
+		{name: "TranscriptKit", path: "Sources/TranscriptKit", type: "regular", dependencies: [], exclude: [], resources: [], settings: [], packageAccess: true},
+		{name: "pi2-presented-check", path: "Sources/pi2-presented-check", type: "executable", dependencies: [{byName: ["TranscriptKit", null]}],
 			exclude: [], resources: [], settings: [], packageAccess: true}
 	],
 	products: [
@@ -152,6 +155,10 @@ expect_refused "PeerKit excluding a file" "PeerKit: it excludes other files than
 expect_refused "pi2-peer depending on more" "pi2-peer: it depends on other than [\"PeerKit\"]" "$(target pi2-peer).dependencies += [{byName: [\"PiModels\", null]}]"
 expect_refused "pi2-peer with unsafe flags" "pi2-peer: it has other build settings than []" "$(target pi2-peer).settings = [{kind: {unsafeFlags: {_0: [\"-Onone\"]}}, tool: \"swift\"}]"
 expect_refused "pi2-peer gone" "pi2-peer: there are 0 targets of that name" "del(.targets[] | select(.name == \"pi2-peer\"))"
+expect_refused "the presented page's check gone" "pi2-presented-check: there are 0 targets of that name" "del(.targets[] | select(.name == \"pi2-presented-check\"))"
+expect_refused "the presented page's check built from another folder" "its path is not Sources/pi2-presented-check" "$(target pi2-presented-check).path = \"Sources/pi2\""
+expect_refused "the presented page's check given a define" "pi2-presented-check: it has other build settings" "$(target pi2-presented-check).settings = [{kind: {define: {_0: \"SKIP\"}}, tool: \"swift\"}]"
+expect_refused "another target depending on the presented page's check" "Other: it depends on pi2-presented-check, which no target may depend on" ".targets += [{name: \"Other\", path: \"Sources/Other\", type: \"regular\", dependencies: [{byName: [\"pi2-presented-check\", null]}], exclude: [], resources: [], settings: []}]"
 expect_refused "pi2-peer's check gone" "pi2-peer-check: there are 0 targets of that name" "del(.targets[] | select(.name == \"pi2-peer-check\"))"
 expect_refused "another target built from PeerKit's folder" "it is built from Sources/PeerKit, which is PeerKit's" ".targets += [{name: \"Shadow\", path: \"Sources/PeerKit\", type: \"regular\", dependencies: [], exclude: [], resources: [], settings: []}]"
 expect_refused "a target built from inside pi2-peer's folder" "which is pi2-peer's" ".targets += [{name: \"Inside\", path: \"Sources/pi2-peer/Stand-in\", type: \"executable\", dependencies: [], exclude: [], resources: [], settings: []}]"

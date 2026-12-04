@@ -193,7 +193,8 @@ public enum PresentedPagePolicy {
     ///
     /// **A wall held by this script stops a page that is not trying.** It runs first in the page's own world and trusts
     /// nothing the page can change afterwards: every built-in it calls is taken into its closure first, an element and an
-    /// event are read only through saved getters, and what it puts in place cannot be replaced. But a frame's first
+    /// event are read only through saved getters, and what it puts in place cannot be replaced (a page's script that
+    /// assigns one is ignored, and in strict mode throws a `TypeError`: presenting.md, "Scripts run"). But a frame's first
     /// document, the empty one a frame has before the page its `src` or `srcdoc` names arrives, is one WebKit runs no user
     /// script in, and a page that takes the originals from it gets past every wall here (measured, #1309).
     static let takenAway = """
@@ -218,6 +219,7 @@ public enum PresentedPagePolicy {
           const baseOf = get(Node.prototype, "baseURI");
           const typeOf = get(Event.prototype, "type");
           const cancelableOf = get(Event.prototype, "cancelable");
+          const preventedOf = get(Event.prototype, "defaultPrevented");
           const composedPath = Event.prototype.composedPath;
           const preventDefault = Event.prototype.preventDefault;
           const stopImmediately = Event.prototype.stopImmediatePropagation;
@@ -290,16 +292,13 @@ public enum PresentedPagePolicy {
           // the navigation delegate is asked and without the rule list: the data store's proxy takes that for any host but
           // this Mac's own addresses, which no proxy is used for, whatever the proxy is told (measured, #1309). So such a
           // link is followed by a script's navigation of the top frame instead, which connects to nothing ahead, and which
-          // the navigation delegate refuses and says. Known limit (#1309, measured): a link to this Mac's own address in
-          // a closed shadow root this script never sees made is still connected to ahead, on any click, the person's own
-          // included. Such a root is one the page writes in its HTML (`<template shadowrootmode="closed">`) or makes with
-          // `setHTMLUnsafe`, needing no other trick, or one made with the original `attachShadow` from a frame's first
-          // document, where WebKit runs no user script. Every way of writing loopback reaches it (`localhost`, `127.1`,
-          // `2130706433`, `[::1]`, `[::ffff:127.0.0.1]`; not `0.0.0.0`). Over http nothing is sent; over https WebKit
-          // sends the opening of a TLS handshake (about 1.5 KB over two connections), with nothing of the page's or the
-          // person's data in it beyond the address and port. No other host was seen reached: names under `.localhost`
-          // went to the dead-end proxy, not looked up (`localhost` itself is connected to directly); local-network and
-          // link-local addresses and `.local` names were not tried.
+          // the navigation delegate refuses and says. A link in a closed shadow root this script never sees made is seen
+          // by `linkGuard` instead (#1328). Neither guard holds alone: a page can change a link's address after they have
+          // read it (in its own click listener), or click a link where they never run (with the originals from a frame's
+          // first document, or inside that document), and WebKit then connects ahead to this Mac's own address (#1334's
+          // security read, measured on macOS 27.2). What stops that is WebKit's own switch for the connection ahead,
+          // turned off for the view (`LinkPreconnect` in `PresentedPageView.switchedOff`); on a WebKit without it, those
+          // ways still connect ahead (docs/design/presenting.md, "Network off").
           const addressOf = (link) => {
             try { return apply(anchorHref, link, []); } catch {}
             try { return apply(areaHref, link, []); } catch {}
@@ -338,6 +337,8 @@ public enum PresentedPagePolicy {
           // The person's click or a script's on a link: seen first, in the capture phase at the window and at every shadow
           // root made, closed ones too, before anything of the page's.
           const guard = (event) => {
+            // Prevented already, by `linkGuard`: nothing follows it, and it has been followed.
+            if (apply(preventedOf, event, [])) return;
             const type = apply(typeOf, event, []);
             const path = apply(composedPath, event, []);
             const found = outbound(path.length > 0 ? path[0] : null);
@@ -376,6 +377,58 @@ public enum PresentedPagePolicy {
             if (type === "click") follow(found.address);
             return false;
           });
+        })();
+        """
+
+    /// The same guard of links as `takenAway`'s, in a world of the app's own where every shadow root is open, closed ones
+    /// too (`PresentedPageView.linkWorld`), in every frame. A link in a closed shadow root that script never sees made (one
+    /// the page wrote in its HTML, `<template shadowrootmode="closed">`, or made with `setHTMLUnsafe`, or with the
+    /// original `attachShadow` from a frame's first document) is seen here in the click's path, whoever clicks it, the
+    /// person included, and is followed by a script's navigation as `takenAway` follows the rest (#1328, measured on
+    /// macOS 27.2 with the connection ahead still on). The page cannot reach this world: what it calls, and what it reads
+    /// of an element or an event, are this world's own, whatever the page has replaced or redefined in its own. A click
+    /// whose default is already prevented is left alone: nothing follows it, and `takenAway`'s guard has followed it if it
+    /// was a link. What it does not hold (#1334's security read, measured): a link whose address the page changes after
+    /// this has read it, in a listener that runs later; a click on a link in no document (no window hears it, and
+    /// `takenAway`'s `click()` is bypassed with the original from a frame's first document); and a link in a frame's
+    /// first document, where WebKit runs no user script in any world. For those, WebKit's connection ahead is switched
+    /// off (`LinkPreconnect`, `PresentedPageView.switchedOff`).
+    static let linkGuard = """
+        (() => {
+          const linkOf = (path) => {
+            for (let i = 0; i < path.length; i++) {
+              const at = path[i];
+              if (!at || at.nodeType !== 1) continue;
+              const name = at.localName;
+              if (name !== "a" && name !== "area") continue;
+              const written = at.getAttribute("href") ?? at.getAttribute("xlink:href");
+              if (written === null) return null;
+              let address = "";
+              try { address = new URL(written, at.baseURI).href; } catch { return null; }
+              const scheme = address.slice(0, 6).toLowerCase();
+              return scheme === "https:" || scheme.slice(0, 5) === "http:" ? { link: at, address } : null;
+            }
+            return null;
+          };
+          // A click that cannot be cancelled would still be followed: the link loses its address until the click is over.
+          const disarm = (link) => {
+            for (const name of ["href", "xlink:href"]) {
+              const kept = link.getAttribute(name);
+              if (kept === null) continue;
+              link.removeAttribute(name);
+              queueMicrotask(() => link.setAttribute(name, kept));
+            }
+          };
+          const guard = (event) => {
+            if (event.defaultPrevented) return;
+            const found = linkOf(event.composedPath());
+            if (!found) return;
+            event.preventDefault();
+            if (!event.cancelable) disarm(found.link);
+            if (event.type === "click") { try { top.location.href = found.address; } catch {} }
+          };
+          addEventListener("click", guard, true);
+          addEventListener("auxclick", guard, true);
         })();
         """
 

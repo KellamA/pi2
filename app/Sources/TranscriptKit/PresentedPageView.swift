@@ -18,7 +18,8 @@ import WebKit
 /// - the network off: a content rule list that blocks every load but the scheme's own, a Content-Security-Policy on
 ///   every response, a proxy where nothing listens for whatever WebKit connects to by itself, links to http followed
 ///   by a script so that WebKit connects to nothing ahead of them, and WebRTC and the APIs that ask for a permission or
-///   put up the system's own panels taken away in every frame before the page's scripts run;
+///   put up the system's own panels taken away before the page's scripts run: those WebKit has a switch for turned off
+///   for every document of the page (`switchedOff`), the rest by the script in every frame;
 /// - no navigation away from its origin, no new windows, no downloads, no full screen, no panels: an alert, a
 ///   confirmation, a prompt, a file picker, a camera, a microphone are each answered at once without anything shown.
 ///
@@ -66,6 +67,104 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
 
     /// The world of the app's own, which the page's scripts cannot reach.
     static let world = WKContentWorld.world(name: "pi2-presented")
+
+    /// The world `PresentedPagePolicy.linkGuard` runs in: the app's own, which the page cannot reach, where every shadow
+    /// root is open, closed ones too, so that a link the page hid in one is seen (#1328). WebKit's public configuration
+    /// from macOS 27 (`WKContentWorldConfiguration.allowAccessingClosedShadowRoots`), else its own before that
+    /// (`_WKContentWorldConfiguration.allowAccessToClosedShadowRoots`, not public); both looked up when it runs, so that
+    /// the app builds with an older SDK too. Nil where neither is: the page's script is then the only guard of links, and
+    /// a link in a closed shadow root it never saw made is connected to ahead (docs/design/presenting.md, "Network off").
+    /// Made once and kept: a world made from a configuration cannot be found again.
+    public static let linkWorld: WKContentWorld? = openShadowRootWorld("WKContentWorldConfiguration", "allowAccessingClosedShadowRoots", "worldWithConfiguration:")
+        ?? openShadowRootWorld("_WKContentWorldConfiguration", "allowAccessToClosedShadowRoots", "_worldWithConfiguration:")
+
+    /// WebKit's own switches for what a page could use to ask the person or put up the system's own sheets: sharing, the
+    /// asynchronous clipboard, notifications, speech recognition, the location, and passkeys and other credentials
+    /// (#1328, on the owner's word: refused, never measured); and service workers, whose registration could show a
+    /// notification and which `takenAway` took away already. Turned off, the API is not there in any document of the
+    /// page, a frame's first document included, where WebKit runs no user script and `takenAway` cannot reach; so a
+    /// page cannot get it back. They are not public (`WKPreferences._features`, `_setEnabled:forFeature:`) and are
+    /// looked up when the view is made: one this WebKit lacks is left to `takenAway`, which takes the same away in every
+    /// frame but a first document.
+    public static let switchedOff = [
+        "WebShareEnabled", "WebShareFileAPIEnabled", "AsyncClipboardAPIEnabled", "NotificationsEnabled", "SpeechRecognitionEnabled",
+        "GeolocationAPIEnabled", "WebAuthenticationEnabled", "WebAuthenticationASEnabled", "DigitalCredentialsEnabled",
+        "ServiceWorkersEnabled",
+        // What `takenAway` took away already, as a page loses it on the phone, which a frame's first document still had
+        // (#1334's security read, measured): speech, the wake lock, the media session, and WebKit's paste prompt for a
+        // page's own paste.
+        "SpeechSynthesisAPIEnabled", "ScreenWakeLockAPIEnabled", "MediaSessionEnabled", "DOMPasteAccessRequestsEnabled",
+        // WebKit's connection ahead of a clicked link (#1334's security read, measured): what the link guards cannot stop
+        // when a page changes a link's address after they have read it, or clicks one where they never run. Off, a
+        // clicked link is connected to only once the navigation delegate allows it, which it never does for another host.
+        "LinkPreconnect",
+    ]
+
+    /// Turns `switchedOff` off in `preferences`, and says which of them are off now. Every call it makes to WebKit is
+    /// one it is not given publicly, so each is first looked up with its types (`answers`): a WebKit that lacks one, or
+    /// gives it another shape, has that switch missing, which is said and leaves `takenAway` to stand; it never crashes.
+    @discardableResult
+    public static func switchOff(_ preferences: WKPreferences) -> [String] {
+        let list = NSSelectorFromString("_features")
+        guard answers(WKPreferences.self, list, returning: "@", taking: []),
+              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [Any] else { return [] }
+        return switchOff(preferences, among: features)
+    }
+
+    /// The same with the list of WebKit's features given: pi2-presented-check feeds it features and preferences of
+    /// another shape, to see each skipped, never called.
+    @discardableResult
+    public static func switchOff(_ preferences: AnyObject, among features: [Any]) -> [String] {
+        typealias SetEnabled = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        typealias IsEnabled = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        let set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:"), key = NSSelectorFromString("key")
+        guard answers(preferences, set, returning: "v", taking: ["B", "@"]), answers(preferences, get, returning: "B", taking: ["@"]),
+              let type = object_getClass(preferences) else { return [] }
+        let setEnabled = unsafeBitCast(class_getMethodImplementation(type, set), to: SetEnabled.self)
+        let isEnabled = unsafeBitCast(class_getMethodImplementation(type, get), to: IsEnabled.self)
+        var off: [String] = []
+        for item in features {
+            guard let feature = item as? NSObject, answers(feature, key, returning: "@", taking: []),
+                  let name = feature.perform(key)?.takeUnretainedValue() as? String, switchedOff.contains(name) else { continue }
+            setEnabled(preferences, set, false, feature)
+            if !isEnabled(preferences, get, feature) { off.append(name) }
+        }
+        return off.sorted()
+    }
+
+    /// Whether `object` (an instance, or a class for its class methods) has a method for `selector` of these types, as
+    /// the Objective-C runtime writes them: what it returns and each argument after the receiver and the selector. A
+    /// BOOL is `B` on Apple silicon and `c` on Intel; both are taken for `B`.
+    static func answers(_ object: AnyObject, _ selector: Selector, returning: String, taking arguments: [String]) -> Bool {
+        guard object.responds(to: selector), let type = object_getClass(object),
+              let method = class_getInstanceMethod(type, selector),
+              method_getNumberOfArguments(method) == UInt32(2 + arguments.count) else { return false }
+        func plain(_ written: UnsafeMutablePointer<CChar>) -> String {
+            defer { free(written) }
+            let text = String(cString: written).drop { "rnNoORV".contains($0) }
+            return text == "c" ? "B" : String(text)
+        }
+        guard plain(method_copyReturnType(method)) == returning else { return false }
+        for (index, wanted) in arguments.enumerated() {
+            guard let written = method_copyArgumentType(method, UInt32(index + 2)), plain(written) == wanted else { return false }
+        }
+        return true
+    }
+
+    /// A world made from the configuration class `type` with its switch `key` on, by WebKit's factory `factory`; nil if
+    /// any of them is missing, has another shape, or the switch did not take. Each is looked up with its types first.
+    private static func openShadowRootWorld(_ type: String, _ key: String, _ factory: String) -> WKContentWorld? {
+        let make = NSSelectorFromString(factory)
+        let setter = NSSelectorFromString("set" + key.prefix(1).uppercased() + key.dropFirst() + ":")
+        let getter = NSSelectorFromString(key)
+        guard let configurationType = NSClassFromString(type) as? NSObject.Type,
+              answers(WKContentWorld.self, make, returning: "@", taking: ["@"]) else { return nil }
+        let configuration = configurationType.init()
+        guard answers(configuration, setter, returning: "v", taking: ["B"]), answers(configuration, getter, returning: "B", taking: []) else { return nil }
+        configuration.setValue(true, forKey: key)
+        guard (configuration.value(forKey: key) as? Bool) == true else { return nil }
+        return WKContentWorld.perform(make, with: configuration)?.takeUnretainedValue() as? WKContentWorld
+    }
 
     /// A view for a page, its files from `source`, loading it. Throws if the network rules cannot be made: a page is
     /// never drawn without them.
@@ -116,6 +215,7 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         configuration.setURLSchemeHandler(handler, forURLScheme: PresentedPagePolicy.scheme)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isElementFullscreenEnabled = false
+        Self.switchOff(configuration.preferences)
         // Safe Browsing's lookups go to the network; a page here loads nothing from it to look up.
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         configuration.allowsAirPlayForMediaPlayback = false
@@ -123,6 +223,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         let content = configuration.userContentController
         content.add(rules)
         content.addUserScript(WKUserScript(source: PresentedPagePolicy.takenAway, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        if let linkWorld = Self.linkWorld {
+            content.addUserScript(WKUserScript(source: PresentedPagePolicy.linkGuard, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: linkWorld))
+        }
         if let log {
             content.add(log, contentWorld: .page, name: "pi2log")
             content.addUserScript(WKUserScript(source: PresentedPagePolicy.consoleScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
