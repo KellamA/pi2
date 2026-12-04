@@ -292,11 +292,13 @@ public enum PresentedPagePolicy {
           // the navigation delegate is asked and without the rule list: the data store's proxy takes that for any host but
           // this Mac's own addresses, which no proxy is used for, whatever the proxy is told (measured, #1309). So such a
           // link is followed by a script's navigation of the top frame instead, which connects to nothing ahead, and which
-          // the navigation delegate refuses and says. A link in a closed shadow root this script never sees made (one the
-          // page writes in its HTML or makes with `setHTMLUnsafe`, or one made with the original `attachShadow` from a
-          // frame's first document) is seen by `linkGuard` instead, in a world of the app's own where every shadow root
-          // is open (#1328); on a WebKit without such a world, it is still connected to ahead, on any click, the
-          // person's own included (#1309, measured; docs/design/presenting.md, "Network off").
+          // the navigation delegate refuses and says. A link in a closed shadow root this script never sees made is seen
+          // by `linkGuard` instead (#1328). Neither guard holds alone: a page can change a link's address after they have
+          // read it (in its own click listener), or click a link where they never run (with the originals from a frame's
+          // first document, or inside that document), and WebKit then connects ahead to this Mac's own address (#1334's
+          // security read, measured on macOS 27.2). What stops that is WebKit's own switch for the connection ahead,
+          // turned off for the view (`LinkPreconnect` in `PresentedPageView.switchedOff`); on a WebKit without it, those
+          // ways still connect ahead (docs/design/presenting.md, "Network off").
           const addressOf = (link) => {
             try { return apply(anchorHref, link, []); } catch {}
             try { return apply(areaHref, link, []); } catch {}
@@ -382,12 +384,15 @@ public enum PresentedPagePolicy {
     /// too (`PresentedPageView.linkWorld`), in every frame. A link in a closed shadow root that script never sees made (one
     /// the page wrote in its HTML, `<template shadowrootmode="closed">`, or made with `setHTMLUnsafe`, or with the
     /// original `attachShadow` from a frame's first document) is seen here in the click's path, whoever clicks it, the
-    /// person included, and is followed by a script's navigation as `takenAway` follows the rest: so WebKit connects to
-    /// nothing ahead of it (#1328). The page cannot reach this world: what it calls, and what it reads of an element or an
-    /// event, are this world's own, whatever the page has replaced or redefined in its own. A click whose default is
-    /// already prevented is left alone: nothing follows it, and `takenAway`'s guard has followed it if it was a link.
-    /// What it does not see: a click on a link that is not in a document (no window hears it; `takenAway` holds that), and
-    /// a frame's first document, where WebKit runs no user script in any world.
+    /// person included, and is followed by a script's navigation as `takenAway` follows the rest (#1328, measured on
+    /// macOS 27.2 with the connection ahead still on). The page cannot reach this world: what it calls, and what it reads
+    /// of an element or an event, are this world's own, whatever the page has replaced or redefined in its own. A click
+    /// whose default is already prevented is left alone: nothing follows it, and `takenAway`'s guard has followed it if it
+    /// was a link. What it does not hold (#1334's security read, measured): a link whose address the page changes after
+    /// this has read it, in a listener that runs later; a click on a link in no document (no window hears it, and
+    /// `takenAway`'s `click()` is bypassed with the original from a frame's first document); and a link in a frame's
+    /// first document, where WebKit runs no user script in any world. For those, WebKit's connection ahead is switched
+    /// off (`LinkPreconnect`, `PresentedPageView.switchedOff`).
     static let linkGuard = """
         (() => {
           const linkOf = (path) => {

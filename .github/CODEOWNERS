@@ -158,6 +158,12 @@
 /app/Sources/TranscriptKit/PresentedPageDrawing.swift @KellamA
 /app/Package.swift @KellamA
 /iphone/Tests/AppBinaryTests.swift @KellamA
+# And from #1334's security read: the check that holds those walls (a weakened check would let a weakened wall through,
+# as RemoteKit's checks are the owner's for the same reason), and the window's model, which decides whether a live view
+# is made with the network (`makeLive(…, network:)`). scripts/check-protected-targets keeps app/Package.swift building
+# the check from its folder alone.
+/app/Sources/pi2-presented-check/ @KellamA
+/app/Sources/pi2/PresentationWindowModel.swift @KellamA
 
 # What tells the engine whether a connection is the app's (#504): the code-signature check, the helper the engine asks,
 # and its check. scripts/check-protected-targets keeps app/Package.swift building them from these folders alone.

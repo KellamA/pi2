@@ -90,35 +90,77 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         "WebShareEnabled", "WebShareFileAPIEnabled", "AsyncClipboardAPIEnabled", "NotificationsEnabled", "SpeechRecognitionEnabled",
         "GeolocationAPIEnabled", "WebAuthenticationEnabled", "WebAuthenticationASEnabled", "DigitalCredentialsEnabled",
         "ServiceWorkersEnabled",
+        // What `takenAway` took away already, as a page loses it on the phone, which a frame's first document still had
+        // (#1334's security read, measured): speech, the wake lock, the media session, and WebKit's paste prompt for a
+        // page's own paste.
+        "SpeechSynthesisAPIEnabled", "ScreenWakeLockAPIEnabled", "MediaSessionEnabled", "DOMPasteAccessRequestsEnabled",
+        // WebKit's connection ahead of a clicked link (#1334's security read, measured): what the link guards cannot stop
+        // when a page changes a link's address after they have read it, or clicks one where they never run. Off, a
+        // clicked link is connected to only once the navigation delegate allows it, which it never does for another host.
+        "LinkPreconnect",
     ]
 
-    /// Turns `switchedOff` off in `preferences`, and says which of them are off now.
+    /// Turns `switchedOff` off in `preferences`, and says which of them are off now. Every call it makes to WebKit is
+    /// one it is not given publicly, so each is first looked up with its types (`answers`): a WebKit that lacks one, or
+    /// gives it another shape, has that switch missing, which is said and leaves `takenAway` to stand; it never crashes.
     @discardableResult
     public static func switchOff(_ preferences: WKPreferences) -> [String] {
+        let list = NSSelectorFromString("_features")
+        guard answers(WKPreferences.self, list, returning: "@", taking: []),
+              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [Any] else { return [] }
+        return switchOff(preferences, among: features)
+    }
+
+    /// The same with the list of WebKit's features given: pi2-presented-check feeds it features and preferences of
+    /// another shape, to see each skipped, never called.
+    @discardableResult
+    public static func switchOff(_ preferences: AnyObject, among features: [Any]) -> [String] {
         typealias SetEnabled = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
         typealias IsEnabled = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
-        let list = NSSelectorFromString("_features"), set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:")
-        guard WKPreferences.responds(to: list), preferences.responds(to: set), preferences.responds(to: get),
-              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [NSObject] else { return [] }
-        let setEnabled = unsafeBitCast(preferences.method(for: set), to: SetEnabled.self)
-        let isEnabled = unsafeBitCast(preferences.method(for: get), to: IsEnabled.self)
+        let set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:"), key = NSSelectorFromString("key")
+        guard answers(preferences, set, returning: "v", taking: ["B", "@"]), answers(preferences, get, returning: "B", taking: ["@"]),
+              let type = object_getClass(preferences) else { return [] }
+        let setEnabled = unsafeBitCast(class_getMethodImplementation(type, set), to: SetEnabled.self)
+        let isEnabled = unsafeBitCast(class_getMethodImplementation(type, get), to: IsEnabled.self)
         var off: [String] = []
-        for feature in features {
-            guard let key = feature.value(forKey: "key") as? String, switchedOff.contains(key) else { continue }
+        for item in features {
+            guard let feature = item as? NSObject, answers(feature, key, returning: "@", taking: []),
+                  let name = feature.perform(key)?.takeUnretainedValue() as? String, switchedOff.contains(name) else { continue }
             setEnabled(preferences, set, false, feature)
-            if !isEnabled(preferences, get, feature) { off.append(key) }
+            if !isEnabled(preferences, get, feature) { off.append(name) }
         }
         return off.sorted()
     }
 
+    /// Whether `object` (an instance, or a class for its class methods) has a method for `selector` of these types, as
+    /// the Objective-C runtime writes them: what it returns and each argument after the receiver and the selector. A
+    /// BOOL is `B` on Apple silicon and `c` on Intel; both are taken for `B`.
+    static func answers(_ object: AnyObject, _ selector: Selector, returning: String, taking arguments: [String]) -> Bool {
+        guard object.responds(to: selector), let type = object_getClass(object),
+              let method = class_getInstanceMethod(type, selector),
+              method_getNumberOfArguments(method) == UInt32(2 + arguments.count) else { return false }
+        func plain(_ written: UnsafeMutablePointer<CChar>) -> String {
+            defer { free(written) }
+            let text = String(cString: written).drop { "rnNoORV".contains($0) }
+            return text == "c" ? "B" : String(text)
+        }
+        guard plain(method_copyReturnType(method)) == returning else { return false }
+        for (index, wanted) in arguments.enumerated() {
+            guard let written = method_copyArgumentType(method, UInt32(index + 2)), plain(written) == wanted else { return false }
+        }
+        return true
+    }
+
     /// A world made from the configuration class `type` with its switch `key` on, by WebKit's factory `factory`; nil if
-    /// any of them is missing, or the switch did not take.
+    /// any of them is missing, has another shape, or the switch did not take. Each is looked up with its types first.
     private static func openShadowRootWorld(_ type: String, _ key: String, _ factory: String) -> WKContentWorld? {
         let make = NSSelectorFromString(factory)
-        guard let configurationType = NSClassFromString(type) as? NSObject.Type, WKContentWorld.responds(to: make) else { return nil }
-        let configuration = configurationType.init()
         let setter = NSSelectorFromString("set" + key.prefix(1).uppercased() + key.dropFirst() + ":")
-        guard configuration.responds(to: setter) else { return nil }
+        let getter = NSSelectorFromString(key)
+        guard let configurationType = NSClassFromString(type) as? NSObject.Type,
+              answers(WKContentWorld.self, make, returning: "@", taking: ["@"]) else { return nil }
+        let configuration = configurationType.init()
+        guard answers(configuration, setter, returning: "v", taking: ["B"]), answers(configuration, getter, returning: "B", taking: []) else { return nil }
         configuration.setValue(true, forKey: key)
         guard (configuration.value(forKey: key) as? Bool) == true else { return nil }
         return WKContentWorld.perform(make, with: configuration)?.takeUnretainedValue() as? WKContentWorld

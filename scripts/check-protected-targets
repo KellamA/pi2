@@ -75,18 +75,22 @@ TARGETS=(
 	'PeerKit|regular|[]|[]|[]'
 	'pi2-peer|executable|[]|["PeerKit"]|[]'
 	'pi2-peer-check|executable|[]|["PeerKit"]|[]'
+	# The check that holds the walls of the Mac's window a presented page runs in (#1328, from #1334's security read): a
+	# target built from its folder, or a setting given it, could weaken it unreviewed. TranscriptKit, which it checks, is
+	# no owner's target: the walls' files in it are the owner's by path (.github/CODEOWNERS).
+	'pi2-presented-check|executable|[]|["TranscriptKit"]|[]'
 )
 # The protected targets no product of the package may name: the checks (a library or executable product would hand the
 # test-only entry points, or a stand-in for the checks, to whatever builds on the package) and pi² Remote, which runs
 # only as the engine's own child inside the app's bundle (a product would hand it to the iPhone app's project).
 # The engine's helper and its check (#1090) neither: the helper runs only as the app's Contents/MacOS/pi2-peer.
-NO_PRODUCT='["pi2-remote-check","pi2-remote-fuzz","pi2-relay-check","pi2-remote","pi2-remote-helper","pi2-remote-helper-check","pi2-peer","pi2-peer-check"]'
+NO_PRODUCT='["pi2-remote-check","pi2-remote-fuzz","pi2-relay-check","pi2-remote","pi2-remote-helper","pi2-remote-helper-check","pi2-peer","pi2-peer-check","pi2-presented-check"]'
 # The targets that may depend on pi² Remote's code: its program, its check and the fuzzer; and nothing on any of those
 # three, which carry its code with them (a target depending on the fuzzer could import pi² Remote's code through it).
 # The same for what tells the engine whether a connection is the app's (#1123): PeerKit only for the helper and its
 # check, which are its users today, and nothing on either of them.
 USERS='{"pi2-remote":["pi2-remote-helper","pi2-remote-helper-check","pi2-remote-fuzz"],"pi2-remote-helper":[],"pi2-remote-helper-check":[],"pi2-remote-fuzz":[],
-	"PeerKit":["pi2-peer","pi2-peer-check"],"pi2-peer":[],"pi2-peer-check":[]}'
+	"PeerKit":["pi2-peer","pi2-peer-check"],"pi2-peer":[],"pi2-peer-check":[],"pi2-presented-check":[]}'
 # The Swift tools version the owner reviewed: a new one can change what a description means, and is the owner's.
 TOOLS_VERSION='6.0.0'
 # The packages app/Package.swift may depend on, by address. A new one is the owner's to allow.

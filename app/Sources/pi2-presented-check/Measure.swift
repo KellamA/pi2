@@ -11,8 +11,9 @@
 // address of the local network, link-local, or a `.local` name (macOS's default exceptions to a proxy, where WebKit may
 // go around the page's dead-end proxy as it does for this Mac's own address), and to what. Over http only, so that a
 // connection opened ahead sends nothing (#1309 measured that for 127.0.0.1); every navigation is cancelled. It refuses
-// to run without an address, with a name other than a `.local` one, and with a `.local` name unless told
-// `--local-name-may-prompt`. Two parts: the dead-end proxy alone (a plain web view with the walled view's proxy setting,
+// to run without an address, with an address that is not this Mac's own, private (10/8, 172.16/12, 192.168/16),
+// link-local (169.254/16, fe80::/10) or unique-local (fc00::/7), with a name other than a `.local` one, and with a
+// `.local` name unless told `--local-name-may-prompt`. Two parts: the dead-end proxy alone (a plain web view with the walled view's proxy setting,
 // pointed at a recorder on 127.0.0.1 in place of the dead end, and a navigation delegate that cancels everything, its
 // link clicked as the person would), which says whether WebKit gives that address to the proxy or goes around it; and
 // the presented view itself, as the app makes it, with every way a page has been seen to make WebKit connect ahead. What
@@ -73,6 +74,10 @@ func measurement(_ arguments: [String]) async -> Int32? {
             print("\(address) is not an address written as numbers or a .local name. Nothing was run.")
             return 2
         }
+        if (isFour || isSix) && !isLocal(four: isFour ? four : nil, six: isSix ? six : nil) {
+            print("\(address) is not this Mac's own (127/8, ::1), private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10) or unique-local (fc00::/7): this measures the local network, and reaches nothing beyond it. Nothing was run.")
+            return 2
+        }
         if isLocalName && !arguments.contains("--local-name-may-prompt") {
             print("\(address) is a .local name: looking it up may put up macOS's Local Network alert for the program held responsible (\(responsibleProcess())). Add --local-name-may-prompt to run it. Nothing was run.")
             return 2
@@ -81,6 +86,41 @@ func measurement(_ arguments: [String]) async -> Int32? {
         return await measureLan(host: isSix ? "[\(bare)]" : bare, lsofHost: isSix ? "[\(bare)]" : bare, port: port)
     }
     return nil
+}
+
+/// Whether an address is this Mac's own, private, link-local or unique-local: the only ones `--measure-lan` tries.
+func isLocal(four: in_addr?, six: in6_addr?) -> Bool {
+    if let four {
+        let a = UInt32(bigEndian: four.s_addr)
+        let first = a >> 24, second = (a >> 16) & 0xff
+        return first == 127 || first == 10 || (first == 172 && (16...31).contains(second)) || (first == 192 && second == 168)
+            || (first == 169 && second == 254)
+    }
+    if let six {
+        let bytes = withUnsafeBytes(of: six) { Array($0) }
+        let loopback = bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+        return loopback || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80) || bytes[0] & 0xfe == 0xfc
+    }
+    return false
+}
+
+/// What `--measure-lan` takes and refuses, checked with the checks (it connects to nothing: only the addresses are read).
+@MainActor
+func measurementAddresses() async {
+    await group("--measure-lan tries only this Mac's own, private, link-local and unique-local addresses") {
+        func local(_ text: String) -> Bool {
+            var four = in_addr(), six = in6_addr()
+            if inet_pton(AF_INET, text, &four) == 1 { return isLocal(four: four, six: nil) }
+            if inet_pton(AF_INET6, text, &six) == 1 { return isLocal(four: nil, six: six) }
+            return false
+        }
+        for address in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.1", "169.254.10.10", "::1", "fe80::1", "febf::1", "fc00::1", "fdff::1"] {
+            check("\(address) is taken", local(address))
+        }
+        for address in ["8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "11.0.0.1", "::", "fec0::1", "2001:db8::1", "::ffff:192.168.1.1", "224.0.0.1"] {
+            check("\(address) is refused", !local(address))
+        }
+    }
 }
 
 // MARK: The local network

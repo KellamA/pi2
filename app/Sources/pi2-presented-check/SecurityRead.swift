@@ -161,6 +161,112 @@ func hiddenLinks(listener: Listener, net: String) async {
     }
 }
 
+/// Ways a page makes WebKit follow a link the guards have looked at, or one they never see, measured by #1334's security
+/// read on macOS 27.2 with both guards in place: each opened a connection to 127.0.0.1 ahead of the click, with no
+/// request sent, until WebKit's own connection ahead was switched off (`LinkPreconnect` in `PresentedPageView.switchedOff`).
+func connectedAheadWays(_ net: String) -> [(name: String, body: String, person: Bool)] {
+    let fills = "style=\"display:block;position:fixed;inset:0\""
+    let frame = "<iframe id=s srcdoc=\"<p>s</p>\"></iframe>"
+    return [
+        ("a link whose address the page rewrites in its own click listener, its click() called",
+         "<a id=a href=\"#here\">x</a><script>const a = document.getElementById('a'); a.addEventListener('click', () => a.setAttribute('href', '\(net)/rewritten-click')); a.click();</script>", false),
+        ("a link whose address the page rewrites in its own click listener, the person's click",
+         "<a id=a href=\"#here\" \(fills)>x</a><script>const a = document.getElementById('a'); a.addEventListener('click', () => a.setAttribute('href', '\(net)/rewritten-person'));</script>", true),
+        ("a link the page rewrites from a later capture listener on the window, the person's click",
+         "<a id=a href=\"#here\" \(fills)>x</a><script>const a = document.getElementById('a'); addEventListener('click', () => a.setAttribute('href', '\(net)/rewritten-window'), true);</script>", true),
+        ("a link in no document, clicked with click() taken from a frame's first document",
+         "\(frame)<script>const w = document.getElementById('s').contentWindow; const click = w.HTMLElement.prototype.click; const a = document.createElement('a'); a.href = '\(net)/detached-first'; click.call(a);</script>", false),
+        ("a link inside a frame's first document, target _blank, its own click()",
+         "\(frame)<script>const d = document.getElementById('s').contentDocument; const a = d.createElement('a'); a.href = '\(net)/first-blank'; a.target = '_blank'; (d.body ?? d.documentElement).append(a); a.click();</script>", false),
+        ("a click that cannot be cancelled, sent with a frame's first document's dispatchEvent, the address put back by the page",
+         "\(frame)<a id=a href=\"\(net)/put-back\">x</a><script>const w = document.getElementById('s').contentWindow; const a = document.getElementById('a'); a.addEventListener('click', () => { if (!a.hasAttribute('href')) a.setAttribute('href', '\(net)/put-back'); }); w.EventTarget.prototype.dispatchEvent.call(a, new w.MouseEvent('click', { bubbles: true, cancelable: false }));</script>", false),
+    ]
+}
+
+@MainActor
+func connectedAhead(listener: Listener, net: String) async {
+    await group("no clicked link is connected to ahead, whatever the page does to it or wherever it clicks it (#1334's read)") {
+        let off = PresentedPageView.switchOff(WKPreferences()).contains("LinkPreconnect")
+        if !off {
+            var newer = false
+            if #available(macOS 27.0, *) { newer = true }
+            check("from macOS 27, WebKit has its switch for the connection ahead of a link", !newer)
+            info("this WebKit has no switch for the connection ahead of a link: what follows is measured, not held")
+        }
+        for (index, way) in connectedAheadWays(net).enumerated() {
+            let page = "<!doctype html><html><head><style>body { margin: 0 }</style></head><body>\(way.body)</body></html>"
+            let plainBefore = listener.counts
+            await control(page, base: URL(string: net + "/")!) { view in
+                _ = await until("the plain page loads") { await js(view, "return document.readyState") as? String == "complete" }
+                if way.person { personClicks(view) }
+                try? await Task.sleep(for: .seconds(2))
+            }
+            check("the control: \(way.name) reaches 127.0.0.1 in a plain view", listener.counts.connections > plainBefore.connections)
+
+            let files = folder("connected-ahead-\(index)", ["index.html": html(page)])
+            let before = listener.counts
+            if way.person {
+                guard let (window, view) = await live(files) else { continue }
+                personClicks(view)
+                try? await Task.sleep(for: .seconds(2))
+                close(window, view)
+            } else {
+                _ = await PresentedPageDrawing.draw(page: files.manifest(), source: files) { _ in try? await Task.sleep(for: .seconds(2)) }
+            }
+            let after = listener.counts
+            let reached = after.connections - before.connections
+            if off {
+                check("\(way.name): no connection reached 127.0.0.1, not even one ahead", reached == 0, "\(reached) connections, paths \(after.paths.dropFirst(before.paths.count))")
+            } else {
+                info("\(way.name): \(reached) connections reached 127.0.0.1")
+            }
+        }
+    }
+}
+
+/// The switches are found with WebKit's calls that are not public, each looked up with its types first: a feature or a
+/// preferences object of another shape is skipped and never called, and nothing is thrown.
+@MainActor
+func switchShapes() async {
+    await group("WebKit's switches: a feature or a preferences object of another shape is skipped, never called") {
+        let preferences = StandInPreferences()
+        let features: [Any] = [NSObject(), "WebShareEnabled", OddFeature(), StandInFeature("NotOurs"), StandInFeature("WebShareEnabled")]
+        let off = PresentedPageView.switchOff(preferences, among: features)
+        check("of features with no key, a key that is not text, one not on the list and one on it, only the last is switched off",
+              off == ["WebShareEnabled"] && preferences.switched == ["WebShareEnabled"], "\(off), switched \(preferences.switched)")
+        let other = OtherShapePreferences()
+        let none = PresentedPageView.switchOff(other, among: [StandInFeature("WebShareEnabled")])
+        check("preferences whose switch takes another type: nothing is switched, nothing called", none.isEmpty && !other.called)
+        check("something that has no switches at all: nothing", PresentedPageView.switchOff(NSObject(), among: [StandInFeature("WebShareEnabled")]).isEmpty)
+    }
+}
+
+/// Stand-ins for WebKit's features and preferences, of the shape the switch code expects and of others.
+final class StandInFeature: NSObject {
+    @objc let key: String
+    init(_ key: String) { self.key = key }
+}
+
+final class OddFeature: NSObject {
+    @objc let key: NSNumber = 7
+}
+
+final class StandInPreferences: NSObject {
+    var switched: [String] = []
+    @objc func _setEnabled(_ enabled: Bool, forFeature feature: AnyObject) {
+        if !enabled, let feature = feature as? StandInFeature { switched.append(feature.key) }
+    }
+    @objc func _isEnabled(forFeature feature: AnyObject) -> Bool {
+        !((feature as? StandInFeature).map { switched.contains($0.key) } ?? false)
+    }
+}
+
+final class OtherShapePreferences: NSObject {
+    var called = false
+    @objc func _setEnabled(_ enabled: String, forFeature feature: AnyObject) { called = true }
+    @objc func _isEnabled(forFeature feature: AnyObject) -> Bool { called = true; return true }
+}
+
 /// An honest page with closed shadow roots, as a mockup's components may be, loses nothing to the guard: the person's
 /// click on a checkbox in one still checks it, an http link in one is stopped and said as any other, and a link to the
 /// page's own next page in one is followed.
@@ -203,6 +309,9 @@ let refusedEverywhere = [
     "navigator.share", "navigator.canShare", "navigator.clipboard", "Clipboard", "Notification", "webkitSpeechRecognition",
     "SpeechRecognition", "navigator.geolocation", "Geolocation", "navigator.credentials", "CredentialsContainer",
     "PublicKeyCredential", "IdentityCredential", "DigitalCredential", "navigator.serviceWorker", "ServiceWorkerRegistration",
+    // What the page loses as on the phone that WebKit has a switch for (#1334's security read): speech, the wake lock,
+    // the media session, and the page's own paste (asked with `queryCommandSupported`, which calls nothing).
+    "speechSynthesis", "SpeechSynthesisUtterance", "navigator.wakeLock", "WakeLock", "navigator.mediaSession", "command.paste",
 ]
 
 @MainActor
