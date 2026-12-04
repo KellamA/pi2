@@ -88,7 +88,7 @@ While a pull request is open, every commit you push to its branch joins it. So d
 
 - Release, tag, or change the version (`app/VERSION`), or change a section of `CHANGELOG.md` for a version already released.
 - Touch the installed pi², its engine, its data folder (apart from your worktree), its Keychain service or its login item, call a model provider, or stop a process by name. [Testing safely](../CONTRIBUTING.md#rules) has these rules in full.
-- Run `/usr/bin/security` yourself, in any form, or remove folders from the temporary folder by their time or a pattern. What a stopped test left goes with `scripts/clean-test-leftovers` ([Testing safely](../CONTRIBUTING.md#rules)).
+- Run `/usr/bin/security` yourself, in any form, or remove folders from the temporary folder by their time or a pattern. What a stopped test left goes with `scripts/clean-test-leftovers`. The engine's tests are not that: each removes only its own test service's items, through `security`, so `npm run test:worker` in `engine/` may run on a Mac in real use, and `test/credentials.ts` may not ([Testing safely](../CONTRIBUTING.md#rules)).
 - Read, list, print or use the owner's keys folder `~/.pi2-keys` or the variables it sets (`PI2_ASC_*`, `CLOUDFLARE_*`, `APNS_*`). `scripts/iphone-release` is run by the owner alone; an agent runs only its test, `scripts/test-iphone-release`. A task that seems to need a key stops and says so.
 - Push to `main` directly, or force-push anything.
 
