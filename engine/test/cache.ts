@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { refusedForCache } from "../src/cache.ts";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -45,7 +45,7 @@ function step(name: string): void {
 // ---- A real engine, and a stand-in Anthropic endpoint
 
 const home = mkdtempSync(join(tmpdir(), "pi2-cache-"));
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-cache-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-cache-${process.pid}`);
 process.on("exit", () => {
 	rmSync(home, { recursive: true, force: true });
 	// The endpoint has no key, so nothing should be there; make sure.

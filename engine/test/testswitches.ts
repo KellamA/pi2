@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATALOG, KEEP_FREE_BYTES } from "../src/localcatalog.ts";
 import { ignoredLine, TEST_SWITCHES } from "../src/testswitches.ts";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const source = join(import.meta.dirname, "..", "src");
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-switches-")));
@@ -143,7 +143,7 @@ class Client extends EngineClient {
 async function start(name: string, main: string, extra: Record<string, string> = {}): Promise<{ client: Client; engine: ChildProcess; home: string; log: () => string }> {
 	const home = join(work, `${name}-home`);
 	mkdirSync(home);
-	const service = `dev.pi2.credentials.test-switches-${name}-${process.pid}`;
+	const service = testKeychain(`dev.pi2.credentials.test-switches-${name}-${process.pid}`);
 	services.push(service);
 	const logPath = join(home, "engine.log");
 	const log = openSync(logPath, "a");

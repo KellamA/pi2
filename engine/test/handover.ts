@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { chatFileName, chatHandover, handoverAttachments } from "../src/handover.ts";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -102,7 +102,7 @@ step("pictures are left out for a model that cannot see them, and only the last 
 const home = mkdtempSync(join(tmpdir(), "pi2-hand-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-hand-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-handover-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-handover-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_DEMO_TEXT_MODEL: "1" };

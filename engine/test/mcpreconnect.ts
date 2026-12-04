@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpServers } from "../src/mcp.ts";
 import { socketPathFor } from "../src/socket.ts";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -228,7 +228,7 @@ try {
 	mkdirSync(home);
 	writeFileSync(join(home, "mcp.json"), JSON.stringify([serverConfig("e", "E")]));
 	const engine = spawn(process.execPath, [main], {
-		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-mcpreconnect", PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "1000" },
+		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-mcpreconnect-${process.pid}`), PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "1000" },
 		stdio: ["ignore", "ignore", "inherit"],
 	});
 	engines.push(engine);

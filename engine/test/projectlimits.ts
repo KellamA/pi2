@@ -10,7 +10,7 @@ import { GONE } from "../src/needs.ts";
 import { localMidnight, uncovered } from "../src/projectlimits.ts";
 import { defaultProjectSettings, type LimitReading } from "../src/projects.ts";
 import { conversationSpend } from "../src/projectspend.ts";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-pl-"));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
@@ -33,7 +33,7 @@ function plan(used?: number, resetsAt = reset, weekly?: number): void {
 	writeFileSync(reading, JSON.stringify([view]));
 }
 plan();
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-projectlimits-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-projectlimits-${process.pid}`);
 const startEngine = () => spawn(process.execPath, ["--import", preload, main], { env: {
 	...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_APP_BUNDLE: bundle, PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COST: "10000", PI2_DEMO_TOKENS_PER_SECOND: "100000",
 }, stdio: ["ignore", "ignore", "inherit"] });

@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CHAT_MEMORY_TOOLS } from "../src/knowledge.ts";
-import { EngineClient, leaveOut, standInApp, stop } from "./patience.ts";
+import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 // The agents' notes chat mode reads are the templates' own (docs/projects.md, 9.7), which a conversation writes and is
 // given only in no project: the agent's conversations here are such ones, their carried project deleted (`leaveOut`), as
@@ -25,7 +25,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 
 const home = mkdtempSync(join(tmpdir(), "pi2-chatmemory-"));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-chatmemory-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-chatmemory-${process.pid}`);
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE };

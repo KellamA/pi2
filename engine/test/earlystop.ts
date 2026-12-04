@@ -11,7 +11,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { socketPathFor } from "../src/socket.ts";
-import { listening, PATIENT_MS, running, stop, until } from "./patience.ts";
+import { listening, PATIENT_MS, running, stop, testKeychain, until } from "./patience.ts";
 
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-earlystop-")));
 const home = join(scratch, "home");
@@ -37,7 +37,7 @@ const stillRunning = (pid: number, part: string): boolean => {
 
 function startEngine(env: NodeJS.ProcessEnv) {
 	const engine = spawn(process.execPath, [main], {
-		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-earlystop", PI2_DEMO_TOKENS_PER_SECOND: "1000", ...env },
+		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-earlystop-${process.pid}`), PI2_DEMO_TOKENS_PER_SECOND: "1000", ...env },
 		stdio: ["ignore", "ignore", "pipe"],
 	});
 	engines.push(engine);

@@ -1,0 +1,276 @@
+#!/bin/bash
+# Checks scripts/clean-test-leftovers (#1311) in a temporary folder of its own, with a stand-in for security
+# (CLEAN_TEST_LEFTOVERS_TEST) that writes down every call and keeps its "items" in files, so that no Keychain is read or
+# changed, and a stand-in for ps that says which pids are running from a list the test keeps, so that its verdicts are
+# the test's own wherever the real ps cannot run: what it removes for the record of a stopped run, what it leaves (a
+# run still going, no record), every record it refuses whole (a service that is not a test's, the person's own among
+# them; a folder outside the temporary folder, of another run, a link; a record that is a link, or not one), a ps that
+# fails, is missing or answers nonsense, which keeps the record of a run still going, and a security that fails or does
+# not answer in time, which keeps the record.
+#
+#   scripts/test-clean-test-leftovers
+#
+# Needs only bash; runs on Linux too. engine/test/leftovers.ts checks the same script on records the engine's own test
+# helper wrote.
+
+set -uo pipefail
+export LC_ALL=C
+
+script="$(cd -P -- "$(dirname -- "$0")" && pwd -P)/clean-test-leftovers"
+T=$(mktemp -d "${TMPDIR:-/tmp}/test-clean-test-leftovers.XXXXXX") || exit 1
+T=$(cd -P -- "$T" && pwd -P)
+trap 'rm -rf -- "$T"' EXIT
+
+failures=0
+pass() { echo "ok: $*"; }
+bad() {
+	echo "FAIL: $*" >&2
+	failures=$((failures + 1))
+}
+
+# The stand-in: answers delete-generic-password -s <service> as security does, from $T/items/<service>, which holds how
+# many items the service has; anything else it is asked fails, and every call is written to $T/calls.
+mkdir -p "$T/stand-in/bin" "$T/items"
+cat >"$T/stand-in/bin/security" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$T/calls"
+[[ \$# == 3 && \$1 == delete-generic-password && \$2 == -s ]] || exit 1
+file="$T/items/\$3"
+[[ -f \$file ]] || exit 44
+n=\$(cat "\$file")
+[[ \$n == locked ]] && exit 36
+[[ \$n == stuck ]] && exec sleep 600
+((n > 0)) || exit 44
+echo \$((n - 1)) >"\$file"
+EOF
+chmod +x "$T/stand-in/bin/security"
+# The stand-in ps: answers ps -p <pid> -o pid= from $T/live, the pids the test calls running, or as $T/ps-mode says.
+cat >"$T/stand-in/bin/ps" <<EOF
+#!/bin/bash
+[[ \$# == 4 && \$1 == -p && \$3 == -o && \$4 == pid= ]] || { echo "ps: not asked as clean-test-leftovers asks" >&2; exit 2; }
+case \$(cat "$T/ps-mode" 2>/dev/null) in
+fail) echo "ps: Operation not permitted" >&2; exit 2 ;;
+nonsense) echo "  PID TTY"; exit 0 ;;
+esac
+grep -qx "\$2" "$T/live" 2>/dev/null || exit 1
+printf '%5s\n' "\$2"
+EOF
+chmod +x "$T/stand-in/bin/ps"
+: >"$T/live"
+
+tmp=$T/tmp
+records=$tmp/pi2-test-records
+out=
+status=0
+clean() { # clean [<arguments>...]: runs the script on the stand-in, its output in $out and its exit status in $status
+	: >"$T/calls"
+	# The stand-ins are first on PATH too, so that a script that ran "ps" from PATH would meet the same answers.
+	out=$(PATH="$T/stand-in/bin:$PATH" CLEAN_TEST_LEFTOVERS_TEST="$T/stand-in" CLEAN_TEST_LEFTOVERS_LIMIT=5 TMPDIR="$tmp" "$script" "$@" 2>&1)
+	status=$?
+}
+calls() { cat "$T/calls"; }
+says() { [[ $out == *"$1"* ]]; }
+
+# A pid that no process has: one this test started, and that has ended.
+dead_pid() {
+	local pid
+	bash -c 'exit 0' &
+	pid=$!
+	wait "$pid"
+	echo "$pid"
+}
+# record <pid> <lines...>: a record as engine/test/patience.ts writes it, in $records, named after the pid; prints its path.
+record() {
+	local pid=$1 path
+	shift
+	mkdir -p "$records"
+	chmod 700 "$records"
+	path=$records/run-$pid-0123456789ab
+	{
+		echo "pi2 test record 1"
+		echo "pid $pid"
+		local line
+		for line in "$@"; do echo "$line"; done
+	} >"$path"
+	echo "$path"
+}
+# folder <pid> <what>: a stand-in folder of that run's, as patience.ts names one; prints its path.
+folder() {
+	local path=$tmp/pi2-$2-$1-Ab12Cd
+	mkdir -p "$path/inside"
+	echo "$path"
+}
+
+mkdir -p "$tmp"
+
+# ---- Nothing to do ----
+clean
+if ((status == 0)) && says "nothing to remove" && [[ -z $(calls) ]]; then pass "no folder of records: nothing removed, security never run"; else bad "no folder of records: exit $status, $out, calls: $(calls)"; fi
+mkdir -p "$records"
+clean
+if ((status == 0)) && says "nothing to remove" && [[ -z $(calls) ]] && [[ ! -e $records ]]; then pass "an empty folder of records: nothing removed, and the empty folder taken away"; else bad "an empty folder of records: exit $status, $out"; fi
+
+# ---- A stopped run's record ----
+pid=$(dead_pid)
+a=dev.pi2.credentials.test-sidechat-$pid
+b=dev.pi2.credentials.test-other-$pid
+c=dev.pi2.credentials.test-$pid
+echo 2 >"$T/items/$a"
+echo 0 >"$T/items/$b"
+echo 1 >"$T/items/$c"
+# Another service's item, which no record names, and a folder of another run: neither is touched.
+echo 1 >"$T/items/dev.pi2.credentials.test-1314"
+other=$(folder 99999999 stand-in-app)
+app=$(folder "$pid" stand-in-app)
+awake=$(folder "$pid" awake-stand-in)
+path=$(record "$pid" "service $a" "service $b" "folder $app" "folder $awake" "folder $tmp/pi2-stand-in-app-$pid-gone00")
+touch "$records/.run-$pid-0123456789ab.new"
+clean
+want="delete-generic-password -s $a
+delete-generic-password -s $a
+delete-generic-password -s $a
+delete-generic-password -s $b"
+if ((status == 0)) && [[ $(calls) == "$want" ]]; then pass "a stopped run's services: each removed by its exact name, one item at a time until none is left, and nothing else asked of security"; else bad "a stopped run's services: exit $status, calls: $(calls)"$'\n'"$out"; fi
+if [[ $(cat "$T/items/$a") == 0 && $(cat "$T/items/$c") == 1 && $(cat "$T/items/dev.pi2.credentials.test-1314") == 1 ]]; then pass "the items of services no record names are left"; else bad "items of services no record names were touched"; fi
+if [[ ! -e $app && ! -e $awake && -d $other ]]; then pass "the run's folders removed, another run's kept"; else bad "folders: app $([[ -e $app ]] && echo kept), awake $([[ -e $awake ]] && echo kept), other $([[ -d $other ]] || echo removed)"; fi
+if [[ ! -e $path ]] && says "Removed 2 Keychain item(s) of $a" && says "No Keychain item was left under $b" && says "Removed the folder $app" && says "Removed the folder $awake" && says "Removed the record run-$pid-"; then pass "it prints what it removed, and removes the record"; else bad "what it printed: $out"; fi
+if [[ -e $records/.run-$pid-0123456789ab.new ]] && ! says ".new"; then pass "a record still being written (a dot file) is passed over"; else bad "the dot file: $out"; fi
+rm -f "$records/.run-$pid-0123456789ab.new"
+clean
+if ((status == 0)) && says "nothing to remove" && [[ -z $(calls) ]] && [[ ! -e $records ]]; then pass "run again: nothing left to do, and the empty folder of records taken away"; else bad "run again: exit $status, $out"; fi
+
+# ---- A run still going ----
+# This test's own pid, which is running, and which the stand-in ps says is.
+echo $$ >"$T/live"
+echo 1 >"$T/items/dev.pi2.credentials.test-running-$$"
+live=$(folder $$ stand-in-app)
+path=$(record $$ "service dev.pi2.credentials.test-running-$$" "folder $live")
+clean
+if ((status == 0)) && [[ -z $(calls) && -f $path && -d $live ]] && says "still going"; then pass "the record of a run still going is left, and so is what it names"; else bad "a run still going: exit $status, $out, calls: $(calls)"; fi
+# A ps that cannot tell: the record of that same run still going is kept, and the script says so and fails.
+ps_cannot() { # ps_cannot <what> <what it should say>
+	clean
+	if ((status == 1)) && [[ -z $(calls) && -f $path && -d $live && $(cat "$T/items/dev.pi2.credentials.test-running-$$") == 1 ]] && says "could not tell whether the run with pid $$ is over" && says "$2"; then
+		pass "$1: the record of a run still going is kept, nothing removed, and the script says why and exits 1"
+	else
+		bad "$1: exit $status, calls: $(calls)"$'\n'"$out"
+	fi
+}
+echo fail >"$T/ps-mode"
+ps_cannot "a ps that fails" "exited 2 and said: ps: Operation not permitted"
+echo nonsense >"$T/ps-mode"
+ps_cannot "a ps that answers nonsense" "exited 0 and said:   PID TTY"
+rm -f "$T/ps-mode"
+mv "$T/stand-in/bin/ps" "$T/ps-away"
+ps_cannot "a ps that is not there" "exited 127"
+mv "$T/ps-away" "$T/stand-in/bin/ps"
+: >"$T/live"
+rm -rf -- "$path" "$live"
+
+# ---- Records refused whole ----
+refused() { # refused <what> <what it should say> <record lines...>
+	local what=$1 want=$2 pid kept path
+	shift 2
+	pid=$(dead_pid)
+	echo 1 >"$T/items/dev.pi2.credentials.test-kept-$pid"
+	kept=$(folder "$pid" stand-in-app)
+	local lines=() line
+	for line in "$@"; do lines+=("${line//PID/$pid}"); done
+	path=$(record "$pid" "service dev.pi2.credentials.test-kept-$pid" "folder $kept" "${lines[@]}")
+	clean
+	if ((status == 1)) && [[ -z $(calls) && -f $path && -d $kept ]] && says "$want" && says "Nothing it names was removed"; then
+		pass "refused whole, nothing removed and the record kept: $what"
+	else
+		bad "$what: exit $status, calls: $(calls)"$'\n'"$out"
+	fi
+	rm -rf -- "$path" "$kept"
+}
+refused "the person's own service" "not a test's: 'dev.pi2.credentials'" "service dev.pi2.credentials"
+refused "a development build's service" "not a test's" "service dev.pi2.credentials.dev"
+refused "the bare test name" "not a test's" "service dev.pi2.credentials.test"
+refused "a name with a pattern in it" "not a test's" "service dev.pi2.credentials.test-*"
+refused "a name with a space" "not a test's" "service dev.pi2.credentials.test-a b"
+refused "another app's service" "not a test's" "service com.example.test-PID"
+refused "an empty service" "not a test's" "service"
+refused "a folder outside the temporary folder" "outside" "folder $T/pi2-stand-in-app-PID-Ab12Cd"
+refused "a folder with .. in it" "not one of that run's own" "folder $tmp/../pi2-stand-in-app-PID-Ab12Cd/.."
+refused "a folder of another run" "not one of that run's own" "folder $tmp/pi2-stand-in-app-1-Ab12Cd"
+refused "a folder not named as a test's" "not one of that run's own" "folder $tmp/Documents"
+refused "the temporary folder itself" "not one of that run's own" "folder $tmp"
+refused "a relative folder" "not one of that run's own" "folder pi2-stand-in-app-PID-Ab12Cd"
+refused "an unknown line" "not a record's" "remove /"
+refused "a second pid" "pid line" "pid 1"
+pid=$(dead_pid)
+mkdir -p "$T/elsewhere"
+ln -s "$T/elsewhere" "$tmp/pi2-stand-in-app-$pid-Ab12Cd"
+path=$(record "$pid" "folder $tmp/pi2-stand-in-app-$pid-Ab12Cd")
+clean
+if ((status == 1)) && [[ -L $tmp/pi2-stand-in-app-$pid-Ab12Cd && -d $T/elsewhere && -f $path ]] && says "not a folder of this user's own"; then pass "a folder that is a link is refused, and neither it nor what it points to removed"; else bad "a linked folder: exit $status, $out"; fi
+rm -f -- "$path" "$tmp/pi2-stand-in-app-$pid-Ab12Cd"
+pid=$(dead_pid)
+path=$(record "$pid")
+mv "$path" "$records/run-1-0123456789ab"
+clean
+if ((status == 1)) && says "pid line is not the pid it is named after" && [[ -f $records/run-1-0123456789ab ]]; then pass "a record whose pid is not the one it is named after is refused"; else bad "a renamed record: exit $status, $out"; fi
+rm -f -- "$records/run-1-0123456789ab"
+printf 'service dev.pi2.credentials.test-x\n' >"$records/run-$pid-0123456789ab"
+clean
+if ((status == 1)) && says "does not begin as a record does" && [[ -z $(calls) ]]; then pass "a file that does not begin as a record is refused"; else bad "no header: exit $status, $out"; fi
+rm -f -- "$records/run-$pid-0123456789ab"
+echo "service dev.pi2.credentials.test-x" >"$T/elsewhere/record"
+ln -s "$T/elsewhere/record" "$records/run-$pid-0123456789ab"
+clean
+if ((status == 1)) && says "not a file of this user's own" && [[ -z $(calls) && -f $T/elsewhere/record ]]; then pass "a record that is a link is refused"; else bad "a linked record: exit $status, $out"; fi
+rm -f -- "$records/run-$pid-0123456789ab"
+touch "$records/notes.txt"
+clean
+if ((status == 1)) && says "its name is not a record's" && [[ -f $records/notes.txt ]]; then pass "a file not named as a record is refused and kept"; else bad "a stray file: exit $status, $out"; fi
+rm -f -- "$records/notes.txt"
+rmdir "$records"
+mkdir -p "$T/other-records"
+ln -s "$T/other-records" "$records"
+clean
+if ((status == 1)) && says "not a folder of this user's own" && [[ -z $(calls) ]]; then pass "a folder of records that is a link is refused before anything is read"; else bad "linked folder of records: exit $status, $out"; fi
+rm -f -- "$records"
+
+# ---- security fails ----
+pid=$(dead_pid)
+echo locked >"$T/items/dev.pi2.credentials.test-locked-$pid"
+gone=$(folder "$pid" stand-in-app)
+path=$(record "$pid" "service dev.pi2.credentials.test-locked-$pid" "folder $gone")
+clean
+if ((status == 1)) && [[ -f $path && ! -e $gone ]] && says "could not remove the Keychain items of dev.pi2.credentials.test-locked-$pid (exit 36)"; then pass "security failing keeps the record, says so and exits 1"; else bad "security failing: exit $status, $out"; fi
+echo 1 >"$T/items/dev.pi2.credentials.test-locked-$pid"
+clean
+if ((status == 0)) && [[ ! -e $path ]] && says "Removed 1 Keychain item(s) of dev.pi2.credentials.test-locked-$pid"; then pass "and a later run removes what is left"; else bad "after security answers again: exit $status, $out"; fi
+pid=$(dead_pid)
+echo stuck >"$T/items/dev.pi2.credentials.test-stuck-$pid"
+path=$(record "$pid" "service dev.pi2.credentials.test-stuck-$pid")
+clean
+if ((status == 1)) && [[ -f $path ]] && says "security did not answer within 0.5 seconds about dev.pi2.credentials.test-stuck-$pid, and was stopped"; then pass "a security that does not answer is stopped at its limit, and the record kept"; else bad "a stuck security: exit $status, $out"; fi
+echo 0 >"$T/items/dev.pi2.credentials.test-stuck-$pid"
+clean
+if ((status == 0)) && [[ ! -e $path ]]; then pass "and a later run, answered, removes the record"; else bad "after the stuck security: exit $status, $out"; fi
+
+# ---- Its own arguments ----
+pid=$(dead_pid)
+named=$T/named
+mkdir -p "$named/pi2-test-records"
+echo 1 >"$T/items/dev.pi2.credentials.test-named-$pid"
+printf 'pi2 test record 1\npid %s\nservice dev.pi2.credentials.test-named-%s\n' "$pid" "$pid" >"$named/pi2-test-records/run-$pid-0123456789ab"
+clean "$named/"
+if ((status == 0)) && [[ ! -e $named/pi2-test-records ]] && says "Removed 1 Keychain item(s) of dev.pi2.credentials.test-named-$pid"; then pass "a temporary folder named on the command line is read in place of TMPDIR"; else bad "a named folder: exit $status, $out"; fi
+clean "$T/missing"
+if ((status == 1)) && says "is not a folder" && [[ -z $(calls) ]]; then pass "a temporary folder that is not there is refused"; else bad "a missing folder: exit $status, $out"; fi
+clean one two
+if ((status == 2)) && [[ -z $(calls) ]]; then pass "two folders are refused"; else bad "two arguments: exit $status"; fi
+clean --pattern
+if ((status == 2)) && [[ -z $(calls) ]]; then pass "an option it does not know is refused"; else bad "an unknown option: exit $status"; fi
+out=$(CLEAN_TEST_LEFTOVERS_TEST="$T/missing" TMPDIR="$tmp" "$script" 2>&1)
+if (($? == 1)) && [[ $out == *"CLEAN_TEST_LEFTOVERS_TEST is not a folder"* ]]; then pass "a stand-in that is not there is refused, rather than the real security run"; else bad "a missing stand-in: $out"; fi
+
+if ((failures > 0)); then
+	echo "$failures failed" >&2
+	exit 1
+fi
+echo "All passed."

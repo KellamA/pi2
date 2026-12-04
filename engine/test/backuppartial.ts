@@ -16,7 +16,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, r
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OWNER, RECORD, restoreBackup } from "../src/backup.ts";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-backup-partial-")));
@@ -25,7 +25,7 @@ const chosen = join(work, "chosen");
 mkdirSync(home);
 mkdirSync(chosen);
 const gate = join(work, "backup-gate");
-const service = `dev.pi2.credentials.test-backup-partial-${process.pid}`;
+const service = testKeychain(`dev.pi2.credentials.test-backup-partial-${process.pid}`);
 const app = standInApp();
 const engines: ChildProcess[] = [];
 process.on("exit", () => {

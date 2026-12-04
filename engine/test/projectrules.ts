@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProjectRule } from "../src/projectrules.ts";
 import { PROJECT_ARCHIVED } from "../src/projects.ts";
-import { EngineClient, leaveOut, standInApp, stop } from "./patience.ts";
+import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -16,7 +16,7 @@ const gate = join(home, "summary");
 writeFileSync(join(home, "CLAUDE.md"), "Keep this fixture separate from the project rules.\n");
 const demo = { provider: "demo", modelId: "demo-1" };
 const start = () => spawn(process.execPath, [join(import.meta.dirname, "../src/main.ts")], {
-	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-projectrules-${process.pid}`, PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "100000", PI2_DEMO_COMPACTION_GATE: gate },
+	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-projectrules-${process.pid}`), PI2_LOGIN_SHELL: "off", PI2_DEMO_TOKENS_PER_SECOND: "100000", PI2_DEMO_COMPACTION_GATE: gate },
 	stdio: ["ignore", "ignore", "inherit"],
 });
 let engine = start();

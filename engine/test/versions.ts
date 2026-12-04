@@ -8,7 +8,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -30,7 +30,7 @@ process.on("exit", () => {
 
 function startEngine(env: NodeJS.ProcessEnv = {}): ChildProcess {
 	const engine = spawn(process.execPath, [main], {
-		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: `dev.pi2.credentials.test-versions-${process.pid}`, PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COST: "5", ...env },
+		env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-versions-${process.pid}`), PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COST: "5", ...env },
 		stdio: ["ignore", "ignore", "inherit"],
 	});
 	engines.push(engine);

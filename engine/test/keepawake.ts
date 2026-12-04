@@ -23,13 +23,13 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { awakeSettings, keepingAwake, readPower, type AwakeState } from "../src/keepawake.ts";
-import { exited, stop, until, standInApp, EngineClient } from "./patience.ts";
+import { exited, stop, testKeychain, until, standInApp, EngineClient } from "./patience.ts";
 
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 process.env.PI2_LOGIN_SHELL ??= "off";
 // This client changes the setting, which only the app may (#513): a stand-in bundle takes every connection for the app's.
 process.env.PI2_APP_BUNDLE = standInApp();
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-awake-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-awake-${process.pid}`);
 
 // The stand-in for caffeinate: it records its pid, and ends when the engine's process does ($3, the pid the engine
 // passes beside `-w`), whether that process was killed outright or stopped cleanly. The engine stops it directly too,

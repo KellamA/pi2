@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import { createEditTool } from "@earendil-works/pi-durable/tools";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 import { preparedTool, readStringified } from "../src/stringargs.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
@@ -102,7 +102,7 @@ const main = join(import.meta.dirname, "..", "src", "main.ts");
 const engineLog = join(home, "engine.log");
 const log = openSync(engineLog, "a");
 const engine: ChildProcess = spawn(process.execPath, [main], {
-	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: "dev.pi2.credentials.test-stringargs", PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_LOGIN_SHELL: "off" },
+	env: { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: testKeychain(`dev.pi2.credentials.test-stringargs-${process.pid}`), PI2_DEMO_TOKENS_PER_SECOND: "1000", PI2_LOGIN_SHELL: "off" },
 	stdio: ["ignore", log, log],
 });
 closeSync(log);

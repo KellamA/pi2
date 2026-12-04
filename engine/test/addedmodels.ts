@@ -23,7 +23,7 @@ import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.l
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { nameLike, nearestModel, Providers } from "../src/providers.ts";
 import { reportedThinking } from "../src/thinkingretry.ts";
-import { EngineClient, standInApp, stop } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
 // for the app's, as the tests that answer for the person already do (#504).
 process.env.PI2_APP_BUNDLE = standInApp();
@@ -33,7 +33,7 @@ function step(name: string): void {
 }
 
 const temporary: string[] = [];
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-addedmodels-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-addedmodels-${process.pid}`);
 process.on("exit", () => {
 	for (const folder of temporary) rmSync(folder, { recursive: true, force: true });
 	for (let i = 0; i < 100; i++) {

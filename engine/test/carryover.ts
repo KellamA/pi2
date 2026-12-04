@@ -34,7 +34,7 @@ import { CARRIES_ITSELF } from "../src/carryover.ts";
 import { KeychainObjects } from "../src/credentials.ts";
 import { PROJECT_DELETED, Projects } from "../src/projects.ts";
 import { Library } from "../src/state.ts";
-import { EngineClient, standInApp, stop, until } from "./patience.ts";
+import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // Commits made here use a fixed identity and none of the person's own git settings.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
@@ -48,7 +48,7 @@ process.env.PI2_APP_BUNDLE = standInApp();
 const home = mkdtempSync(join(tmpdir(), "pi2-carry-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-carry-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-carryover-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-carryover-${process.pid}`);
 const secretsGate = join(work, "secrets-gate");
 const commitGate = join(work, "commit-gate");
 const settingsPath = join(home, "settings.json");

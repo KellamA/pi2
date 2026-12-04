@@ -14,14 +14,14 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { ONLY_IN_THE_APP } from "../src/answers.ts";
 import { socketPathFor } from "../src/socket.ts";
-import { EngineClient, leaveOut, standInApp, stop } from "./patience.ts";
+import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
 const home = mkdtempSync(join(tmpdir(), "pi2-answers-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-answers-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-answers-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-answers-${process.pid}`);
 
 // The processes the stand-in takes for the app, one process id a line; the test changes it as it goes.
 const apps = join(work, "apps");

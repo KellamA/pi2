@@ -51,10 +51,10 @@ import {
 	walkPage,
 } from "../src/presented.ts";
 import { scratchFolder } from "../src/scratch.ts";
-import { aProject, EngineClient, leaveOut, standInApp, stop } from "./patience.ts";
+import { aProject, EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-presented-")));
-const KEYCHAIN_SERVICE = `dev.pi2.credentials.test-presented-${process.pid}`;
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-presented-${process.pid}`);
 const engines: ChildProcess[] = [];
 process.on("exit", () => {
 	for (const engine of engines) if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
