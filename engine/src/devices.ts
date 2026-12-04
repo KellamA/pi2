@@ -1633,11 +1633,15 @@ async function logEntries(device: string | null, before: number | undefined, cou
 		entry.count = (entry.count ?? 1) + one.more;
 		entry.lastAt = one.lastAt;
 	}
-	const entries = [...stored, ...pendingLog.map((entry) => ({ ...entry }))].filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before));
-	// The newest `count`, and any made in the same millisecond as the oldest of them: the next page is read `before` that
-	// time, and would never hold them (#1078).
+	// Appends need not be in clock order, including across a flush. Preserve append order within a millisecond.
+	const entries = [...stored, ...pendingLog.map((entry) => ({ ...entry }))]
+		.filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before))
+		.sort((a, b) => a.at - b.at);
+	// Finish the boundary millisecond, since the next page is strictly older. The 400-row ceiling can leave
+	// older ties unread in an exceptional burst; a device is limited to 60 logged requests run per minute.
 	let from = Math.max(0, entries.length - count);
-	while (from > 0 && entries[from - 1]!.at === entries[from]!.at) from--;
+	const earliest = Math.max(0, entries.length - 400);
+	while (from > earliest && entries[from - 1]!.at === entries[from]!.at) from--;
 	return entries.slice(from).reverse();
 }
 

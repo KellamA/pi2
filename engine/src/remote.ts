@@ -52,7 +52,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
-import { deviceSideChatRefusal } from "./sidechat.ts";
+import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -919,6 +919,32 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"device",
 ]);
 
+const recordOf = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+/** What a phone sees of plan notices, on the event and in the answer to limits.refresh. */
+function hideSideChatLimits(fields: Record<string, unknown>): void {
+	if (!Array.isArray(fields.notices)) return;
+	fields.notices = fields.notices.flatMap((notice: unknown) => {
+		const one = recordOf(notice);
+		if (!Array.isArray(one?.runs)) return [notice];
+		const runs = one.runs.filter((run: unknown) => {
+			const row = recordOf(run);
+			return !isOpenSideChatId(row?.conversationId) && !isOpenSideChatId(row?.rootConversationId);
+		});
+		if (runs.length === one.runs.length) return [notice];
+		if (runs.length === 0) return [];
+		// We cannot tell which of the already-truncated runs were side chats. Count only the rows shown.
+		const { more, ...visible } = one;
+		return [{ ...visible, runs, ...(one.stage === "reached" ? { waiting: runs.length } : {}) }];
+	});
+}
+
+function hideSideChatRecovery(fields: Record<string, unknown>): void {
+	const recovery = recordOf(fields.recovery);
+	if (Array.isArray(recovery?.conversations)) recovery.conversations = recovery.conversations.filter((row: unknown) => !isOpenSideChatId(recordOf(row)?.id));
+}
+
 /** When a line could not be made fit for a device, said in engine.log at most once a minute. */
 let droppedSaid = 0;
 
@@ -929,8 +955,8 @@ let droppedSaid = 0;
  * written again, and what is nested too deep replaced by a marker (devices.ts, `maskValue`), so that one deep call
  * does not keep a whole list from the phone. Anything that still goes wrong drops the line, but an answer, which is
  * answered with an error, so that no request goes unanswered: a line is
- * never sent unmasked, and never throws into what wrote it. It leaves nothing out by a field's name: the one answer
- * whose picture bytes go unmasked is put together by `deviceRequest` (PICTURE_ANSWERS).
+ * never sent unmasked, and never throws into what wrote it. The limits and recovery views leave open side chats out.
+ * The answers whose picture bytes go unmasked are put together by `deviceRequest` (PICTURE_ANSWERS).
  */
 export function forDevice(line: string): string | null {
 	try {
@@ -940,7 +966,14 @@ export function forDevice(line: string): string | null {
 		if (Object.hasOwn(fields, "event")) {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
 			if (fields.event === "providers") endpointsByName(fields);
-		} else if (!Object.hasOwn(fields, "id") || !(Object.hasOwn(fields, "result") || Object.hasOwn(fields, "error"))) return null;
+			else if (fields.event === "limits") hideSideChatLimits(fields);
+			else if (fields.event === "recovery") hideSideChatRecovery(fields);
+		} else {
+			if (!Object.hasOwn(fields, "id") || !(Object.hasOwn(fields, "result") || Object.hasOwn(fields, "error"))) return null;
+			// limits.refresh returns the same view as the event, with an event name of its own.
+			const result = recordOf(fields.result);
+			if (result?.event === "limits") hideSideChatLimits(result);
+		}
 		return JSON.stringify(maskValue(fields));
 	} catch (error) {
 		const now = Date.now();
@@ -1354,10 +1387,19 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		record("refused", why);
 		return "refused";
 	}
-	// An open side chat is the Mac's for now (projects.md 6.7): refused here, for whatever request names one, so that a
-	// method added later is refused too (sidechat.ts, `deviceSideChatRefusal`).
-	// Logged as refused as any request the log keeps is; a read, which it does not keep (4.4), is not.
+	// A mailbox item may have waited on its nonce. Check the device before resolving the target, and again
+	// after the lookup (which may await a submission), with nothing awaited from there to the handler (#1088).
+	const refuseGone = () => {
+		const why = deviceHolds(deviceId);
+		if (why === null) return false;
+		answerOnce({ error: why });
+		record("refused", why);
+		return true;
+	};
+	if (refuseGone()) return "refused";
+	// Open side chats are the Mac's (projects.md 6.7). A refusal is logged only for methods the log keeps.
 	const sideChat = await deviceSideChatRefusal(method, params as Params);
+	if (refuseGone()) return "refused";
 	if (sideChat !== undefined) {
 		answerOnce({ error: sideChat });
 		if (deviceLogged(method, params as Params)) record("refused", sideChat);
@@ -1370,16 +1412,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
-	// The device again, at the last moment, with nothing awaited from here to the handler (#1088): a mailbox item waited
-	// on its nonce's read and write, and a revocation, a suspension or remote access turned off meanwhile stops it here.
-	const gone = deviceHolds(deviceId);
-	const device = pairedDevice(deviceId);
-	if (gone !== null || device === undefined) {
-		const why = gone ?? "No such device is paired with this Mac.";
-		answerOnce({ error: why });
-		record("refused", why);
-		return "refused";
-	}
+	// deviceHolds just checked that the device is still paired.
+	const device = pairedDevice(deviceId)!;
 	// No more than LOGGED_PER_MINUTE requests the log records, a minute (#1088).
 	if (logged) {
 		if (!loggedRoom(deviceId)) {

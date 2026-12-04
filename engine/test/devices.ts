@@ -27,6 +27,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
+import { logDevice as writeDeviceEntry } from "../src/devices.ts";
 import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, pairUnkept, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
 import type { Client } from "../src/clients.ts";
 import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY, PRESENCE_KEY_ALREADY_WAITS, PRESENCE_KEY_CHANGED, PRESENCE_KEY_WAITS } from "../src/devices.ts";
@@ -78,6 +79,10 @@ import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
+import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
+import * as answers from "../src/answers.ts";
+import type { Engine } from "../src/features.ts";
+import type { Meta } from "../src/state.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 /**
@@ -122,6 +127,18 @@ process.on("unhandledRejection", (reason) => {
 
 function step(text: string): void {
 	console.log(`ok  ${text}`);
+}
+
+// Run all the independent #1313 checks on the baseline, even if one fails.
+const sideChatFailures: string[] = [];
+async function checkSideChat(what: string, check: () => unknown): Promise<void> {
+	try {
+		await check();
+		step(what);
+	} catch (error) {
+		sideChatFailures.push(what);
+		console.error(`not ok  ${what}`, error);
+	}
 }
 
 // ---- The device lists (4.1, 4.2)
@@ -1082,6 +1099,70 @@ class Phone {
 	await refusedWhile("the device revoked", () => deviceRequests["devices.revoke"]!({ device: racing.id }, mac), "No such device is paired with this Mac.");
 	step("a mailbox item whose device is revoked or suspended, or remote access turned off, while its nonce is stored never runs: refused at the last moment, and logged as refused (#1088)");
 
+	// The open side chat is just a synthetic library row: nothing opens or reads one on behalf of the phone.
+	const sideId = 901;
+	const conversations: Record<string, Meta> = {
+		[sideId]: { title: "Side chat", createdAt: 0, updatedAt: 0, access: "read", sideChat: { projectId: "side" } },
+	};
+	sideChatFeature({} as never, { library: () => ({ conversations }), harness: () => harness, context: () => context } as Engine);
+	await checkSideChat("every device-approved method declares its conversation parameters", () => {
+		const paramsOf = (answers as unknown as { deviceConversationParams?: (method: string) => unknown }).deviceConversationParams;
+		assert.ok(paramsOf, "answers.ts declares the conversation parameters");
+		for (const method of deviceRequestsListed()) assert.notEqual(paramsOf(method), undefined, method);
+		assert.equal(paramsOf("constructor"), undefined, "not an inherited row");
+	});
+	await checkSideChat("the device conversation check preserves the answers for all currently declared request shapes", async () => {
+		// The methods whose real wire shape names a conversation. Every other method gets an unrelated id, if any.
+		const byId = new Set([
+			"conversation.open", "conversation.older", "conversation.close", "conversation.image", "conversation.export",
+			"submit", "continue", "abort", "conversation.compact", "conversation.reset", "conversation.edit", "conversation.version", "conversation.retry",
+			"conversation.rename", "conversation.pin", "conversation.dismissCompactionError", "conversation.carryOn", "conversation.archive",
+			"conversation.configure", "conversation.fork", "conversation.unarchive", "conversation.delete", "files.preview", "presented.picture", "presented.list",
+			"projects.restoreConversation", "chat.continueWithAgent", "submission.get",
+		]);
+		for (const method of deviceRequestsListed()) {
+			const params = byId.has(method) ? { id: sideId } : method === "conversations.shown" ? { ids: [sideId] } : method === "reports.wake" ? { chats: [sideId] } :
+				method === "wakes.cancel" || method === "wakes.resume" ? { conversationId: sideId } : method === "work.act" || method === "changes.undo" ? { id: sideId } : {};
+			const names = byId.has(method) || "ids" in params || "chats" in params || "conversationId" in params;
+			assert.equal(await deviceSideChatRefusal(method, params), names ? SIDE_CHAT_REFUSALS.device : undefined, method);
+		}
+	});
+	await checkSideChat("the limits event and crash-recovery greeting omit open side chats for a device", () => {
+		const ordinary = { conversationId: 77, rootConversationId: 77, title: "Ordinary" };
+		const side = { conversationId: sideId, rootConversationId: sideId, title: "Side chat" };
+		const notice = { id: "limit", stage: "reached", waiting: 2, runs: [side, ordinary] };
+		const limits = JSON.parse(forDevice(JSON.stringify({ event: "limits", providers: [], notices: [notice] }))!);
+		const recovery = JSON.parse(forDevice(JSON.stringify({ event: "recovery", recovery: { at: 100, conversations: [{ id: sideId, title: "Side chat" }, { id: 77, title: "Ordinary" }] } }))!);
+		const onlySide = JSON.parse(forDevice(JSON.stringify({ event: "limits", providers: [], notices: [{ ...notice, waiting: 1, runs: [side] }] }))!);
+		assert.deepEqual({ notices: limits.notices, recovered: recovery.recovery.conversations, onlySide: onlySide.notices }, {
+			notices: [{ ...notice, waiting: 1, runs: [ordinary] }], recovered: [{ id: 77, title: "Ordinary" }], onlySide: [],
+		});
+	});
+	await checkSideChat("the result of limits.refresh omits open side chats for a device", () => {
+		const result = { event: "limits", providers: [], notices: [{ id: "only side", stage: "reached", waiting: 1, runs: [{ conversationId: sideId, rootConversationId: sideId, title: "Side chat" }] }] };
+		assert.deepEqual(JSON.parse(forDevice(JSON.stringify({ id: 1, result }))!), { id: 1, result: { ...result, notices: [] } });
+	});
+	await checkSideChat("revocation takes precedence over side chat refusal on the shared device request path", async () => {
+		const phone = new Phone("Revoked before the side chat check");
+		phone.id = `dev_${b64url(randomBytes(16))}`;
+		await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(recordOf(phone)), context);
+		await wire();
+		try {
+			meanwhile = () => deviceRequests["devices.revoke"]!({ device: phone.id }, mac);
+			assert.deepEqual(await mailbox(phone, phone.item(pairing, "abort", { id: sideId })), { taken: true, outcome: "refused" });
+			assert.equal((await entries()).findLast((entry) => entry.device === phone.id && entry.method === "abort")?.why, "No such device is paired with this Mac.");
+		} finally {
+			meanwhile = null;
+			// Keep the relay-obligation fixtures in the rest of this block unchanged.
+			await harness.commit(async (tx) => {
+				const doc = await tx.doc(Devices);
+				doc.devices = doc.devices.filter((device) => device.id !== phone.id);
+			}, context);
+			await wire();
+		}
+	});
+	delete conversations[String(sideId)];
+
 	// The rate of what the log records: 61 items at once pass mailboxIn's own count, and the last is refused where every
 	// path's request is (deviceRequest); one more after them is left for a later take, its nonce not stored.
 	const burst = await Promise.all(Array.from({ length: LOGGED_PER_MINUTE + 1 }, () => mailbox(eager, eager.item(pairing, "abort", { id: 4 }))));
@@ -1454,6 +1535,10 @@ class Phone {
 	};
 	const device = `dev_${b64url(randomBytes(16))}`;
 	const done = { device, path: "relay" as const, presence: true, outcome: "done" as const };
+	// Give the retention fixture a clock of its own: it should not depend on how quickly 2,000 writes fit
+	// into one log page. The paging fixtures below pass their exact timestamps through unchanged.
+	let stamp = Date.now() - 10_000;
+	const logDevice = (entry: Parameters<typeof writeDeviceEntry>[0]) => writeDeviceEntry(entry.at === undefined ? { ...entry, at: ++stamp } : entry);
 	const kept = [
 		{ method: "conversation.export", summary: "Exported in “Plans”" },
 		{ method: "github.merge", summary: "Merged #617 (pi2)", widens: true as const },
@@ -1505,6 +1590,29 @@ class Phone {
 	const merged = (await read(third, newest.at(-1)!.at)).find((entry) => entry.outcome === "refused");
 	assert.deepEqual([merged?.count, merged?.lastAt], [4, begun + 302], "on the next, with every repeat counted");
 	step("a page of the devices' log holds every entry of its oldest millisecond, so the next page skips none; a merged refusal past the first page is on the next with its count (#1078)");
+	for (const outOfOrder of [false, true]) {
+		await checkSideChat(`log paging keeps the entire page-edge millisecond (${outOfOrder ? "out-of-order" : "ordered"} writes)`, async () => {
+			const id = `dev_${b64url(randomBytes(16))}`;
+			const append = (summary: string, time: number) => logDevice({ ...done, device: id, method: "pushes.set", summary, at: time });
+			await append("older", at - 1);
+			await append("edge one", at);
+			if (outOfOrder) await append("old but logged later", at - 2);
+			await append("edge two", at);
+			await append("edge three", at);
+			for (let i = 0; i < 199; i++) await append(`newer ${i}`, at + 1 + i);
+			const page = await read(id);
+			assert.equal(page.length, 202);
+			assert.deepEqual(page.slice(-3).map((entry) => entry.summary), ["edge three", "edge two", "edge one"]);
+			assert.deepEqual((await read(id, page.at(-1)!.at)).map((entry) => entry.summary), outOfOrder ? ["older", "old but logged later"] : ["older"]);
+		});
+	}
+	await checkSideChat("a device log page is bounded even with an abnormally large single millisecond", async () => {
+		const id = `dev_${b64url(randomBytes(16))}`;
+		for (let i = 0; i < 401; i++) await logDevice({ ...done, device: id, method: "pushes.set", summary: `same ${i}`, at });
+		const page = await read(id);
+		assert.equal(page.length, 400);
+		assert.equal(page[0]?.summary, "same 400");
+	});
 	await harness.close(context);
 }
 
@@ -3937,6 +4045,23 @@ try {
 		["chat.continueWithAgent", { id: sideChat, agentId: "forge" }],
 	];
 	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, SIDE_CHAT_REFUSALS.device, `${method} of an open side chat`);
+	await checkSideChat("presented.list refuses an open side chat on a device session", async () => {
+		assert.equal((await ask("presented.list", { id: sideChat })).error, SIDE_CHAT_REFUSALS.device);
+	});
+	await checkSideChat("a signed mailbox item naming an open side chat is refused and is not run", async () => {
+		const item = phone.item(remote.pairing, "submit", { id: sideChat, text: "A mailbox message that must not be placed." });
+		const id = JSON.parse(item.signed).nonce;
+		const reply = await remote.call("remote.mailboxIn", { device: phone.id, id, item });
+		assert.deepEqual(reply.result, { taken: true, outcome: "refused" });
+		const receipt = await until("the mailbox refusal", () => remote.events.find((event) => event.kind === "mailboxOut" && event.item?.body?.nonce === id));
+		assert.equal(receipt.item.body.why, SIDE_CHAT_REFUSALS.device);
+	});
+	await checkSideChat("devices.self does not resolve an open side chat's title in new log entries", async () => {
+		const self = (await ask("devices.self")).result;
+		const last = self.log.find((entry: DeviceLogEntry) => entry.method === "conversation.export" && entry.why === SIDE_CHAT_REFUSALS.device);
+		assert.ok(last, "the device gets the refusal in its own log");
+		assert.equal(last.summary, "Exported", "the private title is not resolved");
+	});
 	assert.equal(app.events.library?.archived?.some((row: any) => row.id === sideChat), false, "none of it reached the side chat");
 	assert.ok("result" in (await ask("conversation.export", { id: sideProject.conversation })), "another conversation of the project is the device's as before");
 	await app.call("conversation.archive", { id: sideChat });
@@ -6107,3 +6232,4 @@ try {
 	await stopBounded();
 	server.close();
 }
+assert.deepEqual(sideChatFailures, [], "the side chat and log checks above");
