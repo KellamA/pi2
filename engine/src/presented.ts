@@ -169,7 +169,7 @@ export const LIMITS = {
  * carry a second, larger frame header, #1310; `copyScript`); a PNG, or a JPEG past
  * `png` bytes; never kept or sent past `bytes`; each made in at most `ms`, one at a time, with at most `waiting` asked for
  * and not yet made; and the newest `failures` refused for the picture's own sake remembered, so that they are not made
- * again: one stopped at `ms` for `stoppedFor` only.
+ * again: one stopped at `ms` or from outside, or made but refused for want of room, for `stoppedFor` only.
  */
 export const PHONE = { side: 2_048, pixels: 2 ** 26, png: 2 * MB, bytes: 8 * MB, ms: 20_000, waiting: 8, failures: 1_000, stoppedFor: 10 * 60_000 } as const;
 
@@ -639,7 +639,7 @@ export function presentedStorage(home: string): { bytes: number; conversations: 
 // since it reads and writes only in the data folder), at a lower priority, with an empty environment, one at a time and
 // killed at PHONE.ms, and what it wrote is checked by its first bytes and its header before it is kept, within the
 // conversation's 500 MB, or sent. A picture refused for its own sake is not read or decoded again for a phone until the
-// engine starts again (one stopped at its time, for ten minutes); a failure that is not the picture's is tried again.
+// engine starts again; one stopped or made for nothing (no room), for ten minutes; any other failure is tried again.
 
 /**
  * The pixels a decoder of `bytes` makes room for, from the header: the picture's size, and for a GIF its first frame's
@@ -734,8 +734,9 @@ export type CopyRun = (
 
 /**
  * What a copy's failure says of the picture (#1310): `picture`, the decoder's own verdict on it (`sips` ended with a code
- * or a signal on work files written whole, or wrote nothing: read as 0×0, or as more pixels than its header was checked
- * for), which no second try changes; `stopped`, killed at its time, which a busy Mac can cause too. Without one, the
+ * or a crash's signal on work files written whole, or wrote nothing: read as 0×0, or as more pixels than its header was
+ * checked for), which no second try changes; `stopped`, killed at its time or from outside (SIGKILL, SIGTERM), which a
+ * busy Mac can cause too. Without one, the
  * failure was not the picture's (a work file not written, the program not started, the disk) and is tried again.
  */
 export type CopyVerdict = "picture" | "stopped";
@@ -767,9 +768,13 @@ export async function makePhoneCopy(bytes: Buffer, mimeType: string, work: strin
 		const ran = await run(script, input, work, ms);
 		if (ran.error !== null) {
 			if (ran.error.killed === true) throw failed(`it took more than ${ms / 1000} seconds and was stopped`, "stopped");
-			// An end with a code or a signal is the decoder's; one with neither (a system error's code, such as ENOENT, or the
-			// engine's worker lost) is a start that failed.
-			const ended = typeof ran.error.code === "number" || (typeof ran.error.signal === "string" && ran.error.signal !== "");
+			// Killed from outside (memory pressure, or anything else that stops it): not the picture's verdict, but as costly as
+			// a copy stopped at its time.
+			const signal = typeof ran.error.signal === "string" ? ran.error.signal : "";
+			if (signal === "SIGKILL" || signal === "SIGTERM") throw failed(`the program was stopped from outside (${signal})`, "stopped");
+			// An end with a code, or a crash on the bytes (SIGSEGV, SIGBUS, SIGABRT…), is the decoder's; one with neither (a
+			// system error's code, such as ENOENT, or the engine's worker lost) is a start that failed.
+			const ended = typeof ran.error.code === "number" || signal !== "";
 			throw failed(`the program ${ended ? "failed" : "could not be run"}: ${ran.error.message.slice(0, 300)}`, ended ? "picture" : undefined);
 		}
 		const written = lstatSync(join(work, name), { throwIfNoEntry: false });
@@ -1092,8 +1097,11 @@ export function checkDrawn(params: Record<string, unknown>): DrawnAnswer {
 
 // ---- The feature
 
-/** The feature, with `run` drawing a phone's copies: `sips`, or a stand-in in a test. */
-export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Engine) => {
+/**
+ * The feature, with `run` drawing a phone's copies (`sips`, or a stand-in in a test) and `clock` the milliseconds a
+ * remembered refusal's time is told by: monotonic, so that the wall clock moving changes nothing (a test moves its own).
+ */
+export const presentedWith = (run: CopyRun, clock: () => number = () => performance.now()): Feature => (host: Host, engine: Engine) => {
 	const home = engine.home;
 	/** Connections that registered to draw, oldest first: the newest draws. */
 	const hosts: Client[] = [];
@@ -1496,22 +1504,24 @@ export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Eng
 	 * What the picture itself decided, by conversation and original, with what the phone was told: told so again at once,
 	 * without the file read again or a decoder run, so that a phone cannot keep the engine or the decoder busy with one bad
 	 * picture (#1310). Kept until the engine starts again: a header refused (no size, or too large) and the decoder's own
-	 * verdict (`CopyVerdict` "picture"). A copy stopped at its time until PHONE.stoppedFor has passed, since a busy Mac
-	 * stops a good picture's too. Never a failure that is not the picture's: a work file not written, the program not
-	 * started, the disk, no room in the conversation.
+	 * verdict (`CopyVerdict` "picture"). For PHONE.stoppedFor only, what is not the picture's fault but costs a decode:
+	 * a copy stopped at its time or killed from outside, since a busy Mac stops a good picture's too, and a copy made but
+	 * refused for want of room (a conversation's presented bytes do not go down while the engine runs). Never a failure
+	 * that costs no decode, or is not the picture's: a work file not written, the program not started, the disk, and no
+	 * room found before any decoder runs.
 	 */
 	const failures = new Map<string, { words: string; until: number }>();
 	const remember = (key: string, words: string, forMs = Number.POSITIVE_INFINITY) => {
 		failures.delete(key);
 		if (failures.size >= PHONE.failures) failures.delete(failures.keys().next().value!);
-		failures.set(key, { words, until: Date.now() + forMs });
+		failures.set(key, { words, until: clock() + forMs });
 	};
 
 	/** A refusal to a phone, said in the engine's log with why; remembered for that original as `verdict` says. */
-	const refusedCopy = (key: string, folder: number, words: string, why: string, verdict?: CopyVerdict): PhoneRefusal => {
+	const refusedCopy = (key: string, folder: number, words: string, why: string, verdict?: CopyVerdict | "no room after the decoder"): PhoneRefusal => {
 		engine.log("present: could not make a phone's copy of a picture of conversation", folder, "-", why);
 		if (verdict === "picture") remember(key, words);
-		if (verdict === "stopped") remember(key, words, PHONE.stoppedFor);
+		if (verdict === "stopped" || verdict === "no room after the decoder") remember(key, words, PHONE.stoppedFor);
 		return new PhoneRefusal(words);
 	};
 	const whyOf = (error: unknown) => (error instanceof Error ? (typeof error.cause === "string" ? error.cause : error.message) : String(error));
@@ -1533,7 +1543,9 @@ export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Eng
 			} catch (error) {
 				throw refusedCopy(key, folder, NO_PHONE_COPY, whyOf(error), verdictOf(error));
 			}
-			if (!roomFor(copy.bytes.length)) throw refusedCopy(key, folder, NO_ROOM_FOR_A_PHONE_COPY, `a copy of ${sizeText(copy.bytes.length)} would take its presented files past ${megabytes(LIMITS.conversation)}`);
+			// Found only once the decoder has run: remembered as a stopped copy is, so that a phone asking again does not decode
+			// the picture again for nothing.
+			if (!roomFor(copy.bytes.length)) throw refusedCopy(key, folder, NO_ROOM_FOR_A_PHONE_COPY, `a copy of ${sizeText(copy.bytes.length)} would take its presented files past ${megabytes(LIMITS.conversation)}`, "no room after the decoder");
 			keepPhoneCopy(home, folder, sha, copy.bytes);
 			return copy;
 		} catch (error) {
@@ -1559,7 +1571,7 @@ export const presentedWith = (run: CopyRun): Feature => (host: Host, engine: Eng
 		if (kept !== undefined) return { mimeType: kept.mimeType, data: kept.bytes.toString("base64") };
 		const key = `${folder}/${served.sha256}`;
 		const failed = failures.get(key);
-		if (failed !== undefined && Date.now() < failed.until) throw new PhoneRefusal(failed.words);
+		if (failed !== undefined && clock() < failed.until) throw new PhoneRefusal(failed.words);
 		if (failed !== undefined) failures.delete(key);
 		let job = copying.get(key);
 		if (job === undefined) {

@@ -752,11 +752,13 @@ const refusalOf = (run: () => unknown): string => {
 {
 	/** A stand-in engine whose conversation 7 has one version, of the pictures `add` keeps, and a phone that asks for them. */
 	const standIn = (run?: CopyRun) => {
+		/** The feature's monotonic clock, moved by the test alone. */
+		const time = { ms: 0 };
 		const home = mkdtempSync(join(work, "home-"));
 		const items: Record<string, unknown>[] = [];
 		const record = { next: 2, items: { p1: { id: "p1", versions: [{ version: 1, callId: "c", createdAt: 0, title: "t", question: null, network: { allowed: false, changes: [] }, items }] } } };
 		const logged: string[] = [];
-		const feature = (run === undefined ? presented : presentedWith(run))({ inbox: {}, scratchFolder: () => home } as never, {
+		const feature = (run === undefined ? presented : presentedWith(run, () => time.ms))({ inbox: {}, scratchFolder: () => home } as never, {
 			home,
 			log: (...words: unknown[]) => void logged.push(words.join(" ")),
 			context: () => undefined,
@@ -782,7 +784,7 @@ const refusalOf = (run: () => unknown): string => {
 		const phoneFolder = join(home, "presented", "7", "phone");
 		/** What making a copy leaves in `phone/` until the engine starts again: its folder, or a partial copy. */
 		const leftOver = () => (existsSync(phoneFolder) ? readdirSync(phoneFolder).filter((name) => name.startsWith(".") || name.endsWith(".partial")) : []);
-		return { home, feature, add, ask, logged, blobs, phoneFolder, leftOver };
+		return { home, feature, add, ask, logged, blobs, phoneFolder, leftOver, time };
 	};
 	/** A stand-in for sips that writes `copy` as its PNG after `wait` ms, running `during` first; it counts its runs, and the most at once. */
 	const drawing = (copy: Buffer, wait = 0, during?: () => Promise<void>) => {
@@ -846,31 +848,36 @@ const refusalOf = (run: () => unknown): string => {
 	step("a JPEG with two frame headers (one of 1×1 before its real one) or a side of 0 is refused as it is presented, and to a phone before any decoder sees it; a frame inside a segment or after the end is no second one");
 
 	// 3. A phone's copy is kept within the conversation's 500 MB, as what `present` keeps is: one that would pass it is
-	// refused in fixed words, nothing kept; at the edge it is kept.
+	// refused in fixed words, nothing kept, and, since the decoder ran for it, not decoded again for ten minutes; at the
+	// edge it is kept.
 	{
 		const { run, seen } = drawing(copy);
 		const s = standIn(run);
 		const [a, b, c] = [png(10, 10), png(11, 11), png(12, 12)];
-		const [first, , third] = [s.add(a), s.add(b), s.add(c)];
+		const [first, second, third] = [s.add(a), s.add(b), s.add(c)];
 		const filler = join(s.blobs, "filler");
 		const fill = (total: number) => {
 			writeFileSync(filler, "");
 			truncateSync(filler, total - (a.length + b.length + c.length));
 		};
 		fill(LIMITS.conversation - copy.length + 1);
-		assert.equal(failed(await s.ask(first)), NO_ROOM_FOR_A_PHONE_COPY, "a copy a byte past the 500 MB");
+		for (let ask = 0; ask < 5; ask++) assert.equal(failed(await s.ask(first)), NO_ROOM_FOR_A_PHONE_COPY, "a copy a byte past the 500 MB");
+		assert.equal(seen.runs, 1, "five asks, one decoder run: no room found after the decoder ran is remembered");
 		assert.ok(!existsSync(join(s.phoneFolder, sha(a))), "is not kept");
 		assert.deepEqual(s.leftOver(), []);
 		fill(LIMITS.conversation - copy.length);
-		const atTheEdge = await s.ask(first);
-		assert.ok(!(atTheEdge instanceof Error), `no room is not the picture's fault, and is not remembered: ${failed(atTheEdge)}`);
+		const atTheEdge = await s.ask(second);
+		assert.ok(!(atTheEdge instanceof Error), failed(atTheEdge));
 		assert.equal(presentedStorage(s.home).bytes, LIMITS.conversation, "one that takes it to the 500 MB exactly is kept");
 		const runs = seen.runs;
 		assert.equal(failed(await s.ask(third)), NO_ROOM_FOR_A_PHONE_COPY, "and none past it, then");
 		assert.equal(seen.runs, runs, "refused before any decoder runs");
+		s.time.ms += PHONE.stoppedFor + 1_000;
+		assert.equal(failed(await s.ask(third)), NO_ROOM_FOR_A_PHONE_COPY);
+		assert.equal(seen.runs, runs, "every time, by the check before the decoder, which costs nothing and is not remembered");
 		assert.ok(s.logged.some((line) => line.includes("would take its presented files past 500 MB")));
 	}
-	step("a phone's copy kept only within its conversation's 500 MB, counted as present counts: past it refused in fixed words, nothing kept, and no decoder run once the 500 MB are reached");
+	step("a phone's copy kept only within its conversation's 500 MB, counted as present counts: past it refused in fixed words, nothing kept, not decoded again for ten minutes, and no decoder run once the 500 MB are reached");
 
 	// 4. What the picture itself decided is not decided again on every ask: the phone is told so at once. What was not
 	// the picture's fault is tried again; a copy stopped at its time, after ten minutes.
@@ -897,10 +904,27 @@ const refusalOf = (run: () => unknown): string => {
 		});
 		const one = s.add(png(4, 4));
 		for (let ask = 0; ask < 2; ask++) assert.equal(failed(await s.ask(one)), NO_PHONE_COPY);
-		return { runs, s, one, ask: async () => s.ask(one), now: () => runs };
+		/** Ask once more, `ms` later by the feature's clock, and say how many times it has run. */
+		const later = async (ms: number) => {
+			s.time.ms += ms;
+			await s.ask(one);
+			return runs;
+		};
+		return { runs, s, later };
 	};
-	const crashed = await runsForTwoAsks(() => ({ error: Object.assign(new Error("killed by SIGSEGV"), { killed: false, code: null, signal: "SIGSEGV" }) }));
-	assert.equal(crashed.runs, 1, "sips ended by a signal of its own: the decoder's verdict, remembered");
+	/** sips ended by `signal`, not by our own time limit. */
+	const ended = (signal: string) => () => ({ error: Object.assign(new Error(`killed by ${signal}`), { killed: false, code: null, signal }) });
+	for (const signal of ["SIGSEGV", "SIGBUS", "SIGABRT", "SIGILL", "SIGTRAP", "SIGFPE"]) {
+		const crashed = await runsForTwoAsks(ended(signal));
+		assert.equal(crashed.runs, 1, `sips crashed on the bytes (${signal}): the decoder's verdict, remembered`);
+		assert.equal(await crashed.later(PHONE.stoppedFor + 1_000), 1, `${signal}: until the engine starts again`);
+	}
+	for (const signal of ["SIGKILL", "SIGTERM"]) {
+		const killed = await runsForTwoAsks(ended(signal));
+		assert.equal(killed.runs, 1, `sips killed from outside (${signal}): not made again at once`);
+		assert.equal(await killed.later(PHONE.stoppedFor - 60_000), 1, `${signal}: nor within ten minutes`);
+		assert.equal(await killed.later(61_000), 2, `${signal}: but after them, since it is not the picture's verdict`);
+	}
 	const wroteNothing = await runsForTwoAsks(() => ({ error: null }));
 	assert.equal(wroteNothing.runs, 1, "sips wrote nothing (it read 0×0, or more pixels than were checked): remembered");
 	const notStarted = await runsForTwoAsks(() => ({ error: Object.assign(new Error("spawn /usr/bin/nice EAGAIN"), { killed: false, code: "EAGAIN", signal: null }) }));
@@ -918,17 +942,8 @@ const refusalOf = (run: () => unknown): string => {
 	// Stopped at its time: remembered for ten minutes, then tried again.
 	const stopped = await runsForTwoAsks(() => ({ error: Object.assign(new Error("killed"), { killed: true, code: null, signal: "SIGKILL" }) }));
 	assert.equal(stopped.runs, 1, "a copy stopped at its time is not made again at once");
-	const realNow = Date.now;
-	try {
-		Date.now = () => realNow() + PHONE.stoppedFor - 60_000;
-		await stopped.ask();
-		assert.equal(stopped.now(), 1, "nor within ten minutes");
-		Date.now = () => realNow() + PHONE.stoppedFor + 1_000;
-		await stopped.ask();
-		assert.equal(stopped.now(), 2, "but after them");
-	} finally {
-		Date.now = realNow;
-	}
+	assert.equal(await stopped.later(PHONE.stoppedFor - 60_000), 1, "nor within ten minutes, by the feature's monotonic clock");
+	assert.equal(await stopped.later(61_000), 2, "but after them");
 	// A refusal by the header is the picture's, and its bytes cannot change: the second ask reads no file. Here the file
 	// is gone before it, which a read would answer otherwise.
 	{
@@ -947,7 +962,7 @@ const refusalOf = (run: () => unknown): string => {
 		}
 		assert.equal(seen.runs, 0);
 	}
-	step("what the picture decided is remembered for it until the engine starts again (sips's end with a code or a signal, nothing written, a header refused, its file not read again); a copy stopped at its time for ten minutes; a failed start, a work file not written and no room are tried again");
+	step("what the picture decided is remembered for it until the engine starts again (sips's end with a code or a crash's signal, nothing written, a header refused, its file not read again); a copy stopped at its time or killed from outside for ten minutes, by a monotonic clock; a failed start and a work file not written are tried again");
 
 	// 5. A copy that cannot be begun, as on a full disk: the phone is told in fixed words, with no path, and it is tried
 	// again later.
