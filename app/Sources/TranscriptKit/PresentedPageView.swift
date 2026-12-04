@@ -70,16 +70,13 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
 
     /// The world `PresentedPagePolicy.linkGuard` runs in: the app's own, which the page cannot reach, where every shadow
     /// root is open, closed ones too, so that a link the page hid in one is seen (#1328). WebKit's public configuration
-    /// from macOS 27 (`WKContentWorldConfiguration.allowAccessingClosedShadowRoots`), looked up when it runs, so that
-    /// the app builds with an older SDK too. Nil before macOS 27: the page's script is then the only guard of links, a
-    /// link in a closed shadow root it never saw made goes to WebKit as any click does, where the navigation's delegate
-    /// stops or follows it, and it is connected to ahead only where WebKit has no `LinkPreconnect` switch
-    /// (docs/design/presenting.md, "Network off"). WebKit's own configuration from before macOS 27
-    /// (`_WKContentWorldConfiguration`, not public) is not used: with it, on CI's macOS 26 runner, the person's click on
-    /// an honest page's link in a closed shadow root was neither followed nor said (#1334; the world was there, and why
-    /// its guard's navigation did nothing was not looked into). Made once and kept: a world made from a configuration
-    /// cannot be found again.
+    /// from macOS 27 (`WKContentWorldConfiguration.allowAccessingClosedShadowRoots`), else its own before that
+    /// (`_WKContentWorldConfiguration.allowAccessToClosedShadowRoots`, not public); both looked up when it runs, so that
+    /// the app builds with an older SDK too. Nil where neither is: the page's script is then the only guard of links, and
+    /// a link in a closed shadow root it never saw made is connected to ahead (docs/design/presenting.md, "Network off").
+    /// Made once and kept: a world made from a configuration cannot be found again.
     public static let linkWorld: WKContentWorld? = openShadowRootWorld("WKContentWorldConfiguration", "allowAccessingClosedShadowRoots", "worldWithConfiguration:")
+        ?? openShadowRootWorld("_WKContentWorldConfiguration", "allowAccessToClosedShadowRoots", "_worldWithConfiguration:")
 
     /// WebKit's own switches for what a page could use to ask the person or put up the system's own sheets: sharing, the
     /// asynchronous clipboard, notifications, speech recognition, the location, and passkeys and other credentials
