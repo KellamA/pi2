@@ -18,6 +18,11 @@ import RemoteKit
 //   held to the highest number shown (`PhoneStore.takeState`). Only what was kept, or certainly not genuine, is
 //   acknowledged; a failure that could pass later (the store closed, the record key not readable) acknowledges nothing,
 //   and the relay hands the items over again.
+// - **The item memory** (#1254, item 28): what was opened, verified and kept is remembered in the store
+//   (`PhoneStore.itemMemory`, sealed with the cache key), across launches, and an item remembered in the last 25 hours
+//   is acknowledged and not acted on again. The memory is written after what the take kept and before `keep` returns,
+//   so before anything is acknowledged: a phone that ends between the two writes has kept the item and not remembered
+//   it, and takes it once more, harmlessly, where the other order would remember, and acknowledge, an item not kept.
 // - **Putting** (`MailboxCourier`, through `Outbox.send`): a request item signed by the device key and the session's
 //   presence key, padded (`MailboxPadding`), sealed for the Mac's record key (`RequestItem`, `SealedItem.seal`), put
 //   with its Outbox item's id, which is the request's nonce: the engine takes it once, however often it is put. What was
@@ -41,7 +46,8 @@ protocol MailboxReading: Sendable {
     /// Opens, verifies and keeps what `taken` holds, and says what it is done with. Throws, acknowledging nothing, for a
     /// failure that could pass later.
     func keep(_ taken: RelayTaken) async throws -> MailboxKept
-    /// The client's item memory after it remembered what `keep` kept: handed to the next relay connection of this pairing.
+    /// The client's item memory after it remembered what `keep` kept. `PhoneMailbox` has kept its own in the store by
+    /// then (#1254, item 28), and hands that to the next relay connection of this pairing.
     func remembered(_ memory: RelayItemMemory) async
 }
 
@@ -53,7 +59,7 @@ enum MailboxNotNow: Error, Equatable {
     case storeClosed
     /// The record key could not be read.
     case noRecordKey
-    /// The Outbox could not be written.
+    /// The Outbox, or the item memory (#1254, item 28), could not be written.
     case notKept
 }
 
@@ -73,6 +79,8 @@ final class PhoneMailbox {
         var stale = 0
         /// Genuine items of a kind this build does not act on, or whose body it does not read: dropped.
         var unread = 0
+        /// Items kept before, in this launch or an earlier one, handed over again: acknowledged, not acted on again.
+        var repeats = 0
     }
 
     /// A Mac item older than this is refused (remotekit.md: "refuse the Mac's items older than about a day"): the relay
@@ -84,11 +92,11 @@ final class PhoneMailbox {
     let store: PhoneStore
     let outbox: Outbox
     private(set) var counts = Counts()
-    /// The items taken, opened, verified and kept in the last 25 hours (RemoteKit's `RelayItemMemory`), carried from
-    /// one relay connection to the next for as long as this launch lasts. Not kept across launches: every kind the phone
-    /// acts on is applied so that a repeat changes nothing (a receipt by its Outbox item's id, a state by its number),
-    /// and a Mac item older than 25 hours is refused.
-    private(set) var itemMemory = RelayItemMemory()
+    /// The items taken, opened, verified and kept in the last 25 hours (RemoteKit's `RelayItemMemory`), as the store keeps
+    /// it across launches (#1254, item 28): handed to each relay connection of this pairing, whose client drops what it
+    /// holds before `keep` sees it. Empty while the store is closed, when nothing is taken; `keep` checks the store's own
+    /// in any case, so that a client made before the store opened does not hand a repeat on.
+    var itemMemory: RelayItemMemory { store.itemMemory }
     /// The pairing is ending or ended (Unpair, or the Mac's revocation): nothing more is kept or put.
     private(set) var isClosed = false
     /// Called when what waits in the Outbox may have changed: what the connection puts in the mailbox follows it.
@@ -131,14 +139,8 @@ final class PhoneMailbox {
             try await mailbox.keep(taken, mac: mac)
         }
 
-        func remembered(_ memory: RelayItemMemory) async {
-            await mailbox.remember(memory)
-        }
-    }
-
-    private func remember(_ memory: RelayItemMemory) {
-        guard !isClosed else { return }
-        itemMemory = memory
+        /// Nothing to do: `keep` remembered what it kept in the store before it returned.
+        func remembered(_ memory: RelayItemMemory) async {}
     }
 
     /// Follows what waits in the Outbox, calling `outboxChanged` as it changes.
@@ -164,8 +166,8 @@ final class PhoneMailbox {
 
     // MARK: - Taking
 
-    /// Opens, verifies and keeps what one take brought (see the top of this file). Throws `MailboxNotNow` for what could
-    /// pass later, acknowledging nothing.
+    /// Opens, verifies and keeps what one take brought (see the top of this file), and remembers what it kept in the
+    /// store before it returns. Throws `MailboxNotNow` for what could pass later, acknowledging nothing.
     func keep(_ taken: RelayTaken, mac: PairedMac) throws -> MailboxKept {
         guard !isClosed else { throw MailboxNotNow.closed }
         guard store.isOpen else { throw MailboxNotNow.storeClosed }
@@ -173,7 +175,17 @@ final class PhoneMailbox {
         let before = counts
         var kept = MailboxKept()
         let date = now()
+        let at = Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
+        // The store's, read as it opened: what was kept before a relaunch too, which the relay client's own memory, made
+        // before the store opened, may not hold.
+        var memory = store.itemMemory
         for item in taken.items {
+            // Kept before: acknowledged, and not acted on again.
+            if memory.contains(item, at: at) {
+                counts.repeats += 1
+                kept.done.insert(item.id)
+                continue
+            }
             // A phone's mailbox holds what the Mac wrote, and nothing else; the relay's word for the writer is checked by
             // the seal and the signature too.
             guard item.from == .mac, let opened = Self.open(item.item, id: item.id, key: key, mac: mac) else {
@@ -184,6 +196,9 @@ final class PhoneMailbox {
             if try keepOpened(opened, at: date) { kept.genuine = true }
             kept.done.insert(item.id)
             kept.remember.append(item)
+            // Full of ids younger than 25 hours, it takes no more: those items are only not guarded against a repeat
+            // (remotekit.md).
+            _ = memory.remember(item, at: at)
         }
         if let state = taken.state {
             // The state's slot holds a state and nothing else: another item there was moved by the relay, which could
@@ -196,8 +211,20 @@ final class PhoneMailbox {
             // A state is not remembered: its number refuses a repeat.
             kept.done.insert(state.id)
         }
+        // Remembered on disk after what was kept, and before anything is acknowledged (#1254, item 28): a memory that
+        // cannot be written acknowledges nothing, and the relay hands the items over again, which keeps them again as a
+        // repeat changes nothing. Written only when something new was remembered: a take of repeats, or of what does
+        // not open, writes nothing.
+        if !kept.remember.isEmpty {
+            do {
+                try store.setItemMemory(memory)
+            } catch {
+                log.error("mailbox: the item memory could not be kept, so nothing of this take is acknowledged")
+                throw MailboxNotNow.notKept
+            }
+        }
         if counts != before {
-            log.notice("mailbox: \(self.counts.receipts - before.receipts) receipt(s), \(self.counts.states - before.states) state(s), \(self.counts.dropped - before.dropped) dropped, \(self.counts.stale - before.stale) stale, \(self.counts.unread - before.unread) unread")
+            log.notice("mailbox: \(self.counts.receipts - before.receipts) receipt(s), \(self.counts.states - before.states) state(s), \(self.counts.dropped - before.dropped) dropped, \(self.counts.stale - before.stale) stale, \(self.counts.unread - before.unread) unread, \(self.counts.repeats - before.repeats) repeat(s)")
         }
         return kept
     }
