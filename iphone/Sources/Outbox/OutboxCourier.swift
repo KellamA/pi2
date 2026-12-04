@@ -12,6 +12,9 @@ protocol OutboxCourier {
     /// An item can be handed over again after the app stopped mid-send: its id and its request id are the same each
     /// time, so the Mac takes it once.
     func deliver(_ item: OutboxItem) async -> OutboxDelivery
+    /// Mailbox delivery with the person's mark, checked and spent by the Outbox. A courier may complete without it,
+    /// but must never ask for fresh Face ID without it, even if this item's signature discovers fallback.
+    func deliver(_ item: OutboxItem, allowingFaceID: Bool) async -> OutboxDelivery
     /// Whether it puts items in the relay's mailbox (#1207): the Outbox then marks each item it hands it as one that goes
     /// only through the mailbox from then on (`OutboxItem.mailbox`), before it is handed over.
     var putsInMailbox: Bool { get }
@@ -35,6 +38,8 @@ protocol OutboxCourier {
 }
 
 extension OutboxCourier {
+    func deliver(_ item: OutboxItem, allowingFaceID: Bool) async -> OutboxDelivery { await deliver(item) }
+
     var putsInMailbox: Bool { false }
 
     func putsAskFaceID() async -> Bool { false }

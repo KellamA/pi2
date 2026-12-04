@@ -120,6 +120,28 @@ struct OutboxLateTests {
         #expect(outbox.items.map(\.state) == [.notKnown])
     }
 
+    /// The card can offer Send again from `shown` without `expire()` ever having written `.notKnown` to disk.
+    @Test(arguments: [false, true])
+    func sendAgainKeepsTheRequestIDWhenOnlyTheCardShowsNotKnown(_ mailbox: Bool) async throws {
+        let clock = StoreOutboxTests.Clock()
+        let (_, outbox, folder) = open(clock)
+        defer { try? folder.remove() }
+        let message = try outbox.add("submit", ["id": 9, "text": "No receipt", "requestId": "r-drawn"])
+        if mailbox {
+            #expect(await outbox.send(through: Relay(.inMailbox)).inMailbox == [message.id])
+        } else {
+            let channel = StoreOutboxTests.StandInMac()
+            channel.otherwise = .unreachable
+            #expect(await outbox.send(through: channel).stopped != nil)
+        }
+        clock.advance(Self.day + Self.margin + 1)
+        #expect(outbox.shown.map(\.state) == [.notKnown])
+        #expect(outbox.items.first?.state == (mailbox ? .inMailbox(message.writtenAt) : .waiting))
+        let again = try outbox.sendAgain(message.id)
+        #expect(again.id != message.id && outbox.items.map(\.id) == [again.id])
+        #expect(again.parameters["requestId"] as? String == "r-drawn")
+    }
+
     /// A refused message, or one that never left the phone, sent again is a new message to the engine: a new request id.
     @Test func aMessageThatNeverWentIsSentAgainAsANewOne() async throws {
         let clock = StoreOutboxTests.Clock()

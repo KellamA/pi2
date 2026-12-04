@@ -6,10 +6,8 @@ import Testing
 @testable import pi2
 
 /// Face ID's fallback mode and the mailbox (#1254, item 64): where each presence signature asks Face ID (4.3,
-/// `PresenceSession.Mode.checkPerConnection`), each item put in the Mac's mailbox asks it too. A round the person did not
-/// start (the relay coming ready, the Mac's word changing, a retry) then puts nothing; only what the person asked for
-/// just now goes (writing it, sending it again, Send now, a notification's button), once. Outside the mode, rounds put
-/// what waits as before.
+/// `PresenceSession.Mode.checkPerConnection`), only an item the person asked for just now may ask again. A retry may
+/// reuse already sealed bytes without a check, and a session that stays outside fallback signs with its open context.
 @MainActor
 @Suite(.serialized)
 struct OutboxFaceIDTests {
@@ -70,6 +68,7 @@ struct OutboxFaceIDTests {
 
         let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, refusePuts: "mailbox-full"))
         let (connection, _) = try MailboxTests.connection(phone, relay: relay)
+        let putTexts = { relay.sent.withLock { $0.map(\.text).filter { $0.hasPrefix(#"{"put""#) } } }
         connection.putsAskFaceID = { true }
         connection.start()
         defer { connection.stop() }
@@ -82,14 +81,104 @@ struct OutboxFaceIDTests {
         #expect(await Wait.until { phone.outbox.items.first { $0.id == written.id }.map { $0.mailbox == true && $0.tries >= 1 } == true })
         #expect(phone.outbox.items.first { $0.id == written.id }?.askedAt == nil)
         #expect(phone.software.softwarePresence.signed.withLock { $0.count } == signed + 1)
+        let firstPut = try #require(putTexts().first, "the relay saw the refused put")
 
         // The relay takes puts again; the connection's retry, nobody's act, puts the same bytes, signing nothing.
         relay.script.withLock { $0.refusePuts = nil }
         #expect(await Wait.until { putIDs(relay) == [written.id] }, "put again by the retry")
+        #expect(putTexts().count >= 2 && putTexts().allSatisfy { $0 == firstPut }, "identical bytes on every put")
         #expect(phone.software.softwarePresence.signed.withLock { $0.count } == signed + 1, "no new signature, so no Face ID")
         try await Task.sleep(for: .seconds(1))
         #expect(putIDs(relay) == [written.id], "one with no sealed copy still waits for the person")
         #expect(phone.outbox.items.first { $0.id == earlier.id }.map { $0.state == .waiting && $0.mailbox == nil } == true)
+    }
+
+    /// Use the real session in both couriers. Its open context has already signed once; the next noninteractive
+    /// signature discovers that this phone needs a fresh check.
+    @Test(arguments: [false, true])
+    func anUnaskedItemThatDiscoversFallbackDoesNotPrompt(_ notification: Bool) async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let keys = FakePresenceKeys()
+        let faceID = FakeFaceID()
+        keys.reuseHolds = false
+        keys.currentPass = { faceID.passes.last }
+        let session = PresenceSession(keys: keys, faceID: faceID, mode: .oneCheckPerSession)
+        await session.open()
+        _ = try await session.signPresence(Data("the attach".utf8))
+        #expect(session.mode == .oneCheckPerSession && faceID.checks == 1 && keys.signatures == 1)
+
+        let item = try phone.outbox.add("abort", ["id": 1])
+        phone.clock.advance(Outbox.askedFor + 1)
+        var puts: [ItemID] = []
+        let mode: @MainActor @Sendable () -> Bool = { session.asksFaceIDEachSignature }
+        let courier: any OutboxCourier
+        if notification {
+            let ends = PushMailbox.Ends(
+                pairing: phone.pairing, device: phone.device, macRecordKey: phone.mac.recordKey,
+                recordKey: phone.software.record, deviceKey: phone.software.device, presence: session)
+            courier = PushMailbox(ends: { ends }, mode: mode, put: { _, id, _ in puts.append(id) })
+        } else {
+            courier = RemoteConnection.ConnectionMailboxCourier(
+                inner: mailboxCourier(phone, presence: session, sealed: MailboxSealed(), recordKey: { phone.software.record },
+                    put: { _, id, _ in puts.append(id); return .stored }), asksFaceID: mode)
+        }
+        #expect(await phone.outbox.send(through: courier).inMailbox.isEmpty)
+        #expect(session.mode == .checkPerConnection && session.fellBack)
+        #expect(faceID.checks == 1 && keys.signatures == 1 && puts.isEmpty)
+        #expect(phone.outbox.items.first.map { $0.id == item.id && $0.state == .waiting && $0.mailbox == nil } == true)
+
+        try phone.outbox.sendNow(item.id)
+        #expect(await phone.outbox.send(through: courier).inMailbox == [item.id])
+        #expect(faceID.checks == 2 && keys.signatures == 2 && puts.map(\.text) == [item.id])
+        #expect(phone.outbox.items.first?.askedAt == nil)
+    }
+
+    /// The cached bytes can disappear after Outbox selection. Sealed-only delivery must not try signing instead.
+    @Test func aSealThatStopsQualifyingAfterSelectionDoesNotSign() async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let keys = FakePresenceKeys()
+        let faceID = FakeFaceID()
+        let session = PresenceSession(keys: keys, faceID: faceID, mode: .checkPerConnection)
+        await session.open()
+        let sealed = MailboxSealed()
+        let item = try phone.outbox.add("abort", ["id": 1])
+        var puts = 0
+        let first = mailboxCourier(phone, presence: session, sealed: sealed, recordKey: { phone.software.record }, put: { _, _, _ in
+            puts += 1
+            return .unknown
+        })
+        #expect(await phone.outbox.send(through: RemoteConnection.ConnectionMailboxCourier(
+            inner: first, asksFaceID: { true })).stopped != nil)
+        let der = try #require(try session.presencePublicKeyDER())
+        #expect(sealed.item(for: item.id, presenceKey: der) != nil)
+        #expect(faceID.checks == 2 && keys.signatures == 1 && puts == 1)
+        #expect(phone.outbox.items.first?.askedAt == nil)
+
+        var recordReads = 0
+        let next = mailboxCourier(phone, presence: session, sealed: sealed, recordKey: {
+            recordReads += 1
+            sealed.keepOnly([])
+            return phone.software.record
+        }, put: { _, _, _ in puts += 1; return .stored })
+        let courier = RemoteConnection.ConnectionMailboxCourier(inner: next, asksFaceID: { true })
+        #expect(courier.putsWithoutSigning(item))
+        #expect(await phone.outbox.send(through: courier).inMailbox.isEmpty)
+        #expect(recordReads == 1, "the item was selected before its seal was dropped")
+        #expect(faceID.checks == 2 && keys.signatures == 1 && puts == 1)
+        #expect(phone.outbox.items.first.map { $0.id == item.id && $0.state == .waiting && $0.mailbox == true } == true)
+    }
+
+    private func mailboxCourier(
+        _ phone: MailboxTests.Phone, presence: any PresenceSigning, sealed: MailboxSealed,
+        recordKey: @escaping @MainActor () -> P256.KeyAgreement.PrivateKey?,
+        put: @escaping @MainActor (Data, ItemID, Bool) async -> MailboxPut
+    ) -> MailboxCourier {
+        let keys = phone.software.paired
+        return MailboxCourier(mac: phone.mac,
+            keys: PairedKeys(device: keys.device, presence: presence, channel: keys.channel, publicKeys: keys.publicKeys),
+            recordKey: recordKey, isOpen: { true }, macAway: { true }, put: put, now: { phone.clock.date }, sealed: sealed)
     }
 
     /// **Send now is offered wherever an item marked for the relay is stuck** (#1254, item 64, S1): while puts ask Face
@@ -129,6 +218,77 @@ struct OutboxFaceIDTests {
         // What its line says of one not marked: the channel's courier carries it, and not one marked for the relay.
         let channel = MailboxTests.ChannelCourier()
         #expect(channel.carries(unmarked) && !channel.carries(marked) && !channel.carries(restarted))
+    }
+
+    /// A prior round can suppress the same ID when it did not carry it. A new Send now is still a new act.
+    @Test func sendNowWakesAnItemSettledByThePriorRound() async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        phone.paired.mac.stop()
+        let old = try phone.outbox.add("abort", ["id": 1])
+        var item = old
+        item.mailbox = true
+        item.askedAt = nil
+        try phone.store.setOutbox([item])
+
+        var fallback = false
+        var recordReads = 0
+        let mailbox = phone.mailbox(recordKey: {
+            // The connection also reads this key for its initial take. Count reads for the item being put only.
+            guard phone.outbox.items.first?.state == .sending else { return phone.software.record }
+            recordReads += 1
+            if recordReads == 1 {
+                // The prior round started in normal mode and could not carry. It settles the item's ID, even though a
+                // round following it sees fallback, leaving the same pending item available for Send now.
+                fallback = true
+                return nil
+            }
+            return phone.software.record
+        })
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false))
+        let (connection, _) = try MailboxTests.connection(phone, relay: relay, mailbox: mailbox)
+        connection.putsAskFaceID = { fallback }
+        connection.start()
+        defer { connection.stop() }
+        try #require(await Wait.until(30) { phone.outbox.putsAskFaceID && recordReads == 1 && !phone.outbox.sending })
+        #expect(putIDs(relay).isEmpty)
+        #expect(phone.outbox.items.first.map { $0.id == item.id && $0.isPending && $0.askedAt == nil && phone.outbox.offersSendNow($0) } == true)
+
+        try phone.outbox.sendNow(item.id)
+        #expect(await Wait.until(5) { putIDs(relay) == [item.id] }, "the same ID goes after a fresh Send now")
+        #expect(recordReads == 2)
+    }
+
+    /// The readiness wait may span a switch into fallback, before any item is marked or handed to its courier.
+    @Test func aModeSwitchDuringReadinessDoesNotHandOverTheUnaskedItem() async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let old = try phone.outbox.add("abort", ["id": 1])
+        phone.clock.advance(Outbox.askedFor + 1)
+        let asked = try phone.outbox.add("abort", ["id": 2])
+        let courier = BecomesFallbackWhileWaiting()
+        let round = Task { await phone.outbox.send(through: courier) }
+        #expect(await Wait.until { courier.relay.waiting })
+        #expect(phone.outbox.items.first?.mailbox == nil)
+        courier.fallback = true
+        courier.relay.answer = true
+        #expect(await round.value.inMailbox == [asked.id])
+        #expect(courier.handed == [asked.id])
+        #expect(phone.outbox.items.first.map { $0.id == old.id && $0.state == .waiting && $0.mailbox == nil } == true)
+    }
+
+    @MainActor
+    final class BecomesFallbackWhileWaiting: OutboxCourier {
+        let relay = MailboxTests.RelayGate()
+        var fallback = false
+        private(set) var handed: [String] = []
+        var putsInMailbox: Bool { true }
+        func putsAskFaceID() async -> Bool { fallback }
+        func readyToPut() async -> String? { await relay.wait() ? nil : PushMailbox.unreachable }
+        func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+            handed.append(item.id)
+            return .inMailbox
+        }
     }
 
     /// **The mode is read before each item** (#1254, item 64, S4): a session that falls back to asking Face ID for each

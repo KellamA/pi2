@@ -98,11 +98,15 @@ final class Outbox {
         _ = lookedAt
         let date = now()
         return items.map { item in
-            guard !(sending && item.state == .sending), let late = item.lateState(at: date) else { return item }
             var shown = item
-            shown.state = late
+            shown.state = effectiveState(of: item, at: date)
             return shown
         }
+    }
+
+    private func effectiveState(of item: OutboxItem, at date: Date) -> OutboxItem.State {
+        if sending && item.state == .sending { return item.state }
+        return item.lateState(at: date) ?? item.state
     }
 
     /// How many wait to be sent: what a badge or the connection bar counts. As shown (`shown`): not one whose lifetime
@@ -127,8 +131,8 @@ final class Outbox {
     /// (`roundWait`), for the relay, or for the relay's hold after a put it did not take (30 seconds).
     static let askedFor: TimeInterval = 60
 
-    /// Whether the person asked for `item` to go just now (`askedFor`): where each put asks Face ID, only such an item is
-    /// put in the mailbox (`OutboxCourier.putsAskFaceID`), never one a round the person did not start would put.
+    /// Whether the person asked for `item` to go just now (`askedFor`): only such an item may ask for fresh Face ID
+    /// when it goes into the mailbox.
     func isAsked(_ item: OutboxItem) -> Bool {
         guard let asked = item.askedAt else { return false }
         let since = now().timeIntervalSince(asked)
@@ -219,10 +223,12 @@ final class Outbox {
         var params = old.parameters
         // A message the Mac refused, or that never left the phone, is a new message to the engine, so it needs a request
         // id of its own. One the Mac may have taken (`notKnown`) keeps its own: the engine finds a submission by it and
-        // does not take it twice, whichever way the first one came (#1254, item 128).
-        if old.method == "submit", !old.takenNotKnown { params["requestId"] = UUID().uuidString }
+        // does not take it twice, whichever way the first one came (#1254, item 128). The card can already show that
+        // state before a round has written it to disk.
+        let date = now()
+        if old.method == "submit", effectiveState(of: old, at: date) != .notKnown { params["requestId"] = UUID().uuidString }
         let rest = items.filter { $0.id != id }
-        switch OutboxItem.make(old.method, params, at: now()) {
+        switch OutboxItem.make(old.method, params, at: date) {
         case .success(let item):
             try store.setOutbox(rest + [item])
             return item
@@ -282,12 +288,17 @@ final class Outbox {
             // For the mailbox, its wait for the relay comes before the mark, so that an item iOS cuts pi² off from during
             // that wait is not left the mailbox's with nothing of it gone (#1254, item 63). Not ready: nothing is marked,
             // and nothing else would go now either.
-            if mailbox, let why = await courier.readyToPut() {
-                report.stopped = why
-                return report
+            if mailbox {
+                if let why = await courier.readyToPut() {
+                    report.stopped = why
+                    return report
+                }
+                // Another use of the presence key may have moved the session into fallback while we waited.
+                onlyAsked = await courier.putsAskFaceID()
             }
             // Read again after that wait: the person may have removed it, a receipt settled it, or the store closed.
             guard let next = items.first(where: { $0.id == found.id && goes($0) }) else { continue }
+            let allowingFaceID = mailbox && isAsked(next)
             let was = (mailbox: next.mailbox, handedAt: next.handedAt, until: next.mailboxUntil)
             // Kept as handed over before it goes, so that if the app stops now it is sent again with the same id, and,
             // for the mailbox, only through the mailbox, and is not offered to be sent again while the Mac may still take
@@ -301,7 +312,7 @@ final class Outbox {
                     $0.askedAt = nil
                 }
             }) else { break }
-            let outcome = await courier.deliver(next)
+            let outcome = await courier.deliver(next, allowingFaceID: allowingFaceID)
             // What happened meanwhile stands: a receipt that came while it was on its way (#1207), or the person's remove.
             let stillSending = { (item: OutboxItem) in item.state == .sending }
             // A put that went, or may have, ended now: the Mac may take it until a lifetime from here (#1254, item 128).

@@ -67,9 +67,8 @@ struct PushMailbox: OutboxCourier {
     /// Every item, one handed to the mailbox before among them: it goes only this way, or the general courier's.
     func carries(_ item: OutboxItem) -> Bool { true }
 
-    /// In Face ID's fallback mode each put asks Face ID, so the round puts only what the person asked for just now: the
-    /// answer they tapped, not the rest of the Outbox (#1254, item 64).
-    /// Read before each item. When it cannot be read, it counts as asking: only the answer pressed goes.
+    /// In fallback, what goes is the answer pressed and any other item the person asked for just now (#1254, item 64).
+    /// Read before each item and again after waiting for the relay. An unknown mode counts as asking.
     func putsAskFaceID() async -> Bool {
         if let mode { return mode() ?? true }
         return await ends()?.presence.asksFaceIDEachSignature ?? true
@@ -80,7 +79,9 @@ struct PushMailbox: OutboxCourier {
         await ready() ? nil : Self.unreachable
     }
 
-    func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+    func deliver(_ item: OutboxItem) async -> OutboxDelivery { await deliver(item, allowingFaceID: false) }
+
+    func deliver(_ item: OutboxItem, allowingFaceID: Bool) async -> OutboxDelivery {
         guard let ends = await ends() else { return .notCarried(Self.unreachable) }
         // A presence key made after Face ID was enrolled again signs nothing the Mac takes until the person accepts it
         // there (3.2, #891). Put in the mailbox, the item would be marked as there and its notification taken away, and
@@ -106,7 +107,7 @@ struct PushMailbox: OutboxCourier {
                 method: item.method, params: params, pairing: ends.pairing, device: ends.device, id: id, at: at,
                 deviceKey: throwaway, presenceKey: throwaway)
             let text = Data(draft.statement.text.utf8)
-            let signature = try await ends.presence.signPresence(text)
+            let signature = try await ends.presence.signPresence(text, allowingFaceID: allowingFaceID)
             let signed = try RequestItem.make(
                 method: item.method, params: params, pairing: ends.pairing, device: ends.device, id: id, at: at,
                 deviceKey: DeviceStatementSigner(ends.deviceKey),

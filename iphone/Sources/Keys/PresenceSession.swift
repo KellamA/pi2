@@ -192,8 +192,8 @@ final class PresenceSession: PresenceSigning {
         try keys.presencePublicKey()
     }
 
-    nonisolated func signPresence(_ data: Data) async throws -> Data {
-        try await sign(data)
+    nonisolated func signPresence(_ data: Data, allowingFaceID: Bool) async throws -> Data {
+        try await sign(data, allowingFaceID: allowingFaceID)
     }
 
     nonisolated func presenceKeyWaits() throws -> Bool {
@@ -204,7 +204,7 @@ final class PresenceSession: PresenceSigning {
         try keys.presenceKeyAccepted()
     }
 
-    private func sign(_ data: Data) async throws -> Data {
+    private func sign(_ data: Data, allowingFaceID: Bool) async throws -> Data {
         endIfAwayTooLong()
         guard state == .open, let pass else { throw KeysError.sessionNotOpen }
         if mode == .oneCheckPerSession {
@@ -216,6 +216,8 @@ final class PresenceSession: PresenceSigning {
                 mode = .checkPerConnection
             }
         }
+        // A mailbox item may discover the fallback, but only the person's fresh act may start the new check.
+        guard allowingFaceID else { throw KeysError.needsFaceIDAgain }
         let outcome = await faceID.check(reason: Self.connectReason)
         guard case .passed(let fresh) = outcome else { throw KeysError.faceIDNotPassed }
         defer { fresh.invalidate() }
