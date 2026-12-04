@@ -4987,7 +4987,14 @@ try {
 			const unlike: string[] = [];
 			for (let point = 0; point <= 0x10ffff; point++) {
 				if (point >= 0xd800 && point <= 0xdfff) continue;
-				if (readsOtherwise(String.fromCodePoint(point) + selector) === listed.has(point)) unlike.push(point.toString(16));
+				const character = String.fromCodePoint(point);
+				const marked = readsOtherwise(character + selector);
+				// The shared bases are Unicode 18.0's. A Node on an older Unicode (17.0 in the builds from nodejs.org that CI and
+				// the app use, as this is written) holds the newest of them unassigned, so the engine marks a selector after
+				// one: the careful side, and one line takes an unassigned code point out whole. That alone is not unlike. A base
+				// this Node knows and the list does not still fails, which is how a list that has fallen behind shows.
+				if (marked && listed.has(point) && /^\p{Cn}$/u.test(character)) continue;
+				if (marked === listed.has(point)) unlike.push(point.toString(16));
 			}
 			assert.deepEqual(unlike.slice(0, 10), [], `the shared ${kind} bases are the engine's, after U+${selector.codePointAt(0)!.toString(16)}`);
 		}
