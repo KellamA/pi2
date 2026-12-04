@@ -823,6 +823,34 @@ try {
 	assert.notEqual(anew.id, sc);
 	step("closing a side chat puts it away, and the next sideChat.open makes a new one");
 
+	// The side chat's file reading follows the agent's access, not a conversation override; its turn limit does not.
+	const accessProject = await c.call("projects.create", { folder: null, name: "Side chat access" });
+	await c.until("access project's orchestrator", () => c.project(accessProject.id));
+	const accessAgent = c.project(accessProject.id)!.orchestratorId;
+	const setAccess = (access: string) => c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access, maxTurns: 1, model: { provider: "demo", modelId: "demo-1" } } });
+	const offered = async (id: number) => {
+		// Replay removals before additions, as the model's tool list does. The demo model's TOOLS line
+		// reverses those operations and drops a tool if the same message removes and re-adds it.
+		const tools = new Set<string>();
+		for (const line of (await c.answer(id, "/system history")).split("\n")) {
+			for (const match of line.matchAll(/(?:^| )-tool:(\S+)/g)) tools.delete(match[1]!);
+			for (const match of line.matchAll(/(?:^| )\+tool:(\S+)/g)) tools.add(match[1]!);
+		}
+		return [...tools].sort();
+	};
+	await setAccess("none");
+	const accessChat = (await c.call("sideChat.open", { projectId: accessProject.id })).id;
+	await c.open(accessChat);
+	const none = await offered(accessChat);
+	const [readWork] = await c.tools(accessChat, `/tool project_read ${JSON.stringify({ action: "work" })}`);
+	assert.notEqual(readWork!.isError, true, "the side chat completes a tool round despite the orchestrator agent's one-turn limit");
+	step("a side chat does not take its orchestrator agent's turn limit");
+	await setAccess("full");
+	assert.deepEqual(await offered(accessChat), ["find_files", "list_files", "project_read", "read", "search_files"]);
+	await setAccess("none");
+	assert.deepEqual({ atOpen: none, afterNarrowing: await offered(accessChat) }, { atOpen: ["project_read"], afterNarrowing: ["project_read"] });
+	step("a side chat has no file-reading tool at None, and follows changes to the orchestrator agent's access");
+
 	console.log("PASS");
 	passed = true;
 } finally {

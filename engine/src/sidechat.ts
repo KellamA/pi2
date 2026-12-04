@@ -40,6 +40,7 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { deviceConversationParams, ONLY_ON_THE_MAC } from "./answers.ts";
 import { readUserEntryData, USER_ENTRY_KIND } from "./attachments.ts";
 import { maskKeys } from "./devices.ts";
 import type { Host } from "./extensions.ts";
@@ -51,7 +52,7 @@ import { projectNotesFor } from "./projectnotes.ts";
 import { projectRulesSection } from "./projectrules.ts";
 import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc } from "./projects.ts";
 import { reportAsRead } from "./reports.ts";
-import { Library, type Meta, type ModelRef } from "./state.ts";
+import { type AgentProfile, Library, type Meta, type ModelRef } from "./state.ts";
 import { listSubChats } from "./subchats.ts";
 import { WAKE_ENTRY, wakeMarker } from "./wakes.ts";
 import { readWork } from "./work.ts";
@@ -61,12 +62,20 @@ import { readWork } from "./work.ts";
 /** The brief's entry: `{ at, conversation }`, read by the model just before the question it is in front of (6.7). */
 export const BRIEF_ENTRY = "pi2.sideChatBrief";
 export const SIDE_CHAT_TITLE = "Side chat";
-/** Its tools, whatever the orchestrator agent's settings say (6.7, "Its tools"): reading files, and the project. */
+/** Its tool registrations (6.7, "Its tools"). At use the engine takes file reading away at access None. */
 export const SIDE_CHAT_TOOLS: readonly string[] = ["read", "list_files", "find_files", "search_files", "project_read"];
 /** The tools a side chat is offered, by name: main.ts gives it these wherever it would give an agent's (`syncTools`). */
 export const sideChatTools = (): string[] => [...SIDE_CHAT_TOOLS];
 
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
+export const isOpenSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined;
+
+/** The orchestrator agent's access, not the access of its current conversation. No agent means no file reading. */
+export const sideChatFileAccess = (agent: AgentProfile | undefined): boolean => agent !== undefined && agent.removedAt === undefined && agent.access !== "none";
+
+export function isOpenSideChatId(id: unknown): boolean {
+	return typeof id === "number" && Number.isSafeInteger(id) && isOpenSideChat(engine?.library().conversations[String(id)]);
+}
 
 /** What this side chat was last given of the orchestrator's conversation: which one, its summary, and its last entry (6.7). */
 type Given = { conversation: number | null; summary: number | null; through: number | null; reset?: number; pendingReset?: number };
@@ -536,9 +545,9 @@ function notesText(memory: MemoryDoc | undefined, project: Project): string | un
 	].join("\n");
 }
 
-export function sideChatSection(project: Project, orchestratorName: string, rules: string | undefined, notes: string | undefined): string {
+export function sideChatSection(project: Project, orchestratorName: string, rules: string | undefined, notes: string | undefined, files: boolean): string {
 	return [
-		`You answer the person's questions about the pi² project “${project.name}”, ${project.folder === null ? "which has no folder" : `in ${project.folder}`}, in a side chat beside its orchestrator, ${orchestratorName}. You are not the orchestrator and you act for no one: you can read files, and the project's work list, sub-chats, reports and transcripts with project_read, and nothing else. You cannot change files, run commands, keep the work list, hand work over or change the project; if you are asked to, say so, and say what the person can do instead.`,
+		`You answer the person's questions about the pi² project “${project.name}”, ${project.folder === null ? "which has no folder" : `in ${project.folder}`}, in a side chat beside its orchestrator, ${orchestratorName}. You are not the orchestrator and you act for no one: you can read ${files ? "files, and " : ""}the project's work list, sub-chats, reports and transcripts with project_read, and nothing else. ${files ? "" : "File reading is off. "}You cannot change files, run commands, keep the work list, hand work over or change the project; if you are asked to, say so, and say what the person can do instead.`,
 		"Nothing asked or answered here reaches the orchestrator or any agent. If the person wants the orchestrator to have something from here, they use Send to the Orchestrator on a message.",
 		"Before each question pi² tells you how the project stands at that moment, and what the orchestrator has said and done since you were last told. Answer from the newest of it, and say when something is not in what you can read rather than guess.",
 		...(rules === undefined ? [] : [rules.replace("For you, the orchestrator:", "For the orchestrator:")]),
@@ -814,34 +823,23 @@ export function refuseSideChatMessage(meta: Meta | undefined): void {
 	liveProjectOf({ projects: allProjects() }, meta.sideChat.projectId);
 }
 
-/** The fields a request names a conversation in, by its number: alone, or in a list. */
-const NAMES_ONE = ["id", "conversationId", "conversation", "chat"] as const;
-const NAMES_SEVERAL = ["ids", "chats"] as const;
-/** A device's requests whose `id` is a number that is not a conversation's: a work item's (`work.act`), a change's (`changes.undo`). */
-const ID_NAMES_NO_CONVERSATION: ReadonlySet<string> = new Set(["work.act", "changes.undo"]);
-
 /**
- * Whether a paired device's request names an open side chat, which is the Mac's for now (6.7, "Left for later"): asked
- * by remote.ts for every request of a device, after the device lists, so that whatever the method, one added later too,
- * a device can neither read nor act on one by its number. A conversation is named as every request of a device names one:
- * by `id` (but where that is a work item's or a change's), `conversationId`, `conversation` or `chat`, or in a list,
- * `ids` or `chats`; and a submission (`withdraw`, `submission.get`) by the conversation it is in. A side chat put away is
- * the Archive's, which a phone reads as any archived conversation. The refusal's words, or undefined.
+ * A paired device cannot read or act on an open side chat. Only a method's declared conversation parameters are
+ * checked, including the conversation that owns a named submission. Without a declaration the method is refused.
+ * A side chat put away is the Archive's, which a phone reads as any archived conversation.
  */
 export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>): Promise<string | undefined> {
-	if (engine === undefined) return undefined;
-	const named: unknown[] = [];
-	for (const field of NAMES_ONE) if (!(field === "id" && ID_NAMES_NO_CONVERSATION.has(method))) named.push(params[field]);
-	for (const field of NAMES_SEVERAL) if (Array.isArray(params[field])) named.push(...(params[field] as unknown[]));
-	if (typeof params.submissionId === "number" && Number.isSafeInteger(params.submissionId)) {
-		const submission = await engine.harness().submission(params.submissionId as never, engine.context());
-		named.push(submission === undefined ? undefined : (await submission.status(engine.context())).conversationId);
-	}
-	const conversations = engine.library().conversations;
-	for (const value of named) {
-		if (typeof value !== "number" || !Number.isSafeInteger(value) || !Object.hasOwn(conversations, String(value))) continue;
-		const meta = conversations[String(value)]!;
-		if (meta.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined) return SIDE_CHAT_REFUSALS.device;
+	const fields = deviceConversationParams(method);
+	if (fields === undefined) return ONLY_ON_THE_MAC;
+	for (const field of fields) {
+		const value = params[field];
+		if (field === "ids" || field === "chats") {
+			if (Array.isArray(value) && value.some(isOpenSideChatId)) return SIDE_CHAT_REFUSALS.device;
+		} else if (field === "submissionId") {
+			if (engine === undefined || typeof value !== "number" || !Number.isSafeInteger(value)) continue;
+			const submission = await engine.harness().submission(value as never, engine.context());
+			if (submission !== undefined && isOpenSideChatId((await submission.status(engine.context())).conversationId)) return SIDE_CHAT_REFUSALS.device;
+		} else if (isOpenSideChatId(value)) return SIDE_CHAT_REFUSALS.device;
 	}
 	return undefined;
 }
@@ -863,9 +861,10 @@ export const sideChat: Feature = (given, running) => {
 				if (meta?.sideChat === undefined) return undefined;
 				const project = allProjects()[meta.sideChat.projectId];
 				if (project === undefined || project.deletedAt !== undefined) return undefined;
-				const name = given.agent(project.orchestratorId)?.name ?? "an agent that was deleted";
+				const agent = given.agent(project.orchestratorId);
+				const name = agent?.name ?? "an agent that was deleted";
 				const memory = await input.read.snapshot(Memory, context);
-				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project));
+				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), sideChatFileAccess(agent));
 			}),
 		],
 		start: async () => {
