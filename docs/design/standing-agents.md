@@ -1,8 +1,10 @@
 # Leads and teams: the design
 
-*The design for standing agents, epic [#1352](https://github.com/KellamA/pi2/issues/1352), written in [#1353](https://github.com/KellamA/pi2/issues/1353) and revised once after a second agent's read. Nothing here is built yet. The drawings are in [standing-agents/](standing-agents/index.html): open `index.html` in a browser. Once the owner has agreed this page, the contract (`docs/projects.md`, `docs/iphone.md`) is written first, and the pieces in [the last part](#the-pieces-to-build) are built against it, in waves.*
+*The design for standing agents, epic [#1352](https://github.com/KellamA/pi2/issues/1352), written in [#1353](https://github.com/KellamA/pi2/issues/1353) and revised once after a second agent's read. The owner agreed it on 7 December 2026 ([what was decided](#decided-by-the-owner-7-dec-2026)). Nothing here is built yet. The drawings are in [standing-agents/](standing-agents/index.html): open `index.html` in a browser. The contract (`docs/projects.md`, `docs/iphone.md`), [#1371](https://github.com/KellamA/pi2/issues/1371), is next; nothing else is built before it merges. Then the pieces in [the last part](#the-pieces-to-build) are built against it, in waves.*
 
 ## In one screen
+
+*Agreed by the owner. Next: the contract, #1371; nothing else is built before it merges.*
 
 **A lead is a permanent agent of a project.** It has a job, a conversation of its own that never ends, and a place in the project's tree: it answers to the agent above it, and you can open its conversation and write to it at any time. It can hand work to agents of its own, as the orchestrator does, and it can have leads under it. A lead with its workers, and the leads under it, is a **team**. The orchestrator is simply the lead of the top team: a project with no other leads works exactly as today.
 
@@ -16,25 +18,25 @@
 - On the hub's board, a **Teams** tab: each lead, what it is doing, what it needs from you, its work, and what it and each of its agents spent today; **New Lead…** with templates.
 - Each lead has a page: its job, what wakes it, what it may do without asking (never more than the one above it), its folder, repository and work list.
 - Cards under Needs you say who asks: "Web › Worker asks".
-- The phone shows and does all of it, with two exceptions listed below for you to agree.
+- The phone shows and does all of it, with the two exceptions of decision 13.
 
-## For the owner to decide
+## Decided by the owner (7 Dec 2026)
 
-Each has a recommendation, and what happens if you say nothing.
+Decision 2 is the owner's choice between the drawings; the words (1) were agreed after the owner asked what they meant; the rest stand by the owner's standing word that a recommendation stands when nothing is said against it. The owner can reopen any of them.
 
-1. **The words.** We call these agents **leads**; a lead with everything under it is a **team**; a lead that reads text from strangers is a **watcher**. Other words considered: "standing agent", "sub-orchestrator". *Recommended:* lead, team, watcher. *If you say nothing:* these words.
-2. **Where the tree lives on the Mac.** Drawing A1 puts the tree in the sidebar under the project, with a Teams tab on the board for the numbers; A2 keeps the sidebar as it is and draws the tree as a chart on the Teams tab. *Recommended:* A1, since a lead's working agents then sit right under it. *If you say nothing:* A1.
-3. **Who looks over what a watcher proposes, by default.** Either a separate turn of the lead above it, which sees the proposal but can only file it, edit it or drop it, or you yourself. *Recommended:* the lead above's separate turn, since you asked for the one above to look things over; your own look is the safest, and each watcher's page lets you choose it. *If you say nothing:* the lead above's separate turn.
-4. **Issues written by people outside the project.** On a public repository anyone can write an issue, and a lead with tools that opens it reads a stranger's words, as the orchestrator does today. pi² could hold such issues back until they are looked over, as a watcher's proposals are. *Recommended:* not in the first version; such issues are marked "from outside" wherever a lead is shown them. *If you say nothing:* marked, not held back.
-5. **Leads answering their team's questions for you.** A lead could answer a question or a choice its own workers put to you, so that you are asked less; it can never answer a request to run something or to do more. *Recommended:* off for every lead, turned on by you, lead by lead; the card always says who answered. *If you say nothing:* off.
-6. **How far a team may go.** Nothing in a team ever does more than before without you agreeing, whichever way it is asked. But you may still let one worker do more than its lead, for example run commands freely in its own copy of the code, as you can today. The stricter rule would be that no agent in a team may ever do more than its lead. *Recommended:* the first. *If you say nothing:* the first.
-7. **A lead with a connected tool (mail, a ticket system).** Such a tool may bring in strangers' words, so a lead that has one becomes a watcher (no shell, no workers) unless you say on the Mac that the tool reads only your own data. The alternative is to make a lead a watcher only when what wakes it brings strangers' words with it; that is less strict, since the lead could then read the mail with its own tools while it has a shell. *Recommended:* the first. *If you say nothing:* the first.
-8. **A check that runs a command, added from the phone.** A check runs a command of yours again and again with nobody there. *Recommended:* allowed from the phone, with the Mac telling you, as adding an allowed command from the phone is today; the second reader would keep it to the Mac. *If you say nothing:* allowed, with the Mac telling you.
-9. **Calls from outside** (a web service calling pi² when something happens). pi² listens on nothing today, and a check that looks every few minutes covers nearly every case. *Recommended:* not built. *If you say nothing:* not built.
-10. **Removing a lead that has leads under it.** The confirmation lists each lead under it and where it goes: up to the lead above, or removed with it. *Recommended:* "up to the lead above" is chosen for each to begin with; nothing moves until you confirm. *If you say nothing:* as recommended.
-11. **Starting a lead's conversation afresh by itself** (each night, say). *Recommended:* off for every lead; the Watcher template offers it as a box you can tick. *If you say nothing:* off.
-12. **A preview switch.** *Recommended:* teams ship behind a switch in Settings, off by default, until every piece and its phone side is in; then the switch goes. *If you say nothing:* a switch.
-13. **Two exceptions to "the phone does everything".** Saying that a connected tool reads only your own data stays on the Mac: it lifts a watcher's limits, as turning on Allow everything does, which is the Mac's alone today. And the side chat stays on the Mac until issue #1364 brings it to the phone. (A page an agent presented stays a picture on the phone, as today.) *Recommended:* agree both. *If you say nothing:* both stand.
+1. **The words:** **lead** (a permanent agent with its own conversation and helpers), **team** (a lead and everything under it), **watcher** (a lead that reads text written by strangers, and so can only propose). Not "standing agent" or "sub-orchestrator".
+2. **The tree lives in the sidebar under the project (drawing A1)**, with a Teams tab on the board for the numbers, so that a lead's working agents sit right under it. The chart on the Teams tab (A2) was the alternative drawn and not chosen.
+3. **A watcher's proposals are looked over by a separate turn of the lead above**, which can only file, edit or drop them, since the owner asked for the one above to look things over. Each watcher's page lets the owner look over them instead, the safest choice.
+4. **Issues written by people outside the project are not held back** in the first version; they are marked "from outside" wherever a lead is shown them.
+5. **A lead may answer its team's questions for the owner only where the owner turns that on**, lead by lead; it is off for every lead, it never answers a request to run something or to do more, and the card says who answered.
+6. **Nothing in a team does more without the owner agreeing**, by any path; a worker may still do more than its lead where the owner allowed it, as today. Not the stricter rule that no agent does more than its lead.
+7. **A lead with a connected tool is a watcher** unless the owner says on the Mac that the tool reads only their own data. Not the looser rule (only what wakes it), which would let a lead with a shell read the mail itself.
+8. **A check that runs a command may be added from the phone**, with the Mac telling the owner, as an allowed command may today.
+9. **Calls from outside are not built**: pi² listens on nothing, and a check covers nearly every case.
+10. **Removing a lead with leads under it lists each and where it goes**, "up to the lead above" chosen to begin with; nothing moves until the owner confirms.
+11. **No lead starts its conversation afresh by itself** unless the owner turns it on; the Watcher template offers it as an unticked box.
+12. **Teams ship behind a preview switch**, off by default, until every piece and its phone side is in; then the switch goes.
+13. **Two exceptions to the phone doing everything:** saying a connected tool reads only one's own data stays on the Mac, as turning on Allow everything does; the side chat stays on the Mac until #1364. A page an agent presented stays a picture on the phone, as today.
 
 ## The design
 
@@ -131,7 +133,7 @@ The `work` tool, action by action:
 | The work list | A new item, a pull request opened, a label put on, in a list the lead reads: tells the lead the kind, the list and the number, and whether the author is the person, an agent of the project, a collaborator of the repository, or someone outside it. Never a title, a body, a label's words or a name | Yes |
 | A change in a folder | pi² watches no folder today. A command check (`git status`) covers it meanwhile | Later |
 | An event from a connected tool | pi² takes no events from tool servers today. A tool check covers it by looking | Later |
-| A call from outside | pi² listens on nothing; this would need the relay to take calls from anyone for the Mac. Not recommended (decision 9) | Not built |
+| A call from outside | pi² listens on nothing; this would need the relay to take calls from anyone for the Mac. Not built (decision 9) | Not built |
 
 ### Checks
 
@@ -176,14 +178,14 @@ Nothing else: no shell, files, reference files, code mode, computer use, browser
 
 A proposal is decided once, by whichever comes first (the person may always decide one before the turn does). Filed, it is an item of the lead above's list, labelled "from Feedback", on GitHub too.
 
-**What remains, honestly.** A filed item's text came from outside, and workers with tools will later read it, exactly as an issue on a public repository is read by an orchestrator today: today's exposure, not a new one, and the label travels with it. Likewise, a work-list wake-up gives only the kind, list, number and kind of author, but a later `work show` of an item written by someone outside the project reads that stranger's words, as today (decision 4 asks whether to hold such items back). And an agent with tools that goes and reads outside text by its own action (a web page, a mail through a worker with a mail tool) is as today: it can still only ask for more reach.
+**What remains, honestly.** A filed item's text came from outside, and workers with tools will later read it, exactly as an issue on a public repository is read by an orchestrator today: today's exposure, not a new one, and the label travels with it. Likewise, a work-list wake-up gives only the kind, list, number and kind of author, but a later `work show` of an item written by someone outside the project reads that stranger's words, as today (decision 4: such items are marked, not held back). And an agent with tools that goes and reads outside text by its own action (a web page, a mail through a worker with a mail tool) is as today: it can still only ask for more reach.
 
 ### Reach in a tree
 
 - **Switches.** Each lead has the project's switches of [projects.md 8.1](../projects.md#81-what-the-orchestrator-may-do-without-asking) (start agents, file work, close work, make agents, add rules, merge, release, pass limits), plus **answer questions from its team**. What holds is its own switch *and* every switch above it, worked out at each use. Its page shows "Off: the Orchestrator's is off".
 - **Narrowing above** takes effect at the next call for everyone under it. Their own values are kept, so turning it back on gives them back. A run under way is not stopped.
 - **Widening** (a switch turned on, a wake-up or check, a folder or repository set, a tool server added, a watcher's look-over moved from the person to a turn, a lead made or moved) is the person's alone, as every widening change is ([projects.md 7](../projects.md#7-reach-what-an-agent-can-only-ask-for)). A lead may narrow the switches of leads under it, with Undo.
-- **The ceiling.** Nothing in a team widens without the person, by any path: a tool, a template, a proposal accepted, a restore, an Undo, a move in the tree, a change of lead, the preview turned on again. An agent's own settings (access, tools) stay under [projects.md 7.1](../projects.md#71-every-setting-classed), and are not capped by its lead's: a worker given Full access in a worktree, with the person's leave, is how pi² works today (decision 6 offers the stricter rule).
+- **The ceiling.** Nothing in a team widens without the person, by any path: a tool, a template, a proposal accepted, a restore, an Undo, a move in the tree, a change of lead, the preview turned on again. An agent's own settings (access, tools) stay under [projects.md 7.1](../projects.md#71-every-setting-classed), and are not capped by its lead's: a worker given Full access in a worktree, with the person's leave, is how pi² works today (decision 6; the stricter rule was not chosen).
 - **A move never widens.** When a lead moves in the tree (a removal moving it up, a restore, joining a project), its own switches are first lowered to what held for it before the move, so nothing it may do grows.
 - **These are pi²'s gates, not a sandbox.** An agent with a shell can still do what a command can ([projects.md 11](../projects.md#11-what-the-engine-cannot-check)).
 
@@ -275,9 +277,9 @@ The project's limits and pi²'s daily budget stay as they are; nothing is limite
 
 ### On the Mac
 
-Drawings: [A1](standing-agents/hub-a1.html) and [A2](standing-agents/hub-a2.html) the hub, [B](standing-agents/lead-page.html) a watcher's page, [C](standing-agents/new-lead.html) making a lead.
+Drawings: [A1](standing-agents/hub-a1.html) the hub, [B](standing-agents/lead-page.html) a watcher's page, [C](standing-agents/new-lead.html) making a lead. [A2](standing-agents/hub-a2.html), the tree as a chart on the Teams tab, was the alternative drawn and not chosen.
 
-- **The tree.** A1: in the sidebar under the project, each lead with its working agents beneath it, and the board's Teams tab with the roll-up. A2: the sidebar as today, and the Teams tab drawn as a chart.
+- **The tree** (A1): in the sidebar under the project, each lead with its working agents beneath it, and the board's Teams tab with the roll-up.
 - **A lead's conversation** opens in a pane beside the orchestrator's, as an agent's does today, with the lead's page, Pause and Start Fresh in its header; its earlier conversations are linked.
 - **A lead's page**: its job; reports to; its team (folder, repository, list, agents, shared files); wake-ups and checks, each with on and off, when it last ran, **Run Now** and wakes this hour; without asking, each switch with what holds above; text from outside, saying plainly whether it is a watcher, why, what it cannot do and who looks over its proposals, with the look-over turns to read; rules and notes for its team; spending; Pause, Remove.
 - **Making one**: **New Lead…** with templates: **Watcher** (a tool server, a check, the look-over route, starting fresh by itself as a box left unticked); **Team lead** (a folder and repository, its own list, a worker and a reviewer made with it); **Blank**. Every check and widening setting in a template is shown and allowed one by one before the lead is made. A lead the orchestrator proposed opens the same sheet, filled in, from its card.
@@ -383,7 +385,7 @@ The contract comes first, on the owner's word; then the pieces, in the waves bel
 | 25 | **Pushes say who asks**; Lock Screen rules kept | `pushes.ts` | 13, 20 | engine test of titles and hidden details | Medium | yes | 38 |
 | 26 | **Existing projects**: Make Lead from an agent, Join as a Team, Make a Project Again | `teams.ts` adoption | 8, 16, 21 | engine test on an old database, run twice, crash | Medium | yes | 30, 37 |
 | 27 | **A lead's conversation in the rest of the app**: search, palette, Archive, export, generic actions refused | library and archive code | 3, 14, 21 | engine test | Medium | no | 31, 36 |
-| 28 | **Mac: the tree and the Teams tab** (A1 or A2) | sidebar rows, Teams tab | 2; finished after 6, 14, 22 | test copy | Medium | no | 35 |
+| 28 | **Mac: the tree and the Teams tab** (A1) | sidebar rows, Teams tab | 2; finished after 6, 14, 22 | test copy | Medium | no | 35 |
 | 29 | **Mac: a lead's page** | board page | 28; finished after 4, 10, 11, 17, 18, 22, 23 | test copy | Medium | no | 36, 37 |
 | 30 | **Mac: making, editing, joining; a proposed lead's card** | sheets | 15, 16, 17, 18, 26, 28 | test copy | Medium | no | 37 |
 | 31 | **Mac: a lead's conversation**: messages, reports, hand-offs and their states, catch-up, earlier ones | transcript entries, pane header | 3, 14, 28 | test copy, `pi2-transcript-check` | Medium | no | 36 |
