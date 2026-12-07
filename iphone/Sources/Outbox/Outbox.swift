@@ -170,7 +170,9 @@ final class Outbox {
     /// The person asks for an item that waits to go now (the Outbox's Send now): where each put asks Face ID, it is put
     /// in the mailbox by the next round, and asks Face ID once for it (#1254, item 64).
     func sendNow(_ id: String) throws {
-        guard items.contains(where: { $0.id == id && $0.isPending }) else { throw StoreError("That is no longer waiting in the Outbox.") }
+        guard items.contains(where: { $0.id == id && $0.isPending && !(sending && $0.state == .sending) }) else {
+            throw StoreError("That is no longer waiting in the Outbox.")
+        }
         let date = now()
         guard update(id, { $0.askedAt = date }) else { throw StoreError("The Outbox could not be saved.") }
     }

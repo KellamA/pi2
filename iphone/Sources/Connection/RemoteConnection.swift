@@ -530,14 +530,19 @@ final class RemoteConnection {
         }
         guard !mailboxHeld else { return }
         let outbox = mailbox.outbox
+        let inner = mailboxCourier(mailbox)
         let courier = ConnectionMailboxCourier(
-            inner: mailboxCourier(mailbox), asksFaceID: { [weak self] in self?.faceIDEachPut ?? true })
-        let goes = { (item: OutboxItem) in
-            item.isPending && courier.carries(item)
+            inner: inner, asksFaceID: { [weak self] in self?.faceIDEachPut ?? true },
+            allows: { [weak self] item in
+                guard let self else { return false }
+                // A fresh Send now reopens only this ID; other settled IDs wait for a retry or relay ready.
+                return !self.mailboxSettled.contains(item.id) || outbox.isAsked(item)
+            })
+        let eligible = { (item: OutboxItem) in
+            item.isPending && inner.carries(item)
                 && (!faceIDEachPut || outbox.isAsked(item) || courier.putsWithoutSigning(item))
         }
-        // A fresh Send now must wake even the same ID after an earlier attempt did not carry it.
-        guard outbox.items.contains(where: { goes($0) && (!mailboxSettled.contains($0.id) || outbox.isAsked($0)) }) else { return }
+        guard outbox.items.contains(where: { eligible($0) && courier.allows($0) }) else { return }
         guard !mailboxRound else {
             mailboxAgain = true
             return
@@ -550,7 +555,8 @@ final class RemoteConnection {
             if !report.inMailbox.isEmpty || !report.notSent.isEmpty || report.stopped != nil {
                 self.log.notice("Outbox to the mailbox: \(report.inMailbox.count) put, \(report.notSent.count) not sent\(report.stopped == nil ? "" : ", stopped", privacy: .public)")
             }
-            self.mailboxSettled = Set(outbox.items.filter(goes).map(\.id))
+            self.mailboxSettled.formUnion(outbox.items.filter(eligible).map(\.id))
+            self.mailboxSettled.formIntersection(outbox.items.filter(\.isPending).map(\.id))
             if report.stopped != nil { self.holdMailbox() }
             if self.mailboxAgain {
                 self.mailboxAgain = false
@@ -592,12 +598,13 @@ final class RemoteConnection {
     struct ConnectionMailboxCourier: OutboxCourier {
         let inner: MailboxCourier
         let asksFaceID: @MainActor () -> Bool
+        var allows: @MainActor (OutboxItem) -> Bool = { _ in true }
 
         static let notAsked = "Face ID is asked for each thing left in pi²’s relay, so this waits for you to send it."
 
         var putsInMailbox: Bool { inner.putsInMailbox }
         func readyToPut() async -> String? { await inner.readyToPut() }
-        func carries(_ item: OutboxItem) -> Bool { inner.carries(item) }
+        func carries(_ item: OutboxItem) -> Bool { allows(item) && inner.carries(item) }
         func putsAskFaceID() async -> Bool { asksFaceID() }
 
         func putsWithoutSigning(_ item: OutboxItem) -> Bool { sealedCopy(of: item) != nil }
