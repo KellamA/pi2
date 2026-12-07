@@ -1243,7 +1243,8 @@ function summaryLine(given: string, params: Params): string {
 		suspend: () => "Suspended",
 		leave: () => "Unpaired itself on the phone",
 	};
-	return clip(logLine(lines[method]?.() ?? `${method}${inConversation}${inProject}`), MAX_SUMMARY);
+	// With a list, the line a request with none falls back to names no conversation: the list is what it is about.
+	return clip(logLine(lines[method]?.() ?? `${method}${list === undefined ? inConversation : ""}${inProject}`), MAX_SUMMARY);
 }
 
 // ---- How the lines teams add name what they name (iphone.md 4.6, projects.md 15.9 "Names too"; #1462)
@@ -1253,8 +1254,12 @@ function summaryLine(given: string, params: Params): string {
 // or what does not exist, alike, by the id it sent, cut as any text a device sent is. The line is made before the
 // handler runs, as every line is, so it reads the same for a hidden one as for an unknown one.
 
-/** What a device sent where an id goes, as the log repeats it: at most 60 characters. */
-const sentId = (value: unknown) => clip(said(value), 60);
+/**
+ * What a device sent where an id goes, as the log repeats it: cleaned and masked as a line is (`logLine`) before it is
+ * cut to 60 characters, and quoted as what it sent, never laid out as the line's own words (its own quotation marks made
+ * plain ones).
+ */
+const sentId = (value: unknown) => `“${clip(logLine(said(value)).replace(/[“”]/g, '"'), 60)}”`;
 /** A team's or a project's id cut to its kind's two characters and six more: "t-3f2a9c", "p-6f0c1a". */
 const shortId = (id: string) => id.slice(0, 8);
 
@@ -1271,7 +1276,7 @@ export function projectNamed(id: unknown): string {
 /** A list in a line: "list t-3f2a9c" for one kept by pi², "list acme/shop-api" for a repository's; the id as sent if unseen. */
 export function listNamed(list: unknown): string {
 	if (typeof list !== "string" || !deviceSees({ list })) return `list ${sentId(list)}`;
-	return `list ${list.startsWith("gh:") ? clip(list.slice(3), 100) : shortId(list.slice(4))}`;
+	return `list ${list.startsWith("gh:") ? clip(logLine(list.slice(3)), 60) : shortId(list.slice(4))}`;
 }
 
 /** A wake-up in a line: "wake-up u12", or the id as sent for one the device may not see. */

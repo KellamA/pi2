@@ -107,7 +107,7 @@ import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { testSwitch } from "./testswitches.ts";
-import { teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
+import { deviceListRefusal, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -1431,6 +1431,13 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	if (unavailable !== undefined) {
 		answerOnce({ error: unavailable });
 		if (deviceLogged(method, params as Params)) record("refused", unavailable);
+		return "refused";
+	}
+	// A `list` a `work.*` or `github.*` request names, until pieces 6 and 7 route by it: only the project's own (#1462).
+	const unknownList = deviceListRefusal(method, params as Params);
+	if (unknownList !== undefined) {
+		answerOnce({ error: unknownList });
+		if (deviceLogged(method, params as Params)) record("refused", unknownList);
 		return "refused";
 	}
 	const logged = deviceLogged(method, params as Params);
