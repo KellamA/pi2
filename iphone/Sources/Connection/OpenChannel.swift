@@ -92,8 +92,9 @@ final class OpenChannel: Sendable {
         while true {
             let left = cutoff - .now
             guard left > .zero else { throw LinkError.timedOut }
-            guard let message = try await link.inbox.next(within: left) else { throw LinkError.closed }
+            let read = try await link.inbox.next(within: left)
             guard ContinuousClock.now <= cutoff else { throw LinkError.timedOut }
+            guard let message = read else { throw LinkError.closed }
             if message.count == connectionAnswerLength || skips == 0 { return message }
             skips -= 1
         }

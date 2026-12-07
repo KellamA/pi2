@@ -37,6 +37,11 @@ final class PassingRelay: RelayConnector {
     let strays = Mutex(0)
     /// How many such messages each of those channels gets, one after the other (#1350).
     let straysEach = Mutex(1)
+    /// Set before the phone begins a channel through it (#1350): the next channel to begin holds every message the Mac
+    /// sends on it once the phone's `n`th message on it has come, in order, until `release()`. Taken by that channel alone,
+    /// so that a test decides when the Mac's answer to what the phone sent comes, not the clock.
+    let holdsAfter = Mutex<Int?>(nil)
+    let held = PassingGate()
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[PassingSocket]>([])
 
@@ -60,6 +65,11 @@ final class PassingRelay: RelayConnector {
     /// ones that do: a test that counts channels then counts what it meant, not how fast the Mac and the phone ran.
     func quietAfter(_ count: Int) {
         for socket in sockets.withLock({ $0 }) { socket.quietAfter(count) }
+    }
+
+    /// Lets what `holdsAfter` held go on to the phone, and anything after it.
+    func release() {
+        held.open()
     }
 
     /// Closes every socket from the relay's side, with no word, as a relay that went away does: the client connects again.
@@ -110,7 +120,10 @@ final class PassingSocket: RelaySocket {
                 if bytes.count != ChannelHandshake.connectionFirstMessageLength, let link = channel { return (link, false, false) }
                 let after = channel != nil
                 channel?.close()
-                let link = RelayedLink(toPhone: frames, late: late)
+                let link = RelayedLink(toPhone: frames, late: late, holdsAfter: relay.holdsAfter.withLock { held in
+                    defer { held = nil }
+                    return held
+                }, gate: relay.held)
                 channel = link
                 return (link, true, after)
             }
@@ -127,6 +140,8 @@ final class PassingSocket: RelaySocket {
             if stray {
                 for _ in 0..<relay.straysEach.withLock({ $0 }) { frames.push(.binary(Bytes.random(Frame.paddingBlock))) }
             }
+            // Counted before the Mac can read it, so that what the Mac sends in answer is held.
+            link.cameFromPhone()
             link.inbox.push(bytes)
             if fresh { Task { await testMac.serve(link) } }
         }
@@ -161,16 +176,31 @@ final class RelayedLink: MessageLink {
     let inbox = Inbox<Data>()
     private let toPhone: Inbox<RelayFrame>
     private let late: Mutex<Duration?>
-    /// How many more of the Mac's messages go to the phone (`PassingRelay.quietAfter`); nil, all of them.
+    /// How many more of the Mac's messages go to the phone (`PassingRelay.quietAfter`); nil, all of them. Counted as each
+    /// goes, after any hold, so that a count set while one is held counts from it.
     let passes = Mutex<Int?>(nil)
+    /// After how many of the phone's messages the Mac's are held (`PassingRelay.holdsAfter`), and how many have come.
+    private let holdsAfter: Int?
+    private let fromPhone = Mutex(0)
+    private let gate: PassingGate
 
-    init(toPhone: Inbox<RelayFrame>, late: Duration) {
+    init(toPhone: Inbox<RelayFrame>, late: Duration, holdsAfter: Int? = nil, gate: PassingGate = PassingGate()) {
         self.toPhone = toPhone
         self.late = Mutex(late)
+        self.holdsAfter = holdsAfter
+        self.gate = gate
+    }
+
+    func cameFromPhone() {
+        fromPhone.withLock { $0 += 1 }
     }
 
     func send(_ message: Data) async throws {
         guard !inbox.isFinished else { throw LinkError.closed }
+        if let holdsAfter, fromPhone.withLock({ $0 }) >= holdsAfter {
+            await gate.wait()
+            guard !inbox.isFinished else { throw LinkError.closed }
+        }
         let passes = self.passes.withLock { left in
             guard let count = left else { return true }
             guard count > 0 else { return false }
@@ -188,4 +218,29 @@ final class RelayedLink: MessageLink {
     }
 
     func close() { inbox.finish() }
+}
+
+/// Closed until it is opened, once: then every wait ends, and none waits again.
+final class PassingGate: Sendable {
+    private let state = Mutex<(open: Bool, waiting: [CheckedContinuation<Void, Never>])>((false, []))
+
+    func open() {
+        let waiting = state.withLock { state in
+            state.open = true
+            defer { state.waiting = [] }
+            return state.waiting
+        }
+        for waiter in waiting { waiter.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let open = state.withLock { state in
+                if state.open { return true }
+                state.waiting.append(continuation)
+                return false
+            }
+            if open { continuation.resume() }
+        }
+    }
 }

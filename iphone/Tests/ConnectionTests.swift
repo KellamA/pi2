@@ -1853,24 +1853,28 @@ struct ConnectionTests {
     ///
     /// The Mac's `bye` of the stopped session's channel can still be on its way as the next channel begins, and come
     /// before that channel's answer: the phone's relay connection carries one channel at a time, and the Mac's frames on
-    /// it name none. Whether the `bye` is that late is a matter of how fast the Mac runs (#1343), so the relay here drops
-    /// every message of the old channel after the attach's answer (`quietAfter`), and `strays` puts that many in their
-    /// place, ahead of the new channel's answer: they are the only ones that can come, so the count of channels says what
+    /// it name none. Whether the `bye` is that late is a matter of how fast the Mac runs (#1343), so the relay here holds
+    /// the Mac's answer to the attach until the stop and the start have run (`holdsAfter`, `release`: the order is the
+    /// test's, not the clock's), drops every message of the old channel after that answer (`quietAfter`), and `strays`
+    /// puts that many in their place, ahead of the new channel's answer: they are the only ones that can come, so the count of channels says what
     /// they did, however fast the Mac and the phone ran. Up to `OpenChannel.strayBound` of them, the new channel's
     /// handshake waits past them for its answer (#1350); one more, and it fails with nothing sent but its first message,
     /// and the next round begins another, as remotekit.md says ("On the relay, a phone's slot holds one channel at a
     /// time").
     @Test(arguments: [0, 1, OpenChannel.strayBound, OpenChannel.strayBound + 1])
     func aStartRightAfterAStopEndsTheStopsSessionBeforeItsOwnChannel(strays: Int) async throws {
-        let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .milliseconds(1_500)))
+        let paired = try await Self.paired()
         defer { paired.mac.stop() }
         let relay = PassingRelay(.connected(paired.mac))
+        // The first channel's second message from the phone is its attach: what the Mac sends after it waits for `release`.
+        relay.holdsAfter.withLock { $0 = 2 }
+        defer { relay.release() }
         let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer())
         connection.start()
         defer { connection.stop() }
         #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay")
-        // The Mac's next message on this channel is the attach's answer, a second and a half on, which the stopped session
-        // waits for; nothing of the channel comes after it.
+        // The Mac's next message on this channel to reach the phone is the attach's answer, held until the stop and the
+        // start have run, which the stopped session waits for; nothing of the channel comes after it.
         relay.quietAfter(1)
         if strays > 0 {
             relay.strays.withLock { $0 = 1 }
@@ -1878,6 +1882,7 @@ struct ConnectionTests {
         }
         connection.stop()
         connection.start()
+        relay.release()
 
         // Ended at the Mac at all means the next channel waited: one begun before the answer would have ended the channel
         // it comes on, and the Mac would have had no `sessionEnd` to count.
@@ -2015,17 +2020,17 @@ struct ConnectionTests {
     }
 
     /// One cutoff for the whole wait, fixed when the first message has gone: strays coming one by one, the last just
-    /// before it, do not move it, and the answer after it is not taken. A wait made again for each read would have
-    /// taken it.
+    /// before it, do not move it, and the answer after it is not taken: the round ends at the cutoff. A wait made again for
+    /// each read would have taken the answer, or, with the answer refused for coming late, ended at it, 0.8 s later.
     @Test func strayMessagesOverTimeDoNotMoveTheCutoff() async throws {
         let (phone, mac) = try Self.connectionHandshakes()
         let strays = Array(try Self.theChannelBeforesMessages().prefix(3))
         let limit = Duration.seconds(1)
-        let link = AnsweringLink(mac, before: strays, at: [.milliseconds(300), .milliseconds(600), .milliseconds(900), .milliseconds(1_400)])
+        let link = AnsweringLink(mac, before: strays, at: [.milliseconds(300), .milliseconds(600), .milliseconds(900), .milliseconds(1_800)])
         let began = ContinuousClock.now
         await #expect(throws: LinkError.timedOut) { try await OpenChannel.open(phone, over: link, path: .relay, within: limit) }
         let took = ContinuousClock.now - began
-        #expect(took >= limit && took < .seconds(5), "at the cutoff: \(took)")
+        #expect(took >= limit && took < .milliseconds(1_500), "at the cutoff, not at the answer: \(took)")
         #expect(!phone.hasFailed, "nothing was read as the answer")
         #expect(link.inbox.isFinished)
     }
