@@ -88,6 +88,13 @@ struct SettingsTests {
             (.chatModel(ModelRef(provider: "demo", modelId: "demo-1")), "chat.set", #"{"defaultModel":{"modelId":"demo-1","provider":"demo"}}"#),
             (.chatWeb(false), "chat.set", #"{"web":false}"#),
             (.chatMemory(true), "chat.set", #"{"memory":true}"#),
+            // The default model for new agents (#1363), as Settings › General sends it: a model, or none for the model used last;
+            // a thinking level only with a model.
+            (.agentDefault(nil), "settings.setAgentDefault", #"{"model":null}"#),
+            (.agentDefault(ModelRef(provider: "demo", modelId: "demo-1")), "settings.setAgentDefault", #"{"model":{"modelId":"demo-1","provider":"demo"}}"#),
+            (.agentDefault(ModelRef(provider: "demo", modelId: "demo-1"), thinking: "low"), "settings.setAgentDefault",
+             #"{"model":{"modelId":"demo-1","provider":"demo"},"thinkingLevel":"low"}"#),
+            (.agentDefault(nil, thinking: "low"), "settings.setAgentDefault", #"{"model":null}"#),
         ]
         for (request, method, params) in cases {
             #expect(request.method == method)
@@ -200,6 +207,7 @@ struct SettingsTests {
             .agentModel(orchestrator, ModelRef(provider: "demo", modelId: "demo-1")), .agentCompaction(orchestrator, nil),
             .awake(keep: true, battery: true), .autoArchive(days: 7), .compaction(nil), .coauthor(enabled: true), .coauthor(line: "x"),
             .chatInstructions("x"), .chatModel(nil), .chatWeb(true), .chatMemory(false),
+            .agentDefault(nil), .agentDefault(ModelRef(provider: "demo", modelId: "demo-1"), thinking: "low"),
             .saveSchedule(schedule("s", agent: "o"), isNew: true), .runSchedule("s"), .deleteSchedule("s"),
         ]
         for request in sent {
@@ -224,18 +232,37 @@ struct SettingsTests {
         #expect(chat(.chatWeb(true)) == .widens)
         #expect(chat(.chatMemory(true)) == .widens)
         #expect(chat(.chatInstructions("x")) == .widens)
+        // A model never widens (#1363): the default for agents is the person's ordinary act, as a chat's default model is.
+        #expect(chat(.agentDefault(ModelRef(provider: "demo", modelId: "demo-1"))) == .phone)
+        #expect(chat(.agentDefault(nil)) == .phone)
     }
 
     @Test func whatStaysOnTheMacIsNeverOffered() {
         for method in ["providers.setKey", "auth.login", "variables.set", "endpoints.save", "mcp.save", "local.install", "computer.enable",
                        "browser.open", "pictures.setModel", "look.setModel", "priority.set", "backup.create", "settings.finishOnboarding",
-                       "devices.pairStart", "settings.setAgentDefault", "test-copy.anything"] {
+                       "devices.pairStart", "devices.log", "test-copy.anything"] {
             #expect(SettingsReach.of(method) == .mac, "\(method)")
         }
         #expect(SettingsReach.of("agents.allowEverything", ["on": true]) == .mac)
         #expect(SettingsReach.of("agents.allowEverything", ["on": false]) == .phone)
         #expect(SettingsReach.onTheMac.contains { $0.title.hasPrefix("Providers") })
         #expect(SettingsReach.onTheMac.contains { $0.title.hasPrefix("Allow everything") })
+        // Chosen here since #1363, so no longer listed as the Mac's.
+        #expect(!SettingsReach.onTheMac.contains { $0.title.hasPrefix("Default model") })
+        #expect(!SettingsReach.onTheMac.contains { $0.why.contains("until the engine lets a phone") })
+    }
+
+    /// The default model for new agents as the `agentDefault` event says it, in the Mac's words (#617, #1363).
+    @Test func theDefaultModelForAgentsIsSaidAsTheMacSaysIt() throws {
+        let demo = ModelRef(provider: "demo", modelId: "demo-1")
+        let event = try decode(JSONValue.self, #"{"event":"agentDefault","model":{"provider":"gone","modelId":"m-2"},"thinkingLevel":"high","using":{"provider":"demo","modelId":"demo-1"},"fellBack":true}"#)
+        let state = try #require(SettingsAgentDefault(event))
+        #expect(state == SettingsAgentDefault(model: ModelRef(provider: "gone", modelId: "m-2"), thinkingLevel: "high", using: demo, fellBack: true))
+        let source = SettingsSource(connected: true, projects: [], agents: [], agentDefault: state)
+        #expect(SettingsAgentDefault.fellBackWords(state, source) == "m-2 is not available, as its provider is signed out or no longer offers it, so agents start on demo-1 instead until it is back.")
+        #expect(SettingsAgentDefault.usedLast(source) == "The model used last (demo-1)")
+        #expect(SettingsAgentDefault.fellBackWords(SettingsAgentDefault(model: demo, using: demo), source) == nil, "what was chosen is what agents start on")
+        #expect(SettingsAgentDefault.usedLast(SettingsSource(connected: true, projects: [], agents: [])) == "The model used last")
     }
 
     // MARK: - Limits typed in
@@ -552,6 +579,43 @@ struct SettingsTests {
         #expect(await SettingsRequest.agentCompaction(orchestrator, 0).send(through: engine) == nil)
         #expect(try await eventually { engine.agent(orchestrator.id)?.compactionTokens == 0 })
         #expect(engine.agent(orchestrator.id)?.instructions == orchestrator.instructions, "what was not sent is kept")
+        #expect(transport.world.unanswered.isEmpty)
+    }
+
+    /// The picker's row for a default model the menu does not list now (#1363's security read): marked as the Mac marks it,
+    /// so that a selection that matches no row of the menu still shows, never blank.
+    @Test func aDefaultModelNoLongerOfferedHasARowOfItsOwn() throws {
+        let models = try decode([ModelInfo].self, #"""
+        [{"provider":"demo","providerName":"Demo","id":"demo-1","name":"Demo model","thinkingLevels":[]},
+         {"provider":"demo","providerName":"Demo","id":"demo-2","name":"Older demo","thinkingLevels":[],"hidden":true}]
+        """#)
+        let source = SettingsSource(connected: true, projects: [], agents: [], allModels: models)
+        let chosen = { (id: String) in SettingsAgentDefault(model: ModelRef(provider: "demo", modelId: id), using: nil) }
+        #expect(SettingsAgentDefault.notOfferedRow(chosen("demo-1"), source) == nil, "one the menu lists has its row there")
+        let hidden = try #require(SettingsAgentDefault.notOfferedRow(chosen("demo-2"), source))
+        #expect(hidden.ref == ModelRef(provider: "demo", modelId: "demo-2") && hidden.label == "Demo · Older demo (hidden)")
+        #expect(!source.modelGroups.flatMap(\.models).contains { $0.id == "demo-2" }, "which the menu's groups leave out")
+        let gone = try #require(SettingsAgentDefault.notOfferedRow(chosen("demo-9"), source))
+        #expect(gone.label == "demo-9 (not connected)")
+        #expect(SettingsAgentDefault.notOfferedRow(SettingsAgentDefault(model: nil, using: nil), source) == nil)
+    }
+
+    /// #1363: the default model for new agents chosen from the phone, in the demo as the engine answers a phone: a model
+    /// the Mac offers now, or the model used last; any other refused in the engine's words, and nothing chosen.
+    @Test func theDemoChoosesTheDefaultModelForNewAgents() async throws {
+        let (session, transport) = try await demo()
+        let engine = session.engine
+        let demoModel = ModelRef(provider: "demo", modelId: "demo-1")
+        #expect(SettingsSource(session).agentDefault?.model == nil)
+        #expect(await SettingsRequest.agentDefault(demoModel).send(through: engine) == nil)
+        #expect(try await eventually { SettingsSource(session).agentDefault?.model == demoModel })
+        #expect(SettingsSource(session).agentDefault?.using == demoModel)
+        let notOffered = "That model is not one your Mac offers now. Choose one it offers, or choose it on the Mac."
+        #expect(await SettingsRequest.agentDefault(ModelRef(provider: "anthropic", modelId: "claude-sonnet-4-5")).send(through: engine) == notOffered)
+        #expect(await SettingsRequest.agentDefault(demoModel, thinking: "sideways").send(through: engine) == "demo/demo-1 has no thinking level sideways")
+        #expect(SettingsSource(session).agentDefault?.model == demoModel, "nothing refused was chosen")
+        #expect(await SettingsRequest.agentDefault(nil).send(through: engine) == nil)
+        #expect(try await eventually { SettingsSource(session).agentDefault?.model == nil })
         #expect(transport.world.unanswered.isEmpty)
     }
 

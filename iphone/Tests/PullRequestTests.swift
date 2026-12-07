@@ -238,12 +238,15 @@ struct PullRequestTests {
         #expect(PullRequestLook.cutWords(PullRequestDiff(text: PullRequestSamples.diffText)) == nil)
     }
 
-    /// `github.show` is not named in 4.2, so an engine refuses it from a phone ("This can be done only on the Mac, in
-    /// the pi² app."): a closed pull request's checks say so, with those words.
+    /// `github.show` is a phone's to send since #1363, and the engine reads a closed pull request whole for it; when it
+    /// does not (GitHub out of reach, more than 30 in a minute), the checks say so with its words, and until it is reached
+    /// that it will read it.
     @Test func aClosedPullRequestSaysWhyItIsNotReadWhole() {
-        let words = PullRequestLook.notReadWords(refusal: "This can be done only on the Mac, in the pi² app.")
-        #expect(words.contains("“This can be done only on the Mac, in the pi² app.”"))
-        #expect(PullRequestLook.notReadWords(refusal: nil).hasPrefix("Not read: your Mac lists a closed pull request without its checks."))
+        let tooMany = "This phone asked for more than 30 issues or pull requests in a minute. Wait a minute, then try again."
+        let words = PullRequestLook.notReadWords(refusal: tooMany)
+        #expect(words == "Not read: your Mac lists a closed pull request without its checks, and did not read it whole for this iPhone: “\(tooMany)” Open it again to try again, or see them on the Mac or on GitHub.")
+        #expect(PullRequestLook.notReadWords(refusal: nil) == "Not read yet: your Mac lists a closed pull request without its checks, and reads it whole for this iPhone once it can be reached. GitHub has them too.")
+        #expect(!PullRequestLook.notReadWords(refusal: nil).contains("only on the Mac"), "no longer the Mac's alone")
     }
 
     /// A send back the engine did is said on the page (the pull request stays open, and its reason is a comment, not a

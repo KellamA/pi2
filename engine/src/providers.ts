@@ -802,6 +802,14 @@ export class Providers {
 		this.#local = runner;
 	}
 
+	/**
+	 * Whether the models set up on this Mac can be run now: an engine is set up for them, as `local-models.json` says. Its
+	 * models are listed whether or not one is (#1363: a phone's default model for agents is held to this).
+	 */
+	localRunnable(): boolean {
+		return this.#local?.setup().engine != null;
+	}
+
 	// ---- Models added by hand to built-in providers
 
 	#builtModels(providerId: string): Model<Api>[] {

@@ -677,13 +677,13 @@ enum PullRequestLook {
             ?? "Sent back: your reason is on the pull request. Nobody opened it through pi², so no agent was told."
     }
 
-    /// What the checks of a closed pull request say, listed without them: with the engine's words when it would not read
-    /// it whole for a phone (`github.show`, which 4.2 does not name).
+    /// What the checks of a closed pull request say, listed without them: with the engine's words when it did not read
+    /// it whole for the phone (`github.show`, a phone's to send since #1363: GitHub out of reach, or 30 read in a minute).
     static func notReadWords(refusal: String?) -> String {
         guard let refusal else {
-            return "Not read: your Mac lists a closed pull request without its checks. The Mac reads them when it is opened there, and GitHub has them."
+            return "Not read yet: your Mac lists a closed pull request without its checks, and reads it whole for this iPhone once it can be reached. GitHub has them too."
         }
-        return "Not read: your Mac lists a closed pull request without its checks, and would not read it whole for this iPhone: “\(refusal)” Open it on the Mac or on GitHub to see them."
+        return "Not read: your Mac lists a closed pull request without its checks, and did not read it whole for this iPhone: “\(refusal)” Open it again to try again, or see them on the Mac or on GitHub."
     }
 
     /// What the page says under its files of a diff the engine cut at 2 MB, in a phone's words: the engine's own line

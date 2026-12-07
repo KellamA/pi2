@@ -218,7 +218,10 @@ export type FeatureParts = {
 	 * projects.ts): set what this feature keeps for it outside its profile.
 	 */
 	agentMade?(agentId: string, settings: { memory: boolean }): Promise<void>;
-	/** An agent is about to be deleted: remove what this feature keeps for it outside its profile. Throw to keep the agent. */
+	/**
+	 * An agent was deleted: remove what this feature keeps for it outside its profile. Asked once the delete's commit has
+	 * succeeded, so a refused delete keeps both (#1462); what it throws is said in the log, and the agent stays deleted.
+	 */
 	deletingAgent?(agentId: string): Promise<void>;
 	/**
 	 * Checks inside an agent's own commits (docs/projects.md 15.14, T25; teams, piece 2b): each asked in the commit that
@@ -226,7 +229,9 @@ export type FeatureParts = {
 	 * it. `agentSavingIn` is asked by every save of an agent, whichever request or tool makes it, with the agent as stored
 	 * before (undefined for a new one) and after; `agentDuplicatingIn` by `agents.duplicate`, after the copy's save, in its
 	 * commit; `agentDeletingIn` by `agents.delete`, before the agent is removed. Carrying over copies only templates, which
-	 * belong to no team, in its own commits, and asks none of them (engine/test/carryplan.ts).
+	 * belong to no team, in its own commits, and asks none of them (engine/test/carryplan.ts). A commit may run its
+	 * function again, so these have no effect outside it (no file, process, network or Keychain): reads and writes through
+	 * `tx` alone. What must happen outside goes after the commit, as `deletingAgent` does.
 	 */
 	agentSavingIn?(tx: Tx, before: AgentProfile | undefined, after: AgentProfile): Promise<string | undefined>;
 	agentDuplicatingIn?(tx: Tx, sourceId: string, copyId: string): Promise<string | undefined>;
@@ -249,12 +254,14 @@ export type FeatureParts = {
 	 * `kind` saying which, in the commit that takes the input, before it is placed or queued. `person` is true only for a
 	 * connection the engine takes for the app (`mayAnswer`) or a paired device's session, and `device` says which, and
 	 * whether its request came through the mailbox, as the engine knows it, never from the request's parameters. A string
-	 * refuses the input with it; to carry `data` (a limit's reading), throw a `RequestError` (requesterror.ts) instead.
+	 * refuses the input with it; to carry `data` (a limit's reading), throw a `RequestError` (requesterror.ts) instead. As
+	 * every hook in a commit, it has no effect outside it.
 	 */
 	submitGate?(tx: Tx, conversationId: number, from: { person: boolean; device?: { mailbox: boolean } }, kind: "submit" | "continue"): Promise<string | undefined>;
 	/**
 	 * A check inside a fork's own commit (15.9, 15.14): asked by `conversation.fork` (main.ts) in the fork's `init`, against
-	 * the source and the marks as committed there; a string refuses the fork, which then copies nothing.
+	 * the source and the marks as committed there; a string refuses the fork, which then copies nothing. As every hook in
+	 * a commit, it has no effect outside it.
 	 */
 	forkRefusalIn?(tx: Tx, sourceId: number): Promise<string | undefined>;
 	/** A conversation's folder was changed by the person. */
