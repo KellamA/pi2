@@ -101,40 +101,78 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     ]
 
     /// Turns `switchedOff` off in `preferences`, and says which of them are off now. Every call it makes to WebKit is
-    /// one it is not given publicly, so each is first looked up with its types (`answers`): a WebKit that lacks one, or
-    /// gives it another shape, has that switch missing, which is said and leaves `takenAway` to stand; it never crashes.
+    /// one it is not given publicly, so each is first looked up with its types (`answers`), and what it is handed is an
+    /// object of WebKit's own feature class from WebKit's own list: a WebKit that lacks one, or gives it another shape,
+    /// has that switch missing, which is said and leaves `takenAway` to stand. (What the runtime cannot say is the class
+    /// of an object a method takes, so a WebKit whose call took an object of another class under the same name would
+    /// still be called: `answers` says why.)
     @discardableResult
     public static func switchOff(_ preferences: WKPreferences) -> [String] {
-        let list = NSSelectorFromString("_features")
-        guard answers(WKPreferences.self, list, returning: "@", taking: []),
-              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [Any] else { return [] }
-        return switchOff(preferences, among: features)
+        guard let (kind, features) = webKitFeatures() else { return [] }
+        return switchOff(preferences, among: features, of: kind)
     }
 
-    /// The same with the list of WebKit's features given: pi2-presented-check feeds it features and preferences of
-    /// another shape, to see each skipped, never called.
+    /// The same with the list of WebKit's features, and the class each must be of, given: pi2-presented-check feeds it
+    /// features and preferences of another shape, to see each skipped, never called.
     @discardableResult
-    public static func switchOff(_ preferences: AnyObject, among features: [Any]) -> [String] {
-        typealias SetEnabled = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
-        typealias IsEnabled = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
-        let set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:"), key = NSSelectorFromString("key")
-        guard answers(preferences, set, returning: "v", taking: ["B", "@"]), answers(preferences, get, returning: "B", taking: ["@"]),
-              let type = object_getClass(preferences) else { return [] }
-        let setEnabled = unsafeBitCast(class_getMethodImplementation(type, set), to: SetEnabled.self)
-        let isEnabled = unsafeBitCast(class_getMethodImplementation(type, get), to: IsEnabled.self)
+    public static func switchOff(_ preferences: AnyObject, among features: [Any], of kind: AnyClass) -> [String] {
+        guard let calls = switchCalls(preferences) else { return [] }
         var off: [String] = []
         for item in features {
-            guard let feature = item as? NSObject, answers(feature, key, returning: "@", taking: []),
-                  let name = feature.perform(key)?.takeUnretainedValue() as? String, switchedOff.contains(name) else { continue }
-            setEnabled(preferences, set, false, feature)
-            if !isEnabled(preferences, get, feature) { off.append(name) }
+            guard let (feature, name) = feature(item, of: kind), switchedOff.contains(name) else { continue }
+            calls.set(feature, false)
+            if !calls.isOn(feature) { off.append(name) }
         }
         return off.sorted()
     }
 
+    /// Every switch WebKit's own list has, by its name, and whether it is on in `preferences`: empty where WebKit gives
+    /// no such list or no way to read one. Read from WebKit, not from `switchedOff`, so that pi2-presented-check can
+    /// tell a switch WebKit has but the view leaves on from one WebKit lacks.
+    public static func switches(in preferences: WKPreferences) -> [String: Bool] {
+        guard let (kind, features) = webKitFeatures(), let calls = switchCalls(preferences) else { return [:] }
+        var found: [String: Bool] = [:]
+        for item in features {
+            if let (feature, name) = feature(item, of: kind) { found[name] = calls.isOn(feature) }
+        }
+        return found
+    }
+
+    /// WebKit's own list of its features (`WKPreferences._features`), and the class each is of (`_WKFeature`): nil where
+    /// this WebKit has either in another shape or not at all.
+    private static func webKitFeatures() -> (kind: AnyClass, features: [Any])? {
+        let list = NSSelectorFromString("_features")
+        guard let kind = NSClassFromString("_WKFeature"), answers(WKPreferences.self, list, returning: "@", taking: []),
+              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [Any] else { return nil }
+        return (kind, features)
+    }
+
+    /// One of WebKit's features and its name, if it is an object of `kind` whose name (`key`) is text.
+    private static func feature(_ item: Any, of kind: AnyClass) -> (AnyObject, String)? {
+        let key = NSSelectorFromString("key")
+        guard let feature = item as? NSObject, feature.isKind(of: kind), answers(feature, key, returning: "@", taking: []),
+              let name = feature.perform(key)?.takeUnretainedValue() as? String else { return nil }
+        return (feature, name)
+    }
+
+    /// The calls that set a switch of `preferences` and read it, each called as what the runtime says it is; nil if
+    /// either is missing or of another shape.
+    private static func switchCalls(_ preferences: AnyObject) -> (set: (AnyObject, Bool) -> Void, isOn: (AnyObject) -> Bool)? {
+        typealias SetEnabled = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        typealias IsEnabled = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        let set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:")
+        guard answers(preferences, set, returning: "v", taking: ["B", "@"]), answers(preferences, get, returning: "B", taking: ["@"]),
+              let type = object_getClass(preferences) else { return nil }
+        let setEnabled = unsafeBitCast(class_getMethodImplementation(type, set), to: SetEnabled.self)
+        let isEnabled = unsafeBitCast(class_getMethodImplementation(type, get), to: IsEnabled.self)
+        return ({ setEnabled(preferences, set, $1, $0) }, { isEnabled(preferences, get, $0) })
+    }
+
     /// Whether `object` (an instance, or a class for its class methods) has a method for `selector` of these types, as
     /// the Objective-C runtime writes them: what it returns and each argument after the receiver and the selector. A
-    /// BOOL is `B` on Apple silicon and `c` on Intel; both are taken for `B`.
+    /// BOOL is `B` on Apple silicon and `c` on Intel; both are taken for `B`. The runtime writes every object as `@`,
+    /// whatever its class, so this cannot tell an object of one class from another's: a caller that hands WebKit an
+    /// object checks that it is of WebKit's own class first (`switchOff`'s features, `linkWorld`'s configuration).
     static func answers(_ object: AnyObject, _ selector: Selector, returning: String, taking arguments: [String]) -> Bool {
         guard object.responds(to: selector), let type = object_getClass(object),
               let method = class_getInstanceMethod(type, selector),
@@ -295,14 +333,10 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         processGone = { told = true }
         defer { processGone = nil }
         // WebKit is asked first, whatever number it gives: a process still being started reads as 0.
-        let kill = NSSelectorFromString("_killWebContentProcessAndResetState")
-        if responds(to: kill) {
-            perform(kill)
-        } else if let pid {
-            Darwin.kill(pid, SIGKILL)
-        } else {
+        if !Self.killWebContentProcess(of: self) {
             // Nothing can end it: gone only if WebKit says there is no process.
-            return given == 0
+            guard let pid else { return given == 0 }
+            Darwin.kill(pid, SIGKILL)
         }
         let until = ContinuousClock.now + wait
         while ContinuousClock.now < until {
@@ -320,11 +354,30 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         return false
     }
 
-    /// The id of the view's web content process: 0 for none, nil if WebKit does not say (a call that is not public).
-    static func processIdentifier(of view: WKWebView) -> pid_t? {
-        guard view.responds(to: NSSelectorFromString("_webProcessIdentifier")),
-              let number = view.value(forKey: "_webProcessIdentifier") as? NSNumber else { return nil }
-        return number.int32Value
+    /// The id of the view's web content process: 0 for none, nil if WebKit does not say. `_webProcessIdentifier` is not
+    /// public: it is looked up with its type first (`answers`) and called as what it is, so a WebKit without it, or with
+    /// one of another shape, gives nil, never an exception (#1340).
+    public static func processIdentifier(of view: NSObject) -> pid_t? {
+        typealias Read = @convention(c) (AnyObject, Selector) -> Int32
+        let read = NSSelectorFromString("_webProcessIdentifier")
+        guard answers(view, read, returning: "i", taking: []), let type = object_getClass(view) else { return nil }
+        return unsafeBitCast(class_getMethodImplementation(type, read), to: Read.self)(view, read)
+    }
+
+    /// The same as a line of a log says it: "?" where WebKit does not say.
+    public static func processLabel(of view: NSObject) -> String {
+        processIdentifier(of: view).map { String($0) } ?? "?"
+    }
+
+    /// Asks WebKit to end the view's web content process, with `_killWebContentProcessAndResetState`, not public: looked
+    /// up with its type first and called as what it is, a method that returns nothing (#1340). False if this WebKit has
+    /// no such method, or one of another shape, which is then not called.
+    public static func killWebContentProcess(of view: NSObject) -> Bool {
+        typealias Kill = @convention(c) (AnyObject, Selector) -> Void
+        let kill = NSSelectorFromString("_killWebContentProcessAndResetState")
+        guard answers(view, kill, returning: "v", taking: []), let type = object_getClass(view) else { return false }
+        unsafeBitCast(class_getMethodImplementation(type, kill), to: Kill.self)(view, kill)
+        return true
     }
 
     /// A number WebKit gave as its process's id, if it may be signalled.

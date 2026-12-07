@@ -436,8 +436,9 @@ final class PresentationWindowModel {
     /// A line for app.log, in a development build: each page process shown and ended, for a copy's check.
     var note: (String) -> Void = { _ in }
 
+    /// WebKit's id for the page's process, read with its type looked up first: "?" where WebKit does not give it (#1340).
     private static func process(of view: PresentedPageView) -> String {
-        (view.value(forKey: "_webProcessIdentifier") as? NSNumber).map { String($0.int32Value) } ?? "?"
+        PresentedPageView.processLabel(of: view)
     }
 }
 

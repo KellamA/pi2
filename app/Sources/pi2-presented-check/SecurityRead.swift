@@ -183,11 +183,33 @@ func connectedAheadWays(_ net: String) -> [(name: String, body: String, person: 
     ]
 }
 
+/// The switches of WebKit's a presented view must have off, the check's own list rather than the app's
+/// (`PresentedPageView.switchedOff`): a name taken out of the app's list then fails here wherever WebKit has the switch,
+/// rather than being taken for one WebKit lacks (#1334's security read, #1340).
+let mustBeOff = [
+    "WebShareEnabled", "WebShareFileAPIEnabled", "AsyncClipboardAPIEnabled", "NotificationsEnabled", "SpeechRecognitionEnabled",
+    "GeolocationAPIEnabled", "WebAuthenticationEnabled", "WebAuthenticationASEnabled", "DigitalCredentialsEnabled",
+    "ServiceWorkersEnabled", "SpeechSynthesisAPIEnabled", "ScreenWakeLockAPIEnabled", "MediaSessionEnabled",
+    "DOMPasteAccessRequestsEnabled", "LinkPreconnect",
+]
+
+/// WebKit's switches as a presented view has them, read from WebKit's own list: each it has, and whether it is on.
+@MainActor
+func viewSwitches() async -> [String: Bool] {
+    let files = folder("switches-\(UUID().uuidString.prefix(8))", ["index.html": html("<!doctype html><p>Switches</p>")])
+    guard let (window, view) = await live(files) else { return [:] }
+    defer { close(window, view) }
+    return PresentedPageView.switches(in: view.configuration.preferences)
+}
+
 @MainActor
 func connectedAhead(listener: Listener, net: String) async {
     await group("no clicked link is connected to ahead, whatever the page does to it or wherever it clicks it (#1334's read)") {
-        let off = PresentedPageView.switchOff(WKPreferences()).contains("LinkPreconnect")
-        if !off {
+        let switches = await viewSwitches()
+        let has = switches["LinkPreconnect"] != nil
+        if has {
+            check("WebKit has its switch for the connection ahead of a link, and the view has it off", switches["LinkPreconnect"] == false)
+        } else {
             var newer = false
             if #available(macOS 27.0, *) { newer = true }
             check("from macOS 27, WebKit has its switch for the connection ahead of a link", !newer)
@@ -215,7 +237,7 @@ func connectedAhead(listener: Listener, net: String) async {
             }
             let after = listener.counts
             let reached = after.connections - before.connections
-            if off {
+            if has {
                 check("\(way.name): no connection reached 127.0.0.1, not even one ahead", reached == 0, "\(reached) connections, paths \(after.paths.dropFirst(before.paths.count))")
             } else {
                 info("\(way.name): \(reached) connections reached 127.0.0.1")
@@ -231,13 +253,58 @@ func switchShapes() async {
     await group("WebKit's switches: a feature or a preferences object of another shape is skipped, never called") {
         let preferences = StandInPreferences()
         let features: [Any] = [NSObject(), "WebShareEnabled", OddFeature(), StandInFeature("NotOurs"), StandInFeature("WebShareEnabled")]
-        let off = PresentedPageView.switchOff(preferences, among: features)
+        let off = PresentedPageView.switchOff(preferences, among: features, of: NSObject.self)
         check("of features with no key, a key that is not text, one not on the list and one on it, only the last is switched off",
               off == ["WebShareEnabled"] && preferences.switched == ["WebShareEnabled"], "\(off), switched \(preferences.switched)")
+        // The runtime writes every object a method takes as `@`, whatever its class: a feature of another class than
+        // WebKit's own, with the same name for its key, must be told apart by its class (#1340).
+        let kinds = StandInPreferences()
+        let ofKind = PresentedPageView.switchOff(kinds, among: [OtherKindFeature("WebShareEnabled"), StandInFeature("NotificationsEnabled")], of: StandInFeature.self)
+        check("a feature of another class is skipped, never handed to the switch", ofKind == ["NotificationsEnabled"] && kinds.switched == ["NotificationsEnabled"],
+              "\(ofKind), switched \(kinds.switched)")
         let other = OtherShapePreferences()
-        let none = PresentedPageView.switchOff(other, among: [StandInFeature("WebShareEnabled")])
+        let none = PresentedPageView.switchOff(other, among: [StandInFeature("WebShareEnabled")], of: StandInFeature.self)
         check("preferences whose switch takes another type: nothing is switched, nothing called", none.isEmpty && !other.called)
-        check("something that has no switches at all: nothing", PresentedPageView.switchOff(NSObject(), among: [StandInFeature("WebShareEnabled")]).isEmpty)
+        check("something that has no switches at all: nothing", PresentedPageView.switchOff(NSObject(), among: [StandInFeature("WebShareEnabled")], of: StandInFeature.self).isEmpty)
+    }
+}
+
+/// The page's process is read and ended with WebKit's calls that are not public (`_webProcessIdentifier`,
+/// `_killWebContentProcessAndResetState`): each looked up with its type first, so a WebKit without one, or with one of
+/// another shape, gives nothing and has nothing called, and the window's log line says "?" rather than the app
+/// stopping on an exception (#1340). A real view gives its process's number.
+@MainActor
+func processCallShapes() async {
+    await group("WebKit's calls for a page's process: one missing or of another shape gives nothing, never called") {
+        let none = NSObject()
+        check("something with no process id: none, and the log line says ?", PresentedPageView.processIdentifier(of: none) == nil && PresentedPageView.processLabel(of: none) == "?")
+        check("something with no way to end its process: not ended", !PresentedPageView.killWebContentProcess(of: none))
+        let odd = OtherShapeProcess()
+        check("a process id of another type: none, and ?", PresentedPageView.processIdentifier(of: odd) == nil && PresentedPageView.processLabel(of: odd) == "?")
+        check("a way to end it of another shape: not called", !PresentedPageView.killWebContentProcess(of: odd) && !odd.called)
+        let like = StandInProcess()
+        check("the shape WebKit has: its number", PresentedPageView.processIdentifier(of: like) == 4321 && PresentedPageView.processLabel(of: like) == "4321")
+        check("and ended by it", PresentedPageView.killWebContentProcess(of: like) && like.killed)
+        let files = folder("process-calls", ["index.html": html("<!doctype html><p>Process</p>")])
+        guard let (window, view) = await live(files) else { return }
+        defer { close(window, view) }
+        let label = PresentedPageView.processLabel(of: view)
+        check("a real view's process is named by its number", Int32(label).map { $0 > 0 } == true, label)
+    }
+}
+
+final class StandInProcess: NSObject {
+    var killed = false
+    @objc func _webProcessIdentifier() -> Int32 { 4321 }
+    @objc func _killWebContentProcessAndResetState() { killed = true }
+}
+
+final class OtherShapeProcess: NSObject {
+    var called = false
+    @objc func _webProcessIdentifier() -> NSString { "4321" }
+    @objc func _killWebContentProcessAndResetState() -> NSObject {
+        called = true
+        return NSObject()
     }
 }
 
@@ -251,13 +318,22 @@ final class OddFeature: NSObject {
     @objc let key: NSNumber = 7
 }
 
+final class OtherKindFeature: NSObject {
+    @objc let key: String
+    init(_ key: String) { self.key = key }
+}
+
 final class StandInPreferences: NSObject {
     var switched: [String] = []
+    /// Whatever it is handed is counted, a feature of another class too.
     @objc func _setEnabled(_ enabled: Bool, forFeature feature: AnyObject) {
-        if !enabled, let feature = feature as? StandInFeature { switched.append(feature.key) }
+        if !enabled, let key = Self.key(feature) { switched.append(key) }
     }
     @objc func _isEnabled(forFeature feature: AnyObject) -> Bool {
-        !((feature as? StandInFeature).map { switched.contains($0.key) } ?? false)
+        !(Self.key(feature).map { switched.contains($0) } ?? false)
+    }
+    static func key(_ feature: AnyObject) -> String? {
+        (feature as? StandInFeature)?.key ?? (feature as? OtherKindFeature)?.key
     }
 }
 
@@ -272,11 +348,11 @@ final class OtherShapePreferences: NSObject {
 /// page's own next page in one is followed. A page and a view for each, the control filling the page and clicked in its
 /// middle, as `hiddenLinkWays` does: on CI's macOS 26 runner a second click sent to the same view, at another point,
 /// did nothing the check could see, with the link world and without it, where one click on a fresh view does (#1334).
-/// On that runner, with the link world WebKit keeps from before macOS 27, the http link is stopped (the page hears the
-/// click, the view stays at its page, nothing is connected to) but not said: the check says so there rather than
-/// failing, and holds it from macOS 27 (docs/design/presenting.md, "Network off").
+/// The http link is to the check's own listener, which it must not reach: a port browsers refuse, such as 9, is
+/// refused by WebKit itself before macOS 27, before the navigation delegate is asked, so such a link was stopped there
+/// but never said, whichever world followed it, and whether in a shadow root or not (#1340, measured on CI's macOS 26).
 @MainActor
-func honestShadowRoots() async {
+func honestShadowRoots(listener: Listener, net: String) async {
     await group("an honest page's controls and links in a closed shadow root still work for the person's click") {
         let fills = "style=\"display:block;position:fixed;inset:0;width:100%;height:100%;margin:0\""
         let heard = "<script>window.changed = 0; window.heard = []; addEventListener('click', (e) => heard.push(String(e.isTrusted)), true);</script>"
@@ -285,9 +361,7 @@ func honestShadowRoots() async {
         }
         /// One page, one view, one click in its middle; `holds` is what the click must bring, and what the page heard and
         /// where the view is are said if it does not.
-        /// `fromMacOS27`: before it, a click that does not bring it is said, not failed, and the view must still be at
-        /// its own page.
-        @MainActor func clicked(_ name: String, _ inside: String, _ what: String, fromMacOS27: Bool = false, _ holds: @MainActor (PresentedPageView, [URL]) async -> Bool) async {
+        @MainActor func clicked(_ name: String, _ inside: String, _ what: String, _ holds: @MainActor (PresentedPageView, [URL]) async -> Bool) async {
             let files = folder("honest-shadow-\(name)", ["index.html": page(inside), "page2.html": html("<!doctype html><p>Two</p>")])
             guard let (window, view) = await live(files) else { return }
             defer { close(window, view) }
@@ -301,18 +375,16 @@ func honestShadowRoots() async {
                 if !held { try? await Task.sleep(for: .milliseconds(50)) }
             }
             let said = held ? "" : "the page heard: \(await js(view, "return (window.heard ?? []).join(' ')") as? String ?? "nothing it could say"); the view is at \(view.url?.absoluteString ?? "no address"); stopped: \(stopped)"
-            var newer = false
-            if #available(macOS 27.0, *) { newer = true }
-            if held || newer || !fromMacOS27 { return check(what, held, said) }
-            info("before macOS 27, not so here: \(what) (\(said))")
-            check("\(what): where it is not, the view is still at its own page", view.url?.scheme == PresentedPagePolicy.scheme && view.url?.path == "/index.html" && stopped.isEmpty, said)
+            check(what, held, said)
         }
         await clicked("checkbox", "<input type=checkbox onchange=\"window.changed++\" \(fills)>", "a checkbox in a closed shadow root is checked by the person's click") { view, _ in
             await js(view, "return window.changed") as? Int == 1
         }
-        await clicked("away", "<a href=\"http://127.0.0.1:9/elsewhere\" \(fills)>away</a>", "an http link in one is stopped and said, as any other", fromMacOS27: true) { _, stopped in
-            stopped.first?.absoluteString == "http://127.0.0.1:9/elsewhere"
+        let before = listener.counts.connections
+        await clicked("away", "<a href=\"\(net)/elsewhere\" \(fills)>away</a>", "an http link in one is stopped and said, as any other") { _, stopped in
+            stopped.first?.absoluteString == net + "/elsewhere"
         }
+        check("and nothing reached 127.0.0.1", listener.counts.connections == before, "\(listener.counts.connections - before) connections")
         await clicked("next", "<a href=\"page2.html\" \(fills)>next</a>", "a link to the page's own next page in one is followed") { view, _ in
             view.url?.path == "/page2.html"
         }
@@ -320,72 +392,36 @@ func honestShadowRoots() async {
 }
 
 /// Diagnostics for #1340, to be taken out again: before macOS 27 the person's click on an http link in a closed shadow
-/// root is stopped but not said. What the link world's guard saw and did, and what the navigation delegate was asked.
+/// root is stopped but not said. The first round on CI's macOS 26 runner found the navigation delegate never asked for
+/// any navigation to http://127.0.0.1:9, a link in a closed root, an open one or none, and a script's from either world:
+/// port 9 is one browsers refuse. This round compares it with the listener's own port.
 @MainActor
-func honestShadowRootDiagnostics() async {
+func honestShadowRootDiagnostics(listener: Listener, net: String) async {
     await group("diagnostics (#1340): an http link in a closed shadow root, what reaches the app") {
         let fills = "style=\"display:block;position:fixed;inset:0;width:100%;height:100%;margin:0\""
-        let heard = "<script>window.heard = []; addEventListener('click', (e) => heard.push(`page: trusted ${e.isTrusted} prevented ${e.defaultPrevented} cancelable ${e.cancelable} first ${e.composedPath()[0]?.localName}`), true);</script>"
-        let page = html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><div id=h><template shadowrootmode=\"closed\"><a href=\"http://127.0.0.1:9/elsewhere\" \(fills)>away</a></template></div>\(heard)</body></html>")
-        info("public world configuration: \(NSClassFromString("WKContentWorldConfiguration") != nil), WebKit's own: \(NSClassFromString("_WKContentWorldConfiguration") != nil), link world: \(PresentedPageView.linkWorld != nil)")
-        let world = PresentedPageView.linkWorld
-        /// What the view was told and recorded, after `act`.
-        @MainActor func tried(_ name: String, page: Data = page, _ act: @MainActor (PresentedPageView) async -> Void) async {
+        func page(_ link: String) -> Data {
+            html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body>\(link)</body></html>")
+        }
+        @MainActor func tried(_ name: String, _ page: Data, _ act: @MainActor (PresentedPageView) async -> Void) async {
             let files = folder("diagnose-\(name)", ["index.html": page])
             guard let (window, view) = await live(files) else { return }
             defer { close(window, view) }
             var stopped: [String] = []
             view.onBlockedNavigation = { stopped.append($0.absoluteString) }
-            if let world {
-                _ = try? await view.callAsyncJavaScript("""
-                    window.seen = [];
-                    addEventListener('click', (e) => {
-                      const path = e.composedPath();
-                      const link = path.find((at) => at && at.localName === 'a');
-                      seen.push(`world: trusted ${e.isTrusted} prevented ${e.defaultPrevented} cancelable ${e.cancelable} path ${path.length} first ${path[0]?.localName} link ${link ? link.getAttribute('href') : 'none'} top ${typeof top} same ${top === window}`);
-                    }, true);
-                    addEventListener('pagehide', () => seen.push('world: pagehide'));
-                    addEventListener('beforeunload', () => seen.push('world: beforeunload'));
-                    """, arguments: [:], in: nil, contentWorld: world)
-            }
+            let before = listener.counts.connections
             await act(view)
             try? await Task.sleep(for: .seconds(3))
-            let pageHeard = await js(view, "return (window.heard ?? []).join('; ')") as? String ?? "no answer"
-            var seen = "no link world"
-            if let world {
-                seen = (try? await view.callAsyncJavaScript("return (window.seen ?? []).join('; ')", arguments: [:], in: nil, contentWorld: world)) as? String ?? "no answer"
-            }
-            info("\(name): told \(stopped); blocked \(view.record.blockedAddresses), seen by the delegate \(view.record.blockedSeen), answered \(view.record.answeredRequests); at \(view.url?.absoluteString ?? "none"), loading \(view.isLoading)")
-            info("\(name): \(pageHeard) | \(seen)")
+            info("\(name): told \(stopped); seen by the delegate \(view.record.blockedSeen); connections \(listener.counts.connections - before); at \(view.url?.path ?? "none")")
         }
-        await tried("person") { personClicks($0) }
-        await tried("plain-link-person", page: html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><a href=\"http://127.0.0.1:9/plain\" \(fills)>away</a>\(heard)</body></html>")) { personClicks($0) }
-        await tried("open-root-person", page: html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><div id=h><template shadowrootmode=\"open\"><a href=\"http://127.0.0.1:9/open-root\" \(fills)>away</a></template></div>\(heard)</body></html>")) { personClicks($0) }
-        if let world {
-            await tried("world-navigates-later-in-click") { view in
-                _ = try? await view.callAsyncJavaScript("""
-                    addEventListener('click', (e) => { setTimeout(() => { try { top.location.href = 'http://127.0.0.1:9/from-world-later'; seen.push('assigned later'); } catch (x) { seen.push('threw ' + x); } }, 0); }, true);
-                    """, arguments: [:], in: nil, contentWorld: world)
-                personClicks(view)
+        for (port, address) in [("port 9", "http://127.0.0.1:9"), ("the listener's port", net)] {
+            await tried("closed root, \(port)", page("<div id=h><template shadowrootmode=\"closed\"><a href=\"\(address)/closed\" \(fills)>away</a></template></div>")) { personClicks($0) }
+            await tried("no root, \(port)", page("<a href=\"\(address)/plain\" \(fills)>away</a>")) { personClicks($0) }
+            await tried("page's script, \(port)", page("<p>x</p>")) { view in _ = await js(view, "location.href = '\(address)/script'; return 0") }
+            if let world = PresentedPageView.linkWorld {
+                await tried("link world's script, \(port)", page("<p>x</p>")) { view in
+                    _ = try? await view.callAsyncJavaScript("top.location.href = '\(address)/world'; return 0", arguments: [:], in: nil, contentWorld: world)
+                }
             }
-            await tried("world-navigates") { view in
-                let said = try? await view.callAsyncJavaScript("try { top.location.href = 'http://127.0.0.1:9/from-world'; return 'assigned'; } catch (e) { return 'threw ' + e; }", arguments: [:], in: nil, contentWorld: world)
-                info("world-navigates: \(String(describing: said))")
-            }
-            await tried("world-navigates-in-click") { view in
-                _ = try? await view.callAsyncJavaScript("""
-                    addEventListener('click', (e) => { try { top.location.href = 'http://127.0.0.1:9/from-world-click'; seen.push('assigned in click'); } catch (x) { seen.push('threw ' + x); } }, true);
-                    """, arguments: [:], in: nil, contentWorld: world)
-                personClicks(view)
-            }
-            await tried("world-window-location") { view in
-                let said = try? await view.callAsyncJavaScript("try { window.location.assign('http://127.0.0.1:9/from-world-assign'); return 'assigned'; } catch (e) { return 'threw ' + e; }", arguments: [:], in: nil, contentWorld: world)
-                info("world-window-location: \(String(describing: said))")
-            }
-        }
-        await tried("page-navigates") { view in
-            let said = await js(view, "try { top.location.href = 'http://127.0.0.1:9/from-page'; return 'assigned'; } catch (e) { return 'threw ' + e; }")
-            info("page-navigates: \(String(describing: said))")
         }
     }
 }
@@ -406,9 +442,12 @@ let refusedEverywhere = [
 @MainActor
 func refusedInFirstDocuments() async {
     await group("what could ask the person is not there in any document, a frame's first document included (#1328)") {
-        let off = PresentedPageView.switchOff(WKPreferences())
-        let missing = PresentedPageView.switchedOff.filter { !off.contains($0) }
-        info("held by WebKit's own switches on this Mac: \(off.joined(separator: ", ")); by the script alone: \(missing.isEmpty ? "none" : missing.joined(separator: ", "))")
+        let switches = await viewSwitches()
+        check("WebKit's own list of switches is read", !switches.isEmpty)
+        let present = mustBeOff.filter { switches[$0] != nil }, missing = mustBeOff.filter { switches[$0] == nil }
+        let leftOn = present.filter { switches[$0] != false }
+        info("held by WebKit's own switches on this Mac: \(present.joined(separator: ", ")); by the script alone: \(missing.isEmpty ? "none" : missing.joined(separator: ", "))")
+        check("every one of them WebKit has is off in the view", leftOn.isEmpty, "left on: \(leftOn.joined(separator: ", "))")
         var newer = false
         if #available(macOS 27.0, *) { newer = true }
         if newer { check("from macOS 27, WebKit has every switch", missing.isEmpty, missing.joined(separator: ", ")) }

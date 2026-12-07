@@ -115,11 +115,10 @@ func results(_ view: WKWebView) async -> [String: String] {
     return (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: String]) ?? [:]
 }
 
-/// The page's web content process, through a WebKit call that is not public.
+/// The page's web content process, through a WebKit call that is not public, read as the app reads it.
 @MainActor
 func process(of view: WKWebView) -> pid_t? {
-    guard view.responds(to: NSSelectorFromString("_webProcessIdentifier")),
-          let pid = (view.value(forKey: "_webProcessIdentifier") as? NSNumber)?.int32Value, pid > 0 else { return nil }
+    guard let pid = PresentedPageView.processIdentifier(of: view), pid > 0 else { return nil }
     return pid
 }
 
@@ -232,12 +231,13 @@ func run(pictures: URL?) async {
     await redefinedLinks(listener: listener, net: net)
     await hiddenLinks(listener: listener, net: net)
     await connectedAhead(listener: listener, net: net)
-    await honestShadowRoots()
-    await honestShadowRootDiagnostics()
+    await honestShadowRoots(listener: listener, net: net)
+    await honestShadowRootDiagnostics(listener: listener, net: net)
     await delegateForms()
     await frameFirstDocument(listener: listener, net: net)
     await refusedInFirstDocuments()
     await switchShapes()
+    await processCallShapes()
     await measurementAddresses()
     await messageHandlers()
     await processEnds()
@@ -254,6 +254,9 @@ func run(pictures: URL?) async {
     }
 }
 
+// An Objective-C exception, such as WebKit's for a call it does not have, ends the check, rather than being caught by
+// AppKit's loop and leaving the group it was raised in waiting for ever (#1340).
+UserDefaults.standard.register(defaults: ["NSApplicationCrashOnExceptions": true])
 let app = NSApplication.shared
 // No Dock icon, no menu bar, and never made active: the person's focus stays where it is.
 app.setActivationPolicy(.prohibited)
