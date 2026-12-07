@@ -1850,7 +1850,15 @@ struct ConnectionTests {
     /// session takes the same relay connection back, and its channel waits there until the stop's attach is answered and
     /// its session ended at the Mac, rather than a new channel ending the one that answer comes on, which would leave that
     /// session at the Mac for its resume window. The home path goes meanwhile.
-    @Test func aStartRightAfterAStopEndsTheStopsSessionBeforeItsOwnChannel() async throws {
+    ///
+    /// The Mac's `bye` of the stopped session's channel can still be on its way as the next channel begins, and come
+    /// before that channel's answer: the phone's relay connection carries one channel at a time, and the Mac's frames on
+    /// it name none. That channel's handshake then fails on it, with nothing sent but its first message, and the next
+    /// round begins another, as remotekit.md says ("On the relay, a phone's slot holds one channel at a time"). Whether
+    /// the `bye` is that late is a matter of how fast the Mac runs (#1343), so `stray` makes it so: a message of the old
+    /// channel comes first.
+    @Test(arguments: [false, true])
+    func aStartRightAfterAStopEndsTheStopsSessionBeforeItsOwnChannel(stray: Bool) async throws {
         let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .milliseconds(1_500)))
         defer { paired.mac.stop() }
         let relay = PassingRelay(.connected(paired.mac))
@@ -1858,16 +1866,27 @@ struct ConnectionTests {
         connection.start()
         defer { connection.stop() }
         #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay")
+        if stray { relay.strays.withLock { $0 = 1 } }
         connection.stop()
         connection.start()
 
+        // Ended at the Mac at all means the next channel waited: one begun before the answer would have ended the channel
+        // it comes on, and the Mac would have had no `sessionEnd` to count.
         #expect(
             await Wait.until(15) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
             "the stopped session is ended at the Mac once it answered: \(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] })")
-        #expect(await Wait.until(20) { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
+        // A channel spoilt by a late message costs a round: the home path's dial, ten seconds, then another channel.
+        #expect(await Wait.until(30) { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
         #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [2, 1], "the new session, after the old one ended")
         #expect(relay.connections.withLock { $0 } == 1, "on the same relay connection, taken back")
-        #expect(relay.fromPhone.withLock { $0.count } == 2, "one channel after the other")
+        // By the count of the phone's messages on each channel, in the order they began: the stopped session's, then the
+        // new session's; or, the old channel's message having come first, one that ended at its handshake between them.
+        let channels = relay.fromPhone.withLock { $0 }
+        if stray {
+            #expect(channels.count == 3 && channels[1] == 1, "one channel after the other, the one between ended at its handshake: \(channels)")
+        } else {
+            #expect(channels.count == 2 || (channels.count == 3 && channels[1] == 1), "one channel after the other: \(channels)")
+        }
 
         // Taken back, it is the session's again: a socket the relay drops is replaced, and the session resumes on it.
         relay.dropAll()

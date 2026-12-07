@@ -36,7 +36,7 @@ enum UsageSample {
                {"agentId": "sample-forge", "cost": 3.7, "tokens": 820000},
                {"agentId": "sample-scout", "cost": 2.44, "tokens": 318000}],
              "projects": [
-               {"id": "sample-garden", "today": {"cost": \(todayCost - 1.2), "tokens": 390000}},
+               {"id": "sample-garden", "today": {"cost": \(todayCost - 1.2), "tokens": 390000}, "sideChat": {"cost": 0.6, "tokens": 90000}},
                {"id": "sample-taxes", "today": {"cost": 1.2, "tokens": 120000}},
                {"id": "sample-quiet", "today": {"cost": 0, "tokens": 0}}],
              "conversations": [

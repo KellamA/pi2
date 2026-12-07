@@ -1193,6 +1193,78 @@ try {
 	assert.deepEqual(proxied, [], "nothing was sent off this Mac");
 	step("a side chat put away while its choice is asked: the commit that would store it refuses, and nothing is stored");
 
+	// A block of its own, so that its names and #1347's (`none`, `queued`) stay apart.
+	{
+	// The side chat's file reading follows the agent's access, not a conversation override; its turn limit does not.
+	const accessProject = await c.call("projects.create", { folder: null, name: "Side chat access" });
+	await c.until("access project's orchestrator", () => c.project(accessProject.id));
+	const accessAgent = c.project(accessProject.id)!.orchestratorId;
+	const setAccess = (access: string) => c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access, maxTurns: 1, model: { provider: "demo", modelId: "demo-1" } } });
+	const offered = async (id: number) => {
+		// Replay removals before additions, as the model's tool list does. The demo model's TOOLS line
+		// reverses those operations and drops a tool if the same message removes and re-adds it.
+		const tools = new Set<string>();
+		for (const line of (await c.answer(id, "/system history")).split("\n")) {
+			for (const match of line.matchAll(/(?:^| )-tool:(\S+)/g)) tools.delete(match[1]!);
+			for (const match of line.matchAll(/(?:^| )\+tool:(\S+)/g)) tools.add(match[1]!);
+		}
+		return [...tools].sort();
+	};
+	const allowedFile = "side-chat-test.txt";
+	writeFileSync(join(home, "workspace", allowedFile), "A synthetic file for the tool check.");
+	await setAccess("none");
+	const accessChat = (await c.call("sideChat.open", { projectId: accessProject.id })).id;
+	await c.open(accessChat);
+	const none = await offered(accessChat);
+	const [agentDenied] = await c.tools(accessChat, `/read ${allowedFile}`);
+	assert.equal(agentDenied!.isError, true, "the file call is refused when the orchestrator agent has access None");
+	const [readWork] = await c.tools(accessChat, `/tool project_read ${JSON.stringify({ action: "work" })}`);
+	assert.notEqual(readWork!.isError, true, "the side chat completes a tool round despite the orchestrator agent's one-turn limit");
+	step("a side chat does not take its orchestrator agent's turn limit");
+	await setAccess("full");
+	assert.deepEqual(await offered(accessChat), ["find_files", "list_files", "project_read", "read", "search_files"]);
+	await setAccess("none");
+	assert.deepEqual({ atOpen: none, afterNarrowing: await offered(accessChat) }, { atOpen: ["project_read"], afterNarrowing: ["project_read"] });
+	step("a side chat has no file-reading tool at None, and follows changes to the orchestrator agent's access");
+
+	await c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access: "full", toolsOff: ["files"], model: { provider: "demo", modelId: "demo-1" } } });
+	const filesOff = await offered(accessChat);
+	const [denied] = await c.tools(accessChat, `/read ${allowedFile}`);
+	const accessFailures: unknown[] = [];
+	for (const [title, check] of [
+		["the file toggle leaves only project_read", () => assert.deepEqual(filesOff, ["project_read"])],
+		["the side chat's file call is refused with the file toggle off", () => assert.equal(denied!.isError, true, denied!.text)],
+	] as const) {
+		try { check(); step(title); } catch (error) { accessFailures.push(error); console.error(`not ok  ${title}`, error); }
+	}
+	await c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access: "full", toolsOff: [], model: { provider: "demo", modelId: "demo-1" } } });
+	await c.call("conversation.configure", { id: accessProject.conversation, access: "none" });
+	const overrideTools = await offered(accessChat);
+	const [conversationDenied] = await c.tools(accessChat, `/read ${allowedFile}`);
+	try {
+		assert.deepEqual(overrideTools, ["project_read"]);
+		assert.equal(conversationDenied!.isError, true, "the file call is refused when the current orchestrator conversation has access None");
+		step("the side chat cannot read when its orchestrator conversation's own access is None");
+	} catch (error) { accessFailures.push(error); console.error("not ok  orchestrator conversation's file access", error); }
+
+	// An invalid submission ID cannot alter a queued submission in this isolated engine.
+	await c.call("submit", { id: accessChat, text: "/slow Hold the next question in the queue." });
+	await c.until("the demo answer is in progress", () => c.state(accessChat)?.busy === true);
+	const queued = await c.call("submit", { id: accessChat, text: "A synthetic queued question." });
+	const currentStatus = async () => (await c.call("submission.get", { id: accessChat, submissionId: queued.submissionId })).submission.status;
+	try {
+		assert.equal(await currentStatus(), "queued");
+		const refusals = [];
+		for (const submissionId of [String(queued.submissionId), null, 1.5, Number.MAX_SAFE_INTEGER + 1, {}]) {
+			refusals.push(await c.call("withdraw", { submissionId }).catch((error: Error) => error.message));
+		}
+		assert.equal(await currentStatus(), "queued", "invalid IDs must not take the submission back");
+		assert.deepEqual(refusals, refusals.map(() => "submissionId must be a number"));
+		step("withdraw refuses non-integer or non-number submission IDs without taking back a queued message");
+	} catch (error) { accessFailures.push(error); console.error("not ok  strict withdraw submission IDs", error); }
+	assert.deepEqual(accessFailures, []);
+	}
+
 	console.log("PASS");
 	passed = true;
 } finally {

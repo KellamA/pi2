@@ -52,6 +52,8 @@ struct UsageTests {
         // Each project that spent today, opening its settings; each conversation opening itself.
         #expect(Set(reading.projectRows.map(\.name)) == ["Demo project", "Demo project 2"])
         #expect(reading.projectRows.allSatisfy { $0.route == .projectSettings($0.id) && !$0.over })
+        // The recording has no side chat, so no project's row notes one.
+        #expect(reading.projectRows.allSatisfy { $0.note == nil })
         #expect(reading.conversationRows.first?.route == .conversation(139))
         #expect(reading.conversationRows.count == 8)
 
@@ -138,6 +140,10 @@ struct UsageTests {
         #expect(reading.projectRows.map(\.name) == ["Garden sensors", "Taxes 2026"])
         #expect(reading.projectRows[0].detail == "$5.00 of $4.00")
         #expect(reading.projectRows[0].over)
+        // What the project's side chat spent of today's spend, beside its name as the Mac's Usage says it; nothing when
+        // no side chat spent anything (docs/projects.md 6.7).
+        #expect(reading.projectRows[0].note == "side chat 90k · $0.60")
+        #expect(reading.projectRows[1].note == nil)
         #expect(reading.projectRows[1].detail == "120k · $1.20")
         #expect(!reading.projectRows[1].over)
         #expect(reading.projectRows[0].route == .projectSettings("sample-garden"))
@@ -145,6 +151,20 @@ struct UsageTests {
         // Conversations: an untitled one is named as the Mac names it.
         #expect(reading.conversationRows.map(\.name) == ["Plan the watering schedule", "Fix the sensor readings", "New conversation"])
         #expect(reading.conversationRows[2].route == .conversation(9003))
+    }
+
+    @Test func sideChatSpendIsNotedAsTheMacNotesIt() throws {
+        // The engine's own type, decoded from the engine's JSON: it has no initialiser a test may call.
+        func spend(_ cost: Double, _ tokens: Int) throws -> Spend {
+            try JSONDecoder().decode(Spend.self, from: Data("{\"cost\": \(cost), \"tokens\": \(tokens)}".utf8))
+        }
+        #expect(UsageReading.sideChatNote(nil) == nil)
+        #expect(UsageReading.sideChatNote(try spend(0, 0)) == nil)
+        // A subscription or a local model has no bill: the tokens alone, as every amount on the page says it.
+        #expect(UsageReading.sideChatNote(try spend(0, 40_000)) == "side chat 40k tokens")
+        #expect(UsageReading.sideChatNote(try spend(0.6, 90_000)) == "side chat 90k · $0.60")
+        // Below a cent, as the Mac's money says it.
+        #expect(UsageReading.sideChatNote(try spend(0.004, 1_200)) == "side chat 1k · < $0.01")
     }
 
     @Test func chartFillsTheDaysAndSaysThemInASentence() {

@@ -209,7 +209,8 @@ struct UsageReading {
 
     /// Today's spend of each project that spent anything or has a daily limit, the most first, in its orchestrator's
     /// colour; against its daily limit when it has one, as the Mac's Dashboard line says it. Each opens the project's
-    /// settings, where its limits are.
+    /// settings, where its limits are. A project's side chats' part of it is noted beside its name, as the Mac's Usage
+    /// notes it (docs/projects.md 6.7).
     var projectRows: [Row] {
         let rows = (usage?.projects ?? []).compactMap { row -> (UsageSummary.ProjectSpend, ProjectRow?)? in
             let project = projects.first { $0.id == row.id }
@@ -225,12 +226,19 @@ struct UsageReading {
                 let limit = project?.settings?.limits.dailySpend
                 let spent = row.today.cost
                 return Row(
-                    id: row.id, name: name, note: nil, value: row.today.tokens,
+                    id: row.id, name: name, note: Self.sideChatNote(row.sideChat), value: row.today.tokens,
                     detail: limit.map { "\(Formats.cost(spent)) of \(Formats.cost($0))" } ?? Formats.usage(tokens: row.today.tokens, cost: spent),
                     mark: (project?.name, orchestrator?.color), over: limit.map { spent >= $0 } ?? false,
                     route: project == nil || project?.deletedAt != nil ? nil : .projectSettings(row.id)
                 )
             }
+    }
+
+    /// How much of a project's spend today its side chats spent, as the Mac's Usage says it beside the project's name:
+    /// "side chat 90k · $0.60"; nil when they spent nothing, and from an engine older than the side chat.
+    static func sideChatNote(_ sideChat: Spend?) -> String? {
+        guard let sideChat, sideChat.tokens > 0 || sideChat.cost > 0 else { return nil }
+        return "side chat \(Formats.usage(tokens: sideChat.tokens, cost: sideChat.cost))"
     }
 
     /// The conversations that used the most, each opening its conversation.

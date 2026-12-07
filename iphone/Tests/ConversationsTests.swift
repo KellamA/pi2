@@ -128,6 +128,9 @@ struct ConversationsTests {
             [{"id": 40, "title": "Fix the login form", "archivedAt": \(ms), "agentId": "forge", "subChats": 1, "parent": null, "parentTitle": null},
              {"id": 41, "title": "", "archivedAt": \(ms - 86_400_000), "agentId": null, "subChats": 0, "parent": null, "parentTitle": null, "chat": true},
              {"id": 42, "title": "Read the notes", "archivedAt": \(ms), "agentId": "scout", "subChats": 0, "parent": 1, "parentTitle": "", "projectId": "p-live"},
+             {"id": 43, "title": "Side chat", "archivedAt": \(ms - 2 * 86_400_000), "agentId": null, "subChats": 0, "parent": null, "parentTitle": null, "sideChat": {"projectId": "p-live"}},
+             {"id": 44, "title": "Side chat", "archivedAt": \(ms - 4 * 86_400_000), "agentId": null, "subChats": 0, "parent": null, "parentTitle": null, "sideChat": {"projectId": "p-gone"}},
+             {"id": 45, "title": "Side chat", "archivedAt": \(ms), "agentId": null, "subChats": 0, "parent": null, "parentTitle": null, "sideChat": {"projectId": "p-deleted"}},
              {"id": 25, "title": "Of the deleted one", "archivedAt": \(ms), "agentId": "scout", "subChats": 2, "parent": null, "parentTitle": null, "projectId": "p-deleted"}]
             """)
         let agents = try decode([AgentProfile].self, "[\(agent("forge", "Forge", "orange")), \(agent("scout", "Scout", "teal")), \(agent("o2", "Orchestrator", "pink", project: "p-archived"))]")
@@ -142,14 +145,26 @@ struct ConversationsTests {
         #expect(listing.deletedProjects[0].conversations.map(\.id) == [25, 30])
         #expect(listing.deletedProjects[0].conversations[0].detail == "Scout · archived today · 2 sub-chats")
         #expect(listing.deletedProjects[0].conversations[1].detail == "Scout · 1 sub-chat")
-        // The Archive's own list leaves out the deleted project's, which are listed under it.
-        #expect(listing.conversations.map(\.id) == [40, 41, 42])
+        // The Archive's own list leaves out the deleted project's, which are listed under it. A side chat put away is
+        // here, named by its project; one of a deleted project names it, as the Mac's Archive does.
+        #expect(listing.conversations.map(\.id) == [40, 41, 42, 43, 44, 45])
         #expect(listing.conversations[0].detail == "Forge · archived today · 1 sub-chat")
         #expect(listing.conversations[1].shownTitle == "New chat")
         #expect(listing.conversations[1].detail == "Chat · archived yesterday")
         #expect(listing.conversations[2].detail == "Scout · sub-chat of “New conversation” · archived today")
-        #expect(listing.filtered("chat").map(\.id) == [41])
+        #expect(listing.conversations[3].detail == "Side chat of Live · archived 2 days ago")
+        #expect(listing.conversations[3].shownTitle == "Side chat")
+        #expect(listing.conversations[4].detail == "Side chat of a deleted project · archived 4 days ago")
+        #expect(listing.conversations[5].detail == "Side chat of Old site · archived today")
+        // A side chat is read and deleted, never brought back: the engine refuses to unarchive one.
+        #expect(listing.conversations.filter { $0.sideChat != nil }.map(\.id) == [43, 44, 45])
+        #expect(listing.conversations.filter { !$0.canRestore }.map(\.id) == [43, 44, 45])
+        #expect(listing.conversations[0].canRestore && listing.conversations[1].canRestore && listing.conversations[2].canRestore)
+        // Filtered as the Mac filters: every word in the title, the agent's name, "chat", or the side chat's project.
+        #expect(listing.filtered("chat").map(\.id) == [41, 43, 44, 45])
         #expect(listing.filtered("forge login").map(\.id) == [40])
+        #expect(listing.filtered("live").map(\.id) == [43])
+        #expect(listing.filtered("side chat of a deleted").map(\.id) == [44])
         #expect(!listing.isEmpty)
 
         #expect(ArchiveListing.autoArchiveChoices(45) == [7, 30, 45, 90, 365])

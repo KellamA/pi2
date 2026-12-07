@@ -108,7 +108,7 @@ A **side chat** is a place beside the orchestrator to ask about the project with
 - **What it never does: tell anyone.** Nothing asked or answered in it reaches the orchestrator or any agent, counts as news, or puts anything under Needs you. Reading a sub-chat's report there does not mark it read.
 - **Send to the Orchestrator** on one of its messages, on hover or in its menu, sends that message to the orchestrator as your own, as its message field would (steering it while it works): an answer goes under "From the side chat:". The message is marked **Sent to the orchestrator** while the pane is open. This is the only way anything in the side chat reaches the orchestrator.
 - **Stop** in its header stops an answer. Its close button, or **Close Pane** (⌃⌘W) while it has the focus, puts it away: it goes to the Archive, to read or delete, and is not brought back; the next one you open starts empty. A project has one side chat at a time; it comes back with the hub's panes while it is open.
-- The side chat is the Mac's for now: pi² Remote on a phone does not show it.
+- The side chat is the Mac's for now: pi² Remote on a phone does not show an open one. A side chat put away is in the phone's Archive too, as on the Mac: it is read and deleted there, and never restored, since a side chat is not brought back.
 
 ## The Dashboard
 
@@ -119,6 +119,8 @@ The Dashboard shows the projects you tick under **Projects…**, a column each. 
 The line across the top counts what needs you in all (⌥⌘0 brings the first into view), who is working and what was spent today (which opens Usage), with each subscription's plan windows. **Stop All** stops every run in the projects shown, after asking. Notices that a subscription's limit was reached show under that line, with **Show Usage** and **Dismiss**, and so does the notice that the engine restarted after stopping unexpectedly.
 
 Columns can be dragged into your own order, folded to a narrow strip, and reached from the keyboard: ⌥⌘1 to ⌥⌘9 put the cursor in a column's field.
+
+On iPhone, swipe between watched projects. Tap **Projects** to choose them or drag their handles into your own order. Your iPhone remembers both without changing your Mac’s Dashboard. It forgets them when you unpair or after a week without hearing from your Mac. Each page starts with the Dashboard totals and any plan or restart notices, followed by the project's own summary and spending. **Stop All** asks before stopping the watched projects' runs and is unavailable if your Mac is out of reach. In **To merge**, tap a pull request to open it; the list includes drafts and shows the checks and review so you can see what still needs work.
 
 ## Needs you
 
@@ -225,6 +227,12 @@ The copy holds every conversation, agent, project, note, rule and work item, and
 - Each paired device shows when it was paired and last seen, and how. **What It Did…** is its log: every answer and change, connection and refused try, for 90 days. **Rename…** and **Revoke…** are in its … menu. A device this Mac refused five times in ten minutes is suspended until you **Resume** it. When Face ID is set up again on an iPhone, accept the new key only if you did it yourself.
 - Lost an iPhone away from the Mac? Erase it with Find My, then revoke it here.
 - While a device is connected, the menu bar item and the foot of the sidebar say so (*Alex’s iPhone · through the relay*). With notifications on in **Settings › General**, the Mac also tells you when a device pairs, when its Face ID changes, when it is suspended, and when it widens what agents may do.
+
+On the iPhone, **Search or run a command** on Home finds projects, agents, templates, chats, conversations and messages. Tap the empty search field to see commands such as **New Chat** and **Go to Dashboard**, or type a project and a tab, for example `demo work`. If your Mac is out of reach, you can still search names the phone has and open screens such as **Settings** and **Outbox**; starting a chat or searching message text needs the Mac.
+
+On the iPhone, a conversation’s bar has its context meter and a menu, as the Mac’s hub panels have them. The meter offers Summarise; Start Fresh… for a project’s current conversation with its orchestrator, after asking; and Start Fresh Context… and Fork From Last Answer in any other conversation. The menu has Parent in a sub-chat, Web in a chat, the model and thinking level (in a project, the agent’s, for all its conversations), and Export, which opens the share sheet. Tap a project’s name at the top of its hub for the orchestrator’s model and thinking. While your Mac can’t be reached, each says so and does nothing.
+
+On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversation to open a sheet for that entry. In a chat, **Try Again**, **Edit** and the version arrows work the same way. The sheet’s own buttons act only while your Mac can be reached.
 
 On the iPhone, **Save for pi²** in the share sheet saves a draft. Open pi² to send it to your Mac, or tap the reminder if you’ve allowed notifications. A photo or file goes only while your Mac can be reached and waits on the iPhone for a day at most.
 

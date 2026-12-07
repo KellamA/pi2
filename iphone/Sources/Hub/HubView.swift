@@ -31,6 +31,7 @@ struct HubView: View {
                         ToolbarItem(placement: .principal) {
                             HubTitle(project: project)
                         }
+                        HubChatTab.barControls(project, shown: selection == .chat)
                     }
                     #if DEBUG
                     .task {

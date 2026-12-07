@@ -31,6 +31,10 @@ final class PassingRelay: RelayConnector {
     let activities = Mutex<[(text: String, connection: Int)]>([])
     /// The connection that carried each `dropToken` the phone sent (#1188), each answered `ok` as the relay does.
     let tokenDrops = Mutex<[Int]>([])
+    /// How many of the channels a phone begins after another on the same socket get a stray message first (#1343): one
+    /// of the channel before, still on its way to the phone as the next began, which comes before the new channel's answer,
+    /// as through the real relay (remotekit.md, "On the relay, a phone's slot holds one channel at a time").
+    let strays = Mutex(0)
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[PassingSocket]>([])
 
@@ -92,16 +96,25 @@ final class PassingSocket: RelaySocket {
             guard case let .connected(testMac, late) = mac else { return }
             // A handshake's first message begins a new channel, as at the test Mac's end of the real relay: the phone
             // pads every frame, so none of its transport messages is that short.
-            let (link, fresh): (RelayedLink, Bool) = channel.withLock { channel in
-                if bytes.count != ChannelHandshake.connectionFirstMessageLength, let link = channel { return (link, false) }
+            let (link, fresh, after): (RelayedLink, Bool, Bool) = channel.withLock { channel in
+                if bytes.count != ChannelHandshake.connectionFirstMessageLength, let link = channel { return (link, false, false) }
+                let after = channel != nil
                 channel?.close()
                 let link = RelayedLink(toPhone: frames, late: late)
                 channel = link
-                return (link, true)
+                return (link, true, after)
             }
             relay.fromPhone.withLock { counts in
                 if fresh { counts.append(1) } else { counts[counts.count - 1] += 1 }
             }
+            let stray = after && relay.strays.withLock { strays in
+                guard strays > 0 else { return false }
+                strays -= 1
+                return true
+            }
+            // Sealed under the old channel's keys, which the new one's handshake cannot read: random bytes read the same.
+            // It is queued here, before the Mac has seen the new channel, so it comes before that channel's answer.
+            if stray { frames.push(.binary(Bytes.random(Frame.paddingBlock))) }
             link.inbox.push(bytes)
             if fresh { Task { await testMac.serve(link) } }
         }

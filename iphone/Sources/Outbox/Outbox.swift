@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 
 /// What the phone has written and not yet seen taken by the Mac (docs/iphone.md section 1; docs/design/iphone.md, "The
 /// phone when the Mac is asleep or out of reach"): messages, stops and answers written while the Mac was out of reach,
@@ -21,8 +22,10 @@ import Observation
 ///   on (`OutboxItem.mailbox`), before it goes and after the courier's wait for the relay (`readyToPut`, #1254); its
 ///   place is then `inMailbox` until the Mac's receipt (`receipt`) says whether it took it.
 /// - **Late**: an item the Mac has not taken within its lifetime (a day; an hour for one that widens reach, 4.3) is not
-///   sent, and says so: that it was not sent, or, for one handed to the mailbox, that the Mac did not say whether it
-///   took it (`OutboxItem.expired`).
+///   sent, and says so (`OutboxItem.lateState`): that it was not sent, for one that never left the phone; or, for one
+///   handed to the mailbox or over the channel with no answer, that the Mac did not say whether it took it
+///   (`notKnown`), and for the mailbox only once the Mac can no longer take it from there, a lifetime after its last put
+///   (`OutboxItem.macTakesUntil`, #1254, item 128).
 @MainActor
 @Observable
 final class Outbox {
@@ -55,12 +58,32 @@ final class Outbox {
     @ObservationIgnored private var queued: [(number: Int, turn: CheckedContinuation<Bool, Never>)] = []
     @ObservationIgnored private var waiters = 0
     @ObservationIgnored private let now: @MainActor () -> Date
+    @ObservationIgnored private let continuousNow: @MainActor () -> ContinuousClock.Instant
     @ObservationIgnored private let roundWait: Duration
+    /// When `shown` was last asked to be read again (`lookAgain`): read by `shown`, so that what draws it is drawn again.
+    private var lookedAt: Date
+    @ObservationIgnored private let center: NotificationCenter
+    @ObservationIgnored nonisolated(unsafe) private var foreground: (any NSObjectProtocol)?
 
-    init(store: PhoneStore, now: @escaping @MainActor () -> Date = { Date() }, roundWait: Duration = Outbox.roundWait) {
+    /// `center` posts the app's return to the foreground (`UIApplication.willEnterForegroundNotification`), at which
+    /// what is shown is read again (`lookAgain`, #1254, item 127).
+    init(
+        store: PhoneStore, now: @escaping @MainActor () -> Date = { Date() }, roundWait: Duration = Outbox.roundWait,
+        center: NotificationCenter = .default, continuousNow: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
+    ) {
         self.store = store
         self.now = now
+        self.continuousNow = continuousNow
         self.roundWait = roundWait
+        self.center = center
+        lookedAt = now()
+        foreground = center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.lookAgain() }
+        }
+    }
+
+    deinit {
+        if let foreground { center.removeObserver(foreground) }
     }
 
     /// The items, oldest first.
@@ -71,15 +94,21 @@ final class Outbox {
     /// that a receipt the relay holds back, or one that is lost, cannot keep "Left in pi²'s relay for your Mac" up past
     /// the time the Mac would take it, nor "Waiting for your Mac" past the time it can still go. It changes nothing kept:
     /// when and whether an item is sent stays the rounds' (`send(through:)`). One being handed over by a round under
-    /// way is shown as it is; the round settles it.
+    /// way is shown as it is; the round settles it. What draws it is drawn again as pi² returns to the foreground
+    /// (`lookAgain`), so that a screen left open past an item's time says what is true when it is seen again.
     var shown: [OutboxItem] {
+        _ = lookedAt
         let date = now()
         return items.map { item in
-            guard !(sending && item.state == .sending), let late = item.lateState(at: date) else { return item }
             var shown = item
-            shown.state = late
+            shown.state = effectiveState(of: item, at: date)
             return shown
         }
+    }
+
+    private func effectiveState(of item: OutboxItem, at date: Date) -> OutboxItem.State {
+        if sending && item.state == .sending { return item.state }
+        return item.lateState(at: date) ?? item.state
     }
 
     /// How many wait to be sent: what a badge or the connection bar counts. As shown (`shown`): not one whose lifetime
@@ -92,12 +121,75 @@ final class Outbox {
     var inRelayCount: Int { shown.filter { if case .inMailbox = $0.state { true } else { false } }.count }
 
     /// How many were not sent: refused, or past their lifetime without leaving the phone. As shown.
-    var notSentCount: Int { shown.filter { if case .notSent = $0.state { !$0.takenNotKnown } else { false } }.count }
+    var notSentCount: Int { shown.filter { if case .notSent = $0.state { true } else { false } }.count }
 
     /// How many the phone cannot tell whether the Mac took (`OutboxItem.takenNotKnown`, #1254, item 123). As shown.
     var notKnownCount: Int { shown.filter(\.takenNotKnown).count }
 
+    // MARK: - The person's own act (#1254, item 64)
+
+    /// How long after the person asked for an item to go (`OutboxItem.askedAt`) a round may still put it in the mailbox
+    /// where each put asks Face ID: the act's round starts a second after it, and may wait for the round ahead of it
+    /// (`roundWait`), for the relay, or for the relay's hold after a put it did not take (30 seconds).
+    static let askedFor: TimeInterval = 60
+
+    /// Whether the person asked for `item` to go just now (`askedFor`): only such an item may ask for fresh Face ID
+    /// when it goes into the mailbox.
+    func isAsked(_ item: OutboxItem) -> Bool { timeLeftToAsk(for: item) != nil }
+
+    private func timeLeftToAsk(for item: OutboxItem) -> Duration? {
+        guard let asked = item.askedAt else { return nil }
+        let since = now().timeIntervalSince(asked)
+        guard since >= 0, since <= Self.askedFor else { return nil }
+        return .seconds(Self.askedFor - since)
+    }
+
+    /// Anchor the unspent time on the clock the signer checks, so a clock adjustment during delivery cannot renew it.
+    private func faceIDDeadline(for item: OutboxItem) -> ContinuousClock.Instant? {
+        let start = continuousNow()
+        return timeLeftToAsk(for: item).map { start + $0 }
+    }
+
+    /// Set by the connection: each put in the Mac's mailbox asks Face ID (4.3's fallback), so what is marked for the
+    /// mailbox (`OutboxItem.mailbox`), which goes no other way, goes there again only when the person asks (`sendNow`),
+    /// unless a sealed copy of it is kept that asks no signature (#1254, item 64).
+    var putsAskFaceID = false
+
+    /// Set by the connection: as `putsAskFaceID`, and the Mac is out of reach, so that what waits unmarked goes to the
+    /// mailbox only when the person asks, or on the channel once the Mac can be reached.
+    var putsWaitForThePerson = false
+
+    /// Whether the Outbox's screen offers Send now on `item` (#1254, item 64): while puts ask Face ID, every pending item
+    /// marked for the mailbox, wherever the Mac is, one left `sending` by a restart among them; and one not marked while
+    /// the Mac is out of reach. Not one a round is handing over now.
+    func offersSendNow(_ item: OutboxItem) -> Bool {
+        guard putsAskFaceID, item.isPending, !(sending && item.state == .sending) else { return false }
+        return item.mailbox == true || putsWaitForThePerson
+    }
+
+    /// The person asks for an item that waits to go now (the Outbox's Send now): where each put asks Face ID, it is put
+    /// in the mailbox by the next round, and asks Face ID once for it (#1254, item 64).
+    func sendNow(_ id: String) throws {
+        guard items.contains(where: { $0.id == id && $0.isPending }) else { throw StoreError("That is no longer waiting in the Outbox.") }
+        let date = now()
+        guard update(id, { $0.askedAt = date }) else { throw StoreError("The Outbox could not be saved.") }
+    }
+
+    /// Has what reads `shown` read it again, on the Outbox's clock now (#1254, item 127): `shown` is read as a screen is
+    /// drawn, and nothing draws a screen again when an item's time passes, so one left open, under the lock or in the
+    /// background, would keep its old words when seen again. Called as pi² returns to the foreground. Changes nothing
+    /// kept.
+    func lookAgain() {
+        lookedAt = now()
+    }
+
     // MARK: - Writing
+
+    /// Adds a request made just now (a send through the phone's cache, for example).
+    @discardableResult
+    func add(_ method: String, _ params: [String: Any]) throws -> OutboxItem {
+        try add(method, params, askedAt: nil)
+    }
 
     /// Takes the person's request into the Outbox, or says why not, for `CachedTransport`.
     func write(_ method: String, _ params: [String: Any]) -> CachedTransport.Write {
@@ -110,9 +202,14 @@ final class Outbox {
         }
     }
 
+    /// Keeps a text share without dating the person's act from its automatic pickup.
+    func keepShare(_ draft: ShareDraft) throws {
+        try add("submit", draft.submitParameters, askedAt: draft.writtenAt)
+    }
+
     /// Adds the request to the Outbox and keeps it on disk at once.
     @discardableResult
-    func add(_ method: String, _ params: [String: Any]) throws -> OutboxItem {
+    private func add(_ method: String, _ params: [String: Any], askedAt: Date?) throws -> OutboxItem {
         guard store.isOpen else {
             throw StoreError(store.cannotReadUnlocked ? Self.storeUnreadable : "Open pi² with Face ID first.")
         }
@@ -120,7 +217,8 @@ final class Outbox {
             throw StoreError("The Outbox is full: \(Self.limit) things wait for your Mac. Remove one, or wait until your Mac can be reached.")
         }
         switch OutboxItem.make(method, params, at: now()) {
-        case .success(let item):
+        case .success(var item):
+            if let askedAt { item.askedAt = askedAt }
             try store.setOutbox(items + [item])
             return item
         case .failure(.because(let why)):
@@ -146,10 +244,14 @@ final class Outbox {
     func sendAgain(_ id: String) throws -> OutboxItem {
         guard let old = items.first(where: { $0.id == id }) else { throw StoreError("That is no longer in the Outbox.") }
         var params = old.parameters
-        // A message again is a new message to the engine, so it needs a request id of its own.
-        if old.method == "submit" { params["requestId"] = UUID().uuidString }
+        // A message the Mac refused, or that never left the phone, is a new message to the engine, so it needs a request
+        // id of its own. One the Mac may have taken (`notKnown`) keeps its own: the engine finds a submission by it and
+        // does not take it twice, whichever way the first one came (#1254, item 128). The card can already show that
+        // state before a round has written it to disk.
+        let date = now()
+        if old.method == "submit", effectiveState(of: old, at: date) != .notKnown { params["requestId"] = UUID().uuidString }
         let rest = items.filter { $0.id != id }
-        switch OutboxItem.make(old.method, params, at: now()) {
+        switch OutboxItem.make(old.method, params, at: date) {
         case .success(let item):
             try store.setOutbox(rest + [item])
             return item
@@ -186,46 +288,78 @@ final class Outbox {
         expire(into: &report)
         var handed: Set<String> = []
         let mailbox = courier.putsInMailbox
+        // Where each put asks Face ID, only what the person asked for just now goes, or what the courier would put again
+        // with no new signature (#1254, item 64): the rest waits, as it is, for their next act or for the channel. Read
+        // before each item, so that a session that falls back to that mode during the round stops at the next.
+        var onlyAsked = false
+        let goes = { [unowned self] (item: OutboxItem) in
+            item.isPending && courier.carries(item)
+                && (!onlyAsked || self.isAsked(item) || courier.putsWithoutSigning(item))
+        }
         // Read afresh each time: the person may add or remove items while one is on its way.
-        while let found = items.first(where: { $0.isPending && !handed.contains($0.id) && courier.carries($0) }) {
+        while true {
+            onlyAsked = mailbox ? await courier.putsAskFaceID() : false
+            guard let found = items.first(where: { !handed.contains($0.id) && goes($0) }) else { break }
             handed.insert(found.id)
+            // Past its own lifetime nothing more is handed over: marked as `expire` marks it.
             if found.isExpired(at: now()) {
-                guard update(found.id, { $0.state = .notSent($0.expired) }) else { break }
-                report.notSent.append(found.id)
+                let late = found.lateState(at: now()) ?? .notSent(found.tooLate)
+                guard update(found.id, { $0.state = late }) else { break }
+                if late.isSettled { report.notSent.append(found.id) }
                 continue
             }
             // For the mailbox, its wait for the relay comes before the mark, so that an item iOS cuts pi² off from during
             // that wait is not left the mailbox's with nothing of it gone (#1254, item 63). Not ready: nothing is marked,
             // and nothing else would go now either.
-            if mailbox, let why = await courier.readyToPut() {
-                report.stopped = why
-                return report
+            if mailbox {
+                if let why = await courier.readyToPut() {
+                    report.stopped = why
+                    return report
+                }
+                // Another use of the presence key may have moved the session into fallback while we waited.
+                onlyAsked = await courier.putsAskFaceID()
             }
             // Read again after that wait: the person may have removed it, a receipt settled it, or the store closed.
-            guard let next = items.first(where: { $0.id == found.id && $0.isPending && courier.carries($0) }) else { continue }
-            let wasMailbox = next.mailbox
+            guard let next = items.first(where: { $0.id == found.id && goes($0) }) else { continue }
+            let faceIDUntil = mailbox ? faceIDDeadline(for: next) : nil
+            let was = (mailbox: next.mailbox, handedAt: next.handedAt, until: next.mailboxUntil)
             // Kept as handed over before it goes, so that if the app stops now it is sent again with the same id, and,
-            // for the mailbox, only through the mailbox.
+            // for the mailbox, only through the mailbox, and is not offered to be sent again while the Mac may still take
+            // it from there (`handed(at:)`, #1254, item 128).
             guard update(next.id, {
                 $0.state = .sending
-                if mailbox { $0.mailbox = true }
+                if mailbox {
+                    $0.mailbox = true
+                    $0.handed(at: now())
+                    // The person's act is spent on this put: no later round asks Face ID for it again (#1254, item 64).
+                    $0.askedAt = nil
+                }
             }) else { break }
-            let outcome = await courier.deliver(next)
+            let outcome = await courier.deliver(next, faceIDUntil: faceIDUntil)
             // What happened meanwhile stands: a receipt that came while it was on its way (#1207), or the person's remove.
             let stillSending = { (item: OutboxItem) in item.state == .sending }
+            // A put that went, or may have, ended now: the Mac may take it until a lifetime from here (#1254, item 128).
+            let putEnded = { (item: inout OutboxItem) in if mailbox { item.handed(at: self.now()) } }
             switch outcome {
             case .taken:
                 guard (try? store.setOutbox(items.filter { $0.id != next.id })) != nil else { return report }
                 report.taken.append(next.id)
             case .refused(let why):
-                guard update(next.id, { if stillSending($0) { $0.state = .notSent(why) } }) else { return report }
+                guard update(next.id, {
+                    putEnded(&$0)
+                    if stillSending($0) { $0.state = .notSent(why) }
+                }) else { return report }
                 report.notSent.append(next.id)
             case .inMailbox:
                 let date = now()
-                guard update(next.id, { if stillSending($0) { $0.state = .inMailbox(date) } }) else { return report }
+                guard update(next.id, {
+                    $0.handed(at: date)
+                    if stillSending($0) { $0.state = .inMailbox(date) }
+                }) else { return report }
                 report.inMailbox.append(next.id)
             case .unreachable(let why):
                 _ = update(next.id) {
+                    putEnded(&$0)
                     guard stillSending($0) else { return }
                     $0.state = .waiting
                     $0.tries += 1
@@ -237,7 +371,9 @@ final class Outbox {
                 guard update(next.id, {
                     guard stillSending($0) else { return }
                     $0.state = .waiting
-                    $0.mailbox = wasMailbox
+                    $0.mailbox = was.mailbox
+                    $0.handedAt = was.handedAt
+                    $0.mailboxUntil = was.until
                 }) else { return report }
                 // And nothing else would go now: the next is not marked for a wait of its own (#1254).
                 if case .notReady(let why) = outcome {
@@ -305,7 +441,7 @@ final class Outbox {
         for item in items {
             // The same reading as `shown`, so that what is drawn before a round is what the round marks.
             guard let late = item.lateState(at: date) else { continue }
-            if update(item.id, { $0.state = late }) { report.notSent.append(item.id) }
+            if update(item.id, { $0.state = late }), late.isSettled { report.notSent.append(item.id) }
         }
     }
 

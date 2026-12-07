@@ -12,6 +12,8 @@ struct ConversationHeader: View {
     let busy: Bool
     /// A chat with pi²'s own assistant, which has no agent: its mark is pi²'s, not an agent's letter.
     var chat = false
+    /// The conversation it heads, whose bar's controls (`ConversationBarControls`, #1358) sit beside it.
+    var conversationID = 0
 
     var body: some View {
         HStack(spacing: 8) {
@@ -96,7 +98,7 @@ enum ConversationNames {
         return ConversationHeader(
             name: name, color: chat ? nil : agent?.color,
             subtitle: (chat ? [place, model] : [model, place]).compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-            busy: busy, chat: chat
+            busy: busy, chat: chat, conversationID: conversationID
         )
     }
 
