@@ -19,6 +19,8 @@ struct Routes: Sendable {
     var findWithin: Duration = .seconds(6)
     /// How long the relay may take to be ready, or a join to be answered.
     var relayWithin: Duration = .seconds(30)
+    /// How long the Mac may take to answer an offer of a replacement presence key.
+    var presenceOfferWithin: Duration = Attach.answerWithin
     /// How long unpairing waits for the Mac to revoke this phone in answer to `devices.forgetSelf` (3.6), the person
     /// waiting on it. With `leaveWithin` after it, the longest Unpair takes: twenty seconds (#1087).
     var forgetSelfWithin: Duration = .seconds(10)
