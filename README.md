@@ -22,7 +22,12 @@
   <img src="docs/images/hero.png" alt="A project's hub in pi²: the conversation with the orchestrator on the left, and on the right the board's Now tab, with a command and a decision waiting for the person, two agents working and two finished" width="900">
 </p>
 
-<p align="center"><sub>The pictures show sample projects, with the models' answers scripted for them.</sub></p>
+<p align="center">
+  <a href="https://github.com/KellamA/pi2/releases/latest"><b>Download for Mac</b></a><br>
+  <sub>macOS 15 or later, on an Apple silicon Mac</sub>
+</p>
+
+<p align="center"><sub>The pictures show sample projects in a throwaway copy of pi²: the tools ran for real, the models' answers are scripted, and every project, agent and path in them is made up.</sub></p>
 
 ## What it is
 
@@ -60,7 +65,7 @@ To build it yourself, see [Building from source](#building-from-source).
 
 ## First run
 
-1. A new installation opens on a short welcome. Its second page offers the common sign-ins, and any Ollama or LM Studio server running on your Mac. Until you connect a model, pi² uses a scripted demo model, so you can look around first.
+1. A new installation opens on a short welcome, in three pages: what pi² is, connecting a model, and three things worth knowing. The second page offers the common sign-ins, and any Ollama or LM Studio server running on your Mac. Until you connect a model, pi² uses a scripted demo model, so you can look around first.
 2. Anything else is in **Settings › Providers**: sign in, add a key, add an endpoint, or get a model to run on your Mac. [Models and providers](docs/models.md).
 3. Choose the **Default model for new agents** in **Settings › General**, or a model for each agent in its settings.
 4. Make your first project: **New Project…**, then choose the folder it works in. Write to the orchestrator what you want done.
@@ -77,6 +82,10 @@ The orchestrator can change its project itself (make an agent, add a rule, chang
 ### Hand work to agents
 
 An agent is a model, instructions, tools, a folder and limits. Agents kept outside any project are **templates**, under Shared in the sidebar; a project's agents are made from them, or by hand. The orchestrator can give each piece of work a git worktree and branch of its own, and archives finished sub-chats itself. When a sub-chat ends, its answer is a report to the orchestrator. [The orchestrator and its agents](docs/guide.md#the-orchestrator-and-its-agents), [worktrees](docs/worktrees.md).
+
+### Ask about the project without interrupting
+
+A **side chat** sits beside the orchestrator's conversation to answer questions about the project: what an agent is waiting on, why a check failed, what a report said. Before each question it is told how the project stands and what the orchestrator has said and done since; it reads the project's files, work list, pull requests, sub-chats, reports and transcripts, and it changes nothing. Nothing in it reaches the orchestrator unless you use **Send to the Orchestrator** on one of its messages. Open it from the button beside the orchestrator's message field, **View › Side Chat** (⇧⌘J) or the palette. [The side chat](docs/guide.md#the-side-chat).
 
 ### Stay in control
 
@@ -125,6 +134,7 @@ Chat mode (⌘2) is a plain chat with an assistant, with nothing to set up. It c
 
 ### And the rest
 
+- **Presentations**: an agent can put pictures, or a page it built, in a card in the conversation — a few mockups side by side, say — and ask which one to take. The question waits under **Needs you** with the pictures on it, and **Expand** opens them large, at any version. [How a presentation is drawn](docs/transcript.md#how-it-is-drawn).
 - **Project instructions**: a folder's `AGENTS.md` or `CLAUDE.md` is given to any agent working in it. [How it works](docs/knowledge.md).
 - **Looking around**: agents list, find and search files and read the web without the shell or the browser. [The look tools](docs/look.md).
 - **A task list** pinned above the message field, so you can see the plan and where it stands. [The task list](docs/plan.md).
@@ -148,18 +158,17 @@ Chat mode (⌘2) is a plain chat with an assistant, with nothing to set up. It c
 
 <p align="center"><img src="docs/images/hero-light.png" alt="The same hub in light mode" width="820"></p>
 
-## What is coming
+## iPhone availability
 
-pi² for iPhone is being built, in this repository. It is not released, and there is nothing to install yet. [The design](docs/design/iphone.md) says what it is meant to be: an app that does nothing by itself and, once paired with pi² on a Mac, gives you that Mac's pi² from your phone.
+A companion app for iPhone is being built in this repository. It exists as a private TestFlight build, for the owner alone: there is no public download, no App Store listing, and nothing to sign up for. The Mac app needs no phone, and everything above works without one. [The design](docs/design/iphone.md) says what it is meant to be: an app that does nothing by itself and, once paired with pi² on a Mac, gives you that Mac's pi² from your phone; [the contract](docs/iphone.md) is what it is built against.
 
 ## Status
 
 pi² is early. Read this before you rely on it.
 
-- pi durable, the library underneath, is marked experimental. pi² pins one exact version.
-- The engine has an end-to-end test suite that runs on every change. The transcript page and a few parts of the app have checks of their own; the rest of the app is checked by hand.
-- Since 0.8.9, projects are the only way to work in pi². They are the newest part, with subscription sign-in and computer use, and have had the least real use.
-- A few things are built but have had little or no testing: Quick Ask and its global shortcut, the menu bar panel, notifications, and starting the engine at login.
+- pi durable, the library underneath, is marked experimental, and pi² pins one exact version of it.
+- Since 0.8.9, projects are the only way to work in pi²: what was in conversations before is moved into them, once, and the move cannot be switched back ([what was moved, and where the copy is](docs/guide.md#your-data-from-before-projects)).
+- The engine has an end-to-end test suite that runs on every change. The app has checks of its own for the conversation page, panes, window sizes, message fields, file links, computer use, the engine's connection, the remote channel and the login item ([Contributing](CONTRIBUTING.md#making-a-change)); the rest of the app is tried by hand, and each pull request says what was tried.
 
 Known limits are listed in [docs/architecture.md](docs/architecture.md#known-limits).
 

@@ -26,6 +26,8 @@ From the checkout, with a development build (`./app/build.sh`) and `jq`:
 
 5. `scripts/test-copy stop test-N`, stop the server, and `scripts/readme-pictures/reset.sh /Users/Shared/Projects --remove`.
 
+`reopen` keeps the panes a picture made, so before `hero-light.png` put the hub back to two panels: close the agent's pane with its **Close Pane** button, or take the light picture before `panes.png`. The picture is of the copy's window where `test-copy` parks it, off the screens, so it is drawn at the backing scale of the display that window would be on. With a display that is not Retina beside the main one, that is one pixel per point: a 1360×860 window gives a 1360×860 file, where the earlier retakes were twice that and twice the bytes. The README's widths are unchanged, so the text reads at the same size.
+
 ## `providers.png` and `models.png`
 
 Settings needs no scenario, only sample entries, so these are taken in a copy of their own (#777, #793). The keys are made-up strings that go to the copy's own Keychain service and are never sent anywhere; the endpoint is never asked.
