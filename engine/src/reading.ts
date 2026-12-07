@@ -17,9 +17,12 @@
 // - The result's `details` list the files for the conversation page, which shows one row naming them, and opens to a
 //   section per file (app/Web/transcript/tools.js).
 
-import { realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
+import { basename } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration, wrapTool } from "@earendil-works/pi-durable";
+import { type BinaryReader, LineScanner, ok } from "@earendil-works/pi-durable/env";
 import { createReadTool } from "@earendil-works/pi-durable/tools";
 import { arr, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { Feature } from "./features.ts";
@@ -214,7 +217,48 @@ async function executeRead(read: ReadOne, args: Args, api: ToolExecutionApi, con
 	return await readMany(read, entries, api, context);
 }
 
-/** For a side chat alone, check each file before handing it to the resolved single-file reader. */
+/** Give pi durable its usual positional reader, with no way to reopen by name. The caller owns the handle. */
+function descriptorReader(file: FileHandle, path: string): BinaryReader {
+	const chunkSize = 64 * 1024;
+	const read = async (bytes: Uint8Array, start: number, length: number, position: number, context: Context) => {
+		context.abortSignal?.throwIfAborted();
+		const { bytesRead } = await file.read(bytes, start, length, position);
+		context.abortSignal?.throwIfAborted();
+		return bytesRead;
+	};
+	return {
+		async info(context) {
+			context.abortSignal?.throwIfAborted();
+			const { size, mtimeMs } = await file.stat();
+			return ok({ name: basename(path), path, kind: "file", size, mtimeMs });
+		},
+		async read(offset, length, context) {
+			const bytes = new Uint8Array(length);
+			let total = 0;
+			while (total < length) {
+				const got = await read(bytes, total, Math.min(chunkSize, length - total), offset + total, context);
+				if (got === 0) break;
+				total += got;
+			}
+			return ok(bytes.subarray(0, total));
+		},
+		async scanLines({ startLine, endLine }, context) {
+			const scanner = new LineScanner(startLine, endLine);
+			const chunk = new Uint8Array(chunkSize);
+			for (let at = 0;;) {
+				const got = await read(chunk, 0, chunk.length, at, context);
+				if (got === 0) return ok(scanner.finish());
+				scanner.push(chunk.subarray(0, got));
+				at += got;
+			}
+		},
+		close: async () => {}, // The wrapper closes even if the library fails before it receives the reader.
+	};
+}
+
+const OPEN_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
+
+/** For a side chat alone, check each file before handing its descriptor to the resolved single-file reader. */
 export function readForSideChat<T extends ToolRegistration>(read: T, workspace: string): T {
 	return {
 		...read,
@@ -224,21 +268,33 @@ export function readForSideChat<T extends ToolRegistration>(read: T, workspace: 
 			return await executeRead(async ({ path, offset, limit }, api, context) => {
 				const there = await locate(root, path, () => conversationScratch(api.conversationId), "read looks");
 				if ("refused" in there) throw new Error(there.refused);
+				const checked = await lstat(there.real, { bigint: true });
+				if (!checked.isFile()) throw new Error(`"${path}" is not a regular file.`);
 				const env = api.env;
 				if (env === undefined) throw new Error("No execution environment is configured");
-				// The library normally tries alternate spellings. Open only the real path locate approved, even if
-				// the file goes away before the open; don't resolve or follow the originally supplied path again.
+				const changed = () => new Error(`"${path}" changed before it could be read. Nothing from it was returned.`);
+				let file: FileHandle | undefined;
+				// Pi durable still formats the result. Its path resolver cannot choose what supplies the bytes.
 				const pinned = Object.assign(Object.create(env) as typeof env, {
-					absolutePath: async () => ({ ok: true as const, value: there.real }),
-					exists: async () => ({ ok: true as const, value: true }),
-					openBinaryReader: (_path, options, context) => env.openBinaryReader(there.real, { ...options, noFollow: true }, context),
+					absolutePath: async () => ok(there.real),
+					exists: async () => ok(true),
+					openBinaryReader: async (_path, _options, context) => {
+						context.abortSignal?.throwIfAborted();
+						if (file !== undefined) throw changed();
+						const opened = file = await open(there.real, OPEN_FLAGS);
+						const actual = await opened.stat({ bigint: true });
+						// Check the descriptor before reading. The realpath also catches a parent link that
+						// appeared before we got the checked identity; no bytes are ever read by that name.
+						if (!actual.isFile() || actual.dev !== checked.dev || actual.ino !== checked.ino ||
+							await realpath(there.real).catch(() => undefined) !== there.real) throw changed();
+						return ok(descriptorReader(opened, there.real));
+					},
 				} satisfies Partial<typeof env>);
-				const result = await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
-				// If the approved path no longer names itself, withhold the whole result, including images and diagnostics.
-				if (await realpath(there.real).catch(() => undefined) !== there.real) {
-					throw new Error(`"${path}" changed while it was read. Nothing from it was returned.`);
+				try {
+					return await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
+				} finally {
+					await file?.close().catch(() => undefined);
 				}
-				return result;
 			}, given as Args, api, context);
 		},
 	};
