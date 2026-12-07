@@ -10,9 +10,10 @@ import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { AgentDoc } from "@earendil-works/pi-durable";
+import { Library } from "../src/state.ts";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createReadTool } from "@earendil-works/pi-durable/tools";
-import { CALL_MAX_BYTES, headerOf, MAX_FILES, MAX_IMAGES, prepareArguments, READ_DESCRIPTION, readForSideChat, reading } from "../src/reading.ts";
+import { CALL_MAX_BYTES, headerOf, MAX_FILES, MAX_IMAGES, prepareArguments, READ_DESCRIPTION, readForAgent, readForSideChat, reading } from "../src/reading.ts";
 
 const folder = mkdtempSync(join(tmpdir(), "pi2-reading-"));
 process.on("exit", () => rmSync(folder, { recursive: true, force: true }));
@@ -215,6 +216,23 @@ try {
 	}, root);
 	assert.equal((await renamed.execute({ path: basename(original) }, scopedApi, context)).structuredOutput, "Before the rename.");
 	step("a rename after the descriptor was verified leaves the result on the original file");
+
+	const changedPath = join(root, "changing.txt");
+	writeFileSync(changedPath, "Checked file.");
+	const agentApi = { ...(scopedApi as object), snapshot: async (doc: unknown) => doc === Library ? { conversations: { 1: { access: "read" } } } : doc === AgentDoc ? { cwd: root } : undefined } as never;
+	const agentRead = readForAgent({
+		...library,
+		execute: async (args, api, context) => {
+			renameSync(changedPath, `${changedPath}.old`);
+			writeFileSync(changedPath, "Different inode.");
+			return library.execute(args as Parameters<typeof library.execute>[0], api, context);
+		},
+	}, root);
+	const changedBatch = await agentRead.execute({ files: [{ path: "changing.txt" }] }, agentApi, context);
+	assert.equal(changedBatch.isError, true);
+	assert.match(texts(changedBatch), /changed before it could be read/);
+	assert.doesNotMatch(texts(changedBatch), /Different inode|Checked file/);
+	step("Read files refuses a regular file replaced at the same path after the check");
 } finally {
 	rmSync(folder, { recursive: true, force: true });
 }

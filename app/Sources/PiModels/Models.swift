@@ -481,6 +481,8 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
     public var thinkingLevel: String?
     public var instructions: String
     public var access: String
+    /// Extra folders the person allows under Read files.
+    public var readFolders: [String]?
     public var cwd: String?
     /// Whether each conversation the person starts gets a git worktree of its own, made from `cwd`.
     public var worktree: Bool?
@@ -534,6 +536,7 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
             "model": model.map { ["provider": $0.provider, "modelId": $0.modelId] as Any } ?? NSNull(),
             "thinkingLevel": thinkingLevel as Any? ?? NSNull(),
             "instructions": instructions, "access": access,
+            "readFolders": readFolders ?? [],
             "cwd": cwd as Any? ?? NSNull(),
             "worktree": worktree ?? false,
             "setup": setup ?? "",
@@ -562,6 +565,7 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
         var agent = self
         agent.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         agent.description = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        agent.readFolders = readFolders ?? []
         agent.worktree = worktree ?? false
         agent.setup = (setup ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         agent.delegates = delegates.filter { $0 != id }
@@ -887,7 +891,7 @@ public struct RecoveryReport: Codable, Equatable, Sendable {
 public enum AccessLevel: Sendable {
     public static let all: [(id: String, title: String, detail: String)] = [
         ("none", "Off", "Chat only"),
-        ("read", "Read files", "Can read files in its folder"),
+        ("read", "Read files", "Can read files in its folder and folders you allow"),
         ("ask", "Ask first", "Can edit files and run commands after you approve each one"),
         ("full", "Full access", "Edits files and runs commands without asking"),
     ]

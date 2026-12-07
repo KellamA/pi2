@@ -4231,6 +4231,40 @@ try {
 	assert.ok(savedLine.endsWith(`agent forge: settings changed by the person from the paired device ${phone.id}: instructions: changed`), savedLine);
 	assert.ok(!engineLog.includes(phoneInstructions) && !engineLog.slice(savedFrom).includes("Alex's iPhone"), "neither the text nor the device's name");
 	await app.call("agents.save", { agent: { id: "forge", name: "Forge", instructions: forgeInstructions } });
+
+	const originalFolder = "/fixtures/readable";
+	const anotherFolder = "/fixtures/another";
+	const forge = () => app.events.agents?.agents?.find((agent: any) => agent.id === "forge");
+	const setFolders = async (folders: string[]) => {
+		await app.call("agents.save", { agent: { id: "forge", name: "Forge", readFolders: folders, description: "" } });
+		await app.until("the Mac's folder list", () => forge()?.description === "" && JSON.stringify(forge()?.readFolders) === JSON.stringify(folders));
+	};
+	const folderPhoneRefusals: unknown[] = [];
+	for (const candidate of [[originalFolder, anotherFolder], [], [anotherFolder]]) {
+		await setFolders([originalFolder]);
+		const before = structuredClone(forge());
+		const answer = await ask("agents.save", { agent: { id: "forge", name: "Forge", description: "Must not be written", readFolders: candidate } });
+		folderPhoneRefusals.push([answer.error, before.readFolders, forge().readFolders, forge().description]);
+	}
+	await setFolders([originalFolder]);
+	for (const [description, settings] of [["No list", {}], ["Same list", { readFolders: [originalFolder] }]] as const) {
+		assert.deepEqual((await ask("agents.save", { agent: { id: "forge", name: "Forge", description, ...settings } })).result, { id: "forge" });
+		await app.until("the phone saved another setting", () => forge()?.description === description);
+		assert.deepEqual(forge().readFolders, [originalFolder]);
+	}
+	await setFolders([]);
+	const projectAgent = { name: "Phone folder fixture", access: "read" };
+	const added = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, readFolders: [originalFolder] } });
+	const madeWithoutFolder = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, name: "Phone no folder fixture" } });
+	assert.ok(madeWithoutFolder.result?.id);
+	await app.until("the project agent without folders", () => app.events.agents?.agents?.some((a: any) => a.id === madeWithoutFolder.result.id));
+	assert.deepEqual({ saves: folderPhoneRefusals, make: added.error, wroteNewAgent: app.events.agents?.agents?.some((a: any) => a.name === projectAgent.name) }, {
+		saves: Array.from({ length: 3 }, () => [ONLY_ON_THE_MAC, [originalFolder], [originalFolder], ""]),
+		make: ONLY_ON_THE_MAC,
+		wroteNewAgent: false,
+	});
+	step("only the Mac adds, removes or replaces allowed folders; a phone may save other settings or make a project agent without them");
+
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);
 	assert.match((await app.notice("widening", widened)).text, /^Alex's iPhone: usage\.setBudget/, "the Mac is told of a request that widens");

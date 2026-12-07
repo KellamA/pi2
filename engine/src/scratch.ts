@@ -53,12 +53,26 @@ export function scratchRoot(home: string, root = privateRoot()): string {
 /** The scratch folder of conversation `id` of the engine on `home`, whether it has been made or not. */
 export const scratchFolder = (home: string, id: number, root?: string): string => join(scratchRoot(home, root), String(id));
 
+function checkPrivateRoot(root: string): void {
+	const own = lstatSync(root);
+	// Another user may have made it first, as anyone can make a name in /tmp: then nothing is put in it or read from it.
+	if (!own.isDirectory() || own.uid !== uid() || (own.mode & 0o077) !== 0) throw new Error(`${root} must be a folder of this user's that nobody else can open.`);
+}
+
+/** Where a scratch folder would be, without making it or trusting another user's entry in /tmp. */
+export function scratchIfPrivate(home: string, id: number, root = privateRoot()): string | undefined {
+	try {
+		checkPrivateRoot(root);
+		return scratchFolder(home, id, root);
+	} catch {
+		return undefined;
+	}
+}
+
 /** Make conversation `id`'s scratch folder if it is not there, and give its path. Throws if it cannot be made safely. */
 export function makeScratch(home: string, id: number, root = privateRoot()): string {
 	mkdirSync(root, { recursive: true, mode: 0o700 });
-	const own = lstatSync(root);
-	// Another user may have made it first, as anyone can make a name in /tmp: then nothing is put in it.
-	if (!own.isDirectory() || own.uid !== uid() || (own.mode & 0o077) !== 0) throw new Error(`${root} must be a folder of this user's that nobody else can open.`);
+	checkPrivateRoot(root);
 	const folder = scratchFolder(home, id, root);
 	mkdirSync(folder, { recursive: true, mode: 0o700 });
 	return folder;

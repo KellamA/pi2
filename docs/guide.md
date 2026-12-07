@@ -66,6 +66,8 @@ A project is made from a folder in one step: **New Project…** (the **+** by Pr
 
 **The project's agents** each have their own model, instructions, tools and limits. Each piece of work handed to one opens a **sub-chat** of the conversation that handed it out, where you can watch it work and write to it. When it ends, its answer is a **report** to the orchestrator.
 
+**Tool access** is set on the agent's page. **Read files** lets each conversation read, list, find and search in its own folder (its worktree, if it has one), its scratch folder, and the files pi² gives it, such as reference files. To give it another folder, use **Folders it may read → Add Folder…**, then **Save**. You can remove a folder there too. **Ask first** and **Full access** still allow shell commands; **Tools off** still leaves the file tools off.
+
 **Templates** are agents kept outside any project, under Shared. A project's agents are made from them, or by hand; changing a project's agent changes that project only. When its template changes, **Update from Template…** on the agent's row shows what would change and brings it up to date.
 
 A conversation with the orchestrator that has grown long can be summarised, or started afresh with **Start Fresh…** (from the context meter in the conversation's header). The new conversation begins with the project as it stands: who is working, what waits for you, the reports not yet read and the work, with the project's rules and notes. The old one is kept to read, linked from the new one.

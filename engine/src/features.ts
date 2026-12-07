@@ -113,6 +113,8 @@ export type Engine = {
 
 /** What `Engine.saveAgent` sets that `agents.save` never takes from the app (projectagents.ts). */
 export type AgentSaveOptions = {
+	/** A settings request from a paired device, not a local app request or an internal save. */
+	fromDevice?: boolean;
 	/** A copy: the allowed commands it takes from what it copies. A name already taken then gets " 2", " 3"… */
 	copiedRules?: CommandRule[];
 	/** For a new agent: the project it is made in, whose folder it works in. */

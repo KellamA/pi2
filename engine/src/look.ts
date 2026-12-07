@@ -1,8 +1,8 @@
 // Looking around without changing anything: listing and searching files, and reading web pages.
 //
 // Files: `list_files`, `find_files` and `search_files`, offered whenever the conversation has any tool access. They work
-// inside the conversation's folder, or its scratch folder for a path that begins with $PI2_SCRATCH (#564), never follow
-// a link, never change anything, and never ask.
+// inside the conversation's folder or its scratch folder (#564), and with Read files, in the same places as `read`.
+// They skip links met while walking, never change anything, and never ask.
 // The web: `web_fetch` and `web_search`, offered when the agent's browser is switched on. They need no app, so a
 // scheduled run with the app closed can read the web too. They follow the browser's address rules, and check the
 // address a name really resolves to before connecting to it.
@@ -14,17 +14,18 @@ import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
-import { resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative as relativePath, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import type { Context } from "@earendil-works/chord/context";
-import { AgentDoc, defineTool, section } from "@earendil-works/pi-durable";
+import { AgentDoc, defineTool, section, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { checkAddress, isPrivateHost, searchAddress } from "./browser.ts";
 import type { Feature } from "./features.ts";
-import { conversationScratch, SCRATCH_VARIABLE, scratchPath } from "./scratch.ts";
-import { Library, type Meta } from "./state.ts";
+import { conversationScratch, SCRATCH_VARIABLE, scratchIfPrivate, scratchPath } from "./scratch.ts";
+import { agentOf, Agents, Library, type Meta } from "./state.ts";
+import { checkedFile } from "./verifiedfile.ts";
 import { testSwitch } from "./testswitches.ts";
 
 const text = (value: string) => [{ type: "text" as const, text: value }];
@@ -182,7 +183,98 @@ export async function locate(root: string, path: string | undefined, scratchOf?:
 	return { real, base, prefix, here: prefix === "" ? below : below === "." ? prefix.slice(0, -1) : prefix + below };
 }
 
-const relative = (root: string, full: string) => (full === root ? "." : full.slice(root.length + 1));
+type ReadRoot = { real: string; prefix: string; file?: true };
+export type ReadScope = readonly ReadRoot[];
+
+type FileLocation = { real: string; base: string; prefix: string; here: string };
+
+const FOLDER_REFUSAL = "This agent reads files only in its folder and the folders you allowed it. Add the folder under Folders it may read on the agent's page.";
+
+const below = (folder: string, file: string) => file === folder || file.startsWith(folder.endsWith(sep) ? folder : folder + sep);
+
+/** An app-owned per-conversation folder must not be a link to someone else's files. */
+async function ownedRoot(folder: string): Promise<string | undefined> {
+	const anchor = dirname(dirname(folder));
+	const parent = await realpath(anchor).catch(() => undefined);
+	if (parent === undefined) return undefined;
+	const expected = join(parent, relativePath(anchor, folder));
+	if (await realpath(folder).catch(() => undefined) !== expected) return undefined;
+	return (await lstat(expected).catch(() => undefined))?.isDirectory() ? expected : undefined;
+}
+
+/** The Read files agent's roots, recomputed at use, not kept from tool resolution or a continuation cursor. */
+export async function readScope(
+	api: Pick<ToolExecutionApi, "conversationId" | "snapshot">,
+	workspace: string,
+	context: Context,
+): Promise<ReadScope | undefined> {
+	const library = await api.snapshot(Library, context);
+	const meta = library?.conversations[String(api.conversationId)];
+	if (meta?.sideChat !== undefined || meta?.access !== "read") return undefined;
+	const profile = agentOf(meta, (await api.snapshot(Agents, context))?.agents ?? {});
+	const allowed: ReadRoot[] = [];
+	const add = async (path: string, prefix: string, fileOkay: boolean) => {
+		if (!isAbsolute(path)) return;
+		const real = await realpath(path).catch(() => undefined);
+		if (real === undefined) return;
+		const info = await lstat(real).catch(() => undefined);
+		if (info?.isDirectory()) allowed.push({ real, prefix });
+		else if (fileOkay && info?.isFile()) allowed.push({ real, prefix, file: true });
+	};
+	const scratch = scratchIfPrivate(dirname(workspace), Number(api.conversationId));
+	const scratchReal = scratch === undefined ? undefined : await ownedRoot(scratch);
+	if (scratchReal !== undefined) allowed.push({ real: scratchReal, prefix: `$${SCRATCH_VARIABLE}/` });
+	for (const folder of profile?.readFolders ?? []) await add(folder, folder, false);
+	for (const reference of profile?.files ?? []) await add(reference.path, reference.path, true);
+	// Kept command output of this conversation, including commands run before its access was narrowed.
+	const output = join(dirname(workspace), "output", String(api.conversationId));
+	const outputReal = await ownedRoot(output);
+	if (outputReal !== undefined) allowed.push({ real: outputReal, prefix: output });
+	return allowed;
+}
+
+/** As locate, with the Read files agent's roots and no resolved path in refusals. */
+export async function locateReadable(root: string, path: string | undefined, scope: ReadScope, scratchOf?: () => string | undefined): Promise<FileLocation | { refused: string }> {
+	const wanted = path ?? "";
+	let asked = wanted;
+	let scratch: string | undefined;
+	try {
+		if (wanted.startsWith("$")) {
+			const made = /^\$(?:PI2_SCRATCH|\{PI2_SCRATCH\})(?:\/|$)/.test(wanted) ? scratchOf?.() : undefined;
+			asked = scratchPath(wanted, made, root);
+			if (made !== undefined) scratch = await ownedRoot(made);
+		}
+	} catch (error) {
+		return { refused: (error as Error).message };
+	}
+	const real = await realpath(resolve(root, asked || ".")).catch(() => undefined);
+	const home = real !== undefined && below(root, real) ? { real: root, prefix: "" } : undefined;
+	const underScratch = scratch !== undefined && real !== undefined && below(scratch, real) ? { real: scratch, prefix: `$${SCRATCH_VARIABLE}/` } : undefined;
+	const extra = scope.find((entry) => real !== undefined && (entry.file ? real === entry.real : below(entry.real, real)));
+	const base = underScratch ?? home ?? extra;
+	if (real === undefined || base === undefined) return { refused: `"${wanted || "."}" is outside the folders this agent may read, or could not be found. ${FOLDER_REFUSAL}` };
+	const prefix = base.prefix === "" || base.prefix.endsWith(sep) ? base.prefix : base.prefix + sep;
+	const rest = relative(base.real, real);
+	return { real, base: base.real, prefix, here: prefix === "" ? rest : rest === "." ? base.prefix.replace(/\/$/, "") || sep : prefix + rest };
+}
+
+const fileLocation = (root: string, path: string | undefined, scratchOf?: () => string | undefined, scope?: ReadScope) =>
+	scope === undefined ? locate(root, path, scratchOf) : locateReadable(root, path, scope, scratchOf);
+const shownPath = (there: FileLocation, inRoot: string) => inRoot === "." ? there.here : there.prefix + inRoot;
+
+// A named file can be searched directly without widening the walk to its parent.
+async function walkLocation(there: FileLocation, scoped: boolean, context: Pick<Context, "abortSignal">, visit: Parameters<typeof walk>[3], limits?: WalkLimits, cursor?: string): Promise<Walked> {
+	if (scoped && (await lstat(there.real).catch(() => undefined))?.isFile()) {
+		const name = basename(there.real);
+		if (cursor !== undefined && compareKeys(cursorKey(name), cursor) <= 0) return { visited: 0 };
+		if (context.abortSignal?.aborted) return { visited: 0, stopped: "cancelled" };
+		await visit(there.real, name, relative(there.base, there.real));
+		return { visited: 1 };
+	}
+	return walk(there.real, there.base, context, visit, limits, cursor, scoped);
+}
+
+const relative = (root: string, full: string) => (full === root ? "." : full.slice(root.endsWith(sep) ? root.length : root.length + 1));
 
 // Keys sort files before subfolders at each level, just as the walk does. They name a place,
 // not an offset: inserting or deleting earlier files cannot shift the continuation.
@@ -212,6 +304,7 @@ export async function walk(
 	visit: (full: string, below: string, inRoot: string) => Promise<boolean | undefined | void>,
 	limits: WalkLimits = { files: WALK_FILES, ms: WALK_MS },
 	cursor?: string,
+	checkFolders = false,
 ): Promise<Walked> {
 	const began = Date.now();
 	let last = cursor ?? "";
@@ -221,7 +314,9 @@ export async function walk(
 		const dir = stack.pop()!;
 		let entries: import("node:fs").Dirent[];
 		try {
+			if (checkFolders && await realpath(dir) !== dir) continue;
 			entries = await readdir(dir, { withFileTypes: true });
+			if (checkFolders && await realpath(dir) !== dir) continue;
 		} catch {
 			continue; // unreadable: leave it out
 		}
@@ -260,15 +355,17 @@ const stoppedBecause = (walked: Walked) =>
 				? "Stopped."
 				: undefined;
 
-export async function listFiles(root: string, path: string | undefined, cursor?: string, scratchOf?: () => string | undefined): Promise<{ text: string; isError?: boolean }> {
+export async function listFiles(root: string, path: string | undefined, cursor?: string, scratchOf?: () => string | undefined, scope?: ReadScope): Promise<{ text: string; isError?: boolean }> {
 	if (!validCursor(cursor)) return { text: "Invalid cursor; start again without it.", isError: true };
-	const there = await locate(root, path, scratchOf);
+	const there = await fileLocation(root, path, scratchOf, scope);
 	if ("refused" in there) return { text: there.refused, isError: true };
 	let entries: import("node:fs").Dirent[];
 	try {
+		if (scope !== undefined && await realpath(there.real) !== there.real) throw new Error();
 		entries = await readdir(there.real, { withFileTypes: true });
+		if (scope !== undefined && await realpath(there.real) !== there.real) throw new Error();
 	} catch {
-		const info = await stat(there.real).catch(() => undefined);
+		const info = await (scope === undefined ? stat(there.real) : lstat(there.real)).catch(() => undefined);
 		const where = there.here;
 		return { text: info?.isFile() ? `${where} is a file (${size(info.size)}), not a folder. Use read to open it.` : `${where} cannot be read.`, isError: true };
 	}
@@ -295,21 +392,21 @@ export async function listFiles(root: string, path: string | undefined, cursor?:
 	return { text: out.join("\n") };
 }
 
-export async function findFiles(root: string, pattern: string, path: string | undefined, context: Pick<Context, "abortSignal">, limits?: WalkLimits, cursor?: string, scratchOf?: () => string | undefined): Promise<{ text: string; isError?: boolean }> {
+export async function findFiles(root: string, pattern: string, path: string | undefined, context: Pick<Context, "abortSignal">, limits?: WalkLimits, cursor?: string, scratchOf?: () => string | undefined, scope?: ReadScope): Promise<{ text: string; isError?: boolean }> {
 	if (!validCursor(cursor)) return { text: "Invalid cursor; start again without it.", isError: true };
 	if (pattern.trim() === "") return { text: "find_files needs `pattern`, a glob such as **/*.ts.", isError: true };
-	const there = await locate(root, path, scratchOf);
+	const there = await fileLocation(root, path, scratchOf, scope);
 	if ("refused" in there) return { text: there.refused, isError: true };
 	const matcher = globToRegExp(pattern);
 	const found: { path: string; size: number; mtime: number }[] = [];
-	const walked = await walk(
-		there.real,
-		there.base,
+	const walked = await walkLocation(
+		there,
+		scope !== undefined,
 		context,
 		async (full, below, inRoot) => {
 			if (!matcher.test(below)) return;
-			const info = await stat(full).catch(() => undefined);
-			if (info !== undefined) found.push({ path: there.prefix + inRoot, size: info.size, mtime: info.mtimeMs });
+			const info = await (scope === undefined ? stat(full) : lstat(full)).catch(() => undefined);
+			if (info !== undefined && (scope === undefined || info.isFile())) found.push({ path: shownPath(there, inRoot), size: info.size, mtime: info.mtimeMs });
 			if (found.length >= FIND_CAP) return false;
 		},
 		limits,
@@ -332,17 +429,39 @@ export function clip(line: string, at: number): string {
 	return `${from > 0 ? "…" : ""}${flat.slice(from, from + LINE_CAP).trim()}${from + LINE_CAP < flat.length ? "…" : ""}`;
 }
 
+async function readSearchFile(full: string, size: number): Promise<Buffer | undefined> {
+	try {
+		const file = await (await checkedFile(full, "The file"))();
+		try {
+			// The size was measured before the open. Leave room for EOF, but skip a file that grows meanwhile.
+			const bytes = Buffer.alloc(size + 1);
+			let at = 0;
+			while (at < bytes.length) {
+				const { bytesRead } = await file.read(bytes, at, bytes.length - at, at);
+				if (bytesRead === 0) return bytes.subarray(0, at);
+				at += bytesRead;
+			}
+			return undefined;
+		} finally {
+			await file.close();
+		}
+	} catch {
+		return undefined;
+	}
+}
+
 export async function searchFiles(
 	root: string,
 	args: { query: string; path?: string; glob?: string; regex?: boolean; ignoreCase?: boolean; cursor?: string },
 	context: Pick<Context, "abortSignal">,
 	limits?: WalkLimits,
 	scratchOf?: () => string | undefined,
+	scope?: ReadScope,
 ): Promise<{ text: string; isError?: boolean }> {
 	if (!validCursor(args.cursor)) return { text: "Invalid cursor; start again without it.", isError: true };
 	if (args.query === "") return { text: "search_files needs `query`.", isError: true };
 	if (args.query.length > 500) return { text: "The query is too long.", isError: true };
-	const there = await locate(root, args.path, scratchOf);
+	const there = await fileLocation(root, args.path, scratchOf, scope);
 	if ("refused" in there) return { text: there.refused, isError: true };
 	let find: (line: string) => number;
 	if (args.regex === true) {
@@ -365,19 +484,19 @@ export async function searchFiles(
 	let skippedBig = 0;
 	let skippedBinary = 0;
 	let capped = false;
-	const walked = await walk(
-		there.real,
-		there.base,
+	const walked = await walkLocation(
+		there,
+		scope !== undefined,
 		context,
 		async (full, below, inRoot) => {
 			if (filter !== undefined && !filter.test(below)) return;
-			const info = await stat(full).catch(() => undefined);
-			if (info === undefined) return;
+			const info = await (scope === undefined ? stat(full) : lstat(full)).catch(() => undefined);
+			if (info === undefined || (scope !== undefined && !info.isFile())) return;
 			if (info.size > SEARCH_FILE_BYTES) {
 				skippedBig++;
 				return;
 			}
-			const bytes = await readFile(full).catch(() => undefined);
+			const bytes = scope === undefined ? await readFile(full).catch(() => undefined) : await readSearchFile(full, info.size);
 			if (bytes === undefined) return;
 			if (bytes.subarray(0, 8000).includes(0)) {
 				skippedBinary++;
@@ -389,7 +508,7 @@ export async function searchFiles(
 			for (let i = 0; i < lines.length; i++) {
 				const at = find(lines[i]!);
 				if (at < 0) continue;
-				group ??= { path: there.prefix + inRoot, lines: [], extra: 0 };
+				group ??= { path: shownPath(there, inRoot), lines: [], extra: 0 };
 				if (group.lines.length >= SEARCH_PER_FILE) {
 					group.extra++;
 					continue;
@@ -790,44 +909,44 @@ export const look: Feature = (host) => {
 	const listTool = defineTool({
 		name: "list_files",
 		description:
-			"List what is in a folder: names, a / after folders, and file sizes. `path` is relative to the conversation's folder (default: the folder itself), or begins with `$PI2_SCRATCH` for its scratch folder. Looks inside those two folders and changes nothing. Places like .git and node_modules are left out. Pass back `cursor` to continue.",
-		parameters: obj({ path: opt(str({ description: "Folder to list, relative to the conversation's folder" })), cursor: cursorParameter }),
+			"List what is in a folder: names, a / after folders, and file sizes. `path` is relative to the conversation's folder (default: the folder itself), or begins with `$PI2_SCRATCH` for its scratch folder. For Read files, an allowed absolute path can also name an extra or reference folder. Places like .git and node_modules are left out. Pass back `cursor` to continue.",
+		parameters: obj({ path: opt(str({ description: "Folder to list: relative to the conversation's folder, or an allowed absolute path" })), cursor: cursorParameter }),
 		replay: "safe",
 		execute: async (args, api, context) => {
-			const result = await listFiles(await rootOf(api, host.scratchFolder(), context), args.path, args.cursor, () => conversationScratch(api.conversationId));
+			const result = await listFiles(await rootOf(api, host.scratchFolder(), context), args.path, args.cursor, () => conversationScratch(api.conversationId), await readScope(api, host.scratchFolder(), context));
 			return { output: text(result.text), ...(result.isError ? { isError: true } : {}) };
 		},
 	});
 	const findTool = defineTool({
 		name: "find_files",
 		description:
-			"Find files whose path matches a glob, each batch newest first. Pass back `cursor` to continue. `*` is anything within a name, `**` crosses folders, `?` is one character, `{a,b}` is either. A glob with no / (such as *.ts) matches names anywhere below; otherwise it matches the path below `path`, as in src/**/test_*.py. Looks inside the conversation's folder, or its scratch folder for a `path` beginning with `$PI2_SCRATCH`; .git, node_modules and build output are left out. Use it rather than `find` in the shell.",
+			"Find files whose path matches a glob, each batch newest first. Pass back `cursor` to continue. `*` is anything within a name, `**` crosses folders, `?` is one character, `{a,b}` is either. A glob with no / (such as *.ts) matches names anywhere below; otherwise it matches the path below `path`, as in src/**/test_*.py. Looks inside the conversation's folder, or its scratch folder for a `path` beginning with `$PI2_SCRATCH`; for Read files, an allowed absolute path can also name an extra or reference folder. .git, node_modules and build output are left out. Use it rather than `find` in the shell.",
 		parameters: obj({
 			pattern: str({ description: "Glob such as **/*.ts" }),
 			cursor: cursorParameter,
-			path: opt(str({ description: "Folder to look in, relative to the conversation's folder" })),
+			path: opt(str({ description: "Folder to look in: relative to the conversation's folder, or an allowed absolute path" })),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
-			const result = await findFiles(await rootOf(api, host.scratchFolder(), context), args.pattern, args.path, context, undefined, args.cursor, () => conversationScratch(api.conversationId));
+			const result = await findFiles(await rootOf(api, host.scratchFolder(), context), args.pattern, args.path, context, undefined, args.cursor, () => conversationScratch(api.conversationId), await readScope(api, host.scratchFolder(), context));
 			return { output: text(result.text), ...(result.isError ? { isError: true } : {}) };
 		},
 	});
 	const searchTool = defineTool({
 		name: "search_files",
 		description:
-			"Search the text files below a folder for lines containing `query` (or matching it as a regular expression with `regex`). Answers with file, line number and line, grouped by file; pass back `cursor` to continue a cut-short search. `glob` limits which files (same form as find_files). Looks inside the conversation's folder, or its scratch folder for a `path` beginning with `$PI2_SCRATCH`; binary files, .git, node_modules and build output are left out. Use it rather than `grep` in the shell.",
+			"Search the text files below a folder for lines containing `query` (or matching it as a regular expression with `regex`). Answers with file, line number and line, grouped by file; pass back `cursor` to continue a cut-short search. `glob` limits which files (same form as find_files). Looks inside the conversation's folder, or its scratch folder for a `path` beginning with `$PI2_SCRATCH`; for Read files, an allowed absolute path can also name an extra or reference folder. Binary files, .git, node_modules and build output are left out. Use it rather than `grep` in the shell.",
 		parameters: obj({
 			query: str({ description: "Text to look for" }),
 			cursor: cursorParameter,
-			path: opt(str({ description: "Folder to search, relative to the conversation's folder" })),
+			path: opt(str({ description: "Folder to search: relative to the conversation's folder, or an allowed absolute path" })),
 			glob: opt(str({ description: "Only files matching this glob, such as **/*.swift" })),
 			regex: opt(bool({ description: "Treat query as a regular expression" })),
 			ignoreCase: opt(bool({ description: "Match upper and lower case alike" })),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
-			const result = await searchFiles(await rootOf(api, host.scratchFolder(), context), args, context, undefined, () => conversationScratch(api.conversationId));
+			const result = await searchFiles(await rootOf(api, host.scratchFolder(), context), args, context, undefined, () => conversationScratch(api.conversationId), await readScope(api, host.scratchFolder(), context));
 			return { output: text(result.text), ...(result.isError ? { isError: true } : {}) };
 		},
 	});

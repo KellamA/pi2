@@ -17,8 +17,7 @@
 // - The result's `details` list the files for the conversation page, which shows one row naming them, and opens to a
 //   section per file (app/Web/transcript/tools.js).
 
-import { constants } from "node:fs";
-import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { basename } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration, wrapTool } from "@earendil-works/pi-durable";
@@ -26,8 +25,9 @@ import { type BinaryReader, LineScanner, ok } from "@earendil-works/pi-durable/e
 import { createReadTool } from "@earendil-works/pi-durable/tools";
 import { arr, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { Feature } from "./features.ts";
-import { locate, rootOf } from "./look.ts";
+import { locate, locateReadable, type ReadScope, readScope, rootOf } from "./look.ts";
 import { conversationScratch } from "./scratch.ts";
+import { checkedFile } from "./verifiedfile.ts";
 
 /** The most text one call shows, over all its files. */
 export const CALL_MAX_BYTES = 100 * 1024;
@@ -256,20 +256,19 @@ function descriptorReader(file: FileHandle, path: string): BinaryReader {
 	};
 }
 
-const OPEN_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
-
-/** For a side chat alone, check each file before handing its descriptor to the resolved single-file reader. */
-export function readForSideChat<T extends ToolRegistration>(read: T, workspace: string): T {
+/** Check each name before handing its verified descriptor to the resolved single-file reader. */
+function confinedRead<T extends ToolRegistration>(read: T, workspace: string, agentScope?: (api: ToolExecutionApi, context: Context) => Promise<ReadScope | undefined>): T {
 	return {
 		...read,
-		description: `${read.description} Looks inside this conversation's folder or its scratch folder under $PI2_SCRATCH.`,
+		description: `${read.description} Looks inside this conversation's folder or its scratch folder under $PI2_SCRATCH.${agentScope === undefined ? "" : " It also reads allowed absolute paths in extra folders, reference files and kept output."}`,
 		execute: async (given, api, context) => {
 			const root = await rootOf(api, workspace, context);
+			const scope = await agentScope?.(api, context);
+			const scratch = () => conversationScratch(api.conversationId);
 			return await executeRead(async ({ path, offset, limit }, api, context) => {
-				const there = await locate(root, path, () => conversationScratch(api.conversationId), "read looks");
+				const there = agentScope === undefined ? await locate(root, path, scratch, "read looks") : await locateReadable(root, path, scope ?? [], scratch);
 				if ("refused" in there) throw new Error(there.refused);
-				const checked = await lstat(there.real, { bigint: true });
-				if (!checked.isFile()) throw new Error(`"${path}" is not a regular file.`);
+				const openVerified = await checkedFile(there.real, path);
 				const env = api.env;
 				if (env === undefined) throw new Error("No execution environment is configured");
 				const changed = () => new Error(`"${path}" changed before it could be read. Nothing from it was returned.`);
@@ -281,23 +280,33 @@ export function readForSideChat<T extends ToolRegistration>(read: T, workspace: 
 					openBinaryReader: async (_path, _options, context) => {
 						context.abortSignal?.throwIfAborted();
 						if (file !== undefined) throw changed();
-						const opened = file = await open(there.real, OPEN_FLAGS);
-						const actual = await opened.stat({ bigint: true });
-						// Check the descriptor before reading. The realpath also catches a parent link that
-						// appeared before we got the checked identity; no bytes are ever read by that name.
-						if (!actual.isFile() || actual.dev !== checked.dev || actual.ino !== checked.ino ||
-							await realpath(there.real).catch(() => undefined) !== there.real) throw changed();
-						return ok(descriptorReader(opened, there.real));
+						file = await openVerified();
+						return ok(descriptorReader(file, agentScope === undefined ? there.real : path));
 					},
 				} satisfies Partial<typeof env>);
 				try {
-					return await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
+					const result = await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
+					if (!result.isError || agentScope === undefined || path === there.real) return result;
+					const shown = (text: string) => text.replaceAll(there.real, () => path);
+					return {
+						...result,
+						output: result.output?.map((block) => block.type === "text" ? { ...block, text: shown(block.text) } : block),
+						diagnostics: result.diagnostics?.map((note) => ({ ...note, message: shown(note.message) })),
+					};
 				} finally {
 					await file?.close().catch(() => undefined);
 				}
 			}, given as Args, api, context);
 		},
 	};
+}
+
+export function readForSideChat<T extends ToolRegistration>(read: T, workspace: string): T {
+	return confinedRead(read, workspace);
+}
+
+export function readForAgent<T extends ToolRegistration>(read: T, workspace: string): T {
+	return confinedRead(read, workspace, (api, context) => readScope(api, workspace, context));
 }
 
 /** The wrap of `read`: the library's tool for one `path`, and several files with `files`. */

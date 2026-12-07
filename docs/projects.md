@@ -1521,6 +1521,7 @@ A change made through any tool, by any agent, and by every path a tool has to it
 | `maxTurns`, `compactionTokens` | Never | As above |
 | `codeMode` | Never | A script calls only the agent's own tools, each judged as it is called |
 | `access` | Raised (Tools off, Read files, Ask first, Full access, in that order) | It acts without asking, or acts at all |
+| `readFolders` | An absolute folder path added | A Read files conversation can now read, list, find and search there. Removing one narrows. At most 20; a duplicate keeps them, but applying or copying a template does not carry them |
 | `allowEverything` | Turned on | Lifts every approval |
 | `toolsOff` | A key taken out: a built-in tool turned back on (`files`, `documents`, `ask`, `plan`, `web`, `pictures`, `compact`, `code`) | It does what it could not; `documents` writes, `web` reads the web, `pictures` spends |
 | `toolsOn` | A key added | As above |
@@ -1564,7 +1565,7 @@ Lowering any of these (access lowered, a switch turned off, a limit lowered, an 
 
 ### 7.2 Asking, allowing, refusing
 
-**The baseline** for a new agent made by an agent: access at most Ask first; Allow everything, computer use, the browser, scheduling, the worktree setting and memory off; no MCP server, reference file, allowed command, set-up command or delegate; the built-in tools as a new agent's defaults (`pictures`, `code` and `compact` off). Everything else as asked.
+**The baseline** for a new agent made by an agent: access at most Ask first; Allow everything, computer use, the browser, scheduling, the worktree setting and memory off; no MCP server, reference file, extra read folder, allowed command, set-up command or delegate; the built-in tools as a new agent's defaults (`pictures`, `code` and `compact` off). Everything else as asked.
 
 **Asking.** The tool:
 

@@ -267,6 +267,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/running.ts` | When each shell command running in the foreground started and last printed, for the clocks on its row and in Activity |
 | `src/order.ts` | Which calls of one answer run one at a time, in order, and what the model is told about it |
 | `src/reading.ts` | `read` of several files, or several ranges of one, in one call. See [Reading files](#reading-files) |
+| `src/verifiedfile.ts` | Opens the regular file a path check approved, verifies its device and inode, and returns its open descriptor |
 | `src/wakes.ts` | Waking an agent that is not answering when a sub-chat it did not wait for answers, or a background command it asked to be woken for ends, within the budget, the turn limit and an hourly cap. See [wakes.md](wakes.md) |
 | `src/background.ts` | Commands an agent leaves running in the background: starting, reading their output, stopping, and what happens to them when a conversation is put away or the engine stops. See [background.md](background.md) |
 | `src/processes.ts` | The processes of set-up and background commands: reading `ps`, the run's marker, and stopping only what is provably left over from an engine that died |
@@ -552,13 +553,15 @@ So `src/order.ts` marks the tools that change files to run in order: `bash` (in 
 
 ### Reading files
 
-`read` is pi durable's, wrapped by `src/reading.ts` wherever it is offered. A call with `path` (and `offset`, `limit`) is handed to the library as it is and gives exactly what it gave before. A call with `files`, a list of `{path, offset, limit}` (or of paths), reads several files, or several ranges of one, in that order, each with the library's own `read`, and returns them one after another, each under a line `==> path <==` (or `==> path (lines 10-59) <==`). Agents had been reading through the shell, `cat` of several files or several `sed -n` ranges in one command, because `read` took one file a call (#176, #162).
+`read` is pi durable's, wrapped by `src/reading.ts` wherever it is offered. A call with `path` (and `offset`, `limit`) uses the library's single-file reader. A call with `files`, a list of `{path, offset, limit}` (or of paths), reads several files, or several ranges of one, in that order, each with the library's own `read`, and returns them one after another, each under a line `==> path <==` (or `==> path (lines 10-59) <==`). Agents had been reading through the shell, `cat` of several files or several `sed -n` ranges in one command, because `read` took one file a call (#176, #162).
 
 - A file that cannot be read (missing, a folder, an offset past its end) says why in its place, and the others are still returned. The call is an error only when none could be read.
 - Each file keeps the library's limit of 2000 lines or 50 KB, and says which `offset` continues it. A call shows at most 100 KB of text in all, and reads at most 20 files: the file that crosses the limit is cut at the end of a line and says which offset continues it, and the files after it are listed as not read.
 - Pictures come back as the library prepares them ([attachments.md](attachments.md)), each under its line, at most five in a call.
 - A code mode script gets, for `files`, a list with an entry per file: its `text` or `image`, a `note` (such as where to go on from), or the `error` that kept it from being read. For `path`, it gets what it always got.
 - The result's `details` list the files, with which failed and which were pictures. The conversation shows the call as one row that names them ("Read reading.ts, tools.js and 3 more"), and opens to a section per file, cut at those lines.
+
+**Read files** checks each path against the conversation's folder, scratch, and the allowed locations described in [Looking around](look.md#files-list_files-find_files-search_files). It resolves links, opens the approved regular file, checks the descriptor's device and inode against the checked file, and reads its bytes (text or image) only from that descriptor. Side chats use the same reader with their own project-and-scratch rule. **Ask first** and **Full access** use the usual reader.
 
 The `bash` description says what the shell is not for: reading a file (`read`) and changing one (`edit`, `write`), which come with it at every access level that has it. It used to name `find_files` and `search_files` too; since an agent may leave those out (#221), they say themselves to use them rather than `find` or `grep` in the shell. It also says that a command starts in the conversation's folder, so there is no need to `cd` to it, and that there is no need to cut an output short, since the whole of it is kept. It is kept short, since every word of a description is read again on every turn.
 

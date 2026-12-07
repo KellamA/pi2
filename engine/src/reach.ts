@@ -5,6 +5,8 @@
 // A setting is compared as stored now with what the change would make it, setting by setting. A setting the tables do
 // not name, or one added to agents or projects later, counts as widening until this file names it.
 
+import { isAbsolute } from "node:path";
+import { ONLY_ON_THE_MAC } from "./answers.ts";
 import type { CommandRule } from "./rules.ts";
 import { sameFolder } from "./rules.ts";
 import type { ProjectSettings } from "./projects.ts";
@@ -30,6 +32,7 @@ export const AGENT_FIELDS = [
 	"compactionTokens",
 	"codeMode",
 	"access",
+	"readFolders",
 	"allowEverything",
 	"toolsOff",
 	"toolsOn",
@@ -62,6 +65,7 @@ export function agentValues(agent: AgentProfile, memory: boolean): AgentValues {
 		compactionTokens: agent.compactionTokens ?? null,
 		codeMode: agent.codeMode === true,
 		access: agent.access ?? "none",
+		readFolders: [...(agent.readFolders ?? [])],
 		allowEverything: agent.allowEverything === true,
 		toolsOff: [...(agent.toolsOff ?? [])],
 		toolsOn: [...(agent.toolsOn ?? [])],
@@ -92,6 +96,21 @@ export function canonical(value: unknown): string {
 }
 
 export const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
+
+export const MAX_READ_FOLDERS = 20;
+
+/** Keep folder spelling as chosen: a missing folder is skipped at use, not rejected at save. */
+export function validateReadFolders(input: unknown): string[] {
+	if (!Array.isArray(input) || input.length > MAX_READ_FOLDERS || input.some((path) => typeof path !== "string" || path.includes("\0") || !isAbsolute(path))) {
+		throw new Error(`Folders it may read must be a list of at most ${MAX_READ_FOLDERS} absolute folder paths.`);
+	}
+	return [...new Set(input)];
+}
+
+// Until #1464 the phone may save other settings, but not change this list in either direction.
+export function checkDeviceReadFolders(stored: unknown, wanted: unknown): void {
+	if (!same(stored, wanted)) throw new Error(ONLY_ON_THE_MAC);
+}
 
 const ACCESS_ORDER: readonly Access[] = ["none", "read", "ask", "full"];
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((one): one is string => typeof one === "string") : []);
@@ -133,6 +152,7 @@ export function agentFieldWidens(name: string, before: unknown, after: unknown):
 			return (now.enabled === true && was.enabled !== true) || (now.ask === false && was.ask !== false);
 		}
 		case "mcpServers":
+		case "readFolders":
 		case "delegates":
 			return added(before, after);
 		case "files": {
@@ -210,6 +230,7 @@ export function baselineOf(wanted: AgentValues): AgentValues {
 		memory: false,
 		mcpServers: [],
 		files: [],
+		readFolders: [],
 		commandRules: [],
 		setup: "",
 		delegates: [],
@@ -249,6 +270,7 @@ const LABELS: Record<string, string> = {
 	compactionTokens: "summarise at",
 	codeMode: "code mode",
 	access: "access",
+	readFolders: "folders it may read",
 	allowEverything: "Allow everything",
 	toolsOff: "built-in tools left out",
 	toolsOn: "built-in tools turned on",

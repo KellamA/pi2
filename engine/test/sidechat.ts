@@ -810,6 +810,13 @@ try {
 			assert.equal(result.isError, false, result.text);
 			assert.equal(result.text, outsideText);
 		});
+		await check("the side chat does not take the orchestrator's extra folders", async () => {
+			const agent = c.events.agents.agents.find((a: Event) => a.id === orchestratorId)!;
+			await c.call("agents.save", { agent: { id: agent.id, name: agent.name, readFolders: [scratch] } });
+			assert.equal((await fileRead({ path: outside })).isError, true);
+			assert.equal((await fileTool(sc, "list_files", { path: scratch })).isError, true);
+			await c.call("agents.save", { agent: { id: agent.id, name: agent.name, readFolders: [] } });
+		});
 		await check("a new side chat records the project's real root in the Library", async () => {
 			assert.deepEqual(storedDoc("pi2.library").conversations[String(sc)].sideChat, { projectId: A, root: folder });
 		});

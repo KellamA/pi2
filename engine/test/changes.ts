@@ -213,6 +213,19 @@ try {
 	await refused(client.call("changes.undo", { id: allowedChange }), "This was already undone.");
 	step("allowing a request makes it, with a line and Undo, and tells the orchestrator; the person's Undo puts it back, once");
 
+	const folder = "/fixtures/reference material";
+	const askedFolder = await pa({ action: "change", agent: "Reviewer", settings: { read_folders: [folder] }, why: "Review the fixtures" });
+	assert.equal(typeof askedFolder.details?.need, "string", askedFolder.text);
+	const folderRequest = await client.until("request to add a read folder", () => client.need(askedFolder.details.need));
+	assert.deepEqual(folderRequest.change.fields, [{ name: "readFolders", before: [], after: [folder] }]);
+	assert.deepEqual(client.agentNamed(projectId, "Reviewer")?.readFolders, [], "the tool did not add the folder");
+	await answer(folderRequest.id, { kind: "reach", allow: true });
+	await client.until("folder allowed", () => client.agentNamed(projectId, "Reviewer")?.readFolders?.[0] === folder);
+	const dropFolder = await pa({ action: "change", agent: "Reviewer", settings: { read_folders: [] } });
+	assert.ok(dropFolder.details.change && dropFolder.details.need === undefined, "removal narrows");
+	await client.until("folder removed", () => client.agentNamed(projectId, "Reviewer")?.readFolders?.length === 0);
+	step("project_agents can ask to add a folder, the person can allow it, and removing one narrows");
+
 	// ---- An Undo whose target has changed since is refused
 
 	const described = await pa({ action: "change", agent: "Reviewer", settings: { description: "Reviews every change" } });

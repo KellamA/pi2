@@ -30,6 +30,7 @@ func fail(_ message: String) -> Never {
 
 checkPresented()
 checkOpener()
+checkReadFolders()
 await checkEventsNotAnswers()
 await checkReplacedTransport()
 await checkSideChat()

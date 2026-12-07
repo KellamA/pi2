@@ -2,12 +2,13 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
+import { scratchFolder } from "../src/scratch.ts";
 import { dayKey } from "../src/projectspend.ts";
 import { newestOnly } from "../src/providers.ts";
 import { usageWords } from "../src/subchatusage.ts";
@@ -919,6 +920,88 @@ try {
 	assert.match((await openRef("resume.rtf", 7)).text, /Ten years of shipping software\.\s+Led a team of six\./, "a Word-style document is read as its text");
 	step("reference files: read and listed on demand with tools off, re-read after an edit, nothing outside them");
 
+	// ---- Read files holds to this conversation's folder and the places pi² offers it (#1463).
+	{
+		const extra = join(home, "extra");
+		mkdirSync(extra);
+		writeFileSync(join(extra, "sample.txt"), "Extra folder fixture.");
+		const fenceRoot = join(workdir, "fence");
+		mkdirSync(fenceRoot);
+		writeFileSync(join(fenceRoot, "inside.txt"), "Conversation fixture.");
+		symlinkSync(join(home, "secret.txt"), join(fenceRoot, "escape.txt"));
+		writeFileSync(join(home, "outside.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
+		await client.call("agents.save", { agent: { id: custom, name: "Quill", access: "read", cwd: fenceRoot } });
+		await client.until("Quill configured for Read files", () => client.agents.find((a) => a.id === custom)?.access === "read");
+		const { id: fenced } = await client.call("conversation.create", { agentId: custom });
+		await client.call("conversation.open", { id: fenced });
+		const talkTool = async (id: number, name: string, args: object) => {
+			const results = toolResults(id).length;
+			await client.call("submit", { id, text: `/tool ${name} ${JSON.stringify(args)}` });
+			await settled(id, results + 1);
+			return toolResults(id)[results]!;
+		};
+		const readPath = (path: string, id = fenced) => talkTool(id, "read", { path });
+		const outside = join(home, "secret.txt");
+		const blocks = await talkTool(fenced, "read", { files: [outside, "escape.txt", join(home, "outside.png"), "inside.txt"] });
+		const direct = await readPath(outside);
+		const linked = await readPath("escape.txt");
+		assert.deepEqual({ direct: direct.isError, link: linked.isError, batchRefusals: blocks.text.match(/outside the folders this agent may read/g)?.length }, { direct: true, link: true, batchRefusals: 3 });
+		assert.match(direct.text, /outside.*Folders it may read/s);
+		assert.match(blocks.text, /Conversation fixture/);
+		assert.doesNotMatch(blocks.text, /not for agents|Read image/);
+		assert.ok(!linked.text.includes(outside), "refusal does not show the link's target");
+		step("Read files refuses outside text, links and pictures in both read forms without exposing the link target");
+
+		const scratch = removedAtEnd(scratchFolder(home, fenced));
+		mkdirSync(scratch, { recursive: true, mode: 0o700 });
+		const scratchFile = join(scratch, "own.md");
+		writeFileSync(scratchFile, "Scratch fixture.");
+		await client.call("conversation.configure", { id: fenced, access: "full" });
+		const longOutput = await talkTool(fenced, "bash", { command: "awk 'BEGIN { for (i=0; i<2100; i++) print \"Kept output fixture.\" }'" });
+		const output = /All of it is in `([^`]+)`/.exec(longOutput.text)?.[1];
+		assert.ok(output, longOutput.text.slice(-300));
+		await client.call("conversation.configure", { id: fenced, access: "read" });
+		for (const [path, marker] of [
+			["inside.txt", /Conversation fixture/], [scratchFile, /Scratch fixture/], ["$PI2_SCRATCH/own.md", /Scratch fixture/],
+			[join(refs, "brief.md"), /moved to the 21st/], [join(refs, "guides", "style.md"), /rule 30/], [output, /Kept output fixture/],
+		] as const) assert.match((await readPath(path)).text, marker);
+		assert.equal((await readPath(refs)).isError, true, "a reference file does not grant its entire parent");
+		assert.match((await talkTool(fenced, "search_files", { path: join(output, ".."), query: "Kept output fixture" })).text, /1: Kept output fixture/);
+		assert.match((await talkTool(fenced, "search_files", { path: join(refs, "brief.md"), query: "21st" })).text, /1: The launch moved to the 21st/);
+		const beforeAttachment = client.conversations.get(fenced)!.items.filter((i) => i.kind === "assistant").length;
+		await client.call("submit", { id: fenced, text: "Attached evidence", attachments: [{ kind: "text", name: "evidence.txt", text: "Inline fixture" }] });
+		await client.until("a Read files answer to the attachment", () => client.conversations.get(fenced)!.items.filter((i) => i.kind === "assistant").length > beforeAttachment && !client.conversations.get(fenced)!.state.busy);
+		assert.match(client.conversations.get(fenced)!.items.findLast((i) => i.kind === "assistant")!.text, /1 attached file/);
+		step("Read files keeps the conversation folder, scratch by either spelling, reference files and folders, and its own kept output");
+
+		const extraPath = join(extra, "sample.txt");
+		const askFolder = (name: string, args: object) => talkTool(fenced, name, { ...args, path: extra });
+		assert.equal((await readPath(extraPath)).isError, true);
+		await client.call("agents.save", { agent: { id: custom, name: "Quill", readFolders: [extra, join(home, "missing")] } });
+		const fromExtra = [await readPath(extraPath), await askFolder("list_files", {}), await askFolder("find_files", { pattern: "*.txt" }), await askFolder("search_files", { query: "Extra folder fixture" })];
+		assert.deepEqual(fromExtra.map((result) => result.isError === true), [false, false, false, false]);
+		assert.match(fromExtra[0]!.text, /Extra folder fixture/);
+		assert.match(fromExtra[1]!.text, /sample\.txt/);
+		assert.match(fromExtra[2]!.text, /sample\.txt/);
+		assert.match(fromExtra[3]!.text, /1: Extra folder fixture/);
+		const duplicate = await client.call("agents.duplicate", { id: custom });
+		await client.until("the duplicate kept the list", () => (client.agents.find((a) => a.id === duplicate.id) as any)?.readFolders?.includes(extra));
+		await client.call("agents.save", { agent: { id: custom, name: "Quill", readFolders: [] } });
+		assert.equal((await readPath(extraPath)).isError, true);
+		for (const [name, args] of [["list_files", {}], ["find_files", { pattern: "*.txt" }], ["search_files", { query: "fixture" }]] as const) {
+			assert.equal((await askFolder(name, args)).isError, true, name);
+		}
+		step("Mac saves and removes extra folders; all four tools follow the list, a missing folder is skipped, and a duplicate keeps it");
+
+		for (const access of ["ask", "full"]) {
+			await client.call("conversation.configure", { id: fenced, access });
+			assert.match((await readPath(outside)).text, /not for agents/, access);
+		}
+		await client.call("conversation.configure", { id: fenced, access: "none" });
+		assert.equal((await readPath(outside)).isError, true);
+		step("Ask first and Full still read an absolute path, and Tools off still has no read");
+	}
+
 	// ---- Computer use: the engine decides and asks; a fake app stands in for the screen
 	const NOTES = "com.example.notes";
 	const MAIL = "com.example.mail";
@@ -1654,7 +1737,7 @@ try {
 		for (const path of ["..", "../../..", outside, join(outside, "secret.txt"), "link-out", "link-out/secret.txt", "link-file.txt"]) {
 			for (const [name, args] of [["list_files", { path }], ["find_files", { pattern: "*", path }], ["search_files", { query: "needle", path }]] as const) {
 				const refused = await looked(lk, name, args);
-				assert.ok(refused.isError && /outside this conversation's folder/.test(refused.text) && !refused.text.includes("needle outside"), `${name} ${path}: ${refused.text}`);
+				assert.ok(refused.isError && /outside the folders this agent may read/.test(refused.text) && !refused.text.includes("needle outside"), `${name} ${path}: ${refused.text}`);
 			}
 		}
 		assert.equal(client.inbox.length, 0, "looking is never asked about");

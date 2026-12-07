@@ -16,7 +16,7 @@ import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
-import { copy } from "./reach.ts";
+import { checkDeviceReadFolders, copy, validateReadFolders } from "./reach.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
@@ -110,6 +110,7 @@ async function saveAgentAsWas(given: Partial<AgentProfile> | undefined, options:
 	const model = input.model === undefined ? (previous?.model ?? null) : validateModelRef(input.model);
 	const mcpServers = input.mcpServers === undefined ? (previous?.mcpServers ?? []) : validateIdList(input.mcpServers, "MCP servers");
 	const delegates = input.delegates === undefined ? (previous?.delegates ?? []) : validateIdList(input.delegates, "Delegates");
+	const readFolders = input.readFolders === undefined ? undefined : validateReadFolders(input.readFolders);
 	const agent: AgentProfile = {
 		id,
 		name,
@@ -168,6 +169,9 @@ async function saveAgentAsWas(given: Partial<AgentProfile> | undefined, options:
 		// Nor what marks a project agent (docs/projects.md, 3.3): kept as stored, whatever is sent, or as the engine sets it.
 		const stored = doc.agents[id];
 		before = copy(stored);
+		const storedFolders = stored?.readFolders ?? [];
+		if (options.fromDevice && readFolders !== undefined) checkDeviceReadFolders(storedFolders, readFolders);
+		agent.readFolders = readFolders ?? copy(storedFolders);
 		const marks = JSON.parse(
 			JSON.stringify({
 				projectId: stored === undefined ? project : stored.projectId,
@@ -249,7 +253,7 @@ async function removeCommandRule(agentId: string, folder: string, words: string[
 
 export const agentRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {
 	"agents.save": async (params, client) => {
-		const { id, before, after } = await saveAgentAsWas(params.agent as Partial<AgentProfile> | undefined);
+		const { id, before, after } = await saveAgentAsWas(params.agent as Partial<AgentProfile> | undefined, { fromDevice: client?.device !== undefined });
 		logChanged(id, before, after, client);
 		return { id };
 	},

@@ -450,6 +450,21 @@ try {
 		await client.until("continuing keeps the folder", () => cwdOf(one) === oneRoot);
 		step("delegate with worktree: the sub-chat gets a worktree of its own from the parent's commit, runs the set-up, is told, is tracked, and keeps it");
 
+		const fencedFile = join(oneRoot, "read-files-fixture.txt");
+		writeFileSync(fencedFile, "Only in the worker's checkout.");
+		try {
+			await client.call("conversation.configure", { id: one, access: "read" });
+			const allowed = await client.tool(one, `/tool read ${JSON.stringify({ path: "read-files-fixture.txt" })}`);
+			const refused = await client.tool(one, `/tool read ${JSON.stringify({ path: setupRan })}`);
+			assert.match(allowed.text, /Only in the worker's checkout/);
+			assert.equal(refused.isError, true);
+			assert.match(refused.text, /outside the folders this agent may read/);
+		} finally {
+			rmSync(fencedFile);
+			await client.call("conversation.configure", { id: one, access: "full" });
+		}
+		step("Read files in a sub-chat reads its own worktree and refuses a file outside it");
+
 		// Starting from a named ref, as the repository has it now.
 		run(project, "tag", "older", "HEAD~1");
 		const older = run(project, "rev-parse", "older^{commit}");
