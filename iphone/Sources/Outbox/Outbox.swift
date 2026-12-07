@@ -54,6 +54,8 @@ final class Outbox {
     let store: PhoneStore
     /// Whether a round of sending is under way.
     private(set) var sending = false
+    /// The row actually being delivered, distinct from a stored `.sending` left by a restart.
+    @ObservationIgnored private var sendingItemID: String?
     /// Rounds asked for while one ran, in order: each resumed with true when its turn comes, false when it gave up.
     @ObservationIgnored private var queued: [(number: Int, turn: CheckedContinuation<Bool, Never>)] = []
     @ObservationIgnored private var waiters = 0
@@ -170,8 +172,11 @@ final class Outbox {
     /// The person asks for an item that waits to go now (the Outbox's Send now): where each put asks Face ID, it is put
     /// in the mailbox by the next round, and asks Face ID once for it (#1254, item 64).
     func sendNow(_ id: String) throws {
-        guard items.contains(where: { $0.id == id && $0.isPending && !(sending && $0.state == .sending) }) else {
+        guard let item = items.first(where: { $0.id == id }), item.isPending else {
             throw StoreError("That is no longer waiting in the Outbox.")
+        }
+        if sending && item.state == .sending {
+            throw StoreError(sendingItemID == id ? "That is being sent now." : "That is no longer waiting in the Outbox.")
         }
         let date = now()
         guard update(id, { $0.askedAt = date }) else { throw StoreError("The Outbox could not be saved.") }
@@ -340,7 +345,9 @@ final class Outbox {
                     $0.askedAt = nil
                 }
             }) else { break }
+            sendingItemID = next.id
             let outcome = await courier.deliver(next, faceIDUntil: faceIDUntil)
+            sendingItemID = nil
             // What happened meanwhile stands: a receipt that came while it was on its way (#1207), or the person's remove.
             let stillSending = { (item: OutboxItem) in item.state == .sending }
             // A put that went, or may have, ended now: the Mac may take it until a lifetime from here (#1254, item 128).

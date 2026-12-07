@@ -52,7 +52,7 @@ struct OutboxFaceIDTests {
         #expect(await Wait.until { putIDs(relay) == [written.id, earlier.id] })
         #expect(phone.software.softwarePresence.signed.withLock { $0.count } == signed + 2)
         #expect(phone.outbox.items.allSatisfy { if case .inMailbox = $0.state { $0.askedAt == nil } else { false } }, "each act spent")
-        #expect(throws: StoreError.self) { try phone.outbox.sendNow(earlier.id) }
+        #expect(throws: StoreError("That is no longer waiting in the Outbox.")) { try phone.outbox.sendNow(earlier.id) }
     }
 
     /// **A put that went unanswered goes again with no Face ID** (#1254, item 64, S1 of #1330's security read): its mark
@@ -450,6 +450,9 @@ struct OutboxFaceIDTests {
         let phone = try await MailboxTests.phone()
         defer { phone.end() }
         let item = try phone.outbox.add("abort", ["id": 1])
+        var interrupted = try phone.outbox.add("abort", ["id": 2])
+        interrupted.state = .sending
+        try phone.store.setOutbox([item, interrupted])
         let gate = MailboxTests.RelayGate()
         var attempts = 0
         let courier = PushMailbox(ends: {
@@ -461,7 +464,9 @@ struct OutboxFaceIDTests {
         defer { gate.answer = true }
         try #require(await Wait.until { gate.waiting })
         #expect(phone.outbox.items.first?.state == .sending && phone.outbox.items.first?.askedAt == nil)
-        #expect(throws: StoreError.self) { try phone.outbox.sendNow(item.id) }
+        #expect(throws: StoreError("That is being sent now.")) { try phone.outbox.sendNow(item.id) }
+        #expect(throws: StoreError("That is no longer waiting in the Outbox.")) { try phone.outbox.sendNow(interrupted.id) }
+        try phone.outbox.remove(interrupted.id)
         gate.answer = true
         _ = await round.value
         #expect(phone.outbox.items.first?.state == .waiting && phone.outbox.items.first?.askedAt == nil)

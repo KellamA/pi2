@@ -334,7 +334,7 @@ struct IntentsTests {
         #expect(SwitchAfterSubmit.afterReply == nil, "the transport switched before the courier used the reply")
         #expect(outbox.items.count == (onThePhone ? 1 : 0))
         #expect(mac.sent.filter { $0.method == "submit" }.count == (onThePhone ? 0 : 1))
-        #expect(reply == .unreachable(IntentWords.submitTransportChanged))
+        #expect(reply == .unreachable("The connection changed, so pi² can’t tell whether your Mac got the message or it was kept on this iPhone. Look at the conversation in pi² before sending it again."))
     }
 
     /// Change the transport in the same actor turn as the reply, after `call`'s continuation was resumed but before it runs.
