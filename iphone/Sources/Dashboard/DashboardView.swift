@@ -150,9 +150,9 @@ private struct DashboardStopConfirmation: ViewModifier {
     let confirm: () -> Void
 
     func body(content: Content) -> some View {
-        content.confirmationDialog(
+        content.alert(
             count == 0 ? "Nothing is running now" : count == 1 ? "Stop 1 run?" : "Stop \(count) runs?",
-            isPresented: Binding(get: { requested }, set: { if !$0 { cancel() } }), titleVisibility: .visible
+            isPresented: Binding(get: { requested }, set: { if !$0 { cancel() } })
         ) {
             if count > 0 {
                 Button(count == 1 ? "Stop 1 Run" : "Stop \(count) Runs", role: .destructive, action: confirm)

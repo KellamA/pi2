@@ -32,11 +32,8 @@ struct DashboardOverview: View {
         let live = DashboardActions.channel(in: session) != nil
         Section("Across the Dashboard") {
             VStack(alignment: .leading, spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) { activity(needs: needs, working: working, first: first) }
-                        .fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 8) { activity(needs: needs, working: working, first: first) }
-                }
+                activity(needs: needs, working: working, first: first)
+                    .labelStyle(.titleAndIcon)
                 if let spend = DashboardReading.spending(usage) {
                     Button { openRoute(.usage) } label: { Label(spend, systemImage: "chart.bar") }
                         .accessibilityLabel("\(spend), across your Mac")
@@ -50,9 +47,12 @@ struct DashboardOverview: View {
             }
             .buttonStyle(.borderless)
             if working > 0 || stopping || !live {
-                Button("Stop All", systemImage: "stop.fill", role: .destructive, action: askToStop)
-                    .disabled(!live || stopping || working == 0)
-                    .accessibilityHint(live ? "Asks before stopping runs in the projects shown here." : DashboardActions.offline)
+                Button(role: .destructive, action: askToStop) {
+                    Label("Stop All", systemImage: "stop.fill")
+                        .foregroundStyle(live && !stopping && working > 0 ? Color.red : Color.secondary)
+                }
+                .disabled(!live || stopping || working == 0)
+                .accessibilityHint(live ? "Asks before stopping runs in the projects shown here." : DashboardActions.offline)
                 if !live { Text(DashboardActions.offline).font(.footnote).foregroundStyle(.secondary) }
             }
             if let problem { HubProblem(text: problem) }
