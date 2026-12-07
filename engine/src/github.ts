@@ -269,7 +269,17 @@ const ISSUE_BRIEF = "number,title,state,stateReason,labels,url,createdAt,updated
 const PULL_BRIEF = "number,title,url,headRefName,headRepositoryOwner,isCrossRepository,baseRefName,author,state,isDraft";
 
 const time = (value: string | null | undefined) => (value == null || value === "" ? null : Date.parse(value));
-const json = <T>(text: string): T => JSON.parse(text) as T;
+/** gh printed something other than JSON. Its parse error can quote what it printed. */
+export class GhOutputError extends SyntaxError {}
+
+function json<T>(text: string): T {
+	try {
+		return JSON.parse(text) as T;
+	} catch (error) {
+		if (error instanceof SyntaxError) throw new GhOutputError(error.message, { cause: error });
+		throw error;
+	}
+}
 
 // ---- Comments pi² posts
 
@@ -943,7 +953,7 @@ async function settlePending(project: Project, intent: Intent, failure?: GhError
 			throw failure ?? error;
 		}
 		await mark(project, intent.id, "unknown");
-		throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
+		throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure ?? error });
 	}
 	if (found !== undefined) {
 		await mark(project, intent.id, "done", found.result);
@@ -958,7 +968,7 @@ async function settlePending(project: Project, intent: Intent, failure?: GhError
 		return run(project, intent);
 	}
 	await mark(project, intent.id, "unknown");
-	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
+	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure });
 }
 
 /** Make the intent's write, and mark it by how it went. */
@@ -1307,16 +1317,25 @@ async function defaultBranch(project: Project): Promise<string> {
 	return name;
 }
 
+/** A reason not to merge that we know from a structured pull request field, not from gh's diagnostic. */
+export class MergeBlocked extends Error {
+	readonly kind: "closed" | "conflicting";
+	constructor(kind: "closed" | "conflicting", message: string) {
+		super(message);
+		this.kind = kind;
+	}
+}
+
 /** Merge pull request `number` (`gh pr merge --merge`), refusing one that cannot be merged, with GitHub's reason. */
 async function mergePull(project: Project, number: number, key: string, by: Who): Promise<PullRequest> {
 	const pull = await viewPull(project, number);
-	if (pull.state.toUpperCase() === "CLOSED") throw new Error(`Pull request #${number} is closed, so it cannot be merged.`);
+	if (pull.state.toUpperCase() === "CLOSED") throw new MergeBlocked("closed", `Pull request #${number} is closed, so it cannot be merged.`);
 	if (pull.state.toUpperCase() !== "MERGED") {
-		if (pull.mergeable === "CONFLICTING") throw new Error(`Pull request #${number} cannot be merged: it conflicts with ${pull.baseRefName}.`);
+		if (pull.mergeable === "CONFLICTING") throw new MergeBlocked("conflicting", `Pull request #${number} cannot be merged: it conflicts with ${pull.baseRefName}.`);
 		try {
 			await write(project, key, "pr.merge", { by, number, role: "merge", summary: `merging pull request #${number}` });
 		} catch (error) {
-			if (error instanceof GhError && error.kind === "refused") throw new Error(`GitHub would not merge pull request #${number}: ${error.said}`);
+			if (error instanceof GhError && error.kind === "refused") throw new Error(`GitHub would not merge pull request #${number}: ${error.said}`, { cause: error });
 			throw error;
 		}
 	}
@@ -1548,7 +1567,7 @@ export async function checkRepository(repository: Repository, cwd: string): Prom
 		return parseRepository(view.nameWithOwner ?? "") ?? repository;
 	} catch (error) {
 		const said = error instanceof GhError ? error.said : error instanceof Error ? error.message : String(error);
-		throw new Error(`gh cannot reach ${repoName(repository)}: ${said}`);
+		throw new Error(`gh cannot reach ${repoName(repository)}: ${said}`, { cause: error });
 	}
 }
 

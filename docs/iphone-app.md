@@ -95,6 +95,8 @@ A project's side chat is the Mac's while it is open, and a side chat put away is
 
 `DashboardWatched` uses the default list until the store opens. If you edit while the store is closed, the phone shows those edits for now and applies only the switches and moves you made to the saved choice when the store opens. A move uses the projects beside its destination, keeping unrelated projects in their saved relative order. A new project is watched if you have not chosen a set of projects; otherwise it starts unwatched. Projects no longer in the list from the Mac are dropped from the saved choice; archiving alone does not forget their places.
 
+On a GitHub issue's screen, when the Mac cannot read its text and comments, **Try again** asks for that issue again without leaving the screen.
+
 ## Which folder is whose
 
 Each screen issue owns its folder under `iphone/Sources/` and nothing else ([iphone.md 12.2](iphone.md#122-each-issue)): `Home/` #685, `Hub/` and `Dashboard/` #688, `Conversation/` #687, `Needs/` #686, `Demo/` #684, `Store/` and `Outbox/` #692, `Work/` #694, `PullRequest/` #695, `Board/` #696, `Settings/` and `Usage/` #697, `Conversations/` #698, `Push/` #690 (built into the notification service extension too). The extensions' folders beside `Sources/` are their issues' ([The extensions](#the-extensions)): `NotificationService/` #690, `Widgets/` #699 (its `LiveActivity/` #700), `ShareExtension/` #702. `App/` (the session, the routes, the root, the launch, the first screen) and `pi2.xcodeproj` are #680's: a screen's issue does not edit them. If yours needs something there (a route, a field of the session), say so in your report rather than changing it.

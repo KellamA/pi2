@@ -54,7 +54,7 @@ import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, deviceP
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
-import { GhError } from "./github.ts";
+import { GhError, GhOutputError, MergeBlocked, UnknownWrite } from "./github.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -1352,6 +1352,32 @@ function githubShowRefusal(error: unknown): { error: string } {
 	return { error: (error instanceof GhError ? GITHUB_TROUBLE[error.kind] : undefined) ?? GITHUB_TROUBLE.unclear! };
 }
 
+/** The device rows that wait for gh, apart from `github.show`. Settle, watch and detach have no such reply. */
+const GITHUB_READ_ROWS = new Set(["github.diff", "github.refresh", "work.list"]);
+const GITHUB_CHANGE_ROWS = new Set(["github.attach", "github.merge", "github.sendBack", "work.create", "work.act"]);
+
+/** Keep handler validation and structured limits as they are, but never answer a gh diagnostic to the phone. */
+function githubRequestRefusal(method: string, error: unknown): { error: string } | undefined {
+	const change = GITHUB_CHANGE_ROWS.has(method);
+	if (!(error instanceof Error) || (!change && !GITHUB_READ_ROWS.has(method))) return undefined;
+	if (error instanceof MergeBlocked) {
+		return { error: error.kind === "closed"
+			? "This pull request is closed. It cannot be merged."
+			: "This pull request conflicts with its base branch. Resolve the conflicts before merging." };
+	}
+	// Merge and attach keep their existing words for the Mac, with the command failure as their cause.
+	const command = error instanceof GhError || error instanceof GhOutputError ? error : error.cause;
+	if (error instanceof UnknownWrite) {
+		if (command instanceof Error) log("remote: a device's GitHub write could not be confirmed:", method, command.message);
+		return { error: "pi² could not tell whether GitHub took this change. Look at the repository before trying again." };
+	}
+	if (!(command instanceof GhError || command instanceof GhOutputError)) return undefined;
+	// readListing logs its own failure once, even when several refresh or list requests share the read.
+	if (method !== "github.refresh" && method !== "work.list") log("remote: a device's GitHub request failed:", method, error.message);
+	const kind = command instanceof GhError ? command.kind : "unclear";
+	return { error: change && kind === "refused" ? "GitHub refused this change. Look on the Mac for why." : GITHUB_TROUBLE[kind]! };
+}
+
 /** The `github` event for a device: each project's trouble in GITHUB_TROUBLE's words by its state, never `gh`'s own. */
 function githubTroubleInWords(fields: Record<string, unknown>): void {
 	const projects = recordOf(fields.projects);
@@ -1428,16 +1454,12 @@ export function githubExtraPages(result: unknown): number {
 	return Math.min(extra, GITHUB_READS_PER_MINUTE);
 }
 
-/** How long a failed read is taken to have paged for each request it is charged for beyond its first: two seconds. */
-const FAILED_READ_PAGE_MS = 2_000;
+/** How long a read is taken to have paged for each request it is charged for beyond its first: two seconds. */
+const READ_PAGE_MS = 2_000;
 
-/**
- * What a device's `github.show` that failed is charged beyond the one read it was counted for, with no answer to count
- * pages from (#1363's security read): one for each whole two seconds it ran, at most a whole window, so that a read that
- * paged through a long item and then failed is not free. An estimate that only ever makes the budget stricter.
- */
-export function githubFailedPages(ms: number): number {
-	return Math.min(Math.max(0, Math.floor(ms / FAILED_READ_PAGE_MS)), GITHUB_READS_PER_MINUTE);
+/** Extra pages estimated by time, even on success: the returned lists leave out some of what gh reads. */
+export function githubElapsedPages(ms: number): number {
+	return Math.min(Math.max(0, Math.floor(ms / READ_PAGE_MS)), GITHUB_READS_PER_MINUTE);
 }
 
 /** What a device is told of a `github.show` while another of its own is still being read. */
@@ -1448,22 +1470,22 @@ const githubReading = new Set<string>();
 /**
  * A device's `github.show`, `read`, once it was counted (`githubReadCounted`), and then charged (#1363's security read):
  * one at a time for a device, across its sessions, a second refused at once in GITHUB_READ_UNDER_WAY's words (counted
- * as one read); once read, for the pages its answer shows it cost (`githubExtraPages`); failed, for how long it ran
- * (`githubFailedPages`). A read under way cannot be stopped part way, so with the three together the most a device
- * makes the Mac ask of GitHub in a minute is the window's 30 reads and the one read that overran it.
+ * as one read); once it comes back, for the larger of the extra pages its answer shows (`githubExtraPages`) and an
+ * estimate by time (`githubElapsedPages`). This is not a bound on GitHub requests: each read runs to its end and the
+ * answer omits some of what gh read.
  */
-async function githubShowFor<T>(device: string, read: () => Promise<T>): Promise<T> {
+export async function githubShowFor<T>(device: string, read: () => Promise<T>, now = () => performance.now()): Promise<T> {
 	if (githubReading.has(device)) throw new Error(GITHUB_READ_UNDER_WAY);
 	githubReading.add(device);
-	const began = performance.now();
+	const began = now();
+	let pages = 0;
 	try {
 		const result = await read();
-		githubPagesCharged(device, githubExtraPages(result));
+		pages = githubExtraPages(result);
 		return result;
-	} catch (error) {
-		githubPagesCharged(device, githubFailedPages(performance.now() - began));
-		throw error;
 	} finally {
+		const ended = now();
+		githubPagesCharged(device, Math.max(pages, githubElapsedPages(ended - began)), ended);
 		githubReading.delete(device);
 	}
 }
@@ -1634,7 +1656,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = method === "github.show" ? githubShowRefusal(error) : refusal(error);
+		const refused = method === "github.show" ? githubShowRefusal(error) : githubRequestRefusal(method, error) ?? refusal(error);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
 		if (logged) await writeLog("failed", refused.error);
 		answerOnce(refused);
