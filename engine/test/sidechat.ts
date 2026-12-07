@@ -16,7 +16,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -25,6 +25,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { entryLines, thinkingFor } from "../src/sidechat.ts";
+import { makeScratch, scratchRoot } from "../src/scratch.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 function step(name: string): void {
@@ -316,6 +317,7 @@ function storedDoc(kind: string): any {
 function removeWhatItMade(): void {
 	rmSync(home, { recursive: true, force: true });
 	rmSync(scratch, { recursive: true, force: true });
+	rmSync(scratchRoot(home), { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
 	} catch {
@@ -736,6 +738,108 @@ try {
 	const [noPulls] = await c.tools(sc, `/tool project_read ${JSON.stringify({ action: "pull_request", id: 1 })}`);
 	assert.equal(noPulls!.text, "This project's work is kept by pi², which has no pull requests.");
 	step("project_read: an item, a transcript a part at a time back to its beginning, and refusals for what is not the project's");
+
+	// ---- File reach (#1451), with only synthetic files in this test's own folders.
+
+	{
+		const failures: unknown[] = [];
+		const check = async (title: string, run: () => Promise<void>) => {
+			try { await run(); step(title); } catch (error) { failures.push(error); console.error(`not ok  ${title}`, error); }
+		};
+		const fileTool = async (id: number, name: string, args: Record<string, unknown>) => (await c.tools(id, `/tool ${name} ${JSON.stringify(args)}`))[0]!;
+		const fileRead = (args: Record<string, unknown>) => fileTool(sc, "read", args);
+		const outside = join(scratch, "outside.txt");
+		const outsideText = "A synthetic file outside the project.";
+		const inside = "within.txt";
+		const first = "One line inside the project.";
+		const second = "Another line inside the project.";
+		writeFileSync(outside, outsideText);
+		writeFileSync(join(folder, inside), `${first}\n${second}`);
+		symlinkSync(outside, join(folder, "out-link.txt"));
+		symlinkSync(inside, join(folder, "in-link.txt"));
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+		const outsideImage = join(scratch, "outside.png");
+		writeFileSync(outsideImage, png);
+		writeFileSync(join(folder, "within.png"), png);
+		const fromScratch = "A file in this side chat's scratch folder.";
+		writeFileSync(join(makeScratch(home, sc), "scratch.txt"), fromScratch);
+		const refusal = (path: string) => `"${path}" is outside this conversation's folder (${folder}). read looks inside it, or in its scratch folder under $PI2_SCRATCH.`;
+		for (const [kind, path] of [["absolute", outside], ["relative with ..", "../outside.txt"], ["symlink", "out-link.txt"], ["image", outsideImage]] as const) {
+			await check(`side chat read: an outside ${kind} path is refused`, async () => {
+				const result = await fileRead({ path });
+				assert.equal(result.isError, true);
+				assert.ok(result.text.includes(refusal(path)), result.text);
+				assert.ok(!result.text.includes(outsideText));
+			});
+		}
+		await check("side chat read: a mixed batch keeps allowed ranges and refuses outside files and images", async () => {
+			const result = await fileRead({ path: inside, limit: 1, files: JSON.stringify([{ path: inside, offset: 2 }, "out-link.txt", outsideImage, "$PI2_SCRATCH/scratch.txt"]) });
+			assert.equal(result.isError, false, result.text);
+			for (const text of [first, second, refusal("out-link.txt"), refusal(outsideImage), fromScratch]) assert.ok(result.text.includes(text), result.text);
+			assert.ok(!result.text.includes(outsideText));
+			assert.deepEqual(result.details.files.map((file: Event) => file.failed === true), [false, false, true, true, false]);
+		});
+		await check("side chat read: a batch of only outside ranges fails", async () => {
+			const result = await fileRead({ files: [{ path: outside, limit: 1 }, { path: outside, offset: 2 }] });
+			assert.equal(result.isError, true);
+			assert.equal(result.text.split(refusal(outside)).length, 3, result.text);
+			assert.ok(!result.text.includes(outsideText));
+		});
+		await check("side chat read: $PI2_SCRATCH and files and images inside the project still read", async () => {
+			assert.equal((await fileRead({ path: "$PI2_SCRATCH/scratch.txt" })).text, fromScratch);
+			assert.equal((await fileRead({ path: "in-link.txt", offset: 2 })).text, second);
+			assert.equal((await fileRead({ path: "within.png" })).isError, false);
+		});
+		await check("side chat read opens the exact spelling approved by the folder check", async () => {
+			const literal = "literal\u202Fname.txt";
+			writeFileSync(join(folder, "literal name.txt"), second);
+			writeFileSync(join(folder, literal), first);
+			assert.equal((await fileRead({ path: literal })).text, first);
+		});
+		await check("side chat list, find and search still work inside the folder and refuse the parent", async () => {
+			for (const [name, args] of [["list_files", {}], ["find_files", { pattern: inside }], ["search_files", { query: first }]] as const) {
+				assert.match((await fileTool(sc, name, args)).text, /within\.txt/);
+				const denied = await fileTool(sc, name, { ...args, path: ".." });
+				assert.equal(denied.isError, true);
+				assert.match(denied.text, /These tools look inside it/);
+			}
+		});
+		await check("an ordinary agent still reads a file outside its own folder", async () => {
+			assert.equal(c.state(oc)!.agent.cwd, folder);
+			const result = await fileTool(oc, "read", { path: outside });
+			assert.equal(result.isError, false, result.text);
+			assert.equal(result.text, outsideText);
+		});
+		await check("a side chat of a folderless project only offers project_read, and says file reading is off", async () => {
+			const { id } = await c.call("sideChat.open", { projectId: unopened.id });
+			await c.open(id);
+			const prompt = await c.answer(id, "/system side_chat");
+			assert.match(prompt, /\nTOOLS: project_read$/);
+			assert.match(prompt, /File reading is off\./);
+			assert.doesNotMatch(prompt, /you can read files/);
+			writeFileSync(join(home, "workspace", inside), first);
+			assert.equal((await fileTool(id, "read", { path: inside })).isError, true);
+			const result = await fileTool(id, "project_read", { action: "work" });
+			assert.equal(result.isError, false, result.text);
+		});
+		await check("side chat read keeps its original working folder when the project moves", async () => {
+			const before = join(scratch, "original-folder");
+			const after = join(scratch, "moved-folder");
+			mkdirSync(before);
+			mkdirSync(after);
+			writeFileSync(join(before, inside), first);
+			writeFileSync(join(after, inside), second);
+			const project = await c.call("projects.create", { folder: before, name: "Project that moves" });
+			const { id } = await c.call("sideChat.open", { projectId: project.id });
+			await c.open(id);
+			await c.call("projects.set", { id: project.id, folder: after });
+			assert.equal((await fileTool(id, "read", { path: inside })).text, first);
+			const moved = await fileTool(id, "read", { path: join(after, inside) });
+			assert.equal(moved.isError, true);
+			assert.match(moved.text, /outside this conversation's folder/);
+		});
+		assert.deepEqual(failures, []);
+	}
 
 	// ---- Another project, on GitHub: a pull request read, and nothing written
 
@@ -1196,7 +1300,9 @@ try {
 	// A block of its own, so that its names and #1347's (`none`, `queued`) stay apart.
 	{
 	// The side chat's file reading follows the agent's access, not a conversation override; its turn limit does not.
-	const accessProject = await c.call("projects.create", { folder: null, name: "Side chat access" });
+	const accessFolder = join(scratch, "access");
+	mkdirSync(accessFolder);
+	const accessProject = await c.call("projects.create", { folder: accessFolder, name: "Side chat access" });
 	await c.until("access project's orchestrator", () => c.project(accessProject.id));
 	const accessAgent = c.project(accessProject.id)!.orchestratorId;
 	const setAccess = (access: string) => c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access, maxTurns: 1, model: { provider: "demo", modelId: "demo-1" } } });
@@ -1211,7 +1317,7 @@ try {
 		return [...tools].sort();
 	};
 	const allowedFile = "side-chat-test.txt";
-	writeFileSync(join(home, "workspace", allowedFile), "A synthetic file for the tool check.");
+	writeFileSync(join(accessFolder, allowedFile), "A synthetic file for the tool check.");
 	await setAccess("none");
 	const accessChat = (await c.call("sideChat.open", { projectId: accessProject.id })).id;
 	await c.open(accessChat);

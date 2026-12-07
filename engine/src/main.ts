@@ -59,6 +59,7 @@ import { retryThinking } from "./thinkingretry.ts";
 import { subChatUsage } from "./subchatusage.ts";
 import { messageSent } from "./heed.ts";
 import { preparedTool } from "./stringargs.ts";
+import { readForSideChat } from "./reading.ts";
 import { textOf } from "./transcript.ts";
 import { broadcast, type Client, clients, send } from "./clients.ts";
 import { dirtyUsage, overBudget, refreshUsage, scheduleUsageRefresh, Spend, type UsageDocShape, usageById, usageRowsChanged, usageSummary, usageTimer, usageTotals, wireUsage } from "./usage.ts";
@@ -99,6 +100,7 @@ import {
 	resetSideChat,
 	SIDE_CHAT_REFUSALS,
 	sideChatFileAccess,
+	sideChatHasFolder,
 	sideChatNext,
 	sideChatProvidersMoved,
 	sideChatReady,
@@ -475,7 +477,10 @@ const harness = await Harness.open(
 				const project = (await read.snapshot(Projects, context))?.projects[meta.sideChat.projectId];
 				const orchestrator = project === undefined ? undefined : (await read.snapshot(Agents, context))?.agents[project.orchestratorId];
 				const current = project?.conversation == null ? undefined : conversations?.[String(project.conversation)];
-				if (sideChatFileAccess(orchestrator, current)) return withStringsRead;
+				if (sideChatFileAccess(sideChatHasFolder(project, agent.cwd, workspace), orchestrator, current)) {
+					const confined = (tool: (typeof agent.tools)[number]) => tool.name === "read" ? readForSideChat(tool, workspace) : tool;
+					return { ...withStringsRead, tools: withStringsRead.tools.map(confined), callable: withStringsRead.callable.map(confined) };
+				}
 				const allowed = (tool: (typeof agent.tools)[number]) => tool.name === "project_read";
 				return { ...withStringsRead, tools: withStringsRead.tools.filter(allowed), callable: withStringsRead.callable.filter(allowed) };
 			}
@@ -626,7 +631,8 @@ async function syncTools(conv: Conversation): Promise<void> {
 	// Restore the side chat's fixed tool set; conversationAgent narrows it at use (docs/projects.md 6.7).
 	if (meta.sideChat !== undefined) {
 		const agent = await harness.snapshot(AgentDoc, conv.id, context);
-		const wanted = keepingOrder(agent?.tools, sideChatToolsNow());
+		const files = sideChatHasFolder(allProjects()[meta.sideChat.projectId], agent?.cwd, workspace);
+		const wanted = keepingOrder(agent?.tools, sideChatToolsNow(files));
 		const names = wanted.map((t) => t.name);
 		if (Array.isArray(agent?.tools) && agent.tools.length === names.length && agent.tools.every((name, index) => name === names[index])) return;
 		await conv.configure({ tools: wanted }, context);
@@ -705,7 +711,7 @@ function providersMoved(): Promise<void> {
 }
 
 /** A side chat's tool registrations, before narrowing for the orchestrator agent's access (sidechat.ts). */
-const sideChatToolsNow = () => sideChatTools().flatMap((name) => tool(name) ?? []);
+const sideChatToolsNow = (files: boolean) => sideChatTools(files).flatMap((name) => tool(name) ?? []);
 wireSideChat({
 	tools: sideChatToolsNow,
 	orchestrator: sideChatOrchestrator,

@@ -22,6 +22,8 @@ import { type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration,
 import { createReadTool } from "@earendil-works/pi-durable/tools";
 import { arr, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { Feature } from "./features.ts";
+import { locate, rootOf } from "./look.ts";
+import { conversationScratch } from "./scratch.ts";
 
 /** The most text one call shows, over all its files. */
 export const CALL_MAX_BYTES = 100 * 1024;
@@ -67,6 +69,7 @@ export const READ_OUTPUT = union([
 
 type Entry = { path: string; offset?: number; limit?: number };
 type Args = { path?: string; offset?: number; limit?: number; files?: Entry[] };
+type ReadOne = (entry: Entry, api: ToolExecutionApi, context: Context) => Promise<ToolExecutionResult>;
 type Block = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
 /** What a program gets for one file. */
@@ -127,7 +130,7 @@ function cut(text: string, bytes: number): string {
 const linesIn = (text: string) => (text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0));
 
 /** The several-file form: each entry read with the library's `read`, in order. */
-async function readMany(read: ToolRegistration, entries: Entry[], api: ToolExecutionApi, context: Context): Promise<ToolExecutionResult> {
+async function readMany(read: ReadOne, entries: Entry[], api: ToolExecutionApi, context: Context): Promise<ToolExecutionResult> {
 	const blocks: Block[] = [];
 	const reads: Read[] = [];
 	const shown: Shown[] = [];
@@ -150,7 +153,7 @@ async function readMany(read: ToolRegistration, entries: Entry[], api: ToolExecu
 		else {
 			try {
 				context.abortSignal?.throwIfAborted();
-				const result = await read.execute({ path: entry.path, ...(entry.offset === undefined ? {} : { offset: entry.offset }), ...(entry.limit === undefined ? {} : { limit: entry.limit }) }, api, context);
+				const result = await read({ path: entry.path, ...(entry.offset === undefined ? {} : { offset: entry.offset }), ...(entry.limit === undefined ? {} : { limit: entry.limit }) }, api, context);
 				const diagnostics = result.diagnostics ?? [];
 				const picture = (result.output ?? []).find((block) => block.type === "image") as (Block & { type: "image" }) | undefined;
 				if (result.isError) notRead(diagnostics.map((d) => d.message).join(" ") || "It could not be read.");
@@ -200,6 +203,41 @@ async function readMany(read: ToolRegistration, entries: Entry[], api: ToolExecu
 	};
 }
 
+async function executeRead(read: ReadOne, args: Args, api: ToolExecutionApi, context: Context): Promise<ToolExecutionResult> {
+	if (args.files === undefined) {
+		if (typeof args.path !== "string") throw new Error("Give `path`, or `files` with the files to read.");
+		return await read(args as Entry, api, context);
+	}
+	const entries = entriesOf(args);
+	if (entries.length === 0) throw new Error("`files` is empty: give at least one file to read.");
+	return await readMany(read, entries, api, context);
+}
+
+/** For a side chat alone, check each file before handing it to the resolved single-file reader. */
+export function readForSideChat<T extends ToolRegistration>(read: T, workspace: string): T {
+	return {
+		...read,
+		description: `${read.description} Looks inside this conversation's folder or its scratch folder under $PI2_SCRATCH.`,
+		execute: async (given, api, context) => {
+			const root = await rootOf(api, workspace, context);
+			return await executeRead(async ({ path, offset, limit }, api, context) => {
+				const there = await locate(root, path, () => conversationScratch(api.conversationId), "read looks");
+				if ("refused" in there) throw new Error(there.refused);
+				const env = api.env;
+				if (env === undefined) throw new Error("No execution environment is configured");
+				// The library normally tries alternate spellings. Open only the real path locate approved, even if
+				// the file goes away before the open; don't resolve or follow the originally supplied path again.
+				const pinned = Object.assign(Object.create(env) as typeof env, {
+					absolutePath: async () => ({ ok: true as const, value: there.real }),
+					exists: async () => ({ ok: true as const, value: true }),
+					openBinaryReader: (_path, options, context) => env.openBinaryReader(there.real, { ...options, noFollow: true }, context),
+				} satisfies Partial<typeof env>);
+				return await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
+			}, given as Args, api, context);
+		},
+	};
+}
+
 /** The wrap of `read`: the library's tool for one `path`, and several files with `files`. */
 export const reading = wrapTool(createReadTool(), (read) => {
 	const wrapped: ToolRegistration = {
@@ -211,17 +249,7 @@ export const reading = wrapTool(createReadTool(), (read) => {
 		// The call's own limit is the one above, so pi durable's for one result (50KB, 2000 lines) must not cut it shorter.
 		// Each file's header and note come on top of its text, and a file of empty lines is many lines in few bytes.
 		outputLimits: { maxBytes: CALL_MAX_BYTES + MAX_FILES * 4096, maxLines: MAX_FILES * (FILE_MAX_LINES + 4) + 4096, retain: "head" },
-		execute: async (given, api, context) => {
-			const args = given as Args;
-			if (args.files === undefined) {
-				if (typeof args.path !== "string") throw new Error("Give `path`, or `files` with the files to read.");
-				// Exactly as before: the library's own result.
-				return await read.execute(given as never, api as never, context);
-			}
-			const entries = entriesOf(args);
-			if (entries.length === 0) throw new Error("`files` is empty: give at least one file to read.");
-			return await readMany(read as ToolRegistration, entries, api, context);
-		},
+		execute: (given, api, context) => executeRead((entry, api, context) => read.execute(entry, api, context), given as Args, api, context),
 	};
 	return wrapped as unknown as typeof read;
 });

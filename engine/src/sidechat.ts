@@ -27,6 +27,7 @@ import { dirname, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
 	type AgentChange,
+	AgentDoc,
 	type CommitChange,
 	type Conversation,
 	type ConversationId,
@@ -67,17 +68,19 @@ import { readWork } from "./work.ts";
 /** The brief's entry: `{ at, conversation }`, read by the model just before the question it is in front of (6.7). */
 export const BRIEF_ENTRY = "pi2.sideChatBrief";
 export const SIDE_CHAT_TITLE = "Side chat";
-/** Its tool registrations (6.7, "Its tools"). At use the engine takes file reading away at access None. */
-export const SIDE_CHAT_TOOLS: readonly string[] = ["read", "list_files", "find_files", "search_files", "project_read"];
-/** The tools a side chat is offered, by name: main.ts gives it these wherever it would give an agent's (`syncTools`). */
-export const sideChatTools = (): string[] => [...SIDE_CHAT_TOOLS];
+/** The tools a side chat can have, by name. At use the engine also checks the orchestrator's file access. */
+export const sideChatTools = (files: boolean): string[] => files ? ["read", "list_files", "find_files", "search_files", "project_read"] : ["project_read"];
+
+/** The workspace fallback isn't a project folder. Keep it off even if a folder is later chosen for the project. */
+export const sideChatHasFolder = (project: Project | undefined, cwd: string | null | undefined, workspace: string): boolean =>
+	project?.folder != null && cwd != null && cwd !== workspace;
 
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
 export const isOpenSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined;
 
-/** No files when the agent or its current conversation lacks file reach, or when the file-tool group is off. */
-export const sideChatFileAccess = (agent: AgentProfile | undefined, current: Meta | undefined): boolean =>
-	agent !== undefined && agent.removedAt === undefined && agent.access !== "none" && current?.access !== "none" && !agent.toolsOff?.includes("files");
+/** No files without a folder, when the agent or its current conversation lacks file reach, or when the file-tool group is off. */
+export const sideChatFileAccess = (files: boolean, agent: AgentProfile | undefined, current: Meta | undefined): boolean =>
+	files && agent !== undefined && agent.removedAt === undefined && agent.access !== "none" && current?.access !== "none" && !agent.toolsOff?.includes("files");
 
 /** Checked both before a device looks up a submission and before any handler acts on one. SQLite can coerce IDs. */
 export const isSubmissionId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
@@ -131,7 +134,7 @@ const KEPT_LINES = 3_000;
 
 type Parts = {
 	/** The side chat's tools, as registered: `sideChatTools()`'s names made tools. */
-	tools(): ToolRegistration[];
+	tools(files: boolean): ToolRegistration[];
 	/** The model and thinking level the project's orchestrator would take at its next message (6.7, "Its model"). */
 	orchestrator(projectId: string): { model: ModelRef; thinkingLevel: string | null };
 	/** Where a side chat of a project with no folder works: the data folder's `workspace`. */
@@ -769,8 +772,8 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 		model,
 		thinkingLevel: thinkingLevel as never,
 		instructions: null,
-		tools: parts.tools() as never,
-		// The folder the project has as the side chat is made; a new one works in the new folder (6.7).
+		tools: parts.tools(sideChatHasFolder(project, project.folder, parts.workspace)) as never,
+		// Keep the folder as it was at creation; the workspace fallback doesn't grant file tools.
 		cwd: project.folder ?? parts.workspace,
 		maxTurns: null,
 	};
@@ -1163,7 +1166,9 @@ export const sideChat: Feature = (given, running) => {
 				const name = agent?.name ?? "an agent that was deleted";
 				const memory = await input.read.snapshot(Memory, context);
 				const current = project.conversation === null ? undefined : running.library().conversations[String(project.conversation)];
-				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), sideChatFileAccess(agent, current));
+				const own = await input.read.snapshot(AgentDoc, input.conversationId, context);
+				const files = parts !== undefined && sideChatFileAccess(sideChatHasFolder(project, own?.cwd, parts.workspace), agent, current);
+				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), files);
 			}),
 		],
 		// Where its next question's model comes from, and a model chosen that is not offered now, for the pane (#1347).
