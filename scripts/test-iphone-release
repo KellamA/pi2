@@ -336,9 +336,11 @@ nothing_left() { [[ -z $(find "$T/tmp" -maxdepth 1 -name 'pi2-iphone-release.*' 
 expect_calls() { local n; n=$(grep '^xcodebuild' "$LOG" 2>/dev/null | grep -vc -- ' -showBuildSettings') || true; [[ $n == "$1" ]] || fail "$n xcodebuild calls that archive or export, expected $1"; }
 expect_settings_calls() { local n; n=$(grep -c -- '^xcodebuild.* -showBuildSettings' "$LOG" 2>/dev/null) || true; [[ $n == "$1" ]] || fail "$n reads of the build settings, expected $1"; }
 
-reset_repo
-write_key 600
 
+# The cases, in parts (#1434). Each part starts from a stand-in checkout and a key of its own (reset_repo, write_key
+# 600, below), and nothing one part does reaches another, so the parts run side by side; the cases of a part run one
+# after another, in the order written. The parts are not indented, so that the cases read as they did.
+part_arguments() {
 # --- the arguments -------------------------------------------------------------------------------------------------
 run "help" --help
 expect_status 0
@@ -401,6 +403,9 @@ run "an App ID not the one the instructions name" --dry-run
 expect_status 1
 expect_err "Widgets (dev.pi2.ios.widgets): PRODUCT_BUNDLE_IDENTIFIER is \"dev.pi2.ios.widget\", not \"dev.pi2.ios.widgets\""
 
+}
+
+part_release_settings() {
 # --- the Release configuration, as Xcode resolves it (#1090) ---------------------------------------------------------
 # The security read's case: the Release configuration alone points the app at another entitlements file, and the Debug
 # line stays, so the project's text still names the reviewed file. Refused, and nothing archived or uploaded.
@@ -502,6 +507,9 @@ run "the push environment for one configuration" --dry-run
 expect_status 1
 expect_err "the project (Release): PI2_PUSH_ENVIRONMENT[config=Release] is a conditional form of PI2_PUSH_ENVIRONMENT, which this script checks"
 
+}
+
+part_push_environment() {
 reset_repo
 release_setting Widgets 'OTHER_SWIFT_FLAGS = "-D DEBUG";'
 run "DEBUG given as a compiler flag" --dry-run
@@ -592,6 +600,9 @@ expect_status 1
 expect_err "pi2 (dev.pi2.ios): AppIdentifierPrefix is \"ZZZZZ99999.\", where it must not be set"
 expect_err "Widgets (dev.pi2.ios.widgets): TeamIdentifierPrefix is \"ZZZZZ99999.\", where it must not be set"
 
+}
+
+part_project_file() {
 # What Xcode's read does not show, read from the project file (#1123). A setting for one architecture: Xcode resolves
 # the settings with none, so this Mac's Xcode leaves each of these out of its answer, while an archive for arm64 would
 # use them. The security read's three: the extension given the app's own Keychain group, App Attest's development
@@ -698,6 +709,9 @@ expect_err "target ShareExtension (Release): PI2_B names a setting without brack
 expect_err "target ShareExtension (Release): PI2_C names a setting without brackets, or by a name built from parts"
 expect_err "target pi2 (Release): PI2_D names a setting without brackets, or by a name built from parts"
 expect_settings_calls 2
+}
+
+part_references() {
 # The inner `$` after any character but the name's end (#1187, from #1184's security read): a dot, a hyphen, a space.
 reset_repo
 release_setting project 'PI2_FLAG_arm64 = DEBUG;'
@@ -818,6 +832,9 @@ run "the export declaration as a project setting, even agreeing" --dry-run
 expect_status 1
 expect_err "ShareExtension (dev.pi2.ios.share): INFOPLIST_KEY_ITSAppUsesNonExemptEncryption is \"NO\", where it must not be set"
 
+}
+
+part_xcode_answer() {
 # What the project's file cannot easily be made to say here: Xcode's answer changed instead.
 reset_repo
 SETTINGS_EDIT='if $mode == "all" then . + [.[0] | .target = "Extra" | .buildSettings.PRODUCT_TYPE = "com.apple.product-type.app-extension"] else . end' \
@@ -929,6 +946,9 @@ given false
 run "exempt encryption with a compliance code left over" --dry-run
 expect_status 0
 
+}
+
+part_keychain_groups() {
 reset_repo
 perl -0pi -e 's|\t<key>PI2KeychainAccessGroup</key>\n\t<string>[^<]*</string>\n||' \
 	"$T/repo/iphone/NotificationService/Info.plist"
@@ -1026,6 +1046,9 @@ expect_status 1
 expect_err "has no PI2PushEnvironment string"
 reset_repo
 
+}
+
+part_git_and_dry_run() {
 # --- a checkout with git -------------------------------------------------------------------------------------------
 git_commit
 git -C "$T/repo" branch -M main
@@ -1068,6 +1091,9 @@ run "a version that is not one" --dry-run --version latest
 expect_status 1
 expect_err "--version is not a version"
 
+}
+
+part_build_number() {
 # --- the build number (#1183) ----------------------------------------------------------------------------------------
 # What the phone's build is read by: the relay's readBuild (relay/src/protocol.ts), at its hello and in the attested
 # bundle version of its join; RemoteKit's RelayBuild, from which the phone names its build at the relay, to the Mac and
@@ -1142,6 +1168,9 @@ for low in 0 0.5; do
 	expect_err "--build $low is below the lowest build pi² can pair with: the relay takes 1 at least (MIN_BUILD_DEVICE in relay/wrangler.jsonc), the engine takes 1 at least (MINIMUM_PHONE_BUILD in engine/src/devices.ts)."
 done
 
+}
+
+part_lowest_build() {
 # The lowest build, read from the relay's settings and the engine's (#1187) as the checkout has them: raising either
 # raises what the script takes. The relay's highest over its environments.
 case_name="the lowest build, as this checkout has it"
@@ -1244,6 +1273,9 @@ expect_status 1
 expect_err "the relay's lowest build, 01 (MIN_BUILD_DEVICE in relay/wrangler.jsonc), is not a build number"
 reset_repo
 
+}
+
+part_export() {
 # --- an export up to App Store Connect, with stand-ins --------------------------------------------------------------
 reset_repo
 run "an upload" --build 42
@@ -1371,6 +1403,9 @@ expect_status 1
 expect_err "pi2 (dev.pi2.ios): its built Info.plist has PI2PushEnvironment nothing, not \"production\""
 expect_err "ShareExtension (dev.pi2.ios.share): its built Info.plist has PI2PushEnvironment \"production\", and no extension may have one"
 expect_calls 1
+}
+
+part_built_info_plists() {
 # An extension's Info.plist is not the owner's: one that names the setting too is refused, not taken as its file says.
 reset_repo
 plutil -insert PI2PushEnvironment -string '$(PI2_PUSH_ENVIRONMENT)' "$T/repo/iphone/Widgets/Info.plist"
@@ -1428,6 +1463,47 @@ expect_status 1
 expect_err "the export or the upload failed"
 expect_calls 2
 nothing_left || fail "the temporary folder was left behind after a failed upload"
+}
+
+# The parts, side by side (#1434), each in a folder of its own under $T, with the stand-ins and the copies of the real
+# files shared, and its output shown once all have ended, in their order. One after another they took two minutes on
+# the owner's runner and up to five on GitHub's, almost all of it starting processes. With --real-xcode they run one
+# after another in the one stand-in checkout, as before: each part's Xcode would resolve the package anew.
+parts=(arguments release_settings push_environment project_file references xcode_answer keychain_groups
+	git_and_dry_run build_number lowest_build export built_info_plists)
+top=$T
+if [[ -n $REAL_XCODEBUILD ]]; then
+	for part in "${parts[@]}"; do
+		reset_repo
+		write_key 600
+		"part_$part"
+	done
+else
+	pids=()
+	for part in "${parts[@]}"; do
+		(
+			T=$top/$part
+			LOG=$T/log
+			mkdir "$T" "$T/tmp" && ln -s "$top/bin" "$T/bin" && ln -s "$top/real" "$T/real" || exit 1
+			reset_repo
+			write_key 600
+			"part_$part"
+			echo "$failures" >"$T/failures"
+		) >"$top/$part.out" 2>&1 &
+		pids+=($!)
+	done
+	for i in "${!parts[@]}"; do
+		wait "${pids[$i]}"
+		part=${parts[$i]}
+		cat "$top/$part.out" >&2
+		if [[ -f $top/$part/failures ]]; then
+			failures=$((failures + $(cat "$top/$part/failures")))
+		else
+			echo "FAIL: the part $part stopped before its last case" >&2
+			failures=$((failures + 1))
+		fi
+	done
+fi
 
 echo
 if [[ $failures == 0 ]]; then
