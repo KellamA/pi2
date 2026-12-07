@@ -582,6 +582,24 @@ struct SettingsTests {
         #expect(transport.world.unanswered.isEmpty)
     }
 
+    /// The picker's row for a default model the menu does not list now (#1363's security read): marked as the Mac marks it,
+    /// so that a selection that matches no row of the menu still shows, never blank.
+    @Test func aDefaultModelNoLongerOfferedHasARowOfItsOwn() throws {
+        let models = try decode([ModelInfo].self, #"""
+        [{"provider":"demo","providerName":"Demo","id":"demo-1","name":"Demo model","thinkingLevels":[]},
+         {"provider":"demo","providerName":"Demo","id":"demo-2","name":"Older demo","thinkingLevels":[],"hidden":true}]
+        """#)
+        let source = SettingsSource(connected: true, projects: [], agents: [], allModels: models)
+        let chosen = { (id: String) in SettingsAgentDefault(model: ModelRef(provider: "demo", modelId: id), using: nil) }
+        #expect(SettingsAgentDefault.notOfferedRow(chosen("demo-1"), source) == nil, "one the menu lists has its row there")
+        let hidden = try #require(SettingsAgentDefault.notOfferedRow(chosen("demo-2"), source))
+        #expect(hidden.ref == ModelRef(provider: "demo", modelId: "demo-2") && hidden.label == "Demo · Older demo (hidden)")
+        #expect(!source.modelGroups.flatMap(\.models).contains { $0.id == "demo-2" }, "which the menu's groups leave out")
+        let gone = try #require(SettingsAgentDefault.notOfferedRow(chosen("demo-9"), source))
+        #expect(gone.label == "demo-9 (not connected)")
+        #expect(SettingsAgentDefault.notOfferedRow(SettingsAgentDefault(model: nil, using: nil), source) == nil)
+    }
+
     /// #1363: the default model for new agents chosen from the phone, in the demo as the engine answers a phone: a model
     /// the Mac offers now, or the model used last; any other refused in the engine's words, and nothing chosen.
     @Test func theDemoChoosesTheDefaultModelForNewAgents() async throws {

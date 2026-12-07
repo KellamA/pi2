@@ -152,8 +152,8 @@ struct SettingsView: View {
                 set: { send(.agentDefault($0), row: "agentDefault") }
             )) {
                 Text(SettingsAgentDefault.usedLast(source)).tag(ModelRef?.none)
-                if let current = state.model, !source.allModels.contains(where: { $0.ref == current }) {
-                    Text(current.modelId).tag(ModelRef?.some(current))
+                if let row = SettingsAgentDefault.notOfferedRow(state, source) {
+                    Text(row.label).tag(ModelRef?.some(row.ref))
                 }
                 ForEach(source.modelGroups, id: \.name) { group in
                     Section(group.name) {

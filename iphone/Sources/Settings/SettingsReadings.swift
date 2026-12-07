@@ -126,6 +126,16 @@ struct SettingsAgentDefault: Equatable {
         "The model used last" + (source.agentDefault.flatMap { source.modelName($0.using) }.map { " (\($0))" } ?? "")
     }
 
+    /// The picker's row for the chosen model when its menu does not list it now, marked as the Mac's picker marks it
+    /// (`ChatModelPicker`): "(not connected)" when the Mac does not list it at all, "(hidden)" when it is switched off.
+    /// Without it the picker's selection matches no row, and its closed label shows blank.
+    @MainActor
+    static func notOfferedRow(_ state: SettingsAgentDefault, _ source: SettingsSource) -> (ref: ModelRef, label: String)? {
+        guard let model = state.model else { return nil }
+        guard let chosen = source.allModels.first(where: { $0.ref == model }) else { return (model, "\(model.modelId) (not connected)") }
+        return chosen.hidden == true ? (model, "\(chosen.providerName) · \(chosen.name) (hidden)") : nil
+    }
+
     /// What Settings says under the picker when the chosen model is not what agents start on, in the Mac's words.
     @MainActor
     static func fellBackWords(_ state: SettingsAgentDefault, _ source: SettingsSource) -> String? {
