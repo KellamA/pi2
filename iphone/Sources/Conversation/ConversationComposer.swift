@@ -15,6 +15,19 @@ struct ConversationComposer: View {
     let connected: Bool
     let send: () -> Void
     let stop: () -> Void
+    /// A project's side chat's field (#1364): what is written goes by `ask` alone, on the channel, never by the ordinary
+    /// sender or the Outbox; out of reach, the field keeps what was written and takes nothing.
+    var sideChat: SideChat? = nil
+
+    struct SideChat {
+        /// The field, Attach, Send and Stop act now.
+        let available: Bool
+        /// Why they do not, under the field.
+        let line: String?
+        /// Sends a question with what it carries, steered or as a follow-up: nil once the Mac took it, else the sentence
+        /// that came back, which the screen shows. Everything goes back in the field when it is not taken.
+        let ask: @MainActor (_ text: String, _ attachments: [[String: Any]], _ steer: Bool) async -> String?
+    }
 
     @State private var choosingPhotos = false
     @State private var chosen: [PhotosPickerItem] = []
@@ -41,13 +54,16 @@ struct ConversationComposer: View {
     private var photoRoom: Int { files.photoRoom(photos: pictures.entries.count) }
     private var fileRoom: Int { files.shareRoom(photos: pictures.entries.count) }
     private var live: Bool {
-        ConversationMenuRequests.liveNow(in: session, attachedNow: ConversationMenuRequests.parityAttachedNow(macLink))
+        if let sideChat { return sideChat.available }
+        return ConversationMenuRequests.liveNow(in: session, attachedNow: ConversationMenuRequests.parityAttachedNow(macLink))
     }
 
     /// Why the message cannot go as it is, if it cannot: in words under the field.
     private var holdBack: String? {
         // The engine's own sentence (#924), before Send, so that what was typed stays in the field.
         if let tooLong = TypedTextLimit.refusal(draft.text) { return tooLong }
+        // A side chat's question is never kept to go later: out of reach, the field says so and keeps it.
+        if let sideChat, !sideChat.available { return sideChat.line }
         if !live, !files.isEmpty { return AppShareSender.waitsForTheMac }
         if !connected { return "Not connected to your Mac. You can write now, and send once it is back." }
         if !live, !pictures.entries.isEmpty { return AppShareSender.waitsForTheMac }
@@ -66,7 +82,7 @@ struct ConversationComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let conversationID { ConversationHandoffLinks(conversationID: conversationID) }
+            if let conversationID, sideChat == nil { ConversationHandoffLinks(conversationID: conversationID) }
             if !files.isEmpty { ConversationFileStrip(files: files.entries) { files.remove($0) } }
             if readingFiles { ProgressView("Reading files…").padding(.horizontal, 16) }
             if !pictures.entries.isEmpty {
@@ -150,6 +166,7 @@ struct ConversationComposer: View {
             TextField(status.placeholder(steer: steer), text: $draft.text, axis: .vertical)
                 .lineLimit(1...6)
                 .focused($focused)
+                .disabled(sideChat.map { !$0.available || sendingFiles } ?? false)
                 .padding(.vertical, 7)
                 .accessibilityLabel("Message")
             if status.busy {
@@ -160,8 +177,9 @@ struct ConversationComposer: View {
                         .foregroundStyle(.white, .red)
                 }
                 .buttonStyle(.plain)
+                .disabled(sideChat?.available == false)
                 .accessibilityLabel("Stop")
-                .accessibilityHint("Stops the run and everything it started.")
+                .accessibilityHint(status.isSideChat ? "Stops the side chat’s answer." : "Stops the run and everything it started.")
             }
             if !status.busy || hasContent {
                 Button(action: sendDraft) {
@@ -194,7 +212,7 @@ struct ConversationComposer: View {
         }
         .accessibilityLabel("Attach")
         .accessibilityHint("Adds photos from your library or the camera, or a file from Files.")
-        .disabled(readingFiles || sendingFiles)
+        .disabled(readingFiles || sendingFiles || sideChat?.available == false)
         #if DEBUG
         .popover(isPresented: $picturingAttach, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 16) { attachItems }
@@ -237,9 +255,30 @@ struct ConversationComposer: View {
     }
 
     private func sendDraft() {
+        if let sideChat { return ask(sideChat) }
         if !files.isEmpty, !live { fileProblems = [AppShareSender.waitsForTheMac]; return }
         guard canSend else { return }
         files.send(ordinary: send, withFiles: sendWithFiles)
+    }
+
+    /// A side chat's question, with its files and photos inline: everything goes back in the field unless the Mac took it.
+    private func ask(_ sideChat: SideChat) {
+        guard canSend else { return }
+        let text = draft.text
+        let carried = files
+        let photos = pictures.takeReady()
+        let attachments = carried.entries.map(\.attachment.payload) + photos.map(\.payload)
+        let steered = status.busy && steer
+        sendingFiles = true
+        draft.text = ""
+        files = ConversationDraftFiles()
+        Task {
+            defer { sendingFiles = false }
+            guard await sideChat.ask(text, attachments, steered) != nil else { return }
+            if !text.isEmpty { draft.text = draft.text.isEmpty ? text : text + "\n\n" + draft.text }
+            files = carried
+            pictures.restore(photos)
+        }
     }
 
     private func sendWithFiles(_ attachments: [ShareAttachment]) {

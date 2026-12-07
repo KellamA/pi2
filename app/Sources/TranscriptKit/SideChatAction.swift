@@ -1,8 +1,8 @@
 import Foundation
 
 /// What the page posts of a project's side chat (docs/projects.md, 6.7, #1271), checked before it is believed as
-/// `TranscriptAction` checks the rest. Apart from `TranscriptAction`, whose every case the phone's page answers: the side
-/// chat is the Mac's alone for now, and the phone's page is never told it shows one.
+/// `TranscriptAction` checks the rest. Apart from `TranscriptAction`, whose every case the phone's page answers: the phone
+/// takes only Send to the Orchestrator, and only from a page told it shows a side chat in its sheet (#1364).
 public enum SideChatAction: Equatable {
     /// Send to the Orchestrator on one of a side chat's messages, by its entry: the person's own message, or the answer
     /// that ends a turn. The text sent is the app's to work out from the entries, never the page's.
