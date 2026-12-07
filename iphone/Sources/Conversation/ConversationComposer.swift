@@ -20,6 +20,7 @@ struct ConversationComposer: View {
     @State private var chosen: [PhotosPickerItem] = []
     @State private var usingCamera = false
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var macLink: PhoneLink?
     @State private var choosingFiles = false
     @State private var files = ConversationDraftFiles()
     @State private var fileProblems: [String] = []
@@ -39,7 +40,9 @@ struct ConversationComposer: View {
     private var attachmentCount: Int { pictures.entries.count + files.entries.count }
     private var photoRoom: Int { files.photoRoom(photos: pictures.entries.count) }
     private var fileRoom: Int { files.shareRoom(photos: pictures.entries.count) }
-    private var live: Bool { ConversationHandoff.isLive(session) }
+    private var live: Bool {
+        ConversationMenuRequests.liveNow(in: session, attachedNow: ConversationMenuRequests.parityAttachedNow(macLink))
+    }
 
     /// Why the message cannot go as it is, if it cannot: in words under the field.
     private var holdBack: String? {
@@ -127,7 +130,8 @@ struct ConversationComposer: View {
             else { picturingHandoff = ConversationParityPicture.handoff }
         }
         .sheet(item: $picturingHandoff) { picture in
-            ConversationHandoffSheet(chat: conversationID ?? 0, finish: { _ in picturingHandoff = nil }, picture: picture)
+            ConversationHandoffSheet(requests: ConversationMenuRequests(session: session, conversationID: conversationID ?? 0),
+                                     finish: { _ in picturingHandoff = nil }, picture: picture)
                 .environment(session)
         }
         #endif
@@ -233,12 +237,15 @@ struct ConversationComposer: View {
     }
 
     private func sendDraft() {
+        if !files.isEmpty, !live { fileProblems = [AppShareSender.waitsForTheMac]; return }
         guard canSend else { return }
         files.send(ordinary: send, withFiles: sendWithFiles)
     }
 
     private func sendWithFiles(_ attachments: [ShareAttachment]) {
         guard let id = conversationID else { return }
+        let requests = ConversationMenuRequests(session: session, conversationID: id,
+                                               attachedNow: ConversationMenuRequests.parityAttachedNow(macLink))
         let notify = answerNotice?.wrappedValue == true
         guard !notify || ConversationRequests.answerNoticeAvailable(id, in: session) else {
             fileProblems = [ConversationRequests.answerNoticeUnavailable]
@@ -255,7 +262,7 @@ struct ConversationComposer: View {
         answerNotice?.wrappedValue = false
         Task {
             defer { sendingFiles = false }
-            switch await message.deliver(in: session) {
+            switch await message.deliver(on: requests) {
             case .sent: break
             case .refused(let why):
                 if !text.isEmpty { draft.text = draft.text.isEmpty ? text : text + "\n\n" + draft.text }

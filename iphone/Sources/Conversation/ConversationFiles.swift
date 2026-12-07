@@ -57,11 +57,13 @@ struct ConversationFileMessage {
         return params
     }
 
-    func deliver(in session: AppSession) async -> ConversationRequests.SendOutcome {
-        await deliver(live: {
-            HubRequests.isLive(session) && !(session.engine.transport is CachedTransport)
-        }, call: { method, parameters in
-            let reply = try await session.engine.call(method, parameters)
+    func deliver(on requests: ConversationMenuRequests) async -> ConversationRequests.SendOutcome {
+        await deliver(live: { requests.parityChannelIsCurrent }, call: { method, parameters in
+            let reply: JSONValue
+            do { reply = try await requests.callOnParityChannel(method, parameters) }
+            catch is ConversationMenuRequests.ConnectionChanged {
+                throw EngineError(message: AppShareSender.waitsForTheMac)
+            }
             guard reply["submissionId"]?.intValue != nil else { throw MissingSubmission() }
         })
     }

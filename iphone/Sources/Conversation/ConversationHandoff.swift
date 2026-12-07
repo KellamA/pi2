@@ -4,21 +4,20 @@ import SwiftUI
 
 @MainActor
 enum ConversationHandoff {
-    static let unavailable = "Your Mac can’t be reached right now."
+    static let unavailable = ConversationMenuReading.notLive
     nonisolated static let uncertain = "The chat may have gone to the agent. Check the project before continuing it again."
 
-    static func isLive(_ session: AppSession) -> Bool {
-        HubRequests.isLive(session) && !(session.engine.transport is CachedTransport)
-    }
-
-    static func menuRefusal(chat id: Int, in session: AppSession) -> String? {
-        guard isLive(session) else { return unavailable }
-        let row = session.engine.conversations.first { $0.id == id }
-        let opened = session.engine.open[id]
+    static func menuRefusal(on requests: ConversationMenuRequests) -> String? {
+        guard requests.parityChannelIsCurrent else { return unavailable }
+        let engine = requests.engine, id = requests.conversationID
+        let row = engine.conversations.first { $0.id == id }
+        let opened = engine.open[id]
         if row?.busy == true || opened?.state?.busy == true {
             return "The chat is still answering. Wait for it to finish, or stop it, then continue with an agent."
         }
-        let hasChat = opened?.state != nil ? opened?.items.isEmpty == false : ConversationNames.given(row?.title) != nil
+        // The Mac's header offers handoff for a loaded archived chat, but the Archive's row is not a live title fallback.
+        let putAway = ConversationMenuReading.isPutAway(id, state: opened?.state, conversations: engine.conversations, archived: engine.archived)
+        let hasChat = opened?.state != nil ? opened?.items.isEmpty == false : !putAway && ConversationNames.given(row?.title) != nil
         return hasChat ? nil : "This chat has nothing in it yet to continue from"
     }
 
@@ -69,12 +68,14 @@ enum ConversationHandoff {
         }
     }
 
-    static func send(chat: Int, project: String, otherAgent: String?, text: String, in session: AppSession) async -> Outcome {
-        guard isLive(session) else { return .refused(unavailable) }
+    static func send(on requests: ConversationMenuRequests, project: String, otherAgent: String?, text: String) async -> Outcome {
         do {
-            let reply = try await session.engine.call("chat.continueWithAgent", parameters(chat: chat, project: project, otherAgent: otherAgent, text: text))
+            let params = parameters(chat: requests.conversationID, project: project, otherAgent: otherAgent, text: text)
+            let reply = try await requests.callOnParityChannel("chat.continueWithAgent", params)
             guard let id = reply["id"]?.intValue else { return .unconfirmed }
             return .opened(id)
+        } catch is ConversationMenuRequests.ConnectionChanged {
+            return .refused(ConversationMenuRequests.notOnItsConnection)
         } catch let error as EngineError where error.unanswered {
             return .unconfirmed
         } catch {
@@ -89,16 +90,61 @@ enum ConversationHandoff {
     }
 }
 
+/// A sheet and its eventual navigation belong to one open session. A late response must not reopen or navigate it.
+@MainActor
+struct ConversationHandoffPresentation {
+    struct Opening: Identifiable {
+        let id = UUID()
+        let requests: ConversationMenuRequests
+    }
+
+    var opening: Opening?
+    private var paired = false
+    private var destination: Int?
+
+    mutating func show(on requests: ConversationMenuRequests, paired: Bool) {
+        opening = Opening(requests: requests)
+        self.paired = paired
+        destination = nil
+    }
+
+    mutating func sessionChanged(open: Bool, paired: Bool) {
+        if !open || self.paired != paired { clear() }
+    }
+
+    mutating func finish(_ id: Opening.ID, destination: Int?, open: Bool, paired: Bool) {
+        sessionChanged(open: open, paired: paired)
+        guard opening?.id == id else { return }
+        self.destination = destination
+        opening = nil
+    }
+
+    mutating func takeDestination(open: Bool, paired: Bool) -> Int? {
+        sessionChanged(open: open, paired: paired)
+        defer { clear() }
+        return destination
+    }
+
+    mutating func clear() {
+        opening = nil
+        destination = nil
+    }
+}
+
 /// The existing header menu, with one chat-only action. A native Menu item cannot itself host a sheet.
 struct ConversationHandoffMenu<Items: View, MenuLabel: View>: View {
     let conversationID: Int
+    let channel: (any EngineTransport)?
     @ViewBuilder let content: () -> Items
     @ViewBuilder let label: () -> MenuLabel
     @Environment(AppSession.self) private var session
     @Environment(PhoneLink.self) private var macLink: PhoneLink?
     @Environment(\.openRoute) private var openRoute
-    @State private var presenting = false
-    @State private var continuedTo: Int?
+    @State private var presentation = ConversationHandoffPresentation()
+    @State private var menuProblem: String?
+
+    private var paired: Bool { macLink?.paired == true }
+    private var sessionOpen: Bool { ConversationBarControls.sessionOpen(macLink) }
 
     private var isChat: Bool {
         let engine = session.engine
@@ -108,14 +154,16 @@ struct ConversationHandoffMenu<Items: View, MenuLabel: View>: View {
     }
 
     var body: some View {
+        let requests = ConversationMenuRequests(session: session, conversationID: conversationID, channel: channel,
+                                               attachedNow: ConversationMenuRequests.parityAttachedNow(macLink))
         Menu {
             content()
             if isChat {
-                let refusal = ConversationHandoff.menuRefusal(chat: conversationID, in: session)
+                let refusal = ConversationHandoff.menuRefusal(on: requests)
                 Button {
-                    guard macLink?.isOpenForIntents != false,
-                          ConversationHandoff.menuRefusal(chat: conversationID, in: session) == nil else { return }
-                    presenting = true
+                    guard sessionOpen else { return }
+                    if let why = ConversationHandoff.menuRefusal(on: requests) { menuProblem = why; return }
+                    presentation.show(on: requests, paired: paired)
                 } label: {
                     Label("Continue with an Agent…", systemImage: "arrowshape.turn.up.right")
                     if let refusal { Text(refusal) }
@@ -123,21 +171,29 @@ struct ConversationHandoffMenu<Items: View, MenuLabel: View>: View {
                 .disabled(refusal != nil)
             }
         } label: { label() }
-        .onChange(of: macLink?.isOpenForIntents) { _, open in
-            if open == false { presenting = false; continuedTo = nil }
-        }
-        .onChange(of: conversationID) { presenting = false; continuedTo = nil }
-        .sheet(isPresented: $presenting, onDismiss: {
-            if let id = continuedTo, macLink?.isOpenForIntents != false { openRoute(.conversation(id)) }
-            continuedTo = nil
-        }) {
-            ConversationHandoffSheet(chat: conversationID, finish: { id in
-                guard macLink?.isOpenForIntents != false else { return }
-                continuedTo = id
-                presenting = false
+        .alert("Chat not continued", isPresented: Binding(get: { menuProblem != nil }, set: { if !$0 { menuProblem = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(menuProblem ?? "") }
+        .onChange(of: sessionOpen) { _, _ in sessionChanged() }
+        .onChange(of: paired) { _, _ in sessionChanged() }
+        .onChange(of: conversationID) { presentation.clear(); menuProblem = nil }
+        .sheet(item: $presentation.opening, onDismiss: {
+            if let id = presentation.takeDestination(open: sessionOpen, paired: paired) { openRoute(.conversation(id)) }
+        }) { opening in
+            ConversationHandoffSheet(requests: opening.requests, finish: { id in
+                presentation.finish(opening.id, destination: id, open: sessionOpen, paired: paired)
             })
             .environment(session)
             .coveredInAppSwitcher()
+        }
+    }
+
+    private func sessionChanged() {
+        var instantly = Transaction()
+        instantly.disablesAnimations = true
+        withTransaction(instantly) {
+            presentation.sessionChanged(open: sessionOpen, paired: paired)
+            menuProblem = nil
         }
     }
 }
@@ -167,7 +223,7 @@ struct ConversationHandoffLinks: View {
 }
 
 struct ConversationHandoffSheet: View {
-    let chat: Int
+    let requests: ConversationMenuRequests
     let finish: (Int?) -> Void
     #if DEBUG
     var picture: ConversationHandoffPicture? = nil
@@ -193,7 +249,7 @@ struct ConversationHandoffSheet: View {
         #if DEBUG
         if picture == .unavailable { return false }
         #endif
-        return ConversationHandoff.isLive(session)
+        return requests.parityChannelIsCurrent
     }
 
     var body: some View {
@@ -286,11 +342,11 @@ struct ConversationHandoffSheet: View {
     }
 
     private func send() {
-        guard live, let project, let agent, submission.begin() else { return }
+        guard let project, let agent, submission.begin() else { return }
         let otherAgent = agentID.isEmpty ? nil : agent.id
         let next = text
         Task {
-            let result = await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: otherAgent, text: next, in: session)
+            let result = await ConversationHandoff.send(on: requests, project: project.id, otherAgent: otherAgent, text: next)
             submission.finished(result)
             if case .opened(let id) = result { finish(id) }
         }

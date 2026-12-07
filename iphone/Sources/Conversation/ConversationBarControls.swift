@@ -226,7 +226,7 @@ struct ConversationBarControls: View {
     // MARK: The Conversation menu
 
     private func conversationMenu(_ reading: ConversationMenuReading, channel: (any EngineTransport)?) -> some View {
-        ConversationHandoffMenu(conversationID: conversationID) { conversationItems(reading, channel: channel) } label: {
+        ConversationHandoffMenu(conversationID: conversationID, channel: channel) { conversationItems(reading, channel: channel) } label: {
             Label("Conversation Menu", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)
         }

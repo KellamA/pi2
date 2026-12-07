@@ -26,15 +26,96 @@ struct ConversationParityTests {
         }
         session.start(cache, as: .outOfReach(lastSeen: nil))
         try await waitUntil { session.engine.status == .connected }
-        #expect(ConversationHandoff.menuRefusal(chat: 18, in: session) == ConversationHandoff.unavailable)
-        let result = await ConversationHandoff.send(chat: 18, project: "p", otherAgent: nil, text: "Next", in: session)
-        #expect(result == .refused(ConversationHandoff.unavailable))
+        #expect(ConversationHandoff.menuRefusal(on: .init(session: session, conversationID: 18)) == ConversationHandoff.unavailable)
+        let result = await ConversationHandoff.send(on: .init(session: session, conversationID: 18), project: "p", otherAgent: nil, text: "Next")
+        #expect(result == .refused(ConversationMenuRequests.notOnItsConnection))
         #expect(writes == 0)
         // Even a connection label changing before the client leaves its cache is not a live line.
         session.connection = .connected(.home)
-        let racing = await ConversationHandoff.send(chat: 18, project: "p", otherAgent: nil, text: "Next", in: session)
-        #expect(racing == .refused(ConversationHandoff.unavailable))
+        let racing = await ConversationHandoff.send(on: .init(session: session, conversationID: 18), project: "p", otherAgent: nil, text: "Next")
+        #expect(racing == .refused(ConversationMenuRequests.notOnItsConnection))
         #expect(writes == 0)
+    }
+
+    @Test func menuHandoffAndFileAskTheConnectionItselfAtTheAction() async {
+        let session = AppSession()
+        let transport = ParityRecordingTransport()
+        session.start(transport, as: .connected(.home))
+        var attached = true
+        let requests = ConversationMenuRequests(session: session, conversationID: 18, attachedNow: { attached })
+        #expect(ConversationHandoff.menuRefusal(on: requests) != ConversationHandoff.unavailable)
+        attached = false
+        #expect(ConversationMenuRequests.channel(in: session) === transport, "the mirror still says connected")
+        #expect(ConversationHandoff.menuRefusal(on: requests) == ConversationHandoff.unavailable)
+        #expect(await ConversationHandoff.send(on: requests, project: "p", otherAgent: nil, text: "Next") == .refused(ConversationMenuRequests.notOnItsConnection))
+        #expect(await fileMessage.deliver(on: requests) == .refused(AppShareSender.waitsForTheMac))
+        #expect(transport.methods.isEmpty)
+
+        // The file sender found it live, but the connection's own state changed by the time its call went.
+        var looks = 0
+        let goneAtSend = ConversationMenuRequests(session: session, conversationID: 18, attachedNow: {
+            looks += 1
+            return looks == 1
+        })
+        #expect(await fileMessage.deliver(on: goneAtSend) == .refused(AppShareSender.waitsForTheMac))
+        #expect(transport.methods.isEmpty)
+        attached = true
+        #expect(await ConversationHandoff.send(on: requests, project: "p", otherAgent: nil, text: "Next") == .opened(27))
+        #expect(await fileMessage.deliver(on: requests) == .sent)
+        #expect(transport.methods == ["chat.continueWithAgent", "submit"])
+    }
+
+    @Test func anOpenHandoffCannotMoveToAReplacementConnection() async {
+        let session = AppSession()
+        let original = ParityRecordingTransport(), replacement = ParityRecordingTransport()
+        session.start(original, as: .connected(.home))
+        let openedOn = ConversationMenuRequests(session: session, conversationID: 18)
+        session.start(replacement, as: .connected(.home))
+        #expect(ConversationHandoff.menuRefusal(on: openedOn) == ConversationHandoff.unavailable)
+        #expect(await ConversationHandoff.send(on: openedOn, project: "p", otherAgent: nil, text: "Next") == .refused(ConversationMenuRequests.notOnItsConnection))
+        #expect(await fileMessage.deliver(on: openedOn) == .refused(AppShareSender.waitsForTheMac))
+        #expect(original.methods.isEmpty && replacement.methods.isEmpty)
+    }
+
+    @Test func archivedChatLikeTheMacNeedsItsLoadedTranscript() async throws {
+        let demo = try #require(DemoTransport.recorded())
+        defer { demo.cancel() }
+        let world = demo.world
+        let chat = DemoLibrary.makeChat(world)
+        world.append([["id": world.newItemID(), "kind": "user", "text": "A chat to continue", "attachments": [], "images": 0]], to: chat) { _ in }
+        DemoLibrary.touch(chat, title: "A chat to continue", world: world)
+        let oldRow = try #require(DemoLibrary.row(chat, world: world))
+        DemoLibrary.archive(chat, world: world)
+        // The Archive has arrived but the old library entry is still visible. Its title is not enough to hand off.
+        world.change("library") { library in
+            library["conversations"] = [oldRow] + (library["conversations"] as? [[String: Any]] ?? [])
+        }
+        let session = AppSession()
+        session.start(demo, as: .demo)
+        try await waitUntil { session.engine.archived.contains { $0.id == chat } }
+        let requests = ConversationMenuRequests(session: session, conversationID: chat)
+        #expect(ConversationHandoff.menuRefusal(on: requests) != nil)
+        session.engine.openConversation(chat)
+        try await waitUntil { session.engine.open[chat]?.items.isEmpty == false }
+        #expect(ConversationHandoff.menuRefusal(on: requests) == nil, "the Mac offers handoff from the header once the archived chat has loaded")
+    }
+
+    @Test(arguments: [true, false]) func endingTheSessionDismissesHandoffAndDropsLateNavigation(locked: Bool) throws {
+        let requests = ConversationMenuRequests(session: AppSession(), conversationID: 18)
+        var presentation = ConversationHandoffPresentation()
+        presentation.show(on: requests, paired: true)
+        let old = try #require(presentation.opening)
+        // Ending the pairing can look open again: a phone with nothing paired has no Face ID gate.
+        presentation.sessionChanged(open: !locked, paired: locked)
+        #expect(presentation.opening == nil)
+        presentation.finish(old.id, destination: 27, open: true, paired: true)
+        #expect(presentation.takeDestination(open: true, paired: true) == nil)
+        presentation.show(on: requests, paired: true)
+        let new = try #require(presentation.opening)
+        presentation.finish(old.id, destination: 28, open: true, paired: true)
+        #expect(presentation.opening?.id == new.id)
+        presentation.finish(new.id, destination: 29, open: true, paired: true)
+        #expect(presentation.takeDestination(open: !locked, paired: locked) == nil)
     }
 
     @Test func lostHandoffReplyLocksContinueUntilEdited() async throws {
@@ -45,7 +126,7 @@ struct ConversationParityTests {
         let started = submission.begin()
         #expect(started)
         #expect(!submission.canSend)
-        let outcome = await ConversationHandoff.send(chat: 18, project: "p", otherAgent: nil, text: "Next", in: session)
+        let outcome = await ConversationHandoff.send(on: .init(session: session, conversationID: 18), project: "p", otherAgent: nil, text: "Next")
         #expect(outcome == .unconfirmed)
         submission.finished(outcome)
         #expect(submission.problem == "The chat may have gone to the agent. Check the project before continuing it again.")
@@ -180,10 +261,10 @@ struct ConversationParityTests {
         let chat = try #require(fresh["id"]?.intValue)
         let file = ConversationFileMessage(id: chat, text: "A test chat", files: [.text(name: "Plan.md", text: "Demo only")],
                                            photos: [], steer: false, tellWhenAnswered: false)
-        let sent = await file.deliver(in: session)
+        let sent = await file.deliver(on: .init(session: session, conversationID: chat))
         #expect(sent == .sent)
         try await waitUntil { demo.world.conversations[chat]?.items.contains { $0["kind"] as? String == "assistant" } == true }
-        let toAgent = await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: agent.id, text: "Next step", in: session)
+        let toAgent = await ConversationHandoff.send(on: .init(session: session, conversationID: chat), project: project.id, otherAgent: agent.id, text: "Next step")
         guard case .opened(let destination) = toAgent else { Issue.record("\(toAgent)"); return }
         try await waitUntil { session.engine.conversations.contains { $0.id == destination } }
         let newRow = try #require(session.engine.conversations.first { $0.id == destination })
@@ -193,14 +274,38 @@ struct ConversationParityTests {
         let attachments = DemoAttachments.forHandoff(entry: try #require(turn["id"] as? Int), world: demo.world)
         #expect(attachments.contains { ($0["text"] as? String)?.contains("A test chat") == true })
         #expect(attachments.contains { $0["name"] as? String == "Plan.md" && $0["text"] as? String == "Demo only" })
-        let toOrchestrator = await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: nil, text: "", in: session)
+        let toOrchestrator = await ConversationHandoff.send(on: .init(session: session, conversationID: chat), project: project.id, otherAgent: nil, text: "")
         #expect(toOrchestrator == .opened(orchestrator))
         let source = try #require(session.engine.conversations.first { $0.id == chat })
         #expect(Set(ConversationHandoff.links(source).map(\.id)) == [orchestrator, destination])
         // A project may be archived between choosing it and sending. The engine's refusal is not reworded.
         DemoProjects.change(project.id, world: demo.world) { $0["archivedAt"] = demo.world.now }
-        let refusal = await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: nil, text: "", in: session)
+        let refusal = await ConversationHandoff.send(on: .init(session: session, conversationID: chat), project: project.id, otherAgent: nil, text: "")
         #expect(refusal == .refused("This project is archived. Restore it first."))
+    }
+
+    private var fileMessage: ConversationFileMessage {
+        ConversationFileMessage(id: 18, text: "", files: [.text(name: "Plan.txt", text: "Plan")], photos: [],
+                                steer: false, tellWhenAnswered: false)
+    }
+
+    @MainActor private final class ParityRecordingTransport: EngineTransport {
+        private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+        private(set) var methods: [String] = []
+
+        func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+            self.handler = handler
+            handler(.ready)
+        }
+
+        func send(_ data: Data) {
+            guard let request = DemoRequest(line: data), ["chat.continueWithAgent", "submit"].contains(request.method) else { return }
+            methods.append(request.method)
+            let result = request.method == "submit" ? ["submissionId": 42] : ["id": 27]
+            handler?(.received(DemoWorld.line(["id": request.id, "result": result])))
+        }
+
+        func cancel() { handler = nil }
     }
 
     @MainActor private final class HandoffWithoutReply: EngineTransport {
