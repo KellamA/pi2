@@ -1,5 +1,6 @@
-// Teams (docs/projects.md, section 15; piece 2a, #1372): the document `pi2.teams`, the preview switch, the reads of a
-// project's tree and lists, and the `teams` event with `teams.list` and `teams.setPreview`.
+// Teams (docs/projects.md, section 15; pieces 2a, #1372, and 2b, #1462): the document `pi2.teams`, the preview switch,
+// the reads of a project's tree and lists, the `teams` event with `teams.list` and `teams.setPreview`, what a paired
+// device may see of them, and the seams later pieces build on.
 //
 // The contract's 15.3 and 15.14 give the names and shapes, and later pieces are built against them side by side, so
 // they are kept exactly. Nothing here makes a real team: no request writes one before piece 16. What this file holds:
@@ -12,14 +13,23 @@
 //   removed) as having no team at all, so that whoever asks them gets what sections 1 to 14 say for it, byte for byte
 //   (15.2). `leadOf` reads the records whatever the preview, since a lead's standing is kept at every mutator (15.3);
 //   the reads that start from a team or a list read the records as they are.
-// - The `teams` event, to the Mac's own apps (a paired device is sent only the events remote.ts's `TO_A_DEVICE` names,
-//   which `teams` is not until #1462), and its parts later pieces add (`wireTeamsPart`, `wireTeamRow`).
+// - The `teams` event, to the Mac's own apps and, through one projection (`teamsForDevice`, which remote.ts's
+//   `forDevice` applies to the event and to `teams.list`'s answer alike), to a paired device; and its parts later pieces
+//   add (`wireTeamsPart`, `wireTeamRow`), each left out for a device unless its piece gives it a projection.
+// - What a device may see of a team, a list or a wake-up (15.13): one lookup, `deviceSees` as committed and
+//   `deviceSeesIn` in a commit; and the teams fields of other events and answers to a device (`teamsFieldsForDevice`).
+// - The seams of 15.14 that later pieces fill (piece 2b): `isWatcher` (`wireWatcher`), `freshMoved` (`wireFreshMoved`),
+//   references (`parseRef`, `refLine`), the item resolver (`resolveItem`, `wireItemResolver`), `leadRefusal`, the
+//   check of a prospective top lead (`topRefusalIn`, `wireTopCheck`), and which team a wake-up is of
+//   (`wireWakeupTeam`), for `deviceSees`. And the feature's own checks in an agent's commits (15.3): a lead is not
+//   deleted, a member deleted leaves its team, a copy of a team agent stays in its team.
 //
 // A data folder where nothing of teams was done has no `pi2.teams` document, and a read never makes one: a session
 // document read in a commit is stored by that commit even unchanged (pi durable), so a read in `tx` reads it only once
 // this engine knows it exists (`stored`), and every write goes through `writable`, which marks it.
 
-import type { Tx } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type { DocumentReader, Tx } from "@earendil-works/pi-durable";
 import { defineDoc } from "@earendil-works/pi-durable";
 import type { Engine, Feature } from "./features.ts";
 import type { Host } from "./extensions.ts";
@@ -353,7 +363,10 @@ export async function listNow(teamId: string, tx?: Tx): Promise<string> {
  * undefined for a list no project or team has. A list kept by pi² stays its team's after the team chose another.
  */
 export async function listOwner(list: string, tx?: Tx): Promise<string | undefined> {
-	const view = await viewOf(tx);
+	return ownerOf(await viewOf(tx), list);
+}
+
+function ownerOf(view: View, list: string): string | undefined {
 	if (list.startsWith("pi2:")) {
 		const id = list.slice(4);
 		if (Object.hasOwn(view.projects, id)) return id;
@@ -373,15 +386,7 @@ export async function listOwner(list: string, tx?: Tx): Promise<string | undefin
 
 /** Every list of project `projectId` (15.6): its own first, then each team's own in tree order. Where teams are not on, its own alone. */
 export async function listsOf(projectId: string, tx?: Tx): Promise<string[]> {
-	const view = await viewOf(tx);
-	const lists = [listOf(view, project(view, projectId).id)];
-	if (!on(view, projectId)) return lists;
-	for (const team of allUnder(view, projectId)) {
-		if (team.list === "above") continue;
-		const list = listOf(view, team.id);
-		if (!lists.includes(list)) lists.push(list);
-	}
-	return lists;
+	return namedLists(await viewOf(tx), projectId).map((list) => list.id);
 }
 
 /** The folder team `teamId` works in now (15.6): its own, else the team above's, up to the project's (null for none). */
@@ -542,10 +547,17 @@ export type TeamRow = Omit<Team, "outsideTextIn"> & {
 	effective: Record<TeamSwitch, boolean>;
 	/** Whether it is a watcher now, and why, in words: piece 11 fills it; null until then. */
 	watcher: { why: string[] } | null;
+	/** Fields later pieces work out for a team's row (the second part's), each absent until its piece wires it (`wireTeamRow`). */
+	sharedWithYou?: unknown;
+	lookOverActive?: unknown;
 };
 
-/** The parts of a project's row later pieces add (15.4), in the order they are sent. */
-export const TEAMS_PARTS = ["handoffs", "reports", "wakeups", "proposals", "answered"] as const;
+/**
+ * The parts of a project's row later pieces add (15.4), in the order they are sent: 9's `handoffs` and `reports`, 10's
+ * `wakeups`, 11's `proposals`, 13's `answered`, and those the second part names, so that no later piece edits this file
+ * to wire one.
+ */
+export const TEAMS_PARTS = ["handoffs", "reports", "wakeups", "proposals", "answered", "lookOvers", "removed", "releases", "loops", "spend", "data", "adoptions"] as const;
 export type TeamsPart = (typeof TEAMS_PARTS)[number];
 
 export type TeamsRow = {
@@ -560,23 +572,36 @@ export type TeamsRow = {
 export type TeamsEvent = { event: "teams"; preview: boolean; projects: Record<string, TeamsRow> };
 
 type PartRead = (projectId: string) => Promise<unknown[] | undefined> | unknown[] | undefined;
-type RowFill = (team: Team) => Promise<{ why: string[] } | null> | { why: string[] } | null;
-const parts = new Map<TeamsPart, PartRead>();
-let fillWatcher: RowFill | undefined;
+/**
+ * What a device is sent of a part or a row's field (15.13): built from the Mac's value field by field, never a spread of
+ * it, with every reference it carries filtered through `sees` (`deviceSees`); undefined leaves it out.
+ */
+export type ForDevice<T> = (value: T, projectId: string, sees: (target: DeviceTarget) => boolean) => T | undefined;
+/** The fields of a team's row a later piece works out (15.4): `watcher` (piece 11) and the second part's two. */
+export const TEAM_ROW_FIELDS = ["watcher", "sharedWithYou", "lookOverActive"] as const;
+export type TeamRowField = (typeof TEAM_ROW_FIELDS)[number];
+type RowFill = (team: Team) => unknown;
+const parts = new Map<TeamsPart, { read: PartRead; forDevice?: ForDevice<unknown[]> }>();
+const rowFills = new Map<TeamRowField, { fill: RowFill; forDevice?: ForDevice<unknown> }>();
 let announce = async (): Promise<void> => {};
 
 /**
  * A part of each project's row of the `teams` event (15.4), from the piece that keeps it: `read` answers it for a
- * project, or undefined to leave it out. Answers what sends the event again, for when what it reads changes.
+ * project, or undefined to leave it out. A device is sent what `forDevice` makes of it, and nothing of a part wired
+ * without one. Answers what sends the event again, for when what it reads changes.
  */
-export function wireTeamsPart(name: TeamsPart, read: PartRead): () => void {
-	parts.set(name, read);
+export function wireTeamsPart(name: TeamsPart, read: PartRead, forDevice?: ForDevice<unknown[]>): () => void {
+	parts.set(name, { read, ...(forDevice === undefined ? {} : { forDevice }) });
 	return () => void announce();
 }
 
-/** A field of each team's row worked out by a later piece: `watcher` (piece 11). Answers what sends the event again. */
-export function wireTeamRow(name: "watcher", fill: RowFill): () => void {
-	if (name === "watcher") fillWatcher = fill;
+/**
+ * A field of each team's row worked out by a later piece: `watcher` (piece 11), `sharedWithYou`, `lookOverActive`. A
+ * device is sent what `forDevice` makes of it; with none, of `watcher` only whether it is one (`{ why: [] }` or null),
+ * and nothing of the others. Answers what sends the event again.
+ */
+export function wireTeamRow(name: TeamRowField, fill: RowFill, forDevice?: ForDevice<unknown>): () => void {
+	if ((TEAM_ROW_FIELDS as readonly string[]).includes(name)) rowFills.set(name, { fill, ...(forDevice === undefined ? {} : { forDevice }) });
 	return () => void announce();
 }
 
@@ -587,7 +612,8 @@ const previewOff = (): TeamsEvent => ({ event: "teams", preview: false, projects
 function treeOf(view: View): { projectId: string; row: TeamsRow; teams: { team: Team; row: TeamRow }[] }[] {
 	const out: { projectId: string; row: TeamsRow; teams: { team: Team; row: TeamRow }[] }[] = [];
 	for (const [projectId, teams] of Object.entries(view.teams.projects)) {
-		if (Object.keys(teams.teams).length === 0 || !Object.hasOwn(view.projects, projectId)) continue;
+		// A project missing or deleted (3.6) has no teams to show, on the Mac or a device: nothing of it acts again (#1462).
+		if (Object.keys(teams.teams).length === 0 || !Object.hasOwn(view.projects, projectId) || view.projects[projectId]!.deletedAt !== undefined) continue;
 		const rows = allUnder(view, projectId).map((team) => {
 			const { outsideTextIn: _, ...kept } = JSON.parse(JSON.stringify(team)) as Team;
 			return { team, row: { ...kept, level: path(view, team.id).length - 1, listNow: listOf(view, team.id), folderNow: folderOf(view, team.id), effective: switchesOf(view, team.id), watcher: null } };
@@ -628,14 +654,594 @@ async function teamsEventOf(view: View): Promise<TeamsEvent> {
 	if (view.teams.preview?.on !== true) return previewOff();
 	const projects: Record<string, TeamsRow> = {};
 	for (const { projectId, row, teams } of treeOf(view)) {
-		for (const one of teams) one.row.watcher = (await fillWatcher?.(one.team)) ?? null;
+		for (const one of teams) {
+			one.row.watcher = ((await rowFills.get("watcher")?.fill(one.team)) ?? null) as TeamRow["watcher"];
+			for (const name of ["sharedWithYou", "lookOverActive"] as const) {
+				const filled = rowFills.get(name);
+				const value = filled === undefined ? undefined : await filled.fill(one.team);
+				if (value !== undefined) one.row[name] = value;
+			}
+		}
 		for (const name of TEAMS_PARTS) {
-			const value = await parts.get(name)?.(projectId);
+			const value = await parts.get(name)?.read(projectId);
 			if (value !== undefined) row[name] = value;
 		}
 		projects[projectId] = row;
 	}
 	return { event: "teams", preview: true, projects };
+}
+
+// ---- What a paired device may see (15.13; piece 2b)
+
+/** A team (the project's id for the top team), a list by its id, or a wake-up by its id. */
+export type DeviceTarget = { team: string } | { list: string } | { wakeup: string };
+
+/**
+ * The team a wake-up is of, from piece 10, which keeps them (`wireWakeupTeam`): without `tx` as committed, and then
+ * synchronously (a promise there is read as unresolved); with `tx`, in that commit. Undefined for a wake-up it does not
+ * know. Until it is wired, no wake-up resolves, so none is seen.
+ */
+export type WakeupTeam = (id: string, tx?: Tx) => string | undefined | Promise<string | undefined>;
+let wakeupTeam: WakeupTeam | undefined;
+
+/** How `deviceSees` finds a wake-up's team (piece 10). */
+export function wireWakeupTeam(read: WakeupTeam): void {
+	wakeupTeam = read;
+}
+
+/**
+ * Whether a device may see team `id` in `view`: the top team (a project's id) of a project there and not deleted; a team
+ * under it only with the preview on, of a project there and not deleted, with it and every team above it there, of that
+ * project, not removed and with no loop. Anything that cannot be read is not seen.
+ */
+function teamSeen(view: View, id: unknown): boolean {
+	if (typeof id !== "string") return false;
+	if (Object.hasOwn(view.projects, id)) return view.projects[id]!.deletedAt === undefined;
+	if (view.teams.preview?.on !== true) return false;
+	const { projectId, team } = resolve(view, id);
+	const owner = Object.hasOwn(view.projects, projectId) ? view.projects[projectId] : undefined;
+	if (team === undefined || owner === undefined || owner.deletedAt !== undefined || team.projectId !== projectId) return false;
+	const teams = view.teams.projects[projectId]!.teams;
+	return path(view, id)
+		.slice(1)
+		.every((one) => notRemoved(Object.hasOwn(teams, one) ? teams[one] : undefined) && teams[one]!.projectId === projectId);
+}
+
+/** Whether a device may see `target` in `view`, its wake-up's team given as `ofWakeup` (15.13). Never throws. */
+function seesIn(view: View, target: DeviceTarget, ofWakeup?: string): boolean {
+	try {
+		if (typeof target !== "object" || target === null) return false;
+		if ("team" in target) return teamSeen(view, target.team);
+		if ("list" in target) return typeof target.list === "string" && teamSeen(view, ownerOf(view, target.list));
+		if ("wakeup" in target) return typeof target.wakeup === "string" && teamSeen(view, ofWakeup);
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether a paired device may see a team, a list or a wake-up (15.13), from the documents as committed: the one lookup
+ * every read, event and change of a device's uses. A deleted project's, a removed team's or one under it, anything with
+ * the preview off but a project's own top team and lists, and what cannot be resolved are not seen; what it may not see
+ * is answered and logged as what does not exist. Synchronous, for `forDevice` and the devices' log (`summarize`).
+ */
+export function deviceSees(target: DeviceTarget): boolean {
+	let ofWakeup: string | undefined;
+	if (typeof target === "object" && target !== null && "wakeup" in target) {
+		try {
+			const found = typeof target.wakeup === "string" ? wakeupTeam?.(target.wakeup) : undefined;
+			if (typeof found !== "string") return false;
+			ofWakeup = found;
+		} catch {
+			return false;
+		}
+	}
+	return seesIn({ teams: current, projects: allProjects(), agents: {}, conversations: {} }, target, ofWakeup);
+}
+
+/**
+ * `deviceSees` in commit `tx`, from what that commit holds: a device's request that names a team, a list or a wake-up
+ * asks it again in the commit that would act, after the device's own standing, and refuses as for one that does not
+ * exist ("Unknown team: <id>", "Unknown list: <list>", "Unknown wake-up: <id>").
+ */
+export async function deviceSeesIn(tx: Tx, target: DeviceTarget): Promise<boolean> {
+	try {
+		let ofWakeup: string | undefined;
+		if (typeof target === "object" && target !== null && "wakeup" in target) {
+			const found = typeof target.wakeup === "string" ? await wakeupTeam?.(target.wakeup, tx) : undefined;
+			if (typeof found !== "string") return false;
+			ofWakeup = found;
+		}
+		return seesIn(await viewOf(tx), target, ofWakeup);
+	} catch {
+		return false;
+	}
+}
+
+const recordOf = (value: unknown): Record<string, unknown> | undefined => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined);
+const isText = (value: unknown): value is string => typeof value === "string";
+const isTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const isWhole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
+/** The switches of a row, each by name, true only where it is exactly true. */
+const switchesShown = (value: unknown): Record<TeamSwitch, boolean> | undefined => {
+	const given = recordOf(value);
+	return given === undefined ? undefined : (Object.fromEntries(TEAM_SWITCHES.map((name) => [name, given[name] === true])) as Record<TeamSwitch, boolean>);
+};
+
+/** Who made a team, as a device is sent it: one of the three kinds, each with its own fields alone. */
+function madeByShown(value: unknown): Team["madeBy"] | undefined {
+	const made = recordOf(value);
+	if (made?.kind === "person") return { kind: "person" };
+	if (made?.kind === "proposal" && isText(made.need) && isText(made.agentId) && isWhole(made.conversationId)) return { kind: "proposal", need: made.need, agentId: made.agentId, conversationId: made.conversationId };
+	if (made?.kind === "joined" && isText(made.project)) return { kind: "joined", project: made.project };
+	return undefined;
+}
+
+/**
+ * A team's row as a device is sent it (15.4, 15.13): each field of `TeamRow` named and checked, never the row spread, so
+ * a property the record holds that is not named here never reaches a device; undefined, so left out, for a team the
+ * device does not see or a row that cannot be read.
+ */
+function teamRowForDevice(projectId: string, given: unknown, sees: (target: DeviceTarget) => boolean): Record<string, unknown> | undefined {
+	const row = recordOf(given);
+	if (row === undefined || !isText(row.id) || row.projectId !== projectId || !sees({ team: row.id })) return undefined;
+	if (!isText(row.lead) || !isText(row.above) || !(row.conversation === null || isWhole(row.conversation)) || !Array.isArray(row.earlier) || !row.earlier.every(isWhole)) return undefined;
+	if (!(row.above === projectId || sees({ team: row.above }))) return undefined;
+	const list = row.list === "above" || row.list === "own" ? row.list : recordOf(row.list) !== undefined && isText(recordOf(row.list)!.owner) && isText(recordOf(row.list)!.name) ? { owner: recordOf(row.list)!.owner as string, name: recordOf(row.list)!.name as string } : undefined;
+	const withoutAsking = switchesShown(row.withoutAsking);
+	const effective = switchesShown(row.effective);
+	const madeBy = madeByShown(row.madeBy);
+	if (list === undefined || withoutAsking === undefined || effective === undefined || madeBy === undefined || !isTime(row.createdAt) || !isTime(row.updatedAt) || !isWhole(row.level)) return undefined;
+	if (!(row.folderNow === null || isText(row.folderNow))) return undefined;
+	const startsFresh = recordOf(row.startsFresh);
+	const paused = recordOf(row.paused);
+	const shown: Record<string, unknown> = {
+		id: row.id,
+		projectId,
+		lead: row.lead,
+		above: row.above,
+		conversation: row.conversation,
+		earlier: [...row.earlier],
+		...(isText(row.folder) ? { folder: row.folder } : {}),
+		list,
+		withoutAsking,
+		...(typeof row.wakeAbove === "boolean" ? { wakeAbove: row.wakeAbove } : {}),
+		...(row.lookOver === "person" || row.lookOver === "turn" ? { lookOver: row.lookOver } : {}),
+		...(startsFresh?.every === "day" || startsFresh?.every === "week" ? { startsFresh: { every: startsFresh.every } } : {}),
+		...(Array.isArray(row.watcherTools) && row.watcherTools.every(isText) ? { watcherTools: [...row.watcherTools] } : {}),
+		...(paused !== undefined && isTime(paused.at) && ["person", "team", "all", "preview"].includes(paused.by as string) ? { paused: { at: paused.at, by: paused.by } } : {}),
+		madeBy,
+		createdAt: row.createdAt,
+		updatedAt: row.updatedAt,
+		level: row.level,
+		// The list it uses now is left out where it cannot be resolved or seen.
+		...(isText(row.listNow) && sees({ list: row.listNow }) ? { listNow: row.listNow } : {}),
+		folderNow: row.folderNow,
+		effective,
+	};
+	const watcher = rowFills.get("watcher")?.forDevice;
+	if (watcher !== undefined) {
+		const value = row.watcher === null || row.watcher === undefined ? undefined : watcher(row.watcher, projectId, sees);
+		shown.watcher = value === undefined ? null : value;
+	} else shown.watcher = row.watcher === null || row.watcher === undefined ? null : { why: [] };
+	for (const name of ["sharedWithYou", "lookOverActive"] as const) {
+		const forDevice = rowFills.get(name)?.forDevice;
+		const value = forDevice === undefined || row[name] === undefined ? undefined : forDevice(row[name], projectId, sees);
+		if (value !== undefined) shown[name] = value;
+	}
+	return shown;
+}
+
+/** A project's row as a device is sent it, field by field; undefined for one that cannot be read. */
+function projectRowForDevice(projectId: string, given: unknown, sees: (target: DeviceTarget) => boolean): Record<string, unknown> | undefined {
+	const row = recordOf(given);
+	if (row === undefined || !Array.isArray(row.teams)) return undefined;
+	const teams = row.teams.flatMap((one) => {
+		try {
+			const shown = teamRowForDevice(projectId, one, sees);
+			return shown === undefined ? [] : [shown];
+		} catch {
+			return [];
+		}
+	});
+	const seen = new Set(teams.map((one) => one.id as string));
+	// Each member only where it names a team the device is sent.
+	const members: Record<string, string> = {};
+	for (const [agentId, team] of Object.entries(recordOf(row.members) ?? {})) if (isText(team) && seen.has(team)) members[agentId] = team;
+	const shown: Record<string, unknown> = { depth: isWhole(row.depth) ? row.depth : DEFAULT_DEPTH, answerQuestions: row.answerQuestions === true, teams, members };
+	for (const name of TEAMS_PARTS) {
+		const forDevice = parts.get(name)?.forDevice;
+		if (forDevice === undefined || !Array.isArray(row[name])) continue;
+		try {
+			const value = forDevice(row[name] as unknown[], projectId, sees);
+			if (Array.isArray(value)) shown[name] = value;
+		} catch {
+			// Unresolved is unseen: the part is left out.
+		}
+	}
+	return shown;
+}
+
+/**
+ * The `teams` event's content, or `teams.list`'s answer, as a paired device is sent it (15.4, 15.13): the one projection
+ * for both, applied by remote.ts before the masks. Field by field, never a spread of what is stored: only projects the
+ * device sees (not deleted), only teams it sees (not removed, nor under a removed one, with the preview on), members
+ * only of those teams, the parts later pieces add only through their own projection, and nothing that cannot be read.
+ * With the preview off, nothing of any team.
+ */
+export function teamsForDevice(content: unknown): { preview: boolean; projects: Record<string, unknown> } {
+	const given = recordOf(content);
+	const preview = given?.preview === true;
+	const projects: Record<string, unknown> = {};
+	if (!preview) return { preview, projects };
+	for (const [projectId, row] of Object.entries(recordOf(given!.projects) ?? {})) {
+		if (!deviceSees({ team: projectId })) continue;
+		try {
+			const shown = projectRowForDevice(projectId, row, deviceSees);
+			if (shown !== undefined) projects[projectId] = shown;
+		} catch {
+			// A row that cannot be read is left out.
+		}
+	}
+	return { preview, projects };
+}
+
+/** `fields` without `key` where `keep` says no. */
+function dropUnless(fields: Record<string, unknown>, key: string, keep: (value: unknown) => boolean): void {
+	if (!Object.hasOwn(fields, key)) return;
+	let kept = false;
+	try {
+		kept = keep(fields[key]);
+	} catch {
+		kept = false;
+	}
+	if (!kept) delete fields[key];
+}
+
+/** A `lead: { teamId, current }` (library rows, a conversation's state) a device sees, rebuilt with those two alone. */
+function leadForDevice(fields: Record<string, unknown>): void {
+	dropUnless(fields, "lead", (value) => {
+		const lead = recordOf(value);
+		return lead !== undefined && isText(lead.teamId) && typeof lead.current === "boolean" && deviceSees({ team: lead.teamId });
+	});
+	const lead = recordOf(fields.lead);
+	if (lead !== undefined) fields.lead = { teamId: lead.teamId, current: lead.current };
+}
+
+/** A need's `askedIn: { team, line, watcher }` (piece 13) a device sees, rebuilt with those three alone. */
+function askedInForDevice(item: unknown): void {
+	const fields = recordOf(item);
+	if (fields === undefined) return;
+	dropUnless(fields, "askedIn", (value) => {
+		const asked = recordOf(value);
+		return asked !== undefined && isText(asked.team) && isText(asked.line) && typeof asked.watcher === "boolean" && deviceSees({ team: asked.team });
+	});
+	const asked = recordOf(fields.askedIn);
+	if (asked !== undefined) fields.askedIn = { team: asked.team, line: asked.line, watcher: asked.watcher };
+}
+
+/** `lists` by list id (`work`'s and `github`'s, pieces 6 and 7): only the lists a device sees. */
+function listsForDevice(fields: Record<string, unknown>): void {
+	dropUnless(fields, "lists", (value) => recordOf(value) !== undefined);
+	const lists = recordOf(fields.lists);
+	if (lists === undefined) return;
+	for (const list of Object.keys(lists)) if (!deviceSees({ list })) delete lists[list];
+}
+
+/**
+ * The teams fields of the events and answers a device is sent besides `teams` (15.4, 15.13), changed in place before the
+ * masks: `library`'s rows' and a conversation's state's `lead` and `team`, `needs`' items' `askedIn` (and `needs.list`'s
+ * answer's, `{ items }`), and `work`'s and `github`'s `lists`, each left out where it names what the device does not
+ * see or what cannot be resolved. Each is absent for a project with no team, so nothing else changes.
+ */
+export function teamsFieldsForDevice(message: Record<string, unknown>): void {
+	switch (message.event) {
+		case "library":
+			for (const key of ["conversations", "archived"]) {
+				const rows = message[key];
+				if (!Array.isArray(rows)) continue;
+				for (const row of rows) {
+					const fields = recordOf(row);
+					if (fields !== undefined) leadForDevice(fields);
+				}
+			}
+			return;
+		case "conversation": {
+			const state = recordOf(message.state);
+			if (state === undefined) return;
+			leadForDevice(state);
+			dropUnless(state, "team", (team) => isText(team) && deviceSees({ team }));
+			return;
+		}
+		case "work":
+		case "github":
+			listsForDevice(message);
+			return;
+		default:
+			// `needs`, and `needs.list`'s answer, which has no event: their items.
+			if ((message.event === "needs" || message.event === undefined) && Array.isArray(message.items)) for (const item of message.items) askedInForDevice(item);
+	}
+}
+
+// ---- Seams later pieces fill (15.14; piece 2b)
+
+/** Whether a team is a watcher (15.9): piece 11's working out, given `tx` in that commit. */
+export type WatcherCheck = (teamId: string, tx?: Tx) => boolean | Promise<boolean>;
+let watcherCheck: WatcherCheck | undefined;
+
+/** Piece 11's working out of who is a watcher, behind `isWatcher`. */
+export function wireWatcher(check: WatcherCheck): void {
+	watcherCheck = check;
+}
+
+/**
+ * Whether team `teamId` (a project's id for the top team) is a watcher now (15.9), from the documents as committed, or
+ * in commit `tx`: false until piece 11 wires its working out in, so pieces 6 and 9 ask it already.
+ */
+export async function isWatcher(teamId: string, tx?: Tx): Promise<boolean> {
+	return watcherCheck === undefined ? false : (await watcherCheck(teamId, tx)) === true;
+}
+
+export type FreshMove = (tx: Tx, teamId: string, conversation: number) => Promise<void>;
+let freshMove: FreshMove | undefined;
+
+/** Piece 11's mark of a conversation that a find Start fresh moved reaches (15.9), behind `freshMoved`. */
+export function wireFreshMoved(move: FreshMove): void {
+	freshMove = move;
+}
+
+/**
+ * Start fresh for team `teamId` made `conversation` its current one, in commit `tx` (piece 3 calls it there): what moved
+ * into it is marked by piece 11. Nothing until piece 11 wires it.
+ */
+export async function freshMoved(tx: Tx, teamId: string, conversation: number): Promise<void> {
+	await freshMove?.(tx, teamId, conversation);
+}
+
+/** A reference to a work item (15.6): the list it is on, by its id, and its number there. */
+export type WorkRef = { list: string; number: number };
+
+/** Each list of a project, by its id, with its name as answers show it (15.6). */
+function namedLists(view: View, projectId: string): { id: string; name: string }[] {
+	project(view, projectId);
+	const ids = [listOf(view, projectId)];
+	if (on(view, projectId)) {
+		for (const team of allUnder(view, projectId)) {
+			if (team.list === "above") continue;
+			const list = listOf(view, team.id);
+			if (!ids.includes(list)) ids.push(list);
+		}
+	}
+	return ids.map((id) => ({ id, name: listName(view, id) ?? id }));
+}
+
+/** A list's name as answers show it (15.6): the project's name, a lead's, or a repository's `owner/name`. */
+function listName(view: View, list: string): string | undefined {
+	if (list.startsWith("gh:")) return list.slice(3);
+	const owner = ownerOf(view, list);
+	if (owner === undefined) return undefined;
+	if (Object.hasOwn(view.projects, owner)) return view.projects[owner]!.name;
+	return nameOf(view, owner);
+}
+
+/** The documents as committed, with the agents, for the references' names. */
+const committedView = (): View => ({ teams: current, projects: allProjects(), agents: wired?.engine.agents() ?? {}, conversations: {} });
+
+/**
+ * A reference as a model or the person wrote it, in project `projectId`, read by `caller` (its team: a team's id, or the
+ * project's): "#12" for an item of the caller's list, or a list named as answers show it ("API #45", "acme/shop-api #45",
+ * "Shop #12") or by its id ("pi2:t-… #45"), among the project's lists (`listsOf`), from the documents as committed.
+ * Refused: "Unknown list: <list>", a list two of the project's share the name of, and anything but a name and a number.
+ */
+export function parseRef(projectId: string, caller: string, text: string): WorkRef {
+	const view = committedView();
+	const found = /^\s*(?:(.*?\S)\s*)?#(\d{1,15})\s*$/u.exec(typeof text === "string" ? text : "");
+	const number = found === null ? Number.NaN : Number(found[2]);
+	if (found === null || !Number.isSafeInteger(number) || number < 1) throw new Error(`A work item is named by its list and its number, as "#12" or "API #12": ${String(text).slice(0, 60)}`);
+	const { projectId: callerProject } = resolve(view, caller);
+	// A caller under the top only of an active team: the preview on, nothing above it removed (`teamSeen`).
+	if (callerProject !== projectId || (caller !== projectId && !teamSeen(view, caller))) throw new Error(unknownTeam(caller));
+	if (found[1] === undefined) return { list: listOf(view, caller), number };
+	const asked = found[1];
+	const lists = namedLists(view, projectId);
+	const byId = lists.find((list) => list.id === asked);
+	if (byId !== undefined) return { list: byId.id, number };
+	const named = lists.filter((list) => list.name.toLowerCase() === asked.toLowerCase());
+	if (named.length === 1) return { list: named[0]!.id, number };
+	if (named.length > 1) throw new Error(`"${asked.slice(0, 60)}" names more than one list of this project: name it by its id.`);
+	throw new Error(`Unknown list: ${asked.slice(0, 200)}`);
+}
+
+/**
+ * A reference as answers show it (15.6): "API #45", "acme/shop-api #45", "Shop #12"; "#12" in a project with one list,
+ * as today; a list that cannot be resolved by its id. From the documents as committed.
+ */
+export function refLine(ref: WorkRef): string {
+	const view = committedView();
+	try {
+		const owner = ownerOf(view, ref.list);
+		const projectId = owner === undefined ? undefined : resolve(view, owner).projectId;
+		if (projectId === undefined) return `${ref.list} #${ref.number}`;
+		if (namedLists(view, projectId).length === 1) return `#${ref.number}`;
+		return `${listName(view, ref.list) ?? ref.list} #${ref.number}`;
+	} catch {
+		return `${ref.list} #${ref.number}`;
+	}
+}
+
+/** What a work item is, for a reference to it: its title and its state. */
+export type ItemFound = { title: string; state: import("./work.ts").WorkState };
+export type ItemResolver = (tx: Tx, ref: WorkRef) => Promise<ItemFound | undefined>;
+let itemResolver: ItemResolver | undefined;
+
+/** Piece 6's resolver of an item of any list, in place of this file's, which knows the project's own list alone. */
+export function wireItemResolver(resolver: ItemResolver): void {
+	itemResolver = resolver;
+}
+
+/**
+ * The item `ref` names, read in commit `tx`, or undefined for none: until piece 6 fills it (`wireItemResolver`), an item
+ * of a project's own list as today (work.ts's backend, as `readWork` reads it), and none of any other list. So piece 9,
+ * beside 6, refuses a reference to no item through it.
+ */
+export async function resolveItem(tx: Tx, ref: WorkRef): Promise<ItemFound | undefined> {
+	if (itemResolver !== undefined) return itemResolver(tx, ref);
+	try {
+		const view = await viewOf(tx);
+		const owner = ownerOf(view, ref.list);
+		if (owner === undefined || !Object.hasOwn(view.projects, owner) || !Number.isSafeInteger(ref.number)) return undefined;
+		const project = view.projects[owner]!;
+		if (project.deletedAt !== undefined || listOf(view, owner) !== ref.list) return undefined;
+		// Imported here, not at the top: work.ts reaches, through what it imports, the features that import this file.
+		const { Work, githubWorkBackend } = await import("./work.ts");
+		if (project.repository === null) {
+			// Read in the commit only where pi2.work exists, so that no commit makes it for a read.
+			if (wired === undefined || (await wired.engine.harness().snapshot(Work, wired.engine.context())) === undefined) return undefined;
+			const item = (await tx.doc(Work)).projects[owner]?.items[String(ref.number)];
+			return item === undefined ? undefined : { title: item.title, state: item.state };
+		}
+		const item = await githubWorkBackend(project)?.show(project, ref.number);
+		return item === undefined ? undefined : { title: item.title, state: item.state };
+	} catch {
+		return undefined;
+	}
+}
+
+/** The teams document in commit `tx` as plain data, without making it: undefined where it was never stored. */
+async function storedIn(tx: Tx): Promise<TeamsDoc | undefined> {
+	return stored ? (JSON.parse(JSON.stringify(await tx.doc(Teams))) as TeamsDoc) : undefined;
+}
+
+/**
+ * The team not removed agent `agentId` leads in `doc`, read with care: a record that cannot be read leads nothing, and
+ * nothing here throws, so that a damaged tree never breaks an ordinary decision.
+ */
+function ledIn(doc: TeamsDoc | undefined, agentId: string): Team | undefined {
+	for (const project of Object.values(recordOf(doc?.projects) ?? {})) {
+		for (const team of Object.values(recordOf(recordOf(project)?.teams) ?? {})) {
+			const one = recordOf(team);
+			if (one !== undefined && one.lead === agentId && one.removedAt === undefined) return one as unknown as Team;
+		}
+	}
+	return undefined;
+}
+
+/** An agent's name in commit `tx`, or its id. */
+async function agentNameIn(tx: Tx, agentId: string): Promise<string> {
+	const { agents } = await tx.doc(Agents);
+	return Object.hasOwn(agents, agentId) ? agents[agentId]!.name : agentId;
+}
+
+/**
+ * The words of 15.3 for an agent that leads a team not removed, in commit `tx`, whatever the preview (a lead's standing
+ * is kept at every mutator), or undefined: "Web leads a team: remove its team first." A tree that cannot be read leads
+ * nothing here.
+ */
+export async function leadRefusal(tx: Tx, agentId: string): Promise<string | undefined> {
+	if (ledIn(await storedIn(tx), agentId) === undefined) return undefined;
+	return `${await agentNameIn(tx, agentId)} leads a team: remove its team first.`;
+}
+
+/** A check of an agent that would become a project's orchestrator, the top team's lead (piece 11's source check). */
+export type TopCheck = (tx: Tx, projectId: string, agentId: string) => Promise<string | undefined>;
+const topChecks: TopCheck[] = [];
+
+/** Add a check `topRefusalIn` runs, in the commit that changes a project's roles, after its own (15.3). */
+export function wireTopCheck(check: TopCheck): void {
+	topChecks.push(check);
+}
+
+/**
+ * Why agent `agentId` may not become project `projectId`'s orchestrator, in the commit `orchestrator.ts`'s `startFresh`
+ * makes when it changes the roles (15.3), or undefined: it leads a team not removed ("Web leads a team: it cannot also
+ * be the orchestrator."), or is a member of a team under the top that is not removed ("Forge works under Web: move it
+ * to the Orchestrator's team first."), each whatever the preview, as stored; then every check wired in. A tree that
+ * cannot be read refuses nothing here.
+ */
+export async function topRefusalIn(tx: Tx, projectId: string, agentId: string): Promise<string | undefined> {
+	const doc = await storedIn(tx);
+	if (ledIn(doc, agentId) !== undefined) return `${await agentNameIn(tx, agentId)} leads a team: it cannot also be the orchestrator.`;
+	const entry = recordOf(recordOf(doc?.projects)?.[projectId]);
+	const member = recordOf(entry?.members)?.[agentId];
+	const team = isText(member) ? recordOf(recordOf(entry?.teams)?.[member]) : undefined;
+	if (team !== undefined && team.removedAt === undefined) {
+		const project = ((await tx.doc(Projects)) as ProjectsDoc).projects[projectId];
+		const lead = isText(team.lead) ? await agentNameIn(tx, team.lead) : String(member);
+		const orchestrator = project === undefined ? "the orchestrator" : await agentNameIn(tx, project.orchestratorId);
+		return `${await agentNameIn(tx, agentId)} works under ${lead}: move it to the ${orchestrator}'s team first.`;
+	}
+	for (const check of topChecks) {
+		const refused = await check(tx, projectId, agentId);
+		if (refused !== undefined) return refused;
+	}
+	return undefined;
+}
+
+/**
+ * Whether team `teamId` of project `projectId` is active in commit `tx`, for a gate that lets something happen: the
+ * preview on, the project there and not deleted, and the team and every team above it there and not removed (note 3 of
+ * 2a's read). Never throws: a tree that cannot be read is not active.
+ */
+async function activeIn(tx: Tx, projectId: string, teamId: string): Promise<boolean> {
+	try {
+		const view = await viewOf(tx);
+		if (!on(view, projectId) || teamId === projectId) return false;
+		return teamSeen(view, teamId) && resolve(view, teamId).projectId === projectId;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The feature's check in `agents.delete`'s commit (15.3): an agent that leads a team not removed is refused; any other
+ * agent with a member's entry leaves its team in the same commit, whatever the preview, so no entry names an agent gone.
+ */
+async function agentDeletingIn(tx: Tx, agentId: string): Promise<string | undefined> {
+	const refused = await leadRefusal(tx, agentId);
+	if (refused !== undefined) return refused;
+	const doc = await storedIn(tx);
+	for (const [projectId, project] of Object.entries(recordOf(doc?.projects) ?? {})) {
+		const members = recordOf(recordOf(project)?.members);
+		if (members === undefined || !Object.hasOwn(members, agentId)) continue;
+		const into = (await writable(tx)).projects[projectId];
+		if (into !== undefined) delete into.members[agentId];
+	}
+	return undefined;
+}
+
+/**
+ * The feature's check in `agents.duplicate`'s commit (15.3): a copy of an agent of an active team (`activeIn`) is put in
+ * the same team in the same commit, refused where that team is a watcher (15.9). Where teams are not on, the copy is of
+ * the top team, as today, and nothing is written.
+ */
+async function agentDuplicatingIn(tx: Tx, sourceId: string, copyId: string): Promise<string | undefined> {
+	const doc = await storedIn(tx);
+	if (doc === undefined) return undefined;
+	const { agents } = await tx.doc(Agents);
+	const projectId = Object.hasOwn(agents, sourceId) ? agents[sourceId]!.projectId : undefined;
+	if (projectId === undefined) return undefined;
+	const member = recordOf(recordOf(recordOf(doc.projects)?.[projectId])?.members)?.[sourceId];
+	if (!isText(member) || !(await activeIn(tx, projectId, member))) return undefined;
+	if (await isWatcher(member, tx)) return `${await agentNameIn(tx, (doc.projects[projectId]!.teams[member] as Team).lead)} is a watcher: it can have no agents or leads under it.`;
+	await putMember(tx, projectId, copyId, member);
+	return undefined;
+}
+
+/**
+ * Whether teams are on for project `projectId` in the documents `read` holds as committed (a request's `conversationAgent`,
+ * main.ts): read with care, so that a tree that cannot be read is no team.
+ */
+export async function teamsOnFrom(read: DocumentReader, context: Context, projectId: string): Promise<boolean> {
+	try {
+		const doc = await read.snapshot(Teams, context);
+		if (doc === undefined) return false;
+		const projects = (await read.snapshot(Projects, context))?.projects ?? {};
+		const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
+		return project !== undefined && project.deletedAt === undefined && on({ teams: doc as TeamsDoc, projects, agents: {}, conversations: {} }, projectId);
+	} catch {
+		return false;
+	}
 }
 
 // ---- The feature
@@ -699,6 +1305,9 @@ export const teams: Feature = (host, engine) => {
 			});
 		},
 		greeting: () => [event],
+		// Its own checks in an agent's commits (15.3), through the hooks of features.ts.
+		agentDeletingIn,
+		agentDuplicatingIn,
 		handlers: {
 			/** `{}`: exactly the `teams` event's content, for a script that does not read events. */
 			"teams.list": async () => {

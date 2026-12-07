@@ -6,7 +6,7 @@
 
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { Conversation, ConversationId, ConversationView, Harness, HookRegistration, PromptSection, ToolRegistration, Tx, Wrap } from "@earendil-works/pi-durable";
+import type { Conversation, ConversationId, ConversationView, DocumentReader, Harness, HookRegistration, PromptSection, ToolRegistration, Tx, Wrap } from "@earendil-works/pi-durable";
 import type { Host } from "./extensions.ts";
 import type { ChatSettings } from "./chat.ts";
 import type { Providers } from "./providers.ts";
@@ -220,6 +220,42 @@ export type FeatureParts = {
 	agentMade?(agentId: string, settings: { memory: boolean }): Promise<void>;
 	/** An agent is about to be deleted: remove what this feature keeps for it outside its profile. Throw to keep the agent. */
 	deletingAgent?(agentId: string): Promise<void>;
+	/**
+	 * Checks inside an agent's own commits (docs/projects.md 15.14, T25; teams, piece 2b): each asked in the commit that
+	 * makes the change, where `agentDuplicated` and `deletingAgent` run outside it. A string refuses the whole commit with
+	 * it. `agentSavingIn` is asked by every save of an agent, whichever request or tool makes it, with the agent as stored
+	 * before (undefined for a new one) and after; `agentDuplicatingIn` by `agents.duplicate`, after the copy's save, in its
+	 * commit; `agentDeletingIn` by `agents.delete`, before the agent is removed. Carrying over copies only templates, which
+	 * belong to no team, in its own commits, and asks none of them (engine/test/carryplan.ts).
+	 */
+	agentSavingIn?(tx: Tx, before: AgentProfile | undefined, after: AgentProfile): Promise<string | undefined>;
+	agentDuplicatingIn?(tx: Tx, sourceId: string, copyId: string): Promise<string | undefined>;
+	agentDeletingIn?(tx: Tx, agentId: string): Promise<string | undefined>;
+	/**
+	 * Team variants of tools (15.14, T5): not installed in the registry. `conversationAgent` (main.ts) puts a variant in
+	 * place of the resolved tool of the same name, in the tools offered and those that may be called alike, for every
+	 * conversation of a project where teams are on (`teamsOn`, teams.ts). A variant keeps its tool's name.
+	 */
+	// biome-ignore lint/suspicious/noExplicitAny: tools of any parameter shape
+	teamTools?: ToolRegistration<any, any>[];
+	/**
+	 * Narrowing what a request is given (15.14, T24): the names of the tools it may keep, from the documents as committed
+	 * (`read`), or undefined for no narrowing. Applied last by `conversationAgent` (main.ts), to the tools offered and those
+	 * that may be called alike. `names` are those of both.
+	 */
+	narrowTools?(names: readonly string[], conversationId: number, read: DocumentReader): Promise<ReadonlySet<string> | undefined>;
+	/**
+	 * Who a `submit` or `continue` is from (15.14; piece 10 gives the rule): asked by both (main.ts) in the commit that
+	 * takes the input. `person` is true only for a connection the engine takes for the app (`mayAnswer`) or a paired
+	 * device's session, and `device` says which, and whether its request came through the mailbox. A string refuses the
+	 * input with it; to carry `data` (a limit's reading), throw a `RequestError` (requesterror.ts) instead.
+	 */
+	submitGate?(tx: Tx, conversationId: number, from: { person: boolean; device?: { mailbox: boolean } }): Promise<string | undefined>;
+	/**
+	 * A check inside a fork's own commit (15.9, 15.14): asked by `conversation.fork` (main.ts) in the fork's `init`, against
+	 * the source and the marks as committed there; a string refuses the fork, which then copies nothing.
+	 */
+	forkRefusalIn?(tx: Tx, sourceId: number): Promise<string | undefined>;
 	/** A conversation's folder was changed by the person. */
 	folderChanged?(id: number): void;
 	/** A conversation's model was changed by the person. */

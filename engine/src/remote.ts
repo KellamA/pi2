@@ -107,6 +107,7 @@ import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { testSwitch } from "./testswitches.ts";
+import { teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -918,7 +919,24 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"branches",
 	"awake",
 	"device",
+	// Teams (projects.md 15.4, 15.13; #1462): only through `teamsForDevice` (teams.ts), below, never as the Mac's app is
+	// sent it. One entry for every part later pieces add (T9): a part reaches a device only through its own projection.
+	"teams",
 ]);
+
+/**
+ * The answers a device is sent through a projection of their own, by the request that makes them, before the masks:
+ * `teams.list`'s through the `teams` event's (projects.md 15.13), and `needs.list`'s items' teams field as the `needs`
+ * event's (`teamsFieldsForDevice`).
+ */
+const ANSWERS_FOR_A_DEVICE: Readonly<Record<string, (result: unknown) => unknown>> = {
+	"teams.list": (result) => teamsForDevice(result),
+	"needs.list": (result) => {
+		const fields = recordOf(result);
+		if (fields !== undefined) teamsFieldsForDevice(fields);
+		return result;
+	},
+};
 
 const recordOf = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -965,6 +983,10 @@ export function forDevice(line: string): string | null {
 		const fields = message as Record<string, unknown>;
 		if (Object.hasOwn(fields, "event")) {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
+			// The teams event, field by field (projects.md 15.13): nothing of it is sent as it came.
+			if (fields.event === "teams") return JSON.stringify(maskValue({ event: "teams", ...teamsForDevice(fields) }));
+			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
+			teamsFieldsForDevice(fields);
 			if (fields.event === "providers") endpointsByName(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
 			else if (fields.event === "branches") hideSideChatBranches(fields);
@@ -1432,7 +1454,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	try {
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
-		const result = await handler(params as Params, client);
+		const handled = await handler(params as Params, client);
+		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
+		const result = Object.hasOwn(ANSWERS_FOR_A_DEVICE, method) ? ANSWERS_FOR_A_DEVICE[method]!(handled) : handled;
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;

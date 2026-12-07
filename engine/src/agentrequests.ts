@@ -13,7 +13,7 @@ import type { Client } from "./clients.ts";
 import { validateCompactionTokens } from "./compaction.ts";
 import { validateComputer } from "./computer.ts";
 import type { Host } from "./extensions.ts";
-import type { AgentSaveOptions } from "./features.ts";
+import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
 import { copy } from "./reach.ts";
@@ -72,8 +72,26 @@ export async function saveAgent(given: Partial<AgentProfile> | undefined, option
 	return { id };
 }
 
-/** `saveAgent`, also giving the agent as stored before the save (undefined for a new one) and after, for the log (#1155). */
-async function saveAgentAsWas(given: Partial<AgentProfile> | undefined, options: AgentSaveOptions = {}): Promise<{ id: string; before: AgentProfile | undefined; after: AgentProfile }> {
+/**
+ * Asks each feature's check of an agent's commit (`agentSavingIn`, `agentDuplicatingIn`, `agentDeletingIn`; teams,
+ * piece 2b) in commit `tx`: the first that answers refuses the whole commit with its words.
+ */
+async function checkedIn(ask: (feature: FeatureParts) => Promise<string | undefined> | undefined): Promise<void> {
+	for (const feature of host?.features ?? []) {
+		const refused = await ask(feature);
+		if (refused !== undefined) throw new Error(refused);
+	}
+}
+
+/**
+ * `saveAgent`, also giving the agent as stored before the save (undefined for a new one) and after, for the log (#1155).
+ * `within` runs last in the save's own commit, with the agent's id (`agents.duplicate`'s check of the copy).
+ */
+async function saveAgentAsWas(
+	given: Partial<AgentProfile> | undefined,
+	options: AgentSaveOptions = {},
+	within?: (tx: Tx, id: string) => Promise<void>,
+): Promise<{ id: string; before: AgentProfile | undefined; after: AgentProfile }> {
 	const copiedRules = options.copiedRules;
 	let input = given;
 	let name = typeof input?.name === "string" ? input.name.trim() : "";
@@ -189,6 +207,9 @@ async function saveAgentAsWas(given: Partial<AgentProfile> | undefined, options:
 			...marks,
 		};
 		after = copy(doc.agents[id]);
+		// Every save of an agent, whichever request or tool makes it, in its own commit.
+		await checkedIn((feature) => feature.agentSavingIn?.(tx, before, after));
+		await within?.(tx, id);
 	};
 	if (options.tx !== undefined) await write(options.tx);
 	else await harness.commit(write, context);
@@ -281,6 +302,8 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 		const { id, before, after } = await saveAgentAsWas(
 			{ ...structuredClone(source), id: undefined, name: `${source.name} copy` },
 			{ copiedRules: structuredClone(source.commandRules ?? []), ...(source.projectId === undefined ? {} : { project: source.projectId }) },
+			// In the copy's own commit: a copy of a team's agent is put in its team there (15.3, T22).
+			(tx, copyId) => checkedIn((feature) => feature.agentDuplicatingIn?.(tx, sourceId, copyId)),
 		);
 		logChanged(id, before, after, client);
 		for (const feature of host.features) await feature.agentDuplicated?.(sourceId, id);
@@ -296,6 +319,8 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 		if (agents[id].role === "orchestrator") throw new Error(`${agents[id].name} is the project's orchestrator. Make another agent the orchestrator first.`);
 		for (const feature of host.features) await feature.deletingAgent?.(id);
 		await harness.commit(async (tx) => {
+			// In the delete's own commit: a lead of a team is refused, a member leaves its team (15.3).
+			await checkedIn((feature) => feature.agentDeletingIn?.(tx, id));
 			const doc = await tx.doc(Agents);
 			delete doc.agents[id];
 			for (const other of Object.values(doc.agents)) other.delegates = other.delegates.filter((d) => d !== id);
