@@ -170,6 +170,34 @@ struct StoreItemMemoryTests {
         #expect(!folder.exists && alone.lastWipe == .expired)
     }
 
+    @Test func aFutureMemoryDateIsClampedOnceAcrossRelaunches() throws {
+        defer { cleanUp() }
+        let store = launch()
+        store.open(key: key)
+        let pending = try Outbox(store: store, now: { [clock] in clock.date }).add("abort", ["id": 1])
+        try store.setItemMemory(memory([Self.item()]))
+        store.close()
+        var manifest = try #require(StoreManifest.read(folder))
+        manifest.itemMemoryAt = clock.date.addingTimeInterval(30 * 86_400)
+        try manifest.write(folder)
+
+        let firstRead = clock.date
+        #expect(launch().manifest.itemMemoryAt == firstRead, "clamped before Face ID")
+        #expect(StoreManifest.read(folder)?.itemMemoryAt == firstRead, "saved without waiting for another store write")
+        clock.advance(TimeInterval(RelayItemMemory.keptFor) / 1_000 - 1)
+        let beforeExpiry = launch()
+        #expect(beforeExpiry.manifest.itemMemoryAt == firstRead, "a relaunch does not move the expiry")
+        #expect(beforeExpiry.sweep().isEmpty && folder.has(PhoneStore.memoryFile))
+
+        clock.advance(2)
+        let expired = launch()
+        #expect(expired.sweep() == [.memory])
+        #expect(!folder.has(PhoneStore.memoryFile) && expired.manifest.itemMemoryAt == nil)
+        #expect(StoreManifest.read(folder)?.itemMemoryAt == nil)
+        #expect(expired.open(key: key).unreadable.isEmpty && expired.outbox == [pending])
+        expired.close()
+    }
+
     /// A build put back to an older one drops `itemMemoryAt` when it writes the manifest, and leaves the memory's file
     /// sealed: back on this build, a memory with no date is swept at once, which only lets a relay hand over once more
     /// what the phone applies so that a repeat changes nothing.

@@ -56,6 +56,13 @@ struct StoreManifest: Codable, Equatable, Sendable {
         if case .manifest(let manifest) = find(folder) { manifest } else { nil }
     }
 
+    /// Do not let a future timestamp extend the memory's lifetime beyond 25 hours from this read.
+    mutating func clampItemMemoryDate(to now: Date) -> Bool {
+        guard let itemMemoryAt, itemMemoryAt > now else { return false }
+        self.itemMemoryAt = now
+        return true
+    }
+
     func write(_ folder: StoreFolder) throws {
         try folder.write(try Self.encoder.encode(self), as: Self.file)
     }

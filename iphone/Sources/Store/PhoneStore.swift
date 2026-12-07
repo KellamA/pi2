@@ -292,12 +292,20 @@ final class PhoneStore {
         manifest = readManifest ?? StoreManifest()
         let plan = names.map { StoreMigrations.plan(readManifest, names: $0) } ?? .discard("The store's folder cannot be listed.")
         switch plan {
-        case .fresh, .upToDate:
+        case .fresh:
             break
+        case .upToDate:
+            if manifest.clampItemMemoryDate(to: now()) {
+                // Keep the first clamp across relaunches, rather than giving the memory another 25 hours each time.
+                do { try manifest.write(folder) } catch {
+                    log.error("The store could not save the corrected item memory date.")
+                }
+            }
         case .migrate(let version):
             do {
                 try StoreMigrations.migrate(folder, from: version)
                 manifest.version = StoreMigrations.current
+                _ = manifest.clampItemMemoryDate(to: now())
                 try manifest.write(folder)
             } catch {
                 wipeUnread(because: error.localizedDescription)
