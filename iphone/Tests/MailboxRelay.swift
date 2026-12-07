@@ -14,6 +14,9 @@ final class MailboxRelay: RelayConnector {
     struct Script: Sendable {
         /// What `ready` and `mac` say of the Mac.
         var macOnline = false
+        /// Fail channel sends immediately, without interrupting mailbox traffic on the same socket.
+        /// Use when the test needs a failed channel attempt but has nothing to prove about its timeout.
+        var failChannelSends = false
         /// Hands every item twice in a take.
         var repeatEachItem = false
         /// Hands the items in the reverse order.
@@ -130,6 +133,7 @@ final class MailboxSocket: RelaySocket {
     func send(_ frame: RelayFrame) async throws {
         guard !frames.isFinished else { throw RelaySocketClosed() }
         if case let .binary(bytes) = frame {
+            if relay.script.withLock({ $0.failChannelSends }) { throw RelaySocketClosed() }
             // As `PassingSocket`: a handshake's first message begins a new channel to the test Mac.
             guard let testMac = relay.mac else { return }
             let (link, fresh): (RelayedLink, Bool) = channel.withLock { channel in

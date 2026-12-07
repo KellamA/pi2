@@ -345,7 +345,10 @@ struct ConnectionTests {
     @Test func aRevokedDeviceReadsNothingAndForgetsNothing() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        let connection = try Self.connection(paired)
+        var routes = Self.routes()
+        // The relay is absent; this tests the Mac's unsigned rejection, not the wait for relay readiness.
+        routes.relayWithin = .milliseconds(200)
+        let connection = try Self.connection(paired, routes: routes)
         connection.start()
         defer { connection.stop() }
         #expect(await Wait.until { Self.isConnected(connection) })
