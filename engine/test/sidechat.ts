@@ -25,7 +25,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { entryLines } from "../src/sidechat.ts";
-import { EngineClient, exited, running, standInApp, stop, testKeychain } from "./patience.ts";
+import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
@@ -170,9 +170,21 @@ const env = {
 	PI2_DEMO_COST: "10000",
 	// A second model, to choose for a side chat (#1347).
 	PI2_DEMO_TEXT_MODEL: "1",
+	// The side chat's check of which models are offered, held or made to fail here (testswitches.ts, #1347).
+	PI2_SIDE_CHAT_OFFERED_GATE: join(home, "offered-gate"),
 	PI2_APP_BUNDLE: standInApp(),
 	PI2_GH: shim,
 };
+/** The gate on the side chat's availability check: hold the next check, see it held, let it go, or fail a provider's. */
+const offeredGate = env.PI2_SIDE_CHAT_OFFERED_GATE;
+const holdNextCheck = () => {
+	rmSync(`${offeredGate}.started`, { force: true });
+	writeFileSync(offeredGate, "hold\n");
+};
+const checkHeld = () => until("a check held at the gate", () => existsSync(`${offeredGate}.started`));
+const letCheckGo = () => writeFileSync(offeredGate, "go\n");
+const failChecksOf = (provider: string) => writeFileSync(offeredGate, `fail ${provider}\n`);
+const openGate = () => rmSync(offeredGate, { force: true });
 const all = join(scratch, "all-gates");
 let gates = 0;
 const gate = () => {
@@ -190,11 +202,14 @@ class Client extends EngineClient {
 	activities: Event[] = [];
 	projectsEvents: Event[] = [];
 	needsEvents = 0;
+	/** By conversation: how many times its state was sent. */
+	stateEvents = new Map<number, number>();
 	override receive(message: any): void {
 		if (message.event === "library") this.libraries.push(message);
 		if (message.event === "activity") this.activities.push(message);
 		if (message.event === "projects") this.projectsEvents.push(message);
 		if (message.event === "needs") this.needsEvents += 1;
+		if (message.event === "conversation") this.stateEvents.set(message.id, (this.stateEvents.get(message.id) ?? 0) + 1);
 		super.receive(message);
 	}
 	items(id: number, kind?: string): Event[] {
@@ -768,6 +783,10 @@ try {
 	] as const) {
 		await assert.rejects(c.call("conversation.configure", { id: sc, ...given }), { message: said }, JSON.stringify(given));
 	}
+	// A provider whose check fails is not judged by what it offered when last asked.
+	failChecksOf("demo");
+	await assert.rejects(c.call("conversation.configure", { id: sc, model: demoText }), { message: "pi² could not check what demo offers just now. Try again in a moment." });
+	openGate();
 	assert.equal(chosenFor(A), undefined, "nothing stored by a choice refused");
 	// A thinking level alone: kept for the project by itself, the model still the orchestrator's, no model last picked.
 	await c.call("conversation.configure", { id: sc, thinkingLevel: "low" });
@@ -974,6 +993,23 @@ try {
 	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text", "the project's pick signed out: the last picked, which is offered");
 	await c.until("the sign-out said", () => c.state(ns)?.sideChatModel?.from === "last");
 	assert.deepEqual(c.state(ns)!.sideChatModel, { from: "last", gone: groq, next: { ...demoText, thinkingLevel: null } });
+	// A slow check that ends after a sign-out does not bring the provider's models back: held at the gate once the
+	// providers answered, with the provider signed in, it is let go once a check begun after it has said it is signed out.
+	await c.call("providers.setKey", { id: "groq", key: GROQ_KEY });
+	await c.until("signed in again", () => c.state(ns)?.sideChatModel?.from === "project");
+	holdNextCheck();
+	const reopened = c.call("sideChat.open", { projectId: N });
+	await checkHeld();
+	await c.call("providers.logout", { id: "groq" });
+	await c.until("the sign-out kept", () => c.state(ns)?.sideChatModel?.from === "last");
+	letCheckGo();
+	assert.deepEqual(await reopened, { id: ns, made: false });
+	// Its state sent again, from what is kept now: asking the providers nothing.
+	const sent = c.stateEvents.get(ns) ?? 0;
+	await c.call("agents.save", { agent: { id: worker, name: "Worker", description: "Does the work, still" } });
+	await c.until("the state sent again", () => (c.stateEvents.get(ns) ?? 0) > sent);
+	assert.equal(c.state(ns)!.sideChatModel.from, "last", "the slow check's answer for the provider signed out since is dropped");
+	openGate();
 	// A question that fails on its provider's own refusal keeps the provider's words, through what follows.
 	const { id: refuser } = await c.call("endpoints.save", { name: "Refuser", baseUrl: failingUrl, api: "openai-completions", models: [{ id: "failing" }] });
 	await c.until("the refusing provider offered", () => c.events.providers?.models?.some((model: Event) => model.provider === refuser));
@@ -999,7 +1035,33 @@ try {
 	assert.deepEqual(ended.sideChatModel, { from: "none", gone: groq, next: null });
 	assert.ok(c.items(ns, "user").some((item) => item.text === "Is anyone there?"), "the question is kept in the transcript");
 	assert.deepEqual([failingRequests, proxied.length], [refusals, outbound], "no request left for any provider");
+	// The stand-in model is named nowhere a person reads: not the transcript, not an export.
+	assert.ok(!JSON.stringify(c.items(ns)).includes("no model offered"), "not in the transcript");
+	for (const format of ["markdown", "json"]) assert.ok(!(await c.call("conversation.export", { id: ns, format })).text.includes("no model offered"), `not in the ${format} export`);
+	// Put away, it is read in the Archive: that outcome is still said in words, not by the stand-in's name.
+	await c.call("conversation.archive", { id: ns });
+	const putAway = await c.until("put away", () => c.state(ns)?.archived === true && c.state(ns));
+	assert.equal(putAway.failure.detail, "No model was available for the side chat when this was asked.");
+	assert.equal(putAway.sideChatModel, undefined, "no choice is read of a side chat put away");
 	step("a provider signed out: the question asked at once takes the last picked; with not one model offered, it ends without a request, in one plain sentence, and an earlier failure keeps its words");
+
+	// ---- Two choices at once both hold: a model held at the availability check while a thinking level is stored (#1347)
+
+	await c.call("conversation.configure", { id: anew.id, model: demo1 });
+	const both = (await c.call("projects.create", { folder: null, name: "Both" })).id as string;
+	const bs = (await c.call("sideChat.open", { projectId: both })).id as number;
+	await c.open(bs);
+	holdNextCheck();
+	const modelSaved = c.call("conversation.configure", { id: bs, model: demoText });
+	await checkHeld();
+	await c.call("conversation.configure", { id: bs, thinkingLevel: "medium" });
+	assert.deepEqual(chosenFor(both), { thinkingLevel: "medium" }, "the level stored while the model waits");
+	letCheckGo();
+	await modelSaved;
+	openGate();
+	assert.deepEqual(chosenFor(both), { model: demoText, thinkingLevel: "medium" }, "both hold");
+	assert.deepEqual(lastPicked(), { model: demoText, thinkingLevel: "medium" }, "and the last pick is taken from the record as stored");
+	step("a model chosen while a thinking level is stored for the same project: both hold");
 
 	// ---- Put away while the choice is asked: nothing stored (#1347)
 
@@ -1007,11 +1069,17 @@ try {
 	const rs = (await c.call("sideChat.open", { projectId: race })).id as number;
 	await c.open(rs);
 	const lastBefore = lastPicked();
-	// Sent together: the archive commits while the choice asks the providers what they offer.
-	const [chose, archived] = await Promise.allSettled([c.call("conversation.configure", { id: rs, model: demo1 }), c.call("conversation.archive", { id: rs })]);
-	assert.equal(archived.status, "fulfilled");
-	assert.equal(chose.status, "rejected", "the choice is refused");
-	assert.equal((chose as PromiseRejectedResult).reason.message, "This side chat is put away: choose the model in its project's open side chat.");
+	// Past its first check that the side chat is open, the choice is held at the availability check; the archive commits.
+	holdNextCheck();
+	const chose = c.call("conversation.configure", { id: rs, model: demo1 }).then(
+		() => "stored",
+		(error: Error) => error.message,
+	);
+	await checkHeld();
+	await c.call("conversation.archive", { id: rs });
+	letCheckGo();
+	assert.equal(await chose, "This side chat is put away: choose the model in its project's open side chat.", "the commit that would store it refuses");
+	openGate();
 	assert.equal(chosenFor(race), undefined, "nothing chosen for the project");
 	assert.deepEqual(lastPicked(), lastBefore, "nor last picked");
 	assert.deepEqual(proxied, [], "nothing was sent off this Mac");

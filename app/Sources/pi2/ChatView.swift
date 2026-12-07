@@ -462,7 +462,7 @@ struct ChatView: View {
                 if isChat, let web = state?.web { ChatWebSwitch(engine: engine, id: id, on: web) }
                 // A side chat's model, the project's for its side chats from the next question (#1347).
                 if isSideChat, let agent = state?.agent {
-                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel), next: state?.sideChatModel?.next)
+                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel), next: state?.sideChatModel?.next, noneOffered: state?.sideChatModel?.from == "none")
                         .menuStyle(.button)
                         .buttonStyle(.borderless)
                         .controlSize(.small)
@@ -669,6 +669,8 @@ struct ModelMenu: View {
     /// A side chat's next question's model and thinking level, which a choice changes, shown in place of the ones an
     /// answer being written runs on (#1347).
     var next: SideChatNextModel? = nil
+    /// A side chat for which no model is offered now: its stand-in model is not named (#1347).
+    var noneOffered = false
 
     /// The model and thinking level the menus show and change.
     private var model: ModelRef? { next?.ref ?? agent?.model }
@@ -687,10 +689,10 @@ struct ModelMenu: View {
             Divider()
             SettingsLink { Text("Connect More Providers…") }
         } label: {
-            Label(current?.name ?? model?.modelId ?? "Model", systemImage: "cpu")
+            Label(noneOffered ? "No model available" : current?.name ?? model?.modelId ?? "Model", systemImage: "cpu")
                 .labelStyle(.titleAndIcon)
         }
-        .help(current == nil && model != nil ? "This model's provider is not connected. Pick another model or connect it in Settings." : help ?? "Model for this conversation")
+        .help(noneOffered ? "No model the side chat could use is offered now. Choose one that is, or sign in again in Settings › Providers." : current == nil && model != nil ? "This model's provider is not connected. Pick another model or connect it in Settings." : help ?? "Model for this conversation")
 
         if let current, !current.thinkingLevels.isEmpty {
             Menu {

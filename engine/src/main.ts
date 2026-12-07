@@ -673,6 +673,7 @@ wireSideChat({
 	tools: sideChatToolsNow,
 	orchestrator: sideChatOrchestrator,
 	workspace,
+	home,
 	// Each provider asked by itself, so that one whose check fails does not hide the others' models.
 	offered: () =>
 		Promise.all(

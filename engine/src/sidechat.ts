@@ -22,6 +22,8 @@
 // Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
 // devices.ts): key shapes, and the values of the secrets the engine knows, masked as it is given, then cut.
 
+import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
 	type AgentChange,
@@ -51,6 +53,7 @@ import { projectNotesFor } from "./projectnotes.ts";
 import { projectRulesSection } from "./projectrules.ts";
 import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc, reloadProjects, type SideChatChosen, type SideChatModel, setSideChatModel, sideChatModelsOf } from "./projects.ts";
 import { defaultThinking } from "./providers.ts";
+import { testSwitch } from "./testswitches.ts";
 import { reportAsRead } from "./reports.ts";
 import { Library, type Meta, type ModelRef } from "./state.ts";
 import { listSubChats } from "./subchats.ts";
@@ -119,6 +122,8 @@ type Parts = {
 	orchestrator(projectId: string): { model: ModelRef; thinkingLevel: string | null };
 	/** Where a side chat of a project with no folder works: the data folder's `workspace`. */
 	workspace: string;
+	/** The data folder: a test's gate on the availability check must be a file in it (`offeredGate`). */
+	home: string;
 	/** By provider: the models it offers now (signed in, and not removed), or undefined where its check failed (#1347). */
 	offered(): Promise<{ provider: string; models: OfferedModel[] | undefined }[]>;
 	/** What the model a side chat's next question runs on may have changed: the apps showing one are sent its state again. */
@@ -815,6 +820,8 @@ async function askOffered(): Promise<Offered> {
 	} catch {
 		return fresh;
 	}
+	const gate = offeredGate();
+	if (gate !== undefined) asked = await atGate(gate, asked);
 	const now = new Map(offered ?? []);
 	const newest = (provider: string) => begun > (answeredBy.get(provider) ?? 0);
 	for (const { provider, models } of asked) {
@@ -884,6 +891,44 @@ function nextOf(chosen: SideChatChosen | undefined, last: SideChatModel | undefi
 	return { next: { model: { ...NO_MODEL }, thinkingLevel: null }, from: "none", gone };
 }
 
+// ---- A test's gate on the availability check (`PI2_SIDE_CHAT_OFFERED_GATE`, testswitches.ts; engine/test/sidechat.ts)
+
+let gateRefused = false;
+
+/**
+ * The gate's file, honoured only in a development engine (`testSwitch`) and only as a plain file inside the data folder
+ * (never a link, never a path out of it); anything else is ignored, and said once in engine.log. Undefined without it.
+ */
+function offeredGate(): string | undefined {
+	const given = testSwitch("PI2_SIDE_CHAT_OFFERED_GATE");
+	if (given === undefined || given === "" || parts === undefined) return undefined;
+	const file = resolve(given);
+	const inside = relative(resolve(parts.home), file);
+	const there = lstatSync(file, { throwIfNoEntry: false });
+	if (inside === "" || inside.startsWith("..") || isAbsolute(inside) || there?.isSymbolicLink() === true || (there !== undefined && !there.isFile())) {
+		if (!gateRefused) engine?.log("PI2_SIDE_CHAT_OFFERED_GATE does not name a file in this engine's data folder: the side chat's availability check takes no gate");
+		gateRefused = true;
+		return undefined;
+	}
+	return file;
+}
+
+/**
+ * The gate, which may do two things only: a line `fail <provider>` makes that provider's check fail, as a check that
+ * threw does, at every check while it is there; and a line `hold` holds one check, the first to come here while
+ * `<file>.started` is not there, having written that file, until a line `go` is in the gate's file or the file is gone.
+ * It holds a check after the providers answered and before their answers are kept, outside any commit.
+ */
+async function atGate(file: string, asked: Awaited<ReturnType<Parts["offered"]>>): Promise<Awaited<ReturnType<Parts["offered"]>>> {
+	const lines = () => (existsSync(file) ? readFileSync(file, "utf8").split("\n").map((line) => line.trim()) : []);
+	const failed = new Set(lines().flatMap((line) => (line.startsWith("fail ") ? [line.slice(5).trim()] : [])));
+	const answered = asked.map((one) => (failed.has(one.provider) ? { provider: one.provider, models: undefined } : one));
+	if (!lines().includes("hold") || existsSync(`${file}.started`)) return answered;
+	writeFileSync(`${file}.started`, "");
+	while (existsSync(file) && !lines().includes("go")) await new Promise((resume) => setTimeout(resume, 20));
+	return answered;
+}
+
 /** What project `projectId`'s side chat takes at its next question (`nextOf`), as the projects were last stored. Read in commits (`followAgent`). */
 export function sideChatNext(projectId: string): SideChatNext {
 	const { chosen, last } = sideChatModelsOf(projectId);
@@ -893,6 +938,9 @@ export function sideChatNext(projectId: string): SideChatNext {
 /** What a side chat's question ends with when not one model it could take is offered: its `NO_MODEL` outcome, said plainly. */
 export const NO_SIDE_CHAT_MODEL =
 	"No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.";
+
+/** The same outcome, read in a side chat put away, which has no menu to choose from. */
+export const NO_SIDE_CHAT_MODEL_THEN = "No model was available for the side chat when this was asked.";
 
 /** Bounds on what a choice may name, before it is looked up. */
 const NAME_CHARS = 300;
@@ -1060,13 +1108,14 @@ export const sideChat: Feature = (given, running) => {
 		// Where its next question's model comes from, and a model chosen that is not offered now, for the pane (#1347).
 		// `next` is what its next question runs on, not what an answer being written runs on, which `agent.model` says then.
 		state: (view, meta) => {
-			if (meta?.sideChat === undefined || meta.deleted === true || meta.archivedAt !== undefined || parts === undefined) return {};
-			const { next, from, gone } = sideChatNext(meta.sideChat.projectId);
+			if (meta?.sideChat === undefined || parts === undefined) return {};
 			const live = view.docs["pi.live"] as { run?: unknown; runFailure?: { reason: string; detail?: string } } | undefined;
-			// The question ended on `NO_MODEL` alone (the words pi durable gives that outcome name it): said in one sentence.
-			// Any other failure keeps its own words.
+			// The question ended on `NO_MODEL` alone (the words pi durable gives that outcome name it): said in one sentence,
+			// in the Archive's reader too, so that the stand-in model's name is never read. Any other failure keeps its words.
 			const failure = live?.runFailure;
 			const noModel = live?.run === undefined && failure?.reason === "no_model" && failure.detail === NO_MODEL_FAILURE;
+			if (meta.deleted === true || meta.archivedAt !== undefined) return noModel ? { failure: { reason: failure.reason, detail: NO_SIDE_CHAT_MODEL_THEN } } : {};
+			const { next, from, gone } = sideChatNext(meta.sideChat.projectId);
 			return {
 				sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } },
 				...(noModel ? { failure: { reason: failure.reason, detail: NO_SIDE_CHAT_MODEL } } : {}),
