@@ -5,6 +5,7 @@
 // A setting is compared as stored now with what the change would make it, setting by setting. A setting the tables do
 // not name, or one added to agents or projects later, counts as widening until this file names it.
 
+import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { ONLY_ON_THE_MAC } from "./answers.ts";
 import type { CommandRule } from "./rules.ts";
@@ -99,12 +100,33 @@ export const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
 
 export const MAX_READ_FOLDERS = 20;
 
-/** Keep folder spelling as chosen: a missing folder is skipped at use, not rejected at save. */
+/** Validate the shape without looking up paths, including for devices that cannot change them. */
 export function validateReadFolders(input: unknown): string[] {
 	if (!Array.isArray(input) || input.length > MAX_READ_FOLDERS || input.some((path) => typeof path !== "string" || path.includes("\0") || !isAbsolute(path))) {
 		throw new Error(`Folders it may read must be a list of at most ${MAX_READ_FOLDERS} absolute folder paths.`);
 	}
 	return [...new Set(input)];
+}
+
+export const READ_FOLDER_NOT_FOUND = "Each new folder it may read must resolve to an existing directory.";
+
+export function realReadFolder(path: string): string | undefined {
+	try {
+		const real = realpathSync.native(path);
+		return statSync(real).isDirectory() ? real : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Pin only new entries. Keeping or removing a now-missing grant must not prevent another edit. */
+export function pinReadFolders(wanted: string[], stored: readonly string[], alreadyPinned = false): string[] {
+	return [...new Set(wanted.map((path) => {
+		if (stored.includes(path)) return path;
+		const real = realReadFolder(path);
+		if (real === undefined || (alreadyPinned && real !== path)) throw new Error(READ_FOLDER_NOT_FOUND);
+		return real;
+	}))];
 }
 
 // Until #1464 the phone may save other settings, but not change this list in either direction.

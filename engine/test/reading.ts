@@ -217,9 +217,15 @@ try {
 	assert.equal((await renamed.execute({ path: basename(original) }, scopedApi, context)).structuredOutput, "Before the rename.");
 	step("a rename after the descriptor was verified leaves the result on the original file");
 
+	writeFileSync(join(root, "Screenshot at 4\u202FPM.txt"), "From the narrow space.");
+	symlinkSync(join(outside, "sample"), join(root, "Outside at 4\u202FPM.txt"));
 	const changedPath = join(root, "changing.txt");
 	writeFileSync(changedPath, "Checked file.");
 	const agentApi = { ...(scopedApi as object), snapshot: async (doc: unknown) => doc === Library ? { conversations: { 1: { access: "read" } } } : doc === AgentDoc ? { cwd: root } : undefined } as never;
+	const agentOrdinary = readForAgent(library, root);
+	assert.equal((await agentOrdinary.execute({ path: "@Screenshot at 4 PM.txt" }, agentApi, context)).structuredOutput, "From the narrow space.");
+	await assert.rejects(agentOrdinary.execute({ path: "Outside at 4 PM.txt" }, agentApi, context), /outside the folders this agent may read/);
+	step("Read files tries the narrow-space spelling only through the same fence");
 	const agentRead = readForAgent({
 		...library,
 		execute: async (args, api, context) => {

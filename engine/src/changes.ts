@@ -190,7 +190,7 @@ export async function applyAgentFields(tx: Tx, id: string, fields: Field[], mark
 		else if (field.name !== "commandRules" && field.name !== "allowEverything" && field.name !== "memory") throw new Error(`pi² cannot change ${field.name} for an agent`);
 	}
 	if (Object.keys(profile).length > 0 || marks !== undefined) {
-		await running.saveAgent({ ...(profile as Partial<AgentProfile>), id, name: (profile.name as string | undefined) ?? stored.name }, { tx, ...(marks === undefined ? {} : { marks }) });
+		await running.saveAgent({ ...(profile as Partial<AgentProfile>), id, name: (profile.name as string | undefined) ?? stored.name }, { tx, pinnedReadFolders: true, ...(marks === undefined ? {} : { marks }) });
 	}
 	const agent = (await tx.doc(Agents)).agents[id]!;
 	for (const field of fields) {

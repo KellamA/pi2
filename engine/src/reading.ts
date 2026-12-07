@@ -25,7 +25,7 @@ import { type BinaryReader, LineScanner, ok } from "@earendil-works/pi-durable/e
 import { createReadTool } from "@earendil-works/pi-durable/tools";
 import { arr, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { Feature } from "./features.ts";
-import { locate, locateReadable, type ReadScope, readScope, rootOf } from "./look.ts";
+import { locateReadPath, type ReadScope, readScope, rootOf } from "./look.ts";
 import { conversationScratch } from "./scratch.ts";
 import { checkedFile } from "./verifiedfile.ts";
 
@@ -266,7 +266,7 @@ function confinedRead<T extends ToolRegistration>(read: T, workspace: string, ag
 			const scope = await agentScope?.(api, context);
 			const scratch = () => conversationScratch(api.conversationId);
 			return await executeRead(async ({ path, offset, limit }, api, context) => {
-				const there = agentScope === undefined ? await locate(root, path, scratch, "read looks") : await locateReadable(root, path, scope ?? [], scratch);
+				const there = await locateReadPath(root, path, scratch, agentScope === undefined ? undefined : scope ?? []);
 				if ("refused" in there) throw new Error(there.refused);
 				const openVerified = await checkedFile(there.real, path);
 				const env = api.env;

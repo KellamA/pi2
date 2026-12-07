@@ -40,11 +40,13 @@ import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { unlessMessaged } from "./heed.ts";
 import { chatOf, versions } from "./indexes.ts";
+import { locateReadable, readFolderRefusal, readScope, rootOf, type ReadScope } from "./look.ts";
 import { MAX_CHOICE, MAX_CHOICES, MAX_QUESTION, MIN_CHOICES, onPresentationEnded, type PresentationEnd, type PresentedAnswer, putNeed } from "./needs.ts";
 import { runOffThread } from "./offthread.ts";
 import { inProject } from "./projects.ts";
 import { conversationScratch, scratchPath } from "./scratch.ts";
 import { testSwitch } from "./testswitches.ts";
+import { checkedFile } from "./verifiedfile.ts";
 
 // ---- What is stored (the contract's "What is stored")
 
@@ -257,26 +259,30 @@ export function readOnce(path: string, max: number, name: string, tooLarge: (byt
 		throw new Refusal(`${name} cannot be read: ${(error as Error).message}`);
 	}
 	try {
-		const before = fstatSync(fd);
-		if (before.isDirectory()) throw new Refusal(`${name} is a folder. Present a picture file, or a page's HTML file.`);
-		if (!before.isFile()) throw new Refusal(`${name} is not a plain file. Present a picture file, or a page's HTML file.`);
-		opened?.(before);
-		if (before.size > max) throw new Refusal(tooLarge(before.size));
-		between?.();
-		const bytes = Buffer.alloc(before.size);
-		let read = 0;
-		while (read < before.size) {
-			const got = readSync(fd, bytes, read, before.size - read, read);
-			if (got === 0) break;
-			read += got;
-		}
-		const extra = readSync(fd, Buffer.alloc(1), 0, 1, before.size);
-		const after = fstatSync(fd);
-		if (read !== before.size || extra !== 0 || !same(before, after)) throw new Refusal(`${name} changed while it was being copied. Present it again once it has been written.`);
-		return bytes;
+		return readOpened(fd, max, name, tooLarge, between, opened);
 	} finally {
 		closeSync(fd);
 	}
+}
+
+function readOpened(fd: number, max: number, name: string, tooLarge: (bytes: number) => string, between?: () => void, opened?: (stats: Stats) => void): Buffer {
+	const before = fstatSync(fd);
+	if (before.isDirectory()) throw new Refusal(`${name} is a folder. Present a picture file, or a page's HTML file.`);
+	if (!before.isFile()) throw new Refusal(`${name} is not a plain file. Present a picture file, or a page's HTML file.`);
+	opened?.(before);
+	if (before.size > max) throw new Refusal(tooLarge(before.size));
+	between?.();
+	const bytes = Buffer.alloc(before.size);
+	let read = 0;
+	while (read < before.size) {
+		const got = readSync(fd, bytes, read, before.size - read, read);
+		if (got === 0) break;
+		read += got;
+	}
+	const extra = readSync(fd, Buffer.alloc(1), 0, 1, before.size);
+	const after = fstatSync(fd);
+	if (read !== before.size || extra !== 0 || !same(before, after)) throw new Refusal(`${name} changed while it was being copied. Present it again once it has been written.`);
+	return bytes;
 }
 
 /** A copy of what a commit's draft or a snapshot holds, as plain data. */
@@ -419,6 +425,7 @@ const servablePath = (path: string) => path.length > 0 && pathFits(path) && !/[\
 
 /** What a page's walk read: every file's bytes by its manifest path, and what it left out, by why. */
 type Walked = { files: Map<string, Buffer>; bytes: number; links: number; hidden: number; unservable: number };
+type PageRead = { path: string; max: number; name: string; tooLarge: (bytes: number) => string; opened: (stats: Stats) => void };
 
 /**
  * A page's folder: the HTML file's own folder and everything below it, walked with `lstat` and never through a link,
@@ -430,11 +437,11 @@ type Walked = { files: Map<string, Buffer>; bytes: number; links: number; hidden
  * at its path, in a folder whose real path is under the page's. `hooks.listed` runs after each folder is listed: a test
  * swaps a folder there.
  */
-export function walkPage(entry: string, name: string, hooks: { listed?: (folder: string) => void } = {}): Walked {
+function* pageReads(entry: string, name: string, hooks: { listed?: (folder: string) => void } = {}, approvedRoot?: string): Generator<PageRead, Walked, Buffer> {
 	// Judged on real paths: a link to the home folder, at the page's folder or above it, is the home folder (#994's read).
 	let root: string;
 	try {
-		root = realpathSync(dirname(entry));
+		root = approvedRoot ?? realpathSync(dirname(entry));
 	} catch (error) {
 		throw new Refusal(`The folder of ${name} cannot be read: ${(error as Error).message}`);
 	}
@@ -464,18 +471,18 @@ export function walkPage(entry: string, name: string, hooks: { listed?: (folder:
 	const walked: Walked = { files: new Map(), bytes: 0, links: 0, hidden: 0, unservable: 0 };
 	const tooMany = () => new Refusal(`The page's folder, ${root}, holds more than ${count(LIMITS.pageFiles)} files. Keep the folder to the mockup: only the page and what it loads.`);
 	const tooLarge = (bytes: number) => new Refusal(`The page's folder, ${root}, holds more than ${megabytes(LIMITS.pageBytes)} (${sizeText(bytes)} at least). Keep the folder to the mockup, with smaller pictures.`);
-	const add = (path: string, relativePath: string) => {
+	const add = function* (path: string, relativePath: string): Generator<PageRead, void, Buffer> {
 		if (!servablePath(relativePath)) {
 			walked.unservable += 1;
 			return;
 		}
 		if (walked.files.size >= LIMITS.pageFiles) throw tooMany();
-		const bytes = readOnce(path, LIMITS.pageBytes - walked.bytes, `${relativePath} in the page's folder`, (size) => tooLarge(walked.bytes + size).message, undefined, stillInside(path));
+		const bytes = yield { path, max: LIMITS.pageBytes - walked.bytes, name: `${relativePath} in the page's folder`, tooLarge: (size) => tooLarge(walked.bytes + size).message, opened: stillInside(path) };
 		walked.bytes += bytes.length;
 		walked.files.set(relativePath, bytes);
 	};
 	const entryName = basename(entry);
-	add(join(root, entryName), entryName);
+	yield* add(join(root, entryName), entryName);
 	const folders = [root];
 	let opened = 0;
 	while (folders.length > 0) {
@@ -508,10 +515,20 @@ export function walkPage(entry: string, name: string, hooks: { listed?: (folder:
 			// `withFileTypes` reads the entry itself, as `lstat` does: a link is never followed, whatever it points at.
 			if (one.isSymbolicLink()) walked.links += 1;
 			else if (one.isDirectory()) folders.push(path);
-			else if (one.isFile()) add(path, relativePath);
+			else if (one.isFile()) yield* add(path, relativePath);
 		}
 	}
 	return walked;
+}
+
+export function walkPage(entry: string, name: string, hooks: { listed?: (folder: string) => void } = {}): Walked {
+	const walk = pageReads(entry, name, hooks);
+	let next = walk.next();
+	while (!next.done) {
+		const { path, max, name, tooLarge, opened } = next.value;
+		next = walk.next(readOnce(path, max, name, tooLarge, undefined, opened));
+	}
+	return next.value;
 }
 
 // ---- Where the files are kept: presented/<conversation>/ in the data folder
@@ -1002,23 +1019,33 @@ export function copyItem(path: string, given: string): Copied {
 	const name = `“${given}”`;
 	const ending = extname(path).toLowerCase();
 	if (ending === ".html" || ending === ".htm") {
-		const walked = walkPage(path, name);
-		// No prototype: a file named `__proto__` is a file like any other.
-		const files: PageManifest["files"] = Object.create(null);
-		const keep: Copied["keep"] = [];
-		for (const [relativePath, bytes] of [...walked.files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-			files[relativePath] = { sha256: sha256(bytes), bytes: bytes.length, type: pageType(relativePath) };
-			keep.push({ part: "blobs", bytes });
-		}
-		const manifest: PageManifest = { entry: basename(path), files };
-		const manifestBytes = Buffer.from(JSON.stringify(manifest));
-		keep.push({ part: "pages", bytes: manifestBytes });
-		return {
-			item: { kind: "page", name: given, mimeType: "text/html", sha256: sha256(manifestBytes), bytes: walked.bytes, files: walked.files.size, width: null, height: null, snapshot: { state: "pending" }, drawn: null },
-			keep,
-		};
+		return copiedPage(path, given, walkPage(path, name));
 	}
-	const bytes = readOnce(path, LIMITS.picture, name, (size) => `${name} is ${sizeText(size)}; a picture can be ${megabytes(LIMITS.picture)} at most. Scale it down, or save it as JPEG, and present that.`);
+	return copiedPicture(path, given, readOnce(path, LIMITS.picture, name, (size) => largePicture(name, size)));
+}
+
+const largePicture = (name: string, size: number) => `${name} is ${sizeText(size)}; a picture can be ${megabytes(LIMITS.picture)} at most. Scale it down, or save it as JPEG, and present that.`;
+
+function copiedPage(path: string, given: string, walked: Walked): Copied {
+	// No prototype: a file named `__proto__` is a file like any other.
+	const files: PageManifest["files"] = Object.create(null);
+	const keep: Copied["keep"] = [];
+	for (const [relativePath, bytes] of [...walked.files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+		files[relativePath] = { sha256: sha256(bytes), bytes: bytes.length, type: pageType(relativePath) };
+		keep.push({ part: "blobs", bytes });
+	}
+	const manifest: PageManifest = { entry: basename(path), files };
+	const manifestBytes = Buffer.from(JSON.stringify(manifest));
+	keep.push({ part: "pages", bytes: manifestBytes });
+	return {
+		item: { kind: "page", name: given, mimeType: "text/html", sha256: sha256(manifestBytes), bytes: walked.bytes, files: walked.files.size, width: null, height: null, snapshot: { state: "pending" }, drawn: null },
+		keep,
+	};
+}
+
+function copiedPicture(path: string, given: string, bytes: Buffer): Copied {
+	const name = `“${given}”`;
+	const ending = extname(path).toLowerCase();
 	const raster = pictureType(bytes.subarray(0, 16));
 	let mimeType: string;
 	let size: { width: number; height: number } | null;
@@ -1042,6 +1069,35 @@ export function copyItem(path: string, given: string): Copied {
 		item: { kind: "picture", name: given, mimeType, sha256: sha256(bytes), bytes: bytes.length, files: 1, width: size?.width ?? null, height: size?.height ?? null, snapshot: null, drawn: null },
 		keep: [{ part: "blobs", bytes }],
 	};
+}
+
+/** A page includes its whole folder by design: allowing one file does not authorize that folder. */
+async function copyScopedItem(path: string, given: string, root: string, scope: ReadScope, context: Context): Promise<Copied> {
+	const refuse = () => new Refusal(readFolderRefusal(given));
+	const authorize = async (name: string) => {
+		context.abortSignal?.throwIfAborted();
+		const there = await locateReadable(root, name, scope);
+		if ("refused" in there || there.real !== name) throw refuse();
+	};
+	const read = async ({ path, max, name, tooLarge, opened }: Omit<PageRead, "opened"> & { opened?: PageRead["opened"] }) => {
+		await authorize(path);
+		const file = await (await checkedFile(path, given))();
+		try {
+			return readOpened(file.fd, max, name, tooLarge, undefined, opened);
+		} finally {
+			await file.close();
+		}
+	};
+	const name = `“${given}”`;
+	if ([".html", ".htm"].includes(extname(path).toLowerCase())) {
+		const folder = dirname(path);
+		await authorize(folder);
+		const walk = pageReads(path, name, {}, folder);
+		let next = walk.next();
+		while (!next.done) next = walk.next(await read(next.value));
+		return copiedPage(path, given, next.value);
+	}
+	return copiedPicture(path, given, await read({ path, name, max: LIMITS.picture, tooLarge: (size) => largePicture(name, size) }));
 }
 
 // ---- Drawing pages: the app that registered draws, and its answer is checked
@@ -1443,16 +1499,25 @@ export const presentedWith = (run: CopyRun, clock: () => number = () => performa
 		const folder = chatOf(conversation);
 		const agent = (await api.snapshot(AgentDoc, api.conversationId, context)) as { cwd?: string | null } | undefined;
 		const cwd = agent?.cwd ?? host.scratchFolder();
+		const scope = await readScope(api, host.scratchFolder(), context);
+		const root = scope === undefined ? cwd : await rootOf(api, host.scratchFolder(), context);
 		const copied: Copied[] = [];
 		let total = 0;
 		for (const item of checked.items) {
-			let path: string;
-			try {
-				path = resolveGiven(scratchPath(item.path, conversationScratch(conversation), cwd), cwd);
-			} catch (error) {
-				throw new Refusal(error instanceof Error ? error.message : String(error));
+			let one: Copied;
+			if (scope === undefined) {
+				let path: string;
+				try {
+					path = resolveGiven(scratchPath(item.path, conversationScratch(conversation), cwd), cwd);
+				} catch (error) {
+					throw new Refusal(error instanceof Error ? error.message : String(error));
+				}
+				one = copyItem(path, item.path);
+			} else {
+				const there = await locateReadable(root, item.path, scope, () => conversationScratch(conversation));
+				if ("refused" in there) throw new Refusal(readFolderRefusal(item.path));
+				one = await copyScopedItem(there.real, item.path, root, scope, context);
 			}
-			const one = copyItem(path, item.path);
 			total += one.item.bytes;
 			if (total > LIMITS.call) throw new Refusal(`These items come to more than ${megabytes(LIMITS.call)} in one call. Present fewer at a time, or smaller ones.`);
 			copied.push(one);

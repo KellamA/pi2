@@ -795,6 +795,9 @@ try {
 			writeFileSync(join(folder, "literal name.txt"), second);
 			writeFileSync(join(folder, literal), first);
 			assert.equal((await fileRead({ path: literal })).text, first);
+			writeFileSync(join(folder, "Screenshot at 4\u202FPM.txt"), first);
+			assert.equal((await fileRead({ path: "Screenshot at 4 PM.txt" })).text, first);
+			assert.equal((await fileTool(sc, "present", { title: "Not offered", items: [{ path: literal }] })).isError, true);
 		});
 		await check("side chat list, find and search still work inside the folder and refuse the parent", async () => {
 			for (const [name, args] of [["list_files", {}], ["find_files", { pattern: inside }], ["search_files", { query: first }]] as const) {

@@ -27,7 +27,7 @@ export type AgentProfile = {
 	thinkingLevel: string | null;
 	instructions: string;
 	access: Access;
-	/** Extra folders the person allows under Read files, stored as picked and resolved on use. */
+	/** Extra folders the person allows under Read files, pinned to real paths when allowed. */
 	readFolders?: string[];
 	cwd: string | null;
 	/** Whether each conversation the person starts gets a git worktree of its own, made from `cwd` (worktrees.ts). */

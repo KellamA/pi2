@@ -16,7 +16,7 @@ import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
-import { checkDeviceReadFolders, copy, validateReadFolders } from "./reach.ts";
+import { checkDeviceReadFolders, copy, pinReadFolders, validateReadFolders } from "./reach.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
@@ -171,7 +171,9 @@ async function saveAgentAsWas(given: Partial<AgentProfile> | undefined, options:
 		before = copy(stored);
 		const storedFolders = stored?.readFolders ?? [];
 		if (options.fromDevice && readFolders !== undefined) checkDeviceReadFolders(storedFolders, readFolders);
-		agent.readFolders = readFolders ?? copy(storedFolders);
+		agent.readFolders = options.copiedReadFolders ?? (readFolders === undefined || options.fromDevice
+			? copy(storedFolders)
+			: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders));
 		const marks = JSON.parse(
 			JSON.stringify({
 				projectId: stored === undefined ? project : stored.projectId,
@@ -283,8 +285,8 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 		if (source === undefined) throw new Error(`Unknown agent: ${sourceId}`);
 		// A project agent's copy is in the same project (docs/projects.md, 4.2): not its orchestrator, nor made from its template.
 		const { id, before, after } = await saveAgentAsWas(
-			{ ...structuredClone(source), id: undefined, name: `${source.name} copy` },
-			{ copiedRules: structuredClone(source.commandRules ?? []), ...(source.projectId === undefined ? {} : { project: source.projectId }) },
+			{ ...structuredClone(source), id: undefined, name: `${source.name} copy`, readFolders: undefined },
+			{ copiedRules: structuredClone(source.commandRules ?? []), copiedReadFolders: client?.device === undefined ? [...(source.readFolders ?? [])] : [], ...(source.projectId === undefined ? {} : { project: source.projectId }) },
 		);
 		logChanged(id, before, after, client);
 		for (const feature of host.features) await feature.agentDuplicated?.(sourceId, id);

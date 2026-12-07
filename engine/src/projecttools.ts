@@ -19,7 +19,7 @@ import { putNeed } from "./needs.ts";
 import { removeAgentIn, TEMPLATE_DELETED, TEMPLATE_SETTINGS } from "./projectagents.ts";
 import { addRule, editRule, moveRule, type ProjectRule, ruleBinding, rulesIn, ruleText } from "./projectrules.ts";
 import { changeProjectSettings, checkFolder, inProject, type Project, Projects, requireSwitch, SWITCH_NAMES, type SwitchName } from "./projects.ts";
-import { ACCESS_LABELS, AGENT_FIELDS, type AgentValues, agentFieldWidens, agentValues, copy, describeFields, type Field, labelOf, projectFieldWidens, projectFields, projectValues, render, same, splitNew, validateReadFolders } from "./reach.ts";
+import { ACCESS_LABELS, AGENT_FIELDS, type AgentValues, agentFieldWidens, agentValues, copy, describeFields, type Field, labelOf, pinReadFolders, projectFieldWidens, projectFields, projectValues, render, same, splitNew, validateReadFolders } from "./reach.ts";
 import { type CommandRule, type MadeWorktree, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
 import { ACCESS_LEVELS, type Access, type AgentProfile, Agents, type ModelRef } from "./state.ts";
 import { madeWorktrees } from "./worktrees.ts";
@@ -227,7 +227,7 @@ function wanted(base: AgentValues, settings: Settings, at: { agents: Record<stri
 		next.browser = { enabled: settings.browser.enabled ?? was.enabled, ask: settings.browser.ask ?? was.ask };
 	}
 	if (settings.mcp_servers !== undefined) next.mcpServers = [...new Set(settings.mcp_servers.map((one) => one.trim()))];
-	if (settings.read_folders !== undefined) next.readFolders = validateReadFolders(settings.read_folders);
+	if (settings.read_folders !== undefined) next.readFolders = pinReadFolders(validateReadFolders(settings.read_folders), base.readFolders as string[]);
 	if (settings.reference_files !== undefined) {
 		const was = next.files as { path: string; note: string }[];
 		next.files = [...new Set(settings.reference_files.map((one) => one.trim()))].map((path) => was.find((file) => file.path === path) ?? { path, note: "" });

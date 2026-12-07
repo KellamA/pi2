@@ -1,4 +1,5 @@
 import BrowserKit
+import Darwin
 import MenuKit
 import PiModels
 import SwiftUI
@@ -66,10 +67,15 @@ struct AgentEditor: View {
     var onDeleted: (() -> Void)? = nil
     /// Tests supply a folder without opening a system panel.
     var pickReadFolder: () -> String? = {
-        FilePanels.open("agent-read-folder", selecting: .folders) { panel in
+        let picked = FilePanels.open("agent-read-folder", selecting: .folders) { panel in
             panel.prompt = "Add"
             panel.message = "Choose a folder this agent may read."
         }?.first?.path
+        // Show the same spelling the engine will store, even while the grant is still a draft.
+        guard let picked else { return nil }
+        guard let real = picked.withCString({ realpath($0, nil) }) else { return picked }
+        defer { free(real) }
+        return String(cString: real)
     }
 
     @State private var draft: AgentProfile?

@@ -14,15 +14,18 @@ import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative as relativePath, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { setImmediate as tick } from "node:timers/promises";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
+import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
 import { AgentDoc, defineTool, section, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { checkAddress, isPrivateHost, searchAddress } from "./browser.ts";
 import type { Feature } from "./features.ts";
+import { realReadFolder } from "./reach.ts";
 import { conversationScratch, SCRATCH_VARIABLE, scratchIfPrivate, scratchPath } from "./scratch.ts";
 import { agentOf, Agents, Library, type Meta } from "./state.ts";
 import { checkedFile } from "./verifiedfile.ts";
@@ -189,6 +192,7 @@ export type ReadScope = readonly ReadRoot[];
 type FileLocation = { real: string; base: string; prefix: string; here: string };
 
 const FOLDER_REFUSAL = "This agent reads files only in its folder and the folders you allowed it. Add the folder under Folders it may read on the agent's page.";
+export const readFolderRefusal = (path: string) => `"${path || "."}" is outside the folders this agent may read, or could not be found. ${FOLDER_REFUSAL}`;
 
 const below = (folder: string, file: string) => file === folder || file.startsWith(folder.endsWith(sep) ? folder : folder + sep);
 
@@ -224,7 +228,9 @@ export async function readScope(
 	const scratch = scratchIfPrivate(dirname(workspace), Number(api.conversationId));
 	const scratchReal = scratch === undefined ? undefined : await ownedRoot(scratch);
 	if (scratchReal !== undefined) allowed.push({ real: scratchReal, prefix: `$${SCRATCH_VARIABLE}/` });
-	for (const folder of profile?.readFolders ?? []) await add(folder, folder, false);
+	for (const folder of profile?.readFolders ?? []) {
+		if (isAbsolute(folder) && realReadFolder(folder) === folder) allowed.push({ real: folder, prefix: folder });
+	}
 	for (const reference of profile?.files ?? []) await add(reference.path, reference.path, true);
 	// Kept command output of this conversation, including commands run before its access was narrowed.
 	const output = join(dirname(workspace), "output", String(api.conversationId));
@@ -252,10 +258,30 @@ export async function locateReadable(root: string, path: string | undefined, sco
 	const underScratch = scratch !== undefined && real !== undefined && below(scratch, real) ? { real: scratch, prefix: `$${SCRATCH_VARIABLE}/` } : undefined;
 	const extra = scope.find((entry) => real !== undefined && (entry.file ? real === entry.real : below(entry.real, real)));
 	const base = underScratch ?? home ?? extra;
-	if (real === undefined || base === undefined) return { refused: `"${wanted || "."}" is outside the folders this agent may read, or could not be found. ${FOLDER_REFUSAL}` };
+	if (real === undefined || base === undefined) return { refused: readFolderRefusal(wanted) };
 	const prefix = base.prefix === "" || base.prefix.endsWith(sep) ? base.prefix : base.prefix + sep;
 	const rest = relative(base.real, real);
 	return { real, base: base.real, prefix, here: prefix === "" ? rest : rest === "." ? base.prefix.replace(/\/$/, "") || sep : prefix + rest };
+}
+
+/** Try the reader's spellings, preserving a literal allowed name first. No alternative bypasses the path check. */
+export async function locateReadPath(root: string, path: string, scratchOf: () => string | undefined, scope?: ReadScope): Promise<FileLocation | { refused: string }> {
+	const locateOne = (wanted: string) => scope === undefined ? locate(root, wanted, scratchOf, "read looks") : locateReadable(root, wanted, scope, scratchOf);
+	const first = await locateOne(path);
+	if (!("refused" in first)) return first;
+	let normalized = path.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+	if (normalized === "~") normalized = homedir();
+	else if (normalized.startsWith("~/")) normalized = join(homedir(), normalized.slice(2));
+	else if (normalized.startsWith("file://")) {
+		try { normalized = fileURLToPath(normalized); } catch { /* A malformed URL stays a literal path. */ }
+	}
+	const nfd = normalized.normalize("NFD");
+	for (const spelling of new Set([normalized, normalized.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, normalized.replace(/'/g, "\u2019"), nfd.replace(/'/g, "\u2019")])) {
+		if (spelling === path) continue;
+		const there = await locateOne(spelling);
+		if (!("refused" in there)) return there;
+	}
+	return first;
 }
 
 const fileLocation = (root: string, path: string | undefined, scratchOf?: () => string | undefined, scope?: ReadScope) =>

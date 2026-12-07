@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -922,7 +922,7 @@ try {
 
 	// ---- Read files holds to this conversation's folder and the places pi² offers it (#1463).
 	{
-		const extra = join(home, "extra");
+		const extra = join(realpathSync(home), "extra");
 		mkdirSync(extra);
 		writeFileSync(join(extra, "sample.txt"), "Extra folder fixture.");
 		const fenceRoot = join(workdir, "fence");
@@ -977,7 +977,12 @@ try {
 		const extraPath = join(extra, "sample.txt");
 		const askFolder = (name: string, args: object) => talkTool(fenced, name, { ...args, path: extra });
 		assert.equal((await readPath(extraPath)).isError, true);
-		await client.call("agents.save", { agent: { id: custom, name: "Quill", readFolders: [extra, join(home, "missing")] } });
+		const alias = join(home, "extra-link");
+		symlinkSync(extra, alias);
+		await assert.rejects(client.call("agents.save", { agent: { id: custom, name: "Quill", readFolders: [join(home, "missing")] } }), /^Error: Each new folder it may read must resolve to an existing directory\.$/);
+		await client.call("agents.save", { agent: { id: custom, name: "Quill", readFolders: [alias] } });
+		const storedExtra = await client.until("the allowed folder was saved", () => (client.agents.find((a) => a.id === custom) as any)?.readFolders?.length && (client.agents.find((a) => a.id === custom) as any).readFolders);
+		assert.deepEqual(storedExtra, [extra]);
 		const fromExtra = [await readPath(extraPath), await askFolder("list_files", {}), await askFolder("find_files", { pattern: "*.txt" }), await askFolder("search_files", { query: "Extra folder fixture" })];
 		assert.deepEqual(fromExtra.map((result) => result.isError === true), [false, false, false, false]);
 		assert.match(fromExtra[0]!.text, /Extra folder fixture/);
@@ -986,12 +991,21 @@ try {
 		assert.match(fromExtra[3]!.text, /1: Extra folder fixture/);
 		const duplicate = await client.call("agents.duplicate", { id: custom });
 		await client.until("the duplicate kept the list", () => (client.agents.find((a) => a.id === duplicate.id) as any)?.readFolders?.includes(extra));
+		renameSync(extra, extra + "-old");
+		symlinkSync(realpathSync(home), extra);
+		const replaced = await readPath(join(extra, "secret.txt"));
+		assert.equal(replaced.isError, true);
+		assert.match(replaced.text, /outside the folders this agent may read/);
+		assert.doesNotMatch(replaced.text, /not for agents/);
+		rmSync(extra);
+		assert.equal((await readPath(extraPath)).isError, true, "a missing saved folder gives no access");
+		renameSync(extra + "-old", extra);
 		await client.call("agents.save", { agent: { id: custom, name: "Quill", readFolders: [] } });
 		assert.equal((await readPath(extraPath)).isError, true);
 		for (const [name, args] of [["list_files", {}], ["find_files", { pattern: "*.txt" }], ["search_files", { query: "fixture" }]] as const) {
 			assert.equal((await askFolder(name, args)).isError, true, name);
 		}
-		step("Mac saves and removes extra folders; all four tools follow the list, a missing folder is skipped, and a duplicate keeps it");
+		step("Mac pins the real folder, refuses missing additions and a retargeted grant; all four tools follow the list, and a Mac duplicate keeps it");
 
 		for (const access of ["ask", "full"]) {
 			await client.call("conversation.configure", { id: fenced, access });

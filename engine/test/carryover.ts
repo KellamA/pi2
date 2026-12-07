@@ -169,6 +169,7 @@ try {
 	await client.call("settings.finishOnboarding");
 	const builder = (await client.call("agents.save", { agent: { name: "Builder", access: "ask", cwd: repo, instructions: "Build it." } })).id as string;
 	const temp = (await client.call("agents.save", { agent: { name: "Temp", access: "read" } })).id as string;
+	await client.call("agents.save", { agent: { id: "forge", name: "Forge", readFolders: [fresh] } });
 	await client.call("variables.set", { agentId: "forge", name: "GH_TOKEN", value: "token-458" });
 	await client.call("variables.set", { agentId: "atlas", name: "ATLAS_KEY", value: "key-458" });
 	await client.call("agents.allowEverything", { id: builder, on: true });
@@ -448,6 +449,8 @@ try {
 			assert.equal(copy.cwd, project.folder);
 			assert.equal(copy.allowEverything, template.allowEverything);
 			assert.deepEqual(copy.commandRules, template.commandRules ?? []);
+			if (template.id === "forge") assert.deepEqual(template.readFolders, [fresh], "the source has an approved folder");
+			assert.deepEqual(copy.readFolders ?? [], [], "carry-over does not grant folders to the copy");
 			assert.equal(client.events.memory.agents[copy.id]?.enabled ?? false, before.memory.agents[template.id]?.enabled ?? false);
 			// Each copy hands work to the project's copies of the templates its own named.
 			assert.deepEqual(
