@@ -951,12 +951,15 @@ public struct ConversationState: Codable, Equatable, Sendable {
     public var sideChatModel: SideChatModelSource? = nil
 }
 
-/// Where an open side chat's next question takes its model from (#1347): `project`, chosen for its project's side chats;
-/// `last`, the one last chosen for any side chat, in a project with none chosen; `orchestrator`, the orchestrator's.
-/// `gone`: a model chosen that is not offered now (its provider signed out, or the model removed), and so passed by.
+/// Where an open side chat's next question takes its model from (#1347): `project`, picked for its project's side chats;
+/// `last`, the one last picked for any side chat; `orchestrator`, the orchestrator's; `none`, when not one of them is
+/// offered now. `gone`: the first passed by because it is not offered now (its provider signed out, or the model
+/// removed). `next`: the model the next question runs on, which differs from `agent.model` while an answer is being
+/// written on another; nil with `none`.
 public struct SideChatModelSource: Codable, Equatable, Sendable {
     public let from: String
     public let gone: ModelRef?
+    public var next: ModelRef? = nil
 }
 
 /// What a message sent to steer a working agent waits for (engine/src/heed.ts): `holds`, the calls it comes after, such

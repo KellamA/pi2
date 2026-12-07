@@ -22,16 +22,20 @@ enum SideChatWords {
     /// The model menu's help beside its message field (#1347): what a choice is for, and where the model in use comes from.
     static func modelHelp(_ source: SideChatModelSource?) -> String {
         let now = switch source?.from {
-        case "project"?: "It is the one chosen for this project’s side chats."
-        case "last"?: "None is chosen for this project, so it is the one last chosen for any side chat."
-        default: "None is chosen, so it is the orchestrator’s."
+        case "project"?: "It is the one picked for this project’s side chats."
+        case "last"?: "None is picked for this project, so it is the one last picked for any side chat."
+        case "none"?: "None it could use is offered now."
+        default: "None is picked, so it is the orchestrator’s."
         }
         return "The model for this project’s side chats, from the next question. \(now)"
     }
 
     /// A model chosen for the side chat that is not offered now, and what it answers on instead (#1347).
     static func gone(_ chosen: String, using: String?) -> String {
-        "\(chosen), chosen for side chats, is not offered now: its provider is signed out or the model was removed. It answers on \(using ?? "the orchestrator’s model") instead; choose another model below, or connect it in Settings."
+        guard let using else {
+            return "\(chosen) is not offered now, and no other model the side chat could use is: sign in to its provider again in Settings › Providers, or choose a model that is offered below."
+        }
+        return "\(chosen) is not offered now: its provider is signed out or the model was removed. The next question is answered on \(using) instead; choose another model below, or connect it in Settings."
     }
 }
 
@@ -228,7 +232,8 @@ struct SideChatPane: View {
         VStack(spacing: 0) {
             header(conversation, busy: state?.busy == true)
             if let gone = state?.sideChatModel?.gone {
-                goneLine(gone, using: state?.agent.model)
+                // The model the next question runs on, not the one an answer being written runs on.
+                goneLine(gone, using: state?.sideChatModel?.next)
             }
             Group {
                 if let conversation {

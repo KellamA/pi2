@@ -26,6 +26,7 @@ import {
 	type Tx,
 	UsageDoc,
 } from "@earendil-works/pi-durable";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -88,7 +89,7 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { chooseSideChatModel, isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatChoice, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import { chooseSideChatModel, isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatNext, sideChatPlacing, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -478,6 +479,8 @@ const harness = await Harness.open(
 			// durable, scripts/patch-inputs.ts). It does nothing anywhere else. An input that starts a run of a project's
 			// conversation takes its agent's model and thinking level first (`followAgent`).
 			placeInput: async (tx, id, now) => {
+				// A side chat's question takes its model from what is offered as it is placed (sidechat.ts); elsewhere, nothing.
+				await sideChatPlacing(id as unknown as number);
 				await followAgent(tx, id as unknown as number);
 				await placeInput(tx, id as unknown as number, now);
 				// A side chat's question gets its brief in front of it (sidechat.ts, docs/projects.md 6.7); anywhere else, nothing.
@@ -642,15 +645,20 @@ function followedModel(id: number, meta: Meta | undefined): { model: ModelRef; t
 }
 
 /**
- * The model and thinking level a side chat of project `projectId` takes at its next question (docs/projects.md 6.7): what
- * the project's current conversation with its orchestrator would take at its next message (`followedModel`), else what a
- * new conversation of the orchestrator agent would start on: its own model while its provider offers it, else the
- * default for agents as it is now.
+ * The model and thinking level a side chat of project `projectId` takes at its next question (docs/projects.md 6.7):
+ * the one picked for its project's side chats, else the one last picked for any, else the orchestrator's, the first that
+ * is offered now (sidechat.ts, `sideChatNext`).
  */
 function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: string | null } {
-	// The model chosen for the project's side chats, or for any, while offered (#1347).
-	const chosen = sideChatChoice(projectId).use;
-	if (chosen !== undefined) return { model: { ...chosen.model }, thinkingLevel: chosen.thinkingLevel };
+	return sideChatNext(projectId).next;
+}
+
+/**
+ * The orchestrator's tier of a side chat's model: what the project's current conversation with its orchestrator would
+ * take at its next message (`followedModel`), else what a new conversation of the orchestrator agent would start on: its
+ * own model while its provider offers it, else the default for agents as it is now.
+ */
+function sideChatOrchestrator(projectId: string): { model: ModelRef; thinkingLevel: string | null } {
 	const project = allProjects()[projectId];
 	const current = project?.conversation ?? null;
 	const orchestrating = current === null ? undefined : followedModel(current, library.conversations[String(current)]);
@@ -665,9 +673,19 @@ function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: str
 const sideChatToolsNow = () => sideChatTools().flatMap((name) => tool(name) ?? []);
 wireSideChat({
 	tools: sideChatToolsNow,
-	model: sideChatModel,
+	orchestrator: sideChatOrchestrator,
 	workspace,
-	offered: async () => (await providers.models.getAvailable()).map((model) => ({ provider: model.provider, modelId: model.id })),
+	// Each provider asked by itself, so that one whose check fails does not hide the others' models.
+	offered: () =>
+		Promise.all(
+			providers.models.getProviders().map(async ({ id }) => ({
+				provider: id,
+				models: await providers.models.getAvailable(id).then(
+					(models) => models.map((model) => ({ provider: model.provider, modelId: model.id, thinkingLevels: model.reasoning ? getSupportedThinkingLevels({ ...model, thinkingLevelMap: providers.reportedThinking(model) ?? model.thinkingLevelMap }) : [] })),
+					() => undefined,
+				),
+			})),
+		),
 	changed: () => followersChanged(),
 });
 
@@ -1195,7 +1213,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		if (side?.sideChat !== undefined) {
 			// Its model and thinking level alone, the project's from its next question (sidechat.ts, #1347); a run going
 			// finishes on its own (`followAgent`).
-			if (await chooseSideChatModel(side, params)) {
+			if (await chooseSideChatModel(id, side, params)) {
 				await takeModel(conv.id);
 				await syncTools(conv).catch((error) => log("could not update the tools of conversation", params.id, error instanceof Error ? error.message : ""));
 				followersChanged();

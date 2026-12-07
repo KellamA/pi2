@@ -3939,12 +3939,21 @@ try {
 	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, SIDE_CHAT_REFUSALS.device, `${method} of an open side chat`);
 	assert.equal(app.events.library?.archived?.some((row: any) => row.id === sideChat), false, "none of it reached the side chat");
 	assert.ok("result" in (await ask("conversation.export", { id: sideProject.conversation })), "another conversation of the project is the device's as before");
+	// A model chosen at the Mac for the project's side chats stays on the Mac (#1347): in no projects event a device is
+	// sent, and in no answer to its project requests.
+	await app.call("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } });
+	const sentBefore = (remote.sessionLines.get(session) ?? []).length;
+	await app.call("projects.rename", { id: sideProject.id, name: "Side, renamed" });
+	await until("the renamed project sent to the phone", () => (remote.sessionLines.get(session) ?? []).slice(sentBefore).some((line: any) => line.event === "projects" && line.projects.some((row: any) => row.name === "Side, renamed")));
+	const phoneSaw = { events: remote.sessionLines.get(session), set: await ask("projects.set", { id: sideProject.id, settings: {} }), list: await ask("projects.list") };
+	assert.ok("result" in phoneSaw.set, JSON.stringify(phoneSaw.set));
+	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("sideChatModel"), `no side chat model in what the phone was sent: ${what}`);
 	await app.call("conversation.archive", { id: sideChat });
 	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
 	// The project's side chat model is the Mac's (#1347): not through a side chat put away, nor the project's settings.
 	assert.equal((await ask("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } })).error, SIDE_CHAT_REFUSALS.putAway, "a side chat put away takes no model from a device");
 	assert.equal((await ask("projects.set", { id: sideProject.id, settings: { sideChatModel: { model: { provider: "demo", modelId: "demo-1" }, thinkingLevel: null } } })).error, "Unknown setting: sideChatModel");
-	assert.equal(app.events.projects?.projects?.find((row: any) => row.id === sideProject.id)?.settings.sideChatModel, undefined, "no side chat model chosen from the phone");
+	assert.ok(!JSON.stringify(app.events.projects).includes("sideChatModel"), "nor in the projects event the Mac's app is sent");
 	await ask("conversation.close", { id: sideChat });
 	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
 	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.

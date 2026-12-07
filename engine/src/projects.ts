@@ -50,15 +50,7 @@ export type ProjectSettings = {
 		/** Dollars: no start once the project's spending today reaches this. Null: none. */
 		dailySpend: number | null;
 	};
-	/**
-	 * The model its side chats answer on (6.7, "Its model"; #1347), chosen in a side chat's pane with
-	 * `conversation.configure` (`setSideChatModel`). Absent: none chosen. `projects.set` neither sets nor clears it.
-	 */
-	sideChatModel?: SideChatModel;
 };
-
-/** A side chat's model and thinking level, as chosen for a project's side chats (#1347). */
-export type SideChatModel = { model: { provider: string; modelId: string }; thinkingLevel: string | null };
 
 export type Project = {
 	/** "p-" and a UUID. Never reused. */
@@ -127,9 +119,20 @@ export type ProjectsDoc = {
 	news: Record<string, News[]>;
 	/** The next id of a piece of news, across all projects. */
 	nextNews: number;
-	/** The model last chosen for any project's side chat (#1347): what a project with none chosen starts from. */
+	/**
+	 * By project id: what was chosen for its side chats (6.7, "Its model"; #1347), each part only once the person chose it.
+	 * Kept here, beside the news, and not in a project's row or settings, so that neither the `projects` event nor a
+	 * project request's answer carries it: it stays on the Mac for now.
+	 */
+	sideChatModels?: Record<string, SideChatChosen>;
+	/** The model last picked for any project's side chat, with the thinking level it was picked at (#1347). */
 	lastSideChatModel?: SideChatModel;
 };
+
+/** A model, and the thinking level it runs at (null: the model's own). */
+export type SideChatModel = { model: { provider: string; modelId: string }; thinkingLevel: string | null };
+/** What was chosen for a project's side chats: a model the person picked, a thinking level, or both (#1347). */
+export type SideChatChosen = { model?: { provider: string; modelId: string }; thinkingLevel?: string | null };
 
 const emptyProjects = (): ProjectsDoc => ({
 	projects: {},
@@ -479,21 +482,23 @@ export function reloadProjects(): Promise<void> {
 	return reloadNow();
 }
 
-/** The model last chosen for any project's side chat (#1347), as last stored. */
-export function lastSideChatModel(): SideChatModel | undefined {
-	return current.lastSideChatModel === undefined ? undefined : structuredClone(current.lastSideChatModel);
+/** What was chosen for project `id`'s side chats, and the model last picked for any (#1347), as last stored. */
+export function sideChatModelsOf(id: string): { chosen: SideChatChosen | undefined; last: SideChatModel | undefined } {
+	const chosen = Object.hasOwn(current.sideChatModels ?? {}, id) ? current.sideChatModels![id] : undefined;
+	return { chosen: chosen === undefined ? undefined : structuredClone(chosen), last: current.lastSideChatModel === undefined ? undefined : structuredClone(current.lastSideChatModel) };
 }
 
 /**
- * In commit `tx`: project `id`'s side chats answer on `choice` from their next question, and it is the one last chosen
- * for any side chat (6.7, "Its model"; #1347). Only sidechat.ts calls it, for the Mac's `conversation.configure`.
+ * In commit `tx`: what was chosen for project `id`'s side chats becomes `chosen`, and, when the person picked a model,
+ * `last` is the one last picked for any (6.7, "Its model"; #1347). Only sidechat.ts calls it, for the Mac's
+ * `conversation.configure` of an open side chat, which it checks in the same commit.
  */
-export async function setSideChatModel(tx: Tx, id: string, choice: SideChatModel): Promise<void> {
+export async function setSideChatModel(tx: Tx, id: string, chosen: SideChatChosen, last: SideChatModel | undefined): Promise<void> {
 	const doc = await tx.doc(Projects);
 	const project = live(doc, id);
 	if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
-	project.settings.sideChatModel = structuredClone(choice);
-	doc.lastSideChatModel = structuredClone(choice);
+	doc.sideChatModels = { ...doc.sideChatModels, [id]: structuredClone(chosen) };
+	if (last !== undefined) doc.lastSideChatModel = structuredClone(last);
 }
 
 // ---- Checking what a request gives
