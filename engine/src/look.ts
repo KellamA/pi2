@@ -24,6 +24,7 @@ import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { checkAddress, isPrivateHost, searchAddress } from "./browser.ts";
 import type { Feature } from "./features.ts";
 import { conversationScratch, SCRATCH_VARIABLE, scratchPath } from "./scratch.ts";
+import { Library, type Meta } from "./state.ts";
 import { testSwitch } from "./testswitches.ts";
 
 const text = (value: string) => [{ type: "text" as const, text: value }];
@@ -118,10 +119,20 @@ export function globToRegExp(glob: string): RegExp {
 	return new RegExp(`^(?:${alternatives.join("|")})$`);
 }
 
-/** The folder a call works in, as the app would show it, resolved so that no link can hide where it really is. */
-export async function rootOf(api: { conversationId: unknown; snapshot: (...args: any[]) => Promise<any> }, scratch: string, context: Context): Promise<string> {
+/** A saved side-chat root wins. Legacy chats use their own cwd, never the data folder's workspace fallback. */
+export function sideChatFileRoot(sideChat: NonNullable<Meta["sideChat"]>, cwd: string | null | undefined, workspace: string): string | null {
+	return sideChat.root === undefined ? (cwd == null || cwd === workspace ? null : cwd) : sideChat.root;
+}
+
+/** Resolve a working folder, but do not follow a new symlink in place of a side chat's already canonical root. */
+export async function rootOf(api: { conversationId: unknown; snapshot: (...args: any[]) => Promise<any> }, workspace: string, context: Context): Promise<string> {
+	const library = (await api.snapshot(Library, context)) as { conversations: Record<string, Meta> } | undefined;
+	const sideChat = library?.conversations[String(api.conversationId)]?.sideChat;
+	if (typeof sideChat?.root === "string") return sideChat.root;
 	const doc = (await api.snapshot(AgentDoc, api.conversationId, context)) as { cwd?: string | null } | undefined;
-	return realpath(doc?.cwd ?? scratch);
+	const folder = sideChat === undefined ? doc?.cwd ?? workspace : sideChatFileRoot(sideChat, doc?.cwd, workspace);
+	if (folder === null) throw new Error("File reading is off for this side chat.");
+	return realpath(folder);
 }
 
 /**

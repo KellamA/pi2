@@ -83,6 +83,10 @@ A project's side chat is the Mac's while it is open, and a side chat put away is
 - **An archived side chat** (`ArchiveListing`): named by the project it is beside ("Side chat of Demo project", or "Side chat of a deleted project"), found by that name in the filter, opened to read and deleted, and never restored, since the engine refuses it: "A side chat is not brought back: open a new one from its project's hub." Its row therefore offers no Restore, and its mark is two bubbles rather than an agent's face.
 - **A side chat's spend** (`UsageReading.projectRows`): "side chat 90k · $0.60" beside the project's name in By project, today, from the `usage` event's `sideChat`, which the engine counts inside the project's `today` as well; nothing when no side chat of it spent anything, and nothing from an engine older than the side chat.
 
+### The side chat (#1364)
+
+An open side chat on the phone is designed and not built yet: [projects.md 6.7, "On a paired phone"](projects.md#on-a-paired-phone-1364-not-built-yet) says where it opens on the hub, what its sheet, message field, menu (Summarise, Start Fresh Context, Put Away) and model and Thinking menus show, a failed summary's Try Again… and Dismiss and Carry on with… on it, the lines for no model and for a model no longer offered, how putting it away works, and the pieces that build it (its reading and requests in `Hub/`, its sheet in `Hub/`, its look in the conversation's view in `Conversation/`); [iphone.md 4.2](iphone.md#the-side-chat-on-a-phone-1364-not-built-yet) is what the engine lets a phone send of it, and [5.7](iphone.md#57-what-is-never-sent-to-a-phone) what it is sent. It is offered only on a Mac whose `engine.info` says it takes a side chat from a device (`sideChat`, a number). None of its requests goes through the conversation's ordinary transport or the Outbox: they go by `Hub/SideChatRequests.swift` alone, on the connection they were made on. Its id never goes in `conversations.shown`: `ConversationShown` leaves it out, `EngineSession` keeps it from the idle sweep while its sheet shows it, as it keeps Quick Ask's conversation, and Done or a swipe closes its subscription. Until it is built, what is above holds.
+
 ### On the Dashboard
 
 | Control or reading | What it does |
@@ -280,6 +284,8 @@ session.start(try #require(ReplayTransport.recording()), as: .connected(.home))
 ```
 
 Run them all with `xcodebuild test` and the same arguments as `build` above, or one suite with `-only-testing:pi2Tests/NeedsTests`. No test may depend on how fast the Mac is: wait for a condition with a generous limit, never for a fixed time.
+
+When a test needs an operation to stay in flight, hold the stand-in's answer until the test is ready to release it. To test expiry, use a scripted clock or pass a short bound; only wait out the product's real bound when that duration is itself what the test proves.
 
 ## Shortcuts and Siri
 

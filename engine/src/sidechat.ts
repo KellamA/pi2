@@ -22,11 +22,12 @@
 // Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
 // devices.ts): key shapes, and the values of the secrets the engine knows, masked as it is given, then cut.
 
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
 	type AgentChange,
+	AgentDoc,
 	type CommitChange,
 	type Conversation,
 	type ConversationId,
@@ -35,6 +36,7 @@ import {
 	type EntryRecord,
 	InboxDoc,
 	ResetEntry,
+	type RunFailure,
 	section,
 	type SubmissionId,
 	type ToolExecutionApi,
@@ -50,6 +52,7 @@ import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { pullLines } from "./github.ts";
 import { Memory, type MemoryDoc } from "./knowledge.ts";
+import { sideChatFileRoot } from "./look.ts";
 import { CATCH_UP_ENTRY, orchestratorStanding, STATE_ENTRY, type Standing, stateNow } from "./orchestrator.ts";
 import { projectNotesFor } from "./projectnotes.ts";
 import { projectRulesSection } from "./projectrules.ts";
@@ -67,17 +70,15 @@ import { readWork } from "./work.ts";
 /** The brief's entry: `{ at, conversation }`, read by the model just before the question it is in front of (6.7). */
 export const BRIEF_ENTRY = "pi2.sideChatBrief";
 export const SIDE_CHAT_TITLE = "Side chat";
-/** Its tool registrations (6.7, "Its tools"). At use the engine takes file reading away at access None. */
-export const SIDE_CHAT_TOOLS: readonly string[] = ["read", "list_files", "find_files", "search_files", "project_read"];
-/** The tools a side chat is offered, by name: main.ts gives it these wherever it would give an agent's (`syncTools`). */
-export const sideChatTools = (): string[] => [...SIDE_CHAT_TOOLS];
+/** The tools a side chat can have, by name. At use the engine also checks the orchestrator's file access. */
+export const sideChatTools = (files: boolean): string[] => files ? ["read", "list_files", "find_files", "search_files", "project_read"] : ["project_read"];
 
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
 export const isOpenSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined;
 
-/** No files when the agent or its current conversation lacks file reach, or when the file-tool group is off. */
-export const sideChatFileAccess = (agent: AgentProfile | undefined, current: Meta | undefined): boolean =>
-	agent !== undefined && agent.removedAt === undefined && agent.access !== "none" && current?.access !== "none" && !agent.toolsOff?.includes("files");
+/** No files without a folder, when the agent or its current conversation lacks file reach, or when the file-tool group is off. */
+export const sideChatFileAccess = (files: boolean, agent: AgentProfile | undefined, current: Meta | undefined): boolean =>
+	files && agent !== undefined && agent.removedAt === undefined && agent.access !== "none" && current?.access !== "none" && !agent.toolsOff?.includes("files");
 
 /** Checked both before a device looks up a submission and before any handler acts on one. SQLite can coerce IDs. */
 export const isSubmissionId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
@@ -131,7 +132,7 @@ const KEPT_LINES = 3_000;
 
 type Parts = {
 	/** The side chat's tools, as registered: `sideChatTools()`'s names made tools. */
-	tools(): ToolRegistration[];
+	tools(files: boolean): ToolRegistration[];
 	/** The model and thinking level the project's orchestrator would take at its next message (6.7, "Its model"). */
 	orchestrator(projectId: string): { model: ModelRef; thinkingLevel: string | null };
 	/** Where a side chat of a project with no folder works: the data folder's `workspace`. */
@@ -764,14 +765,23 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	const known = openOf(engine!.library().conversations, projectId);
 	if (known !== undefined) return { id: known, made: false };
 	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
+	const folder = liveProjectOf({ projects: allProjects() }, projectId).folder;
+	let root: string | null = null;
+	if (folder !== null) {
+		try {
+			root = realpathSync.native(folder);
+		} catch {
+			// A missing or unmounted folder must not stop the side chat or give it another folder to read.
+		}
+	}
 	const { model, thinkingLevel } = sideChatNext(projectId).next;
 	const change: AgentChange = {
 		model,
 		thinkingLevel: thinkingLevel as never,
 		instructions: null,
-		tools: parts.tools() as never,
-		// The folder the project has as the side chat is made; a new one works in the new folder (6.7).
-		cwd: project.folder ?? parts.workspace,
+		tools: parts.tools(root !== null) as never,
+		// The workspace fallback is used by the conversation, but never grants file tools.
+		cwd: folder ?? parts.workspace,
 		maxTurns: null,
 	};
 	const now = Date.now();
@@ -781,11 +791,12 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 				ownership: { kind: "ownerless" },
 				agent: change,
 				init: async (tx, id) => {
-					liveProjectOf(await tx.doc(Projects), projectId);
+					const current = liveProjectOf(await tx.doc(Projects), projectId);
 					const conversations = (await tx.doc(Library)).conversations;
 					const there = openOf(conversations, projectId);
 					if (there !== undefined) throw new Found(there);
-					conversations[String(id)] = { title: SIDE_CHAT_TITLE, renamed: true, createdAt: now, updatedAt: now, access: "read", sideChat: { projectId } };
+					if (current.folder !== folder) throw new Error("The project's folder changed while opening the side chat. Try again.");
+					conversations[String(id)] = { title: SIDE_CHAT_TITLE, renamed: true, createdAt: now, updatedAt: now, access: "read", sideChat: { projectId, root } };
 				},
 			},
 			engine!.context(),
@@ -894,6 +905,20 @@ export const modelShown = (model: ModelRef | null | undefined): ModelRef | null 
 export function noModelWords(text: string | null | undefined, meta: Meta | undefined): string | undefined {
 	if (typeof text !== "string" || !text.includes(NO_MODEL_NAMED)) return undefined;
 	return meta?.deleted === true || meta?.archivedAt !== undefined ? NO_SIDE_CHAT_MODEL_THEN : NO_SIDE_CHAT_MODEL;
+}
+
+/** The unavailable model is the one pi durable named, not the agent's model, which can change before another question is taken. */
+function staleModelFailure(failure: Pick<RunFailure, "reason" | "detail"> | undefined, meta: Meta) {
+	if (failure?.reason !== "no_model" || failure.detail === undefined) return {};
+	// The provider is before the first slash; model IDs can themselves contain slashes.
+	const named = /^Model ([^/]+)\/(.+) is not available$/.exec(failure.detail);
+	if (named === null) return {};
+	const model = { provider: named[1]!, modelId: named[2]! };
+	if (isNoModel(model) || isOffered(model)) return {};
+	const detail = isOpenSideChat(meta)
+		? "The side chat's model is no longer offered: choose another in the menu below, or sign in to its provider again in Settings › Providers, then ask again."
+		: "The side chat's model was no longer offered when this was asked.";
+	return { failure: { reason: failure.reason, detail } };
 }
 
 /**
@@ -1163,16 +1188,21 @@ export const sideChat: Feature = (given, running) => {
 				const name = agent?.name ?? "an agent that was deleted";
 				const memory = await input.read.snapshot(Memory, context);
 				const current = project.conversation === null ? undefined : running.library().conversations[String(project.conversation)];
-				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), sideChatFileAccess(agent, current));
+				const own = await input.read.snapshot(AgentDoc, input.conversationId, context);
+				const files = parts !== undefined && sideChatFileAccess(sideChatFileRoot(meta.sideChat, own?.cwd, parts.workspace) !== null, agent, current);
+				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), files);
 			}),
 		],
 		// Where its next question's model comes from, and a model chosen that is not offered now, for the pane (#1347).
 		// `next` is what its next question runs on, not what an answer being written runs on, which `agent.model` says then.
 		// The stand-in model's failures are said in words where any conversation's state is made (conversationevents.ts).
-		state: (_view, meta) => {
-			if (meta?.sideChat === undefined || meta.deleted === true || meta.archivedAt !== undefined || parts === undefined) return {};
+		state: (view, meta) => {
+			if (meta?.sideChat === undefined) return {};
+			const { runFailure } = (view.docs["pi.live"] ?? {}) as { runFailure?: Pick<RunFailure, "reason" | "detail"> };
+			const failure = staleModelFailure(runFailure, meta);
+			if (!isOpenSideChat(meta) || parts === undefined) return failure;
 			const { next, from, gone } = sideChatNext(meta.sideChat.projectId);
-			return { sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } } };
+			return { ...failure, sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } } };
 		},
 		// Every change of a provider is announced through here too: the count moves (again, for those main.ts moved first).
 		providersChanged: () => {

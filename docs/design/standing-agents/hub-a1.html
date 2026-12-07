@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Leads and teams — A1: the tree in the sidebar</title>
+<link rel="stylesheet" href="mac.css"></head>
+<body>
+<header>
+  <div class="crumbs"><a href="index.html">Leads and teams — drawings</a> › A1</div>
+  <h1>A1 · The hub, with the tree in the sidebar</h1>
+  <p>The two-repository example. “Shop” has the Orchestrator at the top, two team leads under it, Web (the front end's repository) and API (the back end's), and a watcher, Feedback. The sidebar shows the tree under the project, each lead with its working agents beneath it; the board's new Teams tab gives the numbers. The person asked for saved carts; the Orchestrator handed one part to each lead.</p>
+</header>
+<section class="screen">
+<div class="win">
+  <div class="body">
+    <div class="side">
+      <div class="row" style="padding:2px 4px 10px"><div class="lights"><i></i><i></i><i></i></div></div>
+      <div class="seg2"><span class="on">Projects</span><span>Chat</span></div>
+      <div class="search">Search projects and work<span class="sp"></span>⌘K</div>
+      <div class="it"><span class="n">Dashboard</span></div>
+      <div class="lbl">Projects<span class="sp"></span>＋</div>
+      <div class="it on"><span class="av a1">S</span><span class="n b">Shop</span><span class="sp"></span><span class="tag warn">2 need you</span></div>
+      <div class="subit l1"><span class="chev">▾</span><span class="av s a2">W</span><span class="n b">Web</span><span class="sp"></span><span class="spin"></span></div>
+      <div class="subit l2"><span class="spin"></span><span class="n">#212 Saved carts screen<span class="line2">Worker · web/saved-carts +214 −12</span></span></div>
+      <div class="subit l2"><span class="dot warn"></span><span class="n">#209 Empty basket copy<span class="line2">Worker · waits for you</span></span></div>
+      <div class="subit l1"><span class="chev">▾</span><span class="av s a3">A</span><span class="n b">API</span><span class="sp"></span><span class="dot"></span></div>
+      <div class="subit l2"><span class="spin"></span><span class="n">#91 Review: saved carts endpoint<span class="line2">Reviewer · api/saved-carts +388 −40</span></span></div>
+      <div class="subit l1"><span class="chev"></span><span class="av s a5">F</span><span class="n"><b>Feedback</b><span class="line2">watcher · next look 09:40</span></span><span class="sp"></span><span class="dot"></span></div>
+      <div class="subit l1 t3"><span class="chev"></span><span class="n">3 finished today…</span></div>
+      <div class="it"><span class="av a2">P</span><span class="n">Personal site</span><span class="sp"></span><span class="tag">idle</span></div>
+      <div class="it"><span class="av a4">T</span><span class="n">Taxes 2026</span><span class="sp"></span><span class="tag">idle</span></div>
+      <div class="lbl">Shared</div>
+      <div class="it"><span class="n">Templates</span><span class="sp"></span><span class="t3 sm">7</span></div>
+      <div class="it"><span class="n">Activity</span></div>
+      <div class="it"><span class="n">Usage</span></div>
+      <div class="it"><span class="n">Archive</span></div>
+      <div class="foot row"><span>Settings</span></div>
+    </div>
+    <div class="main">
+      <div class="hubbar">
+        <span class="av a1 big">S</span>
+        <div class="col"><span class="b" style="font-size:15px;line-height:1.2">Shop</span><span class="t3 mono" style="font-size:10.5px">~/code/shop · its work kept by pi²</span></div>
+        <span class="pill">Orchestrator · Opus ▾</span>
+        <span class="sp"></span>
+        <span class="t2 sm">Week</span><span class="sm">41%</span>
+      </div>
+      <div class="cols">
+        <div class="chat">
+          <div class="scroll">
+            <div class="u">Add saved carts: people should be able to keep a basket for later.</div>
+            <div class="a">Two parts, one for each team. API needs an endpoint first; Web builds the screen on it. I've put the shape in the shared contract so both work from the same thing.</div>
+            <div class="sub team"><div class="row"><span class="tag acc">Message</span><span class="b">To API</span><span class="t3 sm">hand-off h12</span><span class="sp"></span><span class="t3 sm">09:02</span></div><div class="t2 sm">Saved carts endpoint, as in api-contract.md § Saved carts. Report when merged.</div></div>
+            <div class="sub team"><div class="row"><span class="tag acc">Message</span><span class="b">To Web</span><span class="t3 sm">hand-off h13</span><span class="sp"></span><span class="t3 sm">09:02</span></div><div class="t2 sm">Saved carts screen. Build against the contract; it can merge once API reports h12 done.</div></div>
+            <div class="a">Both have it. I'll tell you when each part is in.</div>
+            <div class="fold">› pi² told the orchestrator what changed (2): Feedback proposed 2 items at 08:51 · the person wrote to Web</div>
+            <div class="sub" style="border-left-color:var(--out)"><div class="row"><span class="tag out">Look-over</span><span class="t2 sm">pi² ran a look-over of Feedback's 2 proposals: filed 1 as Shop #31, left 1 for the person.</span></div><div class="t3 xs">Its words stay in the look-over turn, under Feedback on the Teams tab.</div></div>
+            <div class="sub rep"><div class="row"><span class="tag ok">Report</span><span class="b">From API</span><span class="t3 sm">on h12 · done</span><span class="sp"></span><span class="t3 sm">11:40</span></div><div class="t2 sm">Endpoint merged in acme/shop-api PR #91, with tests. The contract is unchanged.</div><div class="t3 xs" style="margin-top:4px">pi² sees: acme/shop-api #88 done · PR #91 merged, checks passed</div></div>
+            <div class="a">API's part is in. I've told Web it can merge.</div>
+            <div class="sub team"><div class="row"><span class="tag acc">Message</span><span class="b">To Web</span><span class="t3 sm">on h13</span><span class="sp"></span><span class="t3 sm">11:41</span></div><div class="t2 sm">API's endpoint is merged (acme/shop-api PR #91). Go ahead.</div></div>
+          </div>
+          <div class="comp">Message the Orchestrator…</div>
+        </div>
+        <div class="board">
+          <div class="row"><div class="tabs"><span>Now</span><span class="on">Teams</span><span>Work</span><span>Agents</span><span>Rules</span><span>Notes</span><span>Branches</span><span>Settings</span></div><span class="sp"></span><span class="btn sm pri">New Lead…</span></div>
+          <div class="list">
+            <table class="tight">
+              <tr><th>Lead</th><th>Doing</th><th class="num">Needs you</th><th>Its work</th><th class="num">Today: lead · team</th></tr>
+              <tr><td><div class="row"><span class="av s a1">O</span><span class="b">Orchestrator</span></div></td><td class="t2">idle</td><td class="num">—</td><td class="t2 sm">5 open</td><td class="num">$1.84 · $7.60</td></tr>
+              <tr class="l1"><td><div class="row"><span class="av s a2">W</span><div class="col"><span class="b">Web</span><span class="t3 xs">acme/shop-web</span></div></div></td><td><div class="row"><span class="spin"></span><span class="t2 sm">2 working</span></div></td><td class="num"><span class="tag warn">1</span></td><td class="t2 sm">9 open · 1 PR</td><td class="num">$0.62 · $3.10</td></tr>
+              <tr class="l1"><td><div class="row"><span class="av s a3">A</span><div class="col"><span class="b">API</span><span class="t3 xs">acme/shop-api</span></div></div></td><td class="t2 sm">1 working</td><td class="num">—</td><td class="t2 sm">4 open · 1 PR</td><td class="num">$0.48 · $2.25</td></tr>
+              <tr class="l1"><td><div class="row"><span class="av s a5">F</span><div class="col"><span class="b">Feedback</span><span class="tag out" style="align-self:flex-start">watcher</span></div></div></td><td class="t2 sm">asleep · woken 6 times</td><td class="num">—</td><td class="t2 sm">1 left for you</td><td class="num">$0.41</td></tr>
+            </table>
+          </div>
+          <div class="h4">Hand-offs open</div>
+          <div class="list">
+            <div class="r"><span class="tag acc">h13</span><div class="grow"><div class="ell">Orchestrator → Web · Saved carts screen · open 2 h 40 min</div><div class="t3 xs">pi² sees: acme/shop-web #212 in progress · PR #118 checks passing, not merged</div></div></div>
+          </div>
+          <div class="h4">Left for you · from Feedback <span class="tag out">outside text</span></div>
+          <div class="prop"><div class="row"><span class="b">A partnership offer: discount codes</span><span class="sp"></span><span class="t3 sm">1 message</span></div><div class="t2 sm">A company offers to list Shop's discount codes on its site. Proposed for Shop's list; the look-over left it for you.</div><div class="row t3 sm"><span>Only you and the look-over turn read these words.</span><span class="sp"></span><span class="btn sm">Drop</span><span class="btn sm">Edit…</span><span class="btn sm pri">File it</span></div></div>
+          <div class="row t3 sm"><span>Look-over turns today: 2 · filed 3, dropped 1, left 1</span><span class="sp"></span><span style="color:var(--acc)">Read them ›</span></div>
+          <div class="h4">Needs you</div>
+          <div class="need"><div class="row"><span class="tag warn">Approval</span><span class="b sm">Web › Worker asks</span><span class="t3 sm">#209 Empty basket copy</span></div><div class="mono">npm run e2e -- --update-snapshots</div><div class="row"><span class="btn pri sm">Allow</span><span class="btn sm">Deny</span></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="notes">
+  <div><b>The tree is where the person already looks</b>Under the project, the leads; under each lead, its working agents, with their branch and change as today. A watcher is marked “watcher” wherever it shows.</div>
+  <div><b>One row per lead</b>The Teams tab rolls up each team: what it does, what it needs from you, who works, its work list, its spending today. Clicking a lead opens its conversation in a pane; its name opens its page.</div>
+  <div><b>Talking down and up</b>The Orchestrator's messages to its leads and their reports are rows of their own in its conversation, each with its hand-off number. Beside a report, what pi² can see for itself: the items and pull requests it names, merged or not.</div>
+  <div><b>A watcher's words stay out</b>The Orchestrator is told only that Feedback proposed, and what its look-over turn decided, in pi²'s words. What the turn left for you waits here, and under Needs you.</div>
+  <div><b>Spending</b>Each lead's own spending today, and its whole team's. Each agent's is on the lead's page, the Dashboard and Usage.</div>
+  <div><b>Who asks</b>A card names the team and the agent: “Web › Worker asks”.</div>
+</div>
+</section>
+</body></html>

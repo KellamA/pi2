@@ -949,9 +949,9 @@ export class Providers {
 
 	/**
 	 * Asks a built-in provider which models its key or sign-in can use, with that credential, and keeps what it says of
-	 * each for adding one. A provider whose catalog the library refreshes itself has it refreshed first.
+	 * each for adding one. `catalogPublished` is called when the library's refreshed catalog is in use, before listing.
 	 */
-	async askProvider(providerId: string, signal: AbortSignal = new AbortController().signal): Promise<Listing> {
+	async askProvider(providerId: string, signal: AbortSignal = new AbortController().signal, catalogPublished?: () => void): Promise<Listing> {
 		const catalog = this.#catalog(providerId);
 		const check = await this.models.checkAuth(providerId).catch(() => undefined);
 		if (check === undefined) throw new Error(`Sign in to ${catalog.name} or add its key first.`);
@@ -962,7 +962,12 @@ export class Providers {
 			const failed = result.errors.get(providerId);
 			if (failed !== undefined) throw new Error(`${catalog.name} could not be asked for its list: ${failed.message}`);
 			refreshed = true;
-			this.giveWay();
+			try {
+				this.giveWay();
+			} finally {
+				// The catalog is already in use, even if forgetting a model added by hand could not be saved.
+				catalogPublished?.();
+			}
 		}
 		const lister = listerFor(providerId, catalog.name, catalog.getModels(), check.type, undefined);
 		let listed: ListedModel[] = [];
