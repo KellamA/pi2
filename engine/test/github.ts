@@ -21,6 +21,7 @@ const state = join(ghFolder, "state.json");
 const shim = join(ghFolder, "gh");
 // Each says its process id first, which `exec` keeps, so that the test can wait for the last of them to end (#707).
 const mergeGate = join(ghFolder, "merge-check");
+const finishGate = join(ghFolder, "finish-check");
 writeFileSync(shim, `#!/bin/sh
 echo $$ >> '${state}.started'
 if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; then
@@ -28,6 +29,13 @@ if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; th
     if mkdir '${mergeGate}/first' 2>/dev/null; then :
     elif mkdir '${mergeGate}/second' 2>/dev/null; then
         while [ -d '${mergeGate}' ] && [ ! -f '${mergeGate}/go' ]; do sleep 0.05; done
+    fi
+fi
+if [ "$1" = issue ] && [ "$2" = view ] && [ -f '${finishGate}/number' ] && [ "$3" = "$(cat '${finishGate}/number')" ]; then
+    # Hold the backend's read after work has checked the switch and before its first intent.
+    if mkdir '${finishGate}/first' 2>/dev/null; then :
+    elif mkdir '${finishGate}/second' 2>/dev/null; then
+        while [ -d '${finishGate}' ] && [ ! -f '${finishGate}/go' ]; do sleep 0.05; done
     fi
 fi
 GH_STAND_IN_STATE='${state}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
@@ -903,6 +911,61 @@ try {
 	await client.until("attached again", () => client.github(projectId)?.state === "ok");
 	assert.equal(client.github(projectId).repository.name, "widgets");
 	step("detaching goes back to the list kept by pi², and attaching again reads it again");
+
+	// CloseWork is checked in the first intent. Once Done is posted, finish the same action's labels and close.
+	const closeWork = (on: boolean) => client.call("projects.set", { id: projectId, settings: { withoutAsking: { closeWork: on } } });
+	const id = filedId(await client.work(worker, "file", { title: "Finish as one action" }));
+	said(await client.work(worker, "take", { id }));
+	const finishing = () => widgets().issues.find((one) => one.number === id);
+	await closeWork(true);
+	mkdirSync(finishGate);
+	writeFileSync(join(finishGate, "number"), String(id));
+	const beforeFinish = structuredClone(finishing());
+	const early = client.work(worker, "finish", { id, text: "Too early" });
+	try {
+		await until("finish preflight has passed", () => existsSync(join(finishGate, "second")));
+		await closeWork(false);
+	} finally {
+		writeFileSync(join(finishGate, "go"), "");
+	}
+	refusal(await early, /The project's permission changed/);
+	assert.deepEqual(finishing(), beforeFinish, "narrowing before the first intent writes nothing");
+	step("Close work off before the first finish intent refuses without touching the issue");
+
+	const whileGhWaits = async (name: string, match: string, when: "before" | "after", run: () => ReturnType<Client["work"]>, drift: () => Promise<unknown>) => {
+		changeStandIn((whole) => { whole.block = { name, match, when }; });
+		const pending = run();
+		try {
+			await until(`the stand-in holds ${name}`, () => existsSync(`${state}.blocked.${name}`));
+			await drift();
+		} finally {
+			writeFileSync(`${state}.release.${name}`, "");
+			changeStandIn((whole) => { delete whole.block; });
+		}
+		return pending;
+	};
+	await closeWork(true);
+	const done = await whileGhWaits("after-done", "Done.** Checked", "after", () => client.work(worker, "finish", { id, text: "Checked" }), async () => {
+		assert.match(finishing().comments.at(-1).body, /Done\.\*\* Checked/);
+		assert.equal(finishing().state, "OPEN");
+		await closeWork(false);
+	});
+	assert.match(said(done), /^Finished /);
+	assert.equal(finishing().state, "CLOSED", "narrowing after Done does not strand the issue open");
+	assert.ok(!finishing().labels.some((label: any) => label.name === "in_progress"));
+	step("Close work off after Done still lets that finish close the issue and remove the status label");
+
+	// These actions have no switch: after the initial read but before the first intent, remove the caller's write access.
+	await client.call("conversation.open", { id: fresh });
+	const access = (value: string) => client.call("conversation.configure", { id: fresh, access: value });
+	for (const action of ["edit", "reopen"] as const) {
+		await access("ask");
+		const prior = structuredClone(finishing());
+		const attempted = await whileGhWaits(action, `issue view ${id} --repo`, "before", () => client.work(fresh, action, { id, ...(action === "edit" ? { title: "Do not edit" } : {}) }), () => access("read"));
+		assert.equal(attempted.isError, true, `${action} must recheck standing in its first intent: ${attempted.text}`);
+		assert.deepEqual(finishing(), prior, `${action} writes nothing after access narrowed`);
+	}
+	step("edit and reopen recheck the caller in their first intents, even without a switch");
 } finally {
 	client.close();
 	await stop(engine);

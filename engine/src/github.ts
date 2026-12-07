@@ -980,13 +980,13 @@ async function run(project: Project, intent: Intent): Promise<unknown> {
  * Write to GitHub through intent `id` (3.11): recorded, made, marked. Found done already, it answers what it made; found
  * pending, it is looked for first; found unknown, nothing is written and the call is told so.
  */
-async function write(project: Project, id: string, kind: WriteKind, args: Record<string, unknown>, check?: (tx: Tx) => Promise<void>): Promise<unknown> {
+async function write(project: Project, id: string, kind: WriteKind, args: Record<string, unknown>, check?: (tx: Tx, entry: GithubDoc["projects"][string]) => Promise<void>): Promise<unknown> {
 	return locked(id, async () => {
 		const prior = await commit(async (tx) => {
 			const entry = await entryIn(tx, project);
 			const intent = entry.intents[id];
 			if (intent === undefined || intent.state === "failed") {
-				await check?.(tx);
+				await check?.(tx, entry);
 				entry.intents[id] = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
 				return undefined;
 			}
@@ -1115,12 +1115,21 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		if (by.kind === "agent" && !sameRepository(repositoryOf(live.project), repositoryOf(given))) throw new Error(PERMISSION_CHANGED);
 		return live;
 	};
-	const checkIntent = async (tx: Tx) => { await checkWriter(tx); };
 	const { project, agents } = copy(await commit(async (tx) => copy(await checkWriter(tx))));
 	const names = (agentId: string) => agents[agentId]?.name ?? agentId;
 	const keys = keysOf(project, call?.api.callId ?? randomUUID());
 	const step = keys.step;
 	const base = { call: keys.call, by };
+	const checkIntent = async (tx: Tx, entry: GithubDoc["projects"][string]) => {
+		// The durable first intent admits this call, not the next call. Finish its bookkeeping even if the switch turns off.
+		if (!Object.values(entry.intents).some((intent) => intent.args.call === keys.call)) {
+			await checkWriter(tx);
+			return;
+		}
+		const live = (await tx.doc(Projects)).projects[project.id];
+		if (live?.repository == null || live.deletedAt !== undefined || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
+		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+	};
 	await readMirror();
 	const resuming = Object.values(intentsOf(project)).some((intent) => intent.args.call === keys.call);
 	await ensureLabels(project);
@@ -1244,7 +1253,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		case "reopen": {
 			await labels("open");
 			const now = await viewIssue(project, number!);
-			if (now.state.toUpperCase() === "CLOSED") await write(project, step("reopen"), "issue.reopen", { ...base, number, summary: `reopening #${number}` });
+			if (now.state.toUpperCase() === "CLOSED") await write(project, step("reopen"), "issue.reopen", { ...base, number, summary: `reopening #${number}` }, checkIntent);
 			break;
 		}
 		case "note":
@@ -1257,7 +1266,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			const tail = MARKER.exec(body)?.[0];
 			const edited = publicText(`${head}${after.text}${tail === undefined ? "" : `\n\n${tail}`}`);
 			const title = publicText(after.title);
-			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` });
+			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` }, checkIntent);
 			break;
 		}
 		case "classify":
