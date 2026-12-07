@@ -285,7 +285,7 @@ struct SentMessageTests {
         #expect(RootView.outboxShows(outbox.items))
 
         // Sent again and taken: it leaves the Outbox, and its chip goes; the conversation shows it from then on.
-        try outbox.sendAgain(item.id)
+        try outbox.sendAgain(#require(outbox.shown.first))
         mac.otherwise = .takes
         _ = await outbox.send(through: mac)
         #expect(outbox.items.isEmpty)

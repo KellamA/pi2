@@ -394,6 +394,10 @@ struct MailboxCourier: OutboxCourier {
     }
 
     func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+        await deliver(item, faceIDUntil: nil)
+    }
+
+    func deliver(_ item: OutboxItem, faceIDUntil: ContinuousClock.Instant?) async -> OutboxDelivery {
         guard isOpen() else { return .notCarried(Self.relayDidNotTake) }
         guard let id = ItemID(item.id), let params = try? JSON.parse(Data(item.params.utf8)),
               let writerKey = try? recordKey() else { return .notCarried(Self.cannotSign) }
@@ -403,7 +407,8 @@ struct MailboxCourier: OutboxCourier {
             // Sealed before, by the same presence key: the same bytes again, with no new signature (#1254).
             sealed = before
         } else {
-            switch await seal(item, id: id, params: params, writerKey: writerKey, presenceDER: presenceDER) {
+            let prompt = faceIDUntil.map { PresencePromptPermission.mailbox(until: $0) } ?? .none
+            switch await seal(item, id: id, params: params, writerKey: writerKey, presenceDER: presenceDER, prompt: prompt) {
             case .success(let made):
                 sealed = made
                 self.sealed?.keep(made, for: item.id, presenceKey: presenceDER)
@@ -428,7 +433,8 @@ struct MailboxCourier: OutboxCourier {
     /// The request item for `item`, signed by the device key and the session's presence key, padded and sealed for the
     /// Mac.
     private func seal(
-        _ item: OutboxItem, id: ItemID, params: JSONValue, writerKey: P256.KeyAgreement.PrivateKey, presenceDER: Data
+        _ item: OutboxItem, id: ItemID, params: JSONValue, writerKey: P256.KeyAgreement.PrivateKey, presenceDER: Data,
+        prompt: PresencePromptPermission
     ) async -> Result<Data, NotSealed> {
         do {
             // The presence signature is the session's, made asynchronously (4.3): the item is made first with throwaway
@@ -443,7 +449,7 @@ struct MailboxCourier: OutboxCourier {
             // one length, so the draft's size is the item's.
             guard draft.plaintext.count + RelayLimits.minItem <= SealedItem.maxLength else { return .failure(NotSealed(words: Self.tooLong)) }
             let text = Data(draft.statement.text.utf8)
-            let signature = try await keys.presence.signPresence(text)
+            let signature = try await keys.presence.signPresence(text, prompt: prompt)
             guard let presenceKey = PublicKeys.signingKey(fromBase64URL: Base64URL.encode(presenceDER)) else {
                 return .failure(NotSealed(words: Self.cannotSign))
             }
