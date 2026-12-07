@@ -300,6 +300,48 @@ struct MailboxTests {
 
     // MARK: - The item memory across launches (#1254, item 28)
 
+    @Test func itemsRefusedForAgeDoNotWriteTheMemory() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let mailbox = phone.mailbox()
+        let pending = try phone.outbox.add("abort", ["id": 1])
+        let receipt = Self.receipt(pending.id, method: "abort")
+        let current = try Self.item(phone, body: Self.receipt(ItemID.random().text))
+
+        // Each take writes this file at most once, atomically, replacing its inode if it does.
+        let path = phone.folder.url.appending(path: PhoneStore.memoryFile).path
+        func fileNumber() throws -> NSNumber? {
+            guard phone.folder.has(PhoneStore.memoryFile) else { return nil }
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            return try #require(attributes[.systemFileNumber] as? NSNumber)
+        }
+        var previous = try fileNumber()
+        var writes = 0
+        func take(_ items: [RelayMailItem]) throws -> MailboxKept {
+            let result = try mailbox.keep(RelayTaken(items: items, state: nil, repeats: 0), mac: phone.mac)
+            let next = try fileNumber()
+            if next != previous { writes += 1 }
+            previous = next
+            return result
+        }
+
+        #expect(try take([current]).remember == [current])
+        #expect(writes == 1)
+        let original = phone.store.itemMemory
+        let date = phone.store.manifest.itemMemoryAt
+        phone.clock.advance(1)
+        for _ in 0..<3 {
+            let old = try Self.item(phone, body: receipt, at: phone.clock.date.addingTimeInterval(-PhoneMailbox.oldest - 1))
+            let ahead = try Self.item(phone, body: receipt, at: phone.clock.date.addingTimeInterval(PhoneMailbox.ahead + 60))
+            let refused = try take([old, ahead])
+            #expect(refused.done == [old.id, ahead.id] && refused.remember.isEmpty && !refused.genuine)
+        }
+        #expect(writes == 1, "only the current item wrote memory")
+        #expect(mailbox.counts.stale == 6)
+        #expect(phone.store.itemMemory == original && phone.store.manifest.itemMemoryAt == date)
+        #expect(phone.outbox.items == [pending])
+    }
+
     /// What a take kept is remembered in the store before `keep` returns, so before anything is acknowledged, and a
     /// relaunch remembers it: the relay handing it over again is acknowledged, and nothing is acted on again.
     @Test func whatWasKeptIsRememberedAcrossALaunch() async throws {

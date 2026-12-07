@@ -193,8 +193,10 @@ final class PhoneMailbox {
                 kept.done.insert(item.id)
                 continue
             }
-            if try keepOpened(opened, at: date) { kept.genuine = true }
             kept.done.insert(item.id)
+            // The age check already refuses these: acknowledging them must not refresh the memory on disk.
+            guard isCurrent(opened, at: date) else { continue }
+            if try keepOpened(opened) { kept.genuine = true }
             kept.remember.append(item)
             // Full of ids younger than 25 hours, it takes no more: those items are only not guarded against a repeat
             // (remotekit.md).
@@ -204,7 +206,7 @@ final class PhoneMailbox {
             // The state's slot holds a state and nothing else: another item there was moved by the relay, which could
             // otherwise hand the same genuine receipt in it at every take, past the item memory.
             if let opened = Self.open(state.item, id: state.id, key: key, mac: mac), opened.kind == "state" {
-                if try keepOpened(opened, at: date) { kept.genuine = true }
+                if isCurrent(opened, at: date), try keepOpened(opened) { kept.genuine = true }
             } else {
                 counts.dropped += 1
             }
@@ -229,10 +231,7 @@ final class PhoneMailbox {
         return kept
     }
 
-    /// An item opened and verified, kept as its kind says. True when it changed something: a receipt that settled an
-    /// item the Outbox held, a state whose number rose. What changed nothing (a receipt for an item gone, the same state
-    /// again, a kind not acted on) is acknowledged all the same, but does not count as new for the take's pause.
-    private func keepOpened(_ item: MacItem, at date: Date) throws -> Bool {
+    private func isCurrent(_ item: MacItem, at date: Date) -> Bool {
         let at = Date(timeIntervalSince1970: TimeInterval(item.at) / 1000)
         // Older than a day and an hour, or dated more than an hour ahead of this phone's clock, as the push path refuses
         // a push (docs/iphone.md 7): the 25 hours the item memory covers then mean what they say.
@@ -240,6 +239,13 @@ final class PhoneMailbox {
             counts.stale += 1
             return false
         }
+        return true
+    }
+
+    /// An item opened, verified and checked for age, kept as its kind says. True when it changed something: a receipt
+    /// that settled an item the Outbox held, or a state whose number rose. What changed nothing does not count as new
+    /// for the take's pause.
+    private func keepOpened(_ item: MacItem) throws -> Bool {
         switch item.kind {
         case "receipt":
             guard let receipt = MacReceipt(item.body) else {
