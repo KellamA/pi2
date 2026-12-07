@@ -81,8 +81,50 @@ struct PhoneLogTests {
         #expect(transport.asked.map { $0.params["before"] as? Double } == [nil, 2000, 1000])
         transport.refusal = "Open pi² with Face ID."
         await book.load(session.engine)
-        #expect(book.problem == "Open pi² with Face ID.")
+        #expect(book.problem == "Your Mac did not send this iPhone’s log: Open pi² with Face ID.")
         #expect(book.entries.count == 3, "what was read stays shown")
+        #expect(book.state(ready: true, outOfReach: false) == .entries, "under the words of the read that failed")
+    }
+
+    /// Found in the demo's picture (#1363): the screen opened before its session answered showed the client's "The engine
+    /// is not running yet." and "Reading it from your Mac…" together, and read no more. A read that fails shows its words
+    /// alone, with Try again; the next read clears them as it starts, and the first page then shows.
+    @Test func aFailedReadShowsWhyAloneAndTheNextReadClearsIt() async throws {
+        let transport = PhoneLogTransport()
+        let session = AppSession()
+        session.start(transport, as: .connected(.home))
+        #expect(try await eventually { session.engine.status == .connected })
+        let book = PhoneLogBook()
+        transport.refusal = "Unknown method: devices.selfLog"
+        await book.load(session.engine)
+        let words = "Your Mac did not send this iPhone’s log: Unknown method: devices.selfLog"
+        #expect(book.problem == words)
+        #expect(book.state(ready: true, outOfReach: false) == .failed(words), "the refusal, and no Reading… with it")
+        transport.refusal = nil
+        transport.holding = true
+        let again = Task { await book.load(session.engine) }
+        #expect(try await eventually { book.loading })
+        #expect(book.problem == nil, "the old words go as the next read starts")
+        #expect(book.state(ready: true, outOfReach: false) == .reading)
+        transport.release()
+        await again.value
+        #expect(book.problem == nil && book.state(ready: true, outOfReach: false) == .entries)
+        #expect(book.entries.map(\.at) == [3000, 2000])
+    }
+
+    /// A read the Mac never answered (a client not connected yet, a connection gone) is said as the pull request page
+    /// says the Mac cannot be reached, never in the client's own words; before any read, the screen waits, or says so.
+    @Test func aReadNeverAnsweredIsSaidAsTheOtherScreensSayIt() async {
+        let book = PhoneLogBook()
+        #expect(book.state(ready: false, outOfReach: false) == .waiting)
+        #expect(book.state(ready: false, outOfReach: true) == .unreachable)
+        #expect(book.state(ready: true, outOfReach: false) == .reading)
+        // A session never started: its client refuses every call, unanswered.
+        await book.load(AppSession().engine)
+        #expect(book.problem == PhoneLogWords.unreachable)
+        #expect(book.problem?.contains("engine") == false)
+        #expect(book.state(ready: false, outOfReach: false) == .failed(PhoneLogWords.unreachable))
+        #expect(PhoneLogWords.unreachable == "Your Mac can't be reached: this iPhone’s log shows once it is.")
     }
 
     /// The demo's answer, as the engine answers a phone: its own entries, newest first, every kind the screen draws, and an
@@ -120,6 +162,9 @@ struct PhoneLogTests {
 @MainActor
 final class PhoneLogTransport: EngineTransport {
     var refusal: String?
+    /// Keeps the answers to `devices.selfLog` until `release`, to look at a read under way.
+    var holding = false
+    private var held: [[String: Any]] = []
     private(set) var asked: [(method: String, params: [String: Any])] = []
     private var handler: (@MainActor (EngineTransportEvent) -> Void)?
     private let log: [Double] = [3000, 2000, 1000]
@@ -146,7 +191,14 @@ final class PhoneLogTransport: EngineTransport {
         let page = log.filter { $0 < before }.prefix(2).map { at -> [String: Any] in
             ["at": at, "device": "dev_a", "path": "relay", "method": "submit", "summary": "Sent a message", "presence": true, "outcome": "done"]
         }
-        reply(["id": id, "result": ["entries": Array(page)]])
+        let answer: [String: Any] = ["id": id, "result": ["entries": Array(page)]]
+        if holding { held.append(answer) } else { reply(answer) }
+    }
+
+    func release() {
+        holding = false
+        for answer in held { reply(answer) }
+        held = []
     }
 
     private func reply(_ answer: [String: Any]) {

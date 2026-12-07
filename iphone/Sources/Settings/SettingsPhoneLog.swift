@@ -73,12 +73,39 @@ enum PhoneLogWords {
 
     static let footer = "What this iPhone sent your Mac and how each ended, as your Mac keeps it for 90 days and shows it in pi² › Settings › Devices › What It Did…. Only this iPhone’s own, never another device’s; reading it here adds nothing to it."
     static let empty = "Nothing yet."
-    static let waiting = "Your Mac keeps this log. It is read once your Mac can be reached."
     static let nothingOlder = "Nothing older."
+    static let reading = "Reading it from your Mac…"
+    /// While the app reaches for the Mac, as the pull request page waits for its diff.
+    static let waiting = "Waiting for your Mac…"
+    /// Out of reach, or a read the Mac never answered: in the words the pull request page says it, not the client's own
+    /// ("The engine is not running yet."), which a person cannot act on.
+    static let unreachable = "Your Mac can't be reached: this iPhone’s log shows once it is."
+    static let tryAgain = "Try again"
+
+    /// What the screen says of a read the Mac refused, with its words, as the pull request page says a diff refused.
+    static func refused(_ words: String) -> String {
+        "Your Mac did not send this iPhone’s log: \(words.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
 }
 
 private extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
+}
+
+/// What the log screen shows, one of these at a time: never a refusal and "Reading…" together.
+enum PhoneLogState: Equatable {
+    /// Out of reach, before anything was read.
+    case unreachable
+    /// The app reaches for the Mac, or the session is not answering yet.
+    case waiting
+    /// The first page is being read.
+    case reading
+    /// The first page was not read, in these words, with Try again.
+    case failed(String)
+    /// Read, and there is nothing.
+    case empty
+    /// Read: the entries, with what a later read said above them if it failed.
+    case entries
 }
 
 /// This iPhone's own log, a page at a time as the Mac's is (`devices.selfLog { before? }`, #1363): the first page, then
@@ -92,13 +119,18 @@ final class PhoneLogBook {
     private(set) var loading = false
     /// An older page may be there.
     private(set) var more = false
-    /// The Mac's words when it did not answer.
+    /// What the screen says of the last read when it failed; nil from the moment another read starts.
     private(set) var problem: String?
+    /// The read that failed was of an older page, so Try again reads that page again.
+    private(set) var failedOlder = false
 
-    /// The newest page, in place of what was read; or, `older`, the page before the oldest entry read.
+    /// The newest page, in place of what was read; or, `older`, the page before the oldest entry read. A read under way
+    /// clears what the last one said; one the Mac never answered (out of reach, or the session not yet up) is said as
+    /// the pull request page says it.
     func load(_ engine: EngineSession<MessageField>, older: Bool = false) async {
         guard !loading else { return }
         loading = true
+        problem = nil
         defer { loading = false }
         var params: [String: Any] = [:]
         if older, let last = entries.last { params["before"] = last.at }
@@ -106,11 +138,24 @@ final class PhoneLogBook {
             let page = try Self.page(try await engine.call("devices.selfLog", params))
             entries = older ? entries + page : page
             more = !page.isEmpty
-            problem = nil
             loaded = true
+        } catch let error as EngineError where error.unanswered {
+            problem = PhoneLogWords.unreachable
+            failedOlder = older
         } catch {
-            problem = error.localizedDescription
+            problem = PhoneLogWords.refused(error.localizedDescription)
+            failedOlder = older
         }
+    }
+
+    /// What the screen shows now. `ready`: the session answers (on the channel, or the demo, and its client connected);
+    /// `outOfReach`: the connection bar says the Mac cannot be reached.
+    func state(ready: Bool, outOfReach: Bool) -> PhoneLogState {
+        if loaded { return entries.isEmpty ? .empty : .entries }
+        if loading { return .reading }
+        if let problem { return .failed(problem) }
+        if ready { return .reading }
+        return outOfReach ? .unreachable : .waiting
     }
 
     /// The entries of an answer, newest first as the Mac sends them.
@@ -121,37 +166,41 @@ final class PhoneLogBook {
 }
 
 /// Settings › This iPhone › What It Did…: this iPhone's log as the Mac keeps it, newest first, with Show Older at its
-/// foot, in the words of the Mac's own (#1363). Read only while the Mac is reached; nothing here changes anything.
+/// foot, in the words of the Mac's own (#1363). Read once the session answers, and again when it comes back; a read
+/// that fails says why with Try again, as the pull request page does for its diff. Nothing here changes anything.
 struct SettingsPhoneLog: View {
     @Environment(AppSession.self) private var session
     @State private var book = PhoneLogBook()
 
-    private var reached: Bool {
+    /// The session answers: on the channel or the demo, and its client connected, not only the connection bar's word.
+    /// Read before that, the client refuses at once, so the screen waits for it.
+    private var ready: Bool {
         switch session.connection {
-        case .connected, .demo: true
+        case .connected, .demo: session.engine.status == .connected
         case .notPaired, .connecting, .outOfReach: false
         }
     }
 
+    private var outOfReach: Bool {
+        if case .outOfReach = session.connection { true } else { false }
+    }
+
     var body: some View {
         List {
-            if let problem = book.problem {
-                Section { SettingsProblem(text: problem) }
-            }
-            if !book.loaded {
-                Section {
-                    if reached {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("Reading it from your Mac…").foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text(PhoneLogWords.waiting).foregroundStyle(.secondary)
-                    }
-                }
-            } else if book.entries.isEmpty {
+            switch book.state(ready: ready, outOfReach: outOfReach) {
+            case .unreachable:
+                Section { Text(PhoneLogWords.unreachable).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            case .waiting:
+                Section { progress(PhoneLogWords.waiting) }
+            case .reading:
+                Section { progress(PhoneLogWords.reading) }
+            case .failed(let words):
+                Section { failed(words) }
+            case .empty:
+                if let problem = book.problem { Section { failed(problem) } }
                 Section { Text(PhoneLogWords.empty).foregroundStyle(.secondary) }
-            } else {
+            case .entries:
+                if let problem = book.problem { Section { failed(problem) } }
                 Section {
                     ForEach(book.entries) { entry in
                         SettingsPhoneLogRow(entry: entry)
@@ -160,7 +209,7 @@ struct SettingsPhoneLog: View {
                         Button(book.loading ? "Reading…" : "Show Older") {
                             Task { await book.load(session.engine, older: true) }
                         }
-                        .disabled(book.loading || !reached)
+                        .disabled(book.loading || !ready)
                     } else {
                         Text(PhoneLogWords.nothingOlder).font(.footnote).foregroundStyle(.secondary)
                     }
@@ -172,9 +221,34 @@ struct SettingsPhoneLog: View {
         .listStyle(.insetGrouped)
         .navigationTitle("What It Did")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { if reached { await book.load(session.engine) } }
-        // Read when the Mac is reached, and again if it comes back while the screen shows.
-        .task(id: reached) { if reached { await book.load(session.engine) } }
+        .refreshable { if ready { await book.load(session.engine) } }
+        // Read once the session answers, and again if it comes back while the screen shows.
+        .task(id: ready) { if ready { await book.load(session.engine) } }
+    }
+
+    private func progress(_ words: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text(words).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// A read that failed, as the pull request page says its diff was not sent: the words, and Try again.
+    private func failed(_ words: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label {
+                Text(words).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            Button(PhoneLogWords.tryAgain) {
+                Task { await book.load(session.engine, older: book.loaded && book.failedOlder) }
+            }
+            .buttonStyle(.bordered)
+            .disabled(book.loading || !ready)
+        }
+        .padding(.vertical, 4)
     }
 }
 
