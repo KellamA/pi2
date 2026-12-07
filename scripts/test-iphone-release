@@ -78,25 +78,26 @@ SECRET='FAKE-P8-SECRET-BODY-0123456789abcdef'
 V=$(sed -n 's/^[[:space:]]*MARKETING_VERSION = \(.*\);$/\1/p' "$checkout/iphone/pi2.xcodeproj/project.pbxproj" | head -n 1)
 [[ -n $V ]] || { echo "test-iphone-release: the project has no MARKETING_VERSION" >&2; exit 1; }
 
-# A checkout as the script finds one: this checkout's iPhone files, and no .git unless a case asks for one.
+# A checkout as the script finds one: this checkout's iPhone files, and no .git unless a case asks for one. It fails
+# if any step does, which a part's set-up checks (#1434).
 reset_repo() {
-	rm -rf "${T:?}/repo"
+	rm -rf "${T:?}/repo" || return
 	mkdir -p "$T/repo/scripts" "$T/repo/iphone/NotificationService" \
-		"$T/repo/iphone/Widgets" "$T/repo/iphone/ShareExtension" "$T/repo/relay" "$T/repo/engine/src"
-	cp "$script" "$T/repo/scripts/iphone-release"
-	cp "$T/real/wrangler.jsonc" "$T/repo/relay/wrangler.jsonc"
-	cp "$T/real/devices.ts" "$T/repo/engine/src/devices.ts"
-	cp -R "$T/real/pi2.xcodeproj" "$T/repo/iphone/pi2.xcodeproj"
+		"$T/repo/iphone/Widgets" "$T/repo/iphone/ShareExtension" "$T/repo/relay" "$T/repo/engine/src" || return
+	cp "$script" "$T/repo/scripts/iphone-release" || return
+	cp "$T/real/wrangler.jsonc" "$T/repo/relay/wrangler.jsonc" || return
+	cp "$T/real/devices.ts" "$T/repo/engine/src/devices.ts" || return
+	cp -R "$T/real/pi2.xcodeproj" "$T/repo/iphone/pi2.xcodeproj" || return
 	# Xcode resolves the project's local package, ../app, before it answers; the stand-in does not need it.
-	[[ -z $REAL_XCODEBUILD ]] || ln -s "$checkout/app" "$T/repo/app"
-	cp "$T/real/Info.plist" "$T/repo/iphone/Info.plist"
-	cp "$T/real/NotificationService/Info.plist" "$T/repo/iphone/NotificationService/Info.plist"
-	cp "$T/real/Widgets/Info.plist" "$T/repo/iphone/Widgets/Info.plist"
-	cp "$T/real/ShareExtension/Info.plist" "$T/repo/iphone/ShareExtension/Info.plist"
-	cp "$T/real/pi2.entitlements" "$T/repo/iphone/pi2.entitlements"
-	cp "$T/real/NotificationService/NotificationService.entitlements" "$T/repo/iphone/NotificationService/NotificationService.entitlements"
-	cp "$T/real/Widgets/Widgets.entitlements" "$T/repo/iphone/Widgets/Widgets.entitlements"
-	cp "$T/real/ShareExtension/ShareExtension.entitlements" "$T/repo/iphone/ShareExtension/ShareExtension.entitlements"
+	[[ -z $REAL_XCODEBUILD ]] || ln -s "$checkout/app" "$T/repo/app" || return
+	cp "$T/real/Info.plist" "$T/repo/iphone/Info.plist" || return
+	cp "$T/real/NotificationService/Info.plist" "$T/repo/iphone/NotificationService/Info.plist" || return
+	cp "$T/real/Widgets/Info.plist" "$T/repo/iphone/Widgets/Info.plist" || return
+	cp "$T/real/ShareExtension/Info.plist" "$T/repo/iphone/ShareExtension/Info.plist" || return
+	cp "$T/real/pi2.entitlements" "$T/repo/iphone/pi2.entitlements" || return
+	cp "$T/real/NotificationService/NotificationService.entitlements" "$T/repo/iphone/NotificationService/NotificationService.entitlements" || return
+	cp "$T/real/Widgets/Widgets.entitlements" "$T/repo/iphone/Widgets/Widgets.entitlements" || return
+	cp "$T/real/ShareExtension/ShareExtension.entitlements" "$T/repo/iphone/ShareExtension/ShareExtension.entitlements" || return
 }
 git_commit() {
 	git -C "$T/repo" init -q
@@ -104,10 +105,10 @@ git_commit() {
 	git -C "$T/repo" -c user.name=stand-in -c user.email=stand-in@example.invalid commit -qm "stand-in checkout"
 }
 # Apple's .p8, whose body is the secret no word of the script may say. 600 as the owner keeps it; 644 for the refusal.
+# Its status is the write's and the chmod's, which a part's set-up checks (#1434).
 write_key() {
-	printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "$SECRET" >"$T/AuthKey_ABC1234567.p8"
-	chmod "$1" "$T/AuthKey_ABC1234567.p8"
 	KEY=$T/AuthKey_ABC1234567.p8
+	printf -- '-----BEGIN PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----\n' "$SECRET" >"$KEY" && chmod "$1" "$KEY"
 }
 
 # in_release <target, or project> <perl code>: runs the code on the text of that target's (or the project's) Release
@@ -1469,40 +1470,73 @@ nothing_left || fail "the temporary folder was left behind after a failed upload
 # files shared, and its output shown once all have ended, in their order. One after another they took two minutes on
 # the owner's runner and up to five on GitHub's, almost all of it starting processes. With --real-xcode they run one
 # after another in the one stand-in checkout, as before: each part's Xcode would resolve the package anew.
-parts=(arguments release_settings push_environment project_file references xcode_answer keychain_groups
-	git_and_dry_run build_number lowest_build export built_info_plists)
-top=$T
-if [[ -n $REAL_XCODEBUILD ]]; then
-	for part in "${parts[@]}"; do
-		reset_repo
-		write_key 600
-		"part_$part"
-	done
-else
+stand_ins=$T
+# run_parts <folder> <part>...: each part_<part> side by side in <folder>/<part>, adding what failed to $failures: its
+# cases' failures, a set-up that failed, and a part that ended with a failing status or without its count.
+run_parts() {
+	local folder=$1 part i ended pids
+	shift
 	pids=()
-	for part in "${parts[@]}"; do
+	for part in "$@"; do
 		(
-			T=$top/$part
+			T=$folder/$part
 			LOG=$T/log
-			mkdir "$T" "$T/tmp" && ln -s "$top/bin" "$T/bin" && ln -s "$top/real" "$T/real" || exit 1
-			reset_repo
-			write_key 600
+			mkdir "$T" "$T/tmp" && ln -s "$stand_ins/bin" "$T/bin" && ln -s "$stand_ins/real" "$T/real" || exit 1
+			reset_repo && write_key 600 || { echo "FAIL: the part $part could not make its stand-in checkout or key" >&2; exit 1; }
 			"part_$part"
-			echo "$failures" >"$T/failures"
-		) >"$top/$part.out" 2>&1 &
+			echo "$failures" >"$T/failures" || exit 1
+			exit 0
+		) >"$folder/$part.out" 2>&1 &
 		pids+=($!)
 	done
-	for i in "${!parts[@]}"; do
+	i=0
+	for part in "$@"; do
 		wait "${pids[$i]}"
-		part=${parts[$i]}
-		cat "$top/$part.out" >&2
-		if [[ -f $top/$part/failures ]]; then
-			failures=$((failures + $(cat "$top/$part/failures")))
-		else
+		ended=$?
+		i=$((i + 1))
+		cat "$folder/$part.out" >&2
+		[[ ! -f $folder/$part/failures ]] || failures=$((failures + $(cat "$folder/$part/failures")))
+		if ((ended != 0)); then
+			echo "FAIL: the part $part ended with status $ended" >&2
+			failures=$((failures + 1))
+		elif [[ ! -f $folder/$part/failures ]]; then
 			echo "FAIL: the part $part stopped before its last case" >&2
 			failures=$((failures + 1))
 		fi
 	done
+}
+
+# The runner itself, with stand-in parts, before the cases: a part that ends with a failing status after writing a
+# count of none, and one whose key cannot be written, each fail; a key or checkout that cannot be made says so.
+part_runner_passes() { :; }
+part_runner_ends_failing() { echo 0 >"$T/failures"; exit 143; }
+runner_fails() { # <what> <expected line> <command...>: a check of the runner, which must count one failure
+	local what=$1 line=$2 said
+	shift 2
+	said=$("$@" 2>&1)
+	[[ $said == *"$line"* && $said == *"failures 1" ]] || { echo "FAIL: the runner, $what: $said" >&2; failures=$((failures + 1)); }
+}
+runner=$T/runner-check
+mkdir -p "$runner/ends" "$runner/key" "$runner/locked" "$runner/half/real"
+chmod 500 "$runner/locked"
+runner_fails "a part that ends with a failing status" "FAIL: the part runner_ends_failing ended with status 143" \
+	eval 'failures=0; run_parts "$runner/ends" runner_passes runner_ends_failing; echo "failures $failures"'
+runner_fails "a key that cannot be written" "FAIL: the part runner_passes could not make its stand-in checkout or key" \
+	eval 'failures=0; write_key() { return 1; }; run_parts "$runner/key" runner_passes; echo "failures $failures"'
+for entry in "$stand_ins/real/"*; do [[ ${entry##*/} == wrangler.jsonc ]] || ln -s "$entry" "$runner/half/real/"; done
+(T=$runner/half; reset_repo) 2>/dev/null && { echo "FAIL: the runner, a checkout missing a file: reset_repo said it made it" >&2; failures=$((failures + 1)); }
+(T=$runner/locked; write_key 600) 2>/dev/null && { echo "FAIL: the runner, a key in a folder that cannot be written: write_key said it wrote it" >&2; failures=$((failures + 1)); }
+chmod 700 "$runner/locked"
+
+parts=(arguments release_settings push_environment project_file references xcode_answer keychain_groups
+	git_and_dry_run build_number lowest_build export built_info_plists)
+if [[ -n $REAL_XCODEBUILD ]]; then
+	for part in "${parts[@]}"; do
+		reset_repo && write_key 600 || { echo "FAIL: the part $part could not make its stand-in checkout or key" >&2; failures=$((failures + 1)); continue; }
+		"part_$part"
+	done
+else
+	run_parts "$T" "${parts[@]}"
 fi
 
 echo
