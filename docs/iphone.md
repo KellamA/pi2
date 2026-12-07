@@ -488,17 +488,17 @@ Declare every new `teams.*` row above in `DEVICE_CONVERSATION_PARAMS` with `[]`;
 
 #### Each Mac piece and its phone pair
 
-| Mac pieces | Its phone pair | The phone's folder |
+| Mac pieces | Its phone pair | The phone's own files |
 |---|---|---|
-| 2 (the `teams` event), 5, 28 (the tree and Teams tab) | 35: types, the Teams screen, Now by team; the preview switch | `iphone/Sources/Teams/`, `Hub/`, `PiModels`'s `Teams.swift` and `TeamWords.swift`; one call each in `Settings/` (the switch) and `Home/` (search); the teams routes in `App/`, once |
-| 3, 9, 12, 14, 27, 29 (the page), 31 (a lead's conversation, hand-offs, catch-up), 34 (a lead's Pause, Remove, Restore) | 36: a lead's page, its conversation and earlier ones; Pause, Remove, Restore | `Teams/Lead/`, `Teams/Shared/` (the plan review); one call each in `Conversation/` (the header) and `Conversations/` (the Archive) |
-| 4, 10, 11, 15 to 19, 26, 29 (its edits), 30 (switches, wake-ups, checks, watchers, making and joining) | 37: making, editing, joining; switches, wake-ups and checks | `Teams/Edit/`; one call each in `Board/` (Make Lead) and `Settings/` (depth, Join, the question switch) |
-| 13, 20, 25, 32 (who asks, both look-over routes, pushes) | 38: who asks, both look-over routes, notifications (protected: the phone's notification code is the owner's) | `Needs/`, `Notifications/`; one call in `Teams/` |
-| 6, 7, 8, 33 (lists, GitHub, worktrees) | 39: Work and Branches by team | `Work/`, `Board/` (its Branches page) |
-| 21 to 24, 34 (lifecycle, loops, spending, rules and notes) | 40: Pause All, loop notices, Rules and Notes by team, Dashboard and Usage per agent | `Teams/Lifecycle/`, `Usage/`, `Dashboard/`, `Board/` (its Rules and Notes pages); one call each in `Teams/` and `Work/` |
+| 2 (the `teams` event), 5, 28 (the tree, the Teams tab, the preview switch) | 35: types, the Teams screen, Now by team, the preview switch; first, the phone's seams | `Teams/` but its guests' files; `Hub/HubMoreTab.swift`'s row and Now by team in `Hub/HubProjectSections.swift`; `TeamsPreviewSection` (called from `Settings/SettingsView.swift`); `TeamsSearchEntries` (from `Home/HomeSearchCommand.swift`); PiModels' decoders and `TeamWords`; the routes in `App/`, once |
+| 3, 9, 12, 14, 27, 29 (the page), 31 (a lead's conversation, hand-offs, catch-up), 34 (a lead's Pause, Remove, Restore) | 36: a lead's page, its conversation and earlier ones; Pause, Remove, Restore | `Teams/Lead/` (called from `Conversation/ConversationHeader.swift`, `Conversation/ConversationMenuReading.swift`, `Conversations/ArchiveListing.swift`, `Home/HomeSearchCommand.swift`), `Teams/Shared/` (the plan review) |
+| 4, 10, 11, 15 to 19, 26, 29 (its edits), 30 (switches, wake-ups, checks, watchers, making and joining) | 37: making, editing, joining; switches, wake-ups and checks | `Teams/Edit/` (called from `Teams/Lead/LeadView.swift`, `Board/BoardAgentView.swift`, `Settings/ProjectSettingsView.swift`) |
+| 13, 20, 25, 32 (who asks, both look-over routes, pushes, watchers' reports) | 38: who asks, both look-over routes, notifications, watchers' reports (protected: the phone's notification code is the owner's) | `Needs/TeamCards.swift` and `Needs/`'s other new files (called from `Needs/NeedCard.swift`), `Notifications/`, `Teams/Cards/` (called from `Teams/TeamsView.swift`) |
+| 6, 7, 8, 33 (lists, GitHub, worktrees) | 39: Work and Branches by team | `Work/TeamsWorkLists.swift` (called from `Work/WorkView.swift`), `Board/TeamsBranches.swift` (from `Board/BoardBranchesPage.swift`) |
+| 21 to 24, 34 (lifecycle, loops, spending, rules and notes) | 40: Pause All, loop notices, Rules and Notes by team, Dashboard and Usage per agent | `Teams/Lifecycle/` (called from `Teams/TeamsView.swift`), `Work/TeamReleases.swift`, `Board/TeamRulesNotes.swift`, `Dashboard/TeamsDashboardLine.swift`, `Usage/TeamsUsage.swift` |
 | 41: one demo for both clients | itself | the demo's script and recording, piece 41's alone |
 
-On the phone, `Teams/` has one folder per screen, so phone pieces of one wave share no file; `PiModels`'s teams types are piece 35's, which decodes the whole of projects.md 15.4 at once (T54). Each screen, row by row beside its Mac row, is [iphone-app.md, Teams](iphone-app.md#teams-not-built-yet) (#1473), where a piece's "one call" in a folder not its own is named.
+Each call into a piece's file from a file it does not own is made once, by 35's seams, with a placeholder the piece then fills ([iphone-app.md, Teams](iphone-app.md#teams-not-built-yet), which also gives each piece's prerequisites and tests); `PiModels`'s teams types are 35's, decoding the whole of projects.md 15.4 at once (T54). So phone pieces of one wave share no file.
 
 ## 5. Transport
 
