@@ -229,6 +229,8 @@ The copy holds every conversation, agent, project, note, rule and work item, and
 
 On the iPhone, **Search or run a command** on Home finds projects, agents, templates, chats, conversations and messages. Tap the empty search field to see commands such as **New Chat** and **Go to Dashboard**, or type a project and a tab, for example `demo work`. If your Mac is out of reach, you can still search names the phone has and open screens such as **Settings** and **Outbox**; starting a chat or searching message text needs the Mac.
 
+On the iPhone, a conversation’s bar has its context meter and a menu, as the Mac’s hub panels have them. The meter offers Summarise; Start Fresh… for a project’s current conversation with its orchestrator, after asking; and Start Fresh Context… and Fork From Last Answer in any other conversation. The menu has Parent in a sub-chat, Web in a chat, the model and thinking level (in a project, the agent’s, for all its conversations), and Export, which opens the share sheet. Tap a project’s name at the top of its hub for the orchestrator’s model and thinking. While your Mac can’t be reached, each says so and does nothing.
+
 On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversation to open a sheet for that entry. In a chat, **Try Again**, **Edit** and the version arrows work the same way. The sheet’s own buttons act only while your Mac can be reached.
 
 On the iPhone, **Save for pi²** in the share sheet saves a draft. Open pi² to send it to your Mac, or tap the reminder if you’ve allowed notifications. A photo or file goes only while your Mac can be reached and waits on the iPhone for a day at most.
