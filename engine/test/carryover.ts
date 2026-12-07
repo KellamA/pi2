@@ -118,7 +118,7 @@ function step(name: string): void {
 	variables({} as never, standIn as never, new VariableValues(keychain));
 	keychain.items.set(variablesAccount("forge"), { TOKEN: "left by the deleted Forge" });
 	await copyAgentValues("forge", "copy", ["TOKEN"]);
-	assert.deepEqual(keychain.reads, [], "no account read where the source's profile marks no value");
+	assert.deepEqual([...keychain.reads], [], "no account read where the source's profile marks no value");
 	assert.equal(keychain.items.has(variablesAccount("copy")), false, "nothing copied from an account the source's profile says nothing of");
 	assert.deepEqual(stored.agents.copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
 	// The person gives the template its own value: its profile says so, and that value is what is copied.

@@ -173,7 +173,12 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	// projection (remote.ts's `forDevice`), and the app as it is.
 	const ordinary = client.device === undefined && !(await mayAnswer(client)).allowed;
 	if (client.subscriptions.has(id)) return;
-	const itemOf = ordinary ? (entry: EntryRecord) => { const item = toItem(entry); return item === undefined ? undefined : withoutEntryParts(item); } : toItem;
+	const itemOf = !ordinary
+		? toItem
+		: (entry: EntryRecord) => {
+				const item = toItem(entry);
+				return item === undefined ? undefined : withoutEntryParts(item);
+			};
 	let watch: Awaited<ReturnType<Conversation["watch"]>> | undefined;
 	let view: ConversationView | undefined;
 	/** The conversation `view` is of: the chat's version shown, whose own history the older entries are read from. */
