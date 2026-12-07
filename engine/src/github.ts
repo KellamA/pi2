@@ -1794,8 +1794,6 @@ export const github: Feature = (host, running) => {
 					if (wanted === undefined) throw new Error("repository must be owner/name");
 				}
 				const repository = await checkRepository(wanted, folderOf(project));
-				// Attaching verifies the repository on GitHub, then writes only on the Mac.
-				githubWriteStarted();
 				await running.harness().commit((tx) => setRepositoryIn(tx, project.id, repository), running.context());
 				const now = { ...project, repository };
 				void readListing(now, true).catch(() => {});

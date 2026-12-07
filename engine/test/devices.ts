@@ -6438,10 +6438,12 @@ try {
 			{ ...legacy, method: "work.act", why: `${worktreeWords} ${addressAndPath}` },
 			{ ...legacy, method: "github.sendBack", why: unknownWords },
 			{ ...legacy, method: "work.create", outcome: "done" },
+			{ ...legacy, method: "work.act", outcome: "refused", why: TOO_MANY_LOGGED },
 		]).map((entry) => entry.why);
 		checkPhone("old GitHub log entry", reasons[0], "Look on the Mac for why.");
 		checkPhone("old log entry mimicking a fixed refusal", reasons[1], "Look on the Mac for why.");
-		assert.deepEqual(reasons.slice(2), [unknownWords, undefined], "exact fixed words and absent reasons are left alone");
+		assert.deepEqual(reasons.slice(2, 4), [unknownWords, undefined], "exact fixed words and absent reasons are left alone");
+		checkPhone("a refused entry keeps the engine's own reason", reasons[4], TOO_MANY_LOGGED);
 
 		const invalidJson = `${addressAndPath} is not JSON`;
 		writeFileSync(`${ghState}.stdout`, invalidJson);
@@ -6489,6 +6491,16 @@ try {
 		checkPhone("github.settle's refresh event", settledEvent.projects[widgets.id].error, GITHUB_TROUBLE.signed_out);
 		assert.doesNotMatch(JSON.stringify(remote.sessionLines.get(session)!.slice(settleFrom)), /ghe\.internal|\/Users\/someone/);
 		clearDiagnostic();
+
+		// The repository check is a read. Refusing the local attachment must not sound like an uncertain GitHub write.
+		const local = await app.call("projects.create", { folder: realpathSync(mkdtempSync(join(work, "attach-"))), name: "Work before attaching" });
+		const title = "Left open in pi²";
+		const left = await app.call("work.create", { projectId: local.id, title });
+		const attach = { projectId: local.id, repository: "example/widgets" };
+		const openWork = `Close or move this project's open work first: #${left.id} “${title}”.`;
+		checkPhone("github.attach refuses open local work after checking the repository", (await ask("github.attach", attach)).error, openWork);
+		await assert.rejects(app.call("github.attach", attach), (error: Error) => error.message === openWork);
+
 		assert.deepEqual(replies, expected, "device GitHub replies, by row and kind");
 		step(`fixed device GitHub replies: ${Object.keys(expected).length} cases; the Mac keeps gh's words`);
 

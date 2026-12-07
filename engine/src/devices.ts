@@ -1709,9 +1709,9 @@ function githubLogWhy(method: string, why: string): string {
  * A device's own entries as the device itself is shown them (#1363): those `shownToTheDevice` keeps, each with a summary
  * the engine can vouch for, never the stored one, which an entry written before #1313 can hold an open side chat's
  * title in: an entry of its own the summary its kind has with nothing named ("Paired", "Attached"), and a request its
- * method's name, which the phone puts in words. A request keeps its `why`, except that GitHub and Work replies may
- * keep an old command diagnostic: those keep an exact fixed sentence or point to the Mac. An entry of the engine's own
- * has none.
+ * method's name, which the phone puts in words. A request keeps its `why`, except that a failed GitHub or Work entry
+ * may have an old command diagnostic: those keep an exact fixed sentence or point to the Mac. Refusals before the
+ * handler ran keep the engine's words. An entry of the engine's own has none.
  */
 export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
 	const shown: DeviceLogEntry[] = [];
@@ -1722,7 +1722,7 @@ export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
 			shown.push({ ...rest, summary: summarize(entry.method, {}) });
 		} else {
 			const { why, ...rest } = entry;
-			shown.push({ ...rest, summary: loggedMethod(entry.method), ...(why === undefined ? {} : { why: githubLogWhy(entry.method, why) }) });
+			shown.push({ ...rest, summary: loggedMethod(entry.method), ...(why === undefined ? {} : { why: entry.outcome === "failed" ? githubLogWhy(entry.method, why) : why }) });
 		}
 	}
 	return shown;
