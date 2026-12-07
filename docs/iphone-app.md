@@ -284,6 +284,8 @@ session.start(try #require(ReplayTransport.recording()), as: .connected(.home))
 
 Run them all with `xcodebuild test` and the same arguments as `build` above, or one suite with `-only-testing:pi2Tests/NeedsTests`. No test may depend on how fast the Mac is: wait for a condition with a generous limit, never for a fixed time.
 
+When a test needs an operation to stay in flight, hold the stand-in's answer until the test is ready to release it. To test expiry, use a scripted clock or pass a short bound; only wait out the product's real bound when that duration is itself what the test proves.
+
 ## Shortcuts and Siri
 
 `Intents/` (#701) holds the App Intents: **Ask an Orchestrator**, **What Needs Me** and **Stop a Project**, each with `authenticationPolicy = .requiresAuthentication` ([iphone.md 4.5](iphone.md#45-a-stolen-or-unlocked-phone-the-owners-choice)), a project as an `AppEntity` (`IntentProject`) read from `session.engine.projects`, and `PiShortcuts`, the phrases. They send what the Mac's screens send, through the same client: `submit` as the Dashboard's strip does, `abort` for each of the project's agent runs as Stop All does, and they read what needs the person from the client's `needs`.
