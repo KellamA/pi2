@@ -72,6 +72,57 @@ struct StoreItemMemoryTests {
         other.close()
     }
 
+    @Test(arguments: [false, true]) func aBadMemoryLeavesTheRestOfTheStoreReadable(oversized: Bool) async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let pending = try phone.outbox.add("abort", ["id": 1])
+        let receipt = try MailboxTests.item(phone, body: MailboxTests.receipt(pending.id))
+        let body = Data("{\"event\":\"projects\",\"projects\":[{\"id\":\"p-1\",\"name\":\"A project\"}]}\n".utf8)
+        phone.store.take(lines: body)
+        #expect(phone.store.takeState(number: 7))
+        var previous = RelayItemMemory()
+        #expect(previous.remember(receipt, at: Int64(phone.clock.date.timeIntervalSince1970 * 1_000)))
+        try phone.store.setItemMemory(previous)
+        phone.store.close()
+        let saved = try #require(StoreManifest.read(phone.folder))
+        let outboxBytes = try #require(phone.folder.read(PhoneStore.outboxFile))
+        let cacheBytes = try #require(phone.folder.read(PhoneStore.cacheFile))
+
+        let bad: Data
+        if oversized {
+            // A seal that opens with this key but holds one more valid id than the memory reader allows.
+            var entries: [String: Int64] = [:]
+            while entries.count <= RelayItemMemory.most { entries["mac \(ItemID.random().text)"] = ms }
+            bad = try StoreSeal.seal(PhoneStore.encoder.encode(entries), part: StorePart.memory.rawValue,
+                                     version: saved.version, key: phone.key)
+        } else {
+            bad = Data("not a seal".utf8)
+        }
+        try phone.folder.write(bad, as: PhoneStore.memoryFile)
+
+        let store = PhoneStore(folder: phone.folder, now: { phone.clock.date })
+        defer { store.close() }
+        #expect(store.open(key: phone.key).unreadable == [.memory])
+        #expect(store.isOpen && store.itemMemory.count == 0)
+        #expect(!phone.folder.has(PhoneStore.memoryFile))
+        var expected = saved
+        expected.itemMemoryAt = nil
+        #expect(store.manifest == expected)
+        #expect(StoreManifest.read(phone.folder)?.itemMemoryAt == nil)
+        #expect(phone.folder.read(PhoneStore.cacheFile) == cacheBytes)
+        #expect(phone.folder.read(PhoneStore.outboxFile) == outboxBytes)
+        #expect(store.cache.events.map(\.kind) == ["projects"])
+        #expect(store.outbox == [pending])
+
+        // Forgetting the old id lets the receipt be taken (not treated as a repeat), and remembered anew.
+        let outbox = Outbox(store: store, now: { phone.clock.date })
+        let mailbox = PhoneMailbox(store: store, outbox: outbox, recordKey: { phone.software.record }, now: { phone.clock.date })
+        let kept = try mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac)
+        #expect(kept.done == [receipt.id] && kept.remember == [receipt] && kept.genuine)
+        #expect(outbox.items.isEmpty && store.itemMemory.count == 1)
+        #expect(phone.folder.has(PhoneStore.memoryFile))
+    }
+
     /// An ended pairing takes the memory with it: every wipe removes the whole folder, the memory's file among them.
     @Test func everyWipeTakesTheMemory() throws {
         defer { cleanUp() }
