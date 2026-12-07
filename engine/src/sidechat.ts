@@ -49,7 +49,8 @@ import { Memory, type MemoryDoc } from "./knowledge.ts";
 import { CATCH_UP_ENTRY, orchestratorStanding, STATE_ENTRY, type Standing, stateNow } from "./orchestrator.ts";
 import { projectNotesFor } from "./projectnotes.ts";
 import { projectRulesSection } from "./projectrules.ts";
-import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc } from "./projects.ts";
+import { allProjects, lastSideChatModel, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc, reloadProjects, type SideChatModel, setSideChatModel } from "./projects.ts";
+import { defaultThinking } from "./providers.ts";
 import { reportAsRead } from "./reports.ts";
 import { Library, type Meta, type ModelRef } from "./state.ts";
 import { listSubChats } from "./subchats.ts";
@@ -118,6 +119,10 @@ type Parts = {
 	model(projectId: string): { model: ModelRef; thinkingLevel: string | null };
 	/** Where a side chat of a project with no folder works: the data folder's `workspace`. */
 	workspace: string;
+	/** The models the providers offer now: signed in, and not removed (`sideChatChoice`, #1347). */
+	offered(): Promise<ModelRef[]>;
+	/** What the model a side chat's next question runs on may have changed: the apps showing one are sent its state again. */
+	changed(): void;
 };
 let parts: Parts | undefined;
 
@@ -366,6 +371,8 @@ function follow(id: number): Promise<void> {
  */
 export async function sideChatReady(meta: Meta | undefined): Promise<void> {
 	if (meta?.sideChat === undefined) return;
+	// Which models are offered now, so that a model chosen and since signed out or removed is passed by (#1347).
+	await askOffered();
 	const current = allProjects()[meta.sideChat.projectId]?.conversation ?? null;
 	if (current !== null) await follow(current);
 }
@@ -734,6 +741,7 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	const projectId = params.projectId;
 	const project = liveProjectOf({ projects: allProjects() }, projectId);
 	if (project.conversation !== null) await follow(project.conversation);
+	await askOffered();
 	const known = openOf(engine!.library().conversations, projectId);
 	if (known !== undefined) return { id: known, made: false };
 	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
@@ -771,6 +779,79 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	}
 }
 
+// ---- Its model (6.7, "Its model"; #1347)
+
+/** The models offered now, by `provider/modelId`, as last asked; undefined until first asked, when each is taken as offered. */
+let offered: ReadonlySet<string> | undefined;
+const modelKey = (model: ModelRef) => `${model.provider}/${model.modelId}`;
+
+/** Asks the providers which models they offer now: as a side chat opens, before each question, and when a provider changes. */
+async function askOffered(): Promise<void> {
+	if (parts === undefined) return;
+	const now = new Set((await parts.offered().catch(() => [])).map(modelKey));
+	const before = offered;
+	offered = now;
+	if (before === undefined || before.size !== now.size || [...now].some((key) => !before.has(key))) parts.changed();
+}
+
+/** Where the model a side chat's next question runs on comes from, and a model chosen that is passed by, not offered now. */
+export type SideChatChoice = { use: SideChatModel | undefined; from: "project" | "last" | "orchestrator"; gone: ModelRef | null };
+
+/**
+ * The model project `projectId`'s side chat takes at its next question, as far as a choice says it: the project's own
+ * while its provider offers it, else, as if none were chosen, the one last chosen for any side chat while offered; with
+ * neither, `use` is undefined and main.ts gives the orchestrator's (`sideChatModel`). `gone` is the first one passed by
+ * because it is not offered now (its provider signed out, or the model removed), which the pane says. Read in a commit
+ * (`followAgent`), so it asks nothing: what is offered is as last asked (`askOffered`).
+ */
+export function sideChatChoice(projectId: string): SideChatChoice {
+	const own = Object.hasOwn(allProjects(), projectId) ? allProjects()[projectId]!.settings.sideChatModel : undefined;
+	let gone: ModelRef | null = null;
+	for (const [choice, from] of [
+		[own, "project"],
+		[lastSideChatModel(), "last"],
+	] as const) {
+		if (choice === undefined) continue;
+		if (offered === undefined || offered.has(modelKey(choice.model))) return { use: choice, from, gone };
+		gone ??= { ...choice.model };
+	}
+	return { use: undefined, from: "orchestrator", gone };
+}
+
+/**
+ * `conversation.configure` of side chat `meta` (main.ts): its model and thinking level alone, chosen for its project's
+ * side chats from their next question, and remembered as the one last chosen for any. Its folder and tools are pi²'s.
+ * Refused for one put away, so that nothing can change the project's choice through a side chat in the Archive, which a
+ * paired phone reads; a phone's request naming an open one is refused before its handler (`deviceSideChatRefusal`).
+ * Answers whether anything was chosen.
+ */
+export async function chooseSideChatModel(meta: Meta, params: Record<string, unknown>): Promise<boolean> {
+	if (params.cwd !== undefined || params.access !== undefined || params.web !== undefined) throw new Error(SIDE_CHAT_REFUSALS.configure);
+	if (meta.sideChat === undefined) throw new Error("Not a side chat");
+	if (meta.deleted === true || meta.archivedAt !== undefined) throw new Error(SIDE_CHAT_REFUSALS.putAway);
+	const projectId = meta.sideChat.projectId;
+	liveProjectOf({ projects: allProjects() }, projectId);
+	if (params.model === undefined && params.thinkingLevel === undefined) return false;
+	if (parts === undefined || engine === undefined) throw new Error("The engine is still starting. Try again in a moment.");
+	const now = parts.model(projectId);
+	let model = now.model;
+	if (params.model !== undefined) {
+		const { provider, modelId } = (params.model ?? {}) as Partial<ModelRef>;
+		if (typeof provider !== "string" || typeof modelId !== "string") throw new Error("model must be { provider, modelId }");
+		await askOffered();
+		if (!offered?.has(modelKey({ provider, modelId }))) throw new Error(`Model is not available: ${provider}/${modelId}`);
+		model = { provider, modelId };
+	}
+	const level = params.thinkingLevel;
+	if (level !== undefined && level !== null && (typeof level !== "string" || level === "" || level.length > 20)) throw new Error("thinkingLevel must be a thinking level's name, or null");
+	// A model alone keeps the thinking level in use, as a conversation's does; with none, the model's own.
+	const thinkingLevel = level !== undefined ? level : (now.thinkingLevel ?? defaultThinking(model));
+	await engine.harness().commit((tx) => setSideChatModel(tx, projectId, { model, thinkingLevel }), engine.context());
+	await reloadProjects();
+	engine.log(`project ${projectId}: side chats answer on ${model.provider}/${model.modelId}${thinkingLevel === null ? "" : ` (thinking ${thinkingLevel})`} from their next question`);
+	return true;
+}
+
 // ---- When the project changes (6.7)
 
 /**
@@ -801,7 +882,8 @@ async function putAwayGone(projects: ProjectsDoc["projects"]): Promise<void> {
 export const SIDE_CHAT_REFUSALS = {
 	unarchive: "A side chat is not brought back: open a new one from its project's hub.",
 	fork: "A side chat cannot be forked.",
-	configure: "A side chat's model and tools are set by pi².",
+	configure: "A side chat's folder and tools are set by pi²: only its model and thinking level can be chosen.",
+	putAway: "This side chat is put away: choose the model in its project's open side chat.",
 	device: "The side chat is the Mac's for now.",
 } as const;
 
@@ -868,7 +950,11 @@ export const sideChat: Feature = (given, running) => {
 				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project));
 			}),
 		],
+		// Where its next question's model comes from, and a model chosen that is not offered now, for the pane (#1347).
+		state: (_view, meta) => (meta?.sideChat === undefined || meta.deleted === true || meta.archivedAt !== undefined ? {} : { sideChatModel: (({ from, gone }) => ({ from, gone }))(sideChatChoice(meta.sideChat.projectId)) }),
+		providersChanged: () => void askOffered(),
 		start: async () => {
+			void askOffered();
 			running.harness().observeCommits({
 				advance: ({ changes }) => {
 					for (const change of changes as readonly CommitChange[]) {

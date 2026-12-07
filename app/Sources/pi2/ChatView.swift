@@ -460,6 +460,16 @@ struct ChatView: View {
                     SideChatButton(action: askAside)
                 }
                 if isChat, let web = state?.web { ChatWebSwitch(engine: engine, id: id, on: web) }
+                // A side chat's model, the project's for its side chats from the next question (#1347).
+                if isSideChat, let agent = state?.agent {
+                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel))
+                        .menuStyle(.button)
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .foregroundStyle(Theme.tx2)
+                        .disabled(engine.status != .connected)
+                        .lineLimit(1)
+                }
                 if !isChat, !isSideChat, let agent = engine.agent(state?.agent.agentId) {
                     HStack(spacing: 6) {
                         AgentAvatar(agent: agent, size: 16)
@@ -654,6 +664,8 @@ struct ModelMenu: View {
     let engine: EngineClient
     let id: Int
     let agent: AgentInfo?
+    /// What the model choice is for, where it is not this conversation alone (a side chat's, #1347).
+    var help: String? = nil
 
     private var current: ModelInfo? {
         guard let ref = agent?.model else { return nil }
@@ -671,7 +683,7 @@ struct ModelMenu: View {
             Label(current?.name ?? agent?.model?.modelId ?? "Model", systemImage: "cpu")
                 .labelStyle(.titleAndIcon)
         }
-        .help(current == nil && agent?.model != nil ? "This model's provider is not connected. Pick another model or connect it in Settings." : "Model for this conversation")
+        .help(current == nil && agent?.model != nil ? "This model's provider is not connected. Pick another model or connect it in Settings." : help ?? "Model for this conversation")
 
         if let current, !current.thinkingLevels.isEmpty {
             Menu {

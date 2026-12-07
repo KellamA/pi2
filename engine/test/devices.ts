@@ -3941,6 +3941,10 @@ try {
 	assert.ok("result" in (await ask("conversation.export", { id: sideProject.conversation })), "another conversation of the project is the device's as before");
 	await app.call("conversation.archive", { id: sideChat });
 	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
+	// The project's side chat model is the Mac's (#1347): not through a side chat put away, nor the project's settings.
+	assert.equal((await ask("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } })).error, SIDE_CHAT_REFUSALS.putAway, "a side chat put away takes no model from a device");
+	assert.equal((await ask("projects.set", { id: sideProject.id, settings: { sideChatModel: { model: { provider: "demo", modelId: "demo-1" }, thinkingLevel: null } } })).error, "Unknown setting: sideChatModel");
+	assert.equal(app.events.projects?.projects?.find((row: any) => row.id === sideProject.id)?.settings.sideChatModel, undefined, "no side chat model chosen from the phone");
 	await ask("conversation.close", { id: sideChat });
 	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
 	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.

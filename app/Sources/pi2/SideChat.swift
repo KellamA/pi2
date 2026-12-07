@@ -18,6 +18,21 @@ enum SideChatWords {
     static let subtitle = "Reads the project. The orchestrator is not told."
     static let placeholder = "Ask about the project. The orchestrator is not told."
     static let close = "Close the side chat (⌃⌘W). It is put away in the Archive, where it can be read."
+
+    /// The model menu's help beside its message field (#1347): what a choice is for, and where the model in use comes from.
+    static func modelHelp(_ source: SideChatModelSource?) -> String {
+        let now = switch source?.from {
+        case "project"?: "It is the one chosen for this project’s side chats."
+        case "last"?: "None is chosen for this project, so it is the one last chosen for any side chat."
+        default: "None is chosen, so it is the orchestrator’s."
+        }
+        return "The model for this project’s side chats, from the next question. \(now)"
+    }
+
+    /// A model chosen for the side chat that is not offered now, and what it answers on instead (#1347).
+    static func gone(_ chosen: String, using: String?) -> String {
+        "\(chosen), chosen for side chats, is not offered now: its provider is signed out or the model was removed. It answers on \(using ?? "the orchestrator’s model") instead; choose another model below, or connect it in Settings."
+    }
 }
 
 /// What a side chat's page is told, and how it sends a message on (#1271): set on the conversation in the side chat's
@@ -212,6 +227,9 @@ struct SideChatPane: View {
         let state = conversation.flatMap { engine.open[$0]?.state }
         VStack(spacing: 0) {
             header(conversation, busy: state?.busy == true)
+            if let gone = state?.sideChatModel?.gone {
+                goneLine(gone, using: state?.agent.model)
+            }
             Group {
                 if let conversation {
                     ChatView(engine: engine, id: conversation, active: active, focusRequest: focusRequest, onFocus: onFocus, sideChat: true)
@@ -283,6 +301,22 @@ struct SideChatPane: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Side chat")
+    }
+
+    /// Says that the model chosen is passed by, rather than the question failing on it (docs/projects.md, 6.7).
+    private func goneLine(_ gone: ModelRef, using: ModelRef?) -> some View {
+        let name = { (ref: ModelRef) in engine.allModels.first { $0.ref == ref }?.name ?? ref.modelId }
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
+            Text(SideChatWords.gone(name(gone), using: using.map(name)))
+                .foregroundStyle(Theme.tx2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11.5))
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.warn.opacity(0.08))
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
     }
 
     private func problemView(_ problem: String) -> some View {

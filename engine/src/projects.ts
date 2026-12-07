@@ -50,7 +50,15 @@ export type ProjectSettings = {
 		/** Dollars: no start once the project's spending today reaches this. Null: none. */
 		dailySpend: number | null;
 	};
+	/**
+	 * The model its side chats answer on (6.7, "Its model"; #1347), chosen in a side chat's pane with
+	 * `conversation.configure` (`setSideChatModel`). Absent: none chosen. `projects.set` neither sets nor clears it.
+	 */
+	sideChatModel?: SideChatModel;
 };
+
+/** A side chat's model and thinking level, as chosen for a project's side chats (#1347). */
+export type SideChatModel = { model: { provider: string; modelId: string }; thinkingLevel: string | null };
 
 export type Project = {
 	/** "p-" and a UUID. Never reused. */
@@ -119,6 +127,8 @@ export type ProjectsDoc = {
 	news: Record<string, News[]>;
 	/** The next id of a piece of news, across all projects. */
 	nextNews: number;
+	/** The model last chosen for any project's side chat (#1347): what a project with none chosen starts from. */
+	lastSideChatModel?: SideChatModel;
 };
 
 const emptyProjects = (): ProjectsDoc => ({
@@ -467,6 +477,23 @@ let reloadNow = async (): Promise<void> => {};
 /** Read the document again now, after a commit made elsewhere (Start fresh, orchestrator.ts), and tell the apps. */
 export function reloadProjects(): Promise<void> {
 	return reloadNow();
+}
+
+/** The model last chosen for any project's side chat (#1347), as last stored. */
+export function lastSideChatModel(): SideChatModel | undefined {
+	return current.lastSideChatModel === undefined ? undefined : structuredClone(current.lastSideChatModel);
+}
+
+/**
+ * In commit `tx`: project `id`'s side chats answer on `choice` from their next question, and it is the one last chosen
+ * for any side chat (6.7, "Its model"; #1347). Only sidechat.ts calls it, for the Mac's `conversation.configure`.
+ */
+export async function setSideChatModel(tx: Tx, id: string, choice: SideChatModel): Promise<void> {
+	const doc = await tx.doc(Projects);
+	const project = live(doc, id);
+	if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+	project.settings.sideChatModel = structuredClone(choice);
+	doc.lastSideChatModel = structuredClone(choice);
 }
 
 // ---- Checking what a request gives

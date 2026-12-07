@@ -143,6 +143,8 @@ const env = {
 	PI2_LOGIN_SHELL: "off",
 	PI2_DEMO_COMPACTION_GATE: join(home, "summary"),
 	PI2_DEMO_COST: "10000",
+	// A second model, to choose for a side chat (#1347).
+	PI2_DEMO_TEXT_MODEL: "1",
 	PI2_APP_BUNDLE: standInApp(),
 	PI2_GH: shim,
 };
@@ -718,9 +720,39 @@ try {
 
 	await assert.rejects(c.call("conversation.unarchive", { id: other.id }), { message: "A side chat is not brought back: open a new one from its project's hub." });
 	await assert.rejects(c.call("conversation.fork", { id: sc, entryId: c.items(sc).at(-1)!.id }), { message: "A side chat cannot be forked." });
-	await assert.rejects(c.call("conversation.configure", { id: sc, access: "full" }), { message: "A side chat's model and tools are set by pi²." });
-	await assert.rejects(c.call("conversation.configure", { id: sc, model: { provider: "demo", modelId: "demo-1" } }), { message: "A side chat's model and tools are set by pi²." });
-	step("conversation.unarchive, .fork and .configure of a side chat are refused in 6.7's words");
+	for (const refused of [{ access: "full" }, { cwd: work }, { web: true }, { model: { provider: "demo", modelId: "demo-text" }, access: "full" }]) {
+		await assert.rejects(c.call("conversation.configure", { id: sc, ...refused }), { message: "A side chat's folder and tools are set by pi²: only its model and thinking level can be chosen." }, JSON.stringify(refused));
+	}
+	assert.equal(c.project(A)!.settings.sideChatModel, undefined, "nothing chosen by a request refused");
+	step("conversation.unarchive, .fork and .configure of a side chat's folder or tools are refused in 6.7's words");
+
+	// ---- Its model (#1347): chosen in its pane, the project's from its next question
+
+	const demo1 = { provider: "demo", modelId: "demo-1" };
+	const demoText = { provider: "demo", modelId: "demo-text" };
+	assert.deepEqual(c.state(sc)!.agent.model, demo1, "none chosen anywhere: the orchestrator's");
+	assert.deepEqual(c.state(sc)!.sideChatModel, { from: "orchestrator", gone: null });
+	await assert.rejects(c.call("conversation.configure", { id: sc, model: { provider: "demo", modelId: "demo-none" } }), { message: "Model is not available: demo/demo-none" });
+	await c.call("conversation.configure", { id: sc, thinkingLevel: "low" });
+	await c.until("the thinking level chosen", () => c.project(A)?.settings.sideChatModel?.thinkingLevel === "low" && c.state(sc)?.agent.thinkingLevel === "low");
+	assert.deepEqual(c.project(A)!.settings.sideChatModel, { model: demo1, thinkingLevel: "low" }, "a thinking level alone keeps the model in use");
+	assert.deepEqual(c.state(sc)!.sideChatModel, { from: "project", gone: null });
+	const sideTokens = () => (c.events.usage?.projects ?? []).find((each: Event) => each.id === A)?.sideChat?.tokens ?? 0;
+	await c.call("submit", { id: sc, text: `/slow Answer on the model you began with, ${"slowly ".repeat(30)}` });
+	await c.until("the side chat answering", () => c.state(sc)?.busy === true);
+	await c.call("conversation.configure", { id: sc, model: demoText });
+	assert.deepEqual(c.state(sc)!.agent.model, demo1, "a run going keeps the model it began with");
+	await c.until("the choice stored", () => c.project(A)?.settings.sideChatModel?.model.modelId === "demo-text");
+	assert.deepEqual(c.project(A)!.settings.sideChatModel, { model: demoText, thinkingLevel: "low" }, "a model alone keeps the thinking level in use");
+	await c.until("the slow answer done", () => c.state(sc)?.busy === false);
+	assert.equal(c.items(sc, "assistant").at(-1)!.model, "demo-1", "the run finished on the model it began with");
+	await c.until("its next question's model", () => c.state(sc)?.agent.model?.modelId === "demo-text");
+	assert.equal(c.state(sc)!.agent.thinkingLevel, "low");
+	const tokensBefore = sideTokens();
+	await c.answer(sc, "Which model answers now?");
+	assert.equal(c.items(sc, "assistant").at(-1)!.model, "demo-text", "the next question runs on the model chosen");
+	await c.until("still counted as the project's side chat", () => sideTokens() > tokensBefore);
+	step("a side chat's model and thinking level are chosen with conversation.configure: the project's from its next question, a run going finishing on its own, still counted as its side chat");
 
 	// ---- Counted with its project: usage's sideChat, and the daily limit reading it
 
@@ -733,6 +765,9 @@ try {
 	assert.deepEqual([one.made, two.made].sort(), [false, true]);
 	await c.open(one.id);
 	assert.equal(c.state(one.id)!.agent.cwd, join(home, "workspace"), "a project with no folder: the data folder's workspace");
+	// The demo model, which the test gives a price, in place of the text-only one last chosen above.
+	await c.call("conversation.configure", { id: one.id, model: demo1 });
+	await c.until("the priced model", () => c.state(one.id)?.agent.model?.modelId === "demo-1");
 	await c.answer(one.id, "What does this project spend?");
 	const usageRow = await c.until("its spending counted", () => (c.events.usage?.projects ?? []).find((each: Event) => each.id === C && each.sideChat?.cost > 0.01));
 	assert.equal(usageRow.today.cost, usageRow.sideChat.cost, "the project's today holds its side chat's");
@@ -822,6 +857,34 @@ try {
 	assert.equal(anew.made, true);
 	assert.notEqual(anew.id, sc);
 	step("closing a side chat puts it away, and the next sideChat.open makes a new one");
+
+	// ---- Its model outlives one side chat, starts another project's, and a model no longer offered is passed by (#1347)
+
+	await c.open(anew.id);
+	assert.deepEqual([c.state(anew.id)!.agent.model, c.state(anew.id)!.agent.thinkingLevel, c.state(anew.id)!.sideChatModel], [demoText, "low", { from: "project", gone: null }], "the project's choice, in its next side chat");
+	// One put away keeps its model: nothing changes the project's choice through the Archive, which a paired phone reads.
+	await assert.rejects(c.call("conversation.configure", { id: sc, model: demo1 }), { message: "This side chat is put away: choose the model in its project's open side chat." });
+	assert.deepEqual(c.project(A)!.settings.sideChatModel, { model: demoText, thinkingLevel: "low" });
+	// Chosen again here, it is the one last chosen for any side chat once more.
+	await c.call("conversation.configure", { id: anew.id, model: demoText });
+	const N = unopened.id as string;
+	const ns = (await c.call("sideChat.open", { projectId: N })).id as number;
+	await c.open(ns);
+	assert.deepEqual([c.state(ns)!.agent.model, c.state(ns)!.sideChatModel], [demoText, { from: "last", gone: null }], "a project with none chosen starts from the one last chosen for any side chat");
+	assert.equal(c.project(N)!.settings.sideChatModel, undefined, "and has none chosen");
+	const failingModel = { provider: failingProvider, modelId: "failing" };
+	await c.call("conversation.configure", { id: ns, model: failingModel });
+	await c.until("the failing model chosen", () => c.state(ns)?.agent.model?.provider === failingProvider);
+	assert.deepEqual(c.state(ns)!.sideChatModel, { from: "project", gone: null });
+	await c.call("endpoints.remove", { id: failingProvider });
+	// Chosen for this project and last chosen for any: both passed by, so the orchestrator's, as if none were chosen.
+	await c.until("the model removed, passed by and said", () => c.state(ns)?.sideChatModel?.gone?.modelId === "failing");
+	assert.deepEqual(c.state(ns)!.sideChatModel, { from: "orchestrator", gone: failingModel });
+	assert.equal(c.state(ns)!.agent.model?.provider, "demo", "the orchestrator's model");
+	await c.answer(ns, "Do you still answer?");
+	assert.equal(c.items(ns, "assistant").at(-1)!.model, c.state(ns)!.agent.model.modelId, "answered on the orchestrator's model, not failed");
+	assert.deepEqual(c.state(anew.id)!.sideChatModel, { from: "project", gone: null }, "another project's own choice is untouched");
+	step("a side chat's model is the project's: its next side chat has it, a project with none starts from the last chosen, and one no longer offered is passed by and said");
 
 	console.log("PASS");
 	passed = true;

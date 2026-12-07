@@ -945,6 +945,18 @@ public struct ConversationState: Codable, Equatable, Sendable {
     /// A project's side chat (docs/projects.md, 6.7, #1271): the project it is beside. With `archived`, it says that a
     /// side chat on screen was put away. Nil for any other conversation, and from an engine older than the side chat.
     public var sideChat: SideChatOf? = nil
+    /// An open side chat's model (docs/projects.md, 6.7, #1347): where its next question's model comes from, and a model
+    /// chosen that is passed by because it is not offered now. Nil for any other conversation, one put away, and from an
+    /// engine older than the choice.
+    public var sideChatModel: SideChatModelSource? = nil
+}
+
+/// Where an open side chat's next question takes its model from (#1347): `project`, chosen for its project's side chats;
+/// `last`, the one last chosen for any side chat, in a project with none chosen; `orchestrator`, the orchestrator's.
+/// `gone`: a model chosen that is not offered now (its provider signed out, or the model removed), and so passed by.
+public struct SideChatModelSource: Codable, Equatable, Sendable {
+    public let from: String
+    public let gone: ModelRef?
 }
 
 /// What a message sent to steer a working agent waits for (engine/src/heed.ts): `holds`, the calls it comes after, such

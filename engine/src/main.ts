@@ -88,7 +88,7 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import { chooseSideChatModel, isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatChoice, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -648,6 +648,9 @@ function followedModel(id: number, meta: Meta | undefined): { model: ModelRef; t
  * default for agents as it is now.
  */
 function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: string | null } {
+	// The model chosen for the project's side chats, or for any, while offered (#1347).
+	const chosen = sideChatChoice(projectId).use;
+	if (chosen !== undefined) return { model: { ...chosen.model }, thinkingLevel: chosen.thinkingLevel };
 	const project = allProjects()[projectId];
 	const current = project?.conversation ?? null;
 	const orchestrating = current === null ? undefined : followedModel(current, library.conversations[String(current)]);
@@ -660,7 +663,13 @@ function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: str
 
 /** A side chat's tools, as registered (sidechat.ts): the same five, whatever any agent's settings say. */
 const sideChatToolsNow = () => sideChatTools().flatMap((name) => tool(name) ?? []);
-wireSideChat({ tools: sideChatToolsNow, model: sideChatModel, workspace });
+wireSideChat({
+	tools: sideChatToolsNow,
+	model: sideChatModel,
+	workspace,
+	offered: async () => (await providers.models.getAvailable()).map((model) => ({ provider: model.provider, modelId: model.id })),
+	changed: () => followersChanged(),
+});
 
 /**
  * In commit `tx`, conversation `id` takes its agent's model and thinking level (`followedModel`) when it is not working:
@@ -1182,7 +1191,17 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	"conversation.configure": async (params, client) => {
 		const conv = await conversation(params.id);
 		const id = chatOf(conv.id);
-		if (library.conversations[String(id)]?.sideChat !== undefined) throw new Error(SIDE_CHAT_REFUSALS.configure);
+		const side = library.conversations[String(id)];
+		if (side?.sideChat !== undefined) {
+			// Its model and thinking level alone, the project's from its next question (sidechat.ts, #1347); a run going
+			// finishes on its own (`followAgent`).
+			if (await chooseSideChatModel(side, params)) {
+				await takeModel(conv.id);
+				await syncTools(conv).catch((error) => log("could not update the tools of conversation", params.id, error instanceof Error ? error.message : ""));
+				followersChanged();
+			}
+			return {};
+		}
 		const chat = isChat(library.conversations[String(id)]);
 		// A chat has no folder and no tool access to choose: its tools are the assistant's (chat.ts).
 		if (chat && params.cwd !== undefined) throw new Error("A chat has no folder");
