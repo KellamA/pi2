@@ -64,7 +64,7 @@ import UIKit
 /// not at once: the read is tried once more first, so that a phone unlocked between the read and the look at the lock is
 /// not taken for a broken store, and the wipe waits until the store has stayed unreadable with the phone unlocked for
 /// `unreadableWait` unbroken (#1246, #1254), so that a phone that has just locked, and still says unlocked, is not taken
-/// for one either. The minute is measured on the time since the system started, sleep included (`CLOCK_MONOTONIC`),
+/// for one either. The minute is measured on the time since the system started, sleep included (`CLOCK_MONOTONIC_RAW`),
 /// which a change of the clock does not move, and the first sighting is forgotten whenever the phone is seen locked (a
 /// read that finds protected data unavailable, or `protectedDataWillBecomeUnavailable`), as it is unlocked
 /// (`protectedDataDidBecomeAvailable`), and when a read succeeds. Meanwhile pi² goes on without its store, and says why:
@@ -159,10 +159,10 @@ final class PhoneStore {
     /// How long the store waits, while the app runs, to read itself again after a sighting that wiped nothing.
     static let defaultUnreadableRetry: Duration = .seconds(20)
 
-    /// The system's time since it started, sleep included (`CLOCK_MONOTONIC` counts sleep on Darwin, where
-    /// `ProcessInfo.systemUptime` does not), in seconds: a process suspended overnight sees the night go by.
-    static func timeSinceBoot() -> TimeInterval {
-        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
+    /// Darwin's raw continuous clock counts sleep (unlike `CLOCK_UPTIME_RAW`) and ignores wall clock adjustments.
+    /// In seconds, so a process suspended overnight sees the night go by.
+    static func timeSinceBoot(readNanoseconds: (clockid_t) -> UInt64 = clock_gettime_nsec_np) -> TimeInterval {
+        TimeInterval(readNanoseconds(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
     }
 
     /// What is unsealed: read at once, at every launch, or once the phone is unlocked (`isRead`). A new store's while

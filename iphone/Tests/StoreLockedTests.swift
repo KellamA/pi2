@@ -608,6 +608,16 @@ struct StoreLockedTests {
         #expect(broken.lastWipe == .unreadable && !broken.folder.exists)
     }
 
+    @Test func theUnreadableMinuteUsesDarwinsRawContinuousClock() {
+        // Check the actual clock selector, not a timing comparison between clocks that may agree on a simulator.
+        // Darwin backs this selector with mach_continuous_time(), which includes time asleep.
+        let seconds = PhoneStore.timeSinceBoot { clockID in
+            #expect(clockID == CLOCK_MONOTONIC_RAW)
+            return 61_500_000_000
+        }
+        #expect(seconds == 61.5)
+    }
+
     // MARK: - Sightings far apart (#1254, item 54)
 
     /// Sightings of a store unreadable with the phone unlocked that come within `unreadableGap` of each other are one
