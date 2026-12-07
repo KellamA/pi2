@@ -82,6 +82,7 @@ import { shownToTheDevice, toldTheDevice } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
+import { githubExtraPages } from "../src/remote.ts";
 import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
@@ -3828,7 +3829,12 @@ writeFileSync(
 		baseRefName: "main", author: { login: "forge" }, state: "MERGED", isDraft: false, mergeable: "UNKNOWN", body: "Fixes #3", comments: [], createdAt: at, updatedAt: at, closedAt: at, mergedAt: at,
 		statusCheckRollup: [{ name: "engine tests", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://ci.example/runs/1" }],
 	};
-	writeFileSync(ghState, JSON.stringify({ repos: { "example/widgets": { defaultBranch: "main", labels: [], issues: [issue], pulls: [pull], next: 8 } } }));
+	// Closed issues of 950 and of 100 comments, to read whole from a phone (#1363's security read).
+	const commented = (number: number, count: number) => ({
+		...issue, number, title: `An issue of ${count} comments`, url: `https://github.com/example/widgets/issues/${number}`, body: "Long.",
+		comments: Array.from({ length: count }, (_, i) => ({ id: `IC_${number}_${i}`, author: { login: "reader" }, body: `Comment ${i}.`, createdAt: at, url: `https://github.com/example/widgets/issues/${number}#c${i}` })),
+	});
+	writeFileSync(ghState, JSON.stringify({ repos: { "example/widgets": { defaultBranch: "main", labels: [], issues: [issue, commented(4, 950), commented(5, 100)], pulls: [pull], next: 8 } } }));
 }
 const ghCalls = (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line).args as string[]) : []);
 
@@ -6211,7 +6217,18 @@ try {
 		const readsBefore = ghCalls().length;
 		assert.equal((await ask("github.show", { projectId: widgets.id, number: 3 })).error, TOO_MANY_GITHUB_READS, `the ${GITHUB_READS_PER_MINUTE + 1}st in a minute`);
 		assert.equal(ghCalls().length, readsBefore, "refused before gh runs");
-		assert.equal((await askJo("github.show", { projectId: widgets.id, number: 3 })).result.item.id, 3, "the other phone reads on");
+		// The other phone's own window, charged for a long item's pages once it is read (#1363's security read): an issue of
+		// 950 comments counts 1 + 9, leaving 20; one of 100 counts 1, as any.
+		const long = (await askJo("github.show", { projectId: widgets.id, number: 4 })).result.item;
+		assert.deepEqual([long.id, long.notes.length], [4, 950], "the other phone reads on, a long issue whole");
+		assert.equal((await askJo("github.show", { projectId: widgets.id, number: 5 })).result.item.notes.length, 100, "and one of a hundred comments");
+		for (let left = 19; left > 0; left--) assert.match((await askJo("github.show", { projectId: bare.id, number: 3 })).error, /no repository attached/, `${left} left in the minute`);
+		assert.equal((await askJo("github.show", { projectId: widgets.id, number: 3 })).error, TOO_MANY_GITHUB_READS, "30 − 1 − 9 = 20 after the long one, and its next 20 spent the minute");
+		assert.equal(githubExtraPages({ item: { notes: new Array(950), result: null } }), 9);
+		assert.equal(githubExtraPages({ item: { notes: new Array(100), result: null } }), 0, "a hundred is one page");
+		assert.equal(githubExtraPages({ item: { notes: new Array(100), result: "Done" } }), 1, "and the comment its result came from makes 101");
+		assert.equal(githubExtraPages({ pull: { findings: new Array(250), failingChecks: new Array(101) } }), 3, "a pull request's lists, each by itself");
+		assert.equal(githubExtraPages({ item: { notes: new Array(100_000) } }), GITHUB_READS_PER_MINUTE, "one read charges a whole window at most");
 		assert.equal((await app.call("github.show", { projectId: widgets.id, number: 3 })).item.id, 3, "and the Mac is not counted");
 		step(`from the phone: an issue and a pull request of the project's own repository read whole, masked, unlogged; refused with a repository, an address, a path or arguments beside them, by mailbox, for a project with none, and past ${GITHUB_READS_PER_MINUTE} a minute`);
 

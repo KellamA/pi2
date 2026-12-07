@@ -1388,6 +1388,43 @@ export function githubReadCounted(device: string, now = performance.now()): void
 }
 
 /**
+ * `gh`'s page size for an item's comments, reviews and checks, as read from its behaviour (it asks GitHub for them a
+ * hundred at a time): an estimate, which only ever makes a device's budget stricter than one read a read, or equal.
+ */
+const GH_PAGE = 100;
+
+/**
+ * How many more requests than one a device's `github.show` must have made on the Mac's sign-in, from what it answered
+ * (#1363's security read): `gh issue view` and `gh pr view` page through every comment, review and check, and the read
+ * cannot be stopped part way without a query of its own. For each list the answer carries (an issue's notes, with the
+ * comment its result came from; a pull request's findings and failing checks), ceil(count / GH_PAGE) − 1 for one over
+ * a page, summed, and at most a whole window. The answer leaves out pi²'s own bookkeeping comments, and a pull request's
+ * other comments, its reviews and its passing checks, so this is a lower bound: never more than the read cost.
+ */
+export function githubExtraPages(result: unknown): number {
+	const answer = recordOf(result);
+	const item = recordOf(answer?.item);
+	const pull = recordOf(answer?.pull);
+	const length = (value: unknown) => (Array.isArray(value) ? value.length : 0);
+	const counts = item !== undefined ? [length(item.notes) + (item.result == null ? 0 : 1)] : pull !== undefined ? [length(pull.findings), length(pull.failingChecks)] : [];
+	const extra = counts.reduce((sum, count) => sum + (count > GH_PAGE ? Math.ceil(count / GH_PAGE) - 1 : 0), 0);
+	return Math.min(extra, GITHUB_READS_PER_MINUTE);
+}
+
+/**
+ * Charges `device`'s window of GITHUB_READS_PER_MINUTE for `pages` more reads, after one it was counted for came back
+ * (`githubExtraPages`): a phone reading long items uses its minute up sooner. A read already under way is not stopped,
+ * so the most a phone makes the Mac ask of GitHub in a minute is the window's 30 reads and the pages of the one read
+ * that overran it.
+ */
+export function githubPagesCharged(device: string, pages: number, now = performance.now()): void {
+	if (pages <= 0) return;
+	const recent = (githubReadsBy.get(device) ?? []).filter((at) => now - at < 60_000);
+	for (let page = 0; page < pages; page++) recent.push(now);
+	githubReadsBy.set(device, recent);
+}
+
+/**
  * The answers whose picture bytes a device is sent as they are, unmasked and unsearched (#956), by the request that
  * fills them, never by a field's name or by how a string looks: `conversation.image`'s `data`, which the engine takes
  * from the entry's own image block (`imagesOf`, transcript.ts) and sends only once `isPicture` (attachments.ts) finds
@@ -1523,6 +1560,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
 		const result = await handler(params as Params, client);
+		// What the read must have cost GitHub beyond its first page, charged now it is in hand (#1363's security read).
+		if (method === "github.show") githubPagesCharged(deviceId, githubExtraPages(result));
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;
