@@ -101,7 +101,7 @@ Its look in the conversation's view is built in `Conversation/ConversationSideCh
 
 `DashboardWatched` uses the default list until the store opens. If you edit while the store is closed, the phone shows those edits for now and applies only the switches and moves you made to the saved choice when the store opens. A move uses the projects beside its destination, keeping unrelated projects in their saved relative order. A new project is watched if you have not chosen a set of projects; otherwise it starts unwatched. Projects no longer in the list from the Mac are dropped from the saved choice; archiving alone does not forget their places.
 
-On a GitHub issue's screen, when the Mac cannot read its text and comments, **Try again** asks for that issue again without leaving the screen.
+On a GitHub issue's screen, when the Mac cannot read its text and comments, **Try again** asks for that issue again without leaving the screen. That button only repeats the read: if a change may already have gone through, the Mac's words tell the person to check the repository before trying again.
 
 ## Which folder is whose
 

@@ -78,12 +78,12 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
-import { shownToTheDevice, toldTheDevice } from "../src/devices.ts";
+import { GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
 import { GITHUB_READ_UNDER_WAY, githubElapsedPages, githubExtraPages, githubShowFor } from "../src/remote.ts";
-import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
+import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { SIDE_CHAT_REFUSALS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
 import * as answers from "../src/answers.ts";
@@ -6354,27 +6354,34 @@ try {
 		clearDiagnostic();
 
 		const changeRefused = "GitHub refused this change. Look on the Mac for why.";
+		const listRefused = "GitHub did not give your Mac this list. Look on the Mac for why.";
+		const unknownWords = "pi² could not tell whether GitHub took this change. Look at the repository before trying again.";
 		const addressAndPath = "https://ghe.internal.example/api from /Users/someone/.config/gh/hosts.yml";
 		const diffParams = { projectId: widgets.id, number: 8 };
 		const failedRows = [
 			["github.diff", diffParams, "pr diff", "error connecting to", "GitHub cannot be reached", GITHUB_TROUBLE.unreachable],
 			["github.refresh", { projectId: unread.id }, "issue list", "gh auth login required at", "gh is not signed in to GitHub", GITHUB_TROUBLE.signed_out],
-			["github.merge", diffParams, "pr merge", "GraphQL: a required review is missing at", "GitHub would not merge pull request #8", changeRefused],
-			["github.sendBack", { ...diffParams, reason: "Needs changes." }, "pr comment", "HTTP 403: cannot comment at", "GitHub refused it", changeRefused],
+			["github.merge", diffParams, "pr merge", "GraphQL: a required review is missing at", "GitHub would not merge pull request #8", unknownWords],
+			["github.merge", diffParams, "pr view", "HTTP 403: cannot read at", "GitHub refused it", changeRefused],
+			["github.sendBack", { ...diffParams, reason: "Needs changes." }, "pr comment", "HTTP 403: cannot comment at", "GitHub refused it", unknownWords],
 			["github.attach", { projectId: unread.id, repository: "example/unread" }, "repo view", "HTTP 503 from", "gh cannot reach example/unread", GITHUB_TROUBLE.unclear],
 			["work.list", { projectId: unread.id }, "issue list", "rate limit at", "GitHub's rate limit is reached", GITHUB_TROUBLE.rate_limited],
-			["work.create", { projectId: widgets.id, title: "File this", text: "For the test." }, "issue create", "HTTP 403: cannot file at", "GitHub refused it", changeRefused],
-			["work.act", { projectId: widgets.id, id: 3, action: "reopen" }, "issue reopen", "HTTP 403: cannot reopen at", "GitHub refused it", changeRefused],
+			["github.refresh", { projectId: unread.id }, "issue list", "HTTP 403: refresh refused at", "GitHub refused it", listRefused],
+			["work.list", { projectId: unread.id }, "issue list", "HTTP 403: list refused at", "GitHub refused it", listRefused],
+			["work.create", { projectId: widgets.id, title: "File this", text: "For the test." }, "issue create", "HTTP 403: cannot file at", "GitHub refused it", unknownWords],
+			["work.act", { projectId: widgets.id, id: 3, action: "reopen" }, "issue reopen", "HTTP 403: cannot reopen at", "GitHub refused it", unknownWords],
 		] as const;
 		for (const [method, params, command, prefix, macPrefix, words] of failedRows) {
 			const said = `${prefix} ${addressAndPath} (${method}).`;
-			const suffix = method === "github.refresh" ? ". The person can sign in with gh auth login." : method === "work.list" ? ". Try again later." : "";
+			const suffix = prefix.startsWith("gh auth login") ? ". The person can sign in with gh auth login." : prefix.startsWith("rate limit") ? ". Try again later." : "";
 			const macWords = `${macPrefix}: ${said}${suffix}`;
 			setDiagnostic(command, said);
 			try {
 				const from = engineLog.length;
+				const calls = ghCalls().length;
 				const reply = await ask(method, params);
-				checkPhone(method, reply.error, words);
+				checkPhone(`${method}: ${prefix}`, reply.error, words);
+				if (command === "pr view") assert.ok(!ghCalls().slice(calls).some((args) => args[1] === "merge"), "a refusal before the merge never starts its write");
 				if (reply.error === words) {
 					assert.doesNotMatch(JSON.stringify(reply), /ghe\.internal|\/Users\/someone/, method);
 					await until(`${method}'s own diagnostic in engine.log`, () => engineLog.slice(from).includes(macWords));
@@ -6388,6 +6395,54 @@ try {
 				clearDiagnostic();
 			}
 		}
+		const issues = (): { number: number; state: string; comments: unknown[] }[] => JSON.parse(readFileSync(ghState, "utf8")).repos["example/widgets"].issues;
+		const beforeCreate = issues().length;
+		setDiagnostic("issue view", `error connecting to ${addressAndPath} on read-back`);
+		try {
+			const reply = await ask("work.create", { projectId: widgets.id, title: "Filed before its read failed", text: "Once only." });
+			checkPhone("work.create fails while reading back the new issue", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		assert.equal(issues().length, beforeCreate + 1, "the issue was filed exactly once despite the failed reply");
+		const created = issues().at(-1)!;
+		const beforeClose = created.comments.length;
+		setDiagnostic("issue close", `HTTP 403: cannot close at ${addressAndPath}`);
+		try {
+			const reply = await ask("work.act", { projectId: widgets.id, id: created.number, action: "close", as: "done", text: "Finished once." });
+			checkPhone("work.act posts a comment before a later step is refused", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		const partlyClosed = issues().at(-1)!;
+		assert.equal(partlyClosed.comments.length, beforeClose + 1, "the comment was posted once");
+		assert.equal(partlyClosed.state, "OPEN", "but the issue was not closed");
+
+		const demoWorker = { provider: "demo", modelId: "demo-1" };
+		const worker = await app.call("projects.addAgent", { projectId: widgets.id, agent: { name: "Worktree check", access: "full", model: demoWorker } });
+		const assign = { projectId: widgets.id, id: created.number, action: "assign", agentId: worker.id, worktree: "main" };
+		const worktreeWords = "No worktree could be made for the sub-chat, so nothing was handed over. Look on the Mac for why.";
+		const worktreeReply = await ask("work.act", assign);
+		checkPhone("work.act cannot make a worktree", worktreeReply.error, worktreeWords);
+		await assert.rejects(app.call("work.act", assign), (error: Error) => error.message.startsWith("No worktree could be made for the sub-chat, so nothing was handed over: ") && error.message.includes(repoFolder));
+		assert.deepEqual(await byMailbox(phone, "work.act", assign), ["refused", ONLY_ON_THE_MAC], "assign is not a mailbox row");
+		if (worktreeReply.error === worktreeWords) {
+			assert.ok((await logOf(phone.id)).some((entry) => entry.method === "work.act" && entry.why === worktreeWords), "the devices' log keeps the fixed worktree refusal");
+			assert.ok((await ask("devices.selfLog")).result.entries.some((entry: DeviceLogEntry) => entry.method === "work.act" && entry.why === worktreeWords), "the phone's copy keeps the same fixed refusal");
+		}
+
+		// Old log entries may still have what gh or git said. Exact fixed words survive, not a prefix with more text.
+		const legacy = { at: 1, device: phone.id, path: "relay" as const, presence: true, outcome: "failed" as const, summary: "Old GitHub failure" };
+		const reasons = toldTheDevice([
+			{ ...legacy, method: "github.merge", why: `GitHub refused it: ${addressAndPath}` },
+			{ ...legacy, method: "work.act", why: `${worktreeWords} ${addressAndPath}` },
+			{ ...legacy, method: "github.sendBack", why: unknownWords },
+			{ ...legacy, method: "work.create", outcome: "done" },
+		]).map((entry) => entry.why);
+		checkPhone("old GitHub log entry", reasons[0], "Look on the Mac for why.");
+		checkPhone("old log entry mimicking a fixed refusal", reasons[1], "Look on the Mac for why.");
+		assert.deepEqual(reasons.slice(2), [unknownWords, undefined], "exact fixed words and absent reasons are left alone");
+
 		const invalidJson = `${addressAndPath} is not JSON`;
 		writeFileSync(`${ghState}.stdout`, invalidJson);
 		try {
@@ -6413,7 +6468,6 @@ try {
 		// background refresh fails. That failure reaches the phone in the listing alone, in fixed words.
 		const sendBack = { ...diffParams, reason: "Still needs changes." };
 		const connectionReset = `connection reset at ${addressAndPath}`;
-		const unknownWords = "pi² could not tell whether GitHub took this change. Look at the repository before trying again.";
 		setDiagnostic("pr comment", connectionReset);
 		const unknownFrom = engineLog.length;
 		const uncertain = await ask("github.sendBack", sendBack);

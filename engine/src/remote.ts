@@ -54,7 +54,8 @@ import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, deviceP
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
-import { GhError, GhOutputError, MergeBlocked, UnknownWrite } from "./github.ts";
+import { GhError, GhOutputError, MergeBlocked, trackGithubWrites, UnknownWrite } from "./github.ts";
+import { AssignmentWorktreeError } from "./work.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -71,6 +72,9 @@ import {
 	deviceLeft,
 	devicesState,
 	fromBase64url,
+	GITHUB_CHANGE_ROWS,
+	GITHUB_LIST_ROWS,
+	GITHUB_TROUBLE,
 	helperReported,
 	helperWant,
 	relayHeard,
@@ -1314,18 +1318,6 @@ function loggedSpent(device: string, now = Date.now()): void {
 }
 
 /**
- * What a device is told of GitHub's trouble on the Mac, by its kind (#1363's security read): fixed words a person can act
- * on, never what `gh` said, which can name an address or a path of the Mac. The Mac's app and engine.log keep `gh`'s own.
- */
-export const GITHUB_TROUBLE: Readonly<Record<string, string>> = {
-	rate_limited: "GitHub's rate limit is reached for your Mac's sign-in. Try again later.",
-	signed_out: "Your Mac is not signed in to GitHub. Sign in on the Mac, then try again.",
-	unreachable: "Your Mac cannot reach GitHub now. Try again later.",
-	unclear: "GitHub did not answer your Mac clearly. Try again.",
-	refused: "GitHub did not give your Mac this issue or pull request. Look on the Mac for why.",
-};
-
-/**
  * The refusals of a device's `github.show` passed on as they are, by an explicit list (#1363's security read): those
  * the handler words for what the phone sent (a number that is not one, a project unknown or with no repository, an
  * issue or pull request GitHub does not have), and remote.ts's own for its budget. Nothing in them is what gh printed.
@@ -1349,33 +1341,32 @@ function githubShowRefusal(error: unknown): { error: string } {
 	const own = message === TOO_MANY_GITHUB_READS || message === GITHUB_READ_UNDER_WAY || GITHUB_SHOW_OWN_WORDS.some((words) => words.test(message));
 	if (own && !(error instanceof GhError)) return { error: message };
 	log("remote: a device's github.show failed:", message);
-	return { error: (error instanceof GhError ? GITHUB_TROUBLE[error.kind] : undefined) ?? GITHUB_TROUBLE.unclear! };
+	return { error: error instanceof GhError ? GITHUB_TROUBLE[error.kind] : GITHUB_TROUBLE.unclear };
 }
 
-/** The device rows that wait for gh, apart from `github.show`. Settle, watch and detach have no such reply. */
-const GITHUB_READ_ROWS = new Set(["github.diff", "github.refresh", "work.list"]);
-const GITHUB_CHANGE_ROWS = new Set(["github.attach", "github.merge", "github.sendBack", "work.create", "work.act"]);
-
-/** Keep handler validation and structured limits as they are, but never answer a gh diagnostic to the phone. */
-function githubRequestRefusal(method: string, error: unknown): { error: string } | undefined {
+/** Once a write may have started, even a refused read-back or later step must not invite a repeat. */
+function githubRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined): { error: string } | undefined {
 	const change = GITHUB_CHANGE_ROWS.has(method);
-	if (!(error instanceof Error) || (!change && !GITHUB_READ_ROWS.has(method))) return undefined;
-	if (error instanceof MergeBlocked) {
-		return { error: error.kind === "closed"
-			? "This pull request is closed. It cannot be merged."
-			: "This pull request conflicts with its base branch. Resolve the conflicts before merging." };
+	const list = GITHUB_LIST_ROWS.has(method);
+	if (!change && !list && method !== "github.diff") return undefined;
+	if (error instanceof UnknownWrite || (change && writeStarted !== false)) {
+		const detail = error instanceof UnknownWrite && error.cause instanceof Error ? error.cause : error;
+		log("remote: a device's GitHub write could not be confirmed:", method, detail instanceof Error ? detail.message : detail);
+		return { error: GITHUB_TROUBLE.unknownWrite };
+	}
+	if (!(error instanceof Error)) return undefined;
+	if (error instanceof MergeBlocked) return { error: GITHUB_TROUBLE[error.kind] };
+	if (error instanceof AssignmentWorktreeError) {
+		log("remote: a device's worktree could not be made:", error.message);
+		return { error: GITHUB_TROUBLE.worktree };
 	}
 	// Merge and attach keep their existing words for the Mac, with the command failure as their cause.
 	const command = error instanceof GhError || error instanceof GhOutputError ? error : error.cause;
-	if (error instanceof UnknownWrite) {
-		if (command instanceof Error) log("remote: a device's GitHub write could not be confirmed:", method, command.message);
-		return { error: "pi² could not tell whether GitHub took this change. Look at the repository before trying again." };
-	}
 	if (!(command instanceof GhError || command instanceof GhOutputError)) return undefined;
 	// readListing logs its own failure once, even when several refresh or list requests share the read.
-	if (method !== "github.refresh" && method !== "work.list") log("remote: a device's GitHub request failed:", method, error.message);
+	if (!list) log("remote: a device's GitHub request failed:", method, error.message);
 	const kind = command instanceof GhError ? command.kind : "unclear";
-	return { error: change && kind === "refused" ? "GitHub refused this change. Look on the Mac for why." : GITHUB_TROUBLE[kind]! };
+	return { error: kind === "refused" && change ? GITHUB_TROUBLE.changeRefused : kind === "refused" && list ? GITHUB_TROUBLE.listRefused : GITHUB_TROUBLE[kind] };
 }
 
 /** The `github` event for a device: each project's trouble in GITHUB_TROUBLE's words by its state, never `gh`'s own. */
@@ -1385,7 +1376,8 @@ function githubTroubleInWords(fields: Record<string, unknown>): void {
 	for (const project of Object.values(projects)) {
 		const listed = recordOf(project);
 		if (listed === undefined || listed.error == null) continue;
-		listed.error = GITHUB_TROUBLE[String(listed.state)] ?? GITHUB_TROUBLE.unclear!;
+		const state = listed.state;
+		listed.error = state === "rate_limited" || state === "signed_out" || state === "unreachable" ? GITHUB_TROUBLE[state] : GITHUB_TROUBLE.unclear;
 	}
 }
 
@@ -1631,13 +1623,15 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const conversation = (params as Params).id;
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
 	if (tellMe) pushes?.answerWanted(device.id, conversation);
+	const writeAttempt = GITHUB_CHANGE_ROWS.has(method) ? { started: false } : undefined;
 	try {
 		// An issue or pull request read whole runs gh, a request to GitHub: a device's are counted, as its files shown are (#1363).
 		if (method === "github.show") githubReadCounted(deviceId);
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
 		// A device's read of an issue or pull request: one at a time, and charged for what it cost (#1363's security read).
-		const result = method === "github.show" ? await githubShowFor(deviceId, () => handler(params as Params, client)) : await handler(params as Params, client);
+		const run = () => handler(params as Params, client);
+		const result = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;
@@ -1656,7 +1650,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = method === "github.show" ? githubShowRefusal(error) : githubRequestRefusal(method, error) ?? refusal(error);
+		const refused = method === "github.show" ? githubShowRefusal(error) : githubRequestRefusal(method, error, writeAttempt?.started) ?? refusal(error);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
 		if (logged) await writeLog("failed", refused.error);
 		answerOnce(refused);

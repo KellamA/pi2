@@ -27,6 +27,7 @@
 // comment names, while the issue is in progress, waiting or blocked. Two takes at once cannot be one commit on GitHub:
 // each reads the issue again after its "Taken by", and the later one lets go ("Released") and is refused.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -181,10 +182,24 @@ export function classify(code: unknown, killed: boolean, stderr: string, message
 	return new GhError("refused", said);
 }
 
+type WriteAttempt = { started: boolean };
+const writeAttempt = new AsyncLocalStorage<WriteAttempt>();
+
+/** The command runner marks the device request that started a write, even if the command never answers. */
+export function trackGithubWrites<T>(attempt: WriteAttempt, run: () => T): T {
+	return writeAttempt.run(attempt, run);
+}
+
+function githubWriteStarted(): void {
+	const attempt = writeAttempt.getStore();
+	if (attempt !== undefined) attempt.started = true;
+}
+
 /** Run `gh` (or `PI2_GH`) to its end, off the engine's thread, in `cwd`, never asking for input. */
-async function gh(args: string[], cwd: string): Promise<string> {
+async function gh(args: string[], cwd: string, writes = false): Promise<string> {
 	const program = process.env.PI2_GH || "gh";
 	const { GH_REPO: _, ...env } = commandEnvironment({ GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", NO_COLOR: "1", CLICOLOR: "0" });
+	if (writes) githubWriteStarted();
 	const { error, stdout, stderr } = await runOffThread(program, args, { cwd, env, timeout: GH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
 	if (error === null) return stdout;
 	throw classify(error.code, error.killed || error.signal !== null, stderr, error.message);
@@ -771,7 +786,8 @@ export function readListing(project: Project, force = false): Promise<void> {
 			listings[project.id] = { ...(listings[project.id] ?? {}), [name]: { readAt: began, fullAt, ...read } };
 			states.delete(project.id);
 			saveListings();
-			void reconcileAll(project);
+			// A listing can reconcile unrelated pending intents; none belongs to the request that triggered the read.
+			writeAttempt.exit(() => void reconcileAll(project));
 		} catch (error) {
 			engine?.log("could not read GitHub for project", project.id, error instanceof Error ? error.message : error);
 			if (error instanceof GhError && error.kind !== "refused") noteFailure(project, error);
@@ -831,41 +847,42 @@ async function perform(project: Project, kind: WriteKind, args: Record<string, u
 	const cwd = folderOf(project);
 	const n = String(args.number);
 	const list = (key: string) => ((args[key] as string[] | undefined) ?? []).join(",");
+	const change = (command: string[]) => gh(command, cwd, true);
 	switch (kind) {
 		case "issue.create": {
 			const labels = ((args.labels as string[] | undefined) ?? []).flatMap((label) => ["--label", label]);
-			const url = (await gh(["issue", "create", ...repo, "--title", String(args.title), "--body", String(args.body), ...labels], cwd)).trim().split("\n").at(-1)!;
+			const url = (await change(["issue", "create", ...repo, "--title", String(args.title), "--body", String(args.body), ...labels])).trim().split("\n").at(-1)!;
 			return { number: numberIn(url), url };
 		}
 		case "issue.comment":
 		case "pr.comment": {
-			const url = (await gh([kind === "pr.comment" ? "pr" : "issue", "comment", n, ...repo, "--body", String(args.body)], cwd)).trim().split("\n").at(-1)!;
+			const url = (await change([kind === "pr.comment" ? "pr" : "issue", "comment", n, ...repo, "--body", String(args.body)])).trim().split("\n").at(-1)!;
 			return { url };
 		}
 		case "issue.labels": {
 			const add = list("add");
 			const remove = list("remove");
-			await gh(["issue", "edit", n, ...repo, ...(add === "" ? [] : ["--add-label", add]), ...(remove === "" ? [] : ["--remove-label", remove])], cwd);
+			await change(["issue", "edit", n, ...repo, ...(add === "" ? [] : ["--add-label", add]), ...(remove === "" ? [] : ["--remove-label", remove])]);
 			return {};
 		}
 		case "issue.edit":
-			await gh(["issue", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)], cwd);
+			await change(["issue", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)]);
 			return {};
 		case "issue.close":
-			await gh(["issue", "close", n, ...repo, "--reason", String(args.reason)], cwd);
+			await change(["issue", "close", n, ...repo, "--reason", String(args.reason)]);
 			return {};
 		case "issue.reopen":
-			await gh(["issue", "reopen", n, ...repo], cwd);
+			await change(["issue", "reopen", n, ...repo]);
 			return {};
 		case "pr.create": {
-			const url = (await gh(["pr", "create", ...repo, "--head", String(args.head), "--base", String(args.base), "--title", String(args.title), "--body", String(args.body)], cwd)).trim().split("\n").at(-1)!;
+			const url = (await change(["pr", "create", ...repo, "--head", String(args.head), "--base", String(args.base), "--title", String(args.title), "--body", String(args.body)])).trim().split("\n").at(-1)!;
 			return { number: numberIn(url), url };
 		}
 		case "pr.edit":
-			await gh(["pr", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)], cwd);
+			await change(["pr", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)]);
 			return {};
 		case "pr.merge":
-			await gh(["pr", "merge", n, ...repo, "--merge"], cwd);
+			await change(["pr", "merge", n, ...repo, "--merge"]);
 			return {};
 	}
 }
@@ -1027,7 +1044,7 @@ async function ensureLabels(project: Project): Promise<void> {
 	const cwd = folderOf(project);
 	const have = new Set(json<{ name: string }[]>(await gh(["label", "list", "--repo", name, "--limit", "200", "--json", "name"], cwd)).map((label) => label.name));
 	for (const [label, { color, description }] of Object.entries({ ...AGENT_LABEL, ...STATUS_LABELS, ...TIER_LABELS })) {
-		if (!have.has(label)) await gh(["label", "create", label, "--repo", name, "--color", color, "--description", description, "--force"], cwd);
+		if (!have.has(label)) await gh(["label", "create", label, "--repo", name, "--color", color, "--description", description, "--force"], cwd, true);
 	}
 	labelled.add(name);
 }
@@ -1777,6 +1794,8 @@ export const github: Feature = (host, running) => {
 					if (wanted === undefined) throw new Error("repository must be owner/name");
 				}
 				const repository = await checkRepository(wanted, folderOf(project));
+				// Attaching verifies the repository on GitHub, then writes only on the Mac.
+				githubWriteStarted();
 				await running.harness().commit((tx) => setRepositoryIn(tx, project.id, repository), running.context());
 				const now = { ...project, repository };
 				void readListing(now, true).catch(() => {});
