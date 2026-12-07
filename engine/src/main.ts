@@ -89,7 +89,7 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { chooseSideChatModel, isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatNext, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import { chooseSideChatModel, isSideChat, placeSideChatInput, sideChatProvidersMoved, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatNext, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -318,7 +318,7 @@ const engine: Engine = {
 	activityChanged: () => announceActivity(),
 	libraryChanged: () => broadcast(libraryEvent()),
 	overBudget: () => (overBudget() ? `Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up.` : undefined),
-	providersChanged: () => void announceProviders(),
+	providersChanged: () => void providersMoved(),
 };
 host.features = FEATURES.map((feature) => feature(host, engine));
 // `read` shrinks a picture larger than the model takes (a Retina screenshot, say) and converts BMP, rather than refusing
@@ -548,7 +548,7 @@ const saveSettings = () => writeFileSync(settingsPath, JSON.stringify(settings, 
 // What the files moved out of this one use of it (#753), handed over as soon as it all exists.
 wireUsage({ harness, context, settings, providers, host, log, stopping: () => stopping });
 wireSchedules({ harness, context, log, host, takeSwitch, syncTools, agentChange });
-wireProviderRequests({ providers, settings, saveSettings, announceProviders, log });
+wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log });
 wireAgentRequests({ harness, context, log, host });
 wireConversationEvents({ providers, host, context, log, conversation, followedModel, chatWeb });
 wireAppEvents({ settings, inbox, host });
@@ -665,6 +665,16 @@ function sideChatOrchestrator(projectId: string): { model: ModelRef; thinkingLev
 	const own = agent?.model != null && providers.models.getModel(agent.model.provider, agent.model.modelId) !== undefined;
 	const model = own ? agent!.model! : defaultNow;
 	return { model, thinkingLevel: agent?.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
+}
+
+/**
+ * A provider changed (a sign-in or out, an endpoint or a model added or taken away, a local model set up): the side
+ * chat's count of changes moves at once, before the providers are asked anything, so that a check of what is offered
+ * begun before it is dropped (sidechat.ts, #1347); then the apps are told, as before.
+ */
+function providersMoved(): Promise<void> {
+	sideChatProvidersMoved();
+	return announceProviders();
 }
 
 /** A side chat's tools, as registered (sidechat.ts): the same five, whatever any agent's settings say. */
@@ -1597,7 +1607,7 @@ void providers
 	.refreshCatalogs()
 	.then(async (errors) => {
 		for (const [id, error] of errors) log(`refreshing ${id}'s list of models failed: ${plainProviderError(error.message)}`);
-		await announceProviders();
+		await providersMoved();
 	})
 	.catch((error) => log("refreshing the providers' lists of models failed:", error));
 

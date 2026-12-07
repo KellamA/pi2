@@ -24,7 +24,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import { entryLines } from "../src/sidechat.ts";
+import { entryLines, thinkingFor } from "../src/sidechat.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 function step(name: string): void {
@@ -53,6 +53,19 @@ function step(name: string): void {
 	assert.ok(!line!.includes("ghp_"), `no part of the key: ${line}`);
 	assert.ok(line!.includes("[key hidden]"), line);
 	step("a line quoting an input pi² gave is masked, then cut: no part of a key across its cut shows");
+}
+
+// ---- The thinking level a side chat's question is asked at (#1347)
+
+{
+	// The demo's text-only model takes no thinking: it is handed none, not a level chosen, the one it came with, or a default.
+	assert.equal(thinkingFor([], "low", "high", "medium"), null);
+	assert.equal(thinkingFor([], undefined, null, "medium"), null);
+	assert.equal(thinkingFor(["low", "medium"], "low", "high", "medium"), "low", "a level chosen that the model takes");
+	assert.equal(thinkingFor(["low", "medium"], "high", "medium", null), "medium", "else the one it came with");
+	assert.equal(thinkingFor(["medium"], "high", "low", "medium"), "medium", "else the model's own, if it takes it");
+	assert.equal(thinkingFor(undefined, "high", null, null), "high", "while what it takes is not known, the level chosen");
+	step("a side chat's question is asked at a thinking level its model takes, or none");
 }
 
 // ---- A real engine
@@ -204,12 +217,16 @@ class Client extends EngineClient {
 	needsEvents = 0;
 	/** By conversation: how many times its state was sent. */
 	stateEvents = new Map<number, number>();
+	/** The events and answers that named the side chat's stand-in model, by name or id: none. */
+	namingNoModel: string[] = [];
 	override receive(message: any): void {
 		if (message.event === "library") this.libraries.push(message);
 		if (message.event === "activity") this.activities.push(message);
 		if (message.event === "projects") this.projectsEvents.push(message);
 		if (message.event === "needs") this.needsEvents += 1;
 		if (message.event === "conversation") this.stateEvents.set(message.id, (this.stateEvents.get(message.id) ?? 0) + 1);
+		// The stand-in model for "no model offered" (sidechat.ts, NO_MODEL) is never in anything an app is sent.
+		if (JSON.stringify(message).includes("no model offered")) this.namingNoModel.push(String(message.event ?? message.id));
 		super.receive(message);
 	}
 	items(id: number, kind?: string): Event[] {
@@ -816,6 +833,18 @@ try {
 	assert.equal(c.items(sc, "assistant").at(-1)!.model, "demo-text", "the next question runs on the model chosen");
 	await c.until("still counted as the project's side chat", () => sideTokens() > tokensBefore);
 	step("a side chat's model and thinking level are chosen with conversation.configure: the project's from its next question, a run going finishing on its own, still counted as its side chat");
+	// One after another, with a model picked: a thinking level alone, a model alone, a level, a model; each stored.
+	const steps: [Record<string, unknown>, Record<string, unknown>][] = [
+		[{ thinkingLevel: null }, { model: demoText, thinkingLevel: null }],
+		[{ model: demo1 }, { model: demo1, thinkingLevel: null }],
+		[{ thinkingLevel: "low" }, { model: demo1, thinkingLevel: "low" }],
+		[{ model: demoText }, { model: demoText, thinkingLevel: "low" }],
+	];
+	for (const [given, stored] of steps) {
+		await c.call("conversation.configure", { id: sc, ...given });
+		assert.deepEqual(chosenFor(A), stored, JSON.stringify(given));
+	}
+	step("with a model picked, a thinking level alone, then a model alone, each stored");
 
 	// ---- Counted with its project: usage's sideChat, and the daily limit reading it
 
@@ -1028,11 +1057,15 @@ try {
 	const none = await c.until("not one model offered", () => c.state(ns)?.sideChatModel?.from === "none" && c.state(ns));
 	assert.match(none.failure.detail, /PROBE-1347-refusal/, "the earlier failure keeps its own words");
 	const [refusals, outbound] = [failingRequests, proxied.length];
-	await c.call("submit", { id: ns, text: "Is anyone there?" });
+	const { submissionId: unanswered } = await c.call("submit", { id: ns, text: "Is anyone there?" });
 	const ended = await c.until("the question ended", () => c.items(ns, "user").some((item) => item.text === "Is anyone there?") && c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));
 	assert.equal(ended.failure.reason, "no_model", "an outcome of its own, with no request");
 	assert.equal(ended.failure.detail, "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.");
 	assert.deepEqual(ended.sideChatModel, { from: "none", gone: groq, next: null });
+	assert.equal(ended.agent.model, null, "its model is none, not the stand-in");
+	const { submission: outcome } = await c.call("submission.get", { id: ns, submissionId: unanswered });
+	assert.equal(outcome.reason, "no_model");
+	assert.ok(!JSON.stringify(outcome).includes("no model offered"), `submission.get does not name the stand-in: ${JSON.stringify(outcome)}`);
 	assert.ok(c.items(ns, "user").some((item) => item.text === "Is anyone there?"), "the question is kept in the transcript");
 	assert.deepEqual([failingRequests, proxied.length], [refusals, outbound], "no request left for any provider");
 	// The stand-in model is named nowhere a person reads: not the transcript, not an export.
@@ -1043,6 +1076,8 @@ try {
 	const putAway = await c.until("put away", () => c.state(ns)?.archived === true && c.state(ns));
 	assert.equal(putAway.failure.detail, "No model was available for the side chat when this was asked.");
 	assert.equal(putAway.sideChatModel, undefined, "no choice is read of a side chat put away");
+	assert.equal(putAway.agent.model, null, "nor the stand-in as its model");
+	assert.deepEqual(c.namingNoModel, [], "nothing the app was sent names the stand-in, open or put away");
 	step("a provider signed out: the question asked at once takes the last picked; with not one model offered, it ends without a request, in one plain sentence, and an earlier failure keeps its words");
 
 	// ---- Two choices at once both hold: a model held at the availability check while a thinking level is stored (#1347)
@@ -1062,6 +1097,49 @@ try {
 	assert.deepEqual(chosenFor(both), { model: demoText, thinkingLevel: "medium" }, "both hold");
 	assert.deepEqual(lastPicked(), { model: demoText, thinkingLevel: "medium" }, "and the last pick is taken from the record as stored");
 	step("a model chosen while a thinking level is stored for the same project: both hold");
+
+	// ---- One count for what is offered: a check across a change of provider is dropped whole (#1347)
+
+	const dropped = () => [...readFileSync(engineLog, "utf8").matchAll(/is dropped and asked again/g)].length;
+	// An endpoint picked, then taken away: the cache no longer has it.
+	const briefProject = (await c.call("projects.create", { folder: null, name: "Brief" })).id as string;
+	const briefChat = (await c.call("sideChat.open", { projectId: briefProject })).id as number;
+	await c.open(briefChat);
+	const saveBrief = () => c.call("endpoints.save", { name: "Brief", baseUrl: failingUrl, api: "openai-completions", models: [{ id: "brief" }] });
+	const { id: briefProvider } = await saveBrief();
+	await c.until("the endpoint offered", () => c.events.providers?.models?.some((model: Event) => model.provider === briefProvider));
+	await c.call("conversation.configure", { id: briefChat, model: { provider: briefProvider, modelId: "brief" } });
+	await c.call("endpoints.remove", { id: briefProvider });
+	await c.until("passed by once taken away", () => c.state(briefChat)?.sideChatModel?.from !== "project" && c.state(briefChat)?.sideChatModel?.gone?.provider === briefProvider);
+	// Added again with the next check held: it answers with the endpoint, which is taken away before it is let go.
+	holdNextCheck();
+	assert.equal((await saveBrief()).id, briefProvider, "the same endpoint again");
+	await checkHeld();
+	const droppedBefore = dropped();
+	await c.call("endpoints.remove", { id: briefProvider });
+	letCheckGo();
+	await c.until("the held check ended", () => dropped() > droppedBefore || c.state(briefChat)?.sideChatModel?.from === "project");
+	openGate();
+	const briefSent = c.stateEvents.get(briefChat) ?? 0;
+	await c.call("agents.save", { agent: { id: worker, name: "Worker", description: "Does the work, once more" } });
+	await c.until("its state sent again", () => (c.stateEvents.get(briefChat) ?? 0) > briefSent);
+	assert.notEqual(c.state(briefChat)!.sideChatModel.from, "project", "the held check's answer, begun before the endpoint was taken away, is dropped");
+	step("a check held while an endpoint the cache does not have is added and taken away: its models do not come back");
+
+	// A choice held at its check while any provider changes: refused, as not checked just now.
+	holdNextCheck();
+	const heldSave = c.call("conversation.configure", { id: briefChat, model: demo1 }).then(
+		() => "stored",
+		(error: Error) => error.message,
+	);
+	await checkHeld();
+	await saveBrief();
+	letCheckGo();
+	assert.equal(await heldSave, "pi² could not check what demo offers just now. Try again in a moment.");
+	openGate();
+	assert.equal(chosenFor(briefProject)?.model?.provider, briefProvider, "nothing stored by it");
+	await c.call("endpoints.remove", { id: briefProvider });
+	step("a choice whose check began before a provider changed is refused");
 
 	// ---- Put away while the choice is asked: nothing stored (#1347)
 

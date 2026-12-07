@@ -462,7 +462,7 @@ struct ChatView: View {
                 if isChat, let web = state?.web { ChatWebSwitch(engine: engine, id: id, on: web) }
                 // A side chat's model, the project's for its side chats from the next question (#1347).
                 if isSideChat, let agent = state?.agent {
-                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel), next: state?.sideChatModel?.next, noneOffered: state?.sideChatModel?.from == "none")
+                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel), next: state?.sideChatModel?.next, noneOffered: state?.sideChatModel?.from == "none", nextOnly: state?.sideChatModel != nil)
                         .menuStyle(.button)
                         .buttonStyle(.borderless)
                         .controlSize(.small)
@@ -669,12 +669,14 @@ struct ModelMenu: View {
     /// A side chat's next question's model and thinking level, which a choice changes, shown in place of the ones an
     /// answer being written runs on (#1347).
     var next: SideChatNextModel? = nil
-    /// A side chat for which no model is offered now: its stand-in model is not named (#1347).
+    /// A side chat for which no model is offered now: no model is shown as chosen (#1347).
     var noneOffered = false
+    /// A side chat's: the menus show `next` alone, and nothing chosen when it is nil, never the running answer's model.
+    var nextOnly = false
 
     /// The model and thinking level the menus show and change.
-    private var model: ModelRef? { next?.ref ?? agent?.model }
-    private var thinkingLevel: String? { next != nil ? next?.thinkingLevel : agent?.thinkingLevel }
+    private var model: ModelRef? { nextOnly ? next?.ref : next?.ref ?? agent?.model }
+    private var thinkingLevel: String? { nextOnly || next != nil ? next?.thinkingLevel : agent?.thinkingLevel }
 
     private var current: ModelInfo? {
         guard let ref = model else { return nil }
