@@ -85,10 +85,12 @@ import type { ModelInfo, Providers } from "../src/providers.ts";
 import { GITHUB_READ_UNDER_WAY, githubExtraPages, githubFailedPages } from "../src/remote.ts";
 import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { LEGACY_SIDE_CHAT, SIDE_CHAT_REFUSALS, TOO_MANY_SIDE_CHATS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
-import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
+import { chooseSideChatModel, deviceSideChatRefusal, sideChat as sideChatFeature, wireSideChat } from "../src/sidechat.ts";
+import { defaultProjectSettings, Projects, projects as projectsFeature, reloadProjects } from "../src/projects.ts";
+import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
-import type { Meta } from "../src/state.ts";
+import { Library, type Meta } from "../src/state.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 /**
@@ -1299,7 +1301,9 @@ class Phone {
 	live.id = `dev_${b64url(randomBytes(16))}`;
 	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(recordOf(live)), context);
 	await wire();
+	const legacyDoorMethods = ["conversation.image", "conversation.older", "submission.get", "withdraw", "presented.list", "presented.picture", "files.preview", "conversations.shown"];
 	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest") };
+	Object.assign(liveHandlers, Object.fromEntries(legacyDoorMethods.map((method) => [method, ranHandler(method)])));
 	wireRemote({ log: () => {}, bundle: null, handlers: liveHandlers, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
 	const binding = randomBytes(32);
 	const { session: liveSession } = await helperRequests["remote.attach"]!(current, { attach: live.attach({ pairing, challenge: attachChallenge().challenge, binding }), binding: b64url(binding), path: "relay" }) as { session: string };
@@ -1342,6 +1346,56 @@ class Phone {
 		await checkSideChat("a missing submission and a side chat's submission each take one record read", () => {
 			assert.deepEqual({ missing: missingReads, owned: ownedReads }, { missing: [missing], owned: [stored] });
 		});
+		// These handlers are inert: none can hide a missed refusal at the door with a second check of its own.
+		const legacyId = sideId + 1;
+		const neverExisted = Number.MAX_SAFE_INTEGER;
+		const paramsFor = (method: string, id: number, submissionId: number): Record<string, unknown> => {
+			switch (method) {
+				case "conversation.image": return { id, entryId: 1, index: 0 };
+				case "submission.get": return { id, submissionId };
+				case "withdraw": return { submissionId };
+				case "presented.picture": return { id, presentation: "p1", version: 1, item: 0 };
+				case "files.preview": return { id, path: "notes.md" };
+				case "conversations.shown": return { ids: [4, id] };
+				default: return { id };
+			}
+		};
+		owner = legacyId;
+		for (const deleted of [false, true]) {
+			const state = deleted ? "deleted" : "archived";
+			conversations[legacyId] = { ...conversations[sideId]!, archivedAt: 1, ...(deleted ? { deleted: true } : {}) };
+			for (const method of legacyDoorMethods) {
+				await checkSideChat(`the door alone refuses ${method} of a ${state} legacy side chat as absent`, async () => {
+					const absent = paramsFor(method, neverExisted, missing);
+					const legacy = paramsFor(method, legacyId, stored);
+					const words = method === "withdraw" ? UNKNOWN_DEVICE_SUBMISSION : UNKNOWN_DEVICE_CONVERSATION;
+					assert.equal(await deviceSideChatRefusal(method, absent, "relay"), words, "an absent target");
+					assert.equal(await deviceSideChatRefusal(method, legacy, "relay"), words, "the legacy target");
+					const lines = async () => (await entries()).filter((entry) => entry.device === live.id && entry.method === method);
+					const before = await lines();
+					ran.length = 0;
+					await deviceLine(liveSession, { id: 1, method, params: absent });
+					const afterAbsent = await lines();
+					await deviceLine(liveSession, { id: 2, method, params: legacy });
+					const afterLegacy = await lines();
+					assert.deepEqual(ran, [], "neither request reached its handler");
+					if (!deviceLogged(method, legacy)) {
+						assert.deepEqual(afterAbsent, before, "the absent reading leaves no log line");
+						assert.deepEqual(afterLegacy, before, "nor does the legacy reading");
+					} else {
+						const missingLine = afterAbsent.at(-1)!;
+						const legacyLine = afterLegacy.at(-1)!;
+						assert.equal(missingLine.why, words);
+						assert.equal(missingLine.outcome, "refused");
+						assert.equal(afterLegacy.length, afterAbsent.length, "same stored line, not two different refusals");
+						assert.equal(legacyLine.at, missingLine.at);
+						assert.equal(legacyLine.summary, missingLine.summary);
+						assert.equal((legacyLine.count ?? 1), (missingLine.count ?? 1) + 1, "the repeat counts on that line");
+					}
+				});
+			}
+		}
+		delete conversations[legacyId];
 		await checkSideChat("unpairing during the live submission record read stops owner and library lookup as well as the handler", async () => {
 			reads.length = 0;
 			ownerReads = libraryReads = 0;
@@ -3677,6 +3731,55 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.deepEqual([(settings.agentDefault as { model?: unknown })?.model, saves], [demo, 2], "with nothing changed meanwhile, the phone's is written");
 	delete settings.agentDefault;
 	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	await checkSideChat("a model switched off during the side chat's catalog read is refused by the check at the write", async () => {
+		const projectId = "p-side-chat-choice";
+		const meta: Meta = { title: "Side chat", createdAt: 1, updatedAt: 1, access: "read", sideChat: { projectId, root: null } };
+		const library = { conversations: { 1: meta } };
+		await harness.commit(async (tx) => {
+			(await tx.doc(Library)).conversations = library.conversations;
+			(await tx.doc(Projects)).projects[projectId] = {
+				id: projectId, name: "Model choice", folder: null, repository: null, orchestratorId: "orchestrator",
+				conversation: null, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1,
+			};
+		}, context);
+		const runtime = { harness: () => harness, context: () => context, library: () => library, broadcast: () => {}, log: () => {} } as unknown as Engine;
+		projectsFeature({} as never, runtime);
+		await reloadProjects();
+		sideChatFeature({} as never, runtime);
+		const announced = Promise.withResolvers<void>();
+		const checking = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		// Leave the catalog and its generation unchanged. The real Settings handler saves the hidden flag,
+		// but the stand-in announcer cannot invalidate this request's check before its write.
+		const choiceSettings: { hiddenModels?: Record<string, string[]> } = {};
+		wireSettingsRequests({ settings: choiceSettings, saveSettings: () => {}, providers, sweepArchive: async () => {} });
+		wireProviderRequests({ providers, settings: choiceSettings, saveSettings: () => {}, announceProviders: () => announced.promise, log: () => {}, changing: () => assert.fail("the catalog changed") });
+		wireSideChat({
+			home: work, workspace: work, tools: () => [], orchestrator: () => ({ model: demo, thinkingLevel: null }), changed: () => {},
+			offered: async () => {
+				checking.resolve();
+				await release.promise;
+				return [{ provider: demo.provider, models: [{ ...demo, thinkingLevels: ["low"] }] }];
+			},
+		});
+		const selection = { model: demo, thinkingLevel: "low" };
+		const choice = chooseSideChatModel(1, meta, selection, fromPhone);
+		try {
+			await Promise.race([checking.promise, choice.then(() => assert.fail("the choice did not read the catalog"))]);
+			await providerRequests["providers.setHiddenModels"]!({ id: demo.provider, hidden: [demo.modelId] }, mac);
+			assert.deepEqual(choiceSettings.hiddenModels, { [demo.provider]: [demo.modelId] });
+			release.resolve();
+			await assert.rejects(choice, { message: MODEL_NOT_OFFERED });
+			const doc = await harness.snapshot(Projects, context);
+			assert.deepEqual([doc?.sideChatModels, doc?.lastSideChatModel], [undefined, undefined], "neither choice was written");
+			await providerRequests["providers.setHiddenModels"]!({ id: demo.provider, hidden: [] }, mac);
+			assert.equal(await chooseSideChatModel(1, meta, selection, fromPhone), true, "the same model is accepted once shown");
+		} finally {
+			release.resolve();
+			await choice.catch(() => {});
+			announced.resolve();
+		}
+	});
 	await assert.rejects(held(fromPhone, () => deviceRequests["devices.revoke"]!({ device: phone.id }, mac)), /No such device is paired/, "revoked while the list was read");
 	assert.deepEqual([settings.agentDefault, saves], [undefined, 2], "and nothing was written");
 	step("a device's choice of the default model, held at the thinking level's read of the providers' list: refused at its write if the model was switched off or the device revoked meanwhile, written with nothing changed; the Mac's own call as before");
@@ -6926,7 +7029,7 @@ try {
 	const offeredGate = join(home, "side-chat-device-offered-gate");
 	const sideRemoteIndex = remotes.length + 1;
 	const sideEngine = spawn(process.execPath, [main], {
-		env: { ...env, PI2_DEMO_COST: "50", PI2_DEMO_COMPACTION_GATE: join(home, "side-chat-summary"), PI2_SIDE_CHAT_OFFERED_GATE: offeredGate },
+		env: { ...env, PI2_DEMO_COST: "50", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COMPACTION_GATE: join(home, "side-chat-summary"), PI2_SIDE_CHAT_OFFERED_GATE: offeredGate },
 		stdio: ["ignore", "ignore", "inherit"],
 	});
 	engines.push(sideEngine);
@@ -7025,10 +7128,22 @@ try {
 			return after;
 		};
 		await checkSideChat("a provider change during this phone choice refuses the write without changing the current level", async () => {
-			const after = await heldChoice({ model: demo, thinkingLevel: null }, () => sideMac.call("providers.setHiddenModels", { id: "demo", hidden: [] }));
-			const answer = await until("the out-of-date model choice answered", () => sideRemote.sessionLines.get(session)?.slice(after).find((line) => line.id === "side-chat-held-choice"));
-			assert.equal(answer.error, MODEL_NOT_OFFERED);
-			assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+			const textModelHidden = (hidden: boolean) => sideMac.until("the other demo model's setting was announced", () =>
+				sideMac.events.providers?.models.some((model: { provider: string; id: string; hidden: boolean }) => model.provider === "demo" && model.id === "demo-text" && model.hidden === hidden));
+			await textModelHidden(false);
+			try {
+				const after = await heldChoice({ model: demo, thinkingLevel: null }, async () => {
+					// Change another model, so the chosen demo-1 stays eligible. Wait for that specific announcement.
+					await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-text"] });
+					await textModelHidden(true);
+				});
+				const answer = await until("the out-of-date model choice answered", () => sideRemote.sessionLines.get(session)?.slice(after).find((line) => line.id === "side-chat-held-choice"));
+				assert.equal(answer.error, MODEL_NOT_OFFERED);
+				assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+			} finally {
+				await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+				await textModelHidden(false);
+			}
 		});
 		await checkSideChat("a device revoked during its own model check cannot store the choice", async () => {
 			await heldChoice({ thinkingLevel: null }, () => sideMac.call("devices.revoke", { device: phone2.id }));
