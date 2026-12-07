@@ -851,6 +851,43 @@ try {
 	assert.deepEqual({ atOpen: none, afterNarrowing: await offered(accessChat) }, { atOpen: ["project_read"], afterNarrowing: ["project_read"] });
 	step("a side chat has no file-reading tool at None, and follows changes to the orchestrator agent's access");
 
+	const allowedFile = "side-chat-test.txt";
+	writeFileSync(join(home, "workspace", allowedFile), "A synthetic file for the tool check.");
+	await c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access: "full", toolsOff: ["files"], model: { provider: "demo", modelId: "demo-1" } } });
+	const filesOff = await offered(accessChat);
+	const [denied] = await c.tools(accessChat, `/read ${allowedFile}`);
+	const accessFailures: unknown[] = [];
+	for (const [title, check] of [
+		["the file toggle leaves only project_read", () => assert.deepEqual(filesOff, ["project_read"])],
+		["the side chat's file call is refused with the file toggle off", () => assert.equal(denied!.isError, true, denied!.text)],
+	] as const) {
+		try { check(); step(title); } catch (error) { accessFailures.push(error); console.error(`not ok  ${title}`, error); }
+	}
+	await c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access: "full", toolsOff: [], model: { provider: "demo", modelId: "demo-1" } } });
+	await c.call("conversation.configure", { id: accessProject.conversation, access: "none" });
+	const overrideTools = await offered(accessChat);
+	try {
+		assert.deepEqual(overrideTools, ["project_read"]);
+		step("the side chat cannot read when its orchestrator conversation's own access is None");
+	} catch (error) { accessFailures.push(error); console.error("not ok  orchestrator conversation's file access", error); }
+
+	// An invalid submission ID cannot alter a queued submission in this isolated engine.
+	await c.call("submit", { id: accessChat, text: "/slow Hold the next question in the queue." });
+	await c.until("the demo answer is in progress", () => c.state(accessChat)?.busy === true);
+	const queued = await c.call("submit", { id: accessChat, text: "A synthetic queued question." });
+	const currentStatus = async () => (await c.call("submission.get", { id: accessChat, submissionId: queued.submissionId })).submission.status;
+	try {
+		assert.equal(await currentStatus(), "queued");
+		const refusals = [];
+		for (const submissionId of [String(queued.submissionId), null, 1.5, Number.MAX_SAFE_INTEGER + 1, {}]) {
+			refusals.push(await c.call("withdraw", { submissionId }).catch((error: Error) => error.message));
+		}
+		assert.equal(await currentStatus(), "queued", "invalid IDs must not take the submission back");
+		assert.deepEqual(refusals, refusals.map(() => "submissionId must be a number"));
+		step("withdraw refuses non-integer or non-number submission IDs without taking back a queued message");
+	} catch (error) { accessFailures.push(error); console.error("not ok  strict withdraw submission IDs", error); }
+	assert.deepEqual(accessFailures, []);
+
 	console.log("PASS");
 	passed = true;
 } finally {

@@ -29,7 +29,7 @@ import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, 
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
 import { logDevice as writeDeviceEntry } from "../src/devices.ts";
 import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, pairUnkept, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
-import type { Client } from "../src/clients.ts";
+import { type Client, clients as liveClients } from "../src/clients.ts";
 import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY, PRESENCE_KEY_ALREADY_WAITS, PRESENCE_KEY_CHANGED, PRESENCE_KEY_WAITS } from "../src/devices.ts";
 import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
@@ -68,7 +68,7 @@ import { DELETED_TO_A_DEVICE, NO_SVG_TO_A_DEVICE, NOT_PRESENTED, pictureSize, to
 import { forTheHelper } from "../src/answers.ts";
 import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
-import { helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
+import { deviceLine, helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
 import { helperWant, INVISIBLE_NON_JOINERS, joiningType, KIND_KEPT, OWED_LONGEST_WAIT_MS, OWED_TRY_MS, owedTry, readsOtherwise } from "../src/devices.ts";
 import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.ts";
@@ -78,7 +78,7 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
-import { SIDE_CHAT_REFUSALS } from "../src/sidechat.ts";
+import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
 import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
@@ -1102,6 +1102,7 @@ class Phone {
 	// The open side chat is just a synthetic library row: nothing opens or reads one on behalf of the phone.
 	const sideId = 901;
 	const conversations: Record<string, Meta> = {
+		4: { title: "Ordinary", createdAt: 0, updatedAt: 0, access: "read" },
 		[sideId]: { title: "Side chat", createdAt: 0, updatedAt: 0, access: "read", sideChat: { projectId: "side" } },
 	};
 	sideChatFeature({} as never, { library: () => ({ conversations }), harness: () => harness, context: () => context } as Engine);
@@ -1118,13 +1119,13 @@ class Phone {
 			"submit", "continue", "abort", "conversation.compact", "conversation.reset", "conversation.edit", "conversation.version", "conversation.retry",
 			"conversation.rename", "conversation.pin", "conversation.dismissCompactionError", "conversation.carryOn", "conversation.archive",
 			"conversation.configure", "conversation.fork", "conversation.unarchive", "conversation.delete", "files.preview", "presented.picture", "presented.list",
-			"projects.restoreConversation", "chat.continueWithAgent", "submission.get",
+			"projects.restoreConversation", "chat.continueWithAgent", "submission.get", "worktree.create", "worktree.remove", "worktree.suggest",
 		]);
 		for (const method of deviceRequestsListed()) {
 			const params = byId.has(method) ? { id: sideId } : method === "conversations.shown" ? { ids: [sideId] } : method === "reports.wake" ? { chats: [sideId] } :
 				method === "wakes.cancel" || method === "wakes.resume" ? { conversationId: sideId } : method === "work.act" || method === "changes.undo" ? { id: sideId } : {};
 			const names = byId.has(method) || "ids" in params || "chats" in params || "conversationId" in params;
-			assert.equal(await deviceSideChatRefusal(method, params), names ? SIDE_CHAT_REFUSALS.device : undefined, method);
+			assert.equal(await deviceSideChatRefusal(method, params), names ? UNKNOWN_DEVICE_CONVERSATION : undefined, method);
 		}
 	});
 	await checkSideChat("the limits event and crash-recovery greeting omit open side chats for a device", () => {
@@ -1161,6 +1162,57 @@ class Phone {
 			await wire();
 		}
 	});
+	// Use a real attached session with inert handlers. Neither a worktree operation nor a withdrawal
+	// can affect anything in this fixture; the test tracks only admission and the lookup ordering.
+	const live = new Phone("Live lookup fixture");
+	live.id = `dev_${b64url(randomBytes(16))}`;
+	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(recordOf(live)), context);
+	await wire();
+	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest") };
+	wireRemote({ log: () => {}, bundle: null, handlers: liveHandlers, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
+	const binding = randomBytes(32);
+	const { session: liveSession } = await helperRequests["remote.attach"]!(current, { attach: live.attach({ pairing, challenge: attachChallenge().challenge, binding }), binding: b64url(binding), path: "relay" }) as { session: string };
+	for (const [method, params] of [
+		["worktree.create", { id: sideId, branch: "fixture" }],
+		["worktree.remove", { id: sideId, force: true, deleteBranch: true }],
+		["worktree.suggest", { id: sideId }],
+	] as const) {
+		await checkSideChat(`${method} with its real conversation parameter never reaches its handler for an open side chat`, async () => {
+			ran.length = 0;
+			await deviceLine(liveSession, { id: 1, method, params });
+			assert.deepEqual(ran, []);
+		});
+	}
+	ran.length = 0;
+	await checkSideChat("a live session unpaired while resolving a submission cannot read its status or reach the handler", async () => {
+		const submission = harness.submission.bind(harness);
+		let readStatus = false;
+		let fetching = false;
+		let release!: () => void;
+		const held = new Promise<void>((done) => { release = done; });
+		harness.submission = (async () => {
+			fetching = true;
+			await held;
+			return { status: async () => { readStatus = true; return { conversationId: 4 }; } };
+		}) as unknown as typeof harness.submission;
+		const request = deviceLine(liveSession, { id: 1, method: "withdraw", params: { submissionId: 50 } });
+		try {
+			await until("the live request starts its submission lookup", () => fetching);
+			await deviceRequests["devices.revoke"]!({ device: live.id }, mac);
+		} finally {
+			release();
+			await request;
+			harness.submission = submission;
+		}
+		assert.deepEqual(ran, [], "the handler did not run even though the owner was ordinary");
+		assert.equal(readStatus, false, "after unpairing the lookup stops before reading the submission's owner");
+		assert.equal((await entries()).findLast((entry) => entry.device === live.id && entry.method === "withdraw")?.why, "No such device is paired with this Mac.");
+	});
+	await harness.commit(async (tx) => {
+		const doc = await tx.doc(Devices);
+		doc.devices = doc.devices.filter((device) => device.id !== live.id);
+	}, context);
+	await wire();
 	delete conversations[String(sideId)];
 
 	// The rate of what the log records: 61 items at once pass mailboxIn's own count, and the last is refused where every
@@ -4007,9 +4059,60 @@ try {
 	assert.deepEqual((await ask("agents.allowEverything", { id: "forge", on: false })).result, {}, "turning it off is the device's too");
 	// An open side chat is the Mac's for now (projects.md 6.7, #1271): every request of a device that names one, by its
 	// number or by a submission in it, is refused with the same words, before its handler; one put away is the Archive's.
-	const sideProject = await app.call("projects.create", { folder: null, name: "Side" });
+	const sideFolder = join(work, "side-chat-project");
+	mkdirSync(sideFolder);
+	const gitSide = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", ...args], { cwd: sideFolder, stdio: "pipe" });
+	gitSide("init", "-b", "main");
+	gitSide("commit", "--allow-empty", "-m", "fixture");
+	const sideProject = await app.call("projects.create", { folder: sideFolder, name: "Side" });
 	const { id: sideChat } = await app.call("sideChat.open", { projectId: sideProject.id });
 	const { submissionId: sideSubmission } = await app.call("submit", { id: sideChat, text: "A question asked at the Mac." });
+	const branches = (line: any) => line?.event === "branches" && line.conversations?.[sideProject.conversation]?.branch;
+	await app.call("branches.refresh");
+	await app.until("Mac sees the side chat's branch", () => app.events.branches?.conversations?.[sideChat]);
+	const observer = (await attach()).reply.result.session as string;
+	const greetingBranches = await until("new session's branches greeting", () => remote.sessionLines.get(observer)?.find((line) => branches(line) === "main"));
+	await checkSideChat("the phone's branches greeting omits the side chat but retains the ordinary Git-backed conversation", () => {
+		assert.equal(Object.hasOwn(greetingBranches.conversations, sideChat), false);
+	});
+	gitSide("switch", "-c", "second");
+	await ask("branches.refresh");
+	const updatedBranches = await until("the phone's refreshed branch rows", () => remote.sessionLines.get(observer)?.find((line) => branches(line) === "second"));
+	await checkSideChat("a refreshed branches event omits the side chat while the Mac keeps it", async () => {
+		assert.equal((await app.until("the Mac's refreshed branch", () => app.events.branches?.conversations?.[sideChat]?.branch === "second" ? "second" : undefined)), "second");
+		assert.equal(Object.hasOwn(updatedBranches.conversations, sideChat), false);
+	});
+	await remote.call("remote.sessionEnd", { session: observer });
+
+	const absent = Number.MAX_SAFE_INTEGER;
+	const phoneLog = async () => (await ask("devices.self")).result.log as DeviceLogEntry[];
+	const targetRefusal = (entry: DeviceLogEntry) => ({ outcome: entry.outcome, why: entry.why, summary: entry.summary });
+	await checkSideChat("a live request and the phone's new log cannot distinguish an open side chat from an absent conversation", async () => {
+		const missing = await ask("conversation.export", { id: absent });
+		const privateTarget = await ask("conversation.export", { id: sideChat });
+		const entries = (await phoneLog()).filter((entry) => entry.method === "conversation.export" && entry.path === "relay").slice(0, 2);
+		assert.equal(privateTarget.error, missing.error);
+		assert.ok(missing.error);
+		assert.ok(entries.length > 0);
+		assert.ok(entries.every((entry) => entry.why === missing.error && entry.outcome === "refused" && entry.summary === "Exported"));
+	});
+	await checkSideChat("mailbox receipts and the phone's new log cannot distinguish an open side chat from an absent conversation", async () => {
+		const mail = async (id: number) => {
+			const item = phone.item(remote.pairing, "submit", { id, text: "A synthetic mailbox request." });
+			const nonce = JSON.parse(item.signed).nonce;
+			const response = (await remote.call("remote.mailboxIn", { device: phone.id, id: nonce, item })).result;
+			const receipt = await until("the mailbox response", () => remote.events.find((event) => event.kind === "mailboxOut" && event.item?.body?.nonce === nonce));
+			const { nonce: _nonce, ...body } = receipt.item.body;
+			return { response, body };
+		};
+		const missing = await mail(absent);
+		const privateTarget = await mail(sideChat);
+		assert.deepEqual(privateTarget, missing);
+		assert.equal(missing.response.outcome, "refused");
+		const logged = (await phoneLog()).filter((entry) => entry.method === "submit" && entry.path === "mailbox").slice(0, 2);
+		assert.ok(logged.length > 0);
+		for (const entry of logged) assert.deepEqual(targetRefusal(entry), { why: missing.body.why, outcome: "refused", summary: "Sent a message" });
+	});
 	const naming: [string, Record<string, unknown>][] = [
 		["conversation.open", { id: sideChat }],
 		["conversation.older", { id: sideChat }],
@@ -4044,9 +4147,9 @@ try {
 		["projects.restoreConversation", { id: sideChat, dryRun: true }],
 		["chat.continueWithAgent", { id: sideChat, agentId: "forge" }],
 	];
-	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, SIDE_CHAT_REFUSALS.device, `${method} of an open side chat`);
+	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, method === "withdraw" ? UNKNOWN_DEVICE_SUBMISSION : UNKNOWN_DEVICE_CONVERSATION, `${method} of an open side chat`);
 	await checkSideChat("presented.list refuses an open side chat on a device session", async () => {
-		assert.equal((await ask("presented.list", { id: sideChat })).error, SIDE_CHAT_REFUSALS.device);
+		assert.equal((await ask("presented.list", { id: sideChat })).error, UNKNOWN_DEVICE_CONVERSATION);
 	});
 	await checkSideChat("a signed mailbox item naming an open side chat is refused and is not run", async () => {
 		const item = phone.item(remote.pairing, "submit", { id: sideChat, text: "A mailbox message that must not be placed." });
@@ -4054,11 +4157,11 @@ try {
 		const reply = await remote.call("remote.mailboxIn", { device: phone.id, id, item });
 		assert.deepEqual(reply.result, { taken: true, outcome: "refused" });
 		const receipt = await until("the mailbox refusal", () => remote.events.find((event) => event.kind === "mailboxOut" && event.item?.body?.nonce === id));
-		assert.equal(receipt.item.body.why, SIDE_CHAT_REFUSALS.device);
+		assert.equal(receipt.item.body.why, UNKNOWN_DEVICE_CONVERSATION);
 	});
 	await checkSideChat("devices.self does not resolve an open side chat's title in new log entries", async () => {
 		const self = (await ask("devices.self")).result;
-		const last = self.log.find((entry: DeviceLogEntry) => entry.method === "conversation.export" && entry.why === SIDE_CHAT_REFUSALS.device);
+		const last = self.log.find((entry: DeviceLogEntry) => entry.method === "conversation.export" && entry.why === UNKNOWN_DEVICE_CONVERSATION);
 		assert.ok(last, "the device gets the refusal in its own log");
 		assert.equal(last.summary, "Exported", "the private title is not resolved");
 	});
@@ -5724,7 +5827,7 @@ try {
 	// has what the handlers do.
 	{
 		const picture = { id: 99_999, presentation: "p1", version: 1, item: 0 };
-		for (const method of ["presented.picture", "presented.list"]) assert.equal((await ask(method, picture)).error, "Unknown conversation: 99999", `${method} reaches its handler`);
+		for (const method of ["presented.picture", "presented.list"]) assert.equal((await ask(method, picture)).error, UNKNOWN_DEVICE_CONVERSATION, `${method} reports an absent target`);
 		assert.equal((await ask("presented.picture", { ...picture, id: plain })).error, NOT_PRESENTED, "and is refused by that conversation's record");
 		assert.deepEqual((await ask("presented.list", { id: plain })).result, { items: [] }, "a conversation that presented nothing");
 		const macOnly = ["present.register", "present.drawn", "presented.file", "presented.page", "presented.network"];

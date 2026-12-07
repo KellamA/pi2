@@ -102,6 +102,7 @@ import {
 } from "./devices.ts";
 import type { SwitchName } from "./projects.ts";
 import { type NeedItem, needItems } from "./needs.ts";
+import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
@@ -927,17 +928,16 @@ function hideSideChatLimits(fields: Record<string, unknown>): void {
 	if (!Array.isArray(fields.notices)) return;
 	fields.notices = fields.notices.flatMap((notice: unknown) => {
 		const one = recordOf(notice);
-		if (!Array.isArray(one?.runs)) return [notice];
-		const runs = one.runs.filter((run: unknown) => {
-			const row = recordOf(run);
-			return !isOpenSideChatId(row?.conversationId) && !isOpenSideChatId(row?.rootConversationId);
-		});
-		if (runs.length === one.runs.length) return [notice];
-		if (runs.length === 0) return [];
-		// We cannot tell which of the already-truncated runs were side chats. Count only the rows shown.
-		const { more, ...visible } = one;
-		return [{ ...visible, runs, ...(one.stage === "reached" ? { waiting: runs.length } : {}) }];
+		if (typeof one?.id !== "string" || !Array.isArray(one.runs)) return [];
+		const visible = deviceLimitNotice(one as LimitNotice, isOpenSideChatId);
+		return visible === undefined ? [] : [visible];
 	});
+}
+
+function hideSideChatBranches(fields: Record<string, unknown>): void {
+	const conversations = recordOf(fields.conversations);
+	if (conversations === undefined) return;
+	for (const id of Object.keys(conversations)) if (isOpenSideChatId(Number(id))) delete conversations[id];
 }
 
 function hideSideChatRecovery(fields: Record<string, unknown>): void {
@@ -955,7 +955,7 @@ let droppedSaid = 0;
  * written again, and what is nested too deep replaced by a marker (devices.ts, `maskValue`), so that one deep call
  * does not keep a whole list from the phone. Anything that still goes wrong drops the line, but an answer, which is
  * answered with an error, so that no request goes unanswered: a line is
- * never sent unmasked, and never throws into what wrote it. The limits and recovery views leave open side chats out.
+ * never sent unmasked, and never throws into what wrote it. The limits, branches and recovery views leave open side chats out.
  * The answers whose picture bytes go unmasked are put together by `deviceRequest` (PICTURE_ANSWERS).
  */
 export function forDevice(line: string): string | null {
@@ -967,6 +967,7 @@ export function forDevice(line: string): string | null {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
 			if (fields.event === "providers") endpointsByName(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
+			else if (fields.event === "branches") hideSideChatBranches(fields);
 			else if (fields.event === "recovery") hideSideChatRecovery(fields);
 		} else {
 			if (!Object.hasOwn(fields, "id") || !(Object.hasOwn(fields, "result") || Object.hasOwn(fields, "error"))) return null;
@@ -1233,7 +1234,7 @@ const deviceId = (id: unknown) => id === undefined || id === null || Number.isSa
 export const NOT_AN_ID = "A request from a phone must have a whole number or a text of at most 64 characters as its id.";
 
 /** A device's line in a session: refused outside one, checked against its table, handled as from the app, logged. */
-async function deviceLine(id: string, message: unknown): Promise<void> {
+export async function deviceLine(id: string, message: unknown): Promise<void> {
 	const session = sessions.get(id);
 	const request = (typeof message === "object" && message !== null && !Array.isArray(message) ? message : {}) as { id?: unknown; method?: unknown; params?: unknown };
 	// An id is answered back with every reply, masked and written each time: one of tens of megabytes, a list or an
@@ -1370,9 +1371,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
 	// A request refused for its text is summarized by its method alone: a summary reads the title, path or folder it
 	// names, which would clean and mask the whole of what was refused (#940's security read).
-	const summary = tooLong === null ? summarize(requestLogged(method), params as Params) : `${requestLogged(method)}: refused for the text it carries`;
+	const requestSummary = () => tooLong === null ? summarize(requestLogged(method), params as Params) : `${requestLogged(method)}: refused for the text it carries`;
 	const record = (outcome: "done" | "refused" | "failed", why?: string) =>
-		void logDevice({ device: deviceId, path, method: requestLogged(method), summary, presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
+		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary(), presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
 	if (tooLong !== null) {
@@ -1397,15 +1398,16 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		return true;
 	};
 	if (refuseGone()) return "refused";
-	// Open side chats are the Mac's (projects.md 6.7). A refusal is logged only for methods the log keeps.
-	const sideChat = await deviceSideChatRefusal(method, params as Params);
+	// An absent conversation and an open side chat look alike on both paths and in the device's log.
+	const unavailable = await deviceSideChatRefusal(method, params as Params, () => deviceHolds(deviceId) === null);
 	if (refuseGone()) return "refused";
-	if (sideChat !== undefined) {
-		answerOnce({ error: sideChat });
-		if (deviceLogged(method, params as Params)) record("refused", sideChat);
+	if (unavailable !== undefined) {
+		answerOnce({ error: unavailable });
+		if (deviceLogged(method, params as Params)) record("refused", unavailable);
 		return "refused";
 	}
 	const logged = deviceLogged(method, params as Params);
+	const summary = requestSummary();
 	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
 	const widens = answer === "face";
 	const writeLog = (outcome: "done" | "failed", why?: string) =>

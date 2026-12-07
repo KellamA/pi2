@@ -70,8 +70,12 @@ export const sideChatTools = (): string[] => [...SIDE_CHAT_TOOLS];
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
 export const isOpenSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined;
 
-/** The orchestrator agent's access, not the access of its current conversation. No agent means no file reading. */
-export const sideChatFileAccess = (agent: AgentProfile | undefined): boolean => agent !== undefined && agent.removedAt === undefined && agent.access !== "none";
+/** No files when the agent or its current conversation lacks file reach, or when the file-tool group is off. */
+export const sideChatFileAccess = (agent: AgentProfile | undefined, current: Meta | undefined): boolean =>
+	agent !== undefined && agent.removedAt === undefined && agent.access !== "none" && current?.access !== "none" && !agent.toolsOff?.includes("files");
+
+/** Checked both before a device looks up a submission and before any handler acts on one. SQLite can coerce IDs. */
+export const isSubmissionId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
 
 export function isOpenSideChatId(id: unknown): boolean {
 	return typeof id === "number" && Number.isSafeInteger(id) && isOpenSideChat(engine?.library().conversations[String(id)]);
@@ -811,8 +815,10 @@ export const SIDE_CHAT_REFUSALS = {
 	unarchive: "A side chat is not brought back: open a new one from its project's hub.",
 	fork: "A side chat cannot be forked.",
 	configure: "A side chat's model and tools are set by pi².",
-	device: "The side chat is the Mac's for now.",
 } as const;
+
+export const UNKNOWN_DEVICE_CONVERSATION = "Unknown conversation.";
+export const UNKNOWN_DEVICE_SUBMISSION = "No such submission.";
 
 /**
  * Before a message is taken into side chat `meta` (main.ts's `submit` and `continue`): refused once its project is
@@ -823,23 +829,28 @@ export function refuseSideChatMessage(meta: Meta | undefined): void {
 	liveProjectOf({ projects: allProjects() }, meta.sideChat.projectId);
 }
 
-/**
- * A paired device cannot read or act on an open side chat. Only a method's declared conversation parameters are
- * checked, including the conversation that owns a named submission. Without a declaration the method is refused.
- * A side chat put away is the Archive's, which a phone reads as any archived conversation.
- */
-export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>): Promise<string | undefined> {
+/** Treat open side chats exactly like absent targets on the phone. The Mac's handlers still see the whole library. */
+export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>, stillPaired: () => boolean = () => true): Promise<string | undefined> {
 	const fields = deviceConversationParams(method);
 	if (fields === undefined) return ONLY_ON_THE_MAC;
+	if (engine === undefined) return undefined;
+	const running = engine;
+	const absent = (id: unknown) => {
+		if (typeof id !== "number" || !Number.isSafeInteger(id)) return false; // The handler validates the parameter's shape.
+		const meta = running.library().conversations[String(id)];
+		return meta === undefined || isOpenSideChat(meta);
+	};
 	for (const field of fields) {
 		const value = params[field];
 		if (field === "ids" || field === "chats") {
-			if (Array.isArray(value) && value.some(isOpenSideChatId)) return SIDE_CHAT_REFUSALS.device;
+			if (Array.isArray(value) && value.some(absent)) return UNKNOWN_DEVICE_CONVERSATION;
 		} else if (field === "submissionId") {
-			if (engine === undefined || typeof value !== "number" || !Number.isSafeInteger(value)) continue;
-			const submission = await engine.harness().submission(value as never, engine.context());
-			if (submission !== undefined && isOpenSideChatId((await submission.status(engine.context())).conversationId)) return SIDE_CHAT_REFUSALS.device;
-		} else if (isOpenSideChatId(value)) return SIDE_CHAT_REFUSALS.device;
+			if (!isSubmissionId(value)) continue;
+			const submission = await running.harness().submission(value as never, running.context());
+			// The caller will send the eligibility refusal; don't read the status of a submission for this device now.
+			if (!stillPaired()) return undefined;
+			if (submission === undefined || absent((await submission.status(running.context())).conversationId)) return UNKNOWN_DEVICE_SUBMISSION;
+		} else if (absent(value)) return UNKNOWN_DEVICE_CONVERSATION;
 	}
 	return undefined;
 }
@@ -864,7 +875,8 @@ export const sideChat: Feature = (given, running) => {
 				const agent = given.agent(project.orchestratorId);
 				const name = agent?.name ?? "an agent that was deleted";
 				const memory = await input.read.snapshot(Memory, context);
-				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), sideChatFileAccess(agent));
+				const current = project.conversation === null ? undefined : running.library().conversations[String(project.conversation)];
+				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), sideChatFileAccess(agent, current));
 			}),
 		],
 		start: async () => {

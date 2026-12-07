@@ -822,9 +822,9 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"work.act": [],
 	"work.create": [],
 	"work.list": [],
-	"worktree.create": [],
-	"worktree.remove": [],
-	"worktree.suggest": [],
+	"worktree.create": ["id"],
+	"worktree.remove": ["id"],
+	"worktree.suggest": ["id"],
 };
 
 export function deviceConversationParams(method: string): readonly ConversationParam[] | undefined {

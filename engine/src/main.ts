@@ -88,7 +88,7 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { isOpenSideChat, isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatFileAccess, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import { isOpenSideChat, isSideChat, isSubmissionId, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatFileAccess, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -453,11 +453,14 @@ const harness = await Harness.open(
 			const readStrings = (tool: (typeof agent.tools)[number]) => preparedTool(id, tool);
 			const withStringsRead = { ...agent, tools: agent.tools.map(readStrings), callable: agent.callable.map(readStrings) };
 			// Use committed metadata, even during recovery before the library watch has caught up.
-			const meta = (await read.snapshot(Library, context))?.conversations[String(id)];
+			const conversations = (await read.snapshot(Library, context))?.conversations;
+			const meta = conversations?.[String(id)];
 			if (meta?.sideChat !== undefined) {
 				const project = (await read.snapshot(Projects, context))?.projects[meta.sideChat.projectId];
 				const orchestrator = project === undefined ? undefined : (await read.snapshot(Agents, context))?.agents[project.orchestratorId];
-				const allowed = (tool: (typeof agent.tools)[number]) => sideChatFileAccess(orchestrator) || tool.name === "project_read";
+				const current = project?.conversation == null ? undefined : conversations?.[String(project.conversation)];
+				if (sideChatFileAccess(orchestrator, current)) return withStringsRead;
+				const allowed = (tool: (typeof agent.tools)[number]) => tool.name === "project_read";
 				return { ...withStringsRead, tools: withStringsRead.tools.filter(allowed), callable: withStringsRead.callable.filter(allowed) };
 			}
 			if (!isSubChat(meta)) return withStringsRead;
@@ -1347,7 +1350,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	},
 	/** Read one admitted message's durable outcome, not a previous run's idle state (test-copy send). */
 	"submission.get": async (params) => {
-		if (!Number.isSafeInteger(params.submissionId)) throw new Error("submissionId must be a number");
+		if (!isSubmissionId(params.submissionId)) throw new Error("submissionId must be a number");
 		const conv = await conversation(params.id);
 		const submission = await harness.submission(params.submissionId as SubmissionId, context);
 		if (submission === undefined) throw new Error("No such submission");
@@ -1357,6 +1360,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		return { submission: record, busy: live?.run !== undefined };
 	},
 	withdraw: async (params) => {
+		if (!isSubmissionId(params.submissionId)) throw new Error("submissionId must be a number");
 		const submission = await harness.submission(params.submissionId as SubmissionId, context);
 		await submission?.abort(context);
 		return {};
