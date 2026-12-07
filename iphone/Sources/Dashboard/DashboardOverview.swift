@@ -9,14 +9,17 @@ struct DashboardOverview: View {
     let watched: DashboardWatched
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
+
+    private var storage: DashboardWatched.Storage? { .paired(link, connection: session.connection) }
 
     var body: some View {
         let engine = session.engine
         let projects = Set(pages.map(\.id))
         let first = engine.needs.first { $0.projectId.map(projects.contains) == true }
         let needs = DashboardReading.needsCount(projects, needProjects: engine.needs.map(\.projectId))
-        let offer = stop.offer(in: session, watched: watched)
+        let offer = stop.offer(in: session, watched: watched, storage: storage)
         let usage = UsageReading(engine)
         #if DEBUG
         let sample = DashboardSample.enabled && session.connection == .demo
@@ -45,7 +48,7 @@ struct DashboardOverview: View {
             }
             .buttonStyle(.borderless)
             if offer.shown {
-                Button(role: .destructive, action: { stop.ask(in: session, watched: watched) }) {
+                Button(role: .destructive, action: { stop.ask(in: session, watched: watched, storage: storage) }) {
                     Label("Stop All", systemImage: "stop.fill")
                         .foregroundStyle(offer.enabled ? Color.red : Color.secondary)
                 }

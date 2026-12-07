@@ -170,10 +170,11 @@ struct HomeSearchResults: View {
     let newChat: () async -> Void
     let act: (HomeActingCommand) async -> Void
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
 
     var body: some View {
-        let commands = acting.matching(query, in: session)
+        let commands = acting.matching(query, in: session, storage: .paired(link, connection: session.connection))
         let reachesMac = HomeSearch.canReachMac(in: session)
         if !commands.isEmpty {
             Section("Commands") {

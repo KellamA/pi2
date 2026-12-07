@@ -119,7 +119,7 @@ The line across the top counts what needs you in all (⌥⌘0 brings the first i
 
 Columns can be dragged into your own order, folded to a narrow strip, and reached from the keyboard: ⌥⌘1 to ⌥⌘9 put the cursor in a column's field.
 
-On iPhone, swipe between watched projects. Tap **Projects** to choose them or drag their handles into your own order while pi² is open. Each page starts with the Dashboard totals and any plan or restart notices, followed by the project's own summary and spending. **Stop All** asks before stopping the watched projects' runs and is unavailable if your Mac is out of reach. In **To merge**, tap a pull request to open it; the list includes drafts and shows the checks and review so you can see what still needs work.
+On iPhone, swipe between watched projects. Tap **Projects** to choose them or drag their handles into your own order. Your iPhone remembers both without changing your Mac’s Dashboard. It forgets them when you unpair or after a week without hearing from your Mac. Each page starts with the Dashboard totals and any plan or restart notices, followed by the project's own summary and spending. **Stop All** asks before stopping the watched projects' runs and is unavailable if your Mac is out of reach. In **To merge**, tap a pull request to open it; the list includes drafts and shows the checks and review so you can see what still needs work.
 
 ## Needs you
 

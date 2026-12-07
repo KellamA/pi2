@@ -12,6 +12,7 @@ struct DashboardView: View {
     let projectID: String?
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @State private var watched = DashboardWatched.shared
     /// The page shown, by project id.
     @State private var page: String?
@@ -23,10 +24,14 @@ struct DashboardView: View {
         self.projectID = projectID
     }
 
+    private var storage: DashboardWatched.Storage? {
+        .paired(link, connection: session.connection)
+    }
+
     var body: some View {
         let engine = session.engine
         let listed = engine.hubListedProjects
-        let pages = watched.watched(listed)
+        let pages = watched.watched(listed, in: storage)
         let repositoryPage = pages.first { $0.id == page && $0.repository != nil }?.id
         let overview = DashboardOverview(pages: pages, stop: stop, watched: watched)
         return Group {
@@ -81,7 +86,7 @@ struct DashboardView: View {
             if DashboardSample.act == "projects" { DashboardProjects.choose(in: session, showing: $choosingProjects) }
             if DashboardSample.act == "stop-all" {
                 await HubDebugAct.whenLive(session)
-                if !Task.isCancelled { stop.ask(in: session, watched: watched) }
+                if !Task.isCancelled { stop.ask(in: session, watched: watched, storage: storage) }
             }
         }
         #endif
@@ -123,16 +128,16 @@ final class DashboardStopAll {
         var enabled: Bool { live && !stopping && count > 0 }
     }
 
-    func offer(in session: AppSession, watched: DashboardWatched) -> Offer {
-        let projects = watchedProjects(in: session, watched: watched)
+    func offer(in session: AppSession, watched: DashboardWatched, storage: DashboardWatched.Storage? = nil) -> Offer {
+        let projects = watchedProjects(in: session, watched: watched, storage: storage)
         return Offer(count: DashboardReading.stoppingIDs(session.engine.activity, in: projects).count,
                      live: DashboardActions.channel(in: session) != nil, stopping: stopping)
     }
 
-    func ask(in session: AppSession, watched: DashboardWatched) {
-        guard offer(in: session, watched: watched).enabled, let channel = DashboardActions.channel(in: session) else { return }
+    func ask(in session: AppSession, watched: DashboardWatched, storage: DashboardWatched.Storage? = nil) {
+        guard offer(in: session, watched: watched, storage: storage).enabled, let channel = DashboardActions.channel(in: session) else { return }
         problem = nil
-        request = Request(projects: watchedProjects(in: session, watched: watched), channel: channel)
+        request = Request(projects: watchedProjects(in: session, watched: watched, storage: storage), channel: channel)
     }
 
     func cancel() { request = nil }
@@ -142,15 +147,16 @@ final class DashboardStopAll {
         return DashboardActions.channel(in: session) === request.channel
     }
 
-    func ids(_ request: Request?, in session: AppSession, watched: DashboardWatched) -> [Int] {
+    func ids(_ request: Request?, in session: AppSession, watched: DashboardWatched, storage: DashboardWatched.Storage? = nil) -> [Int] {
         guard let request else { return [] }
-        return DashboardReading.stoppingIDs(session.engine.activity, in: request.projects.intersection(watchedProjects(in: session, watched: watched)))
+        let current = watchedProjects(in: session, watched: watched, storage: storage)
+        return DashboardReading.stoppingIDs(session.engine.activity, in: request.projects.intersection(current))
     }
 
-    func confirm(_ request: Request, in session: AppSession, watched: DashboardWatched) async {
+    func confirm(_ request: Request, in session: AppSession, watched: DashboardWatched, storage: DashboardWatched.Storage? = nil) async {
         guard canConfirm(request, in: session), !stopping else { return }
         self.request = nil
-        let ids = ids(request, in: session, watched: watched)
+        let ids = ids(request, in: session, watched: watched, storage: storage)
         guard !ids.isEmpty else { return }
         problem = nil
         stopping = true
@@ -158,8 +164,8 @@ final class DashboardStopAll {
         stopping = false
     }
 
-    private func watchedProjects(in session: AppSession, watched: DashboardWatched) -> Set<String> {
-        Set(watched.watched(session.engine.hubListedProjects).map(\.id))
+    private func watchedProjects(in session: AppSession, watched: DashboardWatched, storage: DashboardWatched.Storage?) -> Set<String> {
+        Set(watched.watched(session.engine.hubListedProjects, in: storage).map(\.id))
     }
 }
 
@@ -167,10 +173,13 @@ struct DashboardStopConfirmation: ViewModifier {
     let stop: DashboardStopAll
     let watched: DashboardWatched
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
+
+    private var storage: DashboardWatched.Storage? { .paired(link, connection: session.connection) }
 
     func body(content: Content) -> some View {
         let request = stop.request
-        let count = stop.ids(request, in: session, watched: watched).count
+        let count = stop.ids(request, in: session, watched: watched, storage: storage).count
         let available = stop.canConfirm(request, in: session)
         content.alert(
             count == 0 ? "Nothing is running now" : count == 1 ? "Stop 1 run?" : "Stop \(count) runs?",
@@ -178,7 +187,7 @@ struct DashboardStopConfirmation: ViewModifier {
         ) {
             if count > 0, let request {
                 Button(count == 1 ? "Stop 1 Run" : "Stop \(count) Runs", role: .destructive) {
-                    Task { await stop.confirm(request, in: session, watched: watched) }
+                    Task { await stop.confirm(request, in: session, watched: watched, storage: storage) }
                 }
                 .disabled(!available)
             }

@@ -72,7 +72,8 @@ struct HomeView: View {
     }
 
     private func act(_ command: HomeActingCommand) async {
-        await acting.run(command, in: session, attachedNow: ConversationMenuRequests.attachedNow(link), open: openRoute)
+        await acting.run(command, in: session, storage: .paired(link, connection: session.connection),
+                         attachedNow: ConversationMenuRequests.attachedNow(link), open: openRoute)
     }
 
     #if DEBUG
@@ -86,7 +87,7 @@ struct HomeView: View {
                 // This switch can open a question or picker, but never answer or run a Board write.
                 let end = ContinuousClock.now + .seconds(30)
                 while !Task.isCancelled, ContinuousClock.now < end {
-                    if let row = acting.matching(words, in: session).first(where: { $0.id == id && $0.status?.enabled == true }),
+                    if let row = acting.matching(words, in: session, storage: .paired(link, connection: session.connection)).first(where: { $0.id == id && $0.status?.enabled == true }),
                        case .act(let action) = row.action {
                         switch action {
                         case .stopAll, .dashboardProjects, .fresh:

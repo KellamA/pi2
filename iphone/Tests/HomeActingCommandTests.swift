@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import PiModels
 import Testing
@@ -19,7 +20,7 @@ struct HomeActingCommandTests {
         try await choose(command, search: search, session: session)
         #expect(search.choosingProjects)
         #expect(search.watched === watched)
-        #expect(watched.chosen == [])
+        #expect(watched.watched(session.engine.hubListedProjects).isEmpty)
         #expect(transport.sent.isEmpty)
 
         transport.emit(#"{"event":"projects","projects":[]}"#)
@@ -71,6 +72,33 @@ struct HomeActingCommandTests {
         try await choose(command, search: search, session: session)
         #expect(search.stop.request == nil)
         #expect(transport.sent.count == 2)
+    }
+
+    @Test func stopAllMatchesAndConfirmsUsingThePairingsSavedDashboardSelection() async throws {
+        let (session, transport) = try await connected()
+        let root = FileManager.default.temporaryDirectory.appending(path: "home-dashboard-\(UUID())", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PhoneStore(folder: StoreFolder(root))
+        store.open(key: SymmetricKey(size: .bits256), noticePairing: "test-pairing")
+        store.take(lines: Data("{\"id\":1,\"result\":{}}\n".utf8))
+        let storage = DashboardWatched.Storage(store: store, pairing: "test-pairing")
+        let watched = DashboardWatched(chosen: ["other"])
+        let listed = session.engine.hubListedProjects
+        watched.setWatching("other", to: false, listed: listed, in: storage)
+        let search = HomeActingCommands(watched: watched)
+        transport.emit(Self.runs)
+
+        let command = try #require(search.matching("stop all", in: session, storage: storage).first)
+        #expect(command.detail(reachesMac: true, makingChat: false) == "2 running")
+        try await choose(command, search: search, session: session, storage: storage)
+        let request = try #require(search.stop.request)
+        #expect(request.projects == ["p"])
+        #expect(search.stop.ids(request, in: session, watched: watched, storage: storage) == [2, 3])
+        #expect(transport.sent.isEmpty)
+        watched.setWatching("p", to: false, listed: listed, in: storage)
+        await search.stop.confirm(request, in: session, watched: watched, storage: storage)
+        #expect(transport.sent.isEmpty)
+        #expect(search.matching("stop all", in: session, storage: storage).isEmpty)
     }
 
     @Test func startFreshUsesTheBarsQuestionAndRechecksTheNamedOrchestratorAndConnection() async throws {
@@ -192,11 +220,11 @@ struct HomeActingCommandTests {
         #expect(command.detail(reachesMac: false, makingChat: false) == "Needs your Mac")
     }
 
-    private func choose(_ command: HomeSearchCommand, search: HomeActingCommands, session: AppSession,
+    private func choose(_ command: HomeSearchCommand, search: HomeActingCommands, session: AppSession, storage: DashboardWatched.Storage? = nil,
                         attachedNow: (@MainActor () -> Bool)? = nil, open: OpenRoute = OpenRoute { _ in }) async throws {
         try #require(command.status != nil)
         await command.action.run(in: session, using: HomeActions(), open: open, newChat: {}, act: { action in
-            await search.run(action, in: session, attachedNow: attachedNow, open: open)
+            await search.run(action, in: session, storage: storage, attachedNow: attachedNow, open: open)
         })
     }
 

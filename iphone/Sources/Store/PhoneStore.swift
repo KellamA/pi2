@@ -12,7 +12,7 @@ import UIKit
 /// | File | What | Sealed | Kept |
 /// |---|---|---|---|
 /// | `manifest.json` | the version, dates for expiry, the highest state number shown | no: dates and a number | while paired |
-/// | `cache.sealed` | the last state the Mac sent, and its newest conversations (`StateCache`) | with the cache key | until 7 days without the Mac |
+/// | `cache.sealed` | the last state the Mac sent, its newest conversations, and the phone's Dashboard choice (`StateCache`) | with the cache key | until 7 days without the Mac |
 /// | `outbox.sealed` | what the person wrote that the Mac has not taken (`OutboxItem`) | with the cache key | until taken, removed, or 7 days untouched |
 /// | `notices.sealed` | what the notification extension kept for the current pairing (`PushInbox.Entry`) | with the cache key | newest 200, up to 7 days old |
 /// | `memory.sealed` | the relay mailbox's item memory: the ids of the Mac's items taken and kept, and when (`RelayItemMemory`) | with the cache key | until 25 hours after it was last written |
@@ -177,6 +177,23 @@ final class PhoneStore {
     @ObservationIgnored private(set) var cache = StateCache()
     /// Wiping an open cache must also take its records off a screen that was drawing them out of reach.
     private var cacheWipes = 0
+    /// Pending Dashboard edits are scoped to this lifetime of the cache as well as to the pairing.
+    var dashboardGeneration: Int { cacheWipes }
+    private var dashboardRevision = 0
+    private var dashboardPairing: String?
+    private var dashboardEdits: DashboardEdits?
+
+    typealias DashboardEdit = (inout DashboardProjectChoice) -> Void
+
+    private struct DashboardEdits {
+        let pairing: String
+        var edits: [DashboardEdit] = []
+
+        func applying(to choice: DashboardProjectChoice) -> DashboardProjectChoice {
+            edits.reduce(into: choice) { choice, edit in edit(&choice) }
+        }
+    }
+
     /// What the person wrote that the Mac has not taken, oldest first. Empty while closed.
     private(set) var outbox: [OutboxItem] = []
     /// Notices from the extension, oldest first. Empty while closed. Not a source of notification action authority.
@@ -392,7 +409,7 @@ final class PhoneStore {
     private func sweepDue() -> Set<StorePart> {
         guard read() else { return [] }
         let limit = now().addingTimeInterval(-Self.keptWithoutMac)
-        let hasCache = folder.has(Self.cacheFile) || !cache.isEmpty
+        let hasCache = folder.has(Self.cacheFile) || cache.hasContents
         let hasOutbox = folder.has(Self.outboxFile) || !outbox.isEmpty
         let hasNotices = folder.has(Self.noticesFile) || !notices.isEmpty
         let hasMemory = folder.has(Self.memoryFile) || itemMemory.count > 0
@@ -412,6 +429,7 @@ final class PhoneStore {
         }
         if wiped.contains(.cache) {
             cache = StateCache()
+            dashboardEdits = nil
             cacheWipes += 1
             cacheDirty = false
             try? folder.remove(Self.cacheFile)
@@ -538,6 +556,11 @@ final class PhoneStore {
                 log.error("The store could not merge the notification inbox.")
             }
         }
+        // Use the same pairing tag as the store's sealed notices. Never adopt another pairing's choice or edits.
+        if dashboardEdits?.pairing != noticePairing { dashboardEdits = nil }
+        dashboardPairing = cacheFound == .unreadable ? nil : noticePairing
+        dashboardRevision += 1
+        flushDashboardEdits()
         if !opened.unreadable.isEmpty {
             lastWipe = .unreadable
             try? manifest.write(folder)
@@ -554,6 +577,7 @@ final class PhoneStore {
         saveNow()
         key = nil
         isOpen = false
+        dashboardPairing = nil
         cache = StateCache()
         outbox = []
         notices = []
@@ -649,17 +673,62 @@ final class PhoneStore {
         manifest = next
     }
 
+    // MARK: - The Dashboard's choice (inside the cache seal)
+
+    func dashboardProjects(for pairing: String) -> DashboardProjectChoice {
+        _ = dashboardRevision
+        _ = cacheWipes
+        let saved = isOpen && dashboardPairing == pairing && cache.dashboard?.pairing == pairing
+            ? cache.dashboard?.choice : nil
+        let choice = saved ?? DashboardProjectChoice()
+        return dashboardEdits?.pairing == pairing ? dashboardEdits?.applying(to: choice) ?? choice : choice
+    }
+
+    func editDashboardProjects(for pairing: String, generation: Int, _ edit: @escaping DashboardEdit) {
+        guard generation == cacheWipes, !isOpen || dashboardPairing == nil || dashboardPairing == pairing else { return }
+        if dashboardEdits?.pairing != pairing { dashboardEdits = DashboardEdits(pairing: pairing) }
+        dashboardEdits?.edits.append(edit)
+        flushDashboardEdits()
+    }
+
+    /// Apply only the person's explicit edits once the old choice can be read. The cache needs a real last-heard date
+    /// for expiry, so edits on a store that has not heard its Mac yet stay in memory.
+    private func flushDashboardEdits() {
+        guard let key, isOpen, let pairing = dashboardPairing, dashboardEdits?.pairing == pairing,
+              manifest.lastHeard != nil else { return }
+        let choice = dashboardProjects(for: pairing)
+        var next = cache
+        next.dashboard = .init(pairing: pairing, choice: choice)
+        if next.dashboard != cache.dashboard {
+            do {
+                try manifest.write(folder)
+                try writeCache(next, key: key)
+                cache = next
+                dashboardRevision += 1
+            } catch {
+                // Keep the edits for the next attempt. Do not replace the in-memory saved choice on a failed write.
+                log.error("The store could not write the Dashboard choice.")
+                return
+            }
+        }
+        dashboardEdits = nil
+    }
+
     // MARK: - The cache
 
     /// Takes the engine's lines (whole lines, each ending with a line break, or several) as the Mac sent them.
     func take(lines: Data) {
         let date = now()
         if isOpen {
+            let dashboard = cache.dashboard
             for line in lines.split(separator: 0x0A, omittingEmptySubsequences: true) {
                 cache.take(Data(line), at: date)
             }
+            if cache.dashboard != dashboard { dashboardRevision += 1 }
         }
+        let firstHeard = manifest.lastHeard == nil
         heard(at: date)
+        if firstHeard { flushDashboardEdits() }
     }
 
     /// The last records the Mac sent for an already-kept conversation. The view reads this only out of reach.
@@ -732,14 +801,16 @@ final class PhoneStore {
         guard cacheDirty else { return }
         cacheDirty = false
         do {
-            if let key, isOpen, !cache.isEmpty {
-                let data = try StoreSeal.seal(Self.encoder.encode(cache), part: StorePart.cache.rawValue, version: manifest.version, key: key)
-                try folder.write(data, as: Self.cacheFile)
-            }
+            if let key, isOpen, cache.hasContents { try writeCache(cache, key: key) }
             try manifest.write(folder)
         } catch {
             log.error("The store could not write the cache: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    private func writeCache(_ cache: StateCache, key: SymmetricKey) throws {
+        let data = try StoreSeal.seal(Self.encoder.encode(cache), part: StorePart.cache.rawValue, version: manifest.version, key: key)
+        try folder.write(data, as: Self.cacheFile)
     }
 
     private func scheduleCache() {
@@ -775,6 +846,8 @@ final class PhoneStore {
         pendingCache = nil
         cacheDirty = false
         cache = StateCache()
+        dashboardEdits = nil
+        if !isOpen { dashboardPairing = nil }
         cacheWipes += 1
         outbox = []
         notices = []

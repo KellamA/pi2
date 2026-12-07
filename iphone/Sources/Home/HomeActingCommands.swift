@@ -36,7 +36,7 @@ final class HomeActingCommands {
 
     init(watched: DashboardWatched = .shared) { self.watched = watched }
 
-    func matching(_ query: String, in session: AppSession) -> [HomeSearchCommand] {
+    func matching(_ query: String, in session: AppSession, storage: DashboardWatched.Storage? = nil) -> [HomeSearchCommand] {
         let needle = HomeSearch.needle(query)
         let projects = HomeSearch.activeProjects(session.engine.projects)
         let data = BoardData(session.engine)
@@ -68,7 +68,7 @@ final class HomeActingCommands {
         }
         return HomeSearchCommand.matching(query, projects: projects, inDemo: session.connection == .demo, acting: acting).compactMap { command in
             guard case .act(let action) = command.action else { return command }
-            let status = status(of: action, in: session, data: data)
+            let status = status(of: action, in: session, data: data, storage: storage)
             if case .hidden = status { return nil }
             var row = command
             row.status = status
@@ -76,10 +76,11 @@ final class HomeActingCommands {
         }
     }
 
-    private func status(of command: HomeActingCommand, in session: AppSession, data: BoardData) -> HomeActingCommand.Status {
+    private func status(of command: HomeActingCommand, in session: AppSession, data: BoardData,
+                        storage: DashboardWatched.Storage?) -> HomeActingCommand.Status {
         switch command {
         case .stopAll:
-            let offer = stop.offer(in: session, watched: watched)
+            let offer = stop.offer(in: session, watched: watched, storage: storage)
             guard offer.shown else { return .hidden }
             if !offer.live { return .needsMac }
             if !offer.enabled { return .refused(String(localized: "Stopping runs…")) }
@@ -101,11 +102,12 @@ final class HomeActingCommands {
         }
     }
 
-    func run(_ command: HomeActingCommand, in session: AppSession, attachedNow: (@MainActor () -> Bool)? = nil, open: OpenRoute) async {
-        guard status(of: command, in: session, data: BoardData(session.engine)).enabled else { return }
+    func run(_ command: HomeActingCommand, in session: AppSession, storage: DashboardWatched.Storage? = nil,
+             attachedNow: (@MainActor () -> Bool)? = nil, open: OpenRoute) async {
+        guard status(of: command, in: session, data: BoardData(session.engine), storage: storage).enabled else { return }
         switch command {
         case .stopAll:
-            stop.ask(in: session, watched: watched)
+            stop.ask(in: session, watched: watched, storage: storage)
         case .dashboardProjects:
             DashboardProjects.choose(in: session, showing: Binding(get: { self.choosingProjects }, set: { self.choosingProjects = $0 }))
         case .fresh(let fresh):
