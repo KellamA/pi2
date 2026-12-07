@@ -149,18 +149,7 @@ struct SideChatMenu: View {
     var body: some View {
         let controls = ConversationSideChatScreen.controls(conversationID, sideChat: sideChat, in: session)
         Menu {
-            if controls.putAway {
-                Text(SideChatReading.putAwayWords)
-            }
-            ForEach(controls.items) { item in
-                Button(role: item.action == .putAway ? .destructive : nil) {
-                    choose(item.action)
-                } label: {
-                    Label(Self.title(item.action), systemImage: Self.symbol(item.action))
-                    if let line = item.refusal ?? Self.help(item.action) { Text(line) }
-                }
-                .disabled(!item.enabled)
-            }
+            items(controls)
         } label: {
             Label("Side Chat Menu", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)
@@ -193,6 +182,23 @@ struct SideChatMenu: View {
         .onChange(of: conversationID) {
             prompt = nil
             note = ""
+        }
+    }
+
+    /// The menu's items, as `controls` offers them.
+    @ViewBuilder
+    func items(_ controls: SideChatControls) -> some View {
+        if controls.putAway {
+            Text(SideChatReading.putAwayWords)
+        }
+        ForEach(controls.items) { item in
+            Button(role: item.action == .putAway ? .destructive : nil) {
+                choose(item.action)
+            } label: {
+                Label(Self.title(item.action), systemImage: Self.symbol(item.action))
+                if let line = item.refusal ?? Self.help(item.action) { Text(line) }
+            }
+            .disabled(!item.enabled)
         }
     }
 
@@ -405,30 +411,7 @@ struct SideChatModelMenus: View {
     var body: some View {
         HStack(spacing: 14) {
             Menu {
-                Section {
-                    let origin = Self.origin(reading.modelHelp)
-                    if !origin.isEmpty { Text(origin) }
-                } header: {
-                    Text(Self.header)
-                }
-                ForEach(reading.modelGroups, id: \.provider) { group in
-                    Section(group.name) {
-                        ForEach(group.models, id: \.ref) { model in
-                            Button {
-                                choose(model.ref)
-                            } label: {
-                                if model.ref == reading.selectedModel {
-                                    Label(model.listName, systemImage: "checkmark")
-                                } else {
-                                    Text(model.listName)
-                                }
-                            }
-                        }
-                    }
-                }
-                Section {
-                    Text(SideChatReading.providersHelp)
-                }
+                modelItems
             } label: {
                 Label(reading.modelLabel, systemImage: "cpu")
                     .lineLimit(1)
@@ -452,6 +435,35 @@ struct SideChatModelMenus: View {
         .tint(.secondary)
         .disabled(!enabled)
         .padding(.horizontal, 18)
+    }
+
+    /// The model menu's items.
+    @ViewBuilder
+    var modelItems: some View {
+        Section {
+            let origin = Self.origin(reading.modelHelp)
+            if !origin.isEmpty { Text(origin) }
+        } header: {
+            Text(Self.header)
+        }
+        ForEach(reading.modelGroups, id: \.provider) { group in
+            Section(group.name) {
+                ForEach(group.models, id: \.ref) { model in
+                    Button {
+                        choose(model.ref)
+                    } label: {
+                        if model.ref == reading.selectedModel {
+                            Label(model.listName, systemImage: "checkmark")
+                        } else {
+                            Text(model.listName)
+                        }
+                    }
+                }
+            }
+        }
+        Section {
+            Text(SideChatReading.providersHelp)
+        }
     }
 }
 
