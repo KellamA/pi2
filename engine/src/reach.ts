@@ -5,11 +5,13 @@
 // A setting is compared as stored now with what the change would make it, setting by setting. A setting the tables do
 // not name, or one added to agents or projects later, counts as widening until this file names it.
 
+import type { Tx } from "@earendil-works/pi-durable";
 import type { CommandRule } from "./rules.ts";
 import { sameFolder } from "./rules.ts";
 import type { ProjectSettings } from "./projects.ts";
-import { SWITCH_NAMES, type SwitchName } from "./projects.ts";
-import type { Access, AgentProfile } from "./state.ts";
+import { Projects, SWITCH_NAMES, type Project, type SwitchName } from "./projects.ts";
+import { Agents, type Access, type AgentProfile } from "./state.ts";
+import { aboveOf, DEFAULT_DEPTH, effectiveSwitches, isWatcher, storedProjectTeamsIn, storedTeamIn, TEAM_SWITCHES, type Team, type TeamSwitch } from "./teams.ts";
 
 /** One setting changed: its name, what it is now and what the change makes it (3.12). */
 export type Field = { name: string; before: unknown; after: unknown };
@@ -190,6 +192,182 @@ export function projectFieldWidens(name: string, before: unknown, after: unknown
 		return typeof after !== "number" || typeof before !== "number" || after > before;
 	}
 	return true;
+}
+
+/** A change to a team's settings (15.7). Unknown or structurally invalid changes are not a narrowing. */
+export function teamFieldWidens(name: string, before: unknown, after: unknown): boolean {
+	if (same(before, after)) return false;
+	if (name === "answerQuestions" || (name.startsWith("withoutAsking.") && TEAM_SWITCHES.includes(name.slice(14) as TeamSwitch))) return after !== false;
+	switch (name) {
+		case "folder":
+		case "startsFresh":
+			return after != null;
+		case "wakeAbove":
+			return before === false && after !== false;
+		case "lookOver":
+			return before === "person" && after !== "person";
+		case "watcherTools":
+		case "mcpServers":
+			return after != null && (!Array.isArray(after) || added(before, after));
+		case "sharedFiles": {
+			const shares = (value: unknown) => Array.isArray(value) ? value.map(object) : [];
+			return shares(after).some((rule) => added(shares(before).find((old) => old.path === rule.path)?.readers, rule.readers));
+		}
+		case "paused":
+			return before != null && before !== false && (after == null || after === false);
+		case "removedAt":
+			return before != null && after == null;
+		case "depth":
+			return typeof after !== "number" || after > (typeof before === "number" ? before : DEFAULT_DEPTH);
+		case "ownData":
+			return after != null && after !== false;
+		default:
+			return true;
+	}
+}
+
+// ---- Moves (15.7). Prospective comparisons never write a document or confer standing.
+
+export type MoveAuthority = { switches: Record<TeamSwitch, boolean>; folder: string | null; list: string; read: string[]; file: string[]; note: string[]; ownerActions: string[] };
+export type MoveComparison = { kind: "team" | "agent"; id: string; before: MoveAuthority | null; after: MoveAuthority | null; widens: boolean };
+export type Move = {
+	projectId: string;
+	/** Complete prospective records for the teams changed by the move, including lowered switches where required. */
+	teams?: readonly Team[];
+	/** Prospective destinations for agents moved separately. The project id means the top team. */
+	members?: Readonly<Record<string, string>>;
+	/** Join compares the incoming agents with their authority in the source project. */
+	sourceProject?: string;
+};
+
+export const MOVE_REVIEW = "This move changes what a team can reach. Review the move first.";
+
+export function moveWidens(before: MoveAuthority | null, after: MoveAuthority | null): boolean {
+	if (after === null) return false;
+	if (before === null || before.folder !== after.folder || before.list !== after.list) return true;
+	return TEAM_SWITCHES.some((key) => after.switches[key] && !before.switches[key]) ||
+		(["read", "file", "note", "ownerActions"] as const).some((key) => added(before[key], after[key]));
+}
+
+/** Lower the moved root's own switches to the intersection. Do not leave a latent ON to be exposed by a later edit. */
+export async function lowerForMove(tx: Tx, teamId: string, nextAbove: string): Promise<Record<TeamSwitch, boolean>> {
+	const projects = (await tx.doc(Projects)).projects;
+	const sourceTop = Object.hasOwn(projects, teamId) && projects[teamId]?.deletedAt === undefined;
+	if (!sourceTop && await storedTeamIn(tx, teamId) === undefined) throw new Error(MOVE_REVIEW);
+	const old = await effectiveSwitches(teamId, tx);
+	if (sourceTop) old.answerQuestions = false; // The orchestrator's personal switch is never transferred to a lead.
+	const above = await effectiveSwitches(nextAbove, tx);
+	const top = await aboveOf(nextAbove, tx) === null;
+	return Object.fromEntries(TEAM_SWITCHES.map((key) => [key, old[key] && (key === "answerQuestions" && top || above[key])])) as Record<TeamSwitch, boolean>;
+}
+
+type MoveTree = { project: Project; preview: boolean; teams: Record<string, Team>; members: Record<string, string>; depth: number; root: Record<TeamSwitch, boolean> };
+const ownList = (team: Team | Project): string | undefined => {
+	const list = "list" in team ? team.list : team.repository ?? "own";
+	if (list === "above") return undefined;
+	return list === "own" ? `pi2:${team.id}` : `gh:${list.owner.toLowerCase()}/${list.name.toLowerCase()}`;
+};
+
+async function readMoveTree(tx: Tx, project: Project): Promise<MoveTree> {
+	const { preview, entry } = await storedProjectTeamsIn(tx, project.id);
+	return { project, preview, teams: entry?.teams ?? {}, members: entry?.members ?? {}, depth: entry?.depth ?? DEFAULT_DEPTH, root: await effectiveSwitches(project.id, tx) };
+}
+
+async function moveAuthority(tx: Tx, tree: MoveTree, strict: boolean): Promise<Map<string, { path: string[]; authority: MoveAuthority; watcher: boolean }>> {
+	const { project, teams, depth, root } = tree;
+	const out = new Map<string, { path: string[]; authority: MoveAuthority; watcher: boolean }>();
+	const empty = (switches: MoveAuthority["switches"], folder: string | null, list: string): MoveAuthority => ({ switches, folder, list, read: [], file: [], note: [], ownerActions: [] });
+	out.set(project.id, { path: [project.id], authority: empty(root, project.folder, ownList(project)!), watcher: false });
+	const visiting = new Set<string>();
+	const resolve = async (id: string): Promise<ReturnType<typeof out.get>> => {
+		if (out.has(id)) return out.get(id);
+		const team = Object.hasOwn(teams, id) ? teams[id] : undefined;
+		if (team === undefined || team.removedAt !== undefined) return undefined;
+		if (visiting.has(id) || team.id !== id || team.projectId !== project.id) throw new Error(MOVE_REVIEW);
+		visiting.add(id);
+		const above = await resolve(team.above);
+		visiting.delete(id);
+		if (above === undefined) {
+			if (strict) throw new Error(MOVE_REVIEW);
+			return undefined;
+		}
+		if (above.path.length > depth || above.watcher) throw new Error(MOVE_REVIEW);
+		const switches = Object.fromEntries(TEAM_SWITCHES.map((key) => [key, team.withoutAsking[key] === true && (key === "answerQuestions" && team.above === project.id || above.authority.switches[key])])) as MoveAuthority["switches"];
+		const value = { path: [...above.path, id], authority: empty(switches, team.folder ?? above.authority.folder, ownList(team) ?? above.authority.list), watcher: await isWatcher(id, tx) };
+		out.set(id, value);
+		return value;
+	};
+	for (const id of Object.keys(teams)) await resolve(id);
+	const owners = new Map<string, string>();
+	for (const id of out.keys()) {
+		const list = ownList(id === project.id ? project : teams[id]!);
+		if (list === undefined) continue;
+		if (owners.has(list)) throw new Error(MOVE_REVIEW);
+		owners.set(list, id);
+	}
+	for (const [id, { authority, watcher, path }] of out) {
+		const below = [...owners].filter(([, owner]) => out.get(owner)!.path.includes(id));
+		if (watcher) {
+			authority.read = [out.get(path[path.length - 2]!)!.authority.list];
+			continue;
+		}
+		const lists = [...new Set([authority.list, ...below.map(([list]) => list)])].sort();
+		authority.read = lists;
+		authority.file = lists;
+		authority.note = lists;
+		authority.ownerActions = owners.get(authority.list) === id ? [authority.list] : [];
+	}
+	return out;
+}
+
+/** Compare every affected principal, including destination ancestors acquiring a moved list. Stable order for receipts. */
+export async function movePlan(tx: Tx, move: Move): Promise<MoveComparison[]> {
+	const { projects } = await tx.doc(Projects);
+	const project = Object.hasOwn(projects, move.projectId) ? projects[move.projectId] : undefined;
+	if (project === undefined || project.deletedAt !== undefined) throw new Error(MOVE_REVIEW);
+	const current = await readMoveTree(tx, project);
+	if (!current.preview) throw new Error(MOVE_REVIEW);
+	const next: MoveTree = { ...current, teams: { ...current.teams }, members: { ...current.members, ...move.members } };
+	for (const team of move.teams ?? []) {
+		if (team.projectId !== move.projectId || !/^t-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(team.id)) throw new Error(MOVE_REVIEW);
+		next.teams[team.id] = team;
+		if (team.removedAt === undefined) next.members[team.lead] = team.id;
+	}
+	const before = await moveAuthority(tx, current, false);
+	const after = await moveAuthority(tx, next, true);
+	const source = move.sourceProject === undefined || !Object.hasOwn(projects, move.sourceProject) ? undefined : projects[move.sourceProject];
+	if (move.sourceProject !== undefined && (source === undefined || source.deletedAt !== undefined || source.id === project.id)) throw new Error(MOVE_REVIEW);
+	const from = source === undefined ? undefined : await readMoveTree(tx, source);
+	const sourceBefore = from === undefined ? undefined : await moveAuthority(tx, from, false);
+	const result: MoveComparison[] = [];
+	const compare = (kind: MoveComparison["kind"], id: string, was: MoveAuthority | null, now: MoveAuthority | null, moved: boolean) => {
+		if (moved || !same(was, now)) result.push({ kind, id, before: was, after: now, widens: moveWidens(was, now) });
+	};
+	const changedPath = (id: string) => !same(before.get(id)?.path, after.get(id)?.path);
+	for (const id of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+		const origin = next.teams[id]?.madeBy;
+		const joined = origin?.kind === "joined" && origin.project === source?.id ? sourceBefore?.get(origin.project)?.authority : undefined;
+		compare("team", id, before.get(id)?.authority ?? joined ?? null, after.get(id)?.authority ?? null, changedPath(id));
+	}
+	const { agents } = await tx.doc(Agents);
+	const forAgent = (authority: typeof before, tree: MoveTree, id: string): MoveAuthority | null => {
+		const team = Object.hasOwn(tree.members, id) ? tree.members[id]! : tree.project.id;
+		const row = authority.get(team);
+		if (row === undefined) return null;
+		if ((team === tree.project.id ? tree.project.orchestratorId : tree.teams[team]?.lead) === id) return row.authority;
+		if (row.watcher) throw new Error(MOVE_REVIEW);
+		const list = [row.authority.list];
+		return { ...row.authority, read: list, file: list, note: list, ownerActions: [] };
+	};
+	for (const id of Object.keys(agents).sort()) {
+		const agent = agents[id]!;
+		if (agent.removedAt !== undefined) continue;
+		if (agent.projectId === project.id) {
+			const team = next.members[id] ?? project.id;
+			compare("agent", id, forAgent(before, current, id), forAgent(after, next, id), team !== (current.members[id] ?? project.id) || changedPath(team));
+		} else if (from !== undefined && sourceBefore !== undefined && agent.projectId === from.project.id && Object.hasOwn(next.members, id)) compare("agent", id, forAgent(sourceBefore, from, id), forAgent(after, next, id), true);
+	}
+	return result;
 }
 
 /**

@@ -18,11 +18,12 @@ import type { Engine } from "./features.ts";
 import { putNeed } from "./needs.ts";
 import { removeAgentIn, TEMPLATE_DELETED, TEMPLATE_SETTINGS } from "./projectagents.ts";
 import { addRule, editRule, moveRule, type ProjectRule, ruleBinding, rulesIn, ruleText } from "./projectrules.ts";
-import { changeProjectSettings, checkFolder, inProject, type Project, Projects, requireSwitch, SWITCH_NAMES, type SwitchName } from "./projects.ts";
+import { changeProjectSettings, checkFolder, inProject, type Project, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchHolds, switchHoldsIn, switchSiteIn, SWITCH_NAMES, type SwitchName, type SwitchPermission } from "./projects.ts";
 import { ACCESS_LABELS, AGENT_FIELDS, type AgentValues, agentFieldWidens, agentValues, copy, describeFields, type Field, labelOf, projectFieldWidens, projectFields, projectValues, render, same, splitNew } from "./reach.ts";
 import { type CommandRule, type MadeWorktree, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
 import { ACCESS_LEVELS, type Access, type AgentProfile, Agents, type ModelRef } from "./state.ts";
 import { madeWorktrees } from "./worktrees.ts";
+import { storedTeamOfAgentIn, teamsOn } from "./teams.ts";
 import { checkRepository, parseRepository, type Repository } from "./github.ts";
 
 export const TOOL_NAMES = ["project_agents", "project_settings", "project_rules"] as const;
@@ -370,6 +371,7 @@ function agentsTool(host: Host, engine: Engine) {
 			if (earlier !== undefined) return answer(earlier);
 			// Refuse what cannot be done before asking the person about it.
 			let what: string;
+			let targetId: string | undefined;
 			try {
 				if (action === "make") {
 					if (args.template !== undefined && templateNamed(agents, args.template) === undefined) throw new Error(`There is no template called ${args.template}. templates lists them.`);
@@ -378,6 +380,7 @@ function agentsTool(host: Host, engine: Engine) {
 					what = `Make the agent ${name.trim()}${args.template === undefined ? "" : `, a copy of the template ${templateNamed(agents, args.template)!.name}`}.`;
 				} else {
 					const agent = agentOrRefuse(agents, project.id, args.agent, action === "restore");
+					targetId = agent.id;
 					if (action === "change") what = `Change ${agent.name}'s settings: ${Object.keys(args.settings ?? {}).join(", ") || "none"}.`;
 					else if (action === "remove") what = `Remove the agent ${agent.name}.`;
 					else if (action === "restore") what = `Restore the agent ${agent.name}.`;
@@ -387,14 +390,31 @@ function agentsTool(host: Host, engine: Engine) {
 				return refuse((error as Error).message);
 			}
 			// Only Update from template's look at what would change changes nothing, and so asks nothing.
+			const task = String(api.taskId);
+			let site: string | undefined;
+			let permission: SwitchPermission | undefined;
+			const targetTeam = async (tx: Tx) => targetId !== undefined && await teamsOn(project.id, tx) ? await storedTeamOfAgentIn(tx, project.id, targetId) : undefined;
+			let originalTargetTeam: string | undefined;
 			if (!(action === "update_from_template" && args.apply !== true)) {
-				const allowed = await requireSwitch({ conversationId: call.conversationId, id: String(api.taskId), callId: api.callId, tool: "project_agents", arguments: args, api, context }, "makeAgents", what);
+				try {
+					const checked = await api.commit(async (tx) => ({ site: await switchSiteIn(tx, project.id, call.conversationId, call.agentId, true), team: await targetTeam(tx) }), context);
+					site = checked.site;
+					originalTargetTeam = checked.team;
+				} catch (error) {
+					return refuse((error as Error).message);
+				}
+				const allowed = await requireSwitch({ conversationId: call.conversationId, id: task, callId: api.callId, tool: "project_agents", arguments: args, api, context }, "makeAgents", what);
 				if (!allowed.ok) return refuse(allowed.reason);
+				permission = allowed;
 			}
 			const worktrees = args.settings?.allowed_commands === undefined ? [] : await madeWorktrees(api, context);
 			const why = args.why?.trim() || null;
 			return once(api, context, async (tx) => {
 				await projectIn(tx, project.id);
+				if (site !== undefined) {
+					if (site !== await switchSiteIn(tx, project.id, call.conversationId, call.agentId, true) || originalTargetTeam !== await targetTeam(tx)) throw new Error(PERMISSION_CHANGED);
+					await checkSwitchIn(tx, { conversationId: call.conversationId, task, call: api.callId }, "makeAgents", permission);
+				}
 				const stored = (await tx.doc(Agents)).agents;
 				const all = copy(stored);
 				if (action === "make") {
@@ -437,6 +457,7 @@ function agentsTool(host: Host, engine: Engine) {
 					return { text: `${done.text}\n${askedText(reach.summary, need, already)}`, change: change.id, need: need.id };
 				}
 				const agent = agentOrRefuse(all, project.id, args.agent, action === "restore");
+				if (site !== undefined && agent.id !== targetId) throw new Error(PERMISSION_CHANGED);
 				if (action === "remove") {
 					await removeAgentIn(tx, agent.id);
 					const summary = `Removed the agent ${agent.name}`;
@@ -563,11 +584,12 @@ function settingsTool(host: Host, engine: Engine) {
 			const project = call.project;
 			if (action === "show") {
 				const settings = project.settings;
+				const switches = await Promise.all(SWITCH_NAMES.map(async (name) => `${SWITCH_WORDS[name]} ${await switchHolds(call.conversationId, name) ? "on" : "off"}`));
 				const lines = [
 					`Project: ${project.name}`,
 					`Folder: ${project.folder ?? "none"}`,
 					`Work list: ${project.repository === null ? "kept by pi²" : `the issues of ${project.repository.owner}/${project.repository.name} on GitHub`}`,
-					`Without asking, you may: ${SWITCH_NAMES.map((name) => `${SWITCH_WORDS[name]} ${settings.withoutAsking[name] ? "on" : "off"}`).join(", ")}`,
+					`Without asking, you may: ${switches.join(", ")}`,
 					`Waking on reports: ${settings.wakeOnReports ? "on" : "off"} (the person's switch)`,
 					`Limits: plan share ${render("limits.planShare", settings.limits.planShare)}, daily spending ${render("limits.dailySpend", settings.limits.dailySpend)}`,
 				];
@@ -706,14 +728,25 @@ function rulesTool(host: Host, engine: Engine) {
 			}
 			if (!["add", "propose", "edit", "move", "remove"].includes(action)) return refuse(`Unknown action: ${args.action}. Use list, add, propose, edit, move or remove.`);
 			if (!mayChange(call)) return refuse(NO_ACCESS);
+			let add: { site: string; holds: boolean } | undefined;
+			try {
+				if (action === "add") add = await api.commit(async (tx) => ({
+					site: await switchSiteIn(tx, project.id, call.conversationId, call.agentId, true),
+					holds: await switchHoldsIn(tx, call.conversationId, "addRules"),
+				}), context);
+			} catch (error) {
+				return refuse((error as Error).message);
+			}
 			const why = args.why?.trim() || null;
 			return once(api, context, async (tx) => {
-				const stored = await projectIn(tx, project.id);
+				await projectIn(tx, project.id);
 				if (action === "add" || action === "propose") {
 					if (args.text === undefined) throw new Error("Give the rule's text.");
 					const text = ruleText(args.text);
 					const binds = ruleBinding(args.binds ?? "everyone");
-					if (action === "add" && stored.settings.withoutAsking.addRules) {
+					if (add !== undefined && add.site !== await switchSiteIn(tx, project.id, call.conversationId, call.agentId, true)) throw new Error(PERMISSION_CHANGED);
+					if (add?.holds) {
+						if (!await switchHoldsIn(tx, call.conversationId, "addRules")) throw new Error(PERMISSION_CHANGED);
 						const rule = await addRule(tx, project.id, { text, binds, addedBy: { kind: "agent", agentId: call.agentId, conversationId: call.conversationId } });
 						const at = (await rulesIn(tx, project.id)).length - 1;
 						const summary = `Added rule ${rule.id}: “${rule.text}”`;

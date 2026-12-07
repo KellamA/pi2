@@ -28,10 +28,13 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { deviceLogged, deviceMay, devicePlacement, type DeviceSession, personOnly } from "../src/answers.ts";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { defaultProjectSettings, type Project, projects, Projects, type ProjectsDoc, SWITCH_NAMES } from "../src/projects.ts";
+import { defaultProjectSettings, type Project, projects, Projects, type ProjectsDoc, SWITCH_NAMES, switchHolds, switchHoldsIn, switchSiteIn, checkSwitchIn, PERMISSION_CHANGED } from "../src/projects.ts";
+import { Changes, CHANGED_SINCE, checkOp, inverseOf, opWidens, record, undoIn } from "../src/changes.ts";
+import { copy, lowerForMove, movePlan, MOVE_REVIEW, teamFieldWidens } from "../src/reach.ts";
+import { admit, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
-import { Work } from "../src/work.ts";
+import { checkWriterIn, Work } from "../src/work.ts";
 import { listNamed, projectNamed, summarize, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
 import { forDevice } from "../src/remote.ts";
 import { deviceListRefused } from "../src/teams.ts";
@@ -72,6 +75,9 @@ import {
 	PREVIEW_UNREADABLE,
 	SET_PREVIEW_TAKES_ON,
 	STANDING_UNREADABLE,
+	storedProjectTeamsIn,
+	storedTeamIn,
+	storedTeamOfAgentIn,
 	TEAMS_LIST_TAKES_NOTHING,
 	putMember,
 	putTeam,
@@ -349,6 +355,176 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	docs = await write(team(GONE, "gone", "p1", 5, { removedAt: 6 }));
 	assert.equal(docs.get(Teams).projects.p1.members.gone, undefined, "a removed team's lead is not put in it");
 	step("putTeam: each check of 15.3 refused with its words, refusing the whole commit; the lead put in its team; a removed team kept as given");
+}
+
+// ---- Piece 4: stored reads, effective switches, commit drift, moves and Undo
+
+{
+	const saved = docs;
+	const draft = () => new Map([...saved].map(([token, value]) => [token, structuredClone(value)]));
+	for (const [name, before, after, forward, backward] of [
+		["withoutAsking.merge", false, true, true, false], ["withoutAsking.answerQuestions", false, true, true, false],
+		["folder", null, "/work/team", true, false], ["list", "above", "own", true, true],
+		["wakeAbove", false, null, true, false], ["lookOver", "person", "turn", true, false],
+		["startsFresh", null, { every: "day" }, true, false], ["watcherTools", [], ["tool"], true, false],
+		["sharedFiles", [{ path: "one", readers: [T1] }], [{ path: "one", readers: [T2] }], true, true],
+		["above", T1, T2, true, true], ["lead", "web", "ui", true, true], ["members", [], ["worker"], true, true],
+		["paused", true, false, true, false], ["removedAt", 1, null, true, false], ["depth", 3, 4, true, false],
+		["ownData", false, true, true, false], ["futureSetting", "before", "after", true, true],
+	] as const) {
+		assert.equal(teamFieldWidens(name, before, after), forward, name);
+		assert.equal(teamFieldWidens(name, after, before), backward, `${name} inverse`);
+		assert.equal(teamFieldWidens(name, before, before), false, `${name} unchanged`);
+	}
+	step("team settings are classed in both directions, unknown fields widen, and a shared file changing readers counts as mixed");
+	const local = draft();
+	const tx = commitOver(local);
+	const entry = local.get(Teams).projects.p1;
+	entry.members.worker = GONE;
+	assert.equal(await storedTeamOfAgentIn(tx, "p1", "worker"), GONE);
+	assert.equal(await storedTeamOfAgentIn(tx, "p1", "orch"), undefined);
+	assert.equal(await storedTeamOfAgentIn(tx, "p1", "toString"), undefined);
+	const removed = (await storedTeamIn(tx, GONE))!;
+	assert.equal(removed.removedAt, 6);
+	removed.above = T1;
+	assert.equal((await storedTeamIn(tx, GONE))?.above, "p1", "the copy cannot write back");
+	entry.teams[GONE].id = T1;
+	assert.equal(await storedTeamOfAgentIn(tx, "p1", "worker"), GONE, "a dangling recorded membership is not top-team standing");
+	assert.equal(await storedTeamIn(tx, GONE), undefined, "a mismatched key is not a record");
+	delete entry.members;
+	await assert.rejects(storedTeamOfAgentIn(tx, "p1", "worker"), { message: STANDING_UNREADABLE });
+	await assert.rejects(storedProjectTeamsIn(tx, "p1"), { message: STANDING_UNREADABLE });
+	local.set(Teams, []);
+	await assert.rejects(storedTeamOfAgentIn(tx, "p1", "worker"), { message: STANDING_UNREADABLE });
+	step("stored team, tree and membership reads are detached, preview-independent, keyed and fail closed on damaged maps");
+
+	docs = draft();
+	const active = docs.get(Teams);
+	active.preview = { on: true, at: 1 };
+	const tree = active.projects.p1;
+	const settings = docs.get(Projects).projects.p1.settings;
+	const ids = [10, 21, 24, 23];
+	docs.get(Library).conversations[24] = meta("ui", "p1");
+	tree.teams[T2].conversation = 24;
+	for (const id of [T1, T2, T3, T4]) tree.teams[id].withoutAsking = allOn();
+	settings.withoutAsking = allOn();
+	delete settings.withoutAsking.answerQuestions;
+	tree.answerQuestions = true;
+	for (let depth = 0; depth < ids.length; depth++) {
+		const values: Record<TeamSwitch, boolean> = depth === 0 ? settings.withoutAsking : tree.teams[[T1, T2, T3][depth - 1]!].withoutAsking;
+		for (const key of TEAM_SWITCHES) {
+			if (depth === 0 && key === "answerQuestions") tree.answerQuestions = false;
+			else values[key] = false;
+			await committed();
+			for (let at = 0; at < ids.length; at++) {
+				const want: boolean = key === "answerQuestions" && depth === 0 ? at !== 0 : at < depth;
+				assert.equal(await switchHolds(ids[at]!, key), want, `cached ${key}: off at ${depth}, read at ${at}`);
+				assert.equal(await switchHoldsIn(commitOver(docs), ids[at]!, key), want, `transaction ${key}: off at ${depth}, read at ${at}`);
+			}
+			if (depth === 0 && key === "answerQuestions") tree.answerQuestions = true;
+			else values[key] = true;
+		}
+	}
+	const overflow = team(uuid(), "deep", T3, 20);
+	await assert.rejects(movePlan(commitOver(docs), { projectId: "p1", teams: [overflow] }), { message: MOVE_REVIEW });
+	const maximum = draft();
+	const atLimit = maximum.get(Teams);
+	atLimit.preview = { on: true, at: 1 };
+	atLimit.projects.p1.depth = 10;
+	let last = T3;
+	for (let level = 4; level <= 10; level++) {
+		const id = uuid();
+		atLimit.projects.p1.teams[id] = team(id, `lead-${level}`, last, level);
+		last = id;
+	}
+	assert.equal(await levelOf(last, commitOver(maximum)), 10);
+	await assert.rejects(movePlan(commitOver(maximum), { projectId: "p1", teams: [team(uuid(), "deep", last, 11)] }), { message: MOVE_REVIEW });
+	step("every switch read at levels zero to three, including the depth edge and the top question switch's exception");
+
+	const inTx = commitOver(docs);
+	tree.members.worker = T2;
+	const site = await switchSiteIn(inTx, "p1", 20, "worker", false);
+	await assert.rejects(switchSiteIn(inTx, "p1", 20, "worker", true), { message: PERMISSION_CHANGED });
+	const call = { conversationId: 20, task: "task", call: "call" };
+	await checkSwitchIn(inTx, call, "fileWork", { ok: true, by: "switch" });
+	tree.teams[T1].withoutAsking.fileWork = false;
+	await assert.rejects(checkSwitchIn(inTx, call, "fileWork", { ok: true, by: "switch" }), { message: PERMISSION_CHANGED });
+	const allowed = { ok: true, by: "approval", receipt: { task: "task", call: "call", conversation: 20, name: "fileWork" } } as const;
+	await checkSwitchIn(inTx, call, "fileWork", allowed);
+	await assert.rejects(checkSwitchIn(inTx, { ...call, task: "other" }, "fileWork", allowed), { message: PERMISSION_CHANGED });
+	tree.members.worker = GONE;
+	await assert.rejects(switchSiteIn(inTx, "p1", 20, "worker", false), { message: PERMISSION_CHANGED });
+	tree.members.worker = T4;
+	assert.notEqual(await switchSiteIn(inTx, "p1", 20, "worker", false), site);
+	const workSite = await switchSiteIn(inTx, "p1", 20, "worker", false, "pi2:p1");
+	const worker = { kind: "agent", agentId: "worker", conversationId: 20 } as const;
+	const writing = { gate: { site: workSite, list: "pi2:p1", permission: { ok: true, by: "switch" } as const }, call: { api: { taskId: "task", callId: "call" } } as never };
+	await checkWriterIn(inTx, "p1", worker, "file", writing, false);
+	tree.teams[T4].withoutAsking.fileWork = false;
+	await assert.rejects(checkWriterIn(inTx, "p1", worker, "file", writing, false), { message: PERMISSION_CHANGED });
+	tree.teams[T4].withoutAsking.fileWork = true;
+	tree.members.worker = T2;
+	await assert.rejects(checkWriterIn(inTx, "p1", worker, "file", writing, false), { message: PERMISSION_CHANGED });
+	tree.members.worker = T4;
+	step("a switch turned off between preflight and commit refuses; an approval belongs to one task; membership and action kind are separate checks");
+
+	const moved = copy(tree.teams[T2]) as Team;
+	moved.above = T4;
+	assert.ok((await movePlan(inTx, { projectId: "p1", teams: [moved] })).find((change) => change.id === T2)?.after?.switches.fileWork);
+	moved.withoutAsking = await lowerForMove(inTx, T2, T4);
+	assert.equal(moved.withoutAsking.fileWork, false);
+	const plan = await movePlan(inTx, { projectId: "p1", teams: [moved] });
+	const ancestor = plan.find((change) => change.kind === "team" && change.id === T4)!;
+	assert.equal(ancestor.widens, true);
+	for (const action of ["read", "file", "note"] as const) assert.ok(ancestor.after?.[action].includes("gh:acme/pixel"));
+	assert.ok(!ancestor.after?.ownerActions.includes("gh:acme/pixel"));
+	assert.equal((await storedProjectTeamsIn(inTx, "p1")).entry!.teams[T2]!.above, T1, "planning is read-only");
+	step("moves lower latent switches and show residual folder, list and destination ancestor gains for confirmation");
+
+	docs.set(Changes, { projects: {}, next: 1 });
+	const change = { kind: "team.change", teamId: T1, fields: [{ name: "withoutAsking.fileWork", before: true, after: false }] } as const;
+	const op = { ...change, fields: [...change.fields] };
+	const inverse = inverseOf(op)!;
+	assert.equal(opWidens(inverse), true, "the tool's widening Undo can only ask");
+	const made = await record(inTx, "p1", { by: { kind: "person" }, op, inverse, summary: "Narrowed team filing" });
+	const person = { kind: "person" } as const;
+	tree.teams[T1].withoutAsking.fileWork = true;
+	await assert.rejects(undoIn(inTx, made.id, person, person), { message: CHANGED_SINCE });
+	tree.teams[T1].withoutAsking.fileWork = false;
+	tree.teams[T1].removedAt = 2;
+	await assert.rejects(undoIn(inTx, made.id, person, person), { message: CHANGED_SINCE });
+	delete tree.teams[T1].removedAt;
+	const storedLead = tree.teams[T1].lead;
+	tree.teams[T1].lead = "missing";
+	await assert.rejects(undoIn(inTx, made.id, person, person), /is not an agent of this project/, "the writing validator is putTeam's");
+	tree.teams[T1].lead = storedLead;
+	const originalAbove = tree.teams[T1].above;
+	tree.teams[T1].above = T3;
+	await assert.rejects(undoIn(inTx, made.id, person, person), { message: CHANGED_SINCE });
+	tree.teams[T1].above = originalAbove;
+	await assert.rejects(undoIn(inTx, made.id, { ...worker, callId: "undo" }, worker), { message: "The person must allow this Undo first." });
+	await undoIn(inTx, made.id, person, person);
+	assert.equal((await storedTeamIn(inTx, T1))?.withoutAsking.fileWork, true);
+	assert.equal(await checkOp(inTx, "p1", { kind: "agent.change", id: "web", fields: [] }), "Web leads a team now, so this was not undone. Change it by hand.");
+	assert.equal(await checkOp(inTx, "p1", { kind: "agent.remove", id: "worker", team: T2 }), MOVE_REVIEW);
+	step("typed Undo is classified, refuses drift, inactive teams and lead or membership changes, and records its inverse");
+
+	settings.limits.dailySpend = 1;
+	wireProjectSpend(async () => 2);
+	assert.equal((await wakePastLimit(inTx, "p1", 10))?.limit, "dailySpend");
+	const agentStart = { by: { kind: "agent", agentId: "worker", conversationId: 20 }, agentId: "worker", agentName: "Worker", kind: "new", parent: 20, chat: null, work: null, title: null, task: "Do work", options: {} } as const;
+	assert.equal((await admit(agentStart, undefined, { tx: inTx, model: null })).ok, true);
+	tree.teams[T4].withoutAsking.passLimits = false;
+	assert.equal((await admit(agentStart, undefined, { tx: inTx, model: null })).ok, false, "the caller's team switch controls admission");
+	const start = { by: person, agentId: "orch", agentName: "Orchestrator", kind: "wakeup", parent: null, chat: 10, work: 1, title: null, task: "Check", options: {}, list: "pi2:first" } as const;
+	const blocked = await admit(start, undefined, { tx: inTx, model: null });
+	assert.ok(!blocked.ok);
+	assert.equal((await admit({ ...start, list: "pi2:second" }, blocked.limit.id, { tx: inTx, model: null })).ok, false);
+	assert.equal((await admit(start, blocked.limit.id, { tx: inTx, model: null })).ok, true);
+	wireProjectSpend(async () => 0);
+	step("wake limits ignore passLimits and a start confirmation cannot cross lists");
+	docs = saved;
+	await committed();
 }
 
 // ---- putMember
@@ -1379,14 +1555,14 @@ function sameBesidesTeams(actual: any[], expected: any[], what: string): void {
  * Write `doc` as `pi2.teams`, with the engine stopped, as no request makes a team: in place of its last stored value,
  * which each write of it stores whole (`checkpointWhen`).
  */
-function storeTeams(doc: unknown, folder = home): void {
+function storeTeams(doc: unknown, folder = home, kind = "pi2.teams"): void {
 	const db = new DatabaseSync(join(folder, "session.sqlite"));
 	try {
 		const changed = db
 			.prepare(
 				"UPDATE document_revisions SET content = ? WHERE kind = 'base' AND (document_id, seq) = (SELECT r.document_id, max(r.seq) FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL)",
 			)
-			.run(JSON.stringify(doc), JSON.stringify("pi2.teams"));
+			.run(JSON.stringify(doc), JSON.stringify(kind));
 		assert.equal(changed.changes, 1);
 	} finally {
 		db.close();
@@ -1493,6 +1669,26 @@ try {
 	await assert.rejects(client.call("teams.setPreview", { on: false }), { message: PREVIEW_STAYS_ON });
 	assert.equal(client.events.teams.preview, true);
 	step("the preview on with a lead: the event's row worked out from the project; turning it off refused while the lead is there");
+
+	// No request can make a team setting change yet. Seed one in the typed changes record, then drive both Undo paths.
+	const settingsCall = (args: Record<string, unknown>) => client.answer(made.conversation, `/tools ${JSON.stringify([{ name: "project_settings", arguments: args }])}`);
+	await settingsCall({ action: "change", changes: { without_asking: { file_work: false } } });
+	const seeded = JSON.parse(storedText("pi2.changes")!);
+	const changeId = seeded.next++;
+	const field = { name: "withoutAsking.merge", before: true, after: false };
+	const op = { kind: "team.change", teamId: web, fields: [field] };
+	seeded.projects[made.id].push({ id: changeId, at: 2, by: { kind: "person" }, summary: "Narrowed the team's merge switch", op, inverse: { ...op, fields: [{ ...field, before: false, after: true }] } });
+	await stop(running);
+	client.close();
+	storeTeams(seeded, home, "pi2.changes");
+	client = await startAgain();
+	await client.call("conversation.open", { id: made.conversation });
+	await settingsCall({ action: "undo", change: changeId });
+	await client.until("the tool's widening Undo card", () => client.events.needs?.items.find((item: any) => item.kind === "reach" && item.change?.undoes === changeId));
+	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, false);
+	await client.call("changes.undo", { id: changeId });
+	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, true);
+	step("the tool's widening Undo asks without applying; the person's checked Undo applies the switch and records it");
 
 	// A stored team that cannot be read (a restored or damaged document: its switches left out), the preview off.
 	await stop(running);

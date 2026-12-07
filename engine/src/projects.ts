@@ -27,12 +27,14 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, defineDoc, type HookApi, type Tx } from "@earendil-works/pi-durable";
+import { isPutAway } from "./archive.ts";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Feature } from "./features.ts";
 import { Schedules } from "./schedules.ts";
 import { changedBy, settingsChanged, settingsLine } from "./settingslog.ts";
-import { type AgentProfile, Agents, Library } from "./state.ts";
+import { type AgentProfile, Agents, Library, runsAs } from "./state.ts";
+import { effectiveSwitches, isWatcher, listNow, pathOf, retainedTeamConversationIn, storedTeamIn, storedTeamOfAgentIn, teamOf, teamOfConversation, teamsOn, type TeamSwitch } from "./teams.ts";
 
 // ---- Documents (contract, 3.2 and section 8)
 
@@ -212,7 +214,9 @@ export type Start = {
 	by: Who;
 	agentId: string;
 	agentName: string;
-	kind: "new" | "continue" | "assign" | "conversation";
+	kind: "new" | "continue" | "assign" | "conversation" | "wakeup";
+	/** For work-list starts, which list the item is on. */
+	list?: string;
 	/** The parent conversation for a sub-chat; the sub-chat continued; the work item assigned. */
 	parent: number | null;
 	chat: number | null;
@@ -343,6 +347,83 @@ export function refuseStartWith(agent: AgentProfile, projects = current.projects
 	if (reason !== undefined) throw new Error(reason);
 }
 
+export const PERMISSION_CHANGED = "The project's permission changed. Ask the person before trying again.";
+
+/** A switch is a value, not permission to use an inactive conversation or team. */
+export async function switchHolds(conversationId: number, name: TeamSwitch): Promise<boolean> {
+	const project = projectOf(conversationId);
+	if (project === undefined) return name !== "answerQuestions";
+	if (name === "answerQuestions" && !(await teamsOn(project.id))) return false;
+	const team = await teamOf(conversationId);
+	return (await effectiveSwitches(team ?? project.id))[name];
+}
+
+/** The checked membership path. An inactive recorded team is never substituted with the top team. */
+async function switchPathIn(tx: Tx, projectId: string, conversationId: number, agentId: string | undefined, enabled: boolean): Promise<string[]> {
+	if (!enabled) {
+		const retained = await retainedTeamConversationIn(tx, conversationId);
+		if (retained.lead || (retained.preview && agentId !== undefined && await storedTeamOfAgentIn(tx, projectId, agentId) !== undefined)) throw new Error(PERMISSION_CHANGED);
+		return [projectId];
+	}
+	const team = agentId === undefined ? projectId : await storedTeamOfAgentIn(tx, projectId, agentId) ?? projectId;
+	if ((await teamOf(conversationId, tx)) !== team) throw new Error(PERMISSION_CHANGED);
+	const path = await pathOf(team, tx);
+	if (path[0] !== projectId) throw new Error(PERMISSION_CHANGED);
+	for (const id of path.slice(1)) {
+		const row = await storedTeamIn(tx, id);
+		if (row?.projectId !== projectId || row.removedAt !== undefined || row.paused !== undefined) throw new Error(PERMISSION_CHANGED);
+	}
+	return path;
+}
+
+/** Exact standing for a switch-governed write; only a lead-only action binds a lead and its current conversation. */
+export async function switchSiteIn(tx: Tx, projectId: string, conversationId: number, agentId: string, leadOnly: boolean, targetList?: string): Promise<string> {
+	const project = (await tx.doc(Projects)).projects[projectId];
+	const meta = (await tx.doc(Library)).conversations[String(conversationId)];
+	const agents = (await tx.doc(Agents)).agents;
+	const agent = agents[agentId];
+	if (project === undefined || project.deletedAt !== undefined || project.archivedAt !== undefined || meta?.projectId !== projectId || isPutAway(meta) || runsAs(meta, agents) !== agentId || agent === undefined || agent.removedAt !== undefined || (meta.access !== "ask" && meta.access !== "full")) throw new Error(PERMISSION_CHANGED);
+	const enabled = await teamsOn(projectId, tx);
+	const path = await switchPathIn(tx, projectId, conversationId, agentId, enabled);
+	const team = path[path.length - 1]!;
+	if (enabled && await isWatcher(team, tx)) throw new Error(PERMISSION_CHANGED);
+	const list = enabled || targetList !== undefined ? await listNow(team, tx) : null;
+	if (targetList !== undefined && list !== targetList) throw new Error(PERMISSION_CHANGED);
+	const standing = await teamOfConversation(conversationId, tx);
+	if (standing !== undefined && (!standing.current || standing.team !== team)) throw new Error(PERMISSION_CHANGED);
+	const lead = leadOnly ? (team === projectId ? project.orchestratorId : (await storedTeamIn(tx, team))?.lead) : undefined;
+	if (leadOnly && (standing?.current !== true || lead !== agentId || meta.parent !== undefined)) throw new Error(PERMISSION_CHANGED);
+	return JSON.stringify([enabled, path, meta.parent ?? null, lead, list]);
+}
+
+/** Read in the writing transaction. An inactive recorded team cannot fall through to the top team's switches. */
+export async function switchHoldsIn(tx: Tx, conversationId: number, name: TeamSwitch): Promise<boolean> {
+	const meta = (await tx.doc(Library)).conversations[String(conversationId)];
+	if (meta?.projectId === undefined) return name !== "answerQuestions";
+	const project = (await tx.doc(Projects)).projects[meta.projectId];
+	if (project === undefined || project.deletedAt !== undefined) return false;
+	const enabled = await teamsOn(project.id, tx);
+	if (name === "answerQuestions" && !enabled) return false;
+	const agent = runsAs(meta, (await tx.doc(Agents)).agents);
+	try {
+		const path = await switchPathIn(tx, project.id, conversationId, agent, enabled);
+		return (await effectiveSwitches(path[path.length - 1]!, tx))[name];
+	} catch {
+		return false;
+	}
+}
+
+export type SwitchPermission = { ok: true; by: "switch" | "approval"; receipt?: { task: string; call: string; conversation: number; name: SwitchName } };
+
+/** A call's own Allow Once is not a grant to another task, call, conversation, or switch. */
+export async function checkSwitchIn(tx: Tx, site: { conversationId: number; task: string; call: string }, name: SwitchName, permission: SwitchPermission | undefined): Promise<void> {
+	if (permission?.by === "approval") {
+		const receipt = permission.receipt;
+		if (receipt?.task === site.task && receipt.call === site.call && receipt.conversation === site.conversationId && receipt.name === name) return;
+	} else if (await switchHoldsIn(tx, site.conversationId, name)) return;
+	throw new Error(PERMISSION_CHANGED);
+}
+
 /** A tool call that a switch governs, as `requireSwitch` asks about it: the same fields as any approval. */
 export type SwitchAsk = {
 	conversationId: number;
@@ -362,9 +443,8 @@ export type SwitchAsk = {
  * question. Anywhere else, or with the switch on, it asks nothing. It holds in an archived project too, whose
  * conversations cannot start anything anyway.
  */
-export async function requireSwitch(conversation: SwitchAsk, name: SwitchName, what: string): Promise<{ ok: true } | { ok: false; reason: string }> {
-	const project = projectOf(conversation.conversationId);
-	if (project === undefined || project.settings.withoutAsking[name]) return { ok: true };
+export async function requireSwitch(conversation: SwitchAsk, name: SwitchName, what: string): Promise<SwitchPermission | { ok: false; reason: string }> {
+	if (await switchHolds(conversation.conversationId, name)) return { ok: true, by: "switch" };
 	if (wired === undefined) throw new Error("The projects feature is not running");
 	const answer = await wired.inbox.ask(
 		{
@@ -382,7 +462,7 @@ export async function requireSwitch(conversation: SwitchAsk, name: SwitchName, w
 		conversation.context,
 	);
 	// Only Allow Once and Deny are offered; anything but Allow Once counts as no.
-	return answer === "once" ? { ok: true } : { ok: false, reason: SWITCH_DECLINED };
+	return answer === "once" ? { ok: true, by: "approval", receipt: { task: conversation.id, call: conversation.callId, conversation: conversation.conversationId, name } } : { ok: false, reason: SWITCH_DECLINED };
 }
 
 export { admit } from "./projectlimits.ts";

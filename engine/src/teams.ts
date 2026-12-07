@@ -536,6 +536,39 @@ export async function putTeam(tx: Tx, team: Team): Promise<void> {
 	await runChecks(tx, owner.id);
 }
 
+/** A copy of the team as stored in this commit, regardless of preview or removal. This is not a standing check. */
+export async function storedTeamIn(tx: Tx, teamId: string): Promise<Team | undefined> {
+	const doc = await storedIn(tx);
+	for (const entry of Object.values(recordOf(recordOf(doc)?.projects) ?? {})) {
+		const teams = recordOf(recordOf(entry)?.teams);
+		if (teams === undefined || !Object.hasOwn(teams, teamId)) continue;
+		const team = recordOf(teams[teamId]);
+		if (team?.id === teamId) return team as unknown as Team;
+	}
+	return undefined;
+}
+
+/** A project's stored tree (a copy), including retained teams and depth; the preview alone also applies to a first Join. */
+export async function storedProjectTeamsIn(tx: Tx, projectId: string): Promise<{ preview: boolean; entry: ProjectTeams | undefined }> {
+	const doc = await storedIn(tx);
+	if (standingUnreadable(doc, projectId, "")) throw new Error(STANDING_UNREADABLE);
+	return { preview: doc?.preview?.on === true, entry: Object.hasOwn(doc?.projects ?? {}, projectId) ? doc!.projects[projectId] : undefined };
+}
+
+/** Recorded membership, even with preview off or the team removed. No entry means top; this read grants no standing. */
+export async function storedTeamOfAgentIn(tx: Tx, projectId: string, agentId: string): Promise<string | undefined> {
+	const doc = await storedIn(tx);
+	const projects = recordOf(recordOf(doc)?.projects);
+	const entry = projects !== undefined && Object.hasOwn(projects, projectId) ? recordOf(projects[projectId]) : undefined;
+	const members = recordOf(entry?.members);
+	// Let the standing check diagnose an unreadable map, but do not ask it to resolve a recorded link for this read.
+	if (members === undefined && standingUnreadable(doc, projectId, agentId)) throw new Error(STANDING_UNREADABLE);
+	if (members === undefined || !Object.hasOwn(members, agentId)) return undefined;
+	const link = members[agentId];
+	if (!isText(link)) throw new Error(STANDING_UNREADABLE);
+	return link;
+}
+
 /**
  * Put agent `agentId` of project `projectId` in team `teamId` (the project's id: the top team), in commit `tx`, after the
  * checks of 15.3: the project exists and is not deleted; the agent is one of its own and not its orchestrator; the team
