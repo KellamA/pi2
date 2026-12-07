@@ -34,7 +34,7 @@ final class Outbox {
     static let roundWait: Duration = .seconds(10)
     /// Why a round for the mailbox stopped before it began: another held the Outbox for `roundWait`.
     static let busy = "Something else is on its way to your Mac, so this waits on this iPhone for now."
-    static let storeRecovery = "If the store still can't be read after a minute with pi² open and your iPhone unlocked, pi² clears it."
+    static let storeRecovery = "If it still can't after a minute with pi² open and your iPhone unlocked, it starts again empty."
     /// Why nothing is kept while the store is there and cannot be read with the phone unlocked
     /// (`PhoneStore.cannotReadUnlocked`, #1254): the store is read again at each return to the foreground (`sweep()`),
     /// and wiped once it has stayed unreadable for `PhoneStore.unreadableWait` with the phone unlocked unbroken.
