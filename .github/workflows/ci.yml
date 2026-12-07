@@ -518,8 +518,8 @@ jobs:
 
   iphone:
     name: iPhone app (tests and Release build)
-    # The iPhone app (iphone/, docs/iphone.md section 10, #681): its unit tests in a simulator, then a Release build.
-    # Signs nothing and needs no secret. Runs when the change needs it, and when Which jobs the change needs fails;
+    # The iPhone app (iphone/, docs/iphone.md section 10, #681): its unit tests in a simulator, and a Release build,
+    # started once the tests are built and made while the simulator boots and they run (#1434). Signs nothing and needs no secret. Runs when the change needs it, and when Which jobs the change needs fails;
     # skipped otherwise, and a skipped job reports its check as passed, so that this check can be a required one
     # without holding up a pull request that does not touch the phone (#871).
     needs: changes
