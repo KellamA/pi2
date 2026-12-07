@@ -1,6 +1,12 @@
 import Foundation
 import PiModels
 
+/// Nil selection means all projects, including new ones. An explicit selection keeps new projects unwatched.
+struct DashboardProjectChoice: Codable, Equatable, Sendable {
+    var chosen: Set<String>? = nil
+    var order: [String] = []
+}
+
 /// The phone's cache (docs/iphone.md 3.6): the last state it saw of its Mac, as the engine's own lines, so that while
 /// the Mac is out of reach the same client (EngineKit's `EngineSession`) can be shown it again (`CachedTransport`) and
 /// every screen draws it as it was, dated.
@@ -45,7 +51,16 @@ struct StateCache: Codable, Equatable, Sendable {
     /// When the Mac sent the newest line kept here: the date the screens show beside the last state.
     private(set) var heardAt: Date?
 
+    /// Kept inside the cache seal, not among the Mac's lines that the cached transport replays.
+    struct SavedDashboard: Codable, Equatable, Sendable {
+        let pairing: String
+        var choice: DashboardProjectChoice
+    }
+    var dashboard: SavedDashboard?
+
+    // A choice alone is not a last state for the cached transport to show.
     var isEmpty: Bool { events.isEmpty && conversations.isEmpty }
+    var hasContents: Bool { !isEmpty || dashboard != nil }
 
     /// Takes one line the engine sent, at `date`. True when it changed what is kept.
     @discardableResult
@@ -68,6 +83,14 @@ struct StateCache: Codable, Equatable, Sendable {
             dropUnlistedPresentations(object)
             fallthrough
         default:
+            if kind == "projects", dashboard != nil,
+               let event = try? JSONDecoder().decode(ProjectsEvent.self, from: line) {
+                // An actual projects event, not the empty list while the client is starting or locked.
+                // Archived projects can return, so keep their places; deleted or absent ones are gone.
+                let existing = Set(event.projects.filter { $0.deletedAt == nil }.map(\.id))
+                dashboard?.choice.chosen?.formIntersection(existing)
+                dashboard?.choice.order.removeAll { !existing.contains($0) }
+            }
             guard let read = String(data: line, encoding: .utf8) else { return false }
             let text = read.trimmingCharacters(in: .newlines)
             if let index = events.firstIndex(where: { $0.kind == kind }) {
