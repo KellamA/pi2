@@ -319,6 +319,77 @@ func honestShadowRoots() async {
     }
 }
 
+/// Diagnostics for #1340, to be taken out again: before macOS 27 the person's click on an http link in a closed shadow
+/// root is stopped but not said. What the link world's guard saw and did, and what the navigation delegate was asked.
+@MainActor
+func honestShadowRootDiagnostics() async {
+    await group("diagnostics (#1340): an http link in a closed shadow root, what reaches the app") {
+        let fills = "style=\"display:block;position:fixed;inset:0;width:100%;height:100%;margin:0\""
+        let heard = "<script>window.heard = []; addEventListener('click', (e) => heard.push(`page: trusted ${e.isTrusted} prevented ${e.defaultPrevented} cancelable ${e.cancelable} first ${e.composedPath()[0]?.localName}`), true);</script>"
+        let page = html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><div id=h><template shadowrootmode=\"closed\"><a href=\"http://127.0.0.1:9/elsewhere\" \(fills)>away</a></template></div>\(heard)</body></html>")
+        info("public world configuration: \(NSClassFromString("WKContentWorldConfiguration") != nil), WebKit's own: \(NSClassFromString("_WKContentWorldConfiguration") != nil), link world: \(PresentedPageView.linkWorld != nil)")
+        let world = PresentedPageView.linkWorld
+        /// What the view was told and recorded, after `act`.
+        @MainActor func tried(_ name: String, page: Data = page, _ act: @MainActor (PresentedPageView) async -> Void) async {
+            let files = folder("diagnose-\(name)", ["index.html": page])
+            guard let (window, view) = await live(files) else { return }
+            defer { close(window, view) }
+            var stopped: [String] = []
+            view.onBlockedNavigation = { stopped.append($0.absoluteString) }
+            if let world {
+                _ = try? await view.callAsyncJavaScript("""
+                    window.seen = [];
+                    addEventListener('click', (e) => {
+                      const path = e.composedPath();
+                      const link = path.find((at) => at && at.localName === 'a');
+                      seen.push(`world: trusted ${e.isTrusted} prevented ${e.defaultPrevented} cancelable ${e.cancelable} path ${path.length} first ${path[0]?.localName} link ${link ? link.getAttribute('href') : 'none'} top ${typeof top} same ${top === window}`);
+                    }, true);
+                    addEventListener('pagehide', () => seen.push('world: pagehide'));
+                    addEventListener('beforeunload', () => seen.push('world: beforeunload'));
+                    """, arguments: [:], in: nil, contentWorld: world)
+            }
+            await act(view)
+            try? await Task.sleep(for: .seconds(3))
+            let pageHeard = await js(view, "return (window.heard ?? []).join('; ')") as? String ?? "no answer"
+            var seen = "no link world"
+            if let world {
+                seen = (try? await view.callAsyncJavaScript("return (window.seen ?? []).join('; ')", arguments: [:], in: nil, contentWorld: world)) as? String ?? "no answer"
+            }
+            info("\(name): told \(stopped); blocked \(view.record.blockedAddresses), seen by the delegate \(view.record.blockedSeen), answered \(view.record.answeredRequests); at \(view.url?.absoluteString ?? "none"), loading \(view.isLoading)")
+            info("\(name): \(pageHeard) | \(seen)")
+        }
+        await tried("person") { personClicks($0) }
+        await tried("plain-link-person", page: html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><a href=\"http://127.0.0.1:9/plain\" \(fills)>away</a>\(heard)</body></html>")) { personClicks($0) }
+        await tried("open-root-person", page: html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><div id=h><template shadowrootmode=\"open\"><a href=\"http://127.0.0.1:9/open-root\" \(fills)>away</a></template></div>\(heard)</body></html>")) { personClicks($0) }
+        if let world {
+            await tried("world-navigates-later-in-click") { view in
+                _ = try? await view.callAsyncJavaScript("""
+                    addEventListener('click', (e) => { setTimeout(() => { try { top.location.href = 'http://127.0.0.1:9/from-world-later'; seen.push('assigned later'); } catch (x) { seen.push('threw ' + x); } }, 0); }, true);
+                    """, arguments: [:], in: nil, contentWorld: world)
+                personClicks(view)
+            }
+            await tried("world-navigates") { view in
+                let said = try? await view.callAsyncJavaScript("try { top.location.href = 'http://127.0.0.1:9/from-world'; return 'assigned'; } catch (e) { return 'threw ' + e; }", arguments: [:], in: nil, contentWorld: world)
+                info("world-navigates: \(String(describing: said))")
+            }
+            await tried("world-navigates-in-click") { view in
+                _ = try? await view.callAsyncJavaScript("""
+                    addEventListener('click', (e) => { try { top.location.href = 'http://127.0.0.1:9/from-world-click'; seen.push('assigned in click'); } catch (x) { seen.push('threw ' + x); } }, true);
+                    """, arguments: [:], in: nil, contentWorld: world)
+                personClicks(view)
+            }
+            await tried("world-window-location") { view in
+                let said = try? await view.callAsyncJavaScript("try { window.location.assign('http://127.0.0.1:9/from-world-assign'); return 'assigned'; } catch (e) { return 'threw ' + e; }", arguments: [:], in: nil, contentWorld: world)
+                info("world-window-location: \(String(describing: said))")
+            }
+        }
+        await tried("page-navigates") { view in
+            let said = await js(view, "try { top.location.href = 'http://127.0.0.1:9/from-page'; return 'assigned'; } catch (e) { return 'threw ' + e; }")
+            info("page-navigates: \(String(describing: said))")
+        }
+    }
+}
+
 /// What a page could use to ask the person or put up the system's own sheets, refused on the owner's word (#1328) and
 /// never called here: sharing, the clipboard, notifications, speech recognition, the location and credentials. WebKit's
 /// own switches take them out of every document of the page (`PresentedPageView.switchedOff`), a frame's first document

@@ -233,6 +233,7 @@ func run(pictures: URL?) async {
     await hiddenLinks(listener: listener, net: net)
     await connectedAhead(listener: listener, net: net)
     await honestShadowRoots()
+    await honestShadowRootDiagnostics()
     await delegateForms()
     await frameFirstDocument(listener: listener, net: net)
     await refusedInFirstDocuments()
