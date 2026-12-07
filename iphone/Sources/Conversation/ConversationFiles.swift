@@ -93,19 +93,52 @@ struct ConversationFileMessage {
     private struct MissingSubmission: Error {}
 }
 
+struct ConversationDraftFiles {
+    struct Entry: Identifiable, Equatable {
+        let id = UUID()
+        let attachment: ShareAttachment
+    }
+
+    private(set) var entries: [Entry] = []
+    var isEmpty: Bool { entries.isEmpty }
+
+    func shareRoom(photos: Int) -> Int {
+        max(0, ShareLimits.attachments - photos - entries.count)
+    }
+
+    func photoRoom(photos: Int) -> Int {
+        // Photos alone use the conversation picture limit; a mixed message also has to fit the share limit.
+        let pictureRoom = max(0, ConversationPictureLimits.count - photos)
+        return isEmpty ? pictureRoom : min(pictureRoom, shareRoom(photos: photos))
+    }
+
+    mutating func append(_ attachments: some Sequence<ShareAttachment>) {
+        entries += attachments.map { Entry(attachment: $0) }
+    }
+
+    mutating func remove(_ id: Entry.ID) {
+        entries.removeAll { $0.id == id }
+    }
+
+    func send(ordinary: () -> Void, withFiles: ([ShareAttachment]) -> Void) {
+        if isEmpty { ordinary() }
+        else { withFiles(entries.map(\.attachment)) }
+    }
+}
+
 struct ConversationFileStrip: View {
-    let files: [ShareAttachment]
-    let remove: (Int) -> Void
+    let files: [ConversationDraftFiles.Entry]
+    let remove: (ConversationDraftFiles.Entry.ID) -> Void
 
     var body: some View {
         ScrollView(.horizontal) {
             HStack {
-                ForEach(files.indices, id: \.self) { index in
-                    let file = files[index]
+                ForEach(files) { entry in
+                    let file = entry.attachment
                     HStack {
                         Label(file.name, systemImage: file.isPicture ? "photo" : "doc")
                             .lineLimit(1)
-                        Button("Take off \(file.name)", systemImage: "xmark.circle.fill") { remove(index) }
+                        Button("Take off \(file.name)", systemImage: "xmark.circle.fill") { remove(entry.id) }
                             .labelStyle(.iconOnly)
                             .buttonStyle(.plain)
                     }

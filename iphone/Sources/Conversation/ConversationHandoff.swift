@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 enum ConversationHandoff {
     static let unavailable = "Your Mac can’t be reached right now."
+    nonisolated static let uncertain = "The chat may have gone to the agent. Check the project before continuing it again."
 
     static func isLive(_ session: AppSession) -> Bool {
         HubRequests.isLive(session) && !(session.engine.transport is CachedTransport)
@@ -33,14 +34,49 @@ enum ConversationHandoff {
     enum Outcome: Equatable {
         case opened(Int)
         case refused(String)
+        case unconfirmed
+    }
+
+    enum Submission: Equatable {
+        case ready, sending, unconfirmed
+        case refused(String)
+
+        var canSend: Bool { self != .sending && self != .unconfirmed }
+        var problem: String? {
+            switch self {
+            case .refused(let why): why
+            case .unconfirmed: ConversationHandoff.uncertain
+            case .ready, .sending: nil
+            }
+        }
+
+        mutating func begin() -> Bool {
+            guard canSend else { return false }
+            self = .sending
+            return true
+        }
+
+        mutating func finished(_ result: Outcome) {
+            switch result {
+            case .opened: self = .ready
+            case .refused(let why): self = .refused(why)
+            case .unconfirmed: self = .unconfirmed
+            }
+        }
+
+        mutating func edited() {
+            if self == .unconfirmed { self = .ready }
+        }
     }
 
     static func send(chat: Int, project: String, otherAgent: String?, text: String, in session: AppSession) async -> Outcome {
         guard isLive(session) else { return .refused(unavailable) }
         do {
             let reply = try await session.engine.call("chat.continueWithAgent", parameters(chat: chat, project: project, otherAgent: otherAgent, text: text))
-            guard let id = reply["id"]?.intValue else { return .refused("The Mac didn’t say which conversation the chat went to.") }
+            guard let id = reply["id"]?.intValue else { return .unconfirmed }
             return .opened(id)
+        } catch let error as EngineError where error.unanswered {
+            return .unconfirmed
         } catch {
             return .refused(error.localizedDescription)
         }
@@ -141,8 +177,8 @@ struct ConversationHandoffSheet: View {
     @State private var projectID = ""
     @State private var agentID = ""
     @State private var text = ""
-    @State private var sending = false
-    @State private var problem: String?
+    @State private var submission: ConversationHandoff.Submission = .ready
+    private var sending: Bool { submission == .sending }
 
     private var projects: [ProjectRow] { session.engine.projects.filter { $0.deletedAt == nil && $0.archivedAt == nil } }
     private var project: ProjectRow? { projects.first { $0.id == projectID } }
@@ -203,12 +239,12 @@ struct ConversationHandoffSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if let problem {
+                if let problem = submission.problem {
                     Section { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
                 }
                 Section {
                     Button(sending ? "Continuing…" : "Continue", action: send)
-                        .disabled(sending || !live || project == nil || agent == nil)
+                        .disabled(!submission.canSend || !live || project == nil || agent == nil)
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -220,7 +256,9 @@ struct ConversationHandoffSheet: View {
         }
         .tint(.pi2Accent)
         .interactiveDismissDisabled(sending)
-        .onChange(of: projectID) { agentID = "" }
+        .onChange(of: projectID) { agentID = ""; submission.edited() }
+        .onChange(of: agentID) { submission.edited() }
+        .onChange(of: text) { submission.edited() }
         .onAppear {
             if projectID.isEmpty, projects.count == 1 { projectID = projects[0].id }
             #if DEBUG
@@ -248,16 +286,13 @@ struct ConversationHandoffSheet: View {
     }
 
     private func send() {
-        guard live, !sending, let project, let agent else { return }
+        guard live, let project, let agent, submission.begin() else { return }
         let otherAgent = agentID.isEmpty ? nil : agent.id
-        problem = nil
-        sending = true
+        let next = text
         Task {
-            defer { sending = false }
-            switch await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: otherAgent, text: text, in: session) {
-            case .opened(let id): finish(id)
-            case .refused(let why): problem = why
-            }
+            let result = await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: otherAgent, text: next, in: session)
+            submission.finished(result)
+            if case .opened(let id) = result { finish(id) }
         }
     }
 

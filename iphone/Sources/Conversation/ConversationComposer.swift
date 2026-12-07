@@ -21,7 +21,7 @@ struct ConversationComposer: View {
     @State private var usingCamera = false
     @Environment(AppSession.self) private var session
     @State private var choosingFiles = false
-    @State private var files: [ShareAttachment] = []
+    @State private var files = ConversationDraftFiles()
     @State private var fileProblems: [String] = []
     @State private var readingFiles = false
     @State private var sendingFiles = false
@@ -36,8 +36,9 @@ struct ConversationComposer: View {
     private var hasContent: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pictures.ready.isEmpty || !files.isEmpty
     }
-    private var attachmentCount: Int { pictures.entries.count + files.count }
-    private var attachmentsFull: Bool { attachmentCount >= ShareLimits.attachments }
+    private var attachmentCount: Int { pictures.entries.count + files.entries.count }
+    private var photoRoom: Int { files.photoRoom(photos: pictures.entries.count) }
+    private var fileRoom: Int { files.shareRoom(photos: pictures.entries.count) }
     private var live: Bool { ConversationHandoff.isLive(session) }
 
     /// Why the message cannot go as it is, if it cannot: in words under the field.
@@ -47,7 +48,7 @@ struct ConversationComposer: View {
         if !live, !files.isEmpty { return AppShareSender.waitsForTheMac }
         if !connected { return "Not connected to your Mac. You can write now, and send once it is back." }
         if !live, !pictures.entries.isEmpty { return AppShareSender.waitsForTheMac }
-        if status.blindModel != nil, !pictures.entries.isEmpty || files.contains(where: \.isPicture) {
+        if status.blindModel != nil, !pictures.entries.isEmpty || files.entries.contains(where: { $0.attachment.isPicture }) {
             return "\(status.blindModel ?? "This model") cannot see pictures. Take them off to send."
         }
         if pictures.entries.contains(where: { if case .failed = $0.content { true } else { false } }) {
@@ -63,7 +64,7 @@ struct ConversationComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let conversationID { ConversationHandoffLinks(conversationID: conversationID) }
-            if !files.isEmpty { ConversationFileStrip(files: files) { files.remove(at: $0) } }
+            if !files.isEmpty { ConversationFileStrip(files: files.entries) { files.remove($0) } }
             if readingFiles { ProgressView("Reading files…").padding(.horizontal, 16) }
             if !pictures.entries.isEmpty {
                 ConversationPictureStrip(pictures: pictures)
@@ -103,14 +104,14 @@ struct ConversationComposer: View {
         } message: {
             Text(fileProblems.joined(separator: "\n\n"))
         }
-        .photosPicker(isPresented: $choosingPhotos, selection: $chosen, maxSelectionCount: max(1, ShareLimits.attachments - attachmentCount), matching: .images)
+        .photosPicker(isPresented: $choosingPhotos, selection: $chosen, maxSelectionCount: max(1, photoRoom), matching: .images)
         .onChange(of: chosen) { _, items in
             guard !items.isEmpty else { return }
             chosen = []
             for (index, item) in items.enumerated() {
                 Task {
                     guard let data = try? await item.loadTransferable(type: Data.self) else { return }
-                    guard !attachmentsFull else { fileProblems = [ConversationFileSelection.countRefusal]; return }
+                    if !files.isEmpty, photoRoom == 0 { fileProblems = [ConversationFileSelection.countRefusal]; return }
                     pictures.add(data, name: "Photo \(index + 1)")
                 }
             }
@@ -133,7 +134,7 @@ struct ConversationComposer: View {
         .fullScreenCover(isPresented: $usingCamera) {
             ConversationCameraPicker { image in
                 usingCamera = false
-                if let image, !attachmentsFull { pictures.add(image, name: "Photo") }
+                if let image, photoRoom > 0 { pictures.add(image, name: "Photo") }
             }
             .ignoresSafeArea()
         }
@@ -201,7 +202,7 @@ struct ConversationComposer: View {
 
     @ViewBuilder private var attachItems: some View {
         Button("Photo Library", systemImage: "photo.on.rectangle") { choosingPhotos = true }
-            .disabled(attachmentsFull)
+            .disabled(photoRoom == 0)
         let camera = ConversationCamera.availability
         Button {
             usingCamera = true
@@ -212,17 +213,17 @@ struct ConversationComposer: View {
                 Label("Take Photo", systemImage: "camera")
             }
         }
-        .disabled(camera != .available || attachmentsFull)
+        .disabled(camera != .available || photoRoom == 0)
         Button("Choose File", systemImage: "doc") { choosingFiles = true }
-            .disabled(attachmentsFull)
+            .disabled(fileRoom == 0)
     }
 
     private func chooseFiles(_ urls: [URL]) {
         readingFiles = true
         Task {
             let selection = await ConversationFileSelection.read(urls, alreadyAttached: attachmentCount)
-            let room = max(0, ShareLimits.attachments - attachmentCount)
-            files += selection.attachments.prefix(room)
+            let room = fileRoom
+            files.append(selection.attachments.prefix(room))
             fileProblems = selection.problems
             if room < selection.attachments.count, !fileProblems.contains(ConversationFileSelection.countRefusal) {
                 fileProblems.append(ConversationFileSelection.countRefusal)
@@ -233,7 +234,10 @@ struct ConversationComposer: View {
 
     private func sendDraft() {
         guard canSend else { return }
-        guard !files.isEmpty else { send(); return }
+        files.send(ordinary: send, withFiles: sendWithFiles)
+    }
+
+    private func sendWithFiles(_ attachments: [ShareAttachment]) {
         guard let id = conversationID else { return }
         let notify = answerNotice?.wrappedValue == true
         guard !notify || ConversationRequests.answerNoticeAvailable(id, in: session) else {
@@ -243,11 +247,11 @@ struct ConversationComposer: View {
         let text = draft.text
         let carried = files
         let photos = pictures.takeReady()
-        let message = ConversationFileMessage(id: id, text: text, files: carried, photos: photos,
+        let message = ConversationFileMessage(id: id, text: text, files: attachments, photos: photos,
                                               steer: status.busy && !status.isChat && steer, tellWhenAnswered: notify)
         sendingFiles = true
         draft.text = ""
-        files = []
+        files = ConversationDraftFiles()
         answerNotice?.wrappedValue = false
         Task {
             defer { sendingFiles = false }

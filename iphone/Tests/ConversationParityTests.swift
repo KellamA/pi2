@@ -37,6 +37,73 @@ struct ConversationParityTests {
         #expect(writes == 0)
     }
 
+    @Test func lostHandoffReplyLocksContinueUntilEdited() async throws {
+        let session = AppSession()
+        let transport = HandoffWithoutReply()
+        session.start(transport, as: .connected(.home))
+        var submission: ConversationHandoff.Submission = .ready
+        let started = submission.begin()
+        #expect(started)
+        #expect(!submission.canSend)
+        let outcome = await ConversationHandoff.send(chat: 18, project: "p", otherAgent: nil, text: "Next", in: session)
+        #expect(outcome == .unconfirmed)
+        submission.finished(outcome)
+        #expect(submission.problem == "The chat may have gone to the agent. Check the project before continuing it again.")
+        #expect(!submission.canSend)
+        let repeated = submission.begin()
+        #expect(!repeated)
+        #expect(transport.handoffs == 1)
+        submission.edited()
+        #expect(submission.canSend)
+        #expect(submission.problem == nil)
+    }
+
+    @Test func fileRowsStayReadableAndRemoveTheSelectedDuplicateByID() throws {
+        let first = ShareAttachment.text(name: "Notes.txt", text: "First")
+        let second = ShareAttachment.text(name: "Notes.txt", text: "Second")
+        let last = ShareAttachment.text(name: "Plan.txt", text: "Last")
+        var files = ConversationDraftFiles()
+        files.append([first, second, last])
+        let rowsDrawn = files.entries
+        let firstRow = try #require(rowsDrawn.first)
+        let secondRow = try #require(rowsDrawn.dropFirst().first)
+        let lastRow = try #require(rowsDrawn.last)
+        #expect(Set(rowsDrawn.map(\.id)).count == 3)
+        files.remove(secondRow.id)
+        #expect(files.entries.map(\.attachment) == [first, last])
+        // SwiftUI may still draw the last row or run an old button after the array shrinks.
+        #expect(lastRow.attachment == last)
+        files.remove(secondRow.id)
+        #expect(files.entries == [firstRow, lastRow])
+        files.remove(lastRow.id)
+        #expect(files.entries == [firstRow])
+    }
+
+    @Test func picturesOnlyUseTheirLimitAndNeverBuildAFileMessage() {
+        var files = ConversationDraftFiles()
+        let photo = ConversationPicture(name: "Photo", data: Data([1]), mimeType: "image/jpeg", thumbnail: Data())
+        let pictures = ConversationPictures()
+        pictures.restore([photo])
+        #expect(files.photoRoom(photos: pictures.entries.count) == ConversationPictureLimits.count - 1)
+        #expect(files.photoRoom(photos: ConversationPictureLimits.count) == 0)
+        var ordinarySends: [[ConversationPicture]] = []
+        var fileMessages: [ConversationFileMessage] = []
+        let ordinary = { ordinarySends.append(pictures.ready) }
+        let withFiles: ([ShareAttachment]) -> Void = { attachments in
+            fileMessages.append(ConversationFileMessage(id: 42, text: "", files: attachments, photos: pictures.ready,
+                                                        steer: false, tellWhenAnswered: false))
+        }
+        files.send(ordinary: ordinary, withFiles: withFiles)
+        #expect(ordinarySends == [[photo]])
+        #expect(fileMessages.isEmpty)
+        let attachment = ShareAttachment.text(name: "Plan.txt", text: "Plan")
+        files.append([attachment])
+        #expect(files.photoRoom(photos: pictures.entries.count) == min(ConversationPictureLimits.count - 1, ShareLimits.attachments - 2))
+        files.send(ordinary: ordinary, withFiles: withFiles)
+        #expect(ordinarySends == [[photo]])
+        #expect(fileMessages.map(\.draft.attachments) == [[attachment, .picture(name: photo.name, mimeType: photo.mimeType, data: photo.data)]])
+    }
+
     @Test func filePickerMatchesSharedFileURLForContentsRefusalsAndCount() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -134,6 +201,25 @@ struct ConversationParityTests {
         DemoProjects.change(project.id, world: demo.world) { $0["archivedAt"] = demo.world.now }
         let refusal = await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: nil, text: "", in: session)
         #expect(refusal == .refused("This project is archived. Restore it first."))
+    }
+
+    @MainActor private final class HandoffWithoutReply: EngineTransport {
+        private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+        private(set) var handoffs = 0
+
+        func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+            self.handler = handler
+            handler(.ready)
+        }
+
+        func send(_ data: Data) {
+            guard let request = DemoRequest(line: data), request.method == "chat.continueWithAgent" else { return }
+            handoffs += 1
+            // The request reached this transport. The line closes without sending a result or a refusal.
+            handler?(.closed("The handoff answer was lost"))
+        }
+
+        func cancel() { handler = nil }
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
