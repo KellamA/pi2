@@ -930,13 +930,18 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
  * event's (`teamsFieldsForDevice`).
  */
 const ANSWERS_FOR_A_DEVICE: Readonly<Record<string, (result: unknown) => unknown>> = {
-	"teams.list": (result) => teamsForDevice(result),
+	"teams.list": (result) => teamsForDevice(plainCopy(result)),
 	"needs.list": (result) => {
-		const fields = recordOf(result);
+		// A copy: what the handler answered may be the engine's own records, which the Mac's app is sent whole.
+		const copy = plainCopy(result);
+		const fields = recordOf(copy);
 		if (fields !== undefined) teamsFieldsForDevice(fields);
-		return result;
+		return copy;
 	},
 };
+
+/** `value` as plain data of its own, so that a projection never changes what the engine keeps. */
+const plainCopy = (value: unknown): unknown => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 
 const recordOf = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
