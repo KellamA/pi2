@@ -3767,9 +3767,14 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 		projectsFeature({} as never, runtime);
 		await reloadProjects();
 		sideChatFeature({} as never, runtime);
-		const announced = Promise.withResolvers<void>();
-		const checking = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const barrier = () => {
+			let resolve!: () => void;
+			const promise = new Promise<void>((done) => { resolve = done; });
+			return { promise, resolve };
+		};
+		const announced = barrier();
+		const checking = barrier();
+		const release = barrier();
 		// Leave the catalog and its generation unchanged. The real Settings handler saves the hidden flag,
 		// but the stand-in announcer cannot invalidate this request's check before its write.
 		const choiceSettings: { hiddenModels?: Record<string, string[]> } = {};
