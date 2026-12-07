@@ -48,6 +48,8 @@ import {
 	leadOf,
 	leadRefusal,
 	parseRef,
+	pinnedTeamOf,
+	pinTeamIn,
 	refLine,
 	resolveItem,
 	retainedTeamConversation,
@@ -287,7 +289,10 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	assert.deepEqual(await listsOf("p1", tx), ["pi2:p1"]);
 	assert.deepEqual(await effectiveSwitches("p1", tx), { ...defaultProjectSettings("new").withoutAsking, answerQuestions: false });
 	await putMember(tx, "p1", "worker", "p1");
-	assert.deepEqual(made, [], "no read in a commit, nor putting an agent in the top team, makes pi2.teams");
+	await pinTeamIn(tx, "p1", 20, { teamId: "p1" });
+	await pinTeamIn(tx, "p1", 20, { teamId: T1 });
+	await pinTeamIn(tx, "p1", 20, { parentId: 10 });
+	assert.deepEqual(made, [], "no read in a commit, nor putting an agent in the top team, nor a pin, makes pi2.teams");
 	await feature.handlers!["teams.setPreview"]!({ on: false });
 	assert.equal(docs.has(Teams), false, "turning off a preview never on makes no document");
 	await assert.rejects(addTeamNews(tx, T1, { kind: "team", text: "x", ref: "1" }), { message: `Unknown team: ${T1}` });
@@ -1272,6 +1277,111 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	step("the feature's checks in an agent's commits: a lead's delete refused and a member's entry dropped, whatever the preview; a copy of an agent of an active team put in it, refused for a watcher's, and of no team where teams are not on");
 }
 
+// ---- A conversation's team, pinned as it is made (#1485, 15.11, 15.14), and two reads that pass over what cannot be read
+
+{
+	await committed();
+	const reader = (from: Map<unknown, any>) => ({ snapshot: async (token: unknown) => structuredClone(from.get(token)) }) as never;
+	const pinsOf = (from: Map<unknown, any>) => from.get(Teams).projects.p1.conversationTeams;
+	const draft = copyOf(docs);
+	const tx = commitOver(draft);
+	// Made in a team under the top: pinned to it, in its commit; a sub-chat, and a sub-chat of that, the pin its parent has.
+	await pinTeamIn(tx, "p1", 50, { teamId: T2 });
+	await pinTeamIn(tx, "p1", 51, { parentId: 50 });
+	await pinTeamIn(tx, "p1", 52, { parentId: 51 });
+	assert.deepEqual(pinsOf(draft), { 50: T2, 51: T2, 52: T2 }, "create, and sub-chats down");
+	// Written once: never rewritten, by a placement or a parent.
+	await pinTeamIn(tx, "p1", 50, { teamId: T4 });
+	await pinTeamIn(tx, "p1", 60, { teamId: T4 });
+	await pinTeamIn(tx, "p1", 51, { parentId: 60 });
+	assert.deepEqual(pinsOf(draft), { 50: T2, 51: T2, 52: T2, 60: T4 }, "a pin is never rewritten");
+	// None for a top or flat placement, a team not active, or a parent with none; a sub-chat's is never worked out again.
+	await pinTeamIn(tx, "p1", 53, { teamId: "p1" });
+	await pinTeamIn(tx, "p1", 54, { parentId: 53 });
+	await pinTeamIn(tx, "p1", 55, { parentId: 20 });
+	await pinTeamIn(tx, "p1", 56, { teamId: GONE });
+	await pinTeamIn(tx, "p1", 57, { teamId: "t-nowhere" });
+	await pinTeamIn(tx, "p2", 58, { teamId: "p2" });
+	await pinTeamIn(tx, "p2", 59, { teamId: T1 });
+	assert.deepEqual(pinsOf(draft), { 50: T2, 51: T2, 52: T2, 60: T4 }, "none for the top, a removed or unknown team, another project's, or a parent with none");
+	assert.equal(Object.hasOwn(draft.get(Teams).projects, "p2"), false, "and no entry made for a flat project");
+	const off = copyOf(draft);
+	off.get(Teams).preview.on = false;
+	await pinTeamIn(commitOver(off), "p1", 61, { teamId: T1 });
+	assert.equal(Object.hasOwn(pinsOf(off), "61"), false, "none with the preview off: no team is active");
+	const underGone = copyOf(draft);
+	underGone.get(Teams).projects.p1.teams[T1].removedAt = 70;
+	await pinTeamIn(commitOver(underGone), "p1", 62, { teamId: T2 });
+	await pinTeamIn(commitOver(underGone), "p1", 63, { parentId: 50 });
+	assert.deepEqual([pinsOf(underGone)["62"], pinsOf(underGone)["63"]], [undefined, T2], "none under a removed team; a sub-chat keeps its parent's lineage as stored");
+	for (const placement of [{}, { teamId: T2, parentId: 50 }, { parentId: "50" }, { teamId: 5 }, null]) {
+		await assert.rejects(pinTeamIn(tx, "p1", 64, placement as never), { message: "A conversation's team is pinned from exactly { teamId } or { parentId }." }, JSON.stringify(placement));
+	}
+	// Read as committed, through `read`.
+	assert.equal(await pinnedTeamOf("p1", 52, reader(draft)), T2);
+	assert.equal(await pinnedTeamOf("p1", 53, reader(draft)), undefined, "none on the top");
+	assert.equal(await pinnedTeamOf("p2", 50, reader(draft)), undefined, "another project's conversation");
+	assert.equal(await pinnedTeamOf("p1", 50, reader(new Map([...draft].filter(([token]) => token !== Teams)))), undefined, "no pi2.teams: none");
+	step("pinTeamIn: a conversation made in a team under the top pinned to it in its commit, a sub-chat to its parent's pin, written once; none for the top, a flat project, the preview off, or a team not active");
+
+	// A damaged map is no pin, and never throws through a create; what it holds is left as it is.
+	const damages: [string, (doc: any) => void][] = [
+		["the map not a record", (doc) => (doc.projects.p1.conversationTeams = "garbled")],
+		["a pin naming no team", (doc) => (doc.projects.p1.conversationTeams = { 50: "t-nowhere" })],
+		["a pin naming another project's team", (doc) => {
+			doc.projects.p2 = { teams: { [OTHER]: team(OTHER, "stranger", "p2", 1, { projectId: "p2" }) }, members: { stranger: OTHER }, news: {} };
+			doc.projects.p1.conversationTeams = { 50: OTHER };
+		}],
+		["a pin that is not text", (doc) => (doc.projects.p1.conversationTeams = { 50: 7 })],
+		["a pin naming a record kept under another key", (doc) => {
+			doc.projects.p1.teams[T4].id = T1;
+			doc.projects.p1.conversationTeams = { 50: T4 };
+		}],
+	];
+	for (const [what, damage] of damages) {
+		const garbled = copyOf(docs);
+		damage(garbled.get(Teams));
+		const before = JSON.stringify(garbled.get(Teams).projects.p1.conversationTeams);
+		assert.equal(await pinnedTeamOf("p1", 50, reader(garbled)), undefined, `${what}: no pin read`);
+		await pinTeamIn(commitOver(garbled), "p1", 51, { parentId: 50 });
+		await pinTeamIn(commitOver(garbled), "p1", 50, { teamId: T2 });
+		if (what === "the map not a record") assert.equal(JSON.stringify(garbled.get(Teams).projects.p1.conversationTeams), before, `${what}: left as it is`);
+		else assert.equal(Object.hasOwn(garbled.get(Teams).projects.p1.conversationTeams, "51"), false, `${what}: a sub-chat of it pinned to nothing`);
+	}
+	const entryGarbled = copyOf(docs);
+	entryGarbled.get(Teams).projects.p1 = "garbled";
+	assert.equal(await pinnedTeamOf("p1", 50, reader(entryGarbled)), undefined);
+	await pinTeamIn(commitOver(entryGarbled), "p1", 51, { parentId: 50 });
+	assert.equal(entryGarbled.get(Teams).projects.p1, "garbled", "an entry that cannot be read: nothing written, nothing thrown");
+	step("a damaged pin map, or a pin naming no team of the project, is no pin: read as none, never thrown through a create, and left as it is");
+
+	// A pin gives no standing, and nothing sends it to an app here: neither the event nor teams.list carries it.
+	const saved = docs;
+	docs = draft;
+	const pinned = await committed();
+	const sent = JSON.stringify([pinned.greeting!(), await pinned.handlers!["teams.list"]!({})]);
+	assert.ok(!sent.includes("conversationTeams") && !sent.includes('"50"'), sent.slice(0, 300));
+	assert.equal(await teamOfConversation(50), undefined, "a pinned conversation is no lead's");
+	docs = saved;
+	await committed();
+	step("a pin is lineage alone: no app is sent it here, and it makes no conversation a lead's");
+
+	// The way up a stored tree: a team whose link above is not there is not under the top, and cannot be read (#1477's read).
+	const noAbove = copyOf(docs);
+	delete noAbove.get(Teams).projects.p1.teams[T4].above;
+	await assert.rejects(pathOf(T4, commitOver(noAbove)), { message: `The teams above ${T4} cannot be read` });
+	await assert.rejects(levelOf(T4, commitOver(noAbove)), { message: `The teams above ${T4} cannot be read` });
+	noAbove.get(Teams).projects.p1.teams[T1].above = 5;
+	await assert.rejects(pathOf(T3, commitOver(noAbove)), { message: `The teams above ${T3} cannot be read` }, "nor a link that is not text, further up");
+	assert.deepEqual(await pathOf(T3, commitOver(docs)), ["p1", T1, T2, T3], "a sound way up, as before");
+	// The owner of a pi2: list passes over an earlier entry whose team map cannot be read, as `resolve` does.
+	const earlier = copyOf(docs);
+	earlier.get(Teams).projects = { p0: { teams: null, members: {}, news: {} }, ...earlier.get(Teams).projects };
+	assert.equal(await listOwner(`pi2:${T1}`, commitOver(earlier)), T1, "found past an entry that cannot be read");
+	assert.equal(await listOwner("pi2:t-nowhere", commitOver(earlier)), undefined);
+	step("the way up a stored tree tells a link that is not there from the top; a list's owner is found past an entry whose team map cannot be read");
+}
+
 // ---- A check wired in
 
 {
@@ -1478,6 +1588,14 @@ try {
 	assert.deepEqual(await client.told(made.conversation), before, "wire data: the orchestrator's prompt and tools, byte for byte");
 	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
 	step("leads present in the document with the preview off: the event, the list, the prompt and tools as before");
+
+	// A conversation of a lead made, and forked, with the preview off: nothing pinned, pi2.teams byte for byte (#1485).
+	const teamsBefore = storedText("pi2.teams");
+	const { id: ofLead } = await client.call("conversation.create", { agentId: scout });
+	const { id: leadFork } = await client.call("conversation.fork", { id: made.conversation, entryId: client.conversations.get(made.conversation).items.at(-1).id });
+	assert.equal(typeof ofLead === "number" && typeof leadFork === "number", true);
+	assert.equal(storedText("pi2.teams"), teamsBefore, "stored data: pi2.teams as it was");
+	step("stored data: a lead's conversation made and a conversation forked with the preview off pin nothing: pi2.teams byte for byte");
 
 	assert.deepEqual(await client.call("teams.setPreview", { on: true }), {});
 	const shown = await client.until("the tree", () => client.events.teams.preview === true && client.events.teams);
@@ -1733,6 +1851,19 @@ FEATURES.push((host) => {
 		assert.deepEqual((JSON.parse(narrowed.full.slice(5)).tools as any[]).map((tool) => tool.name).sort(), ["read", "work"], "narrowing applied last, to what the model is offered");
 		setControl({});
 		step("teamTools and narrowTools in conversationAgent: the variant in place of its tool only where teams are on, then the narrowing, at each request");
+
+		// The pin (#1485, 15.11): a conversation made of a member of a team under the top, and a fork of it, each pinned to that
+		// team in the commit that makes it; one of an agent of the top team, and a fork of the orchestrator's, to nothing.
+		const pins = () => JSON.parse(storedText("pi2.teams", seamsHome)!).projects[made.id].conversationTeams ?? {};
+		assert.equal(pins()[String(fresh)], web, "made: its agent's team");
+		const { id: freshFork } = await app.call("conversation.fork", { id: fresh, entryId: app.conversations.get(fresh).items.at(-1).id });
+		assert.equal(pins()[String(freshFork)], web, "a fork: its own placement, its agent's team");
+		const { id: ofTop } = await app.call("conversation.create", { agentId: copyOfScout });
+		await app.call("conversation.open", { id: conv });
+		const lastOfConv = await app.until("the orchestrator's conversation", () => app.conversations.get(conv)?.items.at(-1)?.id);
+		const { id: topFork } = await app.call("conversation.fork", { id: conv, entryId: lastOfConv });
+		assert.deepEqual(pins(), { [fresh]: web, [freshFork]: web }, `none for the top team (${ofTop}, ${topFork})`);
+		step("a conversation made, and one forked, in a team under the top: each pinned to it in its own commit; none of the top team");
 
 		// The top team's check, in the role change's commit (15.3), with the check wired in after it.
 		await assert.rejects(app.call("projects.setOrchestrator", { id: made.id, agentId: scout }), { message: "Scout leads a team: it cannot also be the orchestrator." });

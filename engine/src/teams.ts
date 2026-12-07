@@ -107,6 +107,12 @@ export type ProjectTeams = {
 	 * off. The person's alone; piece 16's request sets it, by the project's id; piece 13 reads it.
 	 */
 	answerQuestions?: boolean;
+	/**
+	 * The team under the top each conversation was made in, by its decimal id (15.11; #1485): written once, in the commit
+	 * that makes it (`pinTeamIn`), and read by `pinnedTeamOf`. Absent until the first pin. Lineage alone: no standing, no
+	 * wake and no authority follows from it.
+	 */
+	conversationTeams?: Record<string, string>;
 };
 
 export type TeamsDoc = {
@@ -243,6 +249,8 @@ function path(view: View, id: string): string[] {
 		if (at === undefined || recordOf(at)?.id !== key) throw new Error(unknownTeam(key));
 		if (out.includes(key)) throw new Error(`The teams above ${id} make a loop`);
 		out.unshift(key);
+		// A link that is not there, or not text, is not the top: the way up cannot be read (#1485).
+		if (typeof at.above !== "string") throw new Error(`The teams above ${id} cannot be read`);
 		key = at.above === projectId ? undefined : at.above;
 	}
 	return [projectId, ...out];
@@ -403,7 +411,13 @@ function ownerOf(view: View, list: string): string | undefined {
 	if (list.startsWith("pi2:")) {
 		const id = list.slice(4);
 		if (Object.hasOwn(view.projects, id)) return id;
-		return Object.values(view.teams.projects).some((project) => Object.hasOwn(project.teams, id) && recordOf(project.teams[id])?.id === id) ? id : undefined;
+		// An entry whose team map cannot be read holds no team: it never stops the lookup of another project's (#1485).
+		return Object.values(view.teams.projects).some((project) => {
+			const teams = recordOf(recordOf(project)?.teams);
+			return teams !== undefined && Object.hasOwn(teams, id) && recordOf(teams[id])?.id === id;
+		})
+			? id
+			: undefined;
 	}
 	if (!list.startsWith("gh:")) return undefined;
 	const repository = list.slice(3).toLowerCase();
@@ -1508,6 +1522,81 @@ export async function teamsOnFrom(read: DocumentReader, context: Context, projec
 		return project !== undefined && project.deletedAt === undefined && on({ teams: doc as TeamsDoc, projects, agents: {}, conversations: {} }, projectId);
 	} catch {
 		return false;
+	}
+}
+
+// ---- A conversation's team, pinned as it is made (15.11, 15.14; #1485)
+
+/**
+ * Where a conversation is made (15.14): exactly `{ teamId }`, its creating path's checked placement (the project's id for
+ * the top team), or `{ parentId }`, the conversation a sub-chat is made under.
+ */
+export type Placement = { teamId: string } | { parentId: number };
+
+/**
+ * The team pinned for conversation `id` in project `projectId`'s entry `entry` of the teams stored, read with care: a team
+ * id of that project, kept under its own key (removed or not: lineage outlives a team), else undefined. A map that is not
+ * one, or a value naming no team of the project, is no pin, and nothing here throws.
+ */
+function pinIn(projectId: string, entry: unknown, id: number): string | undefined {
+	const project = recordOf(entry);
+	const pins = recordOf(project?.conversationTeams);
+	const key = String(id);
+	const pinned = pins !== undefined && Object.hasOwn(pins, key) ? pins[key] : undefined;
+	const teams = recordOf(project?.teams);
+	if (!isText(pinned) || teams === undefined || !Object.hasOwn(teams, pinned)) return undefined;
+	const team = recordOf(teams[pinned]);
+	return team?.id === pinned && team.projectId === projectId ? pinned : undefined;
+}
+
+/** Project `projectId`'s entry of `doc`, read with care: undefined where there is none or it cannot be read. */
+function entryOf(doc: unknown, projectId: string): Record<string, unknown> | undefined {
+	const projects = recordOf(recordOf(doc)?.projects);
+	return projects !== undefined && Object.hasOwn(projects, projectId) ? recordOf(projects[projectId]) : undefined;
+}
+
+/**
+ * Pin conversation `conversationId` of project `projectId` to its team, in `tx`, the commit that makes it, once its
+ * placement is resolved and before it is published (15.11, 15.14). With `{ teamId }`, that team, where it is a team under
+ * the top active in this commit (the preview on, it and every team above it there and not removed); with `{ parentId }`, a
+ * sub-chat's, the pin its parent has, as stored, never worked out again. Written once: a conversation that has a pin keeps
+ * it. No pin for a top or flat placement (the project's id: the top team, or teams not on), a team not active, a parent
+ * with none, or an entry that cannot be read (a damaged map is left as it is), so nothing stored ever refuses a create.
+ * Where nothing of teams was ever stored, it reads nothing. A pin is lineage alone: it gives no standing, no wake and no
+ * authority, and nothing here sends it to an app (piece 3 projects it). A placement of any other shape throws: it is the
+ * caller's mistake.
+ */
+export async function pinTeamIn(tx: Tx, projectId: string, conversationId: number, placement: Placement): Promise<void> {
+	const given = recordOf(placement);
+	const keys = given === undefined ? [] : Object.keys(given);
+	const teamId = keys.length === 1 && isText(given!.teamId) ? given!.teamId : undefined;
+	const parentId = keys.length === 1 && isWhole(given!.parentId) ? given!.parentId : undefined;
+	if ((teamId === undefined && parentId === undefined) || !isWhole(conversationId)) throw new Error("A conversation's team is pinned from exactly { teamId } or { parentId }.");
+	if (!stored || teamId === projectId) return;
+	const team = teamId !== undefined ? ((await activeIn(tx, projectId, teamId)) ? teamId : undefined) : pinIn(projectId, entryOf(await tx.doc(Teams), projectId), parentId!);
+	if (team === undefined) return;
+	const entry = entryOf(await writable(tx), projectId);
+	if (entry === undefined) return;
+	const key = String(conversationId);
+	// Set through the document as the commit holds it, so that the change is the commit's (a value assigned and then changed
+	// would not be).
+	if (entry.conversationTeams === undefined) entry.conversationTeams = { [key]: team };
+	else {
+		const pins = recordOf(entry.conversationTeams);
+		if (pins !== undefined && !Object.hasOwn(pins, key)) pins[key] = team;
+	}
+}
+
+/**
+ * The team conversation `conversationId` of project `projectId` was pinned to as it was made (15.11), from the documents
+ * `read` holds as committed: a team id of that project, removed or not, or undefined for none, a top or flat one, or what
+ * cannot be read. It says where the conversation was made, never what it may do now.
+ */
+export async function pinnedTeamOf(projectId: string, conversationId: number, read: DocumentReader): Promise<string | undefined> {
+	try {
+		return pinIn(projectId, entryOf(await read.snapshot(Teams, wired?.engine.context() ?? BACKGROUND_CONTEXT), projectId), conversationId);
+	} catch {
+		return undefined;
 	}
 }
 

@@ -28,6 +28,8 @@ import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item,
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
 import { points, versionsAllowed } from "./versions.ts";
 import { WAKE_ENTRY } from "./wakes.ts";
+import { mayAnswer } from "./mayanswer.ts";
+import { withoutEntryParts } from "./remote.ts";
 import { setupMarkdown } from "./worktrees.ts";
 
 // What this file uses of the running engine, handed over by main.ts once it has them (`wireConversationEvents`).
@@ -166,6 +168,12 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
  */
 async function subscribe(client: Client, id: number, newestFirst = false, tail = false): Promise<void> {
 	if (client.subscriptions.has(id)) return;
+	// What teams add to an entry is the person's apps' alone (remote.ts, `ENTRY_SLOTS`; #1485): a local connection the
+	// engine does not take for the app's is sent each entry without it. A device's session is sent it through its own
+	// projection (remote.ts's `forDevice`), and the app as it is.
+	const ordinary = client.device === undefined && !(await mayAnswer(client)).allowed;
+	if (client.subscriptions.has(id)) return;
+	const itemOf = ordinary ? (entry: EntryRecord) => { const item = toItem(entry); return item === undefined ? undefined : withoutEntryParts(item); } : toItem;
 	let watch: Awaited<ReturnType<Conversation["watch"]>> | undefined;
 	let view: ConversationView | undefined;
 	/** The conversation `view` is of: the chat's version shown, whose own history the older entries are read from. */
@@ -204,7 +212,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const reset = lastSent === undefined || index === -1;
 		const fresh = reset ? view.entries : view.entries.slice(index + 1);
 		if (view.entries.length > 0) lastSent = view.entries.at(-1)!.id;
-		const items = fresh.map(toItem).filter((item) => item !== undefined);
+		const items = fresh.map(itemOf).filter((item) => item !== undefined);
 		const state = stateOf(view, library.conversations[String(id)]);
 		if (reset) {
 			below = view.before;
@@ -242,7 +250,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const json = new ItemJSON<Item>();
 		const read = olderPart(
 			(cursor) => conv.entries({ maxEntryId: from, order: "descending" }, 100, cursor as never, context),
-			toItem,
+			itemOf,
 			json.size,
 			OLDER_BYTES,
 		);

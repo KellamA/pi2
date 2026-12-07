@@ -113,7 +113,7 @@ import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
-import { teamsOnFrom } from "./teams.ts";
+import { pinTeamIn, teamOf, teamsOnFrom } from "./teams.ts";
 import { engineBuild, ignoredLine, ignoredTestSwitches, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // Every line of engine.log starts with the time it was written (log.ts). Not when restoring a backup: what that writes
@@ -1011,6 +1011,7 @@ async function continueChat(params: Params): Promise<{ id: ConversationId; note?
 				conversations[String(id)] = { title: meta!.title || "From a chat", createdAt: now, updatedAt: now, access: agent.access, agentId: agent.id, continuedFrom: chatId, ...projectFrom(agent) };
 				const chat = conversations[String(chatId)];
 				if (chat !== undefined) chat.continuedIn = [...(chat.continuedIn ?? []), id as unknown as number];
+				await pinOwnTeam(tx, id);
 			},
 		},
 		context,
@@ -1079,6 +1080,18 @@ async function handOverToOrchestrator(projectId: string, agent: AgentProfile, ch
 	return conv.id;
 }
 
+/**
+ * Pin new top-level conversation `id`, in the commit that makes it, after its library entry is written, to its own
+ * placement (docs/projects.md 15.11, 15.14; #1485): the team of the agent it runs as, as this commit holds it. One in no
+ * project, of the top team, or of a project where teams are not on is pinned to nothing (`pinTeamIn`).
+ */
+async function pinOwnTeam(tx: Tx, id: ConversationId): Promise<void> {
+	const projectId = (await tx.doc(Library)).conversations[String(id)]?.projectId;
+	if (projectId === undefined) return;
+	const teamId = await teamOf(id as unknown as number, tx);
+	if (teamId !== undefined) await pinTeamIn(tx, projectId, id as unknown as number, { teamId });
+}
+
 // ---- Requests
 
 const handlers: Record<string, (params: Params, client: Client) => Promise<unknown>> = {
@@ -1119,6 +1132,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 					// A model given here is the conversation's own: it keeps it rather than following its agent's (`ownModel`).
 					const own = params.model === undefined ? {} : { ownModel: true as const };
 					(await tx.doc(Library)).conversations[String(id)] = { title: "", createdAt: now, updatedAt: now, access: agent.access, agentId: agent.id, ...projectFrom(agent), ...own };
+					await pinOwnTeam(tx, id);
 				},
 			},
 			context,
@@ -1198,6 +1212,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 						...(isChat(source) ? { chat: true as const } : {}),
 						...(isChat(source) && source?.web === false ? { web: false as const } : {}),
 					};
+					// A fork is a new top-level conversation: pinned to its own placement, not its source's pin (15.11).
+					await pinOwnTeam(tx, id);
 				},
 			},
 			context,
