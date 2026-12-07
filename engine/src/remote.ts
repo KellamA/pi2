@@ -103,6 +103,7 @@ import {
 	requestLogged,
 	sessionsChanged,
 	summarize,
+	unknownListWords,
 	DEVICE_FAULT,
 	DEVICE_FAULT_AFTER,
 } from "./devices.ts";
@@ -113,6 +114,7 @@ import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { testSwitch } from "./testswitches.ts";
+import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -924,7 +926,29 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"branches",
 	"awake",
 	"device",
+	// Teams (projects.md 15.4, 15.13; #1462): only through `teamsForDevice` (teams.ts), below, never as the Mac's app is
+	// sent it. One entry for every part later pieces add (T9): a part reaches a device only through its own projection.
+	"teams",
 ]);
+
+/**
+ * The answers a device is sent through a projection of their own, by the request that makes them, before the masks:
+ * `teams.list`'s through the `teams` event's (projects.md 15.13), and `needs.list`'s items' teams field as the `needs`
+ * event's (`teamsFieldsForDevice`).
+ */
+const ANSWERS_FOR_A_DEVICE: Readonly<Record<string, (result: unknown) => unknown>> = {
+	"teams.list": (result) => teamsForDevice(plainCopy(result)),
+	"needs.list": (result) => {
+		// A copy: what the handler answered may be the engine's own records, which the Mac's app is sent whole.
+		const copy = plainCopy(result);
+		const fields = recordOf(copy);
+		if (fields !== undefined) teamsFieldsForDevice(fields);
+		return copy;
+	},
+};
+
+/** `value` as plain data of its own, so that a projection never changes what the engine keeps. */
+const plainCopy = (value: unknown): unknown => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 
 const recordOf = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -971,6 +995,10 @@ export function forDevice(line: string): string | null {
 		const fields = message as Record<string, unknown>;
 		if (Object.hasOwn(fields, "event")) {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
+			// The teams event, field by field (projects.md 15.13): nothing of it is sent as it came.
+			if (fields.event === "teams") return JSON.stringify(maskValue({ event: "teams", ...teamsForDevice(fields) }));
+			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
+			teamsFieldsForDevice(fields);
 			if (fields.event === "providers") endpointsByName(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
 			else if (fields.event === "branches") hideSideChatBranches(fields);
@@ -1589,6 +1617,15 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		if (deviceLogged(method, params as Params)) record("refused", unavailable);
 		return "refused";
 	}
+	// A `list` a `work.*` or `github.*` request names, until pieces 6 and 7 route by it: only the project's own (#1462).
+	// Not recorded for a request of the Reading row, as iphone.md 4.4 has it: "Every request a device sends that is not in
+	// the Reading row of 4.2, taken or refused, is logged in `pi2.deviceLog`."
+	const unknownList = deviceListRefused(method, params as Params) ? unknownListWords((params as Params).list) : undefined;
+	if (unknownList !== undefined) {
+		answerOnce({ error: unknownList });
+		if (deviceLogged(method, params as Params)) record("refused", unknownList);
+		return "refused";
+	}
 	// A default model for agents only one the Mac offers now (#1363), looked up with the providers: checked again after,
 	// with nothing awaited from there to the handler.
 	if (method === "settings.setAgentDefault" && (params as Params).model !== null) {
@@ -1631,7 +1668,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		const handler = handlers[method]!;
 		// A device's read of an issue or pull request: one at a time, and charged for what it cost (#1363's security read).
 		const run = () => handler(params as Params, client);
-		const result = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
+		const handled = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
+		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
+		const result = Object.hasOwn(ANSWERS_FOR_A_DEVICE, method) ? ANSWERS_FOR_A_DEVICE[method]!(handled) : handled;
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;

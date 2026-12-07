@@ -608,3 +608,15 @@ const hooked = readdirSync(sources)
 	.sort();
 assert.deepEqual(hooked, ["knowledge.ts", "variables.ts"], "a new agentDuplicated hook: carryover.ts's applyProject must do its part too");
 step("only memory's and variables' agentDuplicated hooks exist, whose part carrying over does itself");
+
+// The checks inside an agent's own commits (docs/projects.md 15.14, T22, T25; #1462): carrying over asks none of them.
+// It copies only templates, which belong to no team, into projects it makes, which have none, so teams' checks (a copy
+// put in its source's team, a lead's delete refused) have nothing to do there. A new one fails here until its reason is
+// written beside these.
+for (const hook of ["agentSavingIn", "agentDuplicatingIn", "agentDeletingIn"]) {
+	const defined = readdirSync(sources)
+		.filter((name) => name.endsWith(".ts") && new RegExp(`^\\s*${hook}[,:(]`, "m").test(readFileSync(new URL(name, sources), "utf8")))
+		.sort();
+	assert.deepEqual(defined, hook === "agentSavingIn" ? [] : ["teams.ts"], `a new ${hook} check: say why carrying over has nothing to do for it, or do it there`);
+}
+step("the checks in an agent's commits are teams' alone, which have nothing to do for the templates carrying over copies");

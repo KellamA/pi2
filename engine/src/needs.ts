@@ -116,6 +116,12 @@ type WireBase = {
 	/** Whether the agent is held until it is answered: true for approvals and ask_user questions only. */
 	blocking: boolean;
 	createdAt: number;
+	/**
+	 * Who asks in a tree of teams (docs/projects.md 15.4, 15.10): set by piece 13 on an item of a team under the top, with
+	 * `line` as "Web › Worker"; absent everywhere else. Placed ahead of it by piece 2b (T31), so that it is a known member
+	 * of an approval's alert (pushes.ts) and left out for a device that may not see its team (teams.ts).
+	 */
+	askedIn?: { team: string; line: string; watcher: boolean };
 };
 
 export type ApprovalAnswer = "once" | "always" | "rule" | "deny";

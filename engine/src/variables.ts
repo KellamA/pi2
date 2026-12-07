@@ -189,8 +189,8 @@ export async function agentVariables(id: number): Promise<Record<string, string>
 	}
 }
 
-export const variables: Feature = (host, engine: Engine) => {
-	const values = new VariableValues();
+/** `values`: where the values are kept, the Keychain but in a test's stand-in. */
+export const variables = (host: Parameters<Feature>[0], engine: Engine, values = new VariableValues()): ReturnType<Feature> => {
 	const read = (agentId: string): Promise<Record<string, string>> => values.read(variablesAccount(agentId));
 
 	/** Change an agent's list of variables in its profile. */
@@ -237,10 +237,14 @@ export const variables: Feature = (host, engine: Engine) => {
 		meta: (id) => host.meta(id as never),
 		agents: () => engine.agents(),
 		copy: async (from, to, names) => {
+			// Only what the source's profile, as stored now, says has a value: its account may hold values a deleted agent of
+			// the same id left there (its clean-up failed), which are no one's to copy (#1462).
+			const marked = new Set(((await engine.harness().snapshot(Agents, engine.context()))?.agents[from]?.variables ?? []).filter((each) => each.set).map((each) => each.name));
+			if (!names.some((name) => marked.has(name))) return;
 			const source = await read(from);
 			const stored = async () => (await engine.harness().snapshot(Agents, engine.context()))?.agents[to];
 			for (const name of names) {
-				const value = source[name];
+				const value = marked.has(name) ? source[name] : undefined;
 				const variable = (await stored())?.variables?.find((each) => each.name === name);
 				if (value === undefined || variable === undefined || variable.set) continue;
 				if (!(await values.setUnlessSet(variablesAccount(to), name, value))) continue;
@@ -282,12 +286,12 @@ export const variables: Feature = (host, engine: Engine) => {
 			const names = (engine.agents()[sourceId]?.variables ?? []).map((variable) => ({ name: variable.name, set: false }));
 			if (names.length > 0) await edit(copyId, () => names);
 		},
-		// Before the agent goes, so that an agent whose values could not be removed is still there to try again with.
+		// Once the agent is deleted (agents.delete asks it after its commit): what it throws is said in engine.log.
 		deletingAgent: async (agentId) => {
 			try {
 				await values.forget(variablesAccount(agentId));
 			} catch (error) {
-				throw new Error(`The agent was not deleted: its variables could not be removed from the Keychain (${error instanceof Error ? error.message : String(error)}).`);
+				throw new Error(`Its variables could not be removed from the Keychain, and are left under its account, which no agent reads (${error instanceof Error ? error.message : String(error)}).`);
 			}
 		},
 	};
