@@ -51,7 +51,7 @@ The existing words hold ([projects.md 1](../projects.md#1-words)): project, orch
 
 ### One tree, with the orchestrator at its top
 
-The orchestrator is the root of the same tree. Every existing project is a tree of one and changes in nothing, byte for byte, until the person makes its first lead. What differs between the top and a lead under it:
+The orchestrator is the root of the same tree. Every existing project is a tree of one and changes in nothing until the person turns teams on ([Carrying over](#carrying-over-and-shipping)), and in almost nothing until it has its first lead. What differs between the top and a lead under it:
 
 | | The orchestrator | A lead under it |
 |---|---|---|
@@ -91,7 +91,7 @@ Each is scoped to the caller's own team. "Its list" is the work list its team us
 | `work`: take, note, finish, file, pull request, review | its list | its list; file and note on a list under it | `file` only, as a proposal | its team's list |
 | `work`: assign, close, reopen, edit, classify, merge, send back | its list, under its switches | its list, under its switches | no | no |
 | `needs_you` | yes | yes | yes | yes, as today |
-| `team` (new) | yes, once the project has a lead | yes | `report` only | no |
+| `team` (new) | `propose` only until the project has a lead; then all of it | yes | `report` only | no |
 | `remember`, `forget` | the project's notes, as today | the same, and its team's | no | as today |
 
 **`team`, a tool of its own.** Its actions:
@@ -259,7 +259,7 @@ Writing to a lead is `submit` to its conversation, as today, mailbox included.
 
 ### Carrying over and shipping
 
-- Every existing project, conversation and agent is untouched: a project with no teams document is a tree of one, all its agents in the orchestrator's team, and the orchestrator is offered nothing new until the project's first lead is made. A test checks it byte for byte, as `engine/test/sections.ts` does for conversations outside projects.
+- Every existing project, conversation and agent is untouched: a project with no teams document is a tree of one, all its agents in the orchestrator's team. With the preview off, nothing about it changes, byte for byte, which a test checks as `engine/test/sections.ts` does for conversations outside projects. With the preview on, the one change to a project with no lead is that its orchestrator is offered `team` with `propose` alone, so that it can propose the first lead; its section and every other tool stay as they are.
 - Teams ship behind a preview switch (decision 8). Off: nothing is offered or shown. Turned off with leads in a project: they are paused and hidden, and come back as they were when it is turned on. Once every piece and its phone side is in, the switch goes.
 
 ### What pi² cannot check, and what could go wrong
