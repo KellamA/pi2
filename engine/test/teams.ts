@@ -28,11 +28,12 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { deviceLogged, deviceMay, devicePlacement, type DeviceSession, personOnly } from "../src/answers.ts";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { defaultProjectSettings, type Project, projects, Projects, type ProjectsDoc } from "../src/projects.ts";
+import { defaultProjectSettings, type Project, projects, Projects, type ProjectsDoc, SWITCH_NAMES } from "../src/projects.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
 import { Work } from "../src/work.ts";
 import { listNamed, projectNamed, summarize, teamNamed, wakeupNamed } from "../src/devices.ts";
+import { forDevice } from "../src/remote.ts";
 import {
 	aboveOf,
 	addTeamNews,
@@ -90,6 +91,7 @@ function step(name: string): void {
 
 // ---- Where it registers
 
+assert.deepEqual(TEAM_SWITCHES, [...SWITCH_NAMES, "answerQuestions"], "teams.ts's list of switches, written out, is projects.ts's and answerQuestions");
 assert.equal(TEAM_FEATURES[0], teams);
 assert.equal(FEATURES.indexOf(teams), FEATURES.length - TEAM_FEATURES.length, "teams' features are spread once, at the end");
 assert.ok(FEATURES.findIndex((feature) => feature.name === "github") < FEATURES.indexOf(teams), "after github, so teams' greetings come last (4.4)");
@@ -745,6 +747,11 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 		assert.deepEqual(teamsForDevice(odd), { preview: (odd as any)?.preview === true, projects: {} }, JSON.stringify(odd));
 	}
 	assert.deepEqual(teamsForDevice({ event: "teams", preview: false, projects: event.projects }), { preview: false, projects: {} }, "with the preview off, nothing");
+	// remote.ts's `forDevice`, every line a device is sent passes: the teams event through the projection alone; the teams
+	// fields of the other events filtered there too.
+	assert.deepEqual(JSON.parse(forDevice(JSON.stringify(event))!), { event: "teams", ...(teamsForDevice(event) as object) }, "the event as a device is sent it");
+	const library = JSON.parse(forDevice(JSON.stringify({ event: "library", conversations: [{ id: 21, lead: { teamId: GONE, current: true } }], archived: [] }))!);
+	assert.deepEqual(library.conversations, [{ id: 21 }], "library's lead of a team the device may not see");
 	delete docs.get(Teams).projects.p1.teams[T1].secretly;
 	delete docs.get(Teams).projects.p1.members.gone;
 	delete docs.get(Teams).projects.p3;

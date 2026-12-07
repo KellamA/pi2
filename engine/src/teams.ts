@@ -39,7 +39,12 @@ import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.t
 // ---- The document (15.3)
 
 export type TeamSwitch = SwitchName | "answerQuestions";
-export const TEAM_SWITCHES: readonly TeamSwitch[] = [...SWITCH_NAMES, "answerQuestions"];
+/**
+ * SWITCH_NAMES (projects.ts) and `answerQuestions`, written out: this file is reached while projects.ts is still being
+ * loaded (it re-exports projectlimits.ts, whose imports reach devices.ts, which asks `deviceSees`), so nothing here may
+ * read projects.ts's values as the file loads. engine/test/teams.ts checks the two lists agree.
+ */
+export const TEAM_SWITCHES: readonly TeamSwitch[] = ["startAgents", "fileWork", "closeWork", "makeAgents", "addRules", "merge", "release", "passLimits", "answerQuestions"];
 
 export type Team = {
 	/** "t-" and a UUID. Never reused. */
