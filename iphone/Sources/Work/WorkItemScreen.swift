@@ -24,9 +24,13 @@ struct WorkItemScreen: View {
     @State private var giving = false
     @State private var editing = false
     @State private var noteText = ""
-    @State private var filling = false
-    /// The engine's words when it did not read the issue whole for the phone (`github.show`).
-    @State private var unread: String?
+    /// The item being read whole now, by its key (`WorkWholeReads.key`).
+    @State private var filling: String?
+    /// The engine's words when it did not read an issue whole for the phone (`github.show`), by project and item.
+    @State private var reads = WorkWholeReads()
+
+    /// This screen's item's: the words of its own read alone, never another item's.
+    private var unread: String? { reads.words(project: project.id, item: itemID) }
 
     var body: some View {
         content
@@ -64,7 +68,7 @@ struct WorkItemScreen: View {
     private var content: some View {
         if let listed = listing.item(itemID) {
             page(listed)
-        } else if listing.firstRead || filling {
+        } else if listing.firstRead || filling == WorkWholeReads.key(project: project.id, item: itemID) {
             ProgressView(listing.onGitHub ? "Reading it from GitHub…" : "Reading the work list from your Mac…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -347,10 +351,14 @@ struct WorkItemScreen: View {
     /// the channel. What the list knows shows meanwhile; if the Mac will not read it, the screen says so where the text
     /// would be.
     private func fill() async {
-        guard Self.wantsWholeRead(listing, itemID: itemID, live: live), !filling, unread == nil else { return }
-        filling = true
-        defer { filling = false }
-        unread = await WorkRequests.show(session.engine, project: project.id, number: itemID)
+        let (projectID, item) = (project.id, itemID)
+        let key = WorkWholeReads.key(project: projectID, item: item)
+        guard Self.wantsWholeRead(listing, itemID: item, live: live), filling != key, unread == nil else { return }
+        filling = key
+        defer { if filling == key { filling = nil } }
+        let words = await WorkRequests.show(session.engine, project: projectID, number: item)
+        // A read cancelled (the screen left, or shown for another item) leaves nothing, as the pull request page's does.
+        reads.took(words, project: projectID, item: item, cancelled: Task.isCancelled)
     }
 
     /// Whether the screen asks the Mac to read an issue whole: on the channel, for one the list holds only briefly (a

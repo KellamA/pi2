@@ -292,6 +292,20 @@ struct WorkTests {
         #expect(transport.sent.map { $0.params["tabs"] as? [String] } == [["work"], []])
     }
 
+    /// #1363's security read: the Mac's words for an issue it did not read whole are kept by project and item, so a screen
+    /// shown for another item, or the same number in another project, never shows them; a read cancelled leaves nothing.
+    @Test func anIssuesUnreadWordsAreItsOwn() {
+        var reads = WorkWholeReads()
+        reads.took("GitHub did not answer your Mac clearly. Try again.", project: "p-1", item: 3, cancelled: false)
+        #expect(reads.words(project: "p-1", item: 3) == "GitHub did not answer your Mac clearly. Try again.")
+        #expect(reads.words(project: "p-1", item: 4) == nil, "another item")
+        #expect(reads.words(project: "p-2", item: 3) == nil, "the same number in another project")
+        reads.took("Your Mac cannot reach GitHub now. Try again later.", project: "p-1", item: 4, cancelled: true)
+        #expect(reads.words(project: "p-1", item: 4) == nil, "a cancelled read's completion is not taken")
+        reads.took(nil, project: "p-1", item: 3, cancelled: false)
+        #expect(reads.words(project: "p-1", item: 3) == nil, "read whole at last: its words go")
+    }
+
     /// #1363: a phone may have an issue read whole, by the project and its number alone. In the demo, Demo site's closed
     /// issue, listed in brief, is read whole into the listing, its text there, and the screen asks for it no more.
     @Test func theDemoReadsAClosedIssueWhole() async throws {
