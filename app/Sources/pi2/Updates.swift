@@ -5,7 +5,7 @@ import SwiftUI
 /// development build runs from its source folder and must never be replaced by a download.
 ///
 /// Nothing is checked until the person agrees. Sparkle asks on the second launch whether to check automatically, and
-/// Settings › General can change the answer later. A check sends the app's version and the macOS version, nothing else.
+/// Settings › General can change the answer later. A check sends the app's version and nothing about the Mac.
 @MainActor
 final class Updates: NSObject, SPUUpdaterDelegate {
     static let shared = Updates()
@@ -93,7 +93,7 @@ struct UpdateSettings: View {
             Text("Updates")
         } footer: {
             Text(Updates.shared.updater != nil
-                ? "A check asks GitHub for the newest release and sends only the app's version and your macOS version. Updates are signed, and pi² refuses one that is not. Running agents stop for the update and pick up where they were."
+                ? "A check asks GitHub for the newest release and sends only the app's version, nothing about your Mac. Updates are signed, and pi² refuses one that is not. Running agents stop for the update and pick up where they were."
                 : "This build does not update itself. A development build updates from its source folder: pull, then build again.").formFooter()
         }
     }

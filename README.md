@@ -177,7 +177,7 @@ Known limits are listed in [docs/architecture.md](docs/architecture.md#known-lim
 - Conversations, projects, agents and settings stay on your Mac, in `~/Library/Application Support/pi2`.
 - Keys and sign-ins are stored in the macOS Keychain, never in pi²'s files.
 - pi² sends nothing anywhere on its own. Your messages go to the model providers and MCP servers you connect, and nowhere else. A project with a GitHub repository attached reads and writes it with your own `gh`.
-- The one exception is checking for updates, in a downloaded copy, and only once you agree: pi² asks GitHub for the newest release, sending its version and the macOS version. Settings › General turns it off.
+- The one exception is checking for updates, in a downloaded copy, and only once you agree: pi² asks GitHub for the newest release, sending its version and nothing about the Mac. Settings › General turns it off.
 - With Full access, an agent runs commands without asking. Tools work inside its folder.
 - Whether a subscription may be used from another app is up to each provider's terms.
 
