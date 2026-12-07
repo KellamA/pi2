@@ -43,6 +43,7 @@ import {
 	listsOf,
 	pathOf,
 	PREVIEW_STAYS_ON,
+	PREVIEW_UNREADABLE,
 	putMember,
 	putTeam,
 	type Team,
@@ -679,6 +680,39 @@ function sameBesidesTeams(actual: any[], expected: any[], what: string): void {
 	for (let n = 0; n < a.length; n++) assert.equal(JSON.stringify(a[n]), JSON.stringify(b[n]), `${what}: the ${a[n].event} event`);
 }
 
+/**
+ * Write `doc` as `pi2.teams`, with the engine stopped, as no request makes a team: in place of its last stored value,
+ * which each write of it stores whole (`checkpointWhen`).
+ */
+function storeTeams(doc: unknown): void {
+	const db = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		const changed = db
+			.prepare(
+				"UPDATE document_revisions SET content = ? WHERE kind = 'base' AND (document_id, seq) = (SELECT r.document_id, max(r.seq) FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL)",
+			)
+			.run(JSON.stringify(doc), JSON.stringify("pi2.teams"));
+		assert.equal(changed.changes, 1);
+	} finally {
+		db.close();
+	}
+}
+
+/** What the engine started last wrote to its log (its standard error), passed on as it comes. */
+let logged = "";
+/** The engine started again on the same data folder, and a connection to it once it has greeted. */
+async function startAgain(): Promise<Client> {
+	logged = "";
+	running = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "pipe"] });
+	running.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+		logged += chunk;
+		process.stderr.write(chunk);
+	});
+	const connected = await Client.connect(running, home);
+	await connected.until("teams", () => connected.events.teams);
+	return connected;
+}
+
 running = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
 let client = await Client.connect(running, home);
 try {
@@ -741,22 +775,8 @@ try {
 		preview: { on: false, at: 1 },
 		projects: { [made.id]: { teams: { [web]: { id: web, projectId: made.id, lead: scout, above: made.id, conversation: null, earlier: [], list: "own", withoutAsking: allOn({ merge: false }), madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2 } }, members: { [scout]: web }, news: {} } },
 	};
-	{
-		const db = new DatabaseSync(join(home, "session.sqlite"));
-		try {
-			const changed = db
-				.prepare(
-					"UPDATE document_revisions SET content = ? WHERE kind = 'base' AND (document_id, seq) = (SELECT r.document_id, max(r.seq) FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL)",
-				)
-				.run(JSON.stringify(withLeads), JSON.stringify("pi2.teams"));
-			assert.equal(changed.changes, 1);
-		} finally {
-			db.close();
-		}
-	}
-	running = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
-	client = await Client.connect(running, home);
-	await client.until("teams", () => client.events.teams);
+	storeTeams(withLeads);
+	client = await startAgain();
 	assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} }, "wire data: nothing of the leads");
 	assert.deepEqual(await client.call("teams.list"), { preview: false, projects: {} });
 	await client.call("conversation.open", { id: made.conversation });
@@ -778,6 +798,42 @@ try {
 	await assert.rejects(client.call("teams.setPreview", { on: false }), { message: PREVIEW_STAYS_ON });
 	assert.equal(client.events.teams.preview, true);
 	step("the preview on with a lead: the event's row worked out from the project; turning it off refused while the lead is there");
+
+	// A stored team that cannot be read (a restored or damaged document: its switches left out), the preview off.
+	await stop(running);
+	client.close();
+	const { withoutAsking: _, ...unreadableTeam } = withLeads.projects[made.id]!.teams[web]!;
+	const damaged = { preview: { on: false, at: 1 }, projects: { [made.id]: { ...withLeads.projects[made.id]!, teams: { [web]: unreadableTeam } } } };
+	storeTeams(damaged);
+	client = await startAgain();
+	const offBefore = await greeting();
+	assert.deepEqual(offBefore.at(-1), { event: "teams", preview: false, projects: {} });
+	await assert.rejects(client.call("teams.setPreview", { on: true }), { message: PREVIEW_UNREADABLE });
+	const offAfter = await greeting();
+	sameBesidesTeams(offAfter, offBefore, "the greeting as before");
+	assert.deepEqual(offAfter.at(-1), offBefore.at(-1), "the teams event as before: the preview off");
+	assert.deepEqual(await client.call("teams.list"), { preview: false, projects: {} });
+	assert.equal(storedText("pi2.teams"), JSON.stringify(damaged), "stored data: nothing changed or removed");
+	step("a stored team that cannot be read: turning the preview on is refused in words of its own, and nothing changes");
+
+	// The same, with the preview on in the store: an engine that starts so shows nothing of teams, says why, and lets the
+	// preview be turned off, which changes nothing else.
+	await stop(running);
+	client.close();
+	storeTeams({ ...damaged, preview: { on: true, at: 1 } });
+	client = await startAgain();
+	assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} }, "the greeting's event: the preview off");
+	await assert.rejects(client.call("teams.list"), { message: PREVIEW_UNREADABLE });
+	await assert.rejects(client.call("teams.list"), { message: PREVIEW_UNREADABLE });
+	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
+	assert.deepEqual(await client.call("teams.list"), { preview: false, projects: {} });
+	assert.deepEqual((await greeting()).at(-1), { event: "teams", preview: false, projects: {} });
+	const after = JSON.parse(storedText("pi2.teams")!);
+	assert.equal(after.preview.on, false);
+	assert.deepEqual(after.projects, damaged.projects, "stored data: the team that cannot be read is still there, untouched");
+	const said = logged.split("\n").filter((line) => line.includes("cannot be read, so they are shown as if the teams preview were off"));
+	assert.equal(said.length, 1, said.join("\n"));
+	step("an engine started with the preview on and a team that cannot be read: nothing shown, teams.list says why, the log once; turning the preview off is taken and leaves the team stored");
 } finally {
 	client.close();
 	if (running !== undefined) await stop(running);

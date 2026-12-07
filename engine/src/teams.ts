@@ -128,6 +128,8 @@ export const MAX_TEAM_NEWS = 200;
 
 /** `teams.setPreview { on: false }` while a team not removed exists, until piece 21 can put leads away (15.2). */
 export const PREVIEW_STAYS_ON = "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.";
+/** Turning the preview on, or `teams.list`, while the teams stored cannot be read (a restored or damaged document). */
+export const PREVIEW_UNREADABLE = "The teams stored on this Mac cannot be read, so the teams preview stays off.";
 const unknownTeam = (id: string) => `Unknown team: ${id}`;
 const unknownProject = (id: string) => `Unknown project: ${id}`;
 
@@ -578,18 +580,46 @@ export function wireTeamRow(name: "watcher", fill: RowFill): () => void {
 	return () => void announce();
 }
 
-/** The `teams` event, from `pi2.teams` and `pi2.projects` as committed. With the preview off, nothing of any team (15.2). */
-async function teamsEventOf(view: View): Promise<TeamsEvent> {
-	if (view.teams.preview?.on !== true) return { event: "teams", preview: false, projects: {} };
-	const projects: Record<string, TeamsRow> = {};
+/** The event with the preview off: the only thing of teams an app is sent then (15.2). */
+const previewOff = (): TeamsEvent => ({ event: "teams", preview: false, projects: {} });
+
+/** What the event is made of that `pi2.teams` and `pi2.projects` alone say, each project's rows without what later pieces add. */
+function treeOf(view: View): { projectId: string; row: TeamsRow; teams: { team: Team; row: TeamRow }[] }[] {
+	const out: { projectId: string; row: TeamsRow; teams: { team: Team; row: TeamRow }[] }[] = [];
 	for (const [projectId, teams] of Object.entries(view.teams.projects)) {
 		if (Object.keys(teams.teams).length === 0 || !Object.hasOwn(view.projects, projectId)) continue;
-		const rows: TeamRow[] = [];
-		for (const team of allUnder(view, projectId)) {
-			const { outsideTextIn: _, ...kept } = structuredClone(team);
-			rows.push({ ...kept, level: path(view, team.id).length - 1, listNow: listOf(view, team.id), folderNow: folderOf(view, team.id), effective: switchesOf(view, team.id), watcher: (await fillWatcher?.(team)) ?? null });
-		}
-		const row: TeamsRow = { depth: teams.depth ?? DEFAULT_DEPTH, answerQuestions: teams.answerQuestions === true, teams: rows, members: structuredClone(teams.members) };
+		const rows = allUnder(view, projectId).map((team) => {
+			const { outsideTextIn: _, ...kept } = JSON.parse(JSON.stringify(team)) as Team;
+			return { team, row: { ...kept, level: path(view, team.id).length - 1, listNow: listOf(view, team.id), folderNow: folderOf(view, team.id), effective: switchesOf(view, team.id), watcher: null } };
+		});
+		const row: TeamsRow = { depth: teams.depth ?? DEFAULT_DEPTH, answerQuestions: teams.answerQuestions === true, teams: rows.map((one) => one.row), members: JSON.parse(JSON.stringify(teams.members)) };
+		out.push({ projectId, row, teams: rows });
+	}
+	return out;
+}
+
+/**
+ * Why the teams stored in `teams` cannot be read, with the preview on, beside the projects of `projects`: what making the
+ * event from them throws (a restored or damaged document, a team with no switches, say), or undefined when they can be.
+ * The one check of whether the stored tree can be read, for turning the preview on and off and for the event.
+ */
+function unreadable(teams: TeamsDoc, projects: Record<string, Project>): string | undefined {
+	try {
+		// Plain copies: a commit's draft is read as the data it holds.
+		const view: View = { teams: { ...(JSON.parse(JSON.stringify(teams)) as TeamsDoc), preview: { on: true, at: 0 } }, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} };
+		treeOf(view);
+		return undefined;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+}
+
+/** The `teams` event, from `pi2.teams` and `pi2.projects` as committed. With the preview off, nothing of any team (15.2). */
+async function teamsEventOf(view: View): Promise<TeamsEvent> {
+	if (view.teams.preview?.on !== true) return previewOff();
+	const projects: Record<string, TeamsRow> = {};
+	for (const { projectId, row, teams } of treeOf(view)) {
+		for (const one of teams) one.row.watcher = (await fillWatcher?.(one.team)) ?? null;
 		for (const name of TEAMS_PARTS) {
 			const value = await parts.get(name)?.(projectId);
 			if (value !== undefined) row[name] = value;
@@ -609,14 +639,27 @@ export const teams: Feature = (host, engine) => {
 	/** Counts reads, so that a slow one never replaces a later one's. */
 	let reads = 0;
 
-	/** The event as committed now: from the store itself, which a commit observed here may have changed before the caches. */
-	const build = async (): Promise<TeamsEvent> => {
-		const projects = (await engine.harness().snapshot(Projects, engine.context()))?.projects ?? {};
-		return teamsEventOf({ teams: current, projects: structuredClone(projects) as Record<string, Project>, agents: {}, conversations: {} });
+	/** The reason last logged that the stored teams cannot be read, so that the log says it once. */
+	let logged: string | undefined;
+	/**
+	 * The event as committed now: from the store itself, which a commit observed here may have changed before the caches.
+	 * With the preview on and the stored teams unreadable (an engine that started so), the event for the preview off, and
+	 * why, which the log says once; nothing stored is changed. Turning the preview off is the way out.
+	 */
+	const build = async (): Promise<{ event: TeamsEvent; unreadable?: string }> => {
+		const projects = ((await engine.harness().snapshot(Projects, engine.context()))?.projects ?? {}) as Record<string, Project>;
+		const why = current.preview?.on === true ? unreadable(current, projects) : undefined;
+		if (why !== undefined) {
+			if (why !== logged) engine.log(`the teams stored on this Mac cannot be read, so they are shown as if the teams preview were off: ${why}`);
+			logged = why;
+			return { event: previewOff(), unreadable: why };
+		}
+		logged = undefined;
+		return { event: await teamsEventOf({ teams: current, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} }) };
 	};
 	const send = async () => {
 		const read = ++reads;
-		const next = await build();
+		const { event: next } = await build();
 		if (read !== reads) return;
 		event = next;
 		const line = JSON.stringify(next);
@@ -650,7 +693,9 @@ export const teams: Feature = (host, engine) => {
 		handlers: {
 			/** `{}`: exactly the `teams` event's content, for a script that does not read events. */
 			"teams.list": async () => {
-				const { event: _, ...content } = await build();
+				const built = await build();
+				if (built.unreadable !== undefined) throw new Error(PREVIEW_UNREADABLE);
+				const { event: _, ...content } = built.event;
 				return content;
 			},
 			/** `{ on }`: the preview switch (15.2), the person's both ways (T4). The same value again changes nothing. */
@@ -660,7 +705,14 @@ export const teams: Feature = (host, engine) => {
 				const changed = await engine.harness().commit(async (tx) => {
 					const doc = stored ? ((await tx.doc(Teams)) as TeamsDoc) : emptyTeams();
 					if ((doc.preview?.on === true) === on) return false;
-					if (!on && Object.values(doc.projects).some((project) => live(project).length > 0)) throw new Error(PREVIEW_STAYS_ON);
+					// One check of whether the stored teams can be read, from this commit's own documents: on, refused if not, so the
+					// preview is never on with nothing shown; off, allowed if not, the way out. Nothing stored of the teams changes.
+					const why = stored ? unreadable(doc, ((await tx.doc(Projects)) as ProjectsDoc).projects) : undefined;
+					if (on && why !== undefined) {
+						engine.log(`the teams preview stays off: the teams stored on this Mac cannot be read: ${why}`);
+						throw new Error(PREVIEW_UNREADABLE);
+					}
+					if (!on && why === undefined && Object.values(doc.projects).some((project) => live(project).length > 0)) throw new Error(PREVIEW_STAYS_ON);
 					(await writable(tx)).preview = { on, at: Date.now() };
 					return true;
 				}, engine.context());
