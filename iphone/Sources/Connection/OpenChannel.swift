@@ -87,13 +87,17 @@ final class OpenChannel: Sendable {
     /// when the first message has gone: each read is given the time left to it, and a read that returns after it is a
     /// timeout whatever it brought, since `Inbox` starts each wait's own clock only when its timer runs. A message let
     /// pass is held for one turn of the loop and dropped unread.
-    private static func relayAnswer(over link: any MessageLink, cutoff: ContinuousClock.Instant) async throws -> Data {
+    static func relayAnswer(
+        over link: any MessageLink, cutoff: ContinuousClock.Instant,
+        now: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        next: @Sendable (any MessageLink, Duration) async throws -> Data? = { try await $0.inbox.next(within: $1) }
+    ) async throws -> Data {
         var skips = strayBound
         while true {
-            let left = cutoff - .now
+            let left = cutoff - now()
             guard left > .zero else { throw LinkError.timedOut }
-            let read = try await link.inbox.next(within: left)
-            guard ContinuousClock.now <= cutoff else { throw LinkError.timedOut }
+            let read = try await next(link, left)
+            guard now() <= cutoff else { throw LinkError.timedOut }
             guard let message = read else { throw LinkError.closed }
             if message.count == connectionAnswerLength || skips == 0 { return message }
             skips -= 1
