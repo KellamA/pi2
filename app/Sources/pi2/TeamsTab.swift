@@ -1,0 +1,108 @@
+import PiModels
+import SwiftUI
+
+/// The board reads the same ordered rows as the sidebar. List and folder are effective now, not the lead's own choices.
+struct TeamsTab: View {
+    let engine: EngineClient
+    let project: TeamsRow
+
+    var body: some View {
+        let rows = engine.teamOverviews(project)
+        ScrollView {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
+                GridRow {
+                    Text("Lead").sectionLabel().frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Agents").sectionLabel()
+                    Text("Working").sectionLabel()
+                    Text("Needs you").sectionLabel()
+                }
+                .multilineTextAlignment(.trailing)
+                .gridCellAnchor(.trailing)
+                .accessibilityHidden(true)
+                ForEach(rows) { row in
+                    TeamBoardRow(row: row, color: engine.agent(row.team.lead)?.color,
+                                 list: listName(row, in: rows), folder: row.team.folderNow.map(engine.folderName) ?? "No folder")
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Theme.window)
+    }
+
+    private func listName(_ row: TeamOverview, in rows: [TeamOverview]) -> String {
+        let list = row.team.listNow
+        if list.hasPrefix("gh:") { return String(list.dropFirst(3)) }
+        if list == "pi2:\(row.team.projectId)" { return "Project list" }
+        if list == "pi2:\(row.id)" { return "Kept by pi²" }
+        if let owner = rows.first(where: { "pi2:\($0.id)" == list }) { return "\(owner.name) · kept by pi²" }
+        return list
+    }
+}
+
+private struct TeamBoardRow: View {
+    let row: TeamOverview
+    let color: String?
+    let list: String
+    let folder: String
+    @ScaledMetric(relativeTo: .body) private var nameSize = 13.0
+    @ScaledMetric(relativeTo: .caption) private var detailSize = 11.0
+
+    var body: some View {
+        GridRow(alignment: .top) {
+            HStack(alignment: .top, spacing: 6) {
+                ProjectMark(name: row.name, color: color, size: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.name).font(.system(size: nameSize, weight: .semibold))
+                    if row.leadName != row.name { Text(row.leadName).foregroundStyle(Theme.tx2) }
+                    Text("Level \(row.team.level)").foregroundStyle(Theme.tx3)
+                    if !row.markWords.isEmpty { Text(row.markWords).foregroundStyle(Theme.tx2) }
+                }
+                .font(.system(size: detailSize))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .gridCellAnchor(.leading)
+            number(row.agentCount)
+            number(row.working, color: row.working > 0 ? Theme.acc : Theme.tx2)
+            number(row.needs, color: row.needs > 0 ? Theme.warn : Theme.tx2)
+        }
+        .gridCellAnchor(.trailing)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(row.name)
+        .accessibilityValue("\(row.stateWords), \(row.agentCount) agents" + (row.leadName == row.name ? "" : ", Lead: \(row.leadName)"))
+        VStack(alignment: .leading, spacing: 3) {
+            detail("List", list)
+            detail("Folder", folder)
+            if !row.team.effective.isEmpty {
+                detail("Switches", switchWords)
+            }
+        }
+        .font(.system(size: detailSize))
+        .foregroundStyle(Theme.tx2)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .gridCellColumns(4)
+        Divider().padding(.vertical, 4)
+    }
+
+    private var switchWords: String {
+        row.team.effective.keys.sorted().map { key in
+            "\(Self.switchNames[key] ?? key): \(row.team.effective[key] == true ? "on" : "off")"
+        }.joined(separator: " · ")
+    }
+
+    private static let switchNames = [
+        "addRules": "Add rules", "answerQuestions": "Answer questions", "closeWork": "Close work",
+        "fileWork": "File work", "makeAgents": "Make agents", "merge": "Merge", "passLimits": "Pass limits",
+        "release": "Release", "startAgents": "Start agents",
+    ]
+
+    private func number(_ value: Int, color: Color = Theme.tx2) -> some View {
+        Text("\(value)").monospacedDigit().foregroundStyle(color)
+    }
+
+    private func detail(_ label: String, _ value: String) -> some View {
+        Text("\(label): \(value)")
+    }
+}

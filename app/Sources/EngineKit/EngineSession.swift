@@ -158,6 +158,10 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var leftBehind: [LeftBehindWorktree] = []
     /// The projects, as the `projects` event last said (docs/projects.md, 4.3).
     public private(set) var projects: [ProjectRow] = []
+    /// The whole tree and the preview switch, as the last `teams` event said (docs/projects.md, 15.4).
+    public private(set) var teams: TeamsEvent?
+    public private(set) var teamsPreviewChanging = false
+    public private(set) var teamsPreviewProblem: String?
     /// Everything waiting for the person, of every project and none, as the `needs` event sends it (docs/projects.md,
     /// 3.9): the Now tab's cards. The sidebar's counts, and the Rules tab's proposals, come of the same reading.
     public private(set) var needs: [NeedItem] = []
@@ -205,6 +209,17 @@ public final class EngineSession<Draft: MessageDraft> {
             pending[id] = continuation
             transport.send(data)
         }
+    }
+
+    /// The switch reads the event, never the requested value or the reply. A refusal leaves it where it was and
+    /// is shown in Settings as the engine worded it.
+    public func setTeamsPreview(_ on: Bool) async {
+        guard !teamsPreviewChanging else { return }
+        teamsPreviewChanging = true
+        teamsPreviewProblem = nil
+        defer { teamsPreviewChanging = false }
+        do { try await call("teams.setPreview", ["on": on]) }
+        catch { teamsPreviewProblem = error.localizedDescription }
     }
 
     /// Runs a request whose only interesting outcome is failure, and shows that failure in the window.
@@ -706,6 +721,8 @@ public final class EngineSession<Draft: MessageDraft> {
                 // What the sidebar and Settings read of it (Projects.swift): without the orchestrator's last words, which
                 // change with every finished answer and would draw the list of projects again for nothing.
                 if let sidebar = try? decoder.decode(SidebarProjectsEvent.self, from: line) { host?.took(projects: sidebar) }
+            case "teams":
+                update(\.teams, try decoder.decode(TeamsEvent.self, from: line))
             case "providers":
                 let event = try decoder.decode(ProvidersEvent.self, from: line)
                 update(\.providers, event.providers)
