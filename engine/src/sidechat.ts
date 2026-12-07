@@ -22,7 +22,7 @@
 // Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
 // devices.ts): key shapes, and the values of the secrets the engine knows, masked as it is given, then cut.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
@@ -831,7 +831,7 @@ async function askOffered(): Promise<Check> {
 		return { answers, at: -1 };
 	}
 	const gate = offeredGate();
-	if (gate !== undefined) asked = await atGate(gate, asked);
+	if (gate !== undefined) asked = await atGate(gate, asked).catch(() => asked);
 	for (const { provider, models } of asked) answers.set(provider, models);
 	if (providerChanges !== at) {
 		engine?.log("side chat: a check of the models offered, begun before a provider changed, is dropped and asked again");
@@ -923,7 +923,8 @@ function offeredGate(): string | undefined {
 		gateRefused = true;
 		return undefined;
 	}
-	return existsSync(file) ? file : undefined;
+	// A regular file alone (a link followed): a folder or anything else at its path is no gate.
+	return statSync(file, { throwIfNoEntry: false })?.isFile() === true ? file : undefined;
 }
 
 /**
@@ -933,7 +934,14 @@ function offeredGate(): string | undefined {
  * It holds a check after the providers answered and before their answers are kept, outside any commit.
  */
 async function atGate(file: string, asked: Awaited<ReturnType<Parts["offered"]>>): Promise<Awaited<ReturnType<Parts["offered"]>>> {
-	const lines = () => (existsSync(file) ? readFileSync(file, "utf8").split("\n").map((line) => line.trim()) : []);
+	// A read that fails, for any reason, is no gate: nothing is thrown out of the check.
+	const lines = () => {
+		try {
+			return readFileSync(file, "utf8").split("\n").map((line) => line.trim());
+		} catch {
+			return [];
+		}
+	};
 	const failed = lines().find((line) => line.startsWith("fail "))?.slice(5).trim();
 	const answered = asked.map((one) => (one.provider === failed ? { provider: one.provider, models: undefined } : one));
 	if (!lines().includes("hold") || existsSync(`${file}.started`)) return answered;

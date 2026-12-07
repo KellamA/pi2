@@ -806,6 +806,10 @@ try {
 	failChecksOf("demo");
 	await assert.rejects(c.call("conversation.configure", { id: sc, model: demoText }), { message: "pi² could not check what demo offers just now. Try again in a moment." });
 	openGate();
+	// A folder at the gate's path is no gate: the check goes on as without one.
+	mkdirSync(offeredGate);
+	assert.deepEqual(await c.call("sideChat.open", { projectId: A }), { id: sc, made: false }, "a check with a folder at the gate's path");
+	rmSync(offeredGate, { recursive: true });
 	assert.equal(chosenFor(A), undefined, "nothing stored by a choice refused");
 	// A thinking level alone: kept for the project by itself, the model still the orchestrator's, no model last picked.
 	await c.call("conversation.configure", { id: sc, thinkingLevel: "low" });
