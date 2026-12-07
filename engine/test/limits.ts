@@ -49,7 +49,7 @@ test("limits.refresh suppresses requests until the minimum interval ends", async
 });
 
 for (const privateFirst of [true, false]) {
-	for (const through of ["broadcast", "limits.refresh"] as const) {
+	for (const through of ["broadcast", "limits.refresh", ...(privateFirst ? ["reload"] as const : [])] as const) {
 		test(`${through} counts only visible limit runs (${privateFirst ? "visible run beyond the cap" : "private run beyond the cap"})`, async (t) => {
 			const home = mkdtempSync(join(tmpdir(), "pi2-limits-device-"));
 			const ids = Array.from({ length: 14 }, (_, i) => i + 1);
@@ -67,10 +67,18 @@ for (const privateFirst of [true, false]) {
 			});
 			const at = Date.now();
 			feature.limitEpisode!({ phase: "reached", at, episode: { provider: "fixture", providerName: "Fixture", since: at, until: at + 60_000, told: true, waiting: ids, runs: ids } });
-			const mac = through === "broadcast" ? latest : await feature.handlers!["limits.refresh"]!({});
+			let mac = latest;
+			if (through === "limits.refresh") mac = await feature.handlers!["limits.refresh"]!({});
+			if (through === "reload") {
+				await feature.stopping!();
+				const reopened = limits({} as never, engine);
+				t.after(() => reopened.stopping!());
+				mac = reopened.greeting!()[0];
+			}
 			assert.deepEqual([mac.notices[0].runs.length, mac.notices[0].more, mac.notices[0].waiting], [12, 2, 14]);
-			const wire = JSON.parse(forDevice(JSON.stringify(through === "broadcast" ? mac : { id: 1, result: mac }))!);
-			const notice = (through === "broadcast" ? wire : wire.result).notices[0];
+			const reply = through === "limits.refresh";
+			const wire = JSON.parse(forDevice(JSON.stringify(reply ? { id: 1, result: mac } : mac))!);
+			const notice = (reply ? wire.result : wire).notices[0];
 			assert.ok(notice, "a visible run is not lost just because it was after the Mac's cap");
 			assert.deepEqual(notice.runs.map((run: { conversationId: number }) => run.conversationId), visible.slice(0, 12));
 			assert.equal(notice.more, visible.length > 12 ? visible.length - 12 : undefined);

@@ -23,7 +23,7 @@ import { promisify } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { type ConversationId, createRegistry, Harness, MemoryStorage, type SubmissionId, type SubmissionRecord } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { allowsHiddenApproval, checkDeviceLists, deviceLogged, type DevicePath, HIDDEN_FROM_THE_PHONE, deviceMay, devicePlacement, type DeviceSession, MAX_TYPED_FROM_A_DEVICE, ONLY_FROM_THE_HELPER, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, PERSON_REQUESTS, typedRefusal } from "../src/answers.ts";
 import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
@@ -1105,7 +1105,9 @@ class Phone {
 		4: { title: "Ordinary", createdAt: 0, updatedAt: 0, access: "read" },
 		[sideId]: { title: "Side chat", createdAt: 0, updatedAt: 0, access: "read", sideChat: { projectId: "side" } },
 	};
-	sideChatFeature({} as never, { library: () => ({ conversations }), harness: () => harness, context: () => context } as Engine);
+	let lookupHarness = harness;
+	let libraryReads = 0;
+	sideChatFeature({} as never, { library: () => { libraryReads++; return { conversations }; }, harness: () => lookupHarness, context: () => context } as Engine);
 	await checkSideChat("every device-approved method declares its conversation parameters", () => {
 		const paramsOf = (answers as unknown as { deviceConversationParams?: (method: string) => unknown }).deviceConversationParams;
 		assert.ok(paramsOf, "answers.ts declares the conversation parameters");
@@ -1184,30 +1186,62 @@ class Phone {
 		});
 	}
 	ran.length = 0;
-	await checkSideChat("a live session unpaired while resolving a submission cannot read its status or reach the handler", async () => {
-		const submission = harness.submission.bind(harness);
-		let readStatus = false;
-		let fetching = false;
-		let release!: () => void;
-		const held = new Promise<void>((done) => { release = done; });
-		harness.submission = (async () => {
-			fetching = true;
-			await held;
-			return { status: async () => { readStatus = true; return { conversationId: 4 }; } };
-		}) as unknown as typeof harness.submission;
-		const request = deviceLine(liveSession, { id: 1, method: "withdraw", params: { submissionId: 50 } });
-		try {
-			await until("the live request starts its submission lookup", () => fetching);
-			await deviceRequests["devices.revoke"]!({ device: live.id }, mac);
-		} finally {
-			release();
-			await request;
-			harness.submission = submission;
-		}
-		assert.deepEqual(ran, [], "the handler did not run even though the owner was ordinary");
-		assert.equal(readStatus, false, "after unpairing the lookup stops before reading the submission's owner");
-		assert.equal((await entries()).findLast((entry) => entry.device === live.id && entry.method === "withdraw")?.why, "No such device is paired with this Mac.");
-	});
+	// The lookup uses its own in-memory harness so revocation can commit while the read waits.
+	const storage = new MemoryStorage();
+	const submissions = await Harness.open(storage, { registry: createRegistry(), models: createModels() }, context);
+	lookupHarness = submissions;
+	const stored = 50 as SubmissionId;
+	const missing = 51 as SubmissionId;
+	const reads: SubmissionId[] = [];
+	let ownerReads = 0;
+	let owner = sideId;
+	let beforeReturn: () => Promise<void> = async () => {};
+	storage.submission = async (id): Promise<SubmissionRecord | undefined> => {
+		reads.push(id);
+		await beforeReturn();
+		if (id !== stored) return undefined;
+		return { id, type: "input", status: "queued", get conversationId() { ownerReads++; return owner as unknown as ConversationId; } };
+	};
+	try {
+		const trace = async (submissionId: SubmissionId) => {
+			reads.length = 0;
+			assert.equal(await deviceSideChatRefusal("withdraw", { submissionId }), UNKNOWN_DEVICE_SUBMISSION);
+			return reads.slice();
+		};
+		const missingReads = await trace(missing);
+		const ownedReads = await trace(stored);
+		await checkSideChat("a missing submission and a side chat's submission each take one record read", () => {
+			assert.deepEqual({ missing: missingReads, owned: ownedReads }, { missing: [missing], owned: [stored] });
+		});
+		await checkSideChat("unpairing during the live submission record read stops owner and library lookup as well as the handler", async () => {
+			reads.length = 0;
+			ownerReads = libraryReads = 0;
+			owner = 4;
+			let fetching = false;
+			let release!: () => void;
+			const held = new Promise<void>((done) => { release = done; });
+			beforeReturn = async () => {
+				// Hold the read that supplies the owner: the only read now, the last of two before the fix.
+				if (reads.length !== ownedReads.length) return;
+				fetching = true;
+				await held;
+			};
+			const request = deviceLine(liveSession, { id: 1, method: "withdraw", params: { submissionId: stored } });
+			try {
+				await until("the live request waits for the submission record", () => fetching);
+				await deviceRequests["devices.revoke"]!({ device: live.id }, mac);
+			} finally {
+				release();
+				await request;
+			}
+			assert.deepEqual(ran, [], "the handler did not run even though the owner was ordinary");
+			assert.deepEqual({ ownerReads, libraryReads }, { ownerReads: 0, libraryReads: 0 });
+			assert.equal((await entries()).findLast((entry) => entry.device === live.id && entry.method === "withdraw")?.why, "No such device is paired with this Mac.");
+		});
+	} finally {
+		lookupHarness = harness;
+		await submissions.close(context);
+	}
 	await harness.commit(async (tx) => {
 		const doc = await tx.doc(Devices);
 		doc.devices = doc.devices.filter((device) => device.id !== live.id);

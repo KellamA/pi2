@@ -34,6 +34,7 @@ import {
 	InboxDoc,
 	ResetEntry,
 	section,
+	type SubmissionId,
 	type ToolExecutionApi,
 	type ToolExecutionResult,
 	type ToolRegistration,
@@ -846,10 +847,12 @@ export async function deviceSideChatRefusal(method: string, params: Record<strin
 			if (Array.isArray(value) && value.some(absent)) return UNKNOWN_DEVICE_CONVERSATION;
 		} else if (field === "submissionId") {
 			if (!isSubmissionId(value)) continue;
-			const submission = await running.harness().submission(value as never, running.context());
-			// The caller will send the eligibility refusal; don't read the status of a submission for this device now.
-			if (!stillPaired()) return undefined;
-			if (submission === undefined || absent((await submission.status(running.context())).conversationId)) return UNKNOWN_DEVICE_SUBMISSION;
+			// Read the record in a transaction with no writes. Looking up a handle then asking for its status
+			// would read the record twice only when it exists.
+			const submission = await running.harness().commit((tx) => tx.submission(value as SubmissionId), running.context());
+			if (!stillPaired()) return undefined; // The caller reports the device's ineligibility.
+			const owner = running.library().conversations[String(submission?.conversationId)];
+			if (submission === undefined || owner === undefined || isOpenSideChat(owner)) return UNKNOWN_DEVICE_SUBMISSION;
 		} else if (absent(value)) return UNKNOWN_DEVICE_CONVERSATION;
 	}
 	return undefined;
