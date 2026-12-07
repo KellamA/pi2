@@ -79,7 +79,7 @@ import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { toldTheDevice } from "../src/devices.ts";
-import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
+import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
 import * as answers from "../src/answers.ts";
@@ -3747,7 +3747,12 @@ class App extends EngineClient {
 const KEY_IN_AN_ISSUE = "sk-ant-api03-aKeyShapedStringInAnIssue0123456789";
 const ghState = join(work, "gh-1363.json");
 const ghShim = join(work, "gh-1363");
-writeFileSync(ghShim, `#!/bin/sh\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`, { mode: 0o755 });
+// With `<state>.diag` there, every gh fails saying what it holds, as gh says its own diagnostics.
+writeFileSync(
+	ghShim,
+	`#!/bin/sh\nif [ -f '${ghState}.diag' ]; then cat '${ghState}.diag' >&2; exit 1; fi\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`,
+	{ mode: 0o755 },
+);
 {
 	const at = "2026-12-01T10:00:00Z";
 	const issue = {
@@ -6112,6 +6117,23 @@ try {
 		const showLogged = (await logOf(phone.id)).filter((entry) => entry.method === "github.show");
 		assert.ok(!showLogged.some((entry) => entry.outcome !== "refused"), "reading, so a read is not logged, done or failed");
 		assert.ok(showLogged.some((entry) => entry.path === "relay" && entry.why === ONLY_ON_THE_MAC), "one the table refuses is, as every refusal of the table is");
+		// What gh said stays on the Mac (#1363's security read): a read a device asked for that gh failed is answered in fixed
+		// words, and so is the `github` event that publishes the failure, to a device; the Mac's app keeps gh's own words.
+		const diagnostic = "error connecting to https://ghe.internal.example:8443/api/graphql from /Users/someone/secret-folder/.config/gh";
+		writeFileSync(`${ghState}.diag`, diagnostic);
+		const troubleFrom = remote.sessionLines.get(session)!.length;
+		assert.equal((await show({ projectId: widgets.id, number: 3 })).error, GITHUB_TROUBLE.unreachable, "GitHub out of reach, in fixed words");
+		const macTrouble = await app.until("the Mac's listing in trouble", () => app.events.github?.projects?.[widgets.id]?.error);
+		assert.ok(String(macTrouble).includes("ghe.internal.example"), "the Mac's app is told what gh said");
+		const phoneTrouble = await until("the phone's github event in trouble", () =>
+			remote.sessionLines.get(session)!.slice(troubleFrom).findLast((line) => line.event === "github" && line.projects?.[widgets.id]?.error != null),
+		);
+		assert.deepEqual([phoneTrouble.projects[widgets.id].state, phoneTrouble.projects[widgets.id].error], ["unreachable", GITHUB_TROUBLE.unreachable], "the event, in the same words");
+		writeFileSync(`${ghState}.diag`, "HTTP 403: Resource protected by SAML enforcement (https://ghe.internal.example/orgs/x) see /Users/someone/.config/gh/hosts.yml");
+		assert.equal((await show({ projectId: widgets.id, number: 7, pull: true })).error, GITHUB_TROUBLE.refused, "GitHub's refusal, in fixed words");
+		rmSync(`${ghState}.diag`);
+		assert.ok(!/ghe\.internal|\/Users\/someone/.test(JSON.stringify(remote.sessionLines.get(session)!.slice(troubleFrom))), "neither the address nor the path reached the phone");
+		await until("engine.log keeps what gh said", () => /remote: a device's github\.show failed:.*ghe\.internal\.example/.test(engineLog));
 		// At most GITHUB_READS_PER_MINUTE a minute from one phone, counted before the work, read or refused; the other's own.
 		while (reads < GITHUB_READS_PER_MINUTE) await show({ projectId: bare.id, number: 3 });
 		const readsBefore = ghCalls().length;

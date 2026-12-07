@@ -54,6 +54,7 @@ import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, deviceP
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
 import { providersEvent } from "./defaultmodel.ts";
+import { GhError } from "./github.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -970,6 +971,7 @@ export function forDevice(line: string): string | null {
 			else if (fields.event === "limits") hideSideChatLimits(fields);
 			else if (fields.event === "branches") hideSideChatBranches(fields);
 			else if (fields.event === "recovery") hideSideChatRecovery(fields);
+			else if (fields.event === "github") githubTroubleInWords(fields);
 		} else {
 			if (!Object.hasOwn(fields, "id") || !(Object.hasOwn(fields, "result") || Object.hasOwn(fields, "error"))) return null;
 			// limits.refresh returns the same view as the event, with an event name of its own.
@@ -1311,6 +1313,39 @@ function loggedSpent(device: string, now = Date.now()): void {
 	loggedRan.set(device, [...(loggedRan.get(device) ?? []), now].slice(-LOGGED_PER_MINUTE));
 }
 
+/**
+ * What a device is told of GitHub's trouble on the Mac, by its kind (#1363's security read): fixed words a person can act
+ * on, never what `gh` said, which can name an address or a path of the Mac. The Mac's app and engine.log keep `gh`'s own.
+ */
+export const GITHUB_TROUBLE: Readonly<Record<string, string>> = {
+	rate_limited: "GitHub's rate limit is reached for your Mac's sign-in. Try again later.",
+	signed_out: "Your Mac is not signed in to GitHub. Sign in on the Mac, then try again.",
+	unreachable: "Your Mac cannot reach GitHub now. Try again later.",
+	unclear: "GitHub did not answer your Mac clearly. Try again.",
+	refused: "GitHub did not give your Mac this issue or pull request. Look on the Mac for why.",
+};
+
+/**
+ * A device's `github.show` that failed: a failure of `gh` in GITHUB_TROUBLE's words, said in engine.log with what `gh`
+ * said; the engine's own words (no repository attached, an unknown project, issue or pull request) as they are.
+ */
+function githubShowRefusal(error: unknown): { error: string } {
+	if (!(error instanceof GhError)) return refusal(error);
+	log("remote: a device's github.show failed:", error.message);
+	return { error: GITHUB_TROUBLE[error.kind] ?? GITHUB_TROUBLE.unclear! };
+}
+
+/** The `github` event for a device: each project's trouble in GITHUB_TROUBLE's words by its state, never `gh`'s own. */
+function githubTroubleInWords(fields: Record<string, unknown>): void {
+	const projects = recordOf(fields.projects);
+	if (projects === undefined) return;
+	for (const project of Object.values(projects)) {
+		const listed = recordOf(project);
+		if (listed === undefined || listed.error == null) continue;
+		listed.error = GITHUB_TROUBLE[String(listed.state)] ?? GITHUB_TROUBLE.unclear!;
+	}
+}
+
 /** What a device is told when it would make a model the default for new agents that the Mac does not offer now (#1363). */
 export const MODEL_NOT_OFFERED = "That model is not one your Mac offers now. Choose one it offers, or choose it on the Mac.";
 
@@ -1507,7 +1542,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = refusal(error);
+		const refused = method === "github.show" ? githubShowRefusal(error) : refusal(error);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
 		if (logged) await writeLog("failed", refused.error);
 		answerOnce(refused);
