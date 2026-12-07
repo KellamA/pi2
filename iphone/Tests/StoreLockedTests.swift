@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import OSLog
+import RemoteKit
 import Testing
 import UIKit
 @testable import pi2
@@ -16,12 +17,26 @@ struct StoreLockedTests {
     final class Phone: @unchecked Sendable {
         private let lock = NSLock()
         private var isLocked = false
+        private var blockedFile: String?
         /// Reads that fail before the phone reads files again, as one unlocked just after a read.
         private var failing = 0
 
         var locked: Bool {
             get { lock.withLock { isLocked } }
-            set { lock.withLock { isLocked = newValue } }
+            set {
+                lock.withLock {
+                    isLocked = newValue
+                    blockedFile = nil
+                }
+            }
+        }
+
+        /// The lock arrived during the reads, just before this file.
+        func lock(whileReading name: String) {
+            lock.withLock {
+                isLocked = true
+                blockedFile = name
+            }
         }
 
         func failNext(_ count: Int) { lock.withLock { failing = count } }
@@ -29,7 +44,7 @@ struct StoreLockedTests {
         /// A file's bytes, as iOS gives them: none while the phone is locked, with the error a protected file gives.
         func read(_ url: URL) throws -> Data {
             let refused = lock.withLock {
-                if isLocked { return true }
+                if isLocked, blockedFile == nil || blockedFile == url.lastPathComponent { return true }
                 guard failing > 0 else { return false }
                 failing -= 1
                 return true
@@ -87,7 +102,7 @@ struct StoreLockedTests {
     }
 
     /// Fills the store as an unlocked phone leaves it: the Mac's last state, an Outbox item, a notice the extension
-    /// kept, and a state shown. Answers each file's bytes.
+    /// kept, a state shown and an item remembered. Answers each file's bytes.
     func fill() throws -> [String: Data] {
         let store = launch()
         let bytes = [UInt8(1)] + Array(repeating: UInt8(0), count: 15)
@@ -100,9 +115,13 @@ struct StoreLockedTests {
         store.take(lines: line(["event": "projects", "projects": [["id": "p-1", "name": "A project"]]]))
         try Outbox(store: store, now: { [clock] in clock.date }).add("submit", ["id": 9, "text": "Written on the train"])
         #expect(store.takeState(number: 7))
+        var memory = RelayItemMemory()
+        let item = RelayMailItem(from: .mac, id: .random(), item: Data(), presence: false)
+        #expect(memory.remember(item, at: Int64(clock.date.timeIntervalSince1970 * 1_000)))
+        try store.setItemMemory(memory)
         store.close()
         let files = try files()
-        #expect(files.keys.sorted() == [PhoneStore.cacheFile, StoreManifest.file, PhoneStore.noticesFile, PhoneStore.outboxFile].sorted())
+        #expect(Set(files.keys) == [PhoneStore.cacheFile, StoreManifest.file, PhoneStore.noticesFile, PhoneStore.outboxFile, PhoneStore.memoryFile])
         return files
     }
 
@@ -160,6 +179,7 @@ struct StoreLockedTests {
         #expect(store.cache.events.map(\.kind) == ["projects"])
         #expect(store.outbox.map(\.summary) == ["Written on the train"])
         #expect(store.notices.map(\.body) == ["Which branch?"])
+        #expect(store.itemMemory.count == 1)
         store.close()
     }
 
@@ -174,7 +194,7 @@ struct StoreLockedTests {
         #expect(store.folder.exists)
 
         phone.locked = false
-        #expect(store.sweep() == [.cache, .outbox, .notices])
+        #expect(store.sweep() == Set(StorePart.allCases))
         #expect(!store.folder.exists)
         #expect(store.lastWipe == .expired)
     }
@@ -194,7 +214,7 @@ struct StoreLockedTests {
         phone.locked = false
         center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
         #expect(await Wait.until { !swept.parts.isEmpty })
-        #expect(swept.parts == [[.cache, .outbox, .notices]])
+        #expect(swept.parts == [Set(StorePart.allCases)])
         #expect(store.isRead && !store.folder.exists)
     }
 
@@ -368,13 +388,13 @@ struct StoreLockedTests {
 
     /// A store read while the phone was unlocked, which has locked since, is not opened (#1254, item 32): its parts are
     /// there and do not read, and taken for empty they would be written over, the Outbox with only what is added next.
-    @Test func aStoreReadThenLockedIsNotOpened() throws {
+    @Test(arguments: [false, true]) func aStoreReadThenLockedIsNotOpened(onlyMemoryUnreadable: Bool) throws {
         defer { cleanUp() }
         let before = try fill()
         let store = launch()
         #expect(store.isRead)
 
-        phone.locked = true
+        if onlyMemoryUnreadable { phone.lock(whileReading: PhoneStore.memoryFile) } else { phone.locked = true }
         #expect(store.open(key: key, noticePairing: pairing, pushInbox: inbox).unreadable.isEmpty)
         #expect(!store.isOpen, "its parts do not read: not opened")
         #expect(store.lastWipe == nil)
@@ -390,6 +410,7 @@ struct StoreLockedTests {
         #expect(store.cache.events.map(\.kind) == ["projects"])
         #expect(store.outbox.map(\.summary) == ["Written on the train"])
         #expect(store.notices.map(\.body) == ["Which branch?"])
+        #expect(store.itemMemory.count == 1)
         store.close()
 
         // A store read new, then locked, still opens: it has no part to write over.
@@ -423,8 +444,8 @@ struct StoreLockedTests {
         }
         #expect(widgets.file.read() != nil)
 
-        #expect(store.open(key: SymmetricKey(size: .bits256), noticePairing: pairing).unreadable == [.cache, .outbox, .notices])
-        #expect(swept.parts == [[.cache, .outbox, .notices]])
+        #expect(store.open(key: SymmetricKey(size: .bits256), noticePairing: pairing).unreadable == Set(StorePart.allCases))
+        #expect(swept.parts == [Set(StorePart.allCases)])
         #expect(widgets.file.read() == nil, "the widgets' file goes with the cache")
         #expect(store.sweep().isEmpty, "and nothing is reported again")
         store.close()
