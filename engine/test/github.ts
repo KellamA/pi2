@@ -20,7 +20,18 @@ const service = testKeychain(`dev.pi2.credentials.test-github-${process.pid}`);
 const state = join(ghFolder, "state.json");
 const shim = join(ghFolder, "gh");
 // Each says its process id first, which `exec` keeps, so that the test can wait for the last of them to end (#707).
-writeFileSync(shim, `#!/bin/sh\necho $$ >> '${state}.started'\nGH_STAND_IN_STATE='${state}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`, { mode: 0o755 });
+const mergeGate = join(ghFolder, "merge-check");
+writeFileSync(shim, `#!/bin/sh
+echo $$ >> '${state}.started'
+if [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = 2 ] && [ -d '${mergeGate}' ]; then
+    # The first view precedes requireSwitch; the second precedes the write intent.
+    if mkdir '${mergeGate}/first' 2>/dev/null; then :
+    elif mkdir '${mergeGate}/second' 2>/dev/null; then
+        while [ -d '${mergeGate}' ] && [ ! -f '${mergeGate}/go' ]; do sleep 0.05; done
+    fi
+fi
+GH_STAND_IN_STATE='${state}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
+`, { mode: 0o755 });
 const empty = () => ({ defaultBranch: "main", issues: [], pulls: [], labels: [], next: 1 });
 writeFileSync(state, JSON.stringify({ repos: { "example/widgets": empty(), "example/other": empty() } }));
 
@@ -368,6 +379,19 @@ try {
 	await decide("deny");
 	refusal(await pending, /The person declined this action/);
 	assert.equal(widgets().pulls[0].state, "OPEN", "refused when the switch says ask");
+	await client.call("projects.set", { id: projectId, settings: { withoutAsking: { merge: true } } });
+	mkdirSync(mergeGate);
+	const drifted = client.work(parent, "merge", { id: 2 });
+	try {
+		await until("the second pull request read, after the switch check", () => existsSync(join(mergeGate, "second")));
+		await client.call("projects.set", { id: projectId, settings: { withoutAsking: { merge: false } } });
+	} finally {
+		writeFileSync(join(mergeGate, "go"), "");
+	}
+	refusal(await drifted, /The project's permission changed/);
+	assert.equal(widgets().pulls[0].state, "OPEN", "merge refused before any GitHub effect");
+	assert.ok(!calls().some(({ args }) => args[0] === "pr" && args[1] === "merge"));
+	step("a merge switch turned off after preflight refuses in the intent commit, before anything goes to GitHub");
 	await client.call("projects.set", { id: projectId, settings: { withoutAsking: { merge: true } } });
 	const merged = await client.work(parent, "merge", { id: 2 });
 	assert.equal(merged.text, "Merged pull request #2 “Blue widgets”.");

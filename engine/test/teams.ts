@@ -32,8 +32,10 @@ import { defaultProjectSettings, type Project, projects, Projects, type Projects
 import { Changes, CHANGED_SINCE, checkOp, inverseOf, opWidens, record, undoIn } from "../src/changes.ts";
 import { copy, lowerForMove, movePlan, MOVE_REVIEW, teamFieldWidens } from "../src/reach.ts";
 import { admit, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
+import { projectTools } from "../src/projecttools.ts";
 import { Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
+import { Memory } from "../src/knowledge.ts";
 import { checkWriterIn, Work } from "../src/work.ts";
 import { listNamed, projectNamed, summarize, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
 import { forDevice } from "../src/remote.ts";
@@ -463,10 +465,44 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	tree.teams[T4].withoutAsking.fileWork = false;
 	await assert.rejects(checkWriterIn(inTx, "p1", worker, "file", writing, false), { message: PERMISSION_CHANGED });
 	tree.teams[T4].withoutAsking.fileWork = true;
+	delete tree.members.worker;
+	assert.equal(await switchHoldsIn(inTx, 20, "fileWork"), true, "placement drift cannot be caught by a switch refusal");
+	await assert.rejects(checkWriterIn(inTx, "p1", worker, "file", writing, false), { message: PERMISSION_CHANGED }, "even a move to another team sharing the same list refuses");
+	tree.teams[T1].withoutAsking.fileWork = true;
 	tree.members.worker = T2;
-	await assert.rejects(checkWriterIn(inTx, "p1", worker, "file", writing, false), { message: PERMISSION_CHANGED });
+	assert.equal(await switchHoldsIn(inTx, 20, "fileWork"), true);
+	await assert.rejects(checkWriterIn(inTx, "p1", worker, "file", writing, false), { message: PERMISSION_CHANGED }, "the new team's list is not the call's list");
+	tree.teams[T1].withoutAsking.fileWork = false;
 	tree.members.worker = T4;
 	step("a switch turned off between preflight and commit refuses; an approval belongs to one task; membership and action kind are separate checks");
+
+	// Run the actual tools, not just their shared gate. The second commit starts after permission has narrowed.
+	{
+		const toolHost = { ...host, meta: (id: number) => docs.get(Library).conversations[id], agentOf: () => docs.get(Agents).agents.orch } as Host;
+		const tools = projectTools(toolHost, engine);
+		for (const [toolName, key, args] of [
+			["project_agents", "makeAgents", { action: "make", settings: { name: "Do not make" } }],
+			["project_rules", "addRules", { action: "add", text: "Do not add" }],
+		] as const) {
+			settings.withoutAsking[key] = true;
+			await committed();
+			let commits = 0;
+			const api = {
+				conversationId: 10, taskId: `task:${toolName}`, callId: `call:${toolName}`,
+				snapshot: async () => undefined,
+				commit: async (edit: (tx: never) => Promise<unknown>) => {
+					if (++commits === 2) settings.withoutAsking[key] = false;
+					return edit({ doc: async (token: unknown) => docs.get(token) ?? { results: {} } } as never);
+				},
+			} as never;
+			const tool = tools.find((one) => one.name === toolName)!;
+			const value = await tool.execute(args as never, api, BACKGROUND_CONTEXT);
+			assert.equal(commits, 2, `${toolName}: preflight and writing commit`);
+			assert.deepEqual(value, { output: [{ type: "text", text: PERMISSION_CHANGED }], isError: true }, `${toolName}: the writing commit refuses switch drift`);
+			settings.withoutAsking[key] = true;
+		}
+		step("project_agents make and project_rules add both refuse switch drift in their own writing commits");
+	}
 
 	const moved = copy(tree.teams[T2]) as Team;
 	moved.above = T4;
@@ -474,11 +510,12 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	moved.withoutAsking = await lowerForMove(inTx, T2, T4);
 	assert.equal(moved.withoutAsking.fileWork, false);
 	const plan = await movePlan(inTx, { projectId: "p1", teams: [moved] });
-	const ancestor = plan.find((change) => change.kind === "team" && change.id === T4)!;
-	assert.equal(ancestor.widens, true);
+	const ancestor = plan.find((change) => change.kind === "team" && change.id === T4);
+	assert.ok(ancestor?.widens, "the destination ancestor gains the moved team's lists");
 	for (const action of ["read", "file", "note"] as const) assert.ok(ancestor.after?.[action].includes("gh:acme/pixel"));
 	assert.ok(!ancestor.after?.ownerActions.includes("gh:acme/pixel"));
 	assert.equal((await storedProjectTeamsIn(inTx, "p1")).entry!.teams[T2]!.above, T1, "planning is read-only");
+	assert.equal(await checkOp(inTx, "p1", { kind: "team.change", teamId: T2, fields: [{ name: "above", before: T1, after: T4 }] }), MOVE_REVIEW, "an Undo cannot apply the residual gain");
 	step("moves lower latent switches and show residual folder, list and destination ancestor gains for confirmation");
 
 	docs.set(Changes, { projects: {}, next: 1 });
@@ -505,7 +542,15 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	await assert.rejects(undoIn(inTx, made.id, { ...worker, callId: "undo" }, worker), { message: "The person must allow this Undo first." });
 	await undoIn(inTx, made.id, person, person);
 	assert.equal((await storedTeamIn(inTx, T1))?.withoutAsking.fileWork, true);
-	assert.equal(await checkOp(inTx, "p1", { kind: "agent.change", id: "web", fields: [] }), "Web leads a team now, so this was not undone. Change it by hand.");
+	docs.set(Memory, { agents: {} });
+	for (const op of [
+		{ kind: "agent.make", agent: docs.get(Agents).agents.web },
+		{ kind: "agent.change", id: "web", fields: [] },
+		{ kind: "agent.remove", id: "web" },
+		{ kind: "agent.restore", id: "web" },
+	] as const) {
+		assert.equal(await checkOp(inTx, "p1", op.kind === "agent.change" ? { ...op, fields: [...op.fields] } : op), "Web leads a team now, so this was not undone. Change it by hand.", op.kind);
+	}
 	assert.equal(await checkOp(inTx, "p1", { kind: "agent.remove", id: "worker", team: T2 }), MOVE_REVIEW);
 	step("typed Undo is classified, refuses drift, inactive teams and lead or membership changes, and records its inverse");
 
@@ -1684,7 +1729,8 @@ try {
 	client = await startAgain();
 	await client.call("conversation.open", { id: made.conversation });
 	await settingsCall({ action: "undo", change: changeId });
-	await client.until("the tool's widening Undo card", () => client.events.needs?.items.find((item: any) => item.kind === "reach" && item.change?.undoes === changeId));
+	const pending = (await client.call("needs.list", { projectId: made.id })).items as any[];
+	assert.ok(pending.some((item) => item.kind === "reach" && item.change?.undoes === changeId), "the tool's widening Undo card");
 	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, false);
 	await client.call("changes.undo", { id: changeId });
 	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, true);
