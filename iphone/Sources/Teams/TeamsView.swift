@@ -60,35 +60,38 @@ struct TeamsList: View {
 /// and the needs-you count in a badge at the end.
 struct TeamsRowLabel: View {
     let row: TeamsScreenRow
-    @ScaledMetric(relativeTo: .body) private var step = 16.0
+    /// One step in, the same at every text size: at the largest, the words need the width more.
+    private static let step: CGFloat = 16
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             AgentMark(name: row.name, color: row.color, size: 28)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
             VStack(alignment: .leading, spacing: 2) {
-                // The marks beside the name while they fit, under it at the largest text sizes.
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) { name; marks }
-                    VStack(alignment: .leading, spacing: 2) {
-                        name
-                        HStack(spacing: 6) { marks }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    // The marks beside the name while they fit, under it at the largest text sizes.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) { name; marks }
+                        VStack(alignment: .leading, spacing: 2) {
+                            name
+                            HStack(spacing: 6) { marks }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if let badge = row.badge {
+                        Text("\(badge)")
+                            .font(.footnote.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 1)
+                            .background(.orange, in: Capsule())
                     }
                 }
                 Text(row.activity).font(.subheadline).foregroundStyle(.secondary)
                 Text(row.spend).font(.subheadline).foregroundStyle(.tertiary)
             }
-            Spacer(minLength: 4)
-            if let badge = row.badge {
-                Text("\(badge)")
-                    .font(.footnote.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 1)
-                    .background(.orange, in: Capsule())
-            }
         }
-        .padding(.leading, CGFloat(row.indent) * step)
+        .padding(.leading, CGFloat(row.indent) * Self.step)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(row.spoken)
     }

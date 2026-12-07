@@ -286,6 +286,13 @@ struct TeamsScreenShots {
         try await PairingShots.shoot("teams-switch", [.light, .dark]) { Form { TeamsPreviewSection() }.environment(settings) }
         try await PairingShots.shoot("teams-turn-on", [.light]) { Form { TeamsPreviewSection(asking: .turnOn) }.environment(settings) }
         try await PairingShots.shoot("teams-turn-off", [.light]) { Form { TeamsPreviewSection(asking: .turnOff(leads: 3)) }.environment(settings) }
+
+        let (refused, wire) = try await TeamsScreenTests.session(TeamsScreenTests.event())
+        wire.refusals["teams.setPreview"] = "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any."
+        let control = TeamsPreviewSwitch(session: refused)
+        await control.confirmed(try #require(control.toggled(false)))
+        try await PairingShots.shoot("teams-switch-refused", [.light]) { Form { TeamsPreviewSection() }.environment(refused) }
+
         settings.connection = .outOfReach(lastSeen: Date(timeIntervalSinceNow: -40 * 60))
         try await PairingShots.shoot("teams-switch-out-of-reach", [.light]) { Form { TeamsPreviewSection() }.environment(settings) }
     }
