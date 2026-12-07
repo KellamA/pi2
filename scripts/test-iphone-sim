@@ -104,6 +104,10 @@ create)
 bootstatus)
 	[[ ! -f $(dirname "$LOG")/boot-hangs ]] || { touch "$(dirname "$LOG")/boot-started"; hang boot-pid; }
 	touch "$(dirname "$LOG")/boot-started"
+	# With $T/boot-waits-for, it ends only once the file of the case that file names is there (ten seconds at most).
+	if [[ -f $(dirname "$LOG")/boot-waits-for ]]; then
+		for _ in $(seq 100); do [[ -f $(dirname "$LOG")/$(cat "$(dirname "$LOG")/boot-waits-for") ]] && break; /bin/sleep 0.1; done
+	fi
 	[[ ! -f $(dirname "$LOG")/boot-fails ]] || { echo "Unable to boot device in current state: Creating" >&2; exit 149; }
 	# launchd_sim reads the overrides at boot, not when asked to list its jobs later.
 	file="$LAUNCHD_TMP/com.apple.CoreSimulator.SimDevice.$2/disabled.plist"
@@ -164,24 +168,43 @@ EOF
 # with the status in $T/xcodebuild-status, if there is one; a build ends with the status in $T/build-status. With
 # $T/build-waits-for-boot, build-for-testing waits up to ten seconds for a boot to have started, and writes down that
 # it saw one: the boot was going while it built. A Release build ends with the status in $T/release-status, says
-# "release build output", and with $T/release-hangs never ends; with $T/run-waits-for-release, a run of tests waits up
-# to ten seconds for a Release build to have started, and writes down that it saw one.
+# "release build output", writes down its process group in $T/release-group, and with $T/release-hangs never ends;
+# with $T/release-removes-log it removes its own log as it ends. With $T/run-waits-for-release, a run of tests waits up
+# to ten seconds for a Release build to have started, and writes down that it saw one; with $T/tests-hang it never
+# ends. $T/order makes the two finish in an order, each waiting up to ten seconds on the other and writing down what
+# it saw: release-first (the Release build ends once the run has started, the run once the Release build has ended)
+# or tests-first (the run ends once the Release build has started, the Release build once the run has ended).
 cat >"$T/bin/xcodebuild" <<'EOF'
 #!/bin/bash
 printf -v line ' %q' "$@"
 printf 'xcodebuild%s\n' "$line" >>"$LOG"
 here=$(dirname "$LOG")
+order=$(cat "$here/order" 2>/dev/null)
+await() { local _; for _ in $(seq 100); do [[ -f $here/$1 ]] && return 0; /bin/sleep 0.1; done; return 1; }
 if [[ $1 == build && " $* " == *" -configuration Release "* ]]; then
 	touch "$here/release-started"
 	echo "release build output"
+	ps -o pgid= -p $$ | tr -d ' ' >"$here/release-group"
 	if [[ -f $here/release-hangs ]]; then echo $$ >"$here/release-pid"; exec /bin/sleep 600; fi
+	if [[ $order == release-first ]] && await tests-started && [[ ! -f $here/tests-ended ]]; then
+		echo "the Release build ended while the tests ran" >>"$LOG"
+	fi
+	if [[ $order == tests-first ]] && await tests-ended; then echo "the Release build ran on after the tests" >>"$LOG"; fi
+	if [[ -f $here/release-removes-log ]]; then
+		for argument in "$@"; do [[ $previous == -derivedDataPath ]] && rm -f "${argument%/Release}/Logs/iphone-sim-release-build.log"; previous=$argument; done
+	fi
+	touch "$here/release-ended"
 	exit "$(cat "$here/release-status" 2>/dev/null || echo 0)"
 fi
-if [[ $1 == test-without-building && -f $here/run-waits-for-release ]]; then
-	for _ in $(seq 100); do
-		[[ -f $here/release-started ]] && { echo "tests run while the Release build goes" >>"$LOG"; break; }
-		/bin/sleep 0.1
-	done
+if [[ $1 == test-without-building ]]; then
+	touch "$here/tests-started"
+	if [[ -f $here/tests-hang ]]; then echo $$ >"$here/tests-pid"; exec /bin/sleep 600; fi
+	if [[ -f $here/run-waits-for-release ]] && await release-started; then echo "tests run while the Release build goes" >>"$LOG"; fi
+	if [[ $order == release-first ]] && await release-ended; then echo "the tests ran on after the Release build" >>"$LOG"; fi
+	if [[ $order == tests-first ]] && await release-started && [[ ! -f $here/release-ended ]]; then
+		echo "the tests ended while the Release build ran" >>"$LOG"
+	fi
+	touch "$here/tests-ended"
 fi
 if [[ $1 == build-for-testing && -f $here/build-waits-for-boot ]]; then
 	for _ in $(seq 100); do
@@ -866,7 +889,10 @@ expect_no_log "simctl delete"
 
 # test --with-release-build (#1434): the Release build build --release makes, started once the tests are built, in a
 # derived-data folder of its own inside theirs, made while they run, its output shown after theirs; the run fails when
-# either fails, and the build is stopped when the run ends otherwise.
+# either fails, with the tests' or the set-up's status first. On every catchable end (a boot given up, TERM) it is ended
+# the same way: waited for if it has ended, else its process group stopped, and its status and output shown.
+clear_marks() { rm -f "$T"/release-* "$T"/tests-* "$T/order" "$T/boot-started" "$T/boot-waits-for" "$T/run-waits-for-release"; }
+release_log=$T/scratch/iphone-build/Logs/iphone-sim-release-build.log
 run "create for the Release build beside the tests" create pi2-beside
 expect_status 0
 US=$(cat "$records/pi2-beside/udid" 2>/dev/null)
@@ -885,34 +911,119 @@ expect_log "id=$US -derivedDataPath $T/scratch/iphone-build/Release -packageCach
 expect_out "iphone-sim: the Release build, made beside the tests:"
 expect_out "release build output"
 expect_err "the Release build starts beside the tests"
-[[ -f $T/scratch/iphone-build/Logs/iphone-sim-release-build.log ]] || fail "kept no log of the Release build"
-rm -f "$T/run-waits-for-release" "$T/release-started"
+[[ -f $release_log ]] || fail "kept no log of the Release build"
+[[ $(cat "$T/release-group" 2>/dev/null) != "$(ps -o pgid= -p $$ | tr -d ' ')" ]] || fail "the Release build ran in the test's own process group"
+clear_marks
+# Both orders of finishing, each case seeing the other still going.
+echo release-first >"$T/order"
+run "test when the Release build beside ends first" test pi2-beside --with-release-build
+expect_status 0
+expect_log "the Release build ended while the tests ran"
+expect_log "the tests ran on after the Release build"
+expect_out "release build output"
+clear_marks
+echo tests-first >"$T/order"
 echo 65 >"$T/release-status"
-run "test when the Release build beside fails" test pi2-beside --with-release-build
+run "test when the tests end first and the Release build beside then fails" test pi2-beside --with-release-build
 expect_status 65
+expect_log "the tests ended while the Release build ran"
+expect_log "the Release build ran on after the tests"
 expect_err "the Release build failed (exit 65)"
-expect_log "xcodebuild test-without-building"
+expect_out "release build output"
+clear_marks
 rm "$T/release-status"
 echo 66 >"$T/xcodebuild-status"
 run "test when the tests fail and the Release build beside passes" test pi2-beside --with-release-build
 expect_status 66
 expect_out "release build output"
 rm "$T/xcodebuild-status"
+clear_marks
 echo 67 >"$T/build-status"
 run "test when the tests' build fails, with the Release build beside" test pi2-beside --with-release-build
 expect_status 67
 expect_no_log "-configuration Release"
-rm "$T/build-status" "$T/release-started"
-run "shut it down before the boot fails beside a Release build" shutdown pi2-beside
+rm "$T/build-status"
+clear_marks
+# Output that cannot be shown fails the run, and so does a log that cannot be written.
+touch "$T/release-removes-log"
+run "test when the Release build's output is gone" test pi2-beside --with-release-build
+expect_status 1
+expect_err "the Release build's output could not be shown from $release_log"
+clear_marks
+mkdir -p "$(dirname "$release_log")" && : >"$release_log" && chmod 400 "$release_log"
+run "test when the Release build's log cannot be written" test pi2-beside --with-release-build
+expect_status 1
+expect_err "the Release build failed (exit 1)"
+expect_log "xcodebuild test-without-building"
+expect_no_log "-configuration Release"
+chmod 600 "$release_log"
+clear_marks
+# A boot given up: the set-up's status, and the Release build's, which had ended, with its output.
+run "shut it down before the boot fails beside a Release build that fails" shutdown pi2-beside
 expect_status 0
-touch "$T/boot-fails" "$T/release-hangs"
-run "test when the boot fails with the Release build beside" test pi2-beside --with-release-build
+touch "$T/boot-fails"
+echo release-ended >"$T/boot-waits-for"
+echo 65 >"$T/release-status"
+run "test when the boot fails after the Release build beside failed" test pi2-beside --with-release-build
 expect_status 1
 expect_err "could not boot $US"
+expect_err "the Release build failed (exit 65)"
+expect_out "release build output"
+expect_no_log "test-without-building"
+rm "$T/release-status"
+clear_marks
+# And one that had not ended: its whole process group stopped, its output shown.
+touch "$T/release-hangs"
+echo release-pid >"$T/boot-waits-for"
+run "test when the boot fails with the Release build beside still going" test pi2-beside --with-release-build
+expect_status 1
+expect_err "could not boot $US"
+expect_err "stopping the Release build beside the tests, which had not ended"
+expect_out "release build output"
 expect_no_log "test-without-building"
 [[ -f $T/release-pid ]] || fail "no Release build was started"
 ! kill -0 "$(cat "$T/release-pid" 2>/dev/null)" 2>/dev/null || fail "the Release build was left running when the run stopped"
-rm -f "$T/boot-fails" "$T/release-hangs" "$T/release-pid" "$T/release-started" "$T/boot-started"
+! kill -0 -- "-$(cat "$T/release-group" 2>/dev/null)" 2>/dev/null || fail "a process of the Release build's group was left running"
+rm -f "$T/boot-fails"
+clear_marks
+# TERM to the script while the tests run and the Release build goes: both stopped, nothing of the case left running.
+touch "$T/release-hangs" "$T/tests-hang"
+cases=$((cases + 1))
+case_name="TERM to test with the Release build beside"
+: >"$LOG"
+(cd "$T" && exec env PATH="$T/bin:$PATH" HOME="$T/home" PI2_SCRATCH="$T/scratch" TMPDIR="$T/scratch" LOG="$LOG" DEVICES="$DEVICES" \
+	"$sim" test pi2-beside --with-release-build) >"$T/out" 2>"$T/err" &
+script=$!
+for _ in $(seq 200); do [[ -s $T/tests-pid && -s $T/release-pid ]] && break; /bin/sleep 0.1; done
+[[ -s $T/tests-pid && -s $T/release-pid ]] || fail "the run and the Release build did not both start"
+kill -TERM "$script"
+wait "$script"
+status=$?
+expect_status 143
+expect_out "release build output"
+expect_err "stopping the Release build beside the tests"
+for pid in "$script" "$(cat "$T/tests-pid")" "$(cat "$T/release-pid")"; do
+	! kill -0 "$pid" 2>/dev/null || fail "process $pid of the case was left running"
+done
+! kill -0 -- "-$(cat "$T/release-group" 2>/dev/null)" 2>/dev/null || fail "a process of the Release build's group was left running"
+clear_marks
+# Links where the Release build or its log would go: refused before anything is built, nothing written through them.
+mkdir -p "$T/elsewhere-release"
+echo "not to be truncated" >"$T/elsewhere-log"
+for link in Release Logs Logs/iphone-sim-release-build.log; do
+	rm -rf "${T:?}/scratch/iphone-build/$link"
+	if [[ $link == Release ]]; then ln -s "$T/elsewhere-release" "$T/scratch/iphone-build/$link"
+	elif [[ $link == Logs ]]; then ln -s "$T/elsewhere-release" "$T/scratch/iphone-build/$link"
+	else mkdir -p "$T/scratch/iphone-build/Logs" && ln -s "$T/elsewhere-log" "$T/scratch/iphone-build/$link"; fi
+	run "test with the Release build beside, and $link a link" test pi2-beside --with-release-build
+	expect_status 2
+	expect_err "$T/scratch/iphone-build/$link is a symbolic link"
+	expect_no_log "xcodebuild"
+	rm -f "$T/scratch/iphone-build/$link"
+done
+[[ $(cat "$T/elsewhere-log") == "not to be truncated" ]] || fail "the log was written through a link"
+[[ -z $(ls -A "$T/elsewhere-release") ]] || fail "something was written through a link"
+clear_marks
 run "delete pi2-beside" delete pi2-beside
 expect_status 0
 
