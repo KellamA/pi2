@@ -50,8 +50,9 @@ struct OutboxFaceIDTests {
         // Send now on the earlier one: it goes, signed once.
         try phone.outbox.sendNow(earlier.id)
         #expect(await Wait.until { putIDs(relay) == [written.id, earlier.id] })
+        // The relay records a put before the phone marks the item (#1443): wait for the marks, not only for the record.
+        #expect(await Wait.until { phone.outbox.items.allSatisfy { if case .inMailbox = $0.state { $0.askedAt == nil } else { false } } }, "each act spent")
         #expect(phone.software.softwarePresence.signed.withLock { $0.count } == signed + 2)
-        #expect(phone.outbox.items.allSatisfy { if case .inMailbox = $0.state { $0.askedAt == nil } else { false } }, "each act spent")
         #expect(throws: StoreError("That is no longer waiting in the Outbox.")) { try phone.outbox.sendNow(earlier.id) }
     }
 
