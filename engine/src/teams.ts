@@ -190,7 +190,12 @@ async function writable(tx: Tx): Promise<TeamsDoc> {
 }
 
 const notRemoved = (team: Team | undefined): team is Team => team !== undefined && team.removedAt === undefined;
-const live = (project: ProjectTeams | undefined): Team[] => Object.values(project?.teams ?? {}).filter(notRemoved);
+/**
+ * The teams not removed of a project's entry, as kept under their keys: a record whose own id is not its key, or that is
+ * not a record, is left out whole, never read under another id (#1462's read).
+ */
+const live = (project: ProjectTeams | undefined): Team[] =>
+	Object.entries(recordOf(project?.teams) ?? {}).flatMap(([key, team]) => (recordOf(team)?.id === key && notRemoved(team as Team) ? [team as Team] : []));
 
 /** A team or a project (the top team), by id: its project, and its record when it is a team under the top. */
 function resolve(view: View, id: string): { projectId: string; team?: Team } {
@@ -207,8 +212,22 @@ function project(view: View, id: string): Project {
 	return found;
 }
 
+/**
+ * Whether teams are on for `projectId` in `view` (15.1): the preview on and a team reached from the top through teams not
+ * removed, by their keys; a team under a removed one, or one that cannot be read, makes nothing on.
+ */
 function on(view: View, projectId: string): boolean {
-	return view.teams.preview?.on === true && live(view.teams.projects[projectId]).length > 0;
+	if (view.teams.preview?.on !== true) return false;
+	try {
+		return reached(view, projectId).length > 0;
+	} catch {
+		return false;
+	}
+}
+
+/** The teams not removed reached from project `projectId`'s top, by their keys, in tree order (`allUnder`). */
+function reached(view: View, projectId: string): Team[] {
+	return Object.hasOwn(view.teams.projects, projectId) ? allUnder(view, projectId) : [];
 }
 
 /** Top first: the project's id, then each team down to `id`. A loop in what is stored (never written) is refused. */
@@ -216,10 +235,13 @@ function path(view: View, id: string): string[] {
 	const { projectId, team } = resolve(view, id);
 	const teams = view.teams.projects[projectId]?.teams ?? {};
 	const out: string[] = [];
-	for (let at: Team | undefined = team; at !== undefined; at = at.above === projectId ? undefined : teams[at.above]) {
-		if (out.includes(at.id)) throw new Error(`The teams above ${id} make a loop`);
-		out.unshift(at.id);
-		if (at.above !== projectId && teams[at.above] === undefined) throw new Error(unknownTeam(at.above));
+	// By the keys records are kept under: a record whose own id is not its key is no link.
+	for (let key: string | undefined = team === undefined ? undefined : id; key !== undefined; ) {
+		const at = Object.hasOwn(teams, key) ? teams[key] : undefined;
+		if (at === undefined || recordOf(at)?.id !== key) throw new Error(unknownTeam(key));
+		if (out.includes(key)) throw new Error(`The teams above ${id} make a loop`);
+		out.unshift(key);
+		key = at.above === projectId ? undefined : at.above;
 	}
 	return [projectId, ...out];
 }
@@ -240,7 +262,8 @@ function allUnder(view: View, id: string): Team[] {
 function memberTeam(view: View, projectId: string, agentId: string): string {
 	if (!on(view, projectId)) return projectId;
 	const team = view.teams.projects[projectId]?.members[agentId];
-	return team !== undefined && Object.hasOwn(view.teams.projects[projectId]!.teams, team) ? team : projectId;
+	// Only a team reached from the top through teams not removed: one under a removed team is no active team.
+	return team !== undefined && reached(view, projectId).some((one) => one.id === team) ? team : projectId;
 }
 
 const listId = (projectId: string, list: Project["repository"]) => (list === null ? `pi2:${projectId}` : `gh:${list.owner}/${list.name}`);
@@ -378,7 +401,7 @@ function ownerOf(view: View, list: string): string | undefined {
 	if (list.startsWith("pi2:")) {
 		const id = list.slice(4);
 		if (Object.hasOwn(view.projects, id)) return id;
-		return Object.values(view.teams.projects).some((project) => Object.hasOwn(project.teams, id)) ? id : undefined;
+		return Object.values(view.teams.projects).some((project) => Object.hasOwn(project.teams, id) && recordOf(project.teams[id])?.id === id) ? id : undefined;
 	}
 	if (!list.startsWith("gh:")) return undefined;
 	const repository = list.slice(3).toLowerCase();
@@ -662,14 +685,42 @@ function unreadable(teams: TeamsDoc, projects: Record<string, Project>): string 
 	}
 }
 
-/** Whether `teams` has a lead the `teams` event would show, with the preview on, beside `projects`: false when it cannot be read. */
+/**
+ * Whether `teams` holds a sound live lead beside `projects`: a team of a project there and not deleted, reached from its
+ * top through teams not removed, by their keys, whose row can be made. Each project, and each team, is judged on its
+ * own, apart from the event's assembly: one entry that cannot be read neither hides another project's sound lead nor
+ * counts as one, so a tree with no sound live lead can still be turned off, the way out.
+ */
 function liveLeads(teams: TeamsDoc, projects: Record<string, Project>): boolean {
+	let view: View;
 	try {
-		const view: View = { teams: { ...(JSON.parse(JSON.stringify(teams)) as TeamsDoc), preview: { on: true, at: 0 } }, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} };
-		return treeOf(view).some((project) => project.teams.length > 0);
+		view = { teams: { ...(JSON.parse(JSON.stringify(teams)) as TeamsDoc), preview: { on: true, at: 0 } }, projects: JSON.parse(JSON.stringify(projects)) as Record<string, Project>, agents: {}, conversations: {} };
 	} catch {
 		return false;
 	}
+	for (const projectId of Object.keys(recordOf(view.teams.projects) ?? {})) {
+		const owner = Object.hasOwn(view.projects, projectId) ? view.projects[projectId] : undefined;
+		if (owner === undefined || owner.deletedAt !== undefined) continue;
+		let teamsOf: Team[];
+		try {
+			teamsOf = reached(view, projectId);
+		} catch {
+			continue;
+		}
+		for (const team of teamsOf) {
+			try {
+				// The row the event would make of it: its level, list, folder and switches.
+				path(view, team.id);
+				listOf(view, team.id);
+				folderOf(view, team.id);
+				switchesOf(view, team.id);
+				return true;
+			} catch {
+				// This team cannot be read: no sound lead.
+			}
+		}
+	}
+	return false;
 }
 
 /** Whether no project in `teams` has a team record, which `treeOf` would show; false when that cannot be told. */
@@ -783,25 +834,24 @@ export function deviceSees(target: DeviceTarget): boolean {
 }
 
 /**
- * Why a device's `work.*` or `github.*` request naming a `list` is refused before its handler (15.6, 15.13; #1462), or
- * undefined: until pieces 6 and 7 route those requests by list, a device may name only its project's own list as it is
- * now, which the handler acts on as with no `list`; any other, or one it may not see, or one that is not text, is
- * refused as a list that does not exist, "Unknown list: <list>", the list as sent cut to 60 characters. A request with
- * no `list` is not this check's.
+ * Whether a device's `work.*` or `github.*` request naming a `list` is refused before its handler (15.6, 15.13; #1462):
+ * until pieces 6 and 7 route those requests by list, a device may name only its project's own list as it is now, by its
+ * exact id, which the handler acts on as with no `list`; any other, one it may not see, or one that is not text, is
+ * refused as a list that does not exist (devices.ts's `unknownListWords` says so). A request with no `list` is not this
+ * check's.
  */
-export function deviceListRefusal(method: string, params: Record<string, unknown>): string | undefined {
-	if (!(method.startsWith("work.") || method.startsWith("github.")) || !Object.hasOwn(params, "list")) return undefined;
+export function deviceListRefused(method: string, params: Record<string, unknown>): boolean {
+	if (!(method.startsWith("work.") || method.startsWith("github.")) || !Object.hasOwn(params, "list")) return false;
 	const list = params.list;
 	const projectId = params.projectId;
 	try {
 		const view: View = { teams: current, projects: allProjects(), agents: {}, conversations: {} };
 		const owner = typeof projectId === "string" && Object.hasOwn(view.projects, projectId) ? view.projects[projectId] : undefined;
-		if (typeof list === "string" && owner !== undefined && owner.deletedAt === undefined && listOf(view, owner.id) === list && seesIn(view, { list })) return undefined;
+		return !(typeof list === "string" && owner !== undefined && owner.deletedAt === undefined && listOf(view, owner.id) === list && seesIn(view, { list }));
 	} catch {
 		// Unresolved is unseen.
+		return true;
 	}
-	const sent = typeof list === "string" ? list : typeof list === "object" && list !== null ? "?" : String(list);
-	return `Unknown list: ${sent.length <= 60 ? sent : `${sent.slice(0, 59)}…`}`;
 }
 
 /**
@@ -862,6 +912,8 @@ function teamRowForDevice(projectId: string, given: unknown, sees: (target: Devi
 	const madeBy = madeByShown(row.madeBy);
 	if (list === undefined || withoutAsking === undefined || effective === undefined || madeBy === undefined || !isTime(row.createdAt) || !isTime(row.updatedAt) || !isWhole(row.level)) return undefined;
 	if (!(row.folderNow === null || isText(row.folderNow))) return undefined;
+	// The list it uses now: a row whose list cannot be resolved or seen is left out whole.
+	if (!isText(row.listNow) || !sees({ list: row.listNow })) return undefined;
 	const startsFresh = recordOf(row.startsFresh);
 	const paused = recordOf(row.paused);
 	const shown: Record<string, unknown> = {
@@ -883,8 +935,7 @@ function teamRowForDevice(projectId: string, given: unknown, sees: (target: Devi
 		createdAt: row.createdAt,
 		updatedAt: row.updatedAt,
 		level: row.level,
-		// The list it uses now is left out where it cannot be resolved or seen.
-		...(isText(row.listNow) && sees({ list: row.listNow }) ? { listNow: row.listNow } : {}),
+		listNow: row.listNow,
 		folderNow: row.folderNow,
 		effective,
 	};
@@ -1284,7 +1335,7 @@ async function storedIn(tx: Tx): Promise<TeamsDoc | undefined> {
  * nothing here throws, so that a damaged tree never breaks an ordinary decision.
  */
 function ledIn(doc: TeamsDoc | undefined, agentId: string): Team | undefined {
-	for (const project of Object.values(recordOf(doc?.projects) ?? {})) {
+	for (const project of Object.values(recordOf(recordOf(doc)?.projects) ?? {})) {
 		for (const team of Object.values(recordOf(recordOf(project)?.teams) ?? {})) {
 			const one = recordOf(team);
 			if (one !== undefined && one.lead === agentId && one.removedAt === undefined) return one as unknown as Team;
@@ -1301,13 +1352,17 @@ export const STANDING_UNREADABLE = "The teams stored for this project cannot be 
 
 /**
  * Whether agent `agentId`'s standing in project `projectId` cannot be read from `doc` (15.3): with no `pi2.teams`, or no
- * entry for the project, there is none to read (a flat project, as today); with one, its teams, any team record (its id
- * not its key, a lead that is not text, a removal that is not a time), its members, or the agent's own link to a team
- * that is not there, cannot be read. A template (no project) has none.
+ * entry for the project, there is none to read (a flat project, as today); a document whose root is not a record, or an
+ * entry whose teams, any team record (its id not its key, a lead that is not text, a removal that is not a time), its
+ * members (or no members map beside team rows), or the agent's own link to a team that is not there, cannot be read. A
+ * template (no project) has none.
  */
 function standingUnreadable(doc: TeamsDoc | undefined, projectId: string | undefined, agentId: string): boolean {
 	if (doc === undefined || projectId === undefined) return false;
-	const projects = recordOf(doc.projects);
+	// A document whose root is not a record says nothing that can be read.
+	const root = recordOf(doc);
+	if (root === undefined) return true;
+	const projects = recordOf(root.projects);
 	if (projects === undefined) return true;
 	if (!Object.hasOwn(projects, projectId)) return false;
 	const entry = recordOf(projects[projectId]);
@@ -1317,7 +1372,8 @@ function standingUnreadable(doc: TeamsDoc | undefined, projectId: string | undef
 		const record = recordOf(team);
 		if (record === undefined || record.id !== key || !isText(record.lead) || !(record.removedAt === undefined || isTime(record.removedAt))) return true;
 	}
-	if (entry.members === undefined) return false;
+	// No members map is no standing to read only where there is no team: with team rows, membership cannot be told.
+	if (entry.members === undefined) return Object.keys(teams).length > 0;
 	const members = recordOf(entry.members);
 	if (members === undefined) return true;
 	if (!Object.hasOwn(members, agentId)) return false;
@@ -1520,6 +1576,7 @@ export const teams: Feature = (host, engine) => {
 		handlers: {
 			/** `{}`: exactly the `teams` event's content, for a script that does not read events. */
 			"teams.list": async (params) => {
+				// Parameters given as null are none at both doors (mayanswer.ts, remote.ts), for every request, by their convention.
 				if (Object.keys(params).length > 0) throw new Error(TEAMS_LIST_TAKES_NOTHING);
 				const built = await build();
 				if (built.unreadable !== undefined) throw new Error(PREVIEW_UNREADABLE);
@@ -1528,6 +1585,7 @@ export const teams: Feature = (host, engine) => {
 			},
 			/** `{ on }`: the preview switch (15.2), the person's both ways (T4). The same value again changes nothing. */
 			"teams.setPreview": async (params) => {
+				// Parameters given as null are none at both doors (mayanswer.ts, remote.ts), for every request, by their convention.
 				if (Object.keys(params).some((key) => key !== "on")) throw new Error(SET_PREVIEW_TAKES_ON);
 				if (typeof params.on !== "boolean") throw new Error("on must be true or false");
 				const on = params.on;
@@ -1545,10 +1603,11 @@ export const teams: Feature = (host, engine) => {
 						engine.log(`the teams preview stays off: the teams stored on this Mac cannot be read: ${why}`);
 						throw new Error(PREVIEW_UNREADABLE);
 					}
-					// Off is refused only for a lead the event shows, on the Mac and a device alike (`treeOf`): a team of a project there
-					// and not deleted, reached from its top through teams not removed. One outside that (a deleted project's, one under a
-					// removed team) is kept as it is, and is as inactive with the preview off as it was with it on.
-					if (!on && why === undefined && projects !== undefined && liveLeads(doc, projects)) throw new Error(PREVIEW_STAYS_ON);
+					// Off is refused only while a sound live lead is there (`liveLeads`): a team of a project there and not deleted, reached
+					// from its top through teams not removed, whose row can be made, whatever else cannot be read. One outside that (a
+					// deleted project's, one under a removed team, one that cannot be read) is kept as it is, and is as inactive with the
+					// preview off as it was with it on.
+					if (!on && projects !== undefined && liveLeads(doc, projects)) throw new Error(PREVIEW_STAYS_ON);
 					(await writable(tx)).preview = { on, at: Date.now() };
 					return true;
 				}, engine.context());
