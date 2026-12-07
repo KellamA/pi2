@@ -147,16 +147,26 @@ enum ConversationNames {
 enum ConversationShown {
     private static var counts: [Int: Int] = [:]
 
-    static func appeared(_ id: Int, in engine: EngineSession<MessageField>) {
+    /// A side chat sheet knows its id before the first state arrives. The Archive knows from its row.
+    static func appeared(_ id: Int, in engine: EngineSession<MessageField>, sideChat: Bool = false) {
+        guard !sideChat, !isSideChat(id, in: engine) else { return }
         counts[id, default: 0] += 1
-        engine.setShown(Set(counts.keys))
+        sendShown(to: engine)
     }
 
     static func disappeared(_ id: Int, in engine: EngineSession<MessageField>) {
         guard let count = counts[id] else { return }
         counts[id] = count > 1 ? count - 1 : nil
-        engine.setShown(Set(counts.keys))
+        sendShown(to: engine)
         // A conversation nobody has shown for a while stops coming from the engine (#347).
         engine.closeUnwanted()
+    }
+
+    private static func sendShown(to engine: EngineSession<MessageField>) {
+        engine.setShown(Set(counts.keys.filter { !isSideChat($0, in: engine) }))
+    }
+
+    private static func isSideChat(_ id: Int, in engine: EngineSession<MessageField>) -> Bool {
+        engine.open[id]?.state?.sideChat != nil || engine.archived.contains { $0.id == id && $0.sideChat != nil }
     }
 }
