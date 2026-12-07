@@ -88,6 +88,8 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	// the dry run, which changes nothing, stays open to scripts, as a first attempt does.
 	"projects.restoreConversation": (params) => params.dryRun !== true,
 	"projects.startFresh": () => true, // Start fresh
+	// Teams (projects.md 15.2, T4): on offers agents a new tool, and off will put the leads away, so both are the person's.
+	"teams.setPreview": () => true,
 	"projects.setOrchestrator": () => true, // the orchestrator's role carries its switches and tools
 	"projects.watch": () => true, // which of a project's tabs this connection watches; it attaches nothing (iphone.md decision 27)
 	"projects.addAgent": () => true, // making an agent is the person's; through tools it is baseline-gated
@@ -234,6 +236,7 @@ const OPEN_TO_ANY = new Set([
 	"projects.carryOver", // a dry run alone since carrying over runs by itself at the update (#715): it changes nothing
 	"reports.wake", // waking never widens; the limits bound it
 	"sideChat.open", // a side chat reads and changes nothing, and making one starts nothing (projects.md 6.7)
+	"teams.list", // reads the teams event's content (projects.md 15.4): it changes nothing
 	"wakes.cancel",
 	"wakes.resume",
 	"work.list",
@@ -907,6 +910,9 @@ const MAC_ONLY: Record<string, string> = {
 	"devices.startAgain": "devices.*", // unpairs every device: the person's, at the Mac (#917)
 	// The side chat (projects.md 6.7): pi² Remote gets nothing of it in this version.
 	"sideChat.open": "the side chat is the Mac's for now",
+	// Teams (projects.md 15.4): the Mac's until #1462 places them for a phone (iphone.md 4.6), with what a device is sent.
+	"teams.list": "teams are the Mac's until #1462 places them",
+	"teams.setPreview": "teams are the Mac's until #1462 places them",
 	// The handlers the table does not name, listed for the owner in #673's pull request.
 	"github.show": NOT_NAMED,
 	"settings.setAgentDefault": NOT_NAMED,

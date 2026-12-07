@@ -98,12 +98,13 @@ export type CarryRecord = {
 	secrets: { copyId: string; templateId: string; names: string[]; tries: number; lastError: string | null }[];
 };
 
-/** One thing the orchestrator has not been told yet (6.4). */
+/** One thing the orchestrator, or a lead, has not been told yet (6.4; a team's, 15.3). */
 export type News = {
-	/** "w" and a number from `nextNews`: each piece of news is told once, by its id. */
+	/** "w" and a number from `nextNews`: each piece of news is told once, by its id. A team's: "t" and a number (teams.ts, T23). */
 	id: string;
 	at: number;
-	kind: "report" | "message" | "change" | "work" | "limit" | "need";
+	/** `team`: something of a team under the top (docs/projects.md 15.3; piece 14 says what each tells). */
+	kind: "report" | "message" | "change" | "work" | "limit" | "need" | "team";
 	/** One line, as the catch-up shows it. */
 	text: string;
 	/** What it is about (a conversation, a need, a change, a work item), for the board to link to. Not unique. */

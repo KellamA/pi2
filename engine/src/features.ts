@@ -56,6 +56,7 @@ import { wakes } from "./wakes.ts";
 import { thinkingNotices } from "./thinkingretry.ts";
 import { work } from "./work.ts";
 import { github } from "./github.ts";
+import { TEAM_FEATURES } from "./teamfeatures.ts";
 import { worktrees } from "./worktrees.ts";
 
 /** What a feature may use of the running engine. Getters, because features are made before the harness is open. */
@@ -311,4 +312,6 @@ export const FEATURES: Feature[] = [
 	reports,
 	work,
 	github,
+	// Teams (docs/projects.md, section 15): their greetings last (4.4); each piece adds its line in teamfeatures.ts.
+	...TEAM_FEATURES,
 ];
