@@ -52,10 +52,15 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 		return model;
 	},
 	"providers.ask": async (params) => {
-		const listing = await providers.askProvider(text(params, "id"));
-		// A refreshed catalog may hold new models, or ones that were added by hand.
-		if (listing.refreshed) await announceProviders();
-		return listing;
+		let announced: Promise<void> | undefined;
+		try {
+			return await providers.askProvider(text(params, "id"), undefined, () => {
+				// Invalidate older availability checks as soon as the catalog is published, even if listing throws.
+				announced = announceProviders().catch((error) => log("announcing providers failed:", error));
+			});
+		} finally {
+			await announced;
+		}
 	},
 	"providers.removeModel": async (params) => {
 		changing();
