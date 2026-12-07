@@ -317,7 +317,6 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 		if (agents[id].projectId === undefined && Object.values(agents).filter((agent) => agent.projectId === undefined).length === 1) throw new Error("Keep at least one agent");
 		// A project always has its orchestrator (docs/projects.md, 3.3).
 		if (agents[id].role === "orchestrator") throw new Error(`${agents[id].name} is the project's orchestrator. Make another agent the orchestrator first.`);
-		for (const feature of host.features) await feature.deletingAgent?.(id);
 		await harness.commit(async (tx) => {
 			// In the delete's own commit: a lead of a team is refused, a member leaves its team (15.3).
 			await checkedIn((feature) => feature.agentDeletingIn?.(tx, id));
@@ -325,6 +324,15 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 			delete doc.agents[id];
 			for (const other of Object.values(doc.agents)) other.delegates = other.delegates.filter((d) => d !== id);
 		}, context);
+		// What features keep for it outside its profile (its variables' values in the Keychain) goes only once the agent is
+		// gone: a refused delete keeps both. A clean-up that fails leaves at worst a value no agent has, said in the log.
+		for (const feature of host.features) {
+			try {
+				await feature.deletingAgent?.(id);
+			} catch (error) {
+				log(`agent ${id} was deleted, and what a feature kept for it outside its profile could not all be removed:`, error instanceof Error ? error.message : error);
+			}
+		}
 		return {};
 	},
 	/** A rule typed in an agent's settings: `command` is its words, such as "npm test". */
