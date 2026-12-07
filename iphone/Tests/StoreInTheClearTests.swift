@@ -12,9 +12,9 @@ import Testing
 ///
 /// It gives the store one marker through every way the store takes content — the Mac's lines (the cache: the state, a
 /// conversation, and its older entries sent after it with `conversation.older`), a state from the mailbox (its lines and
-/// its number), the Outbox (what the person wrote, and the Mac's receipt saying why it was not taken), and the
-/// notification extension's notices merged in as the store opens, and the relay mailbox's item memory, whose ids it looks
-/// for too (#1254, item 28) — then reads everything under the store's folder,
+/// its number), the Dashboard's watched projects and order, the Outbox (what the person wrote, and the Mac's receipt
+/// saying why it was not taken), the notification extension's notices merged in as the store opens, and the relay
+/// mailbox's item memory, whose ids it looks for too (#1254, item 28) — then reads everything under the store's folder,
 /// while it is open and once it is closed: only the reviewed files may be there, each a plain file directly in it, and
 /// no folder, whose name alone could hold what the store was given (#1254). What it cannot see: a way in that it does
 /// not call (a new one is added here when it is made), a file written outside the store's folder, and the marker
@@ -79,6 +79,9 @@ struct StoreInTheClearTests {
         let remembered = memory.remember(taken, at: Int64(now.timeIntervalSince1970 * 1_000))
         #expect(remembered)
         try store.setItemMemory(memory)
+        // The Dashboard's watched projects and their order (#1415), kept inside the cache's seal.
+        let dashboard = DashboardProjectChoice(chosen: ["p-\(marker)"], order: ["p-\(marker)", "p-1"])
+        store.editDashboardProjects(for: pairing, generation: store.dashboardGeneration) { $0 = dashboard }
         store.saveNow()
 
         // First, before anything reads the files (a store that opens a part it cannot read removes it).
@@ -103,6 +106,7 @@ struct StoreInTheClearTests {
         #expect(reopened.notices.map(\.title) == ["\(marker) title"])
         #expect(reopened.manifest.shownState == 42)
         #expect(reopened.itemMemory == memory)
+        #expect(reopened.dashboardProjects(for: pairing) == dashboard)
     }
 
     /// No file of the store holds `text` in UTF-8.

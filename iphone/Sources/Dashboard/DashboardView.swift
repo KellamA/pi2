@@ -11,6 +11,7 @@ struct DashboardView: View {
     let projectID: String?
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @State private var watched = DashboardWatched.shared
     /// The page shown, by project id.
     @State private var page: String?
@@ -29,10 +30,14 @@ struct DashboardView: View {
         self.projectID = projectID
     }
 
+    private var storage: DashboardWatched.Storage? {
+        .paired(link, connection: session.connection)
+    }
+
     var body: some View {
         let engine = session.engine
         let listed = engine.hubListedProjects
-        let pages = watched.watched(listed)
+        let pages = watched.watched(listed, in: storage)
         let confirmation = stopRequest
         let repositoryPage = pages.first { $0.id == page && $0.repository != nil }?.id
         let overview = DashboardOverview(pages: pages, askToStop: { askToStop(pages) }, stopping: stopping, problem: stopProblem)
@@ -130,7 +135,7 @@ struct DashboardView: View {
 
     private func confirmStop(_ request: StopRequest) {
         guard canConfirm(request), !stopping else { return }
-        let ids = stopIDs(request, in: watched.watched(session.engine.hubListedProjects))
+        let ids = stopIDs(request, in: watched.watched(session.engine.hubListedProjects, in: storage))
         stopRequest = nil
         guard !ids.isEmpty else { return }
         stopProblem = nil
