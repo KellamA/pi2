@@ -614,6 +614,15 @@ function unreadable(teams: TeamsDoc, projects: Record<string, Project>): string 
 	}
 }
 
+/** Whether no project in `teams` has a team record, which `treeOf` would show; false when that cannot be told. */
+function noTeamRecord(teams: TeamsDoc): boolean {
+	try {
+		return Object.values(teams.projects).every((project) => Object.keys(project.teams).length === 0);
+	} catch {
+		return false;
+	}
+}
+
 /** The `teams` event, from `pi2.teams` and `pi2.projects` as committed. With the preview off, nothing of any team (15.2). */
 async function teamsEventOf(view: View): Promise<TeamsEvent> {
 	if (view.teams.preview?.on !== true) return previewOff();
@@ -707,7 +716,10 @@ export const teams: Feature = (host, engine) => {
 					if ((doc.preview?.on === true) === on) return false;
 					// One check of whether the stored teams can be read, from this commit's own documents: on, refused if not, so the
 					// preview is never on with nothing shown; off, allowed if not, the way out. Nothing stored of the teams changes.
-					const why = stored ? unreadable(doc, ((await tx.doc(Projects)) as ProjectsDoc).projects) : undefined;
+					// With no team record, there is nothing to read, and `pi2.projects` is not opened: a document read in a commit is
+					// stored by it, and a data folder with no project may have none. A team record was made with its project, so
+					// where there is one, `pi2.projects` exists and reading it stores nothing new.
+					const why = stored && !noTeamRecord(doc) ? unreadable(doc, ((await tx.doc(Projects)) as ProjectsDoc).projects) : undefined;
 					if (on && why !== undefined) {
 						engine.log(`the teams preview stays off: the teams stored on this Mac cannot be read: ${why}`);
 						throw new Error(PREVIEW_UNREADABLE);

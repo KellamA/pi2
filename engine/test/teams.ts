@@ -578,6 +578,22 @@ async function waitFor<T>(check: () => T | undefined): Promise<T> {
 	assert.deepEqual((await waitFor(() => (broadcasts.length === 2 ? broadcasts[1] : undefined))).projects.p1.teams, [], "a project whose teams were all removed keeps its entry, with none listed");
 	for (const id of [T1, T2, T3, T4]) delete docs.get(Teams).projects.p1.teams[id].removedAt;
 	step("teams.setPreview: on must be true or false; the same value changes nothing; off refused while a team is not removed");
+
+	// With no team record there is nothing to read, and the commit does not open pi2.projects: a document read in a commit
+	// is stored by it, so where there is none it would make one. Here there is none, and the stand-in's commit refuses to
+	// make any document but pi2.teams.
+	const kept = docs;
+	docs = new Map([...kept].filter(([token]) => token !== Projects && token !== Teams));
+	try {
+		const bare = await committed();
+		assert.deepEqual(await bare.handlers!["teams.setPreview"]!({ on: true }), {});
+		assert.deepEqual(await bare.handlers!["teams.setPreview"]!({ on: false }), {});
+		assert.equal(docs.has(Projects), false, "no pi2.projects made");
+		assert.deepEqual(docs.get(Teams), { projects: {}, preview: { on: false, at: docs.get(Teams).preview.at } });
+	} finally {
+		docs = kept;
+	}
+	step("teams.setPreview with no team record opens no pi2.projects, so stores none where there is none");
 }
 
 // ---- A check wired in
@@ -598,6 +614,8 @@ async function waitFor<T>(check: () => T | undefined): Promise<T> {
 // ---- A real engine
 
 const home = mkdtempSync(join(tmpdir(), "pi2-teams-"));
+/** A second data folder, where no project is ever made. */
+const bare = mkdtempSync(join(tmpdir(), "pi2-teams-bare-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-teams-work-")));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-teams-${process.pid}`);
@@ -611,6 +629,7 @@ let running: ChildProcess | undefined;
 process.on("exit", () => {
 	if (running !== undefined && running.exitCode === null && running.signalCode === null) running.kill("SIGKILL");
 	rmSync(home, { recursive: true, force: true });
+	rmSync(bare, { recursive: true, force: true });
 	rmSync(work, { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
@@ -646,8 +665,8 @@ class Client extends EngineClient {
 }
 
 /** A document's value as last stored (each write of these is the whole of it, `checkpointWhen`), as text. */
-function storedText(kind: string): string | undefined {
-	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+function storedText(kind: string, folder = home): string | undefined {
+	const db = new DatabaseSync(join(folder, "session.sqlite"), { readOnly: true });
 	try {
 		const row = db
 			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
@@ -657,7 +676,7 @@ function storedText(kind: string): string | undefined {
 		db.close();
 	}
 }
-const storedOthers = () => JSON.stringify(["pi2.projects", "pi2.agents", "pi2.library"].map(storedText));
+const storedOthers = () => JSON.stringify(["pi2.projects", "pi2.agents", "pi2.library"].map((kind) => storedText(kind)));
 
 /** The events a new connection is greeted with, up to the `teams` event, the last (4.4). */
 async function greeting(): Promise<any[]> {
@@ -701,14 +720,14 @@ function storeTeams(doc: unknown): void {
 /** What the engine started last wrote to its log (its standard error), passed on as it comes. */
 let logged = "";
 /** The engine started again on the same data folder, and a connection to it once it has greeted. */
-async function startAgain(): Promise<Client> {
+async function startAgain(folder = home): Promise<Client> {
 	logged = "";
-	running = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "pipe"] });
+	running = spawn(process.execPath, [main], { env: { ...env, PI2_HOME: folder }, stdio: ["ignore", "ignore", "pipe"] });
 	running.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
 		logged += chunk;
 		process.stderr.write(chunk);
 	});
-	const connected = await Client.connect(running, home);
+	const connected = await Client.connect(running, folder);
 	await connected.until("teams", () => connected.events.teams);
 	return connected;
 }
@@ -834,6 +853,21 @@ try {
 	const said = logged.split("\n").filter((line) => line.includes("cannot be read, so they are shown as if the teams preview were off"));
 	assert.equal(said.length, 1, said.join("\n"));
 	step("an engine started with the preview on and a team that cannot be read: nothing shown, teams.list says why, the log once; turning the preview off is taken and leaves the team stored");
+
+	// Stored data: a data folder where no project was ever made. Its engine stores pi2.projects at its first start (carrying
+	// over's record), so what is checked here is that turning the preview on and off leaves it byte for byte; that a
+	// commit of the preview with no team to read never opens pi2.projects, where there is none, is the stand-in's step.
+	await stop(running);
+	client.close();
+	client = await startAgain(bare);
+	const projectsBefore = storedText("pi2.projects", bare);
+	assert.equal(storedText("pi2.teams", bare), undefined);
+	assert.deepEqual(await client.call("teams.setPreview", { on: true }), {});
+	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
+	assert.equal(storedText("pi2.projects", bare), projectsBefore, "stored data: pi2.projects as it was");
+	const preview = JSON.parse(storedText("pi2.teams", bare)!);
+	assert.deepEqual(preview, { projects: {}, preview: { on: false, at: preview.preview.at } }, "pi2.teams holds the preview alone");
+	step("stored data: in a data folder with no project, turning the preview on and off leaves pi2.projects as it was, and pi2.teams holds only the preview");
 } finally {
 	client.close();
 	if (running !== undefined) await stop(running);
