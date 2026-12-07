@@ -6227,6 +6227,17 @@ try {
 		await app.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-1"] });
 		assert.equal((await ask("settings.setAgentDefault", { model: demo })).error, MODEL_NOT_OFFERED, "one switched off on the Mac");
 		await app.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+		// A model set up on this Mac with no engine to run it (#1363's security read): the `local` provider lists it, the
+		// Mac's own call takes it as before, and a phone's is refused until an engine is set up.
+		const localModels = join(home, "local-models.json");
+		const pack = { provider: "local", modelId: "pack-1363" };
+		writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack with no engine", pack: "pack-1363", path: join(work, "no-such-pack") }] }));
+		assert.equal((await ask("settings.setAgentDefault", { model: pack })).error, MODEL_NOT_OFFERED, "a pack present, its engine absent");
+		assert.deepEqual((await app.call("settings.setAgentDefault", { model: pack })).model, pack, "the Mac's own call takes it, as before");
+		writeFileSync(localModels, JSON.stringify({ engine: { version: "0", path: join(work, "no-such-engine") }, models: [{ id: pack.modelId, name: "A pack with an engine", pack: "pack-1363", path: join(work, "no-such-pack") }] }));
+		assert.deepEqual((await ask("settings.setAgentDefault", { model: pack })).result.model, pack, "with an engine set up, a phone's too");
+		await app.call("settings.setAgentDefault", { model: null });
+		rmSync(localModels);
 		assert.equal((await ask("settings.setAgentDefault", { model: { ...demo, baseUrl: "http://127.0.0.1:9/v1" } })).error, ONLY_ON_THE_MAC, "a model with an address beside it");
 		assert.equal((await ask("settings.setAgentDefault", { model: demo, hidden: [] })).error, ONLY_ON_THE_MAC, "a parameter it does not name");
 		assert.match((await ask("settings.setAgentDefault", { model: demo, thinkingLevel: "sideways" })).error, /has no thinking level sideways/, "the handler's own checks still hold");

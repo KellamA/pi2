@@ -9,7 +9,7 @@ import { broadcast, type Client } from "./clients.ts";
 import { validateCompactionTokens } from "./compaction.ts";
 import { agentDefaultEvent, announceDefault, announceProviders, chatEvent } from "./defaultmodel.ts";
 import { deviceHolds } from "./devices.ts";
-import type { ModelInfo, Providers } from "./providers.ts";
+import { LOCAL_PROVIDER, type ModelInfo, type Providers } from "./providers.ts";
 import type { Params } from "./requests.ts";
 import type { ModelRef } from "./state.ts";
 import { refreshUsage } from "./usage.ts";
@@ -45,14 +45,16 @@ export const availableModels = () => providers.listModels();
 /**
  * Why a device may not make `model` the default for new agents now, or null (#1363): the device still paired, in good
  * standing and with remote access on (`deviceHolds`), and the model one the Mac offers, in `available` (the providers'
- * list as just read) and not switched off. Synchronous, so that the handler asks it with no await between it and its
+ * list as just read) and not switched off, and, for a model set up on this Mac, one its engine can run now: the `local`
+ * provider lists every pack set up, with an engine or without (`localRunnable`). Synchronous, so that the handler asks it with no await between it and its
  * write; remote.ts asks it too, before the handler, to refuse early. The Mac's own app is not held to it.
  */
 export function deviceDefaultRefusal(device: string, model: ModelRef, available: readonly Pick<ModelInfo, "provider" | "id">[]): string | null {
 	const held = deviceHolds(device);
 	if (held !== null) return held;
 	const listed = available.some((one) => one.provider === model.provider && one.id === model.modelId);
-	return listed && settings.hiddenModels?.[model.provider]?.includes(model.modelId) !== true ? null : MODEL_NOT_OFFERED;
+	const runnable = model.provider !== LOCAL_PROVIDER || providers.localRunnable();
+	return listed && runnable && settings.hiddenModels?.[model.provider]?.includes(model.modelId) !== true ? null : MODEL_NOT_OFFERED;
 }
 
 export const settingsRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {
