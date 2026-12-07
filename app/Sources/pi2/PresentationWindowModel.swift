@@ -14,6 +14,8 @@ struct PresentationFeed {
     var page: (_ version: Int, _ item: Int) async throws -> PresentedPage
     var files: (_ version: Int, _ item: Int) -> any PresentedFiles
     var setNetwork: (_ version: Int, _ allow: Bool) async throws -> Void
+    /// A line for app.log in every build: a page pi² declined to draw, or whose process it could not see end (#1340).
+    var log: (String) -> Void = { _ in }
 
     static func engine(_ engine: EngineClient, conversation: Int, presentation: String) -> PresentationFeed {
         PresentationFeed(
@@ -22,7 +24,8 @@ struct PresentationFeed {
             picture: { version, item in try await engine.presentedPicture(conversation: conversation, presentation: presentation, version: version, item: item) },
             page: { version, item in try await engine.presentedPage(conversation: conversation, presentation: presentation, version: version, item: item) },
             files: { version, item in EnginePresentedFiles(engine: engine, conversation: conversation, presentation: presentation, version: version, item: item) },
-            setNetwork: { version, allow in try await engine.presentedNetwork(conversation: conversation, presentation: presentation, version: version, allow: allow) }
+            setNetwork: { version, allow in try await engine.presentedNetwork(conversation: conversation, presentation: presentation, version: version, allow: allow) },
+            log: { engine.note($0) }
         )
     }
 }
@@ -356,7 +359,8 @@ final class PresentationWindowModel {
             do {
                 let view = try await PresentedPageView.makeLive(page: page, source: source, network: wanted.network)
                 guard self.pageKey == wanted else {
-                    await place.end(view)
+                    let ended = await place.end(view)
+                    if !ended.gone { self.feed.log(Self.notEnded(ended)) }
                     return
                 }
                 view.onBlockedNavigation = { [weak self] url in self?.blocked(url) }
@@ -378,7 +382,9 @@ final class PresentationWindowModel {
                 }
                 #endif
             } catch {
+                // Nothing of the page was loaded (a refusal is made before it is), so no process of its own was started.
                 place.release()
+                if let refusal = error as? PresentedPageRefusal { self.feed.log("presentation window: did not draw the page: \(refusal.what)") }
                 if self.pageKey == wanted { self.pageProblem = "The page could not be drawn: \(error.localizedDescription)" }
             }
         }
@@ -393,17 +399,16 @@ final class PresentationWindowModel {
     private func dropPage() {
         if let view = pageView, let place = pagePlace {
             let before = ending
-            #if PI2_DEVELOPMENT
-            let note = note, pid = Self.process(of: view)
-            #endif
+            let note = note, log = feed.log
             ending = Task {
                 await before?.value
-                let gone = await place.end(view)
-                #if PI2_DEVELOPMENT
-                note("presentation window: page process \(pid) \(gone ? "ended" : "did not end"), \(PresentedProcesses.shared.taken) places taken")
-                #else
-                _ = gone
-                #endif
+                let ended = await place.end(view)
+                if ended.gone {
+                    note("presentation window: page process \(ended.process.map { String($0) } ?? "?") ended, \(PresentedProcesses.shared.taken) places taken")
+                } else {
+                    // In every build: the place stays taken until the process is seen gone, or pi² quits.
+                    log(Self.notEnded(ended))
+                }
             }
         }
         pageView = nil
@@ -435,6 +440,11 @@ final class PresentationWindowModel {
 
     /// A line for app.log, in a development build: each page process shown and ended, for a copy's check.
     var note: (String) -> Void = { _ in }
+
+    /// The log's line for a page whose process was not seen to end.
+    private static func notEnded(_ ended: PresentedPageView.Ended) -> String {
+        "presentation window: page process \(ended.process.map { String($0) } ?? "with no number") was not seen to end; its place stays taken, \(PresentedProcesses.shared.taken) places taken"
+    }
 
     /// WebKit's id for the page's process, read with its type looked up first: "?" where WebKit does not give it (#1340).
     private static func process(of view: PresentedPageView) -> String {

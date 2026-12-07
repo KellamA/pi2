@@ -237,6 +237,8 @@ func run(pictures: URL?) async {
     await refusedInFirstDocuments()
     await switchShapes()
     await processCallShapes()
+    await unverifiedWebKit()
+    await processEnding()
     await measurementAddresses()
     await messageHandlers()
     await processEnds()

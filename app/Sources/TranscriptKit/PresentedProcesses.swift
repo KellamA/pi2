@@ -64,14 +64,13 @@ public final class PresentedProcesses {
             self.owner = owner
         }
 
-        /// Ends `view`'s process and gives the place back once it is gone; if it is not seen to go, the place stays
-        /// taken, counted as stuck. Says whether it went.
+        /// Ends `view`'s process and gives the place back once it is seen gone; if it is not (a process with no number
+        /// to see it by among them), the place stays taken, counted as stuck. Says whether it went, and its number.
         @discardableResult
-        public func end(_ view: PresentedPageView) async -> Bool {
-            let number = PresentedPageView.processIdentifier(of: view)
-            let gone = await view.end()
-            if gone { release() } else { markStuck(number) }
-            return gone
+        public func end(_ view: PresentedPageView) async -> PresentedPageView.Ended {
+            let ended = await view.end()
+            if ended.gone { release() } else { markStuck(ended.process) }
+            return ended
         }
 
         /// Gives the place back: for a view that was never made.

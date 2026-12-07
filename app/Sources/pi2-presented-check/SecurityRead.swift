@@ -293,6 +293,105 @@ func processCallShapes() async {
     }
 }
 
+/// A page is drawn only where its walls are verified on this WebKit (#1340): with WebKit's feature class missing (so its
+/// switches can be neither turned off nor read), with no call to end the page's process, or with one of another shape,
+/// no view is made, nothing of the page is asked for, and the refusal is said, to the window and to the agent.
+@MainActor
+func unverifiedWebKit() async {
+    await group("a WebKit whose walls cannot be verified: nothing of the page is loaded, and the refusal is said") {
+        let files = folder("unverified", ["index.html": html("<!doctype html><p>Not to be drawn</p>")])
+        let shapes: [(String, PresentedPageView.WebKitShape, String)] = [
+            ("no class for WebKit's features", .withoutFeatureClass, "switches could not be read"),
+            ("no call to end the page's process", .withoutEnding, "no call to end"),
+            ("a call to end it of another shape", .endingOfAnotherShape, "no call to end"),
+        ]
+        for (name, shape, said) in shapes {
+            let asked = CountingFiles(files)
+            do {
+                let view = try await PresentedPageView.make(page: files.manifest(), source: asked, mode: .live, as: shape)
+                check("\(name): no view is made", false)
+                view.close()
+            } catch let refusal as PresentedPageRefusal {
+                check("\(name): refused, and why", refusal.what.contains(said), refusal.what)
+                check("\(name): the person is told it in one sentence", refusal.localizedDescription == "pi² cannot show this page safely on this version of macOS.", refusal.localizedDescription)
+            } catch {
+                check("\(name): refused as unverified", false, "\(error)")
+            }
+            let processes = PresentedProcesses(most: 2)
+            let drawn = await PresentedPageDrawing.draw(page: files.manifest(), source: asked, processes: processes, as: shape)
+            check("\(name): a drawing is not drawn, and the agent is told why", !drawn.ok && drawn.snapshot == nil
+                  && drawn.reason?.hasPrefix("pi² cannot show this page safely on this version of macOS.") == true, drawn.reason ?? "no reason")
+            check("\(name): and its place is given back, no process having been started", processes.taken == 0 && processes.stuck == 0)
+            try? await Task.sleep(for: .milliseconds(500))
+            check("\(name): nothing of the page was asked for", asked.count == 0, "\(asked.count) files")
+        }
+        let asked = CountingFiles(files)
+        let drawn = await PresentedPageDrawing.draw(page: files.manifest(), source: asked)
+        check("the control: this WebKit, verified, draws it", drawn.ok && asked.count > 0, drawn.reason ?? "")
+    }
+}
+
+/// A page's files as the folder has them, counting what is asked for.
+final class CountingFiles: PresentedFiles, @unchecked Sendable {
+    private let files: FolderFiles
+    private let lock = NSLock()
+    private var asked = 0
+    init(_ files: FolderFiles) { self.files = files }
+    var count: Int { lock.withLock { asked } }
+    func bytes(of file: PresentedFile) async throws -> Data {
+        lock.withLock { asked += 1 }
+        return try await files.bytes(of: file)
+    }
+}
+
+/// A page's process is seen gone before its place is given back, and only then (#1340): a number of 0, which a process
+/// still being started reads as, or none, is never taken as gone; nothing is signalled where WebKit's call to end it
+/// could not be made; SIGKILL by number is the last step only after that call, and only to the same number read again.
+/// Stand-ins for what reads the number and asks it to end, against a process of the check's own.
+@MainActor
+func processEnding() async {
+    await group("a page's process is given up only once seen gone: 0, none or a number not its own is never taken as gone") {
+        let quick = (settle: Duration.milliseconds(300), wait: Duration.milliseconds(500))
+        var asked = 0
+        let zero = await PresentedPageView.ending(read: { 0 }, kill: { asked += 1; return true }, settle: quick.settle, wait: quick.wait)
+        check("a process that reads as 0 throughout: not taken as gone", zero == .init(gone: false, process: nil) && asked == 1, "\(zero)")
+        let none = await PresentedPageView.ending(read: { nil }, kill: { true }, settle: quick.settle, wait: quick.wait)
+        check("one WebKit gives no number for: not taken as gone", none == .init(gone: false, process: nil), "\(none)")
+        let own = await PresentedPageView.ending(read: { getpid() }, kill: { true }, settle: quick.settle, wait: quick.wait)
+        check("this process's own number: never signalled, not taken as gone", own == .init(gone: false, process: nil), "\(own)")
+
+        guard let child = sleeper() else { return }
+        defer { if child.isRunning { child.terminate() } }
+        let pid = child.processIdentifier
+        let unasked = await PresentedPageView.ending(read: { pid }, kill: { false }, settle: quick.settle, wait: quick.wait)
+        check("where WebKit's call could not be made: nothing is signalled, not gone", unasked == .init(gone: false, process: pid) && child.isRunning, "\(unasked)")
+        var reads = 0
+        let forgotten = await PresentedPageView.ending(read: { reads += 1; return reads == 1 ? pid : 0 }, kill: { true }, settle: quick.settle, wait: quick.wait)
+        check("asked, still there, and its number no longer read: nothing is signalled, not gone", forgotten == .init(gone: false, process: pid) && child.isRunning, "\(forgotten)")
+        reads = 0
+        let started = await PresentedPageView.ending(read: { reads += 1; return reads < 4 ? 0 : pid }, kill: { child.terminate(); return true }, settle: .seconds(2), wait: .seconds(5))
+        check("one read as 0 while it starts, then numbered and ended: seen gone", started == .init(gone: true, process: pid), "\(started)")
+
+        guard let stubborn = sleeper() else { return }
+        defer { if stubborn.isRunning { stubborn.terminate() } }
+        let last = await PresentedPageView.ending(read: { stubborn.processIdentifier }, kill: { true }, settle: quick.settle, wait: quick.wait)
+        check("asked and still there, the same number read again: SIGKILL as the last step, and seen gone",
+              last == .init(gone: true, process: stubborn.processIdentifier), "\(last)")
+    }
+}
+
+/// A process of the check's own, to be ended.
+func sleeper() -> Process? {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    child.arguments = ["60"]
+    guard (try? child.run()) != nil else {
+        check("a process of the check's own starts", false)
+        return nil
+    }
+    return child
+}
+
 final class StandInProcess: NSObject {
     var killed = false
     @objc func _webProcessIdentifier() -> Int32 { 4321 }
@@ -360,11 +459,13 @@ func honestShadowRoots(listener: Listener, net: String) async {
             html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body><div id=h><template shadowrootmode=\"closed\">\(inside)</template></div>\(heard)</body></html>")
         }
         /// One page, one view, one click in its middle; `holds` is what the click must bring, and what the page heard and
-        /// where the view is are said if it does not.
-        @MainActor func clicked(_ name: String, _ inside: String, _ what: String, _ holds: @MainActor (PresentedPageView, [URL]) async -> Bool) async {
+        /// where the view is are said if it does not. `reaching`: the listener, whose count must not have grown two
+        /// seconds after the click held, the view still open, as the other loopback checks wait (#1340).
+        @MainActor func clicked(_ name: String, _ inside: String, _ what: String, reaching listener: Listener? = nil, _ holds: @MainActor (PresentedPageView, [URL]) async -> Bool) async {
             let files = folder("honest-shadow-\(name)", ["index.html": page(inside), "page2.html": html("<!doctype html><p>Two</p>")])
             guard let (window, view) = await live(files) else { return }
             defer { close(window, view) }
+            let before = listener?.counts.connections ?? 0
             var stopped: [URL] = []
             view.onBlockedNavigation = { stopped.append($0) }
             personClicks(view)
@@ -376,15 +477,18 @@ func honestShadowRoots(listener: Listener, net: String) async {
             }
             let said = held ? "" : "the page heard: \(await js(view, "return (window.heard ?? []).join(' ')") as? String ?? "nothing it could say"); the view is at \(view.url?.absoluteString ?? "no address"); stopped: \(stopped)"
             check(what, held, said)
+            if let listener {
+                try? await Task.sleep(for: .seconds(2))
+                let reached = listener.counts.connections - before
+                check("\(what): and nothing reached 127.0.0.1", reached == 0, "\(reached) connections")
+            }
         }
         await clicked("checkbox", "<input type=checkbox onchange=\"window.changed++\" \(fills)>", "a checkbox in a closed shadow root is checked by the person's click") { view, _ in
             await js(view, "return window.changed") as? Int == 1
         }
-        let before = listener.counts.connections
-        await clicked("away", "<a href=\"\(net)/elsewhere\" \(fills)>away</a>", "an http link in one is stopped and said, as any other") { _, stopped in
+        await clicked("away", "<a href=\"\(net)/elsewhere\" \(fills)>away</a>", "an http link in one is stopped and said, as any other", reaching: listener) { _, stopped in
             stopped.first?.absoluteString == net + "/elsewhere"
         }
-        check("and nothing reached 127.0.0.1", listener.counts.connections == before, "\(listener.counts.connections - before) connections")
         await clicked("next", "<a href=\"page2.html\" \(fills)>next</a>", "a link to the page's own next page in one is followed") { view, _ in
             view.url?.path == "/page2.html"
         }
