@@ -189,13 +189,19 @@ struct ArchiveView: View {
         }
         .buttonStyle(.plain)
         .swipeActions(edge: .trailing) { deleteButton(conversation) }
-        .swipeActions(edge: .leading) { restoreButton(conversation) }
+        // A side chat put away is read and deleted, never brought back: a new one opens from its project's hub
+        // (docs/projects.md 6.7). The engine refuses it, so the phone offers no Restore for one.
+        .swipeActions(edge: .leading) {
+            if conversation.canRestore { restoreButton(conversation) }
+        }
         .contextMenu {
             Button("Open", systemImage: "arrow.up.forward.app") { openRoute(.conversation(conversation.id)) }
-            restoreButton(conversation)
+            if conversation.canRestore { restoreButton(conversation) }
             deleteButton(conversation)
         }
-        .accessibilityHint("Opens it to read without restoring it")
+        .accessibilityHint(conversation.canRestore
+            ? "Opens it to read without restoring it"
+            : "Opens it to read. A side chat is not restored; open a new one from its project's hub.")
     }
 
     private func restoreButton(_ conversation: ArchiveListing.Conversation) -> some View {
@@ -289,7 +295,11 @@ private struct ArchiveConversationLabel: View {
 
     var body: some View {
         ConversationsRowStack {
-            ConversationsMark(chat: conversation.chat, name: conversation.agentName, color: conversation.agentColor)
+            if conversation.sideChat != nil {
+                ArchiveSideChatMark()
+            } else {
+                ConversationsMark(chat: conversation.chat, name: conversation.agentName, color: conversation.agentColor)
+            }
         } content: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(conversation.shownTitle)
@@ -304,5 +314,20 @@ private struct ArchiveConversationLabel: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(conversation.shownTitle), \(conversation.detail)")
         .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// The mark of a side chat put away, as the Mac's Archive draws it: two bubbles, beside no agent's face. VoiceOver reads
+/// the row's line, which says "Side chat of …" itself, so the mark is hidden from it as a chat's is.
+private struct ArchiveSideChatMark: View {
+    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 28
+
+    var body: some View {
+        Image(systemName: "bubble.left.and.bubble.right")
+            .font(.system(size: min(side, 42) * 0.45))
+            .foregroundStyle(.secondary)
+            .frame(width: min(side, 42), height: min(side, 42))
+            .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: min(side, 42) * 0.28, style: .continuous))
+            .accessibilityHidden(true)
     }
 }

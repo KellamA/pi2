@@ -76,6 +76,11 @@ Where each is reached from ([design/iphone.md](design/iphone.md#the-screens)): t
 - **Drawing another feature inside yours**, such as Needs you at the top of the list or the orchestrator's conversation in the hub's Chat tab: `RouteView(.needs(), placement: .inline)`. The view drawn reads `@Environment(\.placement)` (`.screen` or `.inline`) and leaves out what only a whole screen has: its navigation title, its own scrolling.
 - **Never name another feature's view**, only its route. `RouteView.view(for:)` is the one place that maps each route to its view.
 
+A project's side chat is the Mac's while it is open, and a side chat put away is the Archive's, as any archived conversation ([iphone.md 4.2](iphone.md#42-what-a-device-may-send), [projects.md 6.7](projects.md#67-the-side-chat)). So `.archive` reads one as the Mac's Archive does, and `.usage` notes a project's side chats' part of its day:
+
+- **An archived side chat** (`ArchiveListing`): named by the project it is beside ("Side chat of Demo project", or "Side chat of a deleted project"), found by that name in the filter, opened to read and deleted, and never restored, since the engine refuses it: "A side chat is not brought back: open a new one from its project's hub." Its row therefore offers no Restore, and its mark is two bubbles rather than an agent's face.
+- **A side chat's spend** (`UsageReading.projectRows`): "side chat 90k · $0.60" beside the project's name in By project, today, from the `usage` event's `sideChat`, which the engine counts inside the project's `today` as well; nothing when no side chat of it spent anything, and nothing from an engine older than the side chat.
+
 ### On the Dashboard
 
 | Control or reading | What it does |

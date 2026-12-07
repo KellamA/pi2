@@ -16,6 +16,16 @@ struct ArchiveListing: Equatable {
         var conversations: [Conversation] = []
     }
 
+    /// A project's side chat put away (docs/projects.md 6.7): named by the project it is beside, read and deleted, never
+    /// restored, since the engine refuses to bring one back.
+    struct SideChat: Equatable {
+        /// The project's name; nil when no project of that id is left.
+        let project: String?
+
+        /// "Side chat of taxes 2026", as the Mac's Archive names it.
+        var title: String { project.map { "Side chat of \($0)" } ?? "Side chat of a deleted project" }
+    }
+
     struct Conversation: Identifiable, Equatable {
         let id: Int
         let title: String
@@ -23,12 +33,24 @@ struct ArchiveListing: Equatable {
         let agentName: String?
         let agentColor: String?
         let detail: String
+        /// Set for a side chat put away. A separate field, so that the memberwise initialiser's other callers need no change.
+        var sideChat: SideChat? = nil
 
         var row: ConversationsRow {
             ConversationsRow(id: id, title: title, agentName: agentName, agentColor: agentColor, chat: chat, updatedAt: 0)
         }
 
         var shownTitle: String { row.shownTitle }
+
+        /// Whether the Archive offers Restore for it. A side chat put away is read and deleted, never brought back: the
+        /// engine refuses it, "A side chat is not brought back: open a new one from its project's hub."
+        var canRestore: Bool { sideChat == nil }
+
+        /// Every word typed is looked for in this, as the Mac's Archive looks for it in the title and the agent's name, or
+        /// "chat", or the side chat's project.
+        var searchText: String {
+            "\(title) \(sideChat?.title ?? (chat ? "Chat" : agentName ?? ""))"
+        }
     }
 
     var archivedProjects: [Project]
@@ -76,8 +98,10 @@ struct ArchiveListing: Equatable {
 
         let plain = archived.filter { row in row.projectId.map { !deletedIDs.contains($0) } ?? true }.map { row in
             let runsAs = row.isChat ? nil : agent(row.agentId)
+            // A side chat put away names its project in `sideChat`, not `projectId` (docs/projects.md 6.7).
+            let sideChat = row.sideChat.map { side in SideChat(project: projects.first { $0.id == side.projectId }?.name) }
             var parts: [String] = []
-            if row.isChat { parts.append("Chat") } else if let name = runsAs?.name { parts.append(name) }
+            if let sideChat { parts.append(sideChat.title) } else if row.isChat { parts.append("Chat") } else if let name = runsAs?.name { parts.append(name) }
             if row.parent != nil {
                 let parent = (row.parentTitle ?? "").isEmpty ? "New conversation" : row.parentTitle!
                 parts.append("sub-chat of “\(parent)”")
@@ -85,16 +109,17 @@ struct ArchiveListing: Equatable {
             parts.append("archived \(ConversationsTime.ago(row.archivedAt, now: now))")
             if row.subChats > 0 { parts.append(row.subChats == 1 ? "1 sub-chat" : "\(row.subChats) sub-chats") }
             return Conversation(id: row.id, title: row.title, chat: row.isChat, agentName: runsAs?.name, agentColor: runsAs?.color,
-                                detail: parts.joined(separator: " · "))
+                                detail: parts.joined(separator: " · "), sideChat: sideChat)
         }
         return ArchiveListing(archivedProjects: archivedProjects, deletedProjects: deletedProjects, conversations: plain, autoArchiveDays: autoArchiveDays)
     }
 
-    /// The archived conversations whose title, agent or "Chat" has every word typed, as the Mac's Archive filters.
+    /// The archived conversations whose title, agent, "Chat" or side chat's project has every word typed, as the Mac's
+    /// Archive filters.
     func filtered(_ query: String) -> [Conversation] {
         let words = ConversationsFilter.words(query)
         guard !words.isEmpty else { return conversations }
-        return conversations.filter { ConversationsFilter.matches(words, "\($0.title) \($0.chat ? "Chat" : $0.agentName ?? "")") }
+        return conversations.filter { ConversationsFilter.matches(words, $0.searchText) }
     }
 
     private static func detail(agent: String?, archivedAt: Double?, subChats: Int, now: Date) -> String {

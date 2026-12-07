@@ -86,6 +86,10 @@ struct ConversationsSample {
                 ]),
             ],
             conversations: [
+                // A side chat put away: named by its project, read and deleted, never restored (docs/projects.md 6.7).
+                .init(id: 9205, title: "Side chat", chat: false, agentName: nil, agentColor: nil,
+                      detail: "Side chat of taxes 2026 · archived \(ConversationsTime.ago(now))",
+                      sideChat: .init(project: "taxes 2026")),
                 .init(id: 9202, title: "Fix the login form", chat: false, agentName: "Forge", agentColor: "orange",
                       detail: "Forge · archived \(ConversationsTime.ago(now - 2 * day)) · 1 sub-chat"),
                 .init(id: 9203, title: "Read the draft notes", chat: false, agentName: "Scout", agentColor: "blue",

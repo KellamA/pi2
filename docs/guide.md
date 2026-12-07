@@ -107,7 +107,7 @@ A **side chat** is a place beside the orchestrator to ask about the project with
 - **What it never does: tell anyone.** Nothing asked or answered in it reaches the orchestrator or any agent, counts as news, or puts anything under Needs you. Reading a sub-chat's report there does not mark it read.
 - **Send to the Orchestrator** on one of its messages, on hover or in its menu, sends that message to the orchestrator as your own, as its message field would (steering it while it works): an answer goes under "From the side chat:". The message is marked **Sent to the orchestrator** while the pane is open. This is the only way anything in the side chat reaches the orchestrator.
 - **Stop** in its header stops an answer. Its close button, or **Close Pane** (⌃⌘W) while it has the focus, puts it away: it goes to the Archive, to read or delete, and is not brought back; the next one you open starts empty. A project has one side chat at a time; it comes back with the hub's panes while it is open.
-- The side chat is the Mac's for now: pi² Remote on a phone does not show it.
+- The side chat is the Mac's for now: pi² Remote on a phone does not show an open one. A side chat put away is in the phone's Archive too, as on the Mac: it is read and deleted there, and never restored, since a side chat is not brought back.
 
 ## The Dashboard
 
