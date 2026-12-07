@@ -49,10 +49,10 @@ struct NeedPictureStrip: View {
             } else {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 8) {
-                        ForEach(pictures.items.indices, id: \.self) { index in
-                            thumbnail(pictures.items[index], at: index)
+                        ForEach(pictures.rows) { row in
+                            thumbnail(row.item, at: row.index)
                                 .onScrollVisibilityChange(threshold: 0.01) { visible in
-                                    if visible { thumbnails.insert(index) } else { thumbnails.remove(index) }
+                                    if visible { thumbnails.insert(row.index) } else { thumbnails.remove(row.index) }
                                     seePictures()
                                 }
                         }
@@ -82,6 +82,15 @@ struct NeedPictureStrip: View {
             fullScreen = false
             if appeared { read() } else { pictures.stop() }
         }
+        // Another card's pictures, a reload or the demo's new chat can make the list shorter while a row or the
+        // pager still stands: keep neither of them pointing past the end (#1417).
+        .onChange(of: pictures.items.count) {
+            if !pictures.items.indices.contains(selection) {
+                selection = max(0, pictures.items.count - 1)
+            }
+            thumbnails.formIntersection(pictures.items.indices)
+            seePictures()
+        }
         .onChange(of: selection) { seePictures() }
         .fullScreenCover(isPresented: $fullScreen, onDismiss: {
             if appeared { seePictures() } else { pictures.stop() }
@@ -101,7 +110,7 @@ struct NeedPictureStrip: View {
         #if DEBUG
         .onChange(of: pictures.state) {
             guard pictures.state == .ready, let action = NeedsSamples.pictureAction(for: needID, opened: opened),
-                  pictures.items.indices.contains(action.index) else { return }
+                  pictures.item(at: action.index) != nil else { return }
             NeedsSamples.pictureOpened = true
             closeForPicture = action.closes
             open(action.index)
@@ -206,8 +215,8 @@ private struct NeedPictureCover: View {
         let target = Target(index: selection, ready: pictures.pictures[selection] != nil)
         VStack(spacing: 0) {
             HStack {
-                if pictures.items.indices.contains(selection) {
-                    Text(verbatim: "\(pictures.items[selection].label) · \(selection + 1) of \(pictures.items.count)")
+                if let item = pictures.item(at: selection) {
+                    Text(verbatim: "\(item.label) · \(selection + 1) of \(pictures.items.count)")
                         .font(.headline)
                         .accessibilityAddTraits(.isHeader)
                 }
@@ -216,9 +225,9 @@ private struct NeedPictureCover: View {
             }
             .padding()
             TabView(selection: $selection) {
-                ForEach(pictures.items.indices, id: \.self) { index in
-                    page(pictures.items[index], at: index)
-                        .tag(index)
+                ForEach(pictures.rows) { row in
+                    page(row.item, at: row.index)
+                        .tag(row.index)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
