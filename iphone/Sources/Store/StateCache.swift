@@ -85,8 +85,8 @@ struct StateCache: Codable, Equatable, Sendable {
         default:
             if kind == "projects", dashboard != nil,
                let event = try? JSONDecoder().decode(ProjectsEvent.self, from: line) {
-                // An actual projects event, not the empty list while the client is starting or locked.
-                // Archived projects can return, so keep their places; deleted or absent ones are gone.
+                // Only live channel lines reach take; cached lines replay to the client, not to the store.
+                // The Mac sends the full list, so keep places for archived projects but drop deleted or absent ones.
                 let existing = Set(event.projects.filter { $0.deletedAt == nil }.map(\.id))
                 dashboard?.choice.chosen?.formIntersection(existing)
                 dashboard?.choice.order.removeAll { !existing.contains($0) }

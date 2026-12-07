@@ -15,7 +15,7 @@ struct DashboardWatchedTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let marker = StoreInTheClearTests.marker
         let listed = try projects(["a", "b", marker])
-        let store = open()
+        let store = openAfterMacReply()
         makeChoice(in: storage(store), listed: listed)
         // Both changes must already be on disk, without a save timer or close.
         #expect(Set(folder.names()) == [StoreManifest.file, PhoneStore.cacheFile])
@@ -33,7 +33,7 @@ struct DashboardWatchedTests {
     @Test func anotherPairingCannotReadTheChoiceEvenWithTheSameKey() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let listed = try projects(["a", "b", "c"])
-        let store = open()
+        let store = openAfterMacReply()
         makeChoice(in: storage(store), listed: listed)
         store.close()
         let other = open(pairing: "other-device")
@@ -47,7 +47,7 @@ struct DashboardWatchedTests {
     func wipingForgetsBothSavedChoiceAndPendingEdits(_ reason: PhoneStore.Wipe) throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let listed = try projects(["a", "b", "c"])
-        let store = open()
+        let store = openAfterMacReply()
         let scope = storage(store)
         makeChoice(in: scope, listed: listed)
         let watched = DashboardWatched()
@@ -67,7 +67,7 @@ struct DashboardWatchedTests {
     @Test func beforeUnlockTheDefaultAppearsThenTheKeptChoiceTakesOver() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let listed = try projects(["a", "b", "c"])
-        makeChoice(in: storage(open()), listed: listed)
+        makeChoice(in: storage(openAfterMacReply()), listed: listed)
         let locked = StoreLockedTests.Phone()
         locked.locked = true
         let store = PhoneStore(folder: StoreFolder(root, reader: { try locked.read($0) }), protectedDataAvailable: { !locked.locked })
@@ -86,7 +86,7 @@ struct DashboardWatchedTests {
     @Test func editsBeforeUnlockRebaseOnTheSavedChoiceRatherThanReplacingIt() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let listed = try projects(["a", "b", "c", "d", "e"])
-        let store = open()
+        let store = openAfterMacReply()
         let scope = storage(store)
         makeChoice(in: scope, listed: listed)
         DashboardWatched().setWatching("e", to: false, listed: listed, in: scope) // saved c, a, d
@@ -108,7 +108,7 @@ struct DashboardWatchedTests {
     @Test func aMacProjectsEventDropsAbsentAndDeletedProjectsButNotArchivedOnes() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let listed = try projects(["a", "b", "c", "d"])
-        let store = open()
+        let store = openAfterMacReply()
         let scope = storage(store)
         makeChoice(in: scope, listed: listed)
         let watched = DashboardWatched()
@@ -128,7 +128,7 @@ struct DashboardWatchedTests {
     @Test func anOrderWithoutASelectionStillWatchesNewProjects() throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let listed = try projects(["a", "b", "c"])
-        DashboardWatched().move(from: [2], to: 0, listed: listed, in: storage(open()))
+        DashboardWatched().move(from: [2], to: 0, listed: listed, in: storage(openAfterMacReply()))
         let expanded = try projects(["a", "b", "c", "new"])
         #expect(DashboardWatched().watched(expanded, in: storage(open())).map(\.id) == ["c", "a", "b", "new"])
     }
@@ -139,6 +139,7 @@ struct DashboardWatchedTests {
         let clock = StoreLockedTests.Clock()
         let store = PhoneStore(folder: folder, now: { clock.date })
         store.open(key: key, noticePairing: pairing)
+        store.take(lines: Self.macReply)
         makeChoice(in: storage(store), listed: listed)
         store.close()
         clock.advance(PhoneStore.keptWithoutMac + 1)
@@ -156,7 +157,7 @@ struct DashboardWatchedTests {
         try pairingStore.save(record)
         let keyring = PhoneKeyring(keys: PhoneKeys(keychain: MemoryKeychain(), secureEnclave: false),
                                    faceID: FakeFaceID(), attester: NoAttester())
-        let store = open(pairing: FirstUnlockTests.pairing)
+        let store = openAfterMacReply(pairing: FirstUnlockTests.pairing)
         let link = PhoneLink(session: AppSession(), keyring: keyring, store: store, pairingStore: pairingStore)
         link.startPaired(record)
         let pairedScope = try #require(DashboardWatched.Storage.paired(link, connection: link.session.connection))
@@ -172,8 +173,46 @@ struct DashboardWatchedTests {
         #expect(DashboardWatched().watched(listed, in: pairedScope).map(\.id) == ["c", "a"])
     }
 
-    private func open(pairing: String? = nil) -> PhoneStore {
-        let store = PhoneStore(folder: folder)
+    @Test func dashboardEditsWaitForTheMacAndNeverMoveItsLastHeardDate() throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let listed = try projects(["a", "b", "c"])
+        let clock = StoreLockedTests.Clock()
+        let store = PhoneStore(folder: folder, now: { clock.date })
+        store.open(key: key, noticePairing: pairing)
+        let scope = storage(store)
+        let watched = DashboardWatched()
+        makeChoice(in: scope, listed: listed, watched: watched)
+        #expect(watched.watched(listed, in: scope).map(\.id) == ["c", "a"])
+        #expect(store.lastHeard == nil)
+        #expect(!folder.exists)
+
+        clock.advance(30)
+        let firstHeard = clock.date
+        store.take(lines: Self.macReply)
+        #expect(store.lastHeard == firstHeard)
+        let afterReply = open(now: { clock.date })
+        #expect(afterReply.lastHeard == firstHeard)
+        #expect(DashboardWatched().watched(listed, in: storage(afterReply)).map(\.id) == ["c", "a"])
+
+        clock.advance(60)
+        watched.toggle("a", listed: listed, in: scope)
+        #expect(store.lastHeard == firstHeard)
+        let afterEdit = open(now: { clock.date })
+        #expect(afterEdit.lastHeard == firstHeard)
+        #expect(DashboardWatched().watched(listed, in: storage(afterEdit)).map(\.id) == ["c"])
+    }
+
+    // Replies count as hearing the Mac, but are not state for CachedTransport to replay.
+    private static let macReply = Data("{\"id\":1,\"result\":{}}\n".utf8)
+
+    private func openAfterMacReply(pairing: String? = nil) -> PhoneStore {
+        let store = open(pairing: pairing)
+        store.take(lines: Self.macReply)
+        return store
+    }
+
+    private func open(pairing: String? = nil, now: @escaping @MainActor () -> Date = { Date() }) -> PhoneStore {
+        let store = PhoneStore(folder: folder, now: now)
         store.open(key: key, noticePairing: pairing ?? self.pairing)
         return store
     }

@@ -691,19 +691,17 @@ final class PhoneStore {
         flushDashboardEdits()
     }
 
-    /// Apply only the person's explicit edits once the old choice can be read. A temporary default is not a new choice.
+    /// Apply only the person's explicit edits once the old choice can be read. The cache needs a real last-heard date
+    /// for expiry, so edits on a store that has not heard its Mac yet stay in memory.
     private func flushDashboardEdits() {
-        guard let key, isOpen, let pairing = dashboardPairing, dashboardEdits?.pairing == pairing else { return }
+        guard let key, isOpen, let pairing = dashboardPairing, dashboardEdits?.pairing == pairing,
+              manifest.lastHeard != nil else { return }
         let choice = dashboardProjects(for: pairing)
         var next = cache
         next.dashboard = .init(pairing: pairing, choice: choice)
         if next.dashboard != cache.dashboard {
             do {
-                var dated = manifest
-                // With no Mac state yet, start the cache's ordinary expiry from this first local write.
-                if dated.lastHeard == nil { dated.lastHeard = now() }
-                try dated.write(folder)
-                manifest = dated
+                try manifest.write(folder)
                 try writeCache(next, key: key)
                 cache = next
                 dashboardRevision += 1
@@ -728,7 +726,9 @@ final class PhoneStore {
             }
             if cache.dashboard != dashboard { dashboardRevision += 1 }
         }
+        let firstHeard = manifest.lastHeard == nil
         heard(at: date)
+        if firstHeard { flushDashboardEdits() }
     }
 
     /// The last records the Mac sent for an already-kept conversation. The view reads this only out of reach.
