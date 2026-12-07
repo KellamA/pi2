@@ -83,6 +83,10 @@ A project's side chat is the Mac's while it is open, and a side chat put away is
 - **An archived side chat** (`ArchiveListing`): named by the project it is beside ("Side chat of Demo project", or "Side chat of a deleted project"), found by that name in the filter, opened to read and deleted, and never restored, since the engine refuses it: "A side chat is not brought back: open a new one from its project's hub." Its row therefore offers no Restore, and its mark is two bubbles rather than an agent's face.
 - **A side chat's spend** (`UsageReading.projectRows`): "side chat 90k · $0.60" beside the project's name in By project, today, from the `usage` event's `sideChat`, which the engine counts inside the project's `today` as well; nothing when no side chat of it spent anything, and nothing from an engine older than the side chat.
 
+### The side chat (#1364)
+
+An open side chat on the phone is designed and not built yet: [projects.md 6.7, "On a paired phone"](projects.md#on-a-paired-phone-1364-not-built-yet) says where it opens on the hub, what its sheet, message field and model and Thinking menus show, the lines for no model and for a model no longer offered, how putting it away works, and the pieces that build it (its reading and requests in `Hub/`, its sheet in `Hub/`, its look in the conversation's view in `Conversation/`); [iphone.md 4.2](iphone.md#the-side-chat-on-a-phone-1364-not-built-yet) is what the engine lets a phone send of it, and [5.7](iphone.md#57-what-is-never-sent-to-a-phone) what it is sent. None of its requests goes in the Outbox. Until it is built, what is above holds.
+
 ### On the Dashboard
 
 | Control or reading | What it does |
