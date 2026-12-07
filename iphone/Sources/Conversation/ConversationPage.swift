@@ -45,6 +45,9 @@ struct ConversationPage: View {
     /// conversation, and says whether it did.
     var openQuestion: @MainActor (String) -> Bool = { _ in false }
     var onPictureFullscreen: @MainActor (Bool) -> Void = { _ in }
+    /// Send to the Orchestrator on one of a side chat's messages, by its entry (#1364): only a page told it shows a side
+    /// chat whose messages can be sent on (`TranscriptFeed.Names.sideChat`) offers it; the text is the screen's to work out.
+    var onSendToOrchestrator: @MainActor (Int) -> Void = { _ in }
 
     var body: some View {
         ConversationPageWebView(page: self)
@@ -77,6 +80,7 @@ private struct ConversationPageWebView: UIViewRepresentable {
         bridge.openQuestion = page.openQuestion
         bridge.openEntry = openEntry
         bridge.onPictureFullscreen = page.onPictureFullscreen
+        bridge.onSendToOrchestrator = page.onSendToOrchestrator
         bridge.show(sample?(page.content) ?? page.content)
     }
 
@@ -108,6 +112,7 @@ final class ConversationPageBridge {
     var openQuestion: @MainActor (String) -> Bool = { _ in false }
     var openEntry: @MainActor (ConversationEntryShortcut) -> Void = { _ in }
     var onPictureFullscreen: @MainActor (Bool) -> Void = { _ in }
+    var onSendToOrchestrator: @MainActor (Int) -> Void = { _ in }
     /// The page's asks for presented pictures, checked and answered one at a time.
     private lazy var presentedPictures = PresentedPictureQueue(
         fetch: { [weak self] ref in await self?.fetchPresented(ref) },
@@ -130,6 +135,9 @@ final class ConversationPageBridge {
         view.onMessage = { [weak self] body in
             if let open = ConversationPagePolicy.pictureFullscreen(body) {
                 self?.onPictureFullscreen(open)
+            } else if case .sendToOrchestrator(let entry)? = SideChatAction(message: body) {
+                // Only a side chat in its sheet is offered it; anywhere else the screen sends nothing.
+                if self?.content?.names.sideChat?.canSend == true { self?.onSendToOrchestrator(entry) }
             } else if let action = TranscriptAction(message: body) {
                 self?.perform(action)
             }
