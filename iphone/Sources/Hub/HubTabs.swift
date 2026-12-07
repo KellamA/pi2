@@ -70,6 +70,18 @@ struct HubChatTab: View {
         }
     }
 
+    /// The orchestrator's conversation's own controls (#1358), in the hub's bar while the Chat tab shows: inline, the
+    /// conversation draws no bar of its own, and a tab's own toolbar does not reach the hub's.
+    @ToolbarContentBuilder
+    static func barControls(_ project: ProjectRow, shown: Bool) -> some ToolbarContent {
+        if shown, let id = project.conversation {
+            ToolbarItem(placement: .topBarTrailing) {
+                ConversationBarControls(conversationID: id, inHub: true)
+                    .id(id)
+            }
+        }
+    }
+
     /// Whether the Chat tab asks the Mac to start the orchestrator's conversation now: the project has none and is not
     /// archived, the phone reaches the Mac, and no start is under way.
     static func startsNow(_ project: ProjectRow, live: Bool, starting: Bool) -> Bool {
@@ -88,20 +100,68 @@ struct HubChatTab: View {
 }
 
 /// The hub's bar: the project's name, the branch its orchestrator works on and the orchestrator's model, with the plan's
-/// week as a thin meter when a subscription reports one (docs/design/iphone.md, "A project's hub").
+/// week as a thin meter when a subscription reports one (docs/design/iphone.md, "A project's hub"). A tap opens the
+/// orchestrator's model and thinking, as the Mac's hub bar changes them (#1358), for all its conversations.
 struct HubTitle: View {
     let project: ProjectRow
 
     @Environment(AppSession.self) private var session
+    @State private var problem: String?
 
     var body: some View {
         let engine = session.engine
+        let reading = ConversationMenuReading.orchestrator(
+            of: project, live: HubRequests.isLive(session), agents: engine.allAgents, models: engine.allModels, defaultModel: engine.defaultModel
+        )
+        Menu {
+            if let reading, let owner = reading.owner, case .agent(_, let name) = owner {
+                let requests = ConversationMenuRequests(engine: engine, conversationID: reading.conversationID)
+                if !reading.live {
+                    Section { Text(ConversationMenuReading.notLive) }
+                }
+                Section {
+                    ConversationModelMenu(reading: reading) { model in
+                        change { await requests.setModel(model, owner: owner) }
+                    } thinking: { level in
+                        change { await requests.setThinking(level, owner: owner) }
+                    }
+                } header: {
+                    Text("For all of \(name)’s conversations")
+                }
+            }
+        } label: {
+            title(engine)
+        }
+        // The bar's title, in the title's colours rather than the accent a button in the bar takes.
+        .tint(Color.primary)
+        .disabled(reading == nil)
+        .accessibilityHint("The orchestrator’s model and thinking")
+        .alert(ConversationMenuProblem.title(problem), isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(ConversationMenuProblem.message(problem))
+        }
+    }
+
+    private func change(_ request: @escaping @MainActor () async -> String?) {
+        Task { @MainActor in
+            if let why = await request() { problem = why }
+        }
+    }
+
+    private func title(_ engine: EngineSession<MessageField>) -> some View {
         let details = [engine.hubBranch(project), engine.hubModelName(agent: project.orchestratorId)].compactMap { $0 }
         let week = engine.hubPlanWeek()
-        VStack(spacing: 2) {
-            Text(project.name)
-                .font(.headline)
-                .lineLimit(1)
+        return VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Text(project.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
             if !details.isEmpty {
                 Text(details.joined(separator: " · "))
                     .font(.caption)

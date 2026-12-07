@@ -227,6 +227,8 @@ The copy holds every conversation, agent, project, note, rule and work item, and
 - Lost an iPhone away from the Mac? Erase it with Find My, then revoke it here.
 - While a device is connected, the menu bar item and the foot of the sidebar say so (*Alex’s iPhone · through the relay*). With notifications on in **Settings › General**, the Mac also tells you when a device pairs, when its Face ID changes, when it is suspended, and when it widens what agents may do.
 
+On the iPhone, a conversation’s bar has its context meter, with Summarise and Start Fresh…, and a menu with Parent, Web, the model and thinking level, and Export, which opens the share sheet; tap a project’s name at the top of its hub for the orchestrator's model and thinking.
+
 On the iPhone, use **Attach › Choose File** while writing, alongside **Photo Library** and **Take Photo**. Choose a picture, a PDF with readable text, or a text file; pi² sends the text of a document, not the original file. Photos and files go only while your Mac can be reached. From another app, **Save for pi²** in the share sheet saves a draft, with photos and files waiting for at most a day. Open pi² to send it, or tap the reminder if you’ve allowed notifications.
 
 ## Keys
