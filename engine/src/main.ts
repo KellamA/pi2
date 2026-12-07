@@ -548,7 +548,7 @@ const saveSettings = () => writeFileSync(settingsPath, JSON.stringify(settings, 
 // What the files moved out of this one use of it (#753), handed over as soon as it all exists.
 wireUsage({ harness, context, settings, providers, host, log, stopping: () => stopping });
 wireSchedules({ harness, context, log, host, takeSwitch, syncTools, agentChange });
-wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log });
+wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log, changing: sideChatProvidersMoved });
 wireAgentRequests({ harness, context, log, host });
 wireConversationEvents({ providers, host, context, log, conversation, followedModel, chatWeb });
 wireAppEvents({ settings, inbox, host });

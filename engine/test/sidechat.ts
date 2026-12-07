@@ -165,6 +165,8 @@ const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
 
 // The engine is given only these of this process's variables: no provider's key or sign-in among them, so that a
 // provider the test signs out is signed out (#1347). Nothing is read here but the names.
+// HOME stays this Mac's: the Keychain is found through it, and a test engine with another HOME hangs at its Keychain
+// step (#1347).
 const KEPT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "PI2_RUN"];
 const kept = Object.fromEntries(KEPT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
 
@@ -1056,6 +1058,30 @@ try {
 	await c.call("agents.save", { agent: { id: orchestratorN, name: nameN, model: groq } });
 	const none = await c.until("not one model offered", () => c.state(ns)?.sideChatModel?.from === "none" && c.state(ns));
 	assert.match(none.failure.detail, /PROBE-1347-refusal/, "the earlier failure keeps its own words");
+	// A failure on a real model, then the next question taken with not one model offered: nothing names the stand-in.
+	// The model is taken away while its provider's checks fail, so the question still runs on it and ends `no_model`.
+	await c.call("providers.setKey", { id: "groq", key: GROQ_KEY });
+	const twinModels = [{ id: "one" }, { id: "two" }];
+	const { id: twin } = await c.call("endpoints.save", { name: "Twin", baseUrl: failingUrl, api: "openai-completions", models: twinModels });
+	await c.until("the twin offered", () => c.events.providers?.models?.some((model: Event) => model.provider === twin && model.id === "two"));
+	await c.call("conversation.configure", { id: ns, model: { provider: twin, modelId: "two" } });
+	failChecksOf(twin);
+	await c.call("endpoints.save", { id: twin, name: "Twin", baseUrl: failingUrl, api: "openai-completions", models: twinModels.slice(0, 1) });
+	await c.call("submit", { id: ns, text: "On a model taken away." });
+	await c.until("failed on the model taken away", () => c.items(ns, "user").some((item) => item.text === "On a model taken away.") && c.state(ns)?.busy === false && c.state(ns)?.failure?.reason === "no_model");
+	openGate();
+	await c.call("conversation.configure", { id: ns, model: groq });
+	await c.call("providers.logout", { id: "groq" });
+	await c.until("not one model offered again", () => c.state(ns)?.sideChatModel?.from === "none");
+	// The next question takes its model (the stand-in, in its agent's document) and is then refused by the day's budget:
+	// the state sent next has the earlier failure beside the stand-in.
+	await c.call("usage.setBudget", { daily: 0.000001 });
+	const sentBefore = c.stateEvents.get(ns) ?? 0;
+	await assert.rejects(c.call("submit", { id: ns, text: "Over the budget." }), /budget/);
+	await c.until("its state sent again", () => (c.stateEvents.get(ns) ?? 0) > sentBefore);
+	await c.call("usage.setBudget", { daily: null });
+	assert.equal(c.state(ns)!.failure.reason, "no_model");
+	assert.deepEqual(c.namingNoModel, [], "an earlier failure on a real model is not said by the stand-in's name");
 	const [refusals, outbound] = [failingRequests, proxied.length];
 	const { submissionId: unanswered } = await c.call("submit", { id: ns, text: "Is anyone there?" });
 	const ended = await c.until("the question ended", () => c.items(ns, "user").some((item) => item.text === "Is anyone there?") && c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));

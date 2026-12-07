@@ -22,8 +22,8 @@
 // Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
 // devices.ts): key shapes, and the values of the secrets the engine knows, masked as it is given, then cut.
 
-import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
 	type AgentChange,
@@ -911,33 +911,31 @@ function nextOf(chosen: SideChatChosen | undefined, last: SideChatModel | undefi
 let gateRefused = false;
 
 /**
- * The gate's file, honoured only in a development engine (`testSwitch`) and only as a plain file inside the data folder
- * (never a link, never a path out of it); anything else is ignored, and said once in engine.log. Undefined without it.
+ * The gate's file, honoured only in a development engine (`testSwitch`), and while it exists, as every gate's is
+ * (backup.ts, carryover.ts, processes.ts); and only as a direct child of the data folder: any other is ignored, and said
+ * once in engine.log. Undefined without it.
  */
 function offeredGate(): string | undefined {
-	const given = testSwitch("PI2_SIDE_CHAT_OFFERED_GATE");
-	if (given === undefined || given === "" || parts === undefined) return undefined;
-	const file = resolve(given);
-	const inside = relative(resolve(parts.home), file);
-	const there = lstatSync(file, { throwIfNoEntry: false });
-	if (inside === "" || inside.startsWith("..") || isAbsolute(inside) || there?.isSymbolicLink() === true || (there !== undefined && !there.isFile())) {
+	const file = testSwitch("PI2_SIDE_CHAT_OFFERED_GATE");
+	if (file === undefined || parts === undefined) return undefined;
+	if (dirname(resolve(file)) !== resolve(parts.home)) {
 		if (!gateRefused) engine?.log("PI2_SIDE_CHAT_OFFERED_GATE does not name a file in this engine's data folder: the side chat's availability check takes no gate");
 		gateRefused = true;
 		return undefined;
 	}
-	return file;
+	return existsSync(file) ? file : undefined;
 }
 
 /**
- * The gate, which may do two things only: a line `fail <provider>` makes that provider's check fail, as a check that
- * threw does, at every check while it is there; and a line `hold` holds one check, the first to come here while
+ * The gate, which may do two things only: its first line `fail <provider>` makes that provider's check fail, as a check
+ * that threw does, at every check while it is there; and a line `hold` holds one check, the first to come here while
  * `<file>.started` is not there, having written that file, until a line `go` is in the gate's file or the file is gone.
  * It holds a check after the providers answered and before their answers are kept, outside any commit.
  */
 async function atGate(file: string, asked: Awaited<ReturnType<Parts["offered"]>>): Promise<Awaited<ReturnType<Parts["offered"]>>> {
 	const lines = () => (existsSync(file) ? readFileSync(file, "utf8").split("\n").map((line) => line.trim()) : []);
-	const failed = new Set(lines().flatMap((line) => (line.startsWith("fail ") ? [line.slice(5).trim()] : [])));
-	const answered = asked.map((one) => (failed.has(one.provider) ? { provider: one.provider, models: undefined } : one));
+	const failed = lines().find((line) => line.startsWith("fail "))?.slice(5).trim();
+	const answered = asked.map((one) => (one.provider === failed ? { provider: one.provider, models: undefined } : one));
 	if (!lines().includes("hold") || existsSync(`${file}.started`)) return answered;
 	writeFileSync(`${file}.started`, "");
 	while (existsSync(file) && !lines().includes("go")) await new Promise((resume) => setTimeout(resume, 20));

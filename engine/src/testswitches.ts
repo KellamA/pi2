@@ -30,7 +30,7 @@ import { fileURLToPath } from "node:url";
  * (carryover.ts), `PI2_DEMO_COMPACTION_GATE` the demo model's summary (providers.ts), `PI2_STOP_LOOK_GATE` a stop's
  * look outside a command's group once its proof is in, before its last check of the time, and `PI2_STOP_PROOF_GATE`
  * each step of that proof, for no longer than the step's time, writing each step's time into `<file>.started`
- * (processes.ts). `PI2_SIDE_CHAT_OFFERED_GATE` is a file in the data folder, and no other, that may hold one of the side
+ * (processes.ts). `PI2_SIDE_CHAT_OFFERED_GATE` is a file directly in the data folder, and no other, that may hold one of the side
  * chat's checks of which models are offered, after the providers answered, until it says `go`, and mark one named
  * provider's check as failed (sidechat.ts, `atGate`). `PI2_CARRY_NEVER` makes a data
  * folder as an older version left it. The demo model's: a price (`PI2_DEMO_COST`, usage.ts), a model that cannot see

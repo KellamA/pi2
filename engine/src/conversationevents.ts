@@ -112,7 +112,7 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
 		retry: live.generation?.retry ?? null,
 		tools: (live.tools ?? []).map((slot) => ({ callId: slot.callId, name: slot.name, status: slot.status, output: slot.output ?? "", details: slot.details ?? null, ...clock(slot.callId) })),
 		// A side chat's stand-in for "no model offered" is said in words, never named (sidechat.ts, #1347).
-		failure: live.runFailure === undefined ? null : { reason: live.runFailure.reason, detail: noModelWords(live.runFailure.detail, meta) ?? failureDetail(live.runFailure, agent.model) },
+		failure: live.runFailure === undefined ? null : { reason: live.runFailure.reason, detail: noModelWords(live.runFailure.detail, meta) ?? failureDetail(live.runFailure, modelShown(agent.model) ?? undefined) },
 		usage: usageTotals(view.docs["pi.usage"] as UsageDocShape | undefined),
 		context: contextSize,
 		lastRequestInputTokens: live.lastRequestInputTokens ?? input,
