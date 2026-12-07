@@ -159,13 +159,18 @@ async function readMany(read: ReadOne, entries: Entry[], api: ToolExecutionApi, 
 				context.abortSignal?.throwIfAborted();
 				const result = await read({ path: entry.path, ...(entry.offset === undefined ? {} : { offset: entry.offset }), ...(entry.limit === undefined ? {} : { limit: entry.limit }) }, api, context);
 				const diagnostics = result.diagnostics ?? [];
-				const picture = (result.output ?? []).find((block) => block.type === "image") as (Block & { type: "image" }) | undefined;
+				const shownPicture = (result.output ?? []).find((block) => block.type === "image") as Read["image"];
+				// The picture wrapper may have replaced the image block with words for a text-only model.
+				const structured = result.structuredOutput as Partial<NonNullable<Read["image"]>> | undefined;
+				const picture = shownPicture ?? (structured?.type === "image" && typeof structured.data === "string" && typeof structured.mimeType === "string"
+					? { type: "image" as const, data: structured.data, mimeType: structured.mimeType } : undefined);
 				if (result.isError) notRead(diagnostics.map((d) => d.message).join(" ") || "It could not be read.");
 				else if (picture !== undefined) {
 					if (images >= MAX_IMAGES) notRead(`Not shown: one call shows at most ${MAX_IMAGES} images. Read it in another call.`);
 					else {
 						images++;
-						own.push(picture);
+						if (shownPicture !== undefined) own.push(shownPicture);
+						else for (const block of result.output ?? []) if (block.type === "text") own.push(block);
 						done.image = picture;
 						page.image = true;
 						const note = diagnostics.map((d) => d.message).join(" ");
@@ -260,7 +265,8 @@ function descriptorReader(file: FileHandle, path: string): BinaryReader {
 function confinedRead<T extends ToolRegistration>(read: T, workspace: string, agentScope?: (api: ToolExecutionApi, context: Context) => Promise<ReadScope | undefined>): T {
 	return {
 		...read,
-		description: `${read.description} Looks inside this conversation's folder or its scratch folder under $PI2_SCRATCH.${agentScope === undefined ? "" : " It also reads allowed absolute paths in extra folders, reference files and kept output."}`,
+		// Keep the ordinary declaration stable when switching access, so a cached prompt need not be rebuilt.
+		description: agentScope === undefined ? `${read.description} Looks inside this conversation's folder or its scratch folder under $PI2_SCRATCH.` : read.description,
 		execute: async (given, api, context) => {
 			const root = await rootOf(api, workspace, context);
 			const scope = await agentScope?.(api, context);
@@ -269,11 +275,12 @@ function confinedRead<T extends ToolRegistration>(read: T, workspace: string, ag
 				const there = await locateReadPath(root, path, scratch, agentScope === undefined ? undefined : scope ?? []);
 				if ("refused" in there) throw new Error(there.refused);
 				const openVerified = await checkedFile(there.real, path);
+				const shown = agentScope === undefined ? there.real : path;
 				const env = api.env;
 				if (env === undefined) throw new Error("No execution environment is configured");
 				const changed = () => new Error(`"${path}" changed before it could be read. Nothing from it was returned.`);
 				let file: FileHandle | undefined;
-				// Pi durable still formats the result. Its path resolver cannot choose what supplies the bytes.
+				// The formatter gets the agent's spelling for a Read files call; only the pinned environment can supply bytes.
 				const pinned = Object.assign(Object.create(env) as typeof env, {
 					absolutePath: async () => ok(there.real),
 					exists: async () => ok(true),
@@ -281,18 +288,11 @@ function confinedRead<T extends ToolRegistration>(read: T, workspace: string, ag
 						context.abortSignal?.throwIfAborted();
 						if (file !== undefined) throw changed();
 						file = await openVerified();
-						return ok(descriptorReader(file, agentScope === undefined ? there.real : path));
+						return ok(descriptorReader(file, shown));
 					},
 				} satisfies Partial<typeof env>);
 				try {
-					const result = await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
-					if (!result.isError || agentScope === undefined || path === there.real) return result;
-					const shown = (text: string) => text.replaceAll(there.real, () => path);
-					return {
-						...result,
-						output: result.output?.map((block) => block.type === "text" ? { ...block, text: shown(block.text) } : block),
-						diagnostics: result.diagnostics?.map((note) => ({ ...note, message: shown(note.message) })),
-					};
+					return await read.execute({ path: shown, offset, limit }, { ...api, env: pinned }, context);
 				} finally {
 					await file?.close().catch(() => undefined);
 				}
