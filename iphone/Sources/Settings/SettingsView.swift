@@ -14,6 +14,8 @@ struct SettingsView: View {
     @Environment(\.openRoute) private var openRoute
     @State private var problems = SettingsProblems()
     @State private var coauthorLine = ""
+    /// This iPhone's own log, opened from its section (#1363).
+    @State private var showingLog = false
     @FocusState private var editingLine: Bool
 
     var body: some View {
@@ -28,7 +30,7 @@ struct SettingsView: View {
                         #endif
                     }
                 }
-                SettingsPhoneSection(connection: session.connection, macName: session.macName).id("phone")
+                SettingsPhoneSection(connection: session.connection, macName: session.macName, showingLog: $showingLog).id("phone")
                 SettingsPushSection().id("notifications")
                 #if DEBUG
                 KeychainGroupsDebugSection()
@@ -47,10 +49,24 @@ struct SettingsView: View {
                 if let awake = source.awake, source.connected, SettingsSamples.shouldPress("awake") {
                     send(.awake(keep: !awake.keep, battery: awake.battery), row: "awake")
                 }
+                // `agent-default:<provider>/<model id>`, or empty for the model used last (#1363).
+                if source.connected, let chosen = SettingsSamples.pressArgument("agent-default") {
+                    let parts = chosen.split(separator: "/", maxSplits: 1).map(String.init)
+                    send(.agentDefault(parts.count == 2 ? ModelRef(provider: parts[0], modelId: parts[1]) : nil), row: "agentDefault")
+                }
             }
             #endif
         }
         .scrollDismissesKeyboard(.interactively)
+        .navigationDestination(isPresented: $showingLog) { SettingsPhoneLog() }
+        #if DEBUG
+        .task {
+            if SettingsSamples.open == "log", !SettingsSamples.opened {
+                SettingsSamples.opened = true
+                showingLog = true
+            }
+        }
+        #endif
         .navigationTitle("Settings")
         .onAppear { coauthorLine = source.coauthor?.line ?? "" }
         .onChange(of: source.coauthor?.line) { _, line in
@@ -118,22 +134,56 @@ struct SettingsView: View {
             }
             SettingsProblem(text: problems["compaction"])
 
-            LabeledContent("Default model for new agents") {
-                Text(agentDefaultText(source))
-                    .multilineTextAlignment(.trailing)
-            }
-            .accessibilityHint("Changed on the Mac")
+            agentDefaultRows(source)
         } header: {
             Text("On your Mac")
         } footer: {
-            Text("While agents work, pi² stops the Mac sleeping by itself, on battery only with “Also on battery” on. A conversation working or waiting for you is never archived; archiving deletes nothing. A summary replaces a long conversation’s earlier part, as the model sees it, so later turns read less. The default model for agents is chosen on the Mac.")
+            Text("While agents work, pi² stops the Mac sleeping by itself, on battery only with “Also on battery” on. A conversation working or waiting for you is never archived; archiving deletes nothing. A summary replaces a long conversation’s earlier part, as the model sees it, so later turns read less. Every agent with no model of its own starts its next conversation on the default model; conversations already started keep theirs. Only the models your Mac offers are listed.")
         }
     }
 
-    private func agentDefaultText(_ source: SettingsSource) -> String {
-        guard let state = source.agentDefault else { return "Not known yet" }
-        if let chosen = state.model { return source.modelName(chosen) ?? chosen.modelId }
-        return "The model used last" + (source.modelName(state.using).map { " (\($0))" } ?? "")
+    /// The default model for new agents, and its thinking level, as the Mac's Settings › General chooses them
+    /// (`AgentDefaultSettings`, #617): from the models the Mac offers now, or the one used last (#1363).
+    @ViewBuilder
+    private func agentDefaultRows(_ source: SettingsSource) -> some View {
+        if let state = source.agentDefault {
+            Picker("Default model for new agents", selection: Binding(
+                get: { state.model },
+                set: { send(.agentDefault($0), row: "agentDefault") }
+            )) {
+                Text(SettingsAgentDefault.usedLast(source)).tag(ModelRef?.none)
+                if let row = SettingsAgentDefault.notOfferedRow(state, source) {
+                    Text(row.label).tag(ModelRef?.some(row.ref))
+                }
+                ForEach(source.modelGroups, id: \.name) { group in
+                    Section(group.name) {
+                        ForEach(group.models, id: \.ref) { model in
+                            Text(model.listName).tag(ModelRef?.some(model.ref))
+                        }
+                    }
+                }
+            }
+            .pickerStyle(.navigationLink)
+            .disabled(!source.connected)
+            if let chosen = state.model.flatMap({ ref in source.allModels.first { $0.ref == ref } }), !chosen.thinkingLevels.isEmpty {
+                Picker("Thinking", selection: Binding(
+                    get: { state.thinkingLevel },
+                    set: { send(.agentDefault(chosen.ref, thinking: $0), row: "agentDefault") }
+                )) {
+                    Text("The model’s default").tag(String?.none)
+                    ForEach(chosen.thinkingLevels, id: \.self) { Text($0.capitalized).tag(String?.some($0)) }
+                }
+                .disabled(!source.connected)
+            }
+            if let words = SettingsAgentDefault.fellBackWords(state, source) {
+                Label(words, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+        } else {
+            SettingsNotKnown(title: "Default model for new agents")
+        }
+        SettingsProblem(text: problems["agentDefault"])
     }
 
     // MARK: Chat

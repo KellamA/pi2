@@ -528,8 +528,8 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 			planted({
 				"src/settingsrequests.ts": (source) =>
 					source.replace(
-						"export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {",
-						"let kept: Record<string, (params: Params) => Promise<unknown>> = {};\nexport function budgetTable() { return kept; }\nexport const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = kept = {",
+						"export const settingsRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {",
+						"let kept: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {};\nexport function budgetTable() { return kept; }\nexport const settingsRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = kept = {",
 					),
 			}),
 			/src\/settingsrequests\.ts:\d+: settingsRequests is declared as something other than the object literal itself/,
@@ -552,8 +552,8 @@ function reachesOfTheTable(files: Map<string, string>): string[] {
 				{
 					"src/settingsrequests.ts": (source) =>
 						`import { grabber } from "./keeper.ts";\n${source}`.replace(
-							"export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {",
-							'export const settingsRequests: Record<string, (params: Params) => Promise<unknown>> = {\n\t__proto__: grabber as never,\n\tget "settings.peek"() { super.grab(); return async () => ({}); },',
+							"export const settingsRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {",
+							'export const settingsRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {\n\t__proto__: grabber as never,\n\tget "settings.peek"() { super.grab(); return async () => ({}); },',
 						),
 				},
 				{ "src/keeper.ts": "let kept: unknown;\nexport const grabber = { grab(this: unknown) { kept = this; } };\nexport function budgetTable() { return kept; }\n" },

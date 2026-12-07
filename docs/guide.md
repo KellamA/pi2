@@ -238,6 +238,8 @@ On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversatio
 
 On the iPhone, use **Attach › Choose File** while writing, alongside **Photo Library** and **Take Photo**. Choose a picture, a PDF with readable text, or a text file; pi² sends the text of a document, not the original file. Photos and files go only while your Mac can be reached. From another app, **Save for pi²** in the share sheet saves a draft, with photos and files waiting for at most a day. Open pi² to send it, or tap the reminder if you’ve allowed notifications.
 
+On the iPhone, an issue or pull request opened under a project’s **Work** that your Mac lists only in part, such as a closed one, is read whole by your Mac as it is on the Mac: its text, comments and checks. Reading changes nothing on GitHub, and an iPhone may have 30 read a minute. In **Settings**, **Default model for new agents** chooses from the models your Mac offers now, or the one used last; your Mac’s **What It Did…** lists the change. **Settings › This iPhone › What It Did…** shows this iPhone’s own log, as the Mac shows it, older entries a page at a time, and never another device’s. Providers, keys and which models are offered stay on the Mac.
+
 ## Keys
 
 | Keys | Does |
