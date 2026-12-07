@@ -87,7 +87,7 @@ struct OutboxLateTests {
         #expect(outbox.notKnownCount == 1 && outbox.notSentCount == 0)
 
         // Sent again: a new item, the same message, the same request id.
-        let again = try outbox.sendAgain(message.id)
+        let again = try outbox.sendAgain(#require(outbox.shown.first))
         #expect(again.id != message.id)
         #expect(again.parameters["requestId"] as? String == "r-late")
         #expect(outbox.items.map(\.id) == [again.id])
@@ -121,6 +121,7 @@ struct OutboxLateTests {
     }
 
     /// The card can offer Send again from `shown` without `expire()` ever having written `.notKnown` to disk.
+    /// A correction to the phone's clock before the tap must not turn what was shown as uncertain into a new message.
     @Test(arguments: [false, true])
     func sendAgainKeepsTheRequestIDWhenOnlyTheCardShowsNotKnown(_ mailbox: Bool) async throws {
         let clock = StoreOutboxTests.Clock()
@@ -134,10 +135,13 @@ struct OutboxLateTests {
             channel.otherwise = .unreachable
             #expect(await outbox.send(through: channel).stopped != nil)
         }
+        let beforeCutoff = clock.date
         clock.advance(Self.day + Self.margin + 1)
-        #expect(outbox.shown.map(\.state) == [.notKnown])
-        #expect(outbox.items.first?.state == (mailbox ? .inMailbox(message.writtenAt) : .waiting))
-        let again = try outbox.sendAgain(message.id)
+        let drawn = try #require(outbox.shown.first)
+        #expect(drawn.state == .notKnown)
+        clock.date = beforeCutoff
+        #expect(outbox.shown.first?.state == (mailbox ? .inMailbox(message.writtenAt) : .waiting))
+        let again = try outbox.sendAgain(drawn)
         #expect(again.id != message.id && outbox.items.map(\.id) == [again.id])
         #expect(again.parameters["requestId"] as? String == "r-drawn")
     }
@@ -151,7 +155,7 @@ struct OutboxLateTests {
         clock.advance(Self.day + 1)
         outbox.expire()
         #expect(outbox.items.map(\.state) == [.notSent(message.tooLate)])
-        #expect(try outbox.sendAgain(message.id).parameters["requestId"] as? String != "r-never")
+        #expect(try outbox.sendAgain(#require(outbox.shown.first)).parameters["requestId"] as? String != "r-never")
     }
 
     // MARK: - Item 129: over the channel with no answer
@@ -186,7 +190,46 @@ struct OutboxLateTests {
         #expect(mac.handed == [lost.id], "nothing handed over past its day")
 
         // Sent again, the message keeps its request id: the engine takes it once if the first did arrive.
-        #expect(try outbox.sendAgain(lost.id).parameters["requestId"] as? String == "r-lost")
+        #expect(try outbox.sendAgain(#require(outbox.shown.first { $0.id == lost.id })).parameters["requestId"] as? String == "r-lost")
+    }
+
+    @Test func aRefusalDoesNotSettleAnEarlierUnansweredSubmit() async throws {
+        let (_, outbox, folder) = open(StoreOutboxTests.Clock())
+        defer { try? folder.remove() }
+        let uncertain = try outbox.add("submit", ["id": 9, "text": "First", "requestId": "r-unanswered"])
+        let refused = try outbox.add("submit", ["id": 9, "text": "Second", "requestId": "r-refused"])
+        let channel = MailboxTests.Courier(.unreachable("No reply."), mailbox: false)
+        #expect(await outbox.send(through: channel).stopped != nil)
+
+        // A refusal can come before the Mac looks up the request ID. It knows only about this attempt.
+        let why = "The conversation is archived."
+        channel.outcome = .refused(why)
+        let report = await outbox.send(through: channel)
+        #expect(channel.handed == [uncertain.id, uncertain.id, refused.id])
+        #expect(report.notSent == [refused.id])
+        #expect(outbox.shown.map(\.state) == [.notKnown, .notSent(why)])
+        #expect(outbox.notKnownCount == 1 && outbox.notSentCount == 1)
+        #expect(try outbox.sendAgain(#require(outbox.shown.first)).parameters["requestId"] as? String == "r-unanswered")
+    }
+
+    @Test func aRefusalDoesNotSettleASubmitLeftSendingByARestart() async throws {
+        let (store, outbox, folder) = open(StoreOutboxTests.Clock())
+        defer { try? folder.remove() }
+        var item = try outbox.add("submit", ["id": 9, "text": "Interrupted", "requestId": "r-interrupted"])
+        item.state = .sending
+        try store.setOutbox([item])
+        #expect(item.tries == 0, "pi² stopped before the attempt could come back unanswered")
+
+        let channel = MailboxTests.Courier(.refused("The conversation is archived."), mailbox: false)
+        let report = await outbox.send(through: channel)
+        #expect(channel.handed == [item.id])
+        #expect(report.notSent.isEmpty)
+        let drawn = try #require(outbox.shown.first)
+        #expect(drawn.state == .notKnown)
+        // A build before item 130 ignores the marker and uses only these exact words to recognize uncertainty.
+        let legacy = try JSONDecoder().decode(StateBefore.self, from: JSONEncoder().encode(drawn.state))
+        #expect(legacy == .notSent("Your Mac did not say whether it took this before it was too late. Check on your Mac before sending it again."))
+        #expect(try outbox.sendAgain(drawn).parameters["requestId"] as? String == "r-interrupted")
     }
 
     /// The channel's courier with the client on no connection: `call` would refuse before it sends, so nothing left the
