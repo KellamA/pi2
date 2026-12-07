@@ -67,7 +67,7 @@ struct OutboxFaceIDTests {
         let earlier = try phone.outbox.add("abort", ["id": 1])
         phone.clock.advance(Outbox.askedFor + 1)
 
-        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, refusePuts: "mailbox-full"))
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, failChannelSends: true, refusePuts: "mailbox-full"))
         let (connection, _) = try MailboxTests.connection(phone, relay: relay)
         let putTexts = { relay.sent.withLock { $0.map(\.text).filter { $0.hasPrefix(#"{"put""#) } } }
         connection.putsAskFaceID = { true }
@@ -604,7 +604,7 @@ struct OutboxFaceIDTests {
         let earlier = try phone.outbox.add("abort", ["id": 1])
         phone.clock.advance(Outbox.askedFor + 1)
 
-        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false))
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, failChannelSends: true))
         let (connection, _) = try MailboxTests.connection(phone, relay: relay)
         connection.start()
         defer { connection.stop() }

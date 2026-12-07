@@ -496,7 +496,10 @@ struct ConnectionTests {
         let paired = try await Self.paired(TestMac.Rules(offers: answer))
         defer { paired.mac.stop() }
         try #require(paired.keys.software).softwarePresence.waiting.withLock { $0 = true }
-        let connection = try Self.connection(paired)
+        var routes = Self.routes()
+        // Silence still has to expire; unreadable answers and dropped links can use the normal guard.
+        if case .silent = answer { routes.presenceOfferWithin = .seconds(1) }
+        let connection = try Self.connection(paired, routes: routes)
         connection.start()
         defer { connection.stop() }
         #expect(await Wait.until { connection.problem == .presenceKeyNoAnswer }, "\(String(describing: connection.problem))")
@@ -1027,8 +1030,8 @@ struct ConnectionTests {
         defer { paired.mac.stop() }
         let relay = LyingRelay(.neverAnswerTokens)
         var options = RelayOptions()
-        options.pingEvery = 200
-        options.answerWithin = 1_500
+        options.pingEvery = 100
+        options.answerWithin = 750
         options.backoff = RelayBackoff(first: 100, longest: 200)
         let connection = try Self.relayed(paired, relay: relay, pushTokens: Self.tokens(TestDeviceToken(Self.firstToken)), relayOptions: options)
         connection.start()
@@ -1317,8 +1320,8 @@ struct ConnectionTests {
         defer { paired.mac.stop() }
         let relay = LyingRelay(.neverAnswerActivities)
         var options = RelayOptions()
-        options.pingEvery = 200
-        options.answerWithin = 1_500
+        options.pingEvery = 100
+        options.answerWithin = 750
         options.backoff = RelayBackoff(first: 100, longest: 200)
         let tokens = LiveActivityTokens()
         let running = ItemID.random(), ended = ItemID.random()
@@ -1444,18 +1447,25 @@ struct ConnectionTests {
     func aRelayThatAnswersLate(homeReachable: Bool) async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        let late: Duration = .seconds(4)
-        let relay = PassingRelay(.connected(paired.mac, late: late))
+        let relay = PassingRelay(.connected(paired.mac))
+        relay.holdsAfter.withLock { $0 = 1 }
+        defer { relay.release() }
         let connection = try Self.connection(paired, relay: relay, dialer: homeReachable ? LateDialer() : UnansweredDialer())
         connection.start()
         defer { connection.stop() }
         let path: AppSession.Path = homeReachable ? .direct : .relay
-        #expect(await Wait.until { connection.connection == .connected(path, relayReachable: true) }, "\(connection.connection)")
         if homeReachable {
-            // The Mac's proof on the relay's channel, which comes after the home path's attach, is answered by nothing.
-            // (No channel through the relay at all, if the home path's came before the relay was ready, is fine too.)
-            _ = await Wait.until(15) { paired.mac.state.withLock { $0.challenges.count } == 2 }
+            #expect(await Wait.until { connection.connection == .connected(path, relayReachable: true) }, "\(connection.connection)")
+            // The home attach is already done when the relay lets the Mac's handshake answer through.
+            relay.release()
+            if !relay.fromPhone.withLock({ $0.isEmpty }) {
+                _ = await Wait.until(15) { paired.mac.state.withLock { $0.challenges.count } == 2 }
+            }
             try await Task.sleep(for: .seconds(1))
+        } else {
+            #expect(await Wait.until { relay.fromPhone.withLock { $0 } == [1] }, "the relay path is waiting for its answer")
+            relay.release()
+            #expect(await Wait.until { connection.connection == .connected(path, relayReachable: true) }, "\(connection.connection)")
         }
         #expect(connection.connection == .connected(path, relayReachable: true))
         #expect(try Self.presenceSignedOncePerChannel(paired) == nil)
@@ -1659,8 +1669,9 @@ struct ConnectionTests {
     @Test func aStopWhileAMoveWaitsForTheMacEndsTheSessionWhereItMoved() async throws {
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        // The Mac reads and checks the move's attach at once, and answers it a second and a half later.
-        paired.mac.rules.withLock { $0.resumeAnswerAfter = .milliseconds(1_500) }
+        let answer = PassingGate()
+        defer { answer.open() }
+        paired.mac.rules.withLock { $0.beforeAttachAnswer = { if $0 { await answer.wait() } } }
         let relay = PassingRelay(.connected(paired.mac))
         let connection = try Self.connection(paired, relay: relay, dialer: LateDialer(by: .milliseconds(400)))
         connection.moveAgain = .milliseconds(100)
@@ -1676,6 +1687,7 @@ struct ConnectionTests {
         let links = paired.mac.state.withLock { $0.links.count }
         let relayConnections = relay.connections.withLock { $0 }
         connection.stop()
+        answer.open()
 
         // The relay channel's sessionEnd at the stop, then, once the Mac has resumed the session at its address, the one
         // there: without it the session would stay at the Mac for its resume window.
@@ -1751,7 +1763,9 @@ struct ConnectionTests {
     /// over the relay reaches the Mac first, so the Mac answers the move with a new session rather than resuming the one
     /// it ended (here, a Mac that resumes nothing). That one is ended too: both sessions end at the Mac.
     @Test func aStopWhileAMoveWaitsEndsANewSessionTheMacOpenedThere() async throws {
-        let paired = try await Self.paired(TestMac.Rules(resumes: false, resumeAnswerAfter: .milliseconds(1_500)))
+        let answer = PassingGate()
+        defer { answer.open() }
+        let paired = try await Self.paired(TestMac.Rules(resumes: false, beforeAttachAnswer: { if $0 { await answer.wait() } }))
         defer { paired.mac.stop() }
         let relay = PassingRelay(.connected(paired.mac))
         let connection = try Self.connection(paired, relay: relay, dialer: LateDialer(by: .milliseconds(400)))
@@ -1765,6 +1779,7 @@ struct ConnectionTests {
             await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 2 },
             "the move's attach reaches the Mac at its address, which has not answered it yet")
         connection.stop()
+        answer.open()
 
         #expect(
             await Wait.until(10) { paired.mac.state.withLock { $0.sessionEnds } == 2 },
@@ -1781,7 +1796,9 @@ struct ConnectionTests {
     /// and ends the session there, rather than dropping the channel and leaving it to the Mac's resume window. Nothing
     /// else is opened, and the bar never says connected.
     @Test func aStopWhileTheFirstAttachWaitsEndsTheSessionAtTheMac() async throws {
-        let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .milliseconds(1_500)))
+        let answer = PassingGate()
+        defer { answer.open() }
+        let paired = try await Self.paired(TestMac.Rules(beforeAttachAnswer: { _ in await answer.wait() }))
         defer { paired.mac.stop() }
         let connection = try Self.connection(paired)
         let app = AppSession()
@@ -1792,6 +1809,7 @@ struct ConnectionTests {
         #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [0, 0])
         let links = paired.mac.state.withLock { $0.links.count }
         connection.stop()
+        answer.open()
 
         #expect(
             await Wait.until(10) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
@@ -1808,7 +1826,9 @@ struct ConnectionTests {
     /// relay's connection, which the attach waits on. The connection is kept open until the Mac has answered and the
     /// session is ended there, then closed; nothing new goes on it.
     @Test func aStopWhileTheFirstAttachWaitsOverTheRelayEndsTheSessionAtTheMac() async throws {
-        let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .milliseconds(1_500)))
+        let answer = PassingGate()
+        defer { answer.open() }
+        let paired = try await Self.paired(TestMac.Rules(beforeAttachAnswer: { _ in await answer.wait() }))
         defer { paired.mac.stop() }
         let relay = PassingRelay(.connected(paired.mac))
         let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer())
@@ -1818,6 +1838,7 @@ struct ConnectionTests {
         let sockets = relay.connections.withLock { $0 }
         let channels = relay.fromPhone.withLock { $0.count }
         connection.stop()
+        answer.open()
 
         #expect(
             await Wait.until(10) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
@@ -1881,7 +1902,7 @@ struct ConnectionTests {
         // The first channel's second message from the phone is its attach: what the Mac sends after it waits for `release`.
         relay.holdsAfter.withLock { $0 = 2 }
         defer { relay.release() }
-        let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer())
+        let connection = try Self.connection(paired, relay: relay, dialer: UnansweredDialer(after: .milliseconds(150)))
         connection.start()
         defer { connection.stop() }
         #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay")
@@ -1901,8 +1922,8 @@ struct ConnectionTests {
         #expect(
             await Wait.until(15) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
             "the stopped session is ended at the Mac once it answered: \(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] })")
-        // A channel spoilt by late messages past the bound costs a round: the home path's dial, ten seconds, then another
-        // channel.
+        // A channel spoilt by late messages past the bound costs a round: the stand-in home dial gives up, then the
+        // relay tries another channel.
         #expect(await Wait.until(30) { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
         #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [2, 1], "the new session, after the old one ended")
         #expect(relay.connections.withLock { $0 } == 1, "on the same relay connection, taken back")
@@ -2940,8 +2961,10 @@ struct LateDialer: Dialer {
 
 /// A home path whose dial nothing answers: it waits its whole limit, as a network with no way to the Mac.
 struct UnansweredDialer: Dialer {
+    var after: Duration? = nil
+
     func dial(_ endpoint: NWEndpoint, within limit: Duration) async throws -> any MessageLink {
-        try await Task.sleep(for: limit)
+        try await Task.sleep(for: min(after ?? limit, limit))
         throw LinkError.timedOut
     }
 }
