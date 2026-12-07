@@ -736,7 +736,7 @@ Errors every new request can give, besides its own:
 | `projects.rename { id, name }` | `{}` | Refuses an empty name, one over 80 characters, or one taken |
 | `projects.set { id, folder?, settings? }` | `{ settings }` | Changes the folder (checked as in create; new conversations of its agents start there, those working stay where they are) and any part of the settings ([section 8](#8-settings-without-asking-waking-limits)), each checked; parts not given are kept |
 | `projects.setOrchestrator { id, agentId }` | `{ conversation }` | Makes another agent of the project its orchestrator and starts a fresh conversation with it, in one commit ([6.5](#65-start-fresh)) |
-| `projects.startFresh { id }` | `{ conversation }` | [6.5](#65-start-fresh) |
+| `projects.startFresh { id, conversation?, orchestratorId? }` | `{ conversation }` | [6.5](#65-start-fresh) |
 | `projects.archive { id }`, `projects.unarchive { id }`, `projects.delete { id }` | `{}` | [3.6](#36-archiving-and-deleting) |
 | `projects.restoreConversation { id, dryRun?, plan? }` | the report of what the restore would do ([9.8](#98-the-report-and-the-run)) | Restores one conversation of a deleted project into the project of its folder ([3.6](#36-archiving-and-deleting)). With `dryRun: true`, changes nothing. Without, `plan` must be the dry run's, and the move is one commit with a backup first; taken only from the app ([7.3](#73-who-answered)) |
 | `projects.carryOver { dryRun: true }` | the report ([9.8](#98-the-report-and-the-run)) | What a run would do now, changing nothing, for a script or a test; open to any connection since it changes nothing. Without `dryRun: true` it is refused: "Carrying over runs by itself when the engine starts. Only a dry run is taken: give dryRun: true." The run is the engine's own, at every start (9.8) |
@@ -1254,6 +1254,8 @@ Each part says "none" when empty; every list is whole up to 30 entries, then "an
 ### 6.5 Start fresh
 
 `projects.startFresh`, and `projects.setOrchestrator` (or allowing that request), which does the same with another agent and changes the roles in the same commit, are the engine's: the commit is made by the engine, whichever app, if any, is open.
+
+The Mac and iPhone confirmations send `conversation` and `orchestratorId` as they were when the person was asked. The engine checks both in the same commit that would start the new conversation. If the orchestrator changed, it says "This project's orchestrator has changed. Look at the project again before starting afresh." Otherwise, if the conversation changed, it says "This project has a newer conversation with its orchestrator. Start afresh from that one." Neither refusal starts a conversation. The pair is optional, but if given it must be a conversation id (a positive whole number) and an orchestrator id (a non-empty string). With neither, as in older clients, Start fresh uses the current conversation and orchestrator as before.
 
 It is refused while the current conversation is answering, while a message of the person's is queued in it ("Send or take back your queued message first."), or while it waits on an approval or an `ask_user` question ("Answer what the orchestrator is waiting for first."). Otherwise, in one commit:
 

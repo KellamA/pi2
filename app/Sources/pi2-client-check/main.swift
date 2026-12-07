@@ -33,6 +33,7 @@ checkOpener()
 await checkEventsNotAnswers()
 await checkReplacedTransport()
 await checkSideChat()
+await checkStartFresh()
 
 guard let session = try? String(contentsOf: sessionURL, encoding: .utf8) else {
     fail("cannot read \(sessionURL.path); run it from app/ or pass --fixture <folder>")
