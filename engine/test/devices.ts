@@ -4019,7 +4019,7 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 		for (const list of [`pi2:${web}`, `pi2:${gone}`]) assert.equal((await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error, `Unknown list: ${list}`);
 		for (const list of [forged, spanning]) {
 			const refusal = (await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error as string;
-			assert.ok(refusal.startsWith("Unknown list: pi2:") && refusal.endsWith("…") && !/[\n]|sk-ant|kkk/.test(refusal), refusal);
+			assert.ok(refusal.startsWith("Unknown list: pi2:") && [...refusal.slice("Unknown list: ".length)].length <= 60 && !/[\n]|sk-ant|kkk/.test(refusal), refusal);
 		}
 		assert.deepEqual(
 			(await logOf("work.create")).map((entry) => [entry.summary, entry.outcome]).reverse(),
