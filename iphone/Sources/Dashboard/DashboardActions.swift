@@ -18,11 +18,13 @@ enum DashboardActions {
     }
 
     /// Stop on this channel only. If it drops mid-batch, don't send the rest to the Outbox or a replacement channel.
-    /// An engine refusal of one run does not hold up the rest.
-    static func stop(_ ids: [Int], in session: AppSession, on expected: any EngineTransport) async -> String? {
+    /// An engine refusal of one run does not hold up the rest. `attachedNow` is the connection's own word, asked before
+    /// every stop, since the session's copy of it follows a turn later.
+    static func stop(_ ids: [Int], in session: AppSession, on expected: any EngineTransport,
+                     attachedNow: (@MainActor () -> Bool)? = nil) async -> String? {
         var problems: [String] = []
         for (index, id) in ids.enumerated() {
-            guard channel(in: session) === expected else {
+            guard channel(in: session) === expected, attachedNow?() ?? true else {
                 let left = ids.count - index
                 problems.append(left == 1 ? "1 stop was not sent. The connection changed." : "\(left) stops were not sent. The connection changed.")
                 break
@@ -36,8 +38,9 @@ enum DashboardActions {
         return problems.isEmpty ? nil : problems.joined(separator: "\n")
     }
 
-    static func dismiss(_ notice: Notice, in session: AppSession, on expected: any EngineTransport) async -> String? {
-        guard channel(in: session) === expected else { return offline }
+    static func dismiss(_ notice: Notice, in session: AppSession, on expected: any EngineTransport,
+                        attachedNow: (@MainActor () -> Bool)? = nil) async -> String? {
+        guard channel(in: session) === expected, attachedNow?() ?? true else { return offline }
         do {
             switch notice {
             case .limit(let id):

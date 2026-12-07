@@ -231,9 +231,10 @@ struct HomeTests {
         #expect(HomeSearch.showsResults("dashboard", isSearching: true))
         let commands = HomeSearchCommand.matching("", projects: [], inDemo: false)
         #expect(commands.map(\.title) == ["New Project…", "Go to Dashboard", "Go to Usage", "Go to Archive", "New Chat",
-                                         "Settings", "Background Commands", "Outbox", "Templates", "Schedules"])
+                                         "New Agent…", "Settings", "Background Commands", "Outbox", "Templates", "Schedules"])
         #expect(commands.map(\.action) == [.open(.newProject), .open(.dashboard()), .open(.usage), .open(.archive), .newChat,
-                                          .open(.settings), .open(.backgroundCommands()), .open(.outbox), .open(.templates), .open(.schedules)])
+                                          .act(.board(.newAgent(project: nil))), .open(.settings), .open(.backgroundCommands()),
+                                          .open(.outbox), .open(.templates), .open(.schedules)])
         #expect(HomeSearchCommand.matching("  USAG ", projects: [], inDemo: false).map(\.action) == [.open(.usage)])
         #expect(HomeSearchCommand.matching("round comm", projects: [], inDemo: false).map(\.action) == [.open(.backgroundCommands())])
         #expect(HomeSearchCommand.matching("outbox", projects: [], inDemo: true).isEmpty)
@@ -246,7 +247,7 @@ struct HomeTests {
         ])
         #expect(try await eventually { session.engine.projects.count == 3 })
         let projects = session.engine.projects
-        #expect(HomeSearchCommand.matching("", projects: projects, inDemo: false).count == 10)
+        #expect(HomeSearchCommand.matching("", projects: projects, inDemo: false).count == 11)
         let pages = HomeSearchCommand.matching("demo site", projects: projects, inDemo: false)
         #expect(pages.map(\.action) == [.open(.project("p", tab: .now)), .open(.project("p", tab: .work)),
                                         .open(.board(project: "p", page: .agents)), .open(.board(project: "p", page: .rules)),
@@ -374,7 +375,7 @@ struct HomeTests {
 /// An engine that sends `lines` once ready, answers the methods in `answers` with their result, refuses every other
 /// request, and keeps what it was sent; but `conversations.shown`, which the client sends by itself as it connects.
 @MainActor
-private final class Scripted: EngineTransport {
+final class Scripted: EngineTransport {
     struct Request: Decodable {
         let id: Int
         let method: String
@@ -409,13 +410,19 @@ private final class Scripted: EngineTransport {
         Task { @MainActor [weak self] in self?.handler?(.received(Data((reply + "\n").utf8))) }
     }
 
+    func emit(_ line: String) {
+        handler?(.received(Data((line + "\n").utf8)))
+    }
+
     func cancel() {
         handler = nil
     }
 }
 
 /// Lines of the engine's events, as it sends them.
-private enum Lines {
+private typealias Lines = HomeTestLines
+
+enum HomeTestLines {
     static func library(conversations: [String], archived: [String]) -> String {
         #"{"event":"library","conversations":[\#(conversations.joined(separator: ","))],"archived":[\#(archived.joined(separator: ","))]}"#
     }

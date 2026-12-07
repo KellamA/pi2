@@ -17,6 +17,7 @@ struct BoardAgentForm: View {
     let data: BoardData
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
     @Environment(\.dismiss) private var dismiss
 
@@ -575,12 +576,15 @@ struct BoardAgentForm: View {
 
     private var actions: some View {
         Section {
-            if !isOrchestrator {
+            let start = BoardAgentAction.newConversation(saved.id)
+            let duplicateAction = BoardAgentAction.duplicate(saved.id)
+            let live = BoardAgentAction.live(in: session)
+            if start.isOffered(in: data) {
                 Button("New Conversation", systemImage: "plus.bubble") { newConversation() }
-                    .disabled(changed || saved.removedAt != nil || project?.archivedAt != nil || !data.connected)
+                    .disabled(!live || start.refusal(in: data, changed: changed) != nil)
             }
             Button("Duplicate", systemImage: "doc.on.doc") { duplicate() }
-                .disabled(changed || !data.connected)
+                .disabled(!live || duplicateAction.refusal(in: data, changed: changed) != nil)
             Button("Delete \(isTemplate ? "Template" : "Agent")…", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                 .disabled(data.templates.count <= 1 || !data.connected)
         } footer: {
@@ -591,24 +595,14 @@ struct BoardAgentForm: View {
         }
     }
 
-    private func newConversation() {
-        let engine = session.engine
-        let agent = saved
-        Task {
-            switch await BoardRequests.newConversation(engine, agent: agent.id) {
-            case .success(let id): actionProblem = nil; openRoute(.conversation(id))
-            case .failure(let failure): actionProblem = "No conversation was started: \(failure.message)"
-            }
-        }
-    }
+    private func newConversation() { act(.newConversation(saved.id)) }
+    private func duplicate() { act(.duplicate(saved.id)) }
 
-    private func duplicate() {
-        let engine = session.engine
-        let agent = saved
+    private func act(_ action: BoardAgentAction) {
         Task {
-            switch await BoardRequests.duplicate(engine, agent: agent.id) {
-            case .success(let id): actionProblem = nil; openRoute(.agent(id, project: agent.projectId))
-            case .failure(let failure): actionProblem = "\(agent.name) was not duplicated: \(failure.message)"
+            switch await action.run(in: session, attachedNow: ConversationMenuRequests.attachedNow(link), changed: changed) {
+            case .success(let route): actionProblem = nil; openRoute(route)
+            case .failure(let failure): actionProblem = failure.message
             }
         }
     }

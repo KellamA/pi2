@@ -3,6 +3,69 @@ import EngineKit
 import Foundation
 import PiModels
 
+/// The Board's saved-agent actions, also used by Home search. Selection supplies IDs, never edited settings.
+enum BoardAgentAction: Equatable {
+    case newAgent(project: String?)
+    case duplicate(String)
+    case newConversation(String)
+
+    @MainActor static func live(in session: AppSession) -> Bool {
+        HubRequests.isLive(session) && session.engine.transport != nil && !(session.engine.transport is CachedTransport)
+    }
+
+    func isOffered(in data: BoardData) -> Bool {
+        switch self {
+        case .newAgent(let project): project == nil || project.flatMap(data.project) != nil
+        case .duplicate(let id): data.agent(id) != nil
+        case .newConversation(let id):
+            if let agent = data.agent(id) {
+                agent.projectId == nil || agent.projectId.flatMap(data.project).map { $0.orchestratorId != id } == true
+            } else { false }
+        }
+    }
+
+    func refusal(in data: BoardData, changed: Bool = false, adding: Bool = false) -> String? {
+        if !isOffered(in: data) { return "Your Mac no longer offers this action." }
+        if changed { return "Save or revert your changes before starting a conversation or duplicating." }
+        if adding { return "Making an agent…" }
+        switch self {
+        case .newAgent(let id?):
+            if data.project(id)?.archivedAt != nil { return "This project is archived. Restore it first." }
+        case .newConversation(let id):
+            let agent = data.agent(id)
+            if agent?.removedAt != nil { return "Restore this agent before starting a conversation with it." }
+            if agent?.projectId.flatMap(data.project)?.archivedAt != nil { return "This project is archived. Restore it first." }
+        default: break
+        }
+        return nil
+    }
+
+    @MainActor func run(in session: AppSession, attachedNow: (@MainActor () -> Bool)? = nil, changed: Bool = false) async -> Result<Route, BoardFailure> {
+        let data = session.boardData
+        guard Self.live(in: session), attachedNow?() ?? true else { return .failure(BoardFailure("Your Mac is out of reach. Try again when it’s connected.")) }
+        if let refusal = refusal(in: data, changed: changed) { return .failure(BoardFailure(refusal)) }
+        let engine = session.engine
+        switch self {
+        case .newAgent(let project?):
+            let name = BoardAgentDraft.uniqueName(among: data.allAgents.filter { $0.projectId == project })
+            return await BoardRequests.newAgent(engine, project: project, named: name)
+                .map { .agent($0, project: project) }.mapError { BoardFailure("No agent was made: \($0.message)") }
+        case .newAgent(nil):
+            let name = BoardAgentDraft.uniqueName(among: data.templates)
+            return await BoardRequests.newTemplate(engine, named: name)
+                .map { .agent($0) }.mapError { BoardFailure("No template was made: \($0.message)") }
+        case .duplicate(let id):
+            let agent = data.agent(id)
+            return await BoardRequests.duplicate(engine, agent: id)
+                .map { .agent($0, project: agent?.projectId) }.mapError { BoardFailure("\(agent?.name ?? "The agent") was not duplicated: \($0.message)") }
+        case .newConversation(let id):
+            let name = data.agent(id)?.name ?? "the agent"
+            return await BoardRequests.newConversation(engine, agent: id)
+                .map { .conversation($0) }.mapError { BoardFailure("No conversation with \(name) was started: \($0.message)") }
+        }
+    }
+}
+
 /// The requests the board's pages send, each made as the Mac app makes it, through the same client (`session.engine`), so
 /// that they work as they are the day a Mac answers them. Each answers nil once the engine has taken the request, or the
 /// engine's own words when it refused it or could not be reached, for the page to say beside what was changed. Nothing

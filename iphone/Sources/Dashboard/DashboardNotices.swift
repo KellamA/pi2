@@ -124,6 +124,7 @@ private struct DashboardNoticeButtons: View {
     let sample: Bool
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
     @State private var dismissing = false
     @State private var problem: String?
@@ -156,7 +157,8 @@ private struct DashboardNoticeButtons: View {
         dismissing = true
         problem = nil
         Task {
-            problem = await DashboardActions.dismiss(notice, in: session, on: channel)
+            problem = await DashboardActions.dismiss(notice, in: session, on: channel,
+                                                      attachedNow: ConversationMenuRequests.attachedNow(link))
             dismissing = false
         }
     }

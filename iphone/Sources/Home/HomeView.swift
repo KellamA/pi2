@@ -10,8 +10,10 @@ struct HomeView: View {
     init() {}
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
     @State private var actions = HomeActions()
+    @State private var acting = HomeActingCommands()
     @State private var messages = HomeMessageSearch()
     @State private var query = ""
     @State private var searchPresented = false
@@ -28,7 +30,7 @@ struct HomeView: View {
                         .listRowBackground(Color.clear)
                 }
                 if HomeSearch.showsResults(query, isSearching: searchPresented) {
-                    HomeSearchResults(query: query, messages: messages, actions: actions, newChat: newChat)
+                    HomeSearchResults(query: query, messages: messages, actions: actions, acting: acting, newChat: newChat, act: act)
                 } else {
                     lists
                 }
@@ -37,6 +39,7 @@ struct HomeView: View {
             .task { await debugLaunch(proxy) }
             #endif
         }
+        .modifier(HomeCommandPresentations(acting: acting))
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
         .navigationTitle("pi²")
@@ -68,6 +71,11 @@ struct HomeView: View {
         }
     }
 
+    private func act(_ command: HomeActingCommand) async {
+        await acting.run(command, in: session, storage: .paired(link, connection: session.connection),
+                         attachedNow: ConversationMenuRequests.attachedNow(link), open: openRoute)
+    }
+
     #if DEBUG
     /// `PI2_HOME` in a debug build's environment (`HomeDebugLaunch`), once the projects are in.
     private func debugLaunch(_ proxy: ScrollViewProxy) async {
@@ -75,6 +83,22 @@ struct HomeView: View {
         if let words = HomeDebugLaunch.search {
             // Search can draw from cached lists before any contact with the Mac, or as the lists come in.
             query = words
+            if let id = HomeDebugLaunch.searchSelection {
+                // This switch can open a question or picker, but never answer or run a Board write.
+                let end = ContinuousClock.now + .seconds(30)
+                while !Task.isCancelled, ContinuousClock.now < end {
+                    if let row = acting.matching(words, in: session, storage: .paired(link, connection: session.connection)).first(where: { $0.id == id && $0.status?.enabled == true }),
+                       case .act(let action) = row.action {
+                        switch action {
+                        case .stopAll, .dashboardProjects, .fresh:
+                            await row.action.run(in: session, using: actions, open: openRoute, newChat: newChat, act: act)
+                        case .board: break
+                        }
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
             return
         }
         // Once the Mac's own lists are in: the phone draws its store's copy first, while Face ID and the channel are

@@ -401,8 +401,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 26
-      # app/Package.swift is not an owner's path, but it decides what the targets in the owner's folders are built from:
-      # this fails if a protected target's path, files, dependencies, settings or plugins changed, if a package was
+      # app/Package.swift decides what the targets in the owner's folders are built from, and is an owner's path itself
+      # since #1328 (.github/CODEOWNERS): this fails if a protected target's path, files, dependencies, settings or plugins changed, if a package was
       # added, or if anything but RemoteKit's checks names @_spi(Vectors) (#674).
       - name: Check the owner's targets in Package.swift
         run: scripts/check-protected-targets

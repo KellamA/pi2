@@ -57,6 +57,8 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     public private(set) var reloads = 0
 
     private let schemeHandler: PresentedSchemeHandler
+    /// What of WebKit's the view relies on: as this WebKit has it, unless the check takes a part away.
+    let webKit: WebKitShape
     private let log: PresentedLog?
     /// Set only between asking for the entry and WebKit asking whether it may load it.
     private var expecting: URL?
@@ -101,40 +103,84 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     ]
 
     /// Turns `switchedOff` off in `preferences`, and says which of them are off now. Every call it makes to WebKit is
-    /// one it is not given publicly, so each is first looked up with its types (`answers`): a WebKit that lacks one, or
-    /// gives it another shape, has that switch missing, which is said and leaves `takenAway` to stand; it never crashes.
+    /// one it is not given publicly, so each is first looked up with its types (`answers`), and what it is handed is an
+    /// object of WebKit's own feature class from WebKit's own list: a WebKit that lacks one has that switch missing,
+    /// which is said and leaves `takenAway` to stand; one that WebKit lists but is left on, an entry of the list that
+    /// cannot be read, or a list that cannot be read at all, and no page is loaded (`switches`, `unverified`, #1340). (What the runtime cannot say is the class
+    /// of an object a method takes, so a WebKit whose call took an object of another class under the same name would
+    /// still be called: `answers` says why.)
     @discardableResult
-    public static func switchOff(_ preferences: WKPreferences) -> [String] {
-        let list = NSSelectorFromString("_features")
-        guard answers(WKPreferences.self, list, returning: "@", taking: []),
-              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [Any] else { return [] }
-        return switchOff(preferences, among: features)
+    public static func switchOff(_ preferences: WKPreferences, as webKit: WebKitShape = .this) -> [String] {
+        guard let (kind, features) = webKitFeatures(webKit) else { return [] }
+        return switchOff(preferences, among: features, of: kind)
     }
 
-    /// The same with the list of WebKit's features given: pi2-presented-check feeds it features and preferences of
-    /// another shape, to see each skipped, never called.
+    /// The same with the list of WebKit's features, and the class each must be of, given: pi2-presented-check feeds it
+    /// features and preferences of another shape, to see each skipped, never called.
     @discardableResult
-    public static func switchOff(_ preferences: AnyObject, among features: [Any]) -> [String] {
-        typealias SetEnabled = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
-        typealias IsEnabled = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
-        let set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:"), key = NSSelectorFromString("key")
-        guard answers(preferences, set, returning: "v", taking: ["B", "@"]), answers(preferences, get, returning: "B", taking: ["@"]),
-              let type = object_getClass(preferences) else { return [] }
-        let setEnabled = unsafeBitCast(class_getMethodImplementation(type, set), to: SetEnabled.self)
-        let isEnabled = unsafeBitCast(class_getMethodImplementation(type, get), to: IsEnabled.self)
+    public static func switchOff(_ preferences: AnyObject, among features: [Any], of kind: AnyClass) -> [String] {
+        guard let calls = switchCalls(preferences) else { return [] }
         var off: [String] = []
         for item in features {
-            guard let feature = item as? NSObject, answers(feature, key, returning: "@", taking: []),
-                  let name = feature.perform(key)?.takeUnretainedValue() as? String, switchedOff.contains(name) else { continue }
-            setEnabled(preferences, set, false, feature)
-            if !isEnabled(preferences, get, feature) { off.append(name) }
+            guard let (feature, name) = feature(item, of: kind), switchedOff.contains(name) else { continue }
+            calls.set(feature, false)
+            if !calls.isOn(feature) { off.append(name) }
         }
         return off.sorted()
     }
 
+    /// Every switch WebKit's own list has, by its name, and whether it is on in `preferences`: empty where WebKit gives
+    /// no such list or no way to read one, and where any entry of it cannot be read (#1340): an entry whose class or name
+    /// cannot be read may be a switch of `switchedOff`, so it is never taken for one WebKit lacks. Read from WebKit, not
+    /// from `switchedOff`, so that pi2-presented-check can tell a switch WebKit has but the view leaves on from one
+    /// WebKit lacks.
+    public static func switches(in preferences: WKPreferences, as webKit: WebKitShape = .this) -> [String: Bool] {
+        guard let (kind, features) = webKitFeatures(webKit), let calls = switchCalls(preferences) else { return [:] }
+        var found: [String: Bool] = [:]
+        for item in features {
+            guard let (feature, name) = feature(item, of: kind) else { return [:] }
+            found[name] = calls.isOn(feature)
+        }
+        return found
+    }
+
+    /// WebKit's own list of its features (`WKPreferences._features`), and the class each is of (`_WKFeature`): nil where
+    /// this WebKit has either in another shape or not at all.
+    private static func webKitFeatures(_ webKit: WebKitShape) -> (kind: AnyClass, features: [Any])? {
+        let list = NSSelectorFromString("_features")
+        guard let name = webKit.featureClass, let kind = NSClassFromString(name), answers(WKPreferences.self, list, returning: "@", taking: []),
+              let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [Any] else { return nil }
+        guard webKit == .withUnreadableEntry else { return (kind, features) }
+        // The entry of the connection ahead of a link made one that cannot be read, as a WebKit that changed it would give.
+        return (kind, features.map { item in feature(item, of: kind)?.1 == "LinkPreconnect" ? NSObject() : item })
+    }
+
+    /// One of WebKit's features and its name, if it is an object of `kind` whose name (`key`) is text.
+    private static func feature(_ item: Any, of kind: AnyClass) -> (AnyObject, String)? {
+        let key = NSSelectorFromString("key")
+        guard let feature = item as? NSObject, feature.isKind(of: kind), answers(feature, key, returning: "@", taking: []),
+              let name = feature.perform(key)?.takeUnretainedValue() as? String else { return nil }
+        return (feature, name)
+    }
+
+    /// The calls that set a switch of `preferences` and read it, each called as what the runtime says it is; nil if
+    /// either is missing or of another shape.
+    private static func switchCalls(_ preferences: AnyObject) -> (set: (AnyObject, Bool) -> Void, isOn: (AnyObject) -> Bool)? {
+        typealias SetEnabled = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        typealias IsEnabled = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        let set = NSSelectorFromString("_setEnabled:forFeature:"), get = NSSelectorFromString("_isEnabledForFeature:")
+        guard answers(preferences, set, returning: "v", taking: ["B", "@"]), answers(preferences, get, returning: "B", taking: ["@"]),
+              let type = object_getClass(preferences) else { return nil }
+        let setEnabled = unsafeBitCast(class_getMethodImplementation(type, set), to: SetEnabled.self)
+        let isEnabled = unsafeBitCast(class_getMethodImplementation(type, get), to: IsEnabled.self)
+        return ({ setEnabled(preferences, set, $1, $0) }, { isEnabled(preferences, get, $0) })
+    }
+
     /// Whether `object` (an instance, or a class for its class methods) has a method for `selector` of these types, as
     /// the Objective-C runtime writes them: what it returns and each argument after the receiver and the selector. A
-    /// BOOL is `B` on Apple silicon and `c` on Intel; both are taken for `B`.
+    /// BOOL is `B` on Apple silicon and `c` on Intel; both are taken for `B`. The runtime writes every object as `@`,
+    /// whatever its class, so this cannot tell an object of one class from another's: a caller that hands WebKit an
+    /// object checks that it is of WebKit's own class first (`switchOff`'s features, `linkWorld`'s configuration).
     static func answers(_ object: AnyObject, _ selector: Selector, returning: String, taking arguments: [String]) -> Bool {
         guard object.responds(to: selector), let type = object_getClass(object),
               let method = class_getInstanceMethod(type, selector),
@@ -166,35 +212,88 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         return WKContentWorld.perform(make, with: configuration)?.takeUnretainedValue() as? WKContentWorld
     }
 
-    /// A view for a page, its files from `source`, loading it. Throws if the network rules cannot be made: a page is
-    /// never drawn without them.
-    public static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode) async throws -> PresentedPageView {
-        try await make(page: page, source: source, mode: mode, network: false, loadEnded: nil)
+    /// What of WebKit's the view relies on and does not get publicly: as this WebKit has it (`this`), or with one part
+    /// taken away, for pi2-presented-check to see such a WebKit refused (#1340). Every other case only ever takes
+    /// something away; none can add to or replace what `this` looks up.
+    public enum WebKitShape: Sendable {
+        case this
+        /// No class for WebKit's features: its switches can be neither turned off nor read.
+        case withoutFeatureClass
+        /// No call to end the view's process.
+        case withoutEnding
+        /// A call by the ending's place of another shape: WebKit's process id's, which gives a number.
+        case endingOfAnotherShape
+        /// The list of WebKit's features readable in part: the entry of a switch of `switchedOff` (`LinkPreconnect`)
+        /// is an object that cannot be read as one, so that switch can be neither turned off nor read.
+        case withUnreadableEntry
+
+        var featureClass: String? { self == .withoutFeatureClass ? nil : "_WKFeature" }
+        var ending: String? {
+            switch self {
+            case .this, .withoutFeatureClass, .withUnreadableEntry: "_killWebContentProcessAndResetState"
+            case .withoutEnding: nil
+            case .endingOfAnotherShape: "_webProcessIdentifier"
+            }
+        }
+    }
+
+    /// A view for a page, its files from `source`, loading it. Throws if the network rules cannot be made, or if this
+    /// WebKit's walls cannot be verified (`PresentedPageRefusal`): a page is never drawn without them.
+    public static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode, as webKit: WebKitShape = .this) async throws -> PresentedPageView {
+        try await make(page: page, source: source, mode: mode, network: false, webKit: webKit, loadEnded: nil)
     }
 
     /// A live view whose page may reach the network if `network` is true: the person's "Allow network for this page".
     public static func makeLive(page: PresentedPage, source: any PresentedFiles, network: Bool) async throws -> PresentedPageView {
-        try await make(page: page, source: source, mode: .live, network: network, loadEnded: nil)
+        try await make(page: page, source: source, mode: .live, network: network, webKit: .this, loadEnded: nil)
     }
 
     /// The same, told when the first load of the entry ends, from before it starts.
-    static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode, loadEnded: ((String?) -> Void)?) async throws -> PresentedPageView {
-        try await make(page: page, source: source, mode: mode, network: false, loadEnded: loadEnded)
+    static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode, webKit: WebKitShape, loadEnded: ((String?) -> Void)?) async throws -> PresentedPageView {
+        try await make(page: page, source: source, mode: mode, network: false, webKit: webKit, loadEnded: loadEnded)
     }
 
-    private static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode, network: Bool, loadEnded: ((String?) -> Void)?) async throws -> PresentedPageView {
+    private static func make(page: PresentedPage, source: any PresentedFiles, mode: Mode, network: Bool, webKit: WebKitShape, loadEnded: ((String?) -> Void)?) async throws -> PresentedPageView {
         // Only a live view, in the window, is ever drawn with the network: never one drawn offscreen for the engine.
         let network = network && mode == .live && PresentedPagePolicy.networkCanBeAllowed
         let rules = try await PresentedRules.shared(network: network)
         let deadEnd = PresentedDeadEnd.port
         guard network || deadEnd != nil else { throw PresentedRulesError.noDeadEnd }
-        return PresentedPageView(page: page, source: source, mode: mode, network: network, rules: rules, deadEnd: network ? nil : deadEnd, loadEnded: loadEnded)
+        let view = PresentedPageView(page: page, source: source, mode: mode, network: network, rules: rules, deadEnd: network ? nil : deadEnd,
+                                     webKit: webKit, loadEnded: loadEnded)
+        // Drawn only where the walls are verified on this WebKit, before anything of the page is asked for (#1340).
+        if let missing = view.unverified() {
+            view.close()
+            throw PresentedPageRefusal(what: missing)
+        }
+        view.loadEntry()
+        return view
     }
 
-    private init(page: PresentedPage, source: any PresentedFiles, mode: Mode, network: Bool, rules: WKContentRuleList, deadEnd: UInt16?, loadEnded: ((String?) -> Void)?) {
+    /// What of the walls this view cannot verify on this WebKit, or nil if it can: WebKit's list of its switches must
+    /// be readable, every switch of `switchedOff` that it lists must be off in the view's own preferences (one it does
+    /// not list is left to `takenAway`, as before), and WebKit's calls that read and end the view's process must be
+    /// there in the shape they are called in, so that the page's process can be ended and seen gone.
+    func unverified() -> String? {
+        let switches = Self.switches(in: configuration.preferences, as: webKit)
+        if switches.isEmpty { return "WebKit's switches could not be read" }
+        let leftOn = Self.switchedOff.filter { switches[$0] == true }
+        if !leftOn.isEmpty { return "WebKit's switches were left on: \(leftOn.joined(separator: ", "))" }
+        guard let ending = webKit.ending, Self.answers(self, NSSelectorFromString(ending), returning: "v", taking: []) else {
+            return "WebKit has no call to end the page's process"
+        }
+        guard Self.answers(self, NSSelectorFromString("_webProcessIdentifier"), returning: "i", taking: []) else {
+            return "WebKit does not say which process is the page's"
+        }
+        return nil
+    }
+
+    private init(page: PresentedPage, source: any PresentedFiles, mode: Mode, network: Bool, rules: WKContentRuleList, deadEnd: UInt16?,
+                 webKit: WebKitShape, loadEnded: ((String?) -> Void)?) {
         self.page = page
         self.mode = mode
         self.network = network
+        self.webKit = webKit
         let origin = PresentedPagePolicy.newOrigin()
         self.origin = origin
         let handler = PresentedSchemeHandler(page: page, source: source, origin: origin,
@@ -215,7 +314,7 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         configuration.setURLSchemeHandler(handler, forURLScheme: PresentedPagePolicy.scheme)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isElementFullscreenEnabled = false
-        Self.switchOff(configuration.preferences)
+        Self.switchOff(configuration.preferences, as: webKit)
         // Safe Browsing's lookups go to the network; a page here loads nothing from it to look up.
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false
         configuration.allowsAirPlayForMediaPlayback = false
@@ -243,7 +342,6 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         isInspectable = true
         #endif
         self.loadEnded = loadEnded
-        loadEntry()
     }
 
     @available(*, unavailable)
@@ -273,63 +371,101 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
 
     /// Whether `end` has been asked: the page is never loaded again after that.
     public private(set) var isEnding = false
-    /// Told when the page's process has ended, while `end` waits for it.
-    private var processGone: (() -> Void)?
 
-    /// Closes the view and ends its web content process, and says whether it is known to have gone. Call it whenever a
-    /// page is done with: after drawing, when its window closes, before its window shows another item.
+    /// How the ending of a page's process went: whether it was seen gone, and the number it had, if one was read.
+    public struct Ended: Sendable, Equatable {
+        public let gone: Bool
+        public let process: pid_t?
+        public init(gone: Bool, process: pid_t?) {
+            self.gone = gone
+            self.process = process
+        }
+    }
+
+    /// Closes the view and ends its web content process, and says whether it was seen gone. Call it whenever a page is
+    /// done with: after drawing, when its window closes, before its window shows another item.
     ///
     /// WebKit keeps a page's process after its view is let go, closed, stopped, sent to a blank page or to another
     /// origin, and after `_killWebContentProcess`; a page whose script never yields keeps it at full speed (#1000's
     /// security read; each was measured). No public call ends it. So this uses WebKit's own
-    /// `_killWebContentProcessAndResetState`, which is not public, looked up when it runs; on a WebKit without it, the
-    /// process's id (`_webProcessIdentifier`, also not public) and SIGKILL, to the process WebKit started for this view.
-    /// Gone is seen by the process's id where WebKit gives it, else by `webViewWebContentProcessDidTerminate`, within
-    /// `wait`. False if it could not be ended or seen to end: the caller then counts it as alive (`PresentedProcesses`).
-    public func end(wait: Duration = .seconds(5)) async -> Bool {
+    /// `_killWebContentProcessAndResetState`, not public, called as the method returning nothing that it is, and sees
+    /// the process gone by the number WebKit gives for it (`_webProcessIdentifier`). A view is made only where both are
+    /// there in that shape (`unverified`), so this is never without them (#1340). Nothing else ends it: never a signal by
+    /// number, which cannot be proved to reach this view's process. Not seen gone (which is not known to be alive): the
+    /// caller keeps its place, as stuck, until it is (`PresentedProcesses`).
+    public func end(wait: Duration = .seconds(5)) async -> Ended {
         isEnding = true
         close()
-        let given = Self.processIdentifier(of: self)
-        let pid = Self.signallable(given)
-        var told = false
-        processGone = { told = true }
-        defer { processGone = nil }
-        // WebKit is asked first, whatever number it gives: a process still being started reads as 0.
-        let kill = NSSelectorFromString("_killWebContentProcessAndResetState")
-        if responds(to: kill) {
-            perform(kill)
-        } else if let pid {
-            Darwin.kill(pid, SIGKILL)
-        } else {
-            // Nothing can end it: gone only if WebKit says there is no process.
-            return given == 0
+        let kill = webKit.ending.map { NSSelectorFromString($0) }
+        return await Self.ending(read: { [weak self] in self.flatMap { Self.processIdentifier(of: $0) } },
+                                 kill: { [weak self] in
+                                     guard let self, let kill else { return false }
+                                     return Self.killWebContentProcess(of: self, kill)
+                                 }, wait: wait)
+    }
+
+    /// The ending of a process, with what reads its number (`read`) and asks it to end (`kill`, false if it could not
+    /// be asked) given, so that pi2-presented-check can give stand-ins: `end` gives the view's own.
+    ///
+    /// The number is read before it is asked to end, since WebKit may forget it as it ends it. A process still being
+    /// started reads as 0, so it is read again for `settle`; a number that never names one other process (`signallable`)
+    /// is never taken as gone. Gone is a number seen to name no process any more (ESRCH) within `wait`; nothing is sent
+    /// to it but the check for that, which sends no signal.
+    public static func ending(read: () -> pid_t?, kill: () -> Bool, settle: Duration = .seconds(2), wait: Duration = .seconds(5)) async -> Ended {
+        var pid = signallable(read())
+        let settled = ContinuousClock.now + settle
+        while pid == nil, ContinuousClock.now < settled {
+            try? await Task.sleep(for: .milliseconds(20))
+            pid = signallable(read())
         }
+        // Asked whatever was read: a process with no number yet is still asked to end, though it cannot be seen gone.
+        guard kill(), let pid else { return Ended(gone: false, process: pid) }
+        return Ended(gone: await gone(pid, within: wait), process: pid)
+    }
+
+    /// Whether the process numbered `pid` is seen to be gone within `wait`.
+    private static func gone(_ pid: pid_t, within wait: Duration) async -> Bool {
         let until = ContinuousClock.now + wait
-        while ContinuousClock.now < until {
-            // By its number where it has one: WebKit says it has ended as it asks it to, before it is gone.
-            if let pid {
-                if Darwin.kill(pid, 0) != 0 && errno == ESRCH { return true }
-            } else if told {
-                return true
-            } else if given == 0, Self.processIdentifier(of: self) == 0 {
-                // There was none to number, and there is none now.
-                return true
-            }
+        while true {
+            if Darwin.kill(pid, 0) != 0 && errno == ESRCH { return true }
+            guard ContinuousClock.now < until else { return false }
             try? await Task.sleep(for: .milliseconds(20))
         }
-        return false
     }
 
-    /// The id of the view's web content process: 0 for none, nil if WebKit does not say (a call that is not public).
-    static func processIdentifier(of view: WKWebView) -> pid_t? {
-        guard view.responds(to: NSSelectorFromString("_webProcessIdentifier")),
-              let number = view.value(forKey: "_webProcessIdentifier") as? NSNumber else { return nil }
-        return number.int32Value
+    /// The id of the view's web content process: 0 for none, nil if WebKit does not say. `_webProcessIdentifier` is not
+    /// public: it is looked up with its type first (`answers`) and called as what it is, so a WebKit without it, or with
+    /// one of another shape, gives nil, never an exception (#1340).
+    public static func processIdentifier(of view: NSObject) -> pid_t? {
+        typealias Read = @convention(c) (AnyObject, Selector) -> Int32
+        let read = NSSelectorFromString("_webProcessIdentifier")
+        guard answers(view, read, returning: "i", taking: []), let type = object_getClass(view) else { return nil }
+        return unsafeBitCast(class_getMethodImplementation(type, read), to: Read.self)(view, read)
     }
 
-    /// A number WebKit gave as its process's id, if it may be signalled.
-    /// A number of 0 or below names no single process (a negative one is a group, -1 every process of the person's), 1
-    /// is launchd, and this process's own would end pi²: each is taken as WebKit not saying.
+    /// The same as a line of a log says it: "?" where WebKit does not say.
+    public static func processLabel(of view: NSObject) -> String {
+        processIdentifier(of: view).map { String($0) } ?? "?"
+    }
+
+    /// Asks WebKit to end the view's web content process, with `_killWebContentProcessAndResetState`, not public: looked
+    /// up with its type first and called as what it is, a method that returns nothing (#1340). False if this WebKit has
+    /// no such method, or one of another shape, which is then not called.
+    public static func killWebContentProcess(of view: NSObject) -> Bool {
+        killWebContentProcess(of: view, NSSelectorFromString("_killWebContentProcessAndResetState"))
+    }
+
+    private static func killWebContentProcess(of view: NSObject, _ kill: Selector) -> Bool {
+        typealias Kill = @convention(c) (AnyObject, Selector) -> Void
+        guard answers(view, kill, returning: "v", taking: []), let type = object_getClass(view) else { return false }
+        unsafeBitCast(class_getMethodImplementation(type, kill), to: Kill.self)(view, kill)
+        return true
+    }
+
+    /// A number WebKit gave as its process's id, if it names one other process, to be watched for its going (`kill` with
+    /// signal 0, which sends nothing). A number of 0 or below names no single process (a negative one is a group, -1
+    /// every process of the person's), 1 is launchd, and this process's own is not the page's: each is taken as WebKit
+    /// not saying.
     public static func signallable(_ number: pid_t?) -> pid_t? {
         guard let number, number > 1, number != getpid() else { return nil }
         return number
@@ -418,10 +554,7 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         // Ended on purpose: never loaded again.
-        if isEnding {
-            processGone?()
-            return
-        }
+        if isEnding { return }
         if let loadEnded {
             self.loadEnded = nil
             loadEnded("its web content process ended")
@@ -570,6 +703,14 @@ enum PresentedRules {
         if network { compiledWithNetwork = list } else { compiled = list }
         return list
     }
+}
+
+/// A page not drawn because pi² could not verify, on this WebKit, that it can hold the page's walls (#1340): what is
+/// missing is `what`, for the agent's answer and the log; the person is told the sentence alone.
+public struct PresentedPageRefusal: LocalizedError, Sendable {
+    public static let words = "pi² cannot show this page safely on this version of macOS."
+    public let what: String
+    public var errorDescription: String? { Self.words }
 }
 
 enum PresentedRulesError: Error {

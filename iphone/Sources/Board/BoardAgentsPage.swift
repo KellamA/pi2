@@ -37,6 +37,7 @@ struct BoardAgentsPage: View {
     let data: BoardData
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
     /// The switch the person turned on, while the confirmation shows.
     @State private var confirming: BoardSwitch?
@@ -208,7 +209,7 @@ struct BoardAgentsPage: View {
     @ViewBuilder
     private func agentActions(_ agent: AgentProfile) -> some View {
         Button("New Conversation", systemImage: "plus.bubble") { startConversation(agent) }
-            .disabled(archived || !data.connected)
+            .disabled(!BoardAgentAction.live(in: session) || BoardAgentAction.newConversation(agent.id).refusal(in: data) != nil)
         Button("Make Orchestrator…", systemImage: "crown") { promoting = agent }
             .disabled(archived || !data.connected)
     }
@@ -250,13 +251,16 @@ struct BoardAgentsPage: View {
         } label: {
             Label("Add an Agent", systemImage: "plus")
         }
-        .disabled(archived || !data.connected || adding)
+        .disabled(!BoardAgentAction.live(in: session) || BoardAgentAction.newAgent(project: project.id).refusal(in: data, adding: adding) != nil)
     }
 
     private func makeAgent() {
-        let name = BoardAgentDraft.uniqueName(among: data.allAgents.filter { $0.projectId == project.id })
-        let engine = session.engine
-        made { await BoardRequests.newAgent(engine, project: project.id, named: name) }
+        guard !adding else { return }
+        adding = true
+        Task {
+            await run(.newAgent(project: project.id))
+            adding = false
+        }
     }
 
     private func copy(_ template: AgentProfile) {
@@ -280,15 +284,13 @@ struct BoardAgentsPage: View {
     }
 
     func startConversation(_ agent: AgentProfile) {
-        let engine = session.engine
-        Task {
-            switch await BoardRequests.newConversation(engine, agent: agent.id) {
-            case .success(let id):
-                problem = nil
-                openRoute(.conversation(id))
-            case .failure(let failure):
-                problem = "No conversation with \(agent.name) was started: \(failure.message)"
-            }
+        Task { await run(.newConversation(agent.id)) }
+    }
+
+    private func run(_ action: BoardAgentAction) async {
+        switch await action.run(in: session, attachedNow: ConversationMenuRequests.attachedNow(link)) {
+        case .success(let route): problem = nil; openRoute(route)
+        case .failure(let failure): problem = failure.message
         }
     }
 

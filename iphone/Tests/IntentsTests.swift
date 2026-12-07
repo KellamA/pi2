@@ -312,6 +312,50 @@ struct IntentsTests {
         #expect(notTheCache.kept.map(\.method) == ["abort", "submit"], "each answered as the cache answers")
     }
 
+    @Test(arguments: [false, true])
+    func aSubmitReplyIsNotAttributedToAReplacementTransport(_ onThePhone: Bool) async throws {
+        let (cache, outbox, folder) = try phonesCache()
+        defer { try? folder.remove() }
+        let mac = StandInMac(answer: nil)
+        let away = AppSession.Connection.outOfReach(lastSeen: nil)
+        let session = if onThePhone {
+            try await session(cache, as: away)
+        } else {
+            try await session(mac, as: .connected(.home))
+        }
+        session.engine.probe = SwitchAfterSubmit.self
+        SwitchAfterSubmit.afterReply = {
+            if onThePhone { session.start(mac, as: .connected(.home)) }
+            else { session.start(cache, as: away) }
+        }
+        defer { SwitchAfterSubmit.afterReply = nil }
+
+        let reply = await IntentEngineCourier(session: session).message("Hello", to: 9, steer: false)
+        #expect(SwitchAfterSubmit.afterReply == nil, "the transport switched before the courier used the reply")
+        #expect(outbox.items.count == (onThePhone ? 1 : 0))
+        #expect(mac.sent.filter { $0.method == "submit" }.count == (onThePhone ? 0 : 1))
+        #expect(reply == .unreachable("The connection changed, so pi² can’t tell whether your Mac got the message or it was kept on this iPhone. Look at the conversation in pi² before sending it again."))
+    }
+
+    /// Change the transport in the same actor turn as the reply, after `call`'s continuation was resumed but before it runs.
+    private enum SwitchAfterSubmit: EngineProbe {
+        static var afterReply: (() -> Void)?
+        private static var request: Int?
+
+        static func now() -> Double { 0 }
+        static func sent(_ id: Int, _ method: String) { if method == "submit" { request = id } }
+        static func answered(_ id: Int) -> String? { id == request ? "submit" : nil }
+        static func event(_ kind: String, bytes: Int, since start: Double) {
+            guard kind == "reply submit" else { return }
+            let change = afterReply
+            afterReply = nil
+            request = nil
+            change?()
+        }
+        static func opening(_ id: Int, _ step: String, rest: Bool) {}
+        static func note(_ text: String) {}
+    }
+
     /// The phone's cache standing in for an out-of-reach Mac, as `PhoneLink` runs it: the recording's state, kept in a
     /// store as the Mac's lines are, and what is written kept in that store's Outbox.
     private func phonesCache() throws -> (CachedTransport, Outbox, StoreFolder) {
