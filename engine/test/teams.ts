@@ -1858,11 +1858,16 @@ FEATURES.push((host) => {
 		assert.equal(pins()[String(fresh)], web, "made: its agent's team");
 		const { id: freshFork } = await app.call("conversation.fork", { id: fresh, entryId: app.conversations.get(fresh).items.at(-1).id });
 		assert.equal(pins()[String(freshFork)], web, "a fork: its own placement, its agent's team");
+		const { id: chat } = await app.call("conversation.create", { chat: true, model: { provider: "demo", modelId: "demo-1" } });
+		await app.call("conversation.open", { id: chat });
+		await app.answer(chat, "A chat to carry on");
+		const { id: continued } = await app.call("chat.continueWithAgent", { id: chat, projectId: made.id, agentId: forge, text: "Carry on" });
+		assert.equal(pins()[String(continued)], web, "a chat continued with a member: its agent's team");
 		const { id: ofTop } = await app.call("conversation.create", { agentId: copyOfScout });
 		await app.call("conversation.open", { id: conv });
 		const lastOfConv = await app.until("the orchestrator's conversation", () => app.conversations.get(conv)?.items.at(-1)?.id);
 		const { id: topFork } = await app.call("conversation.fork", { id: conv, entryId: lastOfConv });
-		assert.deepEqual(pins(), { [fresh]: web, [freshFork]: web }, `none for the top team (${ofTop}, ${topFork})`);
+		assert.deepEqual(pins(), { [fresh]: web, [freshFork]: web, [continued]: web }, `none for the top team (${ofTop}, ${topFork})`);
 		step("a conversation made, and one forked, in a team under the top: each pinned to it in its own commit; none of the top team");
 
 		// The top team's check, in the role change's commit (15.3), with the check wired in after it.
