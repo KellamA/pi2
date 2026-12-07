@@ -182,6 +182,9 @@ async function start(name: string, main: string, extra: Record<string, string> =
 		assert.ok(usage.total.cost > 0, "PI2_DEMO_COST prices the demo model");
 
 		assert.ok(log().includes("PI2_CARRY_NEVER is set: this development engine carries nothing into projects"));
+		// Its gate's file is here, out of the engine's data folder: refused, and never reached (engine/test/sidechat.ts holds it).
+		await until("the side chat's gate refused", () => log().includes("PI2_SIDE_CHAT_OFFERED_GATE does not name a file in this engine's data folder"));
+		assert.ok(!existsSync(`${gates.PI2_SIDE_CHAT_OFFERED_GATE}.started`), "a gate's file out of the data folder holds nothing");
 		assert.ok(!log().includes("set and ignored"), "a development engine ignores none of them");
 	} finally {
 		client.close();

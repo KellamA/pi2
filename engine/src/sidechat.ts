@@ -22,6 +22,8 @@
 // Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
 // devices.ts): key shapes, and the values of the secrets the engine knows, masked as it is given, then cut.
 
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
 	type AgentChange,
@@ -51,7 +53,9 @@ import { Memory, type MemoryDoc } from "./knowledge.ts";
 import { CATCH_UP_ENTRY, orchestratorStanding, STATE_ENTRY, type Standing, stateNow } from "./orchestrator.ts";
 import { projectNotesFor } from "./projectnotes.ts";
 import { projectRulesSection } from "./projectrules.ts";
-import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc } from "./projects.ts";
+import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc, reloadProjects, type SideChatChosen, type SideChatModel, setSideChatModel, sideChatModelsOf } from "./projects.ts";
+import { defaultThinking } from "./providers.ts";
+import { testSwitch } from "./testswitches.ts";
 import { reportAsRead } from "./reports.ts";
 import { type AgentProfile, Library, type Meta, type ModelRef } from "./state.ts";
 import { listSubChats } from "./subchats.ts";
@@ -129,9 +133,15 @@ type Parts = {
 	/** The side chat's tools, as registered: `sideChatTools()`'s names made tools. */
 	tools(): ToolRegistration[];
 	/** The model and thinking level the project's orchestrator would take at its next message (6.7, "Its model"). */
-	model(projectId: string): { model: ModelRef; thinkingLevel: string | null };
+	orchestrator(projectId: string): { model: ModelRef; thinkingLevel: string | null };
 	/** Where a side chat of a project with no folder works: the data folder's `workspace`. */
 	workspace: string;
+	/** The data folder: a test's gate on the availability check must be a file in it (`offeredGate`). */
+	home: string;
+	/** By provider: the models it offers now (signed in, and not removed), or undefined where its check failed (#1347). */
+	offered(): Promise<{ provider: string; models: OfferedModel[] | undefined }[]>;
+	/** What the model a side chat's next question runs on may have changed: the apps showing one are sent its state again. */
+	changed(): void;
 };
 let parts: Parts | undefined;
 
@@ -380,6 +390,8 @@ function follow(id: number): Promise<void> {
  */
 export async function sideChatReady(meta: Meta | undefined): Promise<void> {
 	if (meta?.sideChat === undefined) return;
+	// Which models are offered now, so that a model chosen and since signed out or removed is passed by (#1347).
+	await askOffered();
 	const current = allProjects()[meta.sideChat.projectId]?.conversation ?? null;
 	if (current !== null) await follow(current);
 }
@@ -748,10 +760,11 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	const projectId = params.projectId;
 	const project = liveProjectOf({ projects: allProjects() }, projectId);
 	if (project.conversation !== null) await follow(project.conversation);
+	await askOffered();
 	const known = openOf(engine!.library().conversations, projectId);
 	if (known !== undefined) return { id: known, made: false };
 	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
-	const { model, thinkingLevel } = parts.model(projectId);
+	const { model, thinkingLevel } = sideChatNext(projectId).next;
 	const change: AgentChange = {
 		model,
 		thinkingLevel: thinkingLevel as never,
@@ -785,6 +798,276 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	}
 }
 
+// ---- Its model (6.7, "Its model"; #1347)
+
+/** A model a provider offers now, as its catalog names it, with the thinking levels it takes (#1347). */
+export type OfferedModel = { provider: string; modelId: string; thinkingLevels: string[] };
+
+type Offered = ReadonlyMap<string, readonly OfferedModel[]>;
+/**
+ * By provider: the models it offers now (signed in, and not removed), as last asked; undefined until first asked, when
+ * each model is taken as offered. A model is found by its provider and its id, as two fields, never joined: an id may
+ * hold a "/". Read in commits, which never ask the providers themselves: it is kept up to date outside them.
+ */
+let offered: Offered | undefined;
+/** The catalog's own entry for `model` in `from` (what is offered now, by default), else undefined. */
+const catalogOf = (model: ModelRef, from: Offered | undefined = offered): OfferedModel | undefined => from?.get(model.provider)?.find((one) => one.modelId === model.modelId);
+const isOffered = (model: ModelRef) => offered === undefined || catalogOf(model) !== undefined;
+/**
+ * One count for the whole of what is offered: every change of a provider moves it (a sign-in, a sign-out, an endpoint or
+ * a model added or taken away), whether that provider was asked before or not (`sideChatProvidersMoved`). A check notes it
+ * as it begins; a check that ends after it moved is dropped whole, and one new check is begun in its place.
+ */
+let providerChanges = 0;
+
+/** A provider changed (main.ts, as each change is announced, before anything else is asked of the providers). */
+export function sideChatProvidersMoved(): void {
+	providerChanges += 1;
+}
+
+/** One check's answers: by provider, its models, or undefined where its check failed (an empty list is an answer); and the count it began at. */
+type Check = { answers: ReadonlyMap<string, readonly OfferedModel[] | undefined>; at: number };
+
+/**
+ * Asks the providers which models they offer now, outside any commit: as a side chat opens, as a question or Continue is
+ * taken, as a choice is made, and when a provider changes. What it learns is kept only if no provider changed while it
+ * asked; else it is dropped whole and one new check begun. A provider whose own check failed keeps what it offered
+ * when last asked; the others count as they are now. Answers this check's own answers, for a choice to be made against.
+ */
+async function askOffered(): Promise<Check> {
+	const at = providerChanges;
+	const answers = new Map<string, readonly OfferedModel[] | undefined>();
+	if (parts === undefined) return { answers, at };
+	let asked: Awaited<ReturnType<Parts["offered"]>>;
+	try {
+		asked = await parts.offered();
+	} catch {
+		return { answers, at: -1 };
+	}
+	const gate = offeredGate();
+	if (gate !== undefined) asked = await atGate(gate, asked).catch(() => asked);
+	for (const { provider, models } of asked) answers.set(provider, models);
+	if (providerChanges !== at) {
+		engine?.log("side chat: a check of the models offered, begun before a provider changed, is dropped and asked again");
+		void askOffered();
+		return { answers, at };
+	}
+	// A provider no longer there (an endpoint removed) goes; one whose check failed keeps what it offered last.
+	const now = new Map<string, readonly OfferedModel[]>();
+	for (const [provider, models] of answers) {
+		const kept = models ?? offered?.get(provider);
+		if (kept !== undefined) now.set(provider, kept);
+	}
+	const said = (map: Offered | undefined) => JSON.stringify(map === undefined ? null : [...map]);
+	const changed = said(offered) !== said(now);
+	offered = now;
+	if (changed) parts.changed();
+	return { answers, at };
+}
+
+/**
+ * Where a side chat's next question takes its model from (6.7, "Its model"): `project`, the model picked for its
+ * project; `last`, the one last picked for any side chat; `orchestrator`, the orchestrator's; `none`, when not one of
+ * them is offered now. `next` is the model and thinking level its next question runs on: with `none`, `NO_MODEL`, which
+ * no provider has, so that the question ends at once, unanswered and without a request; `gone`, the first passed by
+ * because it is not offered now.
+ */
+export type SideChatNext = { next: SideChatModel; from: "project" | "last" | "orchestrator" | "none"; gone: ModelRef | null };
+
+/**
+ * The model a side chat's question is put on when not one it could take is offered: no provider has it, so pi durable
+ * ends the run before any request, as `no_model`, with the question kept in the transcript; and that outcome, with this
+ * model in its words, is the one the state says plainly (`NO_SIDE_CHAT_MODEL`).
+ */
+export const NO_MODEL: ModelRef = { provider: "side-chat", modelId: "no model offered" };
+const NO_MODEL_NAMED = `${NO_MODEL.provider}/${NO_MODEL.modelId}`;
+const isNoModel = (model: ModelRef) => model.provider === NO_MODEL.provider && model.modelId === NO_MODEL.modelId;
+
+/** A conversation's model as any reader is sent it (conversationevents.ts): the stand-in `NO_MODEL` as none. */
+export const modelShown = (model: ModelRef | null | undefined): ModelRef | null => (model === undefined || model === null || isNoModel(model) ? null : model);
+
+/**
+ * A text that names the stand-in model (the words pi durable gives a question ended on it, or a summary that failed on
+ * it) as any reader is sent it, from the conversation's state or `submission.get`: one plain sentence for the side chat
+ * as it is now. Undefined for any other text, which keeps its own words.
+ */
+export function noModelWords(text: string | null | undefined, meta: Meta | undefined): string | undefined {
+	if (typeof text !== "string" || !text.includes(NO_MODEL_NAMED)) return undefined;
+	return meta?.deleted === true || meta?.archivedAt !== undefined ? NO_SIDE_CHAT_MODEL_THEN : NO_SIDE_CHAT_MODEL;
+}
+
+/**
+ * What a side chat takes at its next question, from what was chosen for its project, the last pick and the
+ * orchestrator's: the first of the model picked for the project, the one last picked for any side chat, and the
+ * orchestrator's that is offered now. A thinking level chosen for the project goes with whichever it is; with none
+ * chosen, the one that came with it (the model's own, for one picked). A level the model does not take is not carried to
+ * it: the one that came with it, if the model takes that, else the model's own, is what the question is asked at, and
+ * what `next` says; the level chosen stays chosen. Asks nothing: what is offered is as last asked (`askOffered`).
+ */
+function nextOf(chosen: SideChatChosen | undefined, last: SideChatModel | undefined, orchestrator: SideChatModel): SideChatNext {
+	const thinking = (model: ModelRef, otherwise: string | null) => thinkingFor(catalogOf(model)?.thinkingLevels, chosen?.thinkingLevel, otherwise, defaultThinking(model));
+	const tiers: [SideChatModel | undefined, SideChatNext["from"]][] = [
+		[chosen?.model === undefined ? undefined : { model: chosen.model, thinkingLevel: defaultThinking(chosen.model) }, "project"],
+		[last, "last"],
+		[orchestrator, "orchestrator"],
+	];
+	let gone: ModelRef | null = null;
+	for (const [tier, from] of tiers) {
+		if (tier === undefined) continue;
+		if (isOffered(tier.model)) return { next: { model: { ...tier.model }, thinkingLevel: thinking(tier.model, tier.thinkingLevel) }, from, gone };
+		gone ??= { ...tier.model };
+	}
+	return { next: { model: { ...NO_MODEL }, thinkingLevel: null }, from: "none", gone };
+}
+
+// ---- A test's gate on the availability check (`PI2_SIDE_CHAT_OFFERED_GATE`, testswitches.ts; engine/test/sidechat.ts)
+
+let gateRefused = false;
+
+/**
+ * The gate's file, honoured only in a development engine (`testSwitch`), and while it exists, as every gate's is
+ * (backup.ts, carryover.ts, processes.ts); and only as a direct child of the data folder: any other is ignored, and said
+ * once in engine.log. Undefined without it.
+ */
+function offeredGate(): string | undefined {
+	const file = testSwitch("PI2_SIDE_CHAT_OFFERED_GATE");
+	if (file === undefined || parts === undefined) return undefined;
+	if (dirname(resolve(file)) !== resolve(parts.home)) {
+		if (!gateRefused) engine?.log("PI2_SIDE_CHAT_OFFERED_GATE does not name a file in this engine's data folder: the side chat's availability check takes no gate");
+		gateRefused = true;
+		return undefined;
+	}
+	// A regular file alone (a link followed): a folder or anything else at its path is no gate.
+	return statSync(file, { throwIfNoEntry: false })?.isFile() === true ? file : undefined;
+}
+
+/**
+ * The gate, which may do two things only: its first line `fail <provider>` makes that provider's check fail, as a check
+ * that threw does, at every check while it is there; and a line `hold` holds one check, the first to come here while
+ * `<file>.started` is not there, having written that file, until a line `go` is in the gate's file or the file is gone.
+ * It holds a check after the providers answered and before their answers are kept, outside any commit.
+ */
+async function atGate(file: string, asked: Awaited<ReturnType<Parts["offered"]>>): Promise<Awaited<ReturnType<Parts["offered"]>>> {
+	// A read that fails, for any reason, is no gate: nothing is thrown out of the check.
+	const lines = () => {
+		try {
+			return readFileSync(file, "utf8").split("\n").map((line) => line.trim());
+		} catch {
+			return [];
+		}
+	};
+	const failed = lines().find((line) => line.startsWith("fail "))?.slice(5).trim();
+	const answered = asked.map((one) => (one.provider === failed ? { provider: one.provider, models: undefined } : one));
+	if (!lines().includes("hold") || existsSync(`${file}.started`)) return answered;
+	writeFileSync(`${file}.started`, "");
+	while (existsSync(file) && !lines().includes("go")) await new Promise((resume) => setTimeout(resume, 20));
+	return answered;
+}
+
+/**
+ * The thinking level a question is asked at, of the levels its model takes (`taken`, undefined while not known): the one
+ * chosen for the project, else the one that came with the model (`otherwise`), else the model's own (`own`), each only if
+ * the model takes it; with none of them, none (null). Exported for engine/test/sidechat.ts.
+ */
+export function thinkingFor(taken: readonly string[] | undefined, chosen: string | null | undefined, otherwise: string | null, own: string | null): string | null {
+	const takes = (level: string | null) => level === null || taken === undefined || taken.includes(level);
+	const level = chosen !== undefined ? chosen : otherwise;
+	for (const candidate of [level, otherwise, own]) if (takes(candidate)) return candidate;
+	return null;
+}
+
+/** What project `projectId`'s side chat takes at its next question (`nextOf`), as the projects were last stored. Read in commits (`followAgent`). */
+export function sideChatNext(projectId: string): SideChatNext {
+	const { chosen, last } = sideChatModelsOf(projectId);
+	return nextOf(chosen, last, parts!.orchestrator(projectId));
+}
+
+/** What a side chat's question ends with when not one model it could take is offered: its `NO_MODEL` outcome, said plainly. */
+export const NO_SIDE_CHAT_MODEL =
+	"No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.";
+
+/** The same outcome, read in a side chat put away, which has no menu to choose from. */
+export const NO_SIDE_CHAT_MODEL_THEN = "No model was available for the side chat when this was asked.";
+
+/** Bounds on what a choice may name, before it is looked up. */
+const NAME_CHARS = 300;
+const LEVEL_CHARS = 20;
+
+/**
+ * `conversation.configure` of side chat `id` (main.ts): its model, its thinking level, or both, chosen for its project's
+ * side chats from their next question. The providers are asked first, outside the commit, and the model a choice is for
+ * must be in what its provider answered to this very check (not kept from an earlier one): a model picked, found by its
+ * provider and id and stored as the catalog names it, which also makes it the one last picked for any side chat; or, for
+ * a thinking level alone, the model the next question runs on, while the model goes on following the project's pick, the
+ * last one, or the orchestrator's. The commit then reads what is stored, merges in only the fields this request gave,
+ * checks the level against that record, and takes the last pick from it, so that two choices made at once both hold.
+ * Its folder and tools are pi²'s. Refused for a side chat put away, checked again in that commit, so that nothing can
+ * change the project's choice through a side chat in the Archive, which a paired phone reads; a phone's request naming an
+ * open one is refused before its handler (`deviceSideChatRefusal`). Answers whether anything was chosen.
+ */
+export async function chooseSideChatModel(id: number, meta: Meta, params: Record<string, unknown>): Promise<boolean> {
+	if (params.cwd !== undefined || params.access !== undefined || params.web !== undefined) throw new Error(SIDE_CHAT_REFUSALS.configure);
+	if (meta.sideChat === undefined) throw new Error("Not a side chat");
+	if (meta.deleted === true || meta.archivedAt !== undefined) throw new Error(SIDE_CHAT_REFUSALS.putAway);
+	const projectId = meta.sideChat.projectId;
+	liveProjectOf({ projects: allProjects() }, projectId);
+	if (params.model === undefined && params.thinkingLevel === undefined) return false;
+	if (parts === undefined || engine === undefined) throw new Error("The engine is still starting. Try again in a moment.");
+	const level = params.thinkingLevel;
+	if (level !== undefined && level !== null && (typeof level !== "string" || level === "" || level.length > LEVEL_CHARS)) throw new Error("thinkingLevel must be a thinking level's name, or null");
+	let wanted: ModelRef | undefined;
+	if (params.model !== undefined) {
+		const { provider, modelId } = (params.model ?? {}) as Partial<ModelRef>;
+		if (typeof provider !== "string" || typeof modelId !== "string" || provider.length > NAME_CHARS || modelId.length > NAME_CHARS) throw new Error("model must be { provider, modelId }");
+		wanted = { provider, modelId };
+	}
+	const check = await askOffered();
+	const couldNotCheck = (provider: string) => new Error(`pi² could not check what ${provider} offers just now. Try again in a moment.`);
+	/**
+	 * The catalog's entry for `model` in this request's own check, which must have succeeded for its provider (a failed
+	 * check is not an empty list) and still be current: no provider changed since it began. Compared again in the commit.
+	 */
+	const checked = (model: ModelRef): OfferedModel => {
+		if (check.at !== providerChanges) throw couldNotCheck(model.provider);
+		if (!check.answers.has(model.provider)) throw new Error(`Model is not available: ${model.provider}/${model.modelId}`);
+		const models = check.answers.get(model.provider);
+		if (models === undefined) throw couldNotCheck(model.provider);
+		const found = models.find((one) => one.modelId === model.modelId);
+		if (found === undefined) throw new Error(`Model is not available: ${model.provider}/${model.modelId}`);
+		return found;
+	};
+	const found = wanted === undefined ? undefined : checked(wanted);
+	const picked = found === undefined ? undefined : { provider: found.provider, modelId: found.modelId };
+	const orchestrator = parts.orchestrator(projectId);
+	const said = await engine.harness().commit(async (tx) => {
+		// Still open as the choice is stored: archived or deleted since it was asked, nothing is stored.
+		const stored = (await tx.doc(Library)).conversations[String(id)];
+		if (stored?.sideChat?.projectId !== projectId || stored.deleted === true || stored.archivedAt !== undefined) throw new Error(SIDE_CHAT_REFUSALS.putAway);
+		// What is stored now, with only the fields this request gave merged in.
+		const doc = await tx.doc(Projects);
+		const before = Object.hasOwn(doc.sideChatModels ?? {}, projectId) ? doc.sideChatModels![projectId] : undefined;
+		// Plain values, never the commit's own copy of the stored record, so that what is written can be cloned.
+		const kept = before?.model === undefined ? undefined : { provider: before.model.provider, modelId: before.model.modelId };
+		const chosen: SideChatChosen = {
+			...(picked !== undefined ? { model: picked } : kept !== undefined ? { model: kept } : {}),
+			...(level !== undefined ? { thinkingLevel: level } : before?.thinkingLevel !== undefined ? { thinkingLevel: before.thinkingLevel } : {}),
+		};
+		// The model the level is for: the one picked, or the one the next question runs on; its provider's own answer
+		// to this request's check, still current, is what the choice rests on, a thinking level alone (null too) as well.
+		const coming = nextOf(before, doc.lastSideChatModel, orchestrator);
+		if (picked === undefined && coming.from === "none") throw new Error(NO_SIDE_CHAT_MODEL);
+		const intended = picked ?? coming.next.model;
+		const entry = checked(intended);
+		if (typeof level === "string" && !entry.thinkingLevels.includes(level)) throw new Error(`${intended.modelId} has no thinking level “${level}”.`);
+		const last = picked === undefined ? undefined : { model: picked, thinkingLevel: chosen.thinkingLevel !== undefined ? chosen.thinkingLevel : defaultThinking(picked) };
+		await setSideChatModel(tx, projectId, chosen, last);
+		return chosen;
+	}, engine.context());
+	await reloadProjects();
+	engine.log(`project ${projectId}: side chats ${picked === undefined ? "keep their model" : `answer on ${picked.provider}/${picked.modelId}`}${said.thinkingLevel === undefined || said.thinkingLevel === null ? "" : ` (thinking ${said.thinkingLevel})`} from their next question`);
+	return true;
+}
+
 // ---- When the project changes (6.7)
 
 /**
@@ -815,7 +1098,8 @@ async function putAwayGone(projects: ProjectsDoc["projects"]): Promise<void> {
 export const SIDE_CHAT_REFUSALS = {
 	unarchive: "A side chat is not brought back: open a new one from its project's hub.",
 	fork: "A side chat cannot be forked.",
-	configure: "A side chat's model and tools are set by pi².",
+	configure: "A side chat's folder and tools are set by pi²: only its model and thinking level can be chosen.",
+	putAway: "This side chat is put away: choose the model in its project's open side chat.",
 } as const;
 
 export const UNKNOWN_DEVICE_CONVERSATION = "Unknown conversation.";
@@ -882,7 +1166,21 @@ export const sideChat: Feature = (given, running) => {
 				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), sideChatFileAccess(agent, current));
 			}),
 		],
+		// Where its next question's model comes from, and a model chosen that is not offered now, for the pane (#1347).
+		// `next` is what its next question runs on, not what an answer being written runs on, which `agent.model` says then.
+		// The stand-in model's failures are said in words where any conversation's state is made (conversationevents.ts).
+		state: (_view, meta) => {
+			if (meta?.sideChat === undefined || meta.deleted === true || meta.archivedAt !== undefined || parts === undefined) return {};
+			const { next, from, gone } = sideChatNext(meta.sideChat.projectId);
+			return { sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } } };
+		},
+		// Every change of a provider is announced through here too: the count moves (again, for those main.ts moved first).
+		providersChanged: () => {
+			sideChatProvidersMoved();
+			void askOffered();
+		},
 		start: async () => {
+			void askOffered();
 			running.harness().observeCommits({
 				advance: ({ changes }) => {
 					for (const change of changes as readonly CommitChange[]) {

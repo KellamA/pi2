@@ -22,6 +22,7 @@ import type { Providers } from "./providers.ts";
 import { type Params, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
+import { modelShown, noModelWords } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
 import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
@@ -110,12 +111,13 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
 		partial: partial === undefined ? null : assistantParts(partial),
 		retry: live.generation?.retry ?? null,
 		tools: (live.tools ?? []).map((slot) => ({ callId: slot.callId, name: slot.name, status: slot.status, output: slot.output ?? "", details: slot.details ?? null, ...clock(slot.callId) })),
-		failure: live.runFailure === undefined ? null : { reason: live.runFailure.reason, detail: failureDetail(live.runFailure, agent.model) },
+		// A side chat's stand-in for "no model offered" is said in words, never named (sidechat.ts, #1347).
+		failure: live.runFailure === undefined ? null : { reason: live.runFailure.reason, detail: noModelWords(live.runFailure.detail, meta) ?? failureDetail(live.runFailure, modelShown(agent.model) ?? undefined) },
 		usage: usageTotals(view.docs["pi.usage"] as UsageDocShape | undefined),
 		context: contextSize,
 		lastRequestInputTokens: live.lastRequestInputTokens ?? input,
 		compacting: (live.compactions ?? []).length > 0,
-		compactionError: live.compactionFailure === undefined ? null : compactionErrorText(live.compactionFailure.error),
+		compactionError: live.compactionFailure === undefined ? null : (noModelWords(live.compactionFailure.error, meta) ?? compactionErrorText(live.compactionFailure.error)),
 		compactionErrorId: live.compactionFailure?.taskId ?? null,
 		// An archived conversation, or a sub-chat of one, is not in the list the app is sent; its title and standing
 		// come with it here, so it can still be shown, read-only.
@@ -134,7 +136,7 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
 				return { id: item.id, mode: item.mode, text: own?.text ?? textOf(item.content), attachments: own?.attachments ?? [] };
 			}),
 		agent: {
-			model: next?.model ?? agent.model ?? null,
+			model: modelShown(next?.model ?? agent.model),
 			thinkingLevel: next === undefined ? (agent.thinkingLevel ?? null) : next.thinkingLevel,
 			cwd: agent.cwd ?? null,
 			access: meta?.access ?? "none",
