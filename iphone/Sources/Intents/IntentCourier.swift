@@ -21,6 +21,10 @@ enum IntentDelivery: Equatable, Sendable {
 /// session's own client: `AppSession` then runs `CachedTransport`, which answers a request it keeps with
 /// `{ "outbox": <item id> }` and refuses the rest with why. So `IntentEngineCourier` below is the only courier the app
 /// needs, and the Outbox has to offer nothing more than that answer, with the session running it while `.outOfReach`.
+///
+/// Only the phone's own cache keeps: what went to any other transport, the Mac's channel among them, is taken, whatever
+/// its answer says (#1254, item 126, as item 118 has it for cards, notifications and messages). The engine never answers
+/// `{ "outbox": … }`, so from the Mac such an answer is an answer like any other.
 @MainActor
 protocol IntentCourier {
     /// Sends the person's message to a conversation, steered into the answer being written when `steer`, else queued.
@@ -41,8 +45,10 @@ struct IntentEngineCourier: IntentCourier {
         // The Mac's own call for a message to an orchestrator (`HubStrip.send`), with its request id and its retry.
         switch await engine.submit(text, to: conversation, steer: steer) {
         case .sent:
-            // While out of reach the client talks to the Outbox, which took it: the Mac has not.
-            return IntentSessions.outOfReach(session) ? .kept : .taken
+            // Kept only when the cache took it: the client is on it as the answer comes, since a change of transport
+            // fails a call still waiting and `submit` sends it again on the next. Not the connection's state, which can
+            // say out of reach while the client's line still goes to the Mac (#1254, item 126).
+            return engine.transport is CachedTransport ? .kept : .taken
         case .refused:
             return .refused(engine.lastError ?? "The message was not sent.")
         case .unconfirmed:
@@ -52,9 +58,12 @@ struct IntentEngineCourier: IntentCourier {
 
     func request(_ method: String, _ params: [String: Any]) async -> IntentDelivery {
         guard engine.status == .connected else { return .unreachable(IntentWords.unreachableNotSent) }
+        // Read in the turn the call is sent, as `NeedAnswering.deliver` reads it: nothing suspends before `call` sends.
+        let onThePhone = engine.transport is CachedTransport
         do {
             let result = try await engine.call(method, params)
-            return result["outbox"] == nil ? .taken : .kept
+            // `CachedTransport`'s answer; from any other transport the same answer is taken (#1254, item 126).
+            return onThePhone && result["outbox"]?.stringValue != nil ? .kept : .taken
         } catch let error as EngineError where error.unanswered {
             return .unreachable(error.message)
         } catch {

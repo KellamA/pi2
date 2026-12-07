@@ -176,7 +176,7 @@ struct AppCallsTests {
         let surfaces = PhoneSurfaces(
             session: AppSession(), widgets: try Widgets().publisher, share: drop, shareReminderCentre: centre,
             paired: { true }, lastHeard: { nil },
-            shareWay: { way }, keep: { _, _ in Issue.record("nothing goes to the Outbox while connected") })
+            shareWay: { way }, keep: { _ in Issue.record("nothing goes to the Outbox while connected") })
         // Locked: nothing goes, nothing is lost.
         #expect(await surfaces.pickUpShares() == nil)
         #expect(drop.all().map(\.id) == [draft.id])
@@ -184,7 +184,7 @@ struct AppCallsTests {
         #expect(centre.deliveredRemoved.isEmpty)
 
         way = .channel
-        let report = await surfaces.pickUpShares(through: AppShareSender(way: { way }, call: { method, params in sent.append((method, params)) }, keep: { _, _ in }))
+        let report = await surfaces.pickUpShares(through: AppShareSender(way: { way }, call: { method, params in sent.append((method, params)) }, keep: { _ in }))
         #expect(report?.taken == [draft.id])
         #expect(sent.map(\.0) == ["submit"])
         #expect(sent.first?.1["requestId"] as? String == draft.id, "the draft's id is the message's request id")
@@ -203,8 +203,8 @@ struct AppCallsTests {
         try drop.add(words)
         try drop.add(photo)
         var kept: [String] = []
-        let sender = AppShareSender(way: { .outbox }, call: { _, _ in Issue.record("nothing goes on the channel out of reach") }, keep: { method, params in
-            kept.append(params["requestId"] as? String ?? method)
+        let sender = AppShareSender(way: { .outbox }, call: { _, _ in Issue.record("nothing goes on the channel out of reach") }, keep: { draft in
+            kept.append(draft.id)
         })
         let surfaces = PhoneSurfaces(session: AppSession(), widgets: try Widgets().publisher, share: drop, paired: { true }, lastHeard: { nil }, shareWay: { .outbox })
         let report = try #require(await surfaces.pickUpShares(through: sender))
@@ -217,13 +217,13 @@ struct AppCallsTests {
 
     @Test func theSendersAnswersAreTheOutboxCouriers() async throws {
         let draft = ShareDraft(writtenAt: Date(), destination: Self.orchestrator, text: "Hi", attachments: [])
-        let refused = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "No such conversation.") }, keep: { _, _ in })
+        let refused = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "No such conversation.") }, keep: { _ in })
         #expect(await refused.deliver(draft) == .refused("No such conversation."))
-        let lost = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "Not connected.", unanswered: true) }, keep: { _, _ in })
+        let lost = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "Not connected.", unanswered: true) }, keep: { _ in })
         #expect(await lost.deliver(draft) == .unreachable("Not connected."))
-        let full = AppShareSender(way: { .outbox }, call: { _, _ in }, keep: { _, _ in throw StoreError("The Outbox is full.") })
+        let full = AppShareSender(way: { .outbox }, call: { _, _ in }, keep: { _ in throw StoreError("The Outbox is full.") })
         #expect(await full.deliver(draft) == .refused("The Outbox is full."))
-        let locked = AppShareSender(way: { .none }, call: { _, _ in }, keep: { _, _ in })
+        let locked = AppShareSender(way: { .none }, call: { _, _ in }, keep: { _ in })
         #expect(await locked.deliver(draft) == .unreachable(AppShareSender.locked))
     }
 
@@ -236,7 +236,7 @@ struct AppCallsTests {
             shareWay: { .channel })
         // Nothing was marked not sent yet.
         #expect(surfaces.sharesNotSent.isEmpty)
-        let refused = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "No such conversation.") }, keep: { _, _ in })
+        let refused = AppShareSender(way: { .channel }, call: { _, _ in throw EngineError(message: "No such conversation.") }, keep: { _ in })
         let report = try #require(await surfaces.pickUpShares(through: refused))
         #expect(report.notSent == [draft.id])
         #expect(drop.notSent.map(\.id) == [draft.id])

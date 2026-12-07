@@ -41,7 +41,7 @@ final class SoftwarePresenceKey: PresenceSigning, Sendable {
     }
     func presenceKeyWasAccepted() throws { waiting.withLock { $0 = false } }
 
-    func signPresence(_ data: Data) async throws -> Data {
+    func signPresence(_ data: Data, prompt: PresencePromptPermission) async throws -> Data {
         guard open.withLock({ $0 }) else { throw KeysError.sessionNotOpen }
         begun.withLock { $0 += 1 }
         let delay = signDelay.withLock { $0 }

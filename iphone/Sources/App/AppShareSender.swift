@@ -21,7 +21,7 @@ struct AppShareSender: ShareDraftSender {
 
     let way: @MainActor () -> Way
     let call: @MainActor (_ method: String, _ params: [String: Any]) async throws -> Void
-    let keep: @MainActor (_ method: String, _ params: [String: Any]) throws -> Void
+    let keep: @MainActor (ShareDraft) throws -> Void
 
     /// What a photo or a file waits for while the Mac is out of reach: the mailbox takes words alone.
     static let waitsForTheMac = "Your Mac can't be reached, and a photo or a file can't wait in pi²'s relay: it goes once your Mac can be reached."
@@ -51,7 +51,7 @@ struct AppShareSender: ShareDraftSender {
         case .outbox:
             guard draft.mayWaitInMailbox else { return .unreachable(Self.waitsForTheMac) }
             do {
-                try keep("submit", draft.submitParameters)
+                try keep(draft)
                 return .kept
             } catch {
                 return .refused(error.localizedDescription)

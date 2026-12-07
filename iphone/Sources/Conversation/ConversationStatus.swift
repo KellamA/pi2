@@ -27,8 +27,9 @@ struct ConversationStatus: Equatable {
             /// Not sent: the Mac refused it, or it waited too long without leaving the phone. Its text is in the Outbox, to
             /// send again.
             case notSent
-            /// Handed to the Mac's mailbox, and its lifetime ended with no word from the Mac (`OutboxItem.takenNotKnown`):
-            /// the Mac may have taken it, so it is not said to be not sent (#1254, item 123).
+            /// Handed to the Mac's mailbox, or over the channel with no answer, and the Mac can no longer take it, with no
+            /// word from it (`OutboxItem.takenNotKnown`): the Mac may have taken it, so it is not said to be not sent
+            /// (#1254, items 123 and 129).
             case notKnown
         }
 
@@ -162,7 +163,7 @@ struct ConversationStatus: Equatable {
             let (kind, label): (Chip.Kept, String) = switch item.state {
             case .waiting, .sending: (.waiting, "Waiting for your Mac")
             case .inMailbox: (.inRelay, "Left in pi²’s relay for your Mac")
-            case .notSent where item.takenNotKnown: (.notKnown, "Can’t tell if your Mac got it")
+            case .notKnown: (.notKnown, "Can’t tell if your Mac got it")
             case .notSent: (.notSent, "Not sent")
             }
             status.chips.append(Chip(id: "kept-\(item.id)", kind: .kept(kind), label: label, summary: item.summary))
