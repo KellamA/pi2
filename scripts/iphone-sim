@@ -5,7 +5,7 @@
 #
 #   scripts/iphone-sim create <name> [--type <device type>] [--runtime <runtime>] [--derived-data <folder>] [--boot]
 #   scripts/iphone-sim build <name> [--release] [--derived-data <folder>] [-- <xcodebuild options>]
-#   scripts/iphone-sim test <name> [--derived-data <folder>] [--repeat N [--until-failure]] [-- <xcodebuild options>]
+#   scripts/iphone-sim test <name> [--derived-data <folder>] [--repeat N [--until-failure] | --with-release-build] [-- <xcodebuild options>]
 #   scripts/iphone-sim run <name> [--release] [--fresh] [--derived-data <folder>] [--env NAME=VALUE]... [-- <launch arguments>]
 #   scripts/iphone-sim face-id <name> enrol|match|no-match
 #   scripts/iphone-sim shot <name> <file.png> [--appearance light|dark] [--text-size <size>]
@@ -57,6 +57,8 @@ pi2-681); every command but create works only on a simulator this checkout's cre
                          its first failure. The whole output stays in <derived data>/Logs/iphone-sim-test-repeat.log.
                          To repeat one Swift Testing test, give it with () after its name:
                          -- -only-testing:pi2Tests/PiModelsOnIOSTests/jsonValueKeepsEveryKind()
+                         --with-release-build also makes build --release's build while the tests run, in
+                         <derived data>/Release, shows its output after theirs, and fails if it fails.
                          After --, build and test take -only-testing:<id>, -skip-testing:<id>, -quiet and
                          -resultBundlePath <path>, and nothing else.
   run <name>             Boot it, install what build made and launch it. --release for the Release build,
@@ -274,7 +276,7 @@ stop_boot() {
 	stop_pid "$booting"
 	booting=
 }
-trap stop_boot EXIT
+trap 'stop_boot; stop_release_build' EXIT
 
 # Check the live domain, including when a caller brings a device that is already booted. Do not try to change a
 # running device: have the caller shut it down so the overrides can take effect before launchd starts again.
@@ -525,6 +527,41 @@ xcodebuild_for() {
 		ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
 }
 
+# test --with-release-build (#1434): the Release build, as build --release makes it, started once the tests are built
+# and made while they run, which on CI's runners is mostly waiting (the tests took 7.5 to 10.5 minutes on 7 Dec 2026,
+# on the owner's runner as on GitHub's, whose Release builds took 3.5 to 10 minutes after them). Two xcodebuilds cannot
+# share one derived-data folder, so it has one of its own inside the tests' one, <derived data>/Release, which a kept
+# derived-data folder keeps with it. Its output goes to <derived data>/Logs/iphone-sim-release-build.log and is shown
+# after the tests'.
+release_build=
+release_log=
+start_release_build() {
+	mkdir -p -- "$derived_data/Logs" || die "cannot make $derived_data/Logs"
+	release_log=$derived_data/Logs/iphone-sim-release-build.log
+	echo "iphone-sim: the Release build starts beside the tests, in $derived_data/Release; its output follows theirs" >&2
+	(derived_data=$derived_data/Release && xcodebuild_for build Release ${quiet:+-quiet}) >"$release_log" 2>&1 &
+	release_build=$!
+}
+# Waits for it, shows what it said, and ends the script: with the tests' status <status> if they failed, else the
+# Release build's.
+finish_release_build() {
+	local tests=$1 built
+	wait "$release_build"
+	built=$?
+	release_build=
+	echo "iphone-sim: the Release build, made beside the tests:"
+	cat -- "$release_log"
+	if ((built != 0)); then echo "iphone-sim: the Release build failed (exit $built)" >&2; fi
+	if ((tests != 0)); then exit "$tests"; fi
+	exit "$built"
+}
+# One left running when the script ends otherwise (a boot given up, a signal) is stopped with it, by its pid.
+stop_release_build() {
+	[[ -n $release_build ]] || return 0
+	stop_pid "$release_build"
+	release_build=
+}
+
 check_text_size() {
 	[[ $text_sizes == *" $1 "* && -n $1 ]] ||
 		refuse "'$1' is not a text size: one of$(printf '%s' "$text_sizes" | sed 's/ $//; s/ /, /g; s/^,//')"
@@ -604,11 +641,16 @@ build | test)
 	configuration=Debug
 	repeat=
 	until_failure=
+	with_release=
 	while (($#)); do
 		case $1 in
 		--release)
 			[[ $command == build ]] || refuse "test runs the Debug build's tests: --release is build's and run's"
 			configuration=Release
+			;;
+		--with-release-build)
+			[[ $command == test ]] || refuse "--with-release-build is test's: build --release builds it by itself"
+			with_release=1
 			;;
 		--derived-data) (($# >= 2)) || refuse "--derived-data needs a folder"; derived_data=$2; shift ;;
 		--repeat | --until-failure)
@@ -626,7 +668,7 @@ build | test)
 		--) shift; take_xcode_options "$@"; break ;;
 		*)
 			[[ $command == build ]] ||
-				refuse "test takes --derived-data, --repeat N, --until-failure and, after --, xcodebuild's test options, not $1"
+				refuse "test takes --derived-data, --repeat N, --until-failure, --with-release-build and, after --, xcodebuild's test options, not $1"
 			refuse "build takes --release, --derived-data and, after --, xcodebuild's options, not $1"
 			;;
 		esac
@@ -636,6 +678,8 @@ build | test)
 		refuse "--until-failure needs --repeat N, the most times each test runs"
 	[[ -z $repeat || -z $quiet ]] ||
 		refuse "--repeat counts the runs from each test's lines in xcodebuild's output, which -quiet leaves out: drop -quiet"
+	[[ -z $repeat || -z $with_release ]] ||
+		refuse "--with-release-build goes with one run of the tests, not --repeat"
 	derived_data=$(derived_data_folder "$derived_data") || exit
 	if [[ $command == build ]]; then
 		xcodebuild_for build "$configuration" ${xcode_options[@]+"${xcode_options[@]}"}
@@ -648,10 +692,13 @@ build | test)
 	# runs the tests that build made. -quiet goes to both; which tests, how often and where the results go, to the run.
 	start_boot
 	xcodebuild_for build-for-testing "$configuration" ${quiet:+-quiet} || exit
+	[[ -z $with_release ]] || start_release_build
 	boot_and_settle
 	if [[ -z $repeat ]]; then
 		xcodebuild_for test-without-building "$configuration" ${xcode_options[@]+"${xcode_options[@]}"}
-		exit
+		status=$?
+		[[ -z $with_release ]] || finish_release_build "$status"
+		exit "$status"
 	fi
 	xcode_options+=(-test-iterations "$repeat")
 	[[ -z $until_failure ]] || xcode_options+=(-run-tests-until-failure)

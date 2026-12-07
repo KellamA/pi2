@@ -571,11 +571,12 @@ jobs:
       # of which only macOS has. While the simulator boots, and before the build, so that it fails before the build.
       - name: Check scripts/iphone-release (stand-in xcodebuild)
         run: scripts/test-iphone-release
-      - name: Unit tests
-        run: scripts/iphone-sim test ci
-      # What has none of the #if DEBUG code, as TestFlight's builds will be (unsigned here).
-      - name: Release build
-        run: scripts/iphone-sim build ci --release
+      # The unit tests, and the Release build: what has none of the #if DEBUG code, as TestFlight's builds will be
+      # (unsigned here). The Release build is made while the tests run, which is mostly waiting, in a derived-data folder
+      # of its own, and its output follows theirs; the step fails if either fails (#1434). One after the other, the
+      # tests took 7.5 to 10.5 minutes on 7 Dec 2026, on the owner's runner as here, and the Release build 3.5 to 10 here.
+      - name: Unit tests, and the Release build beside them
+        run: scripts/iphone-sim test ci --with-release-build
       - name: Clean the owner's runner after the job
         if: always() && runner.environment == 'self-hosted'
         continue-on-error: true
