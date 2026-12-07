@@ -188,7 +188,11 @@ export const IPHONE_TEAM_ID: string | null = releaseEngine ? bundledTeam(join(di
 
 // ---- Wiring
 
-type Names = { conversation: (id: number) => string | undefined; project: (id: string) => string | undefined };
+type Names = {
+	conversation: (id: number) => string | undefined;
+	project: (id: string) => string | undefined;
+	sideChat?: (id: number) => string | undefined;
+};
 type DeviceParts = {
 	harness: Harness;
 	context: Context;
@@ -1174,9 +1178,9 @@ export const DEVICE_FAULT_AFTER = testSwitch("PI2_DEVICE_FAULT_AFTER");
  * throws: a device chooses every parameter it reads, and it runs before the request's own `try` (remote.ts), where a
  * throw would end the engine.
  */
-export function summarize(given: string, params: Params): string {
+export function summarize(given: string, params: Params, admittedSideChat = false): string {
 	try {
-		return summaryLine(given, params);
+		return summaryLine(given, params, admittedSideChat);
 	} catch {
 		return loggedMethod(given);
 	}
@@ -1187,15 +1191,35 @@ export function summarize(given: string, params: Params): string {
  * name. An issue that lets a device send a new request adds its line here (12.1). Never the text of a message, which
  * may hold anything.
  */
-function summaryLine(given: string, params: Params): string {
+function summaryLine(given: string, params: Params, admittedSideChat: boolean): string {
 	const method = loggedMethod(given);
 	if (DEVICE_FAULT !== undefined && method === DEVICE_FAULT) throw new Error("PI2_DEVICE_FAULT: the log line");
 	const title = typeof params.id === "number" ? names?.conversation(params.id) : undefined;
-	const project = typeof params.projectId === "string" ? names?.project(params.projectId) : undefined;
+	const project = typeof params.projectId === "string" && (method !== "sideChat.open" || admittedSideChat) ? names?.project(params.projectId) : undefined;
 	// A conversation not named yet has an empty title: it is left out, as one not found is.
 	const inConversation = title === undefined || title === "" ? "" : ` in “${title}”`;
 	const inProject = project === undefined || project === "" ? "" : ` (${project})`;
+	// Refusals at the door never look up a side chat's project. Only admitted requests get these lines.
+	if (admittedSideChat && typeof params.id === "number") {
+		const name = names?.sideChat?.(params.id);
+		const inSideProject = name ? ` (${name})` : "";
+		const sideLines: Record<string, () => string> = {
+			submit: () => `Asked the side chat${inSideProject}`,
+			continue: () => `Continued the side chat${inSideProject}`,
+			abort: () => `Stopped the side chat${inSideProject}`,
+			"conversation.archive": () => `Put away the side chat${inSideProject}`,
+			"conversation.configure": () => {
+				const model = params.model as Params | undefined;
+				const choices = [];
+				if (model !== undefined) choices.push(clip(logLine(`${said(model.provider)}/${said(model.modelId)}`), 60));
+				if (params.thinkingLevel !== undefined) choices.push(`thinking ${params.thinkingLevel === null ? "off" : said(params.thinkingLevel)}`);
+				return `Chose the side chats' model${inSideProject}${choices.length === 0 ? "" : `: ${choices.join(", ")}`}`;
+			},
+		};
+		if (Object.hasOwn(sideLines, method)) return clip(logLine(sideLines[method]!()), MAX_SUMMARY);
+	}
 	const lines: Record<string, () => string> = {
+		"sideChat.open": () => admittedSideChat ? `Opened the side chat${inProject}` : method,
 		submit: () => `Sent a message${inConversation}`,
 		continue: () => `Continued${inConversation}`,
 		abort: () => `Stopped${inConversation}`,

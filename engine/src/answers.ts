@@ -306,6 +306,8 @@ export type DeviceSession = {
 	 * may not allow it. The same of a request for more reach waiting under `id` (#1116), as remote.ts gives it.
 	 */
 	approvalHidden: (id: string) => boolean;
+	/** A channel's ordinary model choice on an open side chat, not a change to reach. */
+	sideChatModel?: (params: Params) => boolean;
 };
 
 /** What a device is told when it would allow an approval it was not shown whole. */
@@ -686,11 +688,17 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	// What it is pushed (7, #689): its own settings, which widen nothing; read alone when sent with none.
 	"pushes.set": { why: "its own notifications", reading: (params) => Object.keys(params).length === 0 },
 	"pushes.follow": { why: "its own Live Activities" },
+	// The side chat (projects.md 6.7): it reads and changes nothing, and opening one starts no run.
+	"sideChat.open": {
+		why: "opens the project's side chat, over a channel only",
+		params: ["projectId"],
+		may: (params) => typeof params.projectId === "string" ? "yes" : "no",
+	},
 	// remote.mailboxIn (#678, P10) is pi² Remote's, in FOR_THE_HELPER.
 };
 
 /** Whether `value` is exactly `{ provider, modelId }`, two texts, as a model is named (#1363). */
-function modelRef(value: unknown): value is { provider: string; modelId: string } {
+export function modelRef(value: unknown): value is { provider: string; modelId: string } {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const keys = Object.keys(value).sort();
 	const { provider, modelId } = value as Params;
@@ -754,7 +762,7 @@ const TEXTS_WITH_FACE_ID: Record<string, Texts> = {
 	"projects.addAgent": { "agent.instructions": { what: "An agent's instructions", max: FREE_TEXT } },
 };
 
-type ConversationParam = "id" | "conversationId" | "ids" | "chats" | "submissionId";
+type ConversationParam = "id" | "conversationId" | "ids" | "chats" | "submissionId" | "conversation";
 
 /** The conversation parameters of every request the phone may send. An empty row declares none; no row refuses it. */
 const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationParam[]>> = {
@@ -838,7 +846,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"projects.rules.remove": [],
 	"projects.set": [],
 	"projects.setOrchestrator": [],
-	"projects.startFresh": [],
+	"projects.startFresh": ["conversation"],
 	"projects.unarchive": [],
 	"projects.watch": [],
 	"pushes.follow": [],
@@ -856,6 +864,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"settings.setAutoArchive": [],
 	"settings.setAwake": [],
 	"settings.setCompaction": [],
+	"sideChat.open": [],
 	"submission.get": ["id", "submissionId"],
 	submit: ["id"],
 	"usage.setBudget": [],
@@ -951,8 +960,6 @@ const MAC_ONLY: Record<string, string> = {
 	"devices.acceptPresenceKey": "devices.*", // a phone never accepts its own new Face ID key, nor another's (3.2)
 	"devices.refusePresenceKey": "devices.*",
 	"devices.startAgain": "devices.*", // unpairs every device: the person's, at the Mac (#917)
-	// The side chat (projects.md 6.7): pi² Remote gets nothing of it in this version.
-	"sideChat.open": "the side chat is the Mac's for now",
 	// Teams (projects.md 15.4): the Mac's until #1462 places them for a phone (iphone.md 4.6), with what a device is sent.
 	"teams.list": "teams are the Mac's until #1462 places them",
 	"teams.setPreview": "teams are the Mac's until #1462 places them",
@@ -974,7 +981,10 @@ export function forTheHelper(method: string): boolean {
  */
 export function deviceMay(method: string, params: Params, session: DeviceSession): DeviceAnswer {
 	if (deviceConversationParams(method) === undefined || FOR_THE_HELPER.has(method) || allowsHiddenApproval(method, params, session)) return "no";
-	if (Object.hasOwn(WITH_FACE_ID, method)) return session.path === "mailbox" ? "no" : "face";
+	if (Object.hasOwn(WITH_FACE_ID, method)) {
+		if (session.path === "mailbox") return "no";
+		return method === "conversation.configure" && session.sideChatModel?.(params) === true ? "yes" : "face";
+	}
 	if (!Object.hasOwn(FROM_A_DEVICE, method)) return "no";
 	const row = FROM_A_DEVICE[method]!;
 	if (session.path === "mailbox" && row.mailbox?.(params) !== true) return "no";

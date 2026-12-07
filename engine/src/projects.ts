@@ -490,12 +490,11 @@ export function sideChatModelsOf(id: string): { chosen: SideChatChosen | undefin
 }
 
 /**
- * In commit `tx`: what was chosen for project `id`'s side chats becomes `chosen`, and, when the person picked a model,
- * `last` is the one last picked for any (6.7, "Its model"; #1347). Only sidechat.ts calls it, for the Mac's
- * `conversation.configure` of an open side chat, which it checks in the same commit.
+ * In the commit that read `doc`: what was chosen for project `id`'s side chats becomes `chosen`, and, when the person picked a model,
+ * `last` is the one last picked for any (6.7, "Its model"; #1347). Only sidechat.ts calls it after the checks
+ * for `conversation.configure` of an open side chat, with no await between them and these writes.
  */
-export async function setSideChatModel(tx: Tx, id: string, chosen: SideChatChosen, last: SideChatModel | undefined): Promise<void> {
-	const doc = await tx.doc(Projects);
+export function setSideChatModel(doc: ProjectsDoc, id: string, chosen: SideChatChosen, last: SideChatModel | undefined): void {
 	const project = live(doc, id);
 	if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 	doc.sideChatModels = { ...doc.sideChatModels, [id]: structuredClone(chosen) };

@@ -28,10 +28,12 @@ import { broadcastWatchers } from "./clients.ts";
 import { isChat } from "./chat.ts";
 import { activeDevices, hidesSomething, maskedUnhidden, maskValue, PART_HIDDEN, pairedDevice, pushClockChanged, remoteHooks, remoteOn, revokedWatchers, unhidden } from "./devices.ts";
 import type { Feature } from "./features.ts";
+import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import type { NeedItem } from "./needs.ts";
 import { orchestratorRole } from "./orchestrator.ts";
 import { allProjects, projectOf } from "./projects.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
+import { isSideChat } from "./sidechat.ts";
 import { runsAs } from "./state.ts";
 import { defineDoc } from "@earendil-works/pi-durable";
 
@@ -480,6 +482,8 @@ export type PushParts = {
 	approvalHidden(id: string): boolean;
 	/** A conversation's project and whether it is chat mode's, for the counts. */
 	conversation(id: number): { projectId: string | null; chat: boolean } | undefined;
+	/** A run of a side chat stays one after Put Away or Delete. */
+	sideChat(id: number): boolean;
 	/** The current conversation with a project's orchestrator: its project and the orchestrator's name; else undefined. */
 	orchestrator(id: number): { projectId: string; agent: string | null } | undefined;
 	/**
@@ -695,7 +699,9 @@ export class Pushes {
 			const since = notice.stage === "reached" ? notice.reachedAt : notice.stage === "carried_on" ? notice.carriedOnAt : undefined;
 			if (this.#stages.has(key) || since === undefined || since < this.#began) continue;
 			this.#stages.add(key);
-			const alert = limitAlert(notice, this.#parts.now());
+			// The event caps the run list. Filter its full source before counting, including the roots of runs.
+			const visible = notice.runs === undefined ? undefined : deviceLimitNotice(notice as LimitNotice, this.#parts.sideChat);
+			const alert = visible === undefined ? null : limitAlert(visible, this.#parts.now());
 			if (alert === null) continue;
 			this.#owe({ collapse: `limit:${notice.id}`, make: () => ({ ...alert, at: this.#parts.now() }), settingOn: (settings) => settings.limits });
 		}
@@ -1197,6 +1203,7 @@ export const devicePushes: Feature = (host, engine) => {
 			const meta = engine.library().conversations[String(id)];
 			return meta === undefined ? undefined : { projectId: meta.projectId ?? null, chat: isChat(meta) };
 		},
+		sideChat: (id) => isSideChat(engine.library().conversations[String(id)]),
 		orchestrator: (id) => {
 			if (orchestratorRole(id) !== "current") return undefined;
 			const project = projectOf(id);

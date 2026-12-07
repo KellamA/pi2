@@ -22,7 +22,7 @@ import type { Providers } from "./providers.ts";
 import { type Params, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
-import { modelShown, noModelWords } from "./sidechat.ts";
+import { isLegacySideChat, isOpenSideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
 import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
@@ -262,10 +262,21 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	let following = Promise.resolve();
 	const attach = async () => {
 		const conv = await conversation(id);
+		if (client.subscriptions.get(id) !== subscription || client.socket.destroyed) return;
+		if (client.device !== undefined && isLegacySideChat(library.conversations[String(chatOf(conv.id))])) throw new Error(UNKNOWN_DEVICE_CONVERSATION);
 		if (watch !== undefined && view?.conversation.id === conv.id) return;
 		const next = await conv.watch(context, { min: 300, max: 600 });
 		// A feature's own documents are not part of the view; the task list is loaded here so the first state carries it.
-		await preparePlan(conv.id as unknown as number);
+		try {
+			await preparePlan(conv.id as unknown as number);
+		} catch (error) {
+			await next.stop();
+			throw error;
+		}
+		if (client.subscriptions.get(id) !== subscription || client.socket.destroyed) {
+			await next.stop();
+			return;
+		}
 		const previous = watch;
 		watch = next;
 		view = next.value;
@@ -286,7 +297,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	try {
 		await attach();
 	} catch (error) {
-		client.subscriptions.delete(id);
+		if (client.subscriptions.get(id) === subscription) client.subscriptions.delete(id);
 		throw error;
 	}
 }
@@ -301,7 +312,9 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 	 * `tail`, only the newest part comes, and the rest when asked (#618).
 	 */
 	"conversation.open": async (params, client) => {
-		await conversation(params.id);
+		// For a side chat, reserve its subscription before the lookup, so Close can cancel this Open.
+		const side = client.device !== undefined && typeof params.id === "number" && isOpenSideChat(library.conversations[String(params.id)]);
+		if (!side) await conversation(params.id);
 		if (params.newestFirst !== undefined && typeof params.newestFirst !== "boolean") throw new Error("newestFirst must be true or false");
 		if (params.tail !== undefined && typeof params.tail !== "boolean") throw new Error("tail must be true or false");
 		await subscribe(client, params.id as number, params.newestFirst === true || params.tail === true, params.tail === true);
@@ -341,7 +354,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 		const results: { conversationId: number; title: string; entryId: number; role: string; snippet: string; archived: boolean; chat: boolean }[] = [];
 		// Archived conversations are searched too: finding something again is what they are kept for.
 		const ids = Object.entries(library.conversations)
-			// A side chat's messages are never found (docs/projects.md 6.7).
+			// No side chat is searched, including legacy rows in the Mac's Archive (docs/projects.md 6.7).
 			.filter(([, meta]) => !isDeleted(meta) && meta.parent === undefined && meta.sideChat === undefined)
 			.sort(([, x], [, y]) => y.updatedAt - x.updatedAt)
 			.map(([id]) => Number(id));
@@ -389,9 +402,10 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 		if (image === undefined) throw new Error("That entry has no such picture");
 		return image;
 	},
-	"conversation.export": async (params) => {
+	"conversation.export": async (params, client) => {
 		const conv = await conversation(params.id);
 		const meta = library.conversations[String(chatOf(conv.id))];
+		if (client.device !== undefined && isLegacySideChat(meta)) throw new Error(UNKNOWN_DEVICE_CONVERSATION);
 		const items: Item[] = [];
 		/** How each Needs you item this conversation put was ended (the wake kind `answer`), where a wake tells it. */
 		const answered = new Map<string, { label: string; ended: string }>();
