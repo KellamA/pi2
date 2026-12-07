@@ -17,14 +17,18 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
+import { createModels, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import { entryLines, thinkingFor } from "../src/sidechat.ts";
+import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
+import { Providers } from "../src/providers.ts";
+import { entryLines, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
 import { makeScratch, scratchRoot } from "../src/scratch.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -67,6 +71,94 @@ function step(name: string): void {
 	assert.equal(thinkingFor(["medium"], "high", "low", "medium"), "medium", "else the model's own, if it takes it");
 	assert.equal(thinkingFor(undefined, "high", null, null), "high", "while what it takes is not known, the level chosen");
 	step("a side chat's question is asked at a thinking level its model takes, or none");
+}
+
+// ---- A catalog published by providers.ask, before that request's separate listing (#1426)
+
+{
+	const home = mkdtempSync(join(tmpdir(), "pi2-side-refresh-"));
+	const deferred = <T>() => {
+		let resolve!: (value: T) => void;
+		const promise = new Promise<T>((done) => { resolve = done; });
+		return { promise, resolve };
+	};
+	let listing = deferred<ServerResponse>();
+	const server = createServer((_request, response) => listing.resolve(response));
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	try {
+		const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+		const provider = "refreshable";
+		const model = (id: string): Model<"openai-completions"> => ({ id, name: id, api: "openai-completions", provider, baseUrl, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 });
+		let catalogId = "before";
+		const credentials = new InMemoryCredentialStore();
+		const providers = new Providers(home, credentials, () => "test", {
+			builtins: (options) => {
+				const models = createModels(options);
+				models.setProvider(createProvider({
+					id: provider, name: "Refreshable", api: openAICompletionsApi(), models: [],
+					auth: { apiKey: { name: "Stand-in", resolve: async () => ({ auth: { apiKey: "stand-in" } }) } },
+					fetchModels: async () => [model(catalogId)],
+				}));
+				return models;
+			},
+		});
+		const meta = { title: "Side chat", access: "read" as const, createdAt: 0, updatedAt: 0, sideChat: { projectId: "p-refresh" } };
+		const check = () => sideChatReady(meta);
+		const tier = () => sideChatNext(meta.sideChat.projectId).from;
+		let hold: { held(): void; release: Promise<void> } | undefined;
+		wireSideChat({
+			home, workspace: home, tools: () => [], changed: () => {},
+			orchestrator: () => ({ model: { provider, modelId: "before" }, thinkingLevel: null }),
+			offered: async () => {
+				const gate = hold;
+				hold = undefined;
+				const models = (await providers.models.getAvailable(provider)).map((model) => ({ provider, modelId: model.id, thinkingLevels: [] }));
+				gate?.held();
+				await gate?.release;
+				return [{ provider, models }];
+			},
+		});
+		// A normal announcement also advances the count; this stand-in rechecks instead of broadcasting.
+		const announced = async () => { sideChatProvidersMoved(); await check(); };
+		wireProviderRequests({ providers, settings: {}, saveSettings: () => {}, log: () => {}, announceProviders: announced, changing: sideChatProvidersMoved });
+		const observed: string[] = [];
+		for (const status of [200, 400]) {
+			catalogId = "before";
+			const initial = await providers.models.refresh({ providers: [provider], force: true });
+			assert.equal(initial.errors.size, 0);
+			await check();
+			assert.equal(tier(), "orchestrator", "the old model was offered");
+			const held = deferred<void>();
+			const release = deferred<void>();
+			hold = { held: held.resolve, release: release.promise };
+			const stale = check();
+			await held.promise;
+			catalogId = "after";
+			listing = deferred<ServerResponse>();
+			const ask = providerRequests["providers.ask"]!({ id: provider }, undefined!).catch((error: unknown) => error);
+			const response = await Promise.race([listing.promise, ask.then((ended) => { throw new Error(`providers.ask finished before listing: ${String(ended)}`); })]);
+			// The new catalog is in use already, but the RPC cannot yet announce its finished listing.
+			await check();
+			assert.equal(tier(), "none", "the refreshed catalog replaced the old one before listing finished");
+			if (status === 400) {
+				response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Stand-in refused listing" } }));
+				assert.match(String(await ask), /Stand-in refused listing/);
+			}
+			release.resolve();
+			await stale;
+			observed.push(tier());
+			if (status === 200) {
+				response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "after" }] }));
+				assert.equal((await ask as { refreshed?: boolean }).refreshed, true);
+			}
+		}
+		assert.deepEqual(observed, ["none", "none"], "a held check stays dropped both before listing finishes and after listing fails");
+		step("providers.ask drops a check begun before the refreshed catalog was published, even when listing throws");
+	} finally {
+		server.closeAllConnections();
+		server.close();
+		rmSync(home, { recursive: true, force: true });
+	}
 }
 
 // ---- A real engine
@@ -1139,7 +1231,7 @@ try {
 	// Picked again here, it is the one last picked for any side chat once more.
 	await c.call("conversation.configure", { id: anew.id, model: demoText });
 	const N = unopened.id as string;
-	const ns = (await c.call("sideChat.open", { projectId: N })).id as number;
+	let ns = (await c.call("sideChat.open", { projectId: N })).id as number;
 	await c.open(ns);
 	assert.deepEqual([c.state(ns)!.agent.model, c.state(ns)!.sideChatModel], [demoText, { from: "last", gone: null, next: { ...demoText, thinkingLevel: null } }], "a project with none picked starts from the one last picked for any side chat");
 	assert.equal(chosenFor(N), undefined, "and has none chosen");
@@ -1234,7 +1326,8 @@ try {
 	const nameN = c.events.agents.agents.find((agent: Event) => agent.id === orchestratorN).name as string;
 	await c.call("agents.save", { agent: { id: orchestratorN, name: nameN, model: groq } });
 	const none = await c.until("not one model offered", () => c.state(ns)?.sideChatModel?.from === "none" && c.state(ns));
-	assert.match(none.failure.detail, /PROBE-1347-refusal/, "the earlier failure keeps its own words");
+	assert.match(none.failure.detail, /PROBE-1347-refusal/, "the earlier failure keeps its own words: its model is still offered, even if none of the tiers is");
+	step("a failure on a still-offered model keeps the provider's words, even when none of the side chat's tiers is offered");
 	// A failure on a real model, then the next question taken with not one model offered: nothing names the stand-in.
 	// The model is taken away while its provider's checks fail, so the question still runs on it and ends `no_model`.
 	await c.call("providers.setKey", { id: "groq", key: GROQ_KEY });
@@ -1246,10 +1339,12 @@ try {
 	await c.call("endpoints.save", { id: twin, name: "Twin", baseUrl: failingUrl, api: "openai-completions", models: twinModels.slice(0, 1) });
 	await c.call("submit", { id: ns, text: "On a model taken away." });
 	await c.until("failed on the model taken away", () => c.items(ns, "user").some((item) => item.text === "On a model taken away.") && c.state(ns)?.busy === false && c.state(ns)?.failure?.reason === "no_model");
+	assert.match(c.state(ns)!.failure.detail, /Twin has no model two now/, "a failed availability check kept this model as offered; the original error is still used");
 	openGate();
 	await c.call("conversation.configure", { id: ns, model: groq });
 	await c.call("providers.logout", { id: "groq" });
 	await c.until("not one model offered again", () => c.state(ns)?.sideChatModel?.from === "none");
+	const openStale = c.state(ns)!.failure.detail;
 	// The next question takes its model (the stand-in, in its agent's document) and is then refused by the day's budget:
 	// the state sent next has the earlier failure beside the stand-in.
 	await c.call("usage.setBudget", { daily: 0.000001 });
@@ -1259,6 +1354,15 @@ try {
 	await c.call("usage.setBudget", { daily: null });
 	assert.equal(c.state(ns)!.failure.reason, "no_model");
 	assert.deepEqual(c.namingNoModel, [], "an earlier failure on a real model is not said by the stand-in's name");
+	const afterBudget = c.state(ns)!.failure.detail;
+	await c.call("conversation.archive", { id: ns });
+	const archivedStale = await c.until("the side chat with a stale model put away", () => c.state(ns)?.archived === true && c.state(ns));
+	const staleWords = "The side chat's model is no longer offered: choose another in the menu below, or sign in to its provider again in Settings › Providers, then ask again.";
+	assert.deepEqual([openStale, afterBudget, archivedStale.failure.detail], [staleWords, staleWords, "The side chat's model was no longer offered when this was asked."]);
+	step("a run that fails on a removed real model says so, open and put away, even after the agent model changes");
+
+	ns = (await c.call("sideChat.open", { projectId: N })).id as number;
+	await c.open(ns);
 	const [refusals, outbound] = [failingRequests, proxied.length];
 	const { submissionId: unanswered } = await c.call("submit", { id: ns, text: "Is anyone there?" });
 	const ended = await c.until("the question ended", () => c.items(ns, "user").some((item) => item.text === "Is anyone there?") && c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));
@@ -1270,6 +1374,10 @@ try {
 	assert.equal(outcome.reason, "no_model");
 	assert.ok(!JSON.stringify(outcome).includes("no model offered"), `submission.get does not name the stand-in: ${JSON.stringify(outcome)}`);
 	assert.ok(c.items(ns, "user").some((item) => item.text === "Is anyone there?"), "the question is kept in the transcript");
+	await c.call("conversation.compact", { id: ns });
+	const failedSummary = await c.until("the summary ended without a model", () => c.state(ns)?.compactionError ?? undefined);
+	assert.equal(failedSummary, ended.failure.detail);
+	step("a summary without any model offered says so and never names the stand-in");
 	assert.deepEqual([failingRequests, proxied.length], [refusals, outbound], "no request left for any provider");
 	// The stand-in model is named nowhere a person reads: not the transcript, not an export.
 	assert.ok(!JSON.stringify(c.items(ns)).includes("no model offered"), "not in the transcript");
@@ -1278,6 +1386,7 @@ try {
 	await c.call("conversation.archive", { id: ns });
 	const putAway = await c.until("put away", () => c.state(ns)?.archived === true && c.state(ns));
 	assert.equal(putAway.failure.detail, "No model was available for the side chat when this was asked.");
+	assert.equal(putAway.compactionError, putAway.failure.detail, "the summary error in the Archive has no menu directions either");
 	assert.equal(putAway.sideChatModel, undefined, "no choice is read of a side chat put away");
 	assert.equal(putAway.agent.model, null, "nor the stand-in as its model");
 	assert.deepEqual(c.namingNoModel, [], "nothing the app was sent names the stand-in, open or put away");

@@ -14,7 +14,15 @@ struct HubView: View {
     let tab: HubTab
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
+    @State private var sideChats: SideChatPresentation?
     @State private var selection: HubTab
+    @State private var sideChat = HubSideChat()
+    @State private var sideChatHeight: PresentationDetent = .medium
+    #if DEBUG
+    @State private var debugReopen = false
+    @State private var debugDidReopen = false
+    #endif
 
     init(projectID: String, tab: HubTab = .chat) {
         self.projectID = projectID
@@ -32,6 +40,15 @@ struct HubView: View {
                             HubTitle(project: project)
                         }
                         HubChatTab.barControls(project, shown: selection == .chat)
+                        if Self.offersSideChat(sideChats, project: project) {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Side Chat", systemImage: SideChatPresentation.icon) {
+                                    if sideChat.id == nil { openSideChat() }
+                                }
+                                .labelStyle(.iconOnly)
+                                .disabled(sideChat.opening)
+                            }
+                        }
                     }
                     #if DEBUG
                     .task {
@@ -52,7 +69,104 @@ struct HubView: View {
         .navigationBarTitleDisplayMode(.inline)
         // The route opened on another tab of this same hub (`openRoute(.project(id, tab:))`) changes the tab in place.
         .onChange(of: tab) { _, tab in selection = tab }
+        .task(id: ObjectIdentifier(session)) {
+            sideChats = SideChatPresentation.shared(in: session, link: link)
+        }
+        .onChange(of: sideChats?.searchTarget, initial: true) { _, _ in
+            if let opening = sideChats?.takeSearchOpening(for: projectID) { openSideChat(opening) }
+        }
+        .onDisappear(perform: hideSideChat)
+        .onChange(of: ConversationBarControls.sessionOpen(link)) { _, open in
+            if !open {
+                // This sheet is presented above the hub, not covered by the hub's lock screen.
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { hideSideChat() }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { sideChat.id != nil }, set: { if !$0 { hideSideChat() } }
+        ), onDismiss: sideChatDismissed) {
+            if let sideChats, let sheet = sideChat.sheet(for: projectID, presentation: sideChats, height: $sideChatHeight,
+                                                        in: session, link: link) {
+                sheet.id(sheet.id)
+                    #if DEBUG
+                    .task { await debugUseSheet(sheet) }
+                    #endif
+            }
+        }
+        #if DEBUG
+        .onChange(of: sideChats?.canOffer, initial: true) { _, canOffer in
+            guard canOffer == true, debugSideChat != nil, sideChat.id == nil, sideChats?.searchTarget == nil else { return }
+            openSideChat()
+        }
+        #endif
+        .alert("Couldn't open the side chat", isPresented: Binding(
+            get: { sideChat.id == nil && sideChat.refusal != nil }, set: { if !$0 { sideChat.refusal = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(sideChat.refusal ?? "")
+        }
     }
+
+    static func offersSideChat(_ sideChats: SideChatPresentation?, project: ProjectRow) -> Bool {
+        sideChats?.canOffer == true && project.archivedAt == nil && project.deletedAt == nil
+    }
+
+    private func openSideChat() {
+        guard let opening = sideChats?.opening(for: projectID, in: session, link: link) else { return }
+        openSideChat(opening)
+    }
+
+    private func openSideChat(_ opening: SideChatPresentation.Opening) {
+        if sideChat.id == nil { sideChatHeight = .medium }
+        sideChat.open(opening, in: session, link: link)
+    }
+
+    private func hideSideChat() { sideChat.hide(in: session, link: link) }
+
+    private func sideChatDismissed() {
+        #if DEBUG
+        if debugReopen {
+            debugReopen = false
+            openSideChat()
+        }
+        #endif
+    }
+
+    #if DEBUG
+    /// Simulator pictures use the demo and the same actions as the real buttons, not another route into the sheet.
+    private var debugSideChat: String? {
+        guard session.connection == .demo else { return nil }
+        return ProcessInfo.processInfo.environment["PI2_SIDE_CHAT"]
+    }
+
+    private func debugUseSheet(_ sheet: SideChatSheet) async {
+        switch debugSideChat {
+        case "large": sideChatHeight = .large
+        case "done": sheet.done()
+        case "reopen" where !debugDidReopen:
+            debugDidReopen = true
+            debugReopen = true
+            sheet.done()
+        case "now": selection = .now
+        case "put-away", "put-away-elsewhere", "new-side-chat":
+            guard !debugDidReopen else { return }
+            debugDidReopen = true
+            // The demo can put it away while the sheet stays on it, as if it happened on the Mac.
+            let context = sheet.conversation.sideChat
+            let requests = SideChatRequests(session: session, link: link)
+            guard await requests.archive(sheet.id) == nil, !Task.isCancelled else { return }
+            if debugSideChat == "put-away" { context?.putAway() }
+            if debugSideChat == "new-side-chat" {
+                guard ConversationSideChatScreen.controls(sheet.id, sideChat: context, in: session).newSideChat == true else { return }
+                context?.newSideChat()
+            }
+        default: break
+        }
+    }
+    #endif
 
     private func tabs(_ project: ProjectRow, needs: Int) -> some View {
         TabView(selection: $selection) {

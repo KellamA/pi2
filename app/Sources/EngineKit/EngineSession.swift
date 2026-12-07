@@ -158,6 +158,10 @@ public final class EngineSession<Draft: MessageDraft> {
     public private(set) var leftBehind: [LeftBehindWorktree] = []
     /// The projects, as the `projects` event last said (docs/projects.md, 4.3).
     public private(set) var projects: [ProjectRow] = []
+    /// The whole tree and the preview switch, as the last `teams` event said (docs/projects.md, 15.4).
+    public private(set) var teams: TeamsEvent?
+    public private(set) var teamsPreviewChanging = false
+    public private(set) var teamsPreviewProblem: String?
     /// Everything waiting for the person, of every project and none, as the `needs` event sends it (docs/projects.md,
     /// 3.9): the Now tab's cards. The sidebar's counts, and the Rules tab's proposals, come of the same reading.
     public private(set) var needs: [NeedItem] = []
@@ -205,6 +209,17 @@ public final class EngineSession<Draft: MessageDraft> {
             pending[id] = continuation
             transport.send(data)
         }
+    }
+
+    /// The switch reads the event, never the requested value or the reply. A refusal leaves it where it was and
+    /// is shown in Settings as the engine worded it.
+    public func setTeamsPreview(_ on: Bool) async {
+        guard !teamsPreviewChanging else { return }
+        teamsPreviewChanging = true
+        teamsPreviewProblem = nil
+        defer { teamsPreviewChanging = false }
+        do { try await call("teams.setPreview", ["on": on]) }
+        catch { teamsPreviewProblem = error.localizedDescription }
     }
 
     /// Runs a request whose only interesting outcome is failure, and shows that failure in the window.
@@ -257,15 +272,19 @@ public final class EngineSession<Draft: MessageDraft> {
     /// does not know the conversation and the library does not list it, the request is let go quietly: the window empties
     /// that pane once the library is in. A conversation the library lists that fails to open is still reported.
     private func requestOpen(_ id: Int) {
+        guard let conversation = open[id] else { return }
         let tail = tailOnly.contains(id)
         if !tail { probe.opening(id, "sent") }
         Task {
+            // A sheet can be dismissed before the queued open is sent (including one queued by reconnecting).
+            guard open[id] === conversation else { return }
             do {
                 // A long conversation comes newest first, and the rest just after (#380); an older engine sends it whole.
                 // Only the newest part, for the Dashboard (#618); an engine from before that sends the rest too.
                 try await call("conversation.open", tail ? ["id": id, "newestFirst": true, "tail": true] : ["id": id, "newestFirst": true])
                 probe.opening(id, "answered")
             } catch {
+                guard open[id] === conversation else { return }
                 if hasLoadedLibrary, !conversations.contains(where: { $0.id == id }), !archived.contains(where: { $0.id == id }) {
                     open[id] = nil
                     tailOnly.remove(id)
@@ -308,24 +327,42 @@ public final class EngineSession<Draft: MessageDraft> {
     @ObservationIgnored private var lastWanted: [Int: Date] = [:]
     /// The open conversations asked for with only their newest entries, for the Dashboard (#618).
     @ObservationIgnored private var tailOnly: Set<Int> = []
-    /// The conversation Quick Ask shows, which no pane may: it is kept open while the panel has it.
+    /// Exemptions from the sweep, not sent in `conversations.shown`: Quick Ask on the Mac, side chat sheets on the phone.
+    @ObservationIgnored public var keptFromIdleSweep: Set<Int> = []
     @ObservationIgnored public var quickAskConversation: Int?
     /// How long a conversation no longer on screen keeps coming from the engine, so that going back to it is instant.
     private static var keptOpen: TimeInterval { 120 }
 
     /// Closes the conversations nothing has shown for a while. Otherwise every conversation looked at since launch keeps
     /// coming from the engine, several times a second while it works, to be read and kept for nothing (#347).
-    public func closeUnwanted() {
+    public func closeUnwanted(now: Date = Date()) {
         guard status == .connected else { return }
-        let now = Date()
-        for id in open.keys where !shown.contains(id) && id != quickAskConversation && outgoing[id] == nil {
+        let exempt = keptFromIdleSweep.union([quickAskConversation].compactMap { $0 })
+        for id in open.keys where !shown.contains(id) && !exempt.contains(id) && outgoing[id] == nil {
             guard now.timeIntervalSince(lastWanted[id] ?? .distantPast) > Self.keptOpen else { continue }
-            if let draft = open[id]?.draft, draft.hasInput { parkedDrafts[id] = draft }
-            open[id] = nil
-            lastWanted[id] = nil
-            tailOnly.remove(id)
+            forgetSubscription(id)
             Task { _ = try? await call("conversation.close", ["id": id]) }
         }
+    }
+
+    /// Drops the subscription immediately so reconnecting won't open it again. It does not archive the conversation
+    /// or discard a draft. The caller can rule out a close on a connection that has stopped carrying requests.
+    public func closeConversation(_ id: Int, canSend: @escaping @MainActor () -> Bool = { true }) {
+        keptFromIdleSweep.remove(id)
+        guard open[id] != nil else { return }
+        forgetSubscription(id)
+        guard let transport, status == .connected else { return }
+        Task { [weak transport] in
+            guard let transport, self.transport === transport, open[id] == nil, canSend() else { return }
+            _ = try? await call("conversation.close", ["id": id])
+        }
+    }
+
+    private func forgetSubscription(_ id: Int) {
+        if let draft = open[id]?.draft, draft.hasInput { parkedDrafts[id] = draft }
+        open[id] = nil
+        lastWanted[id] = nil
+        tailOnly.remove(id)
     }
 
     private func sendShown() {
@@ -706,6 +743,8 @@ public final class EngineSession<Draft: MessageDraft> {
                 // What the sidebar and Settings read of it (Projects.swift): without the orchestrator's last words, which
                 // change with every finished answer and would draw the list of projects again for nothing.
                 if let sidebar = try? decoder.decode(SidebarProjectsEvent.self, from: line) { host?.took(projects: sidebar) }
+            case "teams":
+                update(\.teams, try decoder.decode(TeamsEvent.self, from: line))
             case "providers":
                 let event = try decoder.decode(ProvidersEvent.self, from: line)
                 update(\.providers, event.providers)

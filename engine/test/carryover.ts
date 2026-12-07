@@ -33,7 +33,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { CARRIES_ITSELF } from "../src/carryover.ts";
 import { KeychainObjects } from "../src/credentials.ts";
 import { PROJECT_DELETED, Projects } from "../src/projects.ts";
-import { Library } from "../src/state.ts";
+import { Agents, Library } from "../src/state.ts";
+import { copyAgentValues, variables, VariableValues, variablesAccount } from "../src/variables.ts";
 import { EngineClient, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 // Commits made here use a fixed identity and none of the person's own git settings.
@@ -68,6 +69,61 @@ process.on("exit", () => {
 
 function step(name: string): void {
 	console.log(`ok  ${name}`);
+}
+
+// ---- A copy of an agent's values takes only what the source's profile says it has (#1462), on a stand-in Keychain
+//
+// An agent's values are removed once it is deleted, and a removal that fails leaves them under its account; a template
+// made again with the same id must not have them copied by a carrying over still pending. No real Keychain here: the
+// variables feature is given a stand-in that keeps items in memory.
+
+{
+	class StandInKeychain extends KeychainObjects {
+		readonly items = new Map<string, Record<string, unknown>>();
+		override async read(account: string) {
+			return this.items.has(account) ? structuredClone(this.items.get(account)) : undefined;
+		}
+		override async write(account: string, value: object) {
+			this.items.set(account, structuredClone(value) as Record<string, unknown>);
+		}
+		override async delete(account: string) {
+			this.items.delete(account);
+		}
+	}
+	const keychain = new StandInKeychain("dev.pi2.credentials.test-stand-in");
+	let stored: { agents: Record<string, any> } = {
+		agents: {
+			// A template made again under the id of one deleted whose values could not be removed: it has none of its own.
+			forge: { id: "forge", name: "Forge", variables: [{ name: "TOKEN", set: false }] },
+			copy: { id: "copy", name: "Forge", projectId: "p", variables: [{ name: "TOKEN", set: false }] },
+		},
+	};
+	const standIn = {
+		harness: () => ({
+			snapshot: async (token: unknown) => (token === Agents ? structuredClone(stored) : undefined),
+			commit: async (edit: (tx: unknown) => Promise<unknown>) => {
+				const draft = structuredClone(stored);
+				const value = await edit({ doc: async (token: unknown) => (assert.equal(token, Agents), draft) });
+				stored = draft;
+				return value;
+			},
+		}),
+		context: () => context,
+		agents: () => stored.agents,
+		log: () => {},
+	};
+	variables({} as never, standIn as never, new VariableValues(keychain));
+	keychain.items.set(variablesAccount("forge"), { TOKEN: "left by the deleted Forge" });
+	await copyAgentValues("forge", "copy", ["TOKEN"]);
+	assert.equal(keychain.items.has(variablesAccount("copy")), false, "nothing copied from an account the source's profile says nothing of");
+	assert.deepEqual(stored.agents.copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
+	// The person gives the template its own value: its profile says so, and that value is what is copied.
+	keychain.items.set(variablesAccount("forge"), { TOKEN: "the template's own" });
+	stored.agents.forge.variables = [{ name: "TOKEN", set: true }];
+	await copyAgentValues("forge", "copy", ["TOKEN"]);
+	assert.deepEqual(keychain.items.get(variablesAccount("copy")), { TOKEN: "the template's own" });
+	assert.deepEqual(stored.agents.copy.variables, [{ name: "TOKEN", set: true }]);
+	step("a pending copy of an agent's values takes only those its source's profile says it has: none left by a deleted agent of the same id");
 }
 
 // ---- Folders: a real repository (pi² makes a worktree of it), a second one, a plain folder, one whose conversations

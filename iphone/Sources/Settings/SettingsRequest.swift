@@ -115,6 +115,14 @@ struct SettingsRequest {
         SettingsRequest(method: "chat.set", params: ["defaultModel": model.map { ["provider": $0.provider, "modelId": $0.modelId] as Any } ?? NSNull()])
     }
 
+    /// The default model for new agents (AgentDefaultSettings): nil for the model used last; a thinking level only with a
+    /// model, as the Mac sends it once one is chosen.
+    static func agentDefault(_ model: ModelRef?, thinking: String? = nil) -> SettingsRequest {
+        var params: [String: Any] = ["model": model.map { ["provider": $0.provider, "modelId": $0.modelId] as Any } ?? NSNull()]
+        if let thinking, model != nil { params["thinkingLevel"] = thinking }
+        return SettingsRequest(method: "settings.setAgentDefault", params: params)
+    }
+
     static func chatWeb(_ on: Bool) -> SettingsRequest {
         SettingsRequest(method: "chat.set", params: ["web": on])
     }

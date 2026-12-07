@@ -25,6 +25,7 @@ import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verify
 import type { Client } from "./clients.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
+import { deviceSees } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // ---- The records (3.2, 4.3, 4.4)
@@ -1194,7 +1195,11 @@ function summaryLine(given: string, params: Params): string {
 	const project = typeof params.projectId === "string" ? names?.project(params.projectId) : undefined;
 	// A conversation not named yet has an empty title: it is left out, as one not found is.
 	const inConversation = title === undefined || title === "" ? "" : ` in “${title}”`;
-	const inProject = project === undefined || project === "" ? "" : ` (${project})`;
+	// A `list` given to `work.*` or `github.*` (projects.md 15.6, T10; iphone.md 4.6): the line names the project and the
+	// list by their ids, "(project p-6f0c1a, list t-3f2a9c)", never the project's name; with no `list`, today's line.
+	const list = (method.startsWith("work.") || method.startsWith("github.")) && params.list !== undefined ? listNamed(params.list) : undefined;
+	const inProject =
+		list !== undefined ? ` (${params.projectId === undefined ? "" : `${projectNamed(params.projectId)}, `}${list})` : project === undefined || project === "" ? "" : ` (${project})`;
 	const lines: Record<string, () => string> = {
 		submit: () => `Sent a message${inConversation}`,
 		continue: () => `Continued${inConversation}`,
@@ -1210,6 +1215,13 @@ function summaryLine(given: string, params: Params): string {
 		"needs.answer": () => `Answered under Needs you${inProject}`,
 		"agents.allowEverything": () => `Turned Allow everything ${params.on === true ? "on" : "off"}`,
 		"agents.save": () => "Changed an agent's settings",
+		// #1363: the model by its provider and id, as the request names it; none is the model used last.
+		"settings.setAgentDefault": () => {
+			const model = typeof params.model === "object" && params.model !== null ? (params.model as Params) : null;
+			return model === null
+				? "Set the default model for new agents to the model used last"
+				: `Set the default model for new agents to ${clip(`${said(model.provider)}/${said(model.modelId)}`, 80)}`;
+		},
 		"github.merge": () => `Merged #${said(params.number)}${inProject}`,
 		"github.settle": () => `Marked a write ${params.happened === true ? "done" : "not done"}${inProject}`,
 		"work.act": () => `${clip(said(params.action ?? "Acted on"), 24)} work #${clip(said(params.id), 12)}${inProject}`,
@@ -1226,6 +1238,8 @@ function summaryLine(given: string, params: Params): string {
 			return `Notifications: ${[...switches, ...quieted].join(", ") || "read"}`;
 		},
 		"pushes.follow": () => `${params.on === true ? "Followed" : "Stopped following"}${inProject || " a project"} in a Live Activity`,
+		// Teams (iphone.md 4.6; #1462).
+		"teams.setPreview": () => `Turned the teams preview ${params.on === true ? "on" : params.on === false ? "off" : "?"}`,
 		// #698: the folders offered for a new project, a project made from one, and a file shown on the phone, by its name.
 		"projects.folders": () => "Asked for the folders offered for a new project",
 		"projects.create": () => `Made a project ${typeof params.folder === "string" ? `from the folder “${clip(params.folder.split("/").filter(Boolean).at(-1) ?? params.folder, 60)}”` : "with no folder"}${params.template != null ? " and a copy of a template" : ""}`,
@@ -1236,7 +1250,54 @@ function summaryLine(given: string, params: Params): string {
 		suspend: () => "Suspended",
 		leave: () => "Unpaired itself on the phone",
 	};
-	return clip(logLine(lines[method]?.() ?? `${method}${inConversation}${inProject}`), MAX_SUMMARY);
+	// With a list, the line a request with none falls back to names no conversation: the list is what it is about.
+	return clip(logLine(lines[method]?.() ?? `${method}${list === undefined ? inConversation : ""}${inProject}`), MAX_SUMMARY);
+}
+
+// ---- How the lines teams add name what they name (iphone.md 4.6, projects.md 15.9 "Names too"; #1462)
+//
+// By id, never by a name or a title an agent may have supplied (a lead's name, so a team's, a wake-up's title), and only
+// through `deviceSees` (teams.ts): what the device may see by its id cut short, as "team t-3f2a9c"; what it may not see,
+// or what does not exist, alike, by the id it sent, cut as any text a device sent is. The line is made before the
+// handler runs, as every line is, so it reads the same for a hidden one as for an unknown one.
+
+/**
+ * What a device sent where an id goes, as the log repeats it: cleaned and masked as a line is (`logLine`) before it is
+ * cut to 60 characters, and quoted as what it sent, never laid out as the line's own words (its own quotation marks made
+ * plain ones).
+ */
+const sentId = (value: unknown) => `“${clip(logLine(said(value)).replace(/[“”]/g, '"'), 60)}”`;
+/** A team's or a project's id cut to its kind's two characters and six more: "t-3f2a9c", "p-6f0c1a". */
+const shortId = (id: string) => id.slice(0, 8);
+
+/** A team in a line: "team t-3f2a9c" (the top team by its project's id), or the id as sent for one the device may not see. */
+export function teamNamed(id: unknown): string {
+	return `team ${typeof id === "string" && deviceSees({ team: id }) ? shortId(id) : sentId(id)}`;
+}
+
+/** A project in a line teams add: "project p-6f0c1a", by its id, never its name, which the orchestrator may set (15.9). */
+export function projectNamed(id: unknown): string {
+	return `project ${typeof id === "string" && deviceSees({ team: id }) ? shortId(id) : sentId(id)}`;
+}
+
+/** A list in a line: "list t-3f2a9c" for one kept by pi², "list acme/shop-api" for a repository's; the id as sent if unseen. */
+export function listNamed(list: unknown): string {
+	if (typeof list !== "string" || !deviceSees({ list })) return `list ${sentId(list)}`;
+	return `list ${list.startsWith("gh:") ? clip(logLine(list.slice(3)), 60) : shortId(list.slice(4))}`;
+}
+
+/**
+ * The refusal of a list a device may not name (teams.ts, `deviceListRefused`): "Unknown list: <list>", the list as sent
+ * cleaned and masked as a line is before it is cut to 60 characters, so that no part of a masked value survives the cut,
+ * in the answer or in the log's `why`.
+ */
+export function unknownListWords(list: unknown): string {
+	return `Unknown list: ${clip(logLine(said(list)), 60)}`;
+}
+
+/** A wake-up in a line: "wake-up u12", or the id as sent for one the device may not see. */
+export function wakeupNamed(id: unknown): string {
+	return `wake-up ${typeof id === "string" && deviceSees({ wakeup: id }) ? clip(id, 12) : sentId(id)}`;
 }
 
 /**
@@ -1624,7 +1685,7 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
  * if 200 newer entries of its device come within its minute, which that device's limits keep from happening in all but
  * a flood of refusals in different words (4.4); it is then on the next page, with its count, not lost.
  */
-async function logEntries(device: string | null, before: number | undefined, count = 200): Promise<DeviceLogEntry[]> {
+async function logEntries(device: string | null, before: number | undefined, count = 200, shown: (entry: DeviceLogEntry) => boolean = () => true): Promise<DeviceLogEntry[]> {
 	const stored = ((await harness.snapshot(DeviceLog, context))?.entries ?? []).map((entry) => ({ ...entry }));
 	for (const one of [...refusalsMade.values(), ...refusalsOwed]) {
 		if (one.more === 0) continue;
@@ -1635,7 +1696,7 @@ async function logEntries(device: string | null, before: number | undefined, cou
 	}
 	// Appends need not be in clock order, including across a flush. Preserve append order within a millisecond.
 	const entries = [...stored, ...pendingLog.map((entry) => ({ ...entry }))]
-		.filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before))
+		.filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before) && shown(entry))
 		.sort((a, b) => a.at - b.at);
 	// Finish the boundary millisecond, since the next page is strictly older. The 400-row ceiling can leave
 	// older ties unread in an exceptional burst; a device is limited to 60 logged requests run per minute.
@@ -1643,6 +1704,49 @@ async function logEntries(device: string | null, before: number | undefined, cou
 	const earliest = Math.max(0, entries.length - 400);
 	while (from > earliest && entries[from - 1]!.at === entries[from]!.at) from--;
 	return entries.slice(from).reverse();
+}
+
+/**
+ * The entries the Mac logs that are its own acts on a device, not the device's: the person's answer to a new Face ID key.
+ * A device reading its own log is not shown them (#1363).
+ */
+const THE_MACS_OWN: ReadonlySet<string> = new Set(["devices.acceptPresenceKey", "devices.refusePresenceKey"]);
+
+/**
+ * Whether a device is shown `entry` of its own log (`devices.selfLog`, `devices.self`; #1363), asked of every entry before
+ * the page is cut, so that what is left out moves no page's edge: nothing in what it is shown that it was not told. Left
+ * out: the Mac's own acts on it (`THE_MACS_OWN`); an entry the engine writes of its own (`LOG_OWN`: a pairing, an attach
+ * or resume, a suspension, an offer of a Face ID key, a leave) that was refused or failed, since such refusals are made
+ * one entry by the Mac's own reason (an attach no key signed and one whose key waits on the Mac are told the phone in
+ * the same words, 4.4), so their counts and times would tell apart what the phone was told was alike, and a pairing
+ * taken back names the device it replaced; and a request refused before it was opened (`checkRequestItem`, `presence:
+ * false`), whose reason the device may not have been told and by which it was grouped. Kept: what it did, and a request
+ * the engine answered (`deviceRequest` and `requestFaulted` in remote.ts, `presence: true`), grouped by the words it was
+ * answered.
+ */
+export function shownToTheDevice(entry: DeviceLogEntry): boolean {
+	if (THE_MACS_OWN.has(entry.method)) return false;
+	if (LOG_OWN.has(entry.method) && entry.method !== "unknown") return entry.outcome === "done";
+	return entry.presence;
+}
+
+/**
+ * A device's own entries as the device itself is shown them (#1363): those `shownToTheDevice` keeps, each with a summary
+ * the engine can vouch for, never the stored one, which an entry written before #1313 can hold an open side chat's
+ * title in: an entry of its own the summary its kind has with nothing named ("Paired", "Attached"), and a request its
+ * method's name, which the phone puts in words. A request keeps its `why`, the words the device was answered; an entry
+ * of the engine's own has none.
+ */
+export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
+	const shown: DeviceLogEntry[] = [];
+	for (const entry of entries) {
+		if (!shownToTheDevice(entry)) continue;
+		if (LOG_OWN.has(entry.method) && entry.method !== "unknown") {
+			const { why: _, ...rest } = entry;
+			shown.push({ ...rest, summary: summarize(entry.method, {}) });
+		} else shown.push({ ...entry, summary: loggedMethod(entry.method) });
+	}
+	return shown;
 }
 
 // ---- What the person at the Mac is told (4.4)
@@ -3131,7 +3235,8 @@ export async function checkRequestItem(device: string, item: unknown, approvals:
 	return { method, params, widens: answer === "face" };
 }
 
-// ---- The requests (devices.*), each in FOR_THE_PERSON_SETTINGS but devices.self and devices.forgetSelf (4.1)
+// ---- The requests (devices.*), each in FOR_THE_PERSON_SETTINGS but a device's own: devices.self, devices.selfLog and
+// devices.forgetSelf (4.1)
 
 const deviceId = (params: Params): string => {
 	if (typeof params.device !== "string") throw new Error("device must be a device's id");
@@ -3223,7 +3328,18 @@ export const deviceRequests: Record<string, (params: Params, client: Client) => 
 		const device = pairedDevice(client.device?.id);
 		if (device === undefined) throw new Error("Only a paired device asks this, of itself.");
 		const { id, name, model, system, build, pairedAt, lastSeenAt, lastPath } = device;
-		return { device: { id, name, model, system, build, pairedAt, lastSeenAt, lastPath }, log: await logEntries(id, undefined) };
+		return { device: { id, name, model, system, build, pairedAt, lastSeenAt, lastPath }, log: toldTheDevice(await logEntries(id, undefined, 200, shownToTheDevice)) };
+	},
+	/**
+	 * `{ before? }`: `{ entries }`, a page of the asking device's own entries, newest first, as `devices.log` pages the
+	 * Mac's (#1363). The device is the session's, never one the request names; each entry as `toldTheDevice` makes it.
+	 */
+	"devices.selfLog": async (params, client) => {
+		const device = pairedDevice(client.device?.id);
+		if (device === undefined) throw new Error("Only a paired device asks this, of itself.");
+		const before = params.before;
+		if (before !== undefined && (typeof before !== "number" || !Number.isFinite(before))) throw new Error("before must be a time");
+		return { entries: toldTheDevice(await logEntries(device.id, before, 200, shownToTheDevice)) };
 	},
 	"devices.forgetSelf": async (_params, client) => {
 		const device = pairedDevice(client.device?.id);

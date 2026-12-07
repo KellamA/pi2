@@ -83,6 +83,43 @@ extension DemoScript {
             }
             return answer
         },
+        // The default model for new agents (`settings.setAgentDefault`, #617), as a phone may choose it (#1363): a model the
+        // Mac offers now, of a connected provider and not switched off (remote.ts refuses any other from a device before
+        // the handler), or null for the model used last; a thinking level the model has.
+        "settings.setAgentDefault": { request, world in
+            let shape = "model must be { provider, modelId }, or null for the model used last"
+            for key in request.params.keys where key != "model" && key != "thinkingLevel" {
+                throw DemoRefusal("This can be done only on the Mac, in the pi² app.")
+            }
+            guard let given = request.params["model"] else { throw DemoRefusal(shape) }
+            var next = world.event("agentDefault") ?? ["event": "agentDefault"]
+            let lastUsed: Any = ["provider": "demo", "modelId": "demo-1"]
+            if given is NSNull {
+                next["model"] = NSNull()
+                next["thinkingLevel"] = NSNull()
+                next["using"] = lastUsed
+            } else {
+                guard let ref = given as? [String: Any], let provider = ref["provider"] as? String, let modelId = ref["modelId"] as? String else {
+                    throw DemoRefusal(shape)
+                }
+                guard DemoSettings.offeredModel(ref, in: world) else {
+                    throw DemoRefusal("That model is not one your Mac offers now. Choose one it offers, or choose it on the Mac.")
+                }
+                let level = request.params["thinkingLevel"].flatMap { $0 is NSNull ? nil : $0 }
+                if let level {
+                    let levels = DemoSettings.thinkingLevels(ref, in: world)
+                    guard let text = level as? String, levels.contains(text) else { throw DemoRefusal("\(provider)/\(modelId) has no thinking level \(level)") }
+                }
+                next["model"] = ["provider": provider, "modelId": modelId]
+                next["thinkingLevel"] = level ?? NSNull()
+                next["using"] = ["provider": provider, "modelId": modelId]
+            }
+            next["fellBack"] = false
+            world.change("agentDefault") { event in event = next }
+            var answer = next
+            answer.removeValue(forKey: "event")
+            return answer
+        },
         "chat.set": { request, world in
             var next = world.event("chat") ?? ["event": "chat"]
             if let instructions = request.params["instructions"] {
@@ -241,6 +278,21 @@ enum DemoSettings {
     }
 
     /// Whether the `providers` event lists the model `{ provider, modelId }`.
+    /// Whether the Mac offers `ref` now: among the `providers` event's models, and not switched off (#1363).
+    static func offeredModel(_ ref: [String: Any], in world: DemoWorld) -> Bool {
+        (world.event("providers")?["models"] as? [[String: Any]] ?? []).contains {
+            $0["provider"] as? String == ref["provider"] as? String && $0["id"] as? String == ref["modelId"] as? String && $0["hidden"] as? Bool != true
+        }
+    }
+
+    /// The thinking levels the `providers` event gives `ref`.
+    static func thinkingLevels(_ ref: [String: Any], in world: DemoWorld) -> [String] {
+        let model = (world.event("providers")?["models"] as? [[String: Any]] ?? []).first {
+            $0["provider"] as? String == ref["provider"] as? String && $0["id"] as? String == ref["modelId"] as? String
+        }
+        return model?["thinkingLevels"] as? [String] ?? []
+    }
+
     static func knownModel(_ ref: [String: Any], in world: DemoWorld) -> Bool {
         (world.event("providers")?["models"] as? [[String: Any]] ?? []).contains {
             $0["provider"] as? String == ref["provider"] as? String && $0["id"] as? String == ref["modelId"] as? String

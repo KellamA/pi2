@@ -4,7 +4,7 @@ import Foundation
 /// The project selection handed to a development app. Keep selection separate from the view that will draw it (#470 on).
 struct ProjectCopyView: Encodable, Equatable {
     enum Hub: String, Encodable { case both, conversationFolded = "conversation-folded", boardFolded = "board-folded" }
-    enum Tab: String, Encodable { case now, work, agents, rules, notes, branches, settings }
+    enum Tab: String, Encodable { case now, teams, work, agents, rules, notes, branches, settings }
 
     let show: String?
     let project: String?
@@ -27,7 +27,7 @@ struct ProjectCopyView: Encodable, Equatable {
 
     enum Invalid: String, LocalizedError {
         case project = "Give a project name or id after project:."
-        case tab = "Use #now, #work, #agents, #rules, #notes, #branches, #settings, #agent:<name>, #side-chat or #side-chat:<id>."
+        case tab = "Use #now, #teams, #work, #agents, #rules, #notes, #branches, #settings, #agent:<name>, #side-chat or #side-chat:<id>."
         case hub = "Use both, conversation-folded or board-folded for the hub."
         var errorDescription: String? { rawValue }
     }

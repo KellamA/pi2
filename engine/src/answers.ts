@@ -88,6 +88,8 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	// the dry run, which changes nothing, stays open to scripts, as a first attempt does.
 	"projects.restoreConversation": (params) => params.dryRun !== true,
 	"projects.startFresh": () => true, // Start fresh
+	// Teams (projects.md 15.2, T4): on offers agents a new tool, and off will put the leads away, so both are the person's.
+	"teams.setPreview": () => true,
 	"projects.setOrchestrator": () => true, // the orchestrator's role carries its switches and tools
 	"projects.watch": () => true, // which of a project's tabs this connection watches; it attaches nothing (iphone.md decision 27)
 	"projects.addAgent": () => true, // making an agent is the person's; through tools it is baseline-gated
@@ -152,8 +154,9 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	"local.download.resume": () => true, // as above
 	"local.download.cancel": () => true, // as above
 	"test-copy.fillProject": () => true, // invokes several of these handlers to build a demo project
-	// Paired devices (iphone.md 3, 4.1): every devices.* request but devices.self and devices.forgetSelf. A command that
-	// could call devices.pairStart would be given the pairing's secret, and one that could confirm would pair a phone.
+	// Paired devices (iphone.md 3, 4.1): every devices.* request but a device's own (devices.self, devices.selfLog,
+	// devices.forgetSelf). A command that could call devices.pairStart would be given the pairing's secret, and one that
+	// could confirm would pair a phone.
 	"devices.watch": () => true, // the `devices` event, with claims and the devices' keys, goes to the app alone
 	// Turning a switch on, or naming the relay; turning one off is open, as turning Allow everything off is.
 	"devices.set": (params) => params.relayAddress !== undefined || Object.values(params).some((value) => value === true),
@@ -234,6 +237,7 @@ const OPEN_TO_ANY = new Set([
 	"projects.carryOver", // a dry run alone since carrying over runs by itself at the update (#715): it changes nothing
 	"reports.wake", // waking never widens; the limits bound it
 	"sideChat.open", // a side chat reads and changes nothing, and making one starts nothing (projects.md 6.7)
+	"teams.list", // reads the teams event's content (projects.md 15.4): it changes nothing
 	"wakes.cancel",
 	"wakes.resume",
 	"work.list",
@@ -247,6 +251,7 @@ const OPEN_TO_ANY = new Set([
 	"test-copy.answerer",
 	"test-copy.fill",
 	"devices.self", // a device's own record and log; refused outside a device session
+	"devices.selfLog", // a device's own log, a page at a time (#1363); refused outside a device session
 	"devices.forgetSelf", // a device unpairing itself; refused outside a device session
 	"pushes.set", // what a device is pushed: its own settings; refused outside a device session (iphone.md 7)
 	"pushes.follow", // which project a device's Live Activity follows; refused outside a device session
@@ -341,6 +346,12 @@ type DeviceRow = {
 	typed?: Typed;
 	/** The other texts it may carry past MAX_OTHER_FROM_A_DEVICE, each with its own bound (`typedRefusal`, #940). */
 	texts?: Texts;
+	/**
+	 * The only parameters it takes from a device, where its row names them (#1363): a request with any other is refused
+	 * before its handler, so that nothing a handler would ignore today (a repository, a path, another device) can be
+	 * read by it tomorrow.
+	 */
+	params?: readonly string[];
 };
 
 /** What a request's typed text is, for its refusal's words, and where it is in the parameters (as a `Texts` key). */
@@ -531,6 +542,18 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"files.preview": { why: "reading a text file the conversation links to, under its folder, not ignored by git, at most 256 KB; logged, since it copies a file out (4.4, 5.7)" },
 	"presented.picture": { why: "reading: a picture an agent presented, or a page's snapshot, as conversation.image is (#946); a phone is given a copy the Mac makes at its size, never the file (#1213)", reading: true },
 	"presented.list": { why: "reading: a conversation's presentations, as its transcript shows them, for the phone's card (#1213)", reading: true },
+	// #1363: one issue or pull request of a project's own repository read whole (its text, comments and checks), named by
+	// the project and its number alone, as the Mac reads one it opens; a device's at most GITHUB_READS_PER_MINUTE a minute
+	// (remote.ts), as files.preview's are counted. It writes nothing on GitHub, and on the Mac only the listing's cache.
+	"github.show": {
+		why: "reading one issue or pull request of the project's own repository whole, by the project and its number, as the Mac reads one it opens (#1363)",
+		reading: true,
+		params: ["projectId", "number", "pull"],
+		may: (params) => (params.pull === undefined || typeof params.pull === "boolean" ? "yes" : "no"),
+	},
+	// Teams (projects.md 15.4, iphone.md 4.6; #1462): the teams event's content, through the one projection a device is
+	// sent the event through (`teamsForDevice`, remote.ts), never the stored records.
+	"teams.list": { why: "reading: the teams event's content, through the projection the event reaches a device through (projects.md 15.13)", reading: true },
 	// Messages, starts and stops.
 	submit: {
 		why: "a message, as the person sends one at the Mac",
@@ -646,16 +669,40 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"settings.setCompaction": { why: "the person's ordinary act" },
 	"settings.setAutoArchive": { why: "the person's ordinary act" },
 	"settings.setAwake": { why: "the person's ordinary act" },
+	// #1363: as chat.set's default model for chats. A model never widens reach (projects.md 7.1). The model is null (the
+	// model used last, the app's own default) or exactly { provider, modelId }, and remote.ts refuses one the Mac does not
+	// offer now (`MODEL_NOT_OFFERED`); which models are offered, and the providers and keys, stay the Mac's.
+	"settings.setAgentDefault": {
+		why: "the default model for new agents, as chat.set's for chats: a model the Mac offers now, or none for the model used last (#1363)",
+		params: ["model", "thinkingLevel"],
+		may: (params) => (params.model === null || modelRef(params.model) ? "yes" : "no"),
+	},
 	"recovery.dismiss": { why: "a notice dismissed" },
 	"limits.dismiss": { why: "a notice dismissed" },
+	// The teams preview (projects.md 15.2, iphone.md 4.6; #1462): a phone turns it on and off as the Mac does (the owner's
+	// answer 1 of projects.md 15.16). Off narrows; on offers agents a new tool, so it widens: the Mac tells the person and
+	// the log keeps it apart. Neither waits in the mailbox.
+	"teams.setPreview": { why: "the teams preview, as on the Mac: off narrows; on offers agents a new tool, which widens (projects.md 15.16, answer 1)", may: (params) => (params.on === true ? "face" : "yes") },
 	// A device's own (4.2's last paragraph).
 	"devices.self": { why: "its own record and log" },
 	"devices.forgetSelf": { why: "it unpairs itself (3.6)" },
+	// #1363: its own entries of the devices' log, a page at a time, as Settings › Devices shows them: the device is the one
+	// that asks (the request names none), and each entry holds only what the device was told (`toldTheDevice`). Reading,
+	// so that reading the log never adds to it.
+	"devices.selfLog": { why: "its own log, a page at a time, never another device's (#1363)", reading: true, params: ["before"] },
 	// What it is pushed (7, #689): its own settings, which widen nothing; read alone when sent with none.
 	"pushes.set": { why: "its own notifications", reading: (params) => Object.keys(params).length === 0 },
 	"pushes.follow": { why: "its own Live Activities" },
 	// remote.mailboxIn (#678, P10) is pi² Remote's, in FOR_THE_HELPER.
 };
+
+/** Whether `value` is exactly `{ provider, modelId }`, two texts, as a model is named (#1363). */
+function modelRef(value: unknown): value is { provider: string; modelId: string } {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const keys = Object.keys(value).sort();
+	const { provider, modelId } = value as Params;
+	return keys.length === 2 && keys[0] === "modelId" && keys[1] === "provider" && typeof provider === "string" && typeof modelId === "string";
+}
 
 /**
  * The folders `projects.folders` offered last (folders.ts tells each offering here), by their real paths as sent. A
@@ -758,6 +805,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"conversations.shown": ["ids"],
 	"devices.forgetSelf": [],
 	"devices.self": [],
+	"devices.selfLog": [],
 	"engine.info": [],
 	"engine.lag": [],
 	"files.preview": ["id"],
@@ -768,6 +816,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"github.refresh": [],
 	"github.sendBack": [],
 	"github.settle": [],
+	"github.show": [],
 	"github.unknown": [],
 	"inbox.answer": [],
 	"inbox.decide": [],
@@ -810,11 +859,14 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"schedules.save": [],
 	search: [],
 	"settings.getCompaction": [],
+	"settings.setAgentDefault": [],
 	"settings.setAutoArchive": [],
 	"settings.setAwake": [],
 	"settings.setCompaction": [],
 	"submission.get": ["id", "submissionId"],
 	submit: ["id"],
+	"teams.list": [],
+	"teams.setPreview": [],
 	"usage.setBudget": [],
 	"wakes.cancel": ["conversationId"],
 	"wakes.resume": ["conversationId"],
@@ -831,8 +883,10 @@ export function deviceConversationParams(method: string): readonly ConversationP
 	return Object.hasOwn(DEVICE_CONVERSATION_PARAMS, method) ? DEVICE_CONVERSATION_PARAMS[method] : undefined;
 }
 
-/** What only the Mac may do, with why. `NOT_NAMED`: a handler 4.2 does not name, kept to the Mac until one places it. */
-const NOT_NAMED = "not named in 4.2's table";
+/**
+ * What only the Mac may do, with why. A handler 4.2 does not name is kept here, "not named in 4.2's table", until an
+ * issue places it; the last two, `github.show` and `settings.setAgentDefault`, were placed by #1363.
+ */
 const MAC_ONLY: Record<string, string> = {
 	// Secrets and sign-ins.
 	"variables.set": "a secret",
@@ -892,7 +946,8 @@ const MAC_ONLY: Record<string, string> = {
 	"test-copy.answerer": "test-copy.*",
 	"test-copy.fill": "test-copy.*",
 	"test-copy.fillProject": "test-copy.*",
-	// Every devices.* request but devices.self and devices.forgetSelf: pairing, and what decides who the person is.
+	// Every devices.* request but a device's own (devices.self, devices.selfLog, devices.forgetSelf): pairing, and what
+	// decides who the person is.
 	"devices.watch": "devices.*",
 	"devices.set": "devices.*",
 	"devices.pairStart": "devices.*",
@@ -907,9 +962,6 @@ const MAC_ONLY: Record<string, string> = {
 	"devices.startAgain": "devices.*", // unpairs every device: the person's, at the Mac (#917)
 	// The side chat (projects.md 6.7): pi² Remote gets nothing of it in this version.
 	"sideChat.open": "the side chat is the Mac's for now",
-	// The handlers the table does not name, listed for the owner in #673's pull request.
-	"github.show": NOT_NAMED,
-	"settings.setAgentDefault": NOT_NAMED,
 };
 
 /**
@@ -932,6 +984,7 @@ export function deviceMay(method: string, params: Params, session: DeviceSession
 	if (!Object.hasOwn(FROM_A_DEVICE, method)) return "no";
 	const row = FROM_A_DEVICE[method]!;
 	if (session.path === "mailbox" && row.mailbox?.(params) !== true) return "no";
+	if (row.params !== undefined && Object.keys(params).some((key) => !row.params!.includes(key))) return "no";
 	return row.may?.(params, session) ?? "yes";
 }
 

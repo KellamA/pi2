@@ -1,0 +1,185 @@
+{
+  "event": "teams",
+  "preview": true,
+  "projects": {
+    "p1": {
+      "depth": 3,
+      "answerQuestions": false,
+      "teams": [
+        {
+          "id": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+          "projectId": "p1",
+          "lead": "web",
+          "above": "p1",
+          "conversation": 21,
+          "earlier": [
+            22
+          ],
+          "list": "own",
+          "withoutAsking": {
+            "startAgents": true,
+            "fileWork": false,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": true,
+            "release": true,
+            "passLimits": true,
+            "answerQuestions": true
+          },
+          "madeBy": {
+            "kind": "person"
+          },
+          "createdAt": 10,
+          "updatedAt": 10,
+          "folder": "/work/shop-web",
+          "level": 1,
+          "listNow": "pi2:t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+          "folderNow": "/work/shop-web",
+          "effective": {
+            "startAgents": true,
+            "fileWork": false,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": false,
+            "release": false,
+            "passLimits": false,
+            "answerQuestions": true
+          },
+          "watcher": null
+        },
+        {
+          "id": "t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4",
+          "projectId": "p1",
+          "lead": "ui",
+          "above": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+          "conversation": null,
+          "earlier": [],
+          "list": "above",
+          "withoutAsking": {
+            "startAgents": true,
+            "fileWork": true,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": true,
+            "release": true,
+            "passLimits": true,
+            "answerQuestions": true
+          },
+          "madeBy": {
+            "kind": "person"
+          },
+          "createdAt": 11,
+          "updatedAt": 11,
+          "level": 2,
+          "listNow": "pi2:t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+          "folderNow": "/work/shop-web",
+          "effective": {
+            "startAgents": true,
+            "fileWork": false,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": false,
+            "release": false,
+            "passLimits": false,
+            "answerQuestions": true
+          },
+          "watcher": null
+        },
+        {
+          "id": "t-fd8f3912-9c17-4679-9ba0-a0e6305f851b",
+          "projectId": "p1",
+          "lead": "pixel",
+          "above": "t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4",
+          "conversation": null,
+          "earlier": [],
+          "list": {
+            "owner": "acme",
+            "name": "pixel"
+          },
+          "withoutAsking": {
+            "startAgents": true,
+            "fileWork": true,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": true,
+            "release": true,
+            "passLimits": true,
+            "answerQuestions": false
+          },
+          "madeBy": {
+            "kind": "person"
+          },
+          "createdAt": 12,
+          "updatedAt": 12,
+          "level": 3,
+          "listNow": "gh:acme/pixel",
+          "folderNow": "/work/shop-web",
+          "effective": {
+            "startAgents": true,
+            "fileWork": false,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": false,
+            "release": false,
+            "passLimits": false,
+            "answerQuestions": false
+          },
+          "watcher": null
+        },
+        {
+          "id": "t-6791e822-9150-4016-9cd5-82d8ca328523",
+          "projectId": "p1",
+          "lead": "api",
+          "above": "p1",
+          "conversation": 40,
+          "earlier": [],
+          "list": "above",
+          "withoutAsking": {
+            "startAgents": true,
+            "fileWork": true,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": true,
+            "release": true,
+            "passLimits": true,
+            "answerQuestions": true
+          },
+          "madeBy": {
+            "kind": "person"
+          },
+          "createdAt": 13,
+          "updatedAt": 13,
+          "level": 1,
+          "listNow": "pi2:p1",
+          "folderNow": "/work/shop",
+          "effective": {
+            "startAgents": true,
+            "fileWork": true,
+            "closeWork": true,
+            "makeAgents": true,
+            "addRules": true,
+            "merge": false,
+            "release": false,
+            "passLimits": false,
+            "answerQuestions": true
+          },
+          "watcher": null
+        }
+      ],
+      "members": {
+        "web": "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b",
+        "ui": "t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4",
+        "pixel": "t-fd8f3912-9c17-4679-9ba0-a0e6305f851b",
+        "api": "t-6791e822-9150-4016-9cd5-82d8ca328523",
+        "worker": "t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4"
+      }
+    }
+  }
+}

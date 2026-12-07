@@ -36,6 +36,7 @@ import {
 	type EntryRecord,
 	InboxDoc,
 	ResetEntry,
+	type RunFailure,
 	section,
 	type SubmissionId,
 	type ToolExecutionApi,
@@ -906,6 +907,20 @@ export function noModelWords(text: string | null | undefined, meta: Meta | undef
 	return meta?.deleted === true || meta?.archivedAt !== undefined ? NO_SIDE_CHAT_MODEL_THEN : NO_SIDE_CHAT_MODEL;
 }
 
+/** The unavailable model is the one pi durable named, not the agent's model, which can change before another question is taken. */
+function staleModelFailure(failure: Pick<RunFailure, "reason" | "detail"> | undefined, meta: Meta) {
+	if (failure?.reason !== "no_model" || failure.detail === undefined) return {};
+	// The provider is before the first slash; model IDs can themselves contain slashes.
+	const named = /^Model ([^/]+)\/(.+) is not available$/.exec(failure.detail);
+	if (named === null) return {};
+	const model = { provider: named[1]!, modelId: named[2]! };
+	if (isNoModel(model) || isOffered(model)) return {};
+	const detail = isOpenSideChat(meta)
+		? "The side chat's model is no longer offered: choose another in the menu below, or sign in to its provider again in Settings › Providers, then ask again."
+		: "The side chat's model was no longer offered when this was asked.";
+	return { failure: { reason: failure.reason, detail } };
+}
+
 /**
  * What a side chat takes at its next question, from what was chosen for its project, the last pick and the
  * orchestrator's: the first of the model picked for the project, the one last picked for any side chat, and the
@@ -1181,10 +1196,13 @@ export const sideChat: Feature = (given, running) => {
 		// Where its next question's model comes from, and a model chosen that is not offered now, for the pane (#1347).
 		// `next` is what its next question runs on, not what an answer being written runs on, which `agent.model` says then.
 		// The stand-in model's failures are said in words where any conversation's state is made (conversationevents.ts).
-		state: (_view, meta) => {
-			if (meta?.sideChat === undefined || meta.deleted === true || meta.archivedAt !== undefined || parts === undefined) return {};
+		state: (view, meta) => {
+			if (meta?.sideChat === undefined) return {};
+			const { runFailure } = (view.docs["pi.live"] ?? {}) as { runFailure?: Pick<RunFailure, "reason" | "detail"> };
+			const failure = staleModelFailure(runFailure, meta);
+			if (!isOpenSideChat(meta) || parts === undefined) return failure;
 			const { next, from, gone } = sideChatNext(meta.sideChat.projectId);
-			return { sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } } };
+			return { ...failure, sideChatModel: { from, gone, next: from === "none" ? null : { ...next.model, thinkingLevel: next.thinkingLevel } } };
 		},
 		// Every change of a provider is announced through here too: the count moves (again, for those main.ts moved first).
 		providersChanged: () => {

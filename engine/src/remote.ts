@@ -53,6 +53,8 @@ import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
+import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
+import { GhError } from "./github.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -97,6 +99,7 @@ import {
 	requestLogged,
 	sessionsChanged,
 	summarize,
+	unknownListWords,
 	DEVICE_FAULT,
 	DEVICE_FAULT_AFTER,
 } from "./devices.ts";
@@ -107,6 +110,7 @@ import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { testSwitch } from "./testswitches.ts";
+import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -918,7 +922,29 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"branches",
 	"awake",
 	"device",
+	// Teams (projects.md 15.4, 15.13; #1462): only through `teamsForDevice` (teams.ts), below, never as the Mac's app is
+	// sent it. One entry for every part later pieces add (T9): a part reaches a device only through its own projection.
+	"teams",
 ]);
+
+/**
+ * The answers a device is sent through a projection of their own, by the request that makes them, before the masks:
+ * `teams.list`'s through the `teams` event's (projects.md 15.13), and `needs.list`'s items' teams field as the `needs`
+ * event's (`teamsFieldsForDevice`).
+ */
+const ANSWERS_FOR_A_DEVICE: Readonly<Record<string, (result: unknown) => unknown>> = {
+	"teams.list": (result) => teamsForDevice(plainCopy(result)),
+	"needs.list": (result) => {
+		// A copy: what the handler answered may be the engine's own records, which the Mac's app is sent whole.
+		const copy = plainCopy(result);
+		const fields = recordOf(copy);
+		if (fields !== undefined) teamsFieldsForDevice(fields);
+		return copy;
+	},
+};
+
+/** `value` as plain data of its own, so that a projection never changes what the engine keeps. */
+const plainCopy = (value: unknown): unknown => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 
 const recordOf = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -965,10 +991,15 @@ export function forDevice(line: string): string | null {
 		const fields = message as Record<string, unknown>;
 		if (Object.hasOwn(fields, "event")) {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
+			// The teams event, field by field (projects.md 15.13): nothing of it is sent as it came.
+			if (fields.event === "teams") return JSON.stringify(maskValue({ event: "teams", ...teamsForDevice(fields) }));
+			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
+			teamsFieldsForDevice(fields);
 			if (fields.event === "providers") endpointsByName(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
 			else if (fields.event === "branches") hideSideChatBranches(fields);
 			else if (fields.event === "recovery") hideSideChatRecovery(fields);
+			else if (fields.event === "github") githubTroubleInWords(fields);
 		} else {
 			if (!Object.hasOwn(fields, "id") || !(Object.hasOwn(fields, "result") || Object.hasOwn(fields, "error"))) return null;
 			// limits.refresh returns the same view as the event, with an event name of its own.
@@ -1311,6 +1342,172 @@ function loggedSpent(device: string, now = Date.now()): void {
 }
 
 /**
+ * What a device is told of GitHub's trouble on the Mac, by its kind (#1363's security read): fixed words a person can act
+ * on, never what `gh` said, which can name an address or a path of the Mac. The Mac's app and engine.log keep `gh`'s own.
+ */
+export const GITHUB_TROUBLE: Readonly<Record<string, string>> = {
+	rate_limited: "GitHub's rate limit is reached for your Mac's sign-in. Try again later.",
+	signed_out: "Your Mac is not signed in to GitHub. Sign in on the Mac, then try again.",
+	unreachable: "Your Mac cannot reach GitHub now. Try again later.",
+	unclear: "GitHub did not answer your Mac clearly. Try again.",
+	refused: "GitHub did not give your Mac this issue or pull request. Look on the Mac for why.",
+};
+
+/**
+ * The refusals of a device's `github.show` passed on as they are, by an explicit list (#1363's security read): those
+ * the handler words for what the phone sent (a number that is not one, a project unknown or with no repository, an
+ * issue or pull request GitHub does not have), and remote.ts's own for its budget. Nothing in them is what gh printed.
+ */
+const GITHUB_SHOW_OWN_WORDS: readonly RegExp[] = [
+	/^number must be a pull request's number$/,
+	/^projectId must be a project's id$/,
+	/^Unknown project: /,
+	/^This project has no repository attached\.$/,
+	/^Unknown work item: #\d+$/,
+	/^There is no pull request #\d+ in [A-Za-z0-9-]+\/[A-Za-z0-9._-]+\.$/,
+];
+
+/**
+ * A device's `github.show` that failed: its own words where GITHUB_SHOW_OWN_WORDS or the budget's name them; a failure
+ * of `gh` in GITHUB_TROUBLE's words by its kind; and anything else (a parse of what gh printed that failed, which can
+ * quote it) in GITHUB_TROUBLE's `unclear` words. What it was is said in engine.log.
+ */
+function githubShowRefusal(error: unknown): { error: string } {
+	const message = error instanceof Error ? error.message : String(error);
+	const own = message === TOO_MANY_GITHUB_READS || message === GITHUB_READ_UNDER_WAY || GITHUB_SHOW_OWN_WORDS.some((words) => words.test(message));
+	if (own && !(error instanceof GhError)) return { error: message };
+	log("remote: a device's github.show failed:", message);
+	return { error: (error instanceof GhError ? GITHUB_TROUBLE[error.kind] : undefined) ?? GITHUB_TROUBLE.unclear! };
+}
+
+/** The `github` event for a device: each project's trouble in GITHUB_TROUBLE's words by its state, never `gh`'s own. */
+function githubTroubleInWords(fields: Record<string, unknown>): void {
+	const projects = recordOf(fields.projects);
+	if (projects === undefined) return;
+	for (const project of Object.values(projects)) {
+		const listed = recordOf(project);
+		if (listed === undefined || listed.error == null) continue;
+		listed.error = GITHUB_TROUBLE[String(listed.state)] ?? GITHUB_TROUBLE.unclear!;
+	}
+}
+
+export { MODEL_NOT_OFFERED };
+
+/**
+ * Why a device's `settings.setAgentDefault` is refused for its model, or undefined (#1363): a model is taken from a
+ * device only while the Mac offers it, as Settings › General's menu offers models on the Mac, a model of a connected
+ * provider that is not switched off (`deviceDefaultRefusal`, which the handler asks again right before its write);
+ * null, the model used last, is not asked about. The Mac's own app is not held to it: its handler takes any model the
+ * Mac knows.
+ */
+async function modelRefusal(device: string, params: Params): Promise<string | undefined> {
+	const { provider, modelId } = (params.model ?? {}) as Params;
+	return deviceDefaultRefusal(device, { provider: String(provider), modelId: String(modelId) }, await availableModels()) ?? undefined;
+}
+
+/**
+ * How many issues or pull requests a device may have read whole in a minute (#1363): each runs gh, a request to GitHub
+ * on the Mac's sign-in, so a device's are counted as its files shown are (`PREVIEWS_PER_MINUTE` in folders.ts), for a
+ * person opening them one by one, never a script reading a repository.
+ */
+export const GITHUB_READS_PER_MINUTE = 30;
+export const TOO_MANY_GITHUB_READS = `This phone asked for more than ${GITHUB_READS_PER_MINUTE} issues or pull requests in a minute. Wait a minute, then try again.`;
+/** When each device last had one read whole, the last minute's, by device, in `performance.now()`'s milliseconds. */
+const githubReadsBy = new Map<string, number[]>();
+
+/**
+ * Counts one `github.show` from `device`, or refuses it in words the phone shows when it asked for
+ * GITHUB_READS_PER_MINUTE in the last minute, as `previewCounted` counts files: before any of the work, whether it is
+ * then read or refused; one refused here is not counted. On a monotonic clock, so that a change of the Mac's clock
+ * neither holds a phone back nor gives it a new count.
+ */
+export function githubReadCounted(device: string, now = performance.now()): void {
+	for (const [id, times] of githubReadsBy) if (times.length === 0 || now - times.at(-1)! >= 60_000) githubReadsBy.delete(id);
+	const recent = (githubReadsBy.get(device) ?? []).filter((at) => now - at < 60_000);
+	if (recent.length >= GITHUB_READS_PER_MINUTE) {
+		githubReadsBy.set(device, recent);
+		throw new Error(TOO_MANY_GITHUB_READS);
+	}
+	recent.push(now);
+	githubReadsBy.set(device, recent);
+}
+
+/**
+ * `gh`'s page size for an item's comments, reviews and checks, as read from its behaviour (it asks GitHub for them a
+ * hundred at a time): an estimate, which only ever makes a device's budget stricter than one read a read, or equal.
+ */
+const GH_PAGE = 100;
+
+/**
+ * How many more requests than one a device's `github.show` must have made on the Mac's sign-in, from what it answered
+ * (#1363's security read): `gh issue view` and `gh pr view` page through every comment, review and check, and the read
+ * cannot be stopped part way without a query of its own. For each list the answer carries (an issue's notes, with the
+ * comment its result came from; a pull request's findings and failing checks), ceil(count / GH_PAGE) − 1 for one over
+ * a page, summed, and at most a whole window. The answer leaves out pi²'s own bookkeeping comments, and a pull request's
+ * other comments, its reviews and its passing checks, so this is a lower bound: never more than the read cost.
+ */
+export function githubExtraPages(result: unknown): number {
+	const answer = recordOf(result);
+	const item = recordOf(answer?.item);
+	const pull = recordOf(answer?.pull);
+	const length = (value: unknown) => (Array.isArray(value) ? value.length : 0);
+	const counts = item !== undefined ? [length(item.notes) + (item.result == null ? 0 : 1)] : pull !== undefined ? [length(pull.findings), length(pull.failingChecks)] : [];
+	const extra = counts.reduce((sum, count) => sum + (count > GH_PAGE ? Math.ceil(count / GH_PAGE) - 1 : 0), 0);
+	return Math.min(extra, GITHUB_READS_PER_MINUTE);
+}
+
+/** How long a failed read is taken to have paged for each request it is charged for beyond its first: two seconds. */
+const FAILED_READ_PAGE_MS = 2_000;
+
+/**
+ * What a device's `github.show` that failed is charged beyond the one read it was counted for, with no answer to count
+ * pages from (#1363's security read): one for each whole two seconds it ran, at most a whole window, so that a read that
+ * paged through a long item and then failed is not free. An estimate that only ever makes the budget stricter.
+ */
+export function githubFailedPages(ms: number): number {
+	return Math.min(Math.max(0, Math.floor(ms / FAILED_READ_PAGE_MS)), GITHUB_READS_PER_MINUTE);
+}
+
+/** What a device is told of a `github.show` while another of its own is still being read. */
+export const GITHUB_READ_UNDER_WAY = "Your Mac is still reading an issue or pull request for this iPhone. Try again in a moment.";
+/** The devices with a `github.show` under way now, across all their sessions. */
+const githubReading = new Set<string>();
+
+/**
+ * A device's `github.show`, `read`, once it was counted (`githubReadCounted`), and then charged (#1363's security read):
+ * one at a time for a device, across its sessions, a second refused at once in GITHUB_READ_UNDER_WAY's words (counted
+ * as one read); once read, for the pages its answer shows it cost (`githubExtraPages`); failed, for how long it ran
+ * (`githubFailedPages`). A read under way cannot be stopped part way, so with the three together the most a device
+ * makes the Mac ask of GitHub in a minute is the window's 30 reads and the one read that overran it.
+ */
+async function githubShowFor<T>(device: string, read: () => Promise<T>): Promise<T> {
+	if (githubReading.has(device)) throw new Error(GITHUB_READ_UNDER_WAY);
+	githubReading.add(device);
+	const began = performance.now();
+	try {
+		const result = await read();
+		githubPagesCharged(device, githubExtraPages(result));
+		return result;
+	} catch (error) {
+		githubPagesCharged(device, githubFailedPages(performance.now() - began));
+		throw error;
+	} finally {
+		githubReading.delete(device);
+	}
+}
+
+/**
+ * Charges `device`'s window of GITHUB_READS_PER_MINUTE for `pages` more reads, after one it was counted for came back
+ * (`githubShowFor`): a phone reading long items uses its minute up sooner.
+ */
+export function githubPagesCharged(device: string, pages: number, now = performance.now()): void {
+	if (pages <= 0) return;
+	const recent = (githubReadsBy.get(device) ?? []).filter((at) => now - at < 60_000);
+	for (let page = 0; page < pages; page++) recent.push(now);
+	githubReadsBy.set(device, recent);
+}
+
+/**
  * The answers whose picture bytes a device is sent as they are, unmasked and unsearched (#956), by the request that
  * fills them, never by a field's name or by how a string looks: `conversation.image`'s `data`, which the engine takes
  * from the entry's own image block (`imagesOf`, transcript.ts) and sends only once `isPicture` (attachments.ts) finds
@@ -1406,6 +1603,26 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		if (deviceLogged(method, params as Params)) record("refused", unavailable);
 		return "refused";
 	}
+	// A `list` a `work.*` or `github.*` request names, until pieces 6 and 7 route by it: only the project's own (#1462).
+	// Not recorded for a request of the Reading row, as iphone.md 4.4 has it: "Every request a device sends that is not in
+	// the Reading row of 4.2, taken or refused, is logged in `pi2.deviceLog`."
+	const unknownList = deviceListRefused(method, params as Params) ? unknownListWords((params as Params).list) : undefined;
+	if (unknownList !== undefined) {
+		answerOnce({ error: unknownList });
+		if (deviceLogged(method, params as Params)) record("refused", unknownList);
+		return "refused";
+	}
+	// A default model for agents only one the Mac offers now (#1363), looked up with the providers: checked again after,
+	// with nothing awaited from there to the handler.
+	if (method === "settings.setAgentDefault" && (params as Params).model !== null) {
+		const unoffered = await modelRefusal(deviceId, params as Params);
+		if (refuseGone()) return "refused";
+		if (unoffered !== undefined) {
+			answerOnce({ error: unoffered });
+			record("refused", unoffered);
+			return "refused";
+		}
+	}
 	const logged = deviceLogged(method, params as Params);
 	const summary = requestSummary();
 	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
@@ -1430,9 +1647,14 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
 	if (tellMe) pushes?.answerWanted(device.id, conversation);
 	try {
+		// An issue or pull request read whole runs gh, a request to GitHub: a device's are counted, as its files shown are (#1363).
+		if (method === "github.show") githubReadCounted(deviceId);
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
-		const result = await handler(params as Params, client);
+		// A device's read of an issue or pull request: one at a time, and charged for what it cost (#1363's security read).
+		const handled = method === "github.show" ? await githubShowFor(deviceId, () => handler(params as Params, client)) : await handler(params as Params, client);
+		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
+		const result = Object.hasOwn(ANSWERS_FOR_A_DEVICE, method) ? ANSWERS_FOR_A_DEVICE[method]!(handled) : handled;
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;
@@ -1451,7 +1673,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = refusal(error);
+		const refused = method === "github.show" ? githubShowRefusal(error) : refusal(error);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
 		if (logged) await writeLog("failed", refused.error);
 		answerOnce(refused);
