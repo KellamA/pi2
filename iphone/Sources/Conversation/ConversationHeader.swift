@@ -147,7 +147,8 @@ enum ConversationNames {
 enum ConversationShown {
     private static var counts: [Int: Int] = [:]
 
-    /// A side chat sheet knows its id before the first state arrives. The Archive knows from its row.
+    /// A side chat's sheet knows its id before the first state arrives, and says so with `sideChat`; an open side chat is
+    /// never counted. One put away, read from the Archive, is counted as any archived conversation is.
     static func appeared(_ id: Int, in engine: EngineSession<MessageField>, sideChat: Bool = false) {
         guard !sideChat, !isSideChat(id, in: engine) else { return }
         counts[id, default: 0] += 1
@@ -166,7 +167,10 @@ enum ConversationShown {
         engine.setShown(Set(counts.keys.filter { !isSideChat($0, in: engine) }))
     }
 
+    /// An open side chat, which the engine refuses in a device's list (#1364). One put away, read in the Archive, is any
+    /// archived conversation there: counted and sent, so the sweep leaves it while it is on screen.
     private static func isSideChat(_ id: Int, in engine: EngineSession<MessageField>) -> Bool {
-        engine.open[id]?.state?.sideChat != nil || engine.archived.contains { $0.id == id && $0.sideChat != nil }
+        guard !engine.archived.contains(where: { $0.id == id }), let state = engine.open[id]?.state else { return false }
+        return state.sideChat != nil && state.archived != true
     }
 }

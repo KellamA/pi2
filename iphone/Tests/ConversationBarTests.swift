@@ -297,12 +297,12 @@ struct ConversationBarTests {
         #expect(bar.freshRefusal == ConversationMenuReading.archivedWords)
         #expect(bar.forkRefusal == ConversationMenuReading.archivedWords)
 
-        // A side chat put away: not forked, its model pi²'s, no web switch.
+        // A side chat put away: not forked, no model line (its model is chosen in its sheet, #1364), no web switch.
         let side = try decode(ArchivedConversation.self, #"{"id":40,"title":"Aside","archivedAt":0,"agentId":"orch","subChats":0,"parent":null,"parentTitle":null,"sideChat":{"projectId":"p-1"}}"#)
         bar = try reading(40, state: state(#""archived":true,"web":true"#), items: [answer], conversations: [], archived: [side])
         #expect(bar.forkRefusal == ConversationMenuReading.sideChatFork)
         #expect(bar.owner == nil)
-        #expect(bar.modelUnavailable == ConversationMenuReading.sideChatModel)
+        #expect(bar.modelUnavailable == nil && bar.modelShown == nil)
         #expect(bar.web == nil)
 
         // A conversation of an archived project is not forked either, as the engine refuses it.
