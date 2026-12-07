@@ -3896,7 +3896,16 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 			const challenge = (await via.call("remote.attachBegin")).result.challenge;
 			const session = (await via.call("remote.attach", { attach: itsPhone.attach({ pairing, challenge, binding: channel }), binding: b64url(channel), path: "relay" })).result.session as string;
 			const teamsEvent = (preview: boolean) => until("the teams event on the phone", () => via.sessionLines.get(session)?.findLast((line) => line.event === "teams" && line.preview === preview), { over: ended });
-			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent };
+			/** A request's answer, and whether its log entry was on disk when the answer was first seen. */
+			const askWatchingDisk = async (method: string, params: Record<string, unknown>, onDisk: (entry: any) => boolean) => {
+				const id = `watched-${randomUUID()}`;
+				via.socket.write(`${JSON.stringify({ session, message: { id, method, params } })}\n`);
+				return until(`the answer to ${method}`, () => {
+					const answer = via.sessionLines.get(session)?.find((message) => message.id === id);
+					return answer === undefined ? undefined : { answer, onDisk: onDiskIn(teamsHome, onDisk), seenAt: Date.now() };
+				}, { over: ended });
+			};
+			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent, askWatchingDisk };
 		};
 		const mailbox = async (via: Remote, method: string, params: Record<string, unknown>) => {
 			const item = itsPhone.item(pairing, method, params);
@@ -3924,14 +3933,25 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 
 		// The preview from the phone: on widens (the Mac told, the log keeps it apart), off narrows; neither by the mailbox.
 		const before = itsMac.devicesEvents.length;
-		assert.deepEqual((await phone.ask("teams.setPreview", { on: true })).result, {});
-		assert.match((await itsMac.notice("widening", before)).text, /Turned the teams preview on/, "the Mac tells the person");
+		// The order the device path keeps for every widening request (#1482 is about changing it for all of them): the
+		// handler, the log's line written to disk, the answer, then the notice on the Mac.
+		const turnedOn = await phone.askWatchingDisk("teams.setPreview", { on: true }, (entry) => entry.method === "teams.setPreview" && entry.widens === true);
+		assert.deepEqual(turnedOn.answer.result, {});
+		assert.equal(turnedOn.onDisk, true, "the log's line is on disk when the answer is sent");
+		const notice = await itsMac.notice("widening", before);
+		assert.match(notice.text, /Turned the teams preview on/, "the Mac tells the person");
+		const entryAt = ((await logOf("teams.setPreview"))[0] as any).at as number;
+		assert.ok(notice.at >= entryAt, `the notice follows the line (${notice.at} against ${entryAt})`);
+		// Exactly { on } and exactly {}, from a phone as from the Mac: refused in fixed words, nothing changed.
+		assert.equal((await phone.ask("teams.setPreview", { on: false, projectId: "p-anything" })).error, "teams.setPreview takes on alone, true or false.");
+		assert.equal((await phone.ask("teams.list", { projectId: "p-anything" })).error, "teams.list takes no parameters.");
+		assert.equal((await phone.ask("teams.list")).result.preview, true, "the preview still on");
 		assert.deepEqual(await phone.teamsEvent(true), { event: "teams", preview: true, projects: {} });
 		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {});
 		await phone.teamsEvent(false);
 		const turned = await logOf("teams.setPreview");
 		assert.deepEqual(
-			turned.map((entry) => [entry.summary, entry.outcome, entry.widens ?? false]).reverse(),
+			turned.filter((entry) => entry.outcome === "done").map((entry) => [entry.summary, entry.outcome, entry.widens ?? false]).reverse(),
 			[
 				["Turned the teams preview on", "done", true],
 				["Turned the teams preview off", "done", false],
@@ -3986,15 +4006,54 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 		const { event: __, ...content } = toPhone;
 		assert.deepEqual(listed, content, "teams.list answers the phone through the same projection");
 		assert.ok(!JSON.stringify(listed).includes("secretly"));
-		// The log names a list by its id beside the project, and one the phone may not see by the id it sent.
-		for (const list of [`pi2:${web}`, `pi2:${gone}`]) await phone.ask("work.act", { projectId: shop, list, id: 999, action: "close" });
+		// Until pieces 6 and 7 route by list, a phone names only its project's own: a write with none, or that one, acts and
+		// is logged as today or by ids; any other list, seen or hidden, or a forged one, is refused before its handler as a
+		// list that does not exist, and logged as refused, never as done.
+		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
+		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, title: "Filed from the phone" })), "a legacy write");
+		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, list: `pi2:${shop}`, title: "Filed on the project's own list" })), "on the project's own list");
+		const forged = `pi2:${"f".repeat(90)}\n) (project ${shop}, list t-${"g".repeat(100)}`;
+		for (const list of [`pi2:${web}`, `pi2:${gone}`, forged]) {
+			const refusal = (await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error as string;
+			assert.equal(refusal, `Unknown list: ${list.length <= 60 ? list : `${list.slice(0, 59)}…`}`, list.slice(0, 40));
+		}
 		assert.deepEqual(
-			(await logOf("work.act")).map((entry) => entry.summary).reverse(),
-			[`close work #999 (project ${shop.slice(0, 8)}, list ${web.slice(0, 8)})`, `close work #999 (project ${shop.slice(0, 8)}, list pi2:${gone})`],
+			(await logOf("work.create")).map((entry) => [entry.summary, entry.outcome]).reverse(),
+			[
+				[`work.create (${shopName})`, "done"],
+				[`work.create (project ${shop.slice(0, 8)}, list ${shop.slice(0, 8)})`, "done"],
+			],
 		);
+		const acts = (await logOf("work.act")).reverse();
+		assert.deepEqual(
+			acts.slice(0, 2).map((entry) => [entry.summary, entry.outcome, entry.why]),
+			[
+				[`close work #1 (project ${shop.slice(0, 8)}, list ${web.slice(0, 8)})`, "refused", `Unknown list: pi2:${web}`],
+				[`close work #1 (project ${shop.slice(0, 8)}, list “pi2:${gone}”)`, "refused", `Unknown list: pi2:${gone}`],
+			],
+		);
+		const forgedLine = acts[2]!.summary;
+		assert.ok(forgedLine.startsWith(`close work #1 (project ${shop.slice(0, 8)}, list “pi2:fff`) && forgedLine.endsWith("…”)") && !forgedLine.includes("\n") && acts[2]!.outcome === "refused", forgedLine);
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names a list by id, a hidden one as sent; off refused while a lead is there");
+
+		// Only leads the phone is not sent (a team under a removed one): turning the preview off is taken, and its refusal
+		// can tell the phone nothing of them.
+		await stopIt();
+		const hiddenOnly = structuredClone(stored);
+		const underGone = `t-${randomUUID()}`;
+		Object.assign(hiddenOnly.projects[shop]!.teams[web] as Record<string, unknown>, { removedAt: 5 });
+		(hiddenOnly.projects[shop]!.teams as Record<string, unknown>)[underGone] = teamOf(underGone, forge, { above: web });
+		await storeTeams(hiddenOnly);
+		itsMac = await startIt();
+		const hiddenRemote = await until("the teams engine's third pi² Remote", () => (itsRemotes[2] !== undefined && itsRemotes[2].standIn !== null ? itsRemotes[2] : undefined), { over: ended });
+		await hiddenRemote.event("start");
+		phone = await attachVia(hiddenRemote);
+		assert.deepEqual((await phone.teamsEvent(true)).projects[shop].teams, [], "none of them sent");
+		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {}, "off taken");
+		await phone.teamsEvent(false);
+		step("teams from a phone: with only leads it is not sent, turning the preview off is taken");
 
 		// A stored team that cannot be read: the phone is told the fixed sentences, never the cause.
 		await stopIt();
@@ -4002,7 +4061,7 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 		delete (damaged.projects[shop]!.teams[web] as Record<string, unknown>).withoutAsking;
 		await storeTeams(damaged);
 		itsMac = await startIt();
-		const third = await until("the teams engine's third pi² Remote", () => (itsRemotes[2] !== undefined && itsRemotes[2].standIn !== null ? itsRemotes[2] : undefined), { over: ended });
+		const third = await until("the teams engine's fourth pi² Remote", () => (itsRemotes[3] !== undefined && itsRemotes[3].standIn !== null ? itsRemotes[3] : undefined), { over: ended });
 		await third.event("start");
 		phone = await attachVia(third);
 		assert.deepEqual(await phone.teamsEvent(false), { event: "teams", preview: false, projects: {} }, "shown as if the preview were off");
