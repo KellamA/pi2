@@ -952,7 +952,7 @@ try {
 	});
 	assert.match(said(done), /^Finished /);
 	assert.equal(finishing().state, "CLOSED", "narrowing after Done does not strand the issue open");
-	assert.ok(!finishing().labels.some((label: any) => label.name === "in_progress"));
+	assert.ok(!finishing().labels.some((label: any) => label.name === "in progress"));
 	step("Close work off after Done still lets that finish close the issue and remove the status label");
 
 	// These actions have no switch: after the initial read but before the first intent, remove the caller's write access.
@@ -960,6 +960,8 @@ try {
 	const access = (value: string) => client.call("conversation.configure", { id: fresh, access: value });
 	for (const action of ["edit", "reopen"] as const) {
 		await access("ask");
+		// With the open label already in place, the reopen itself (not a label change) is the first intent.
+		if (action === "reopen") changeStandIn((whole) => whole.repos["example/widgets"].issues.find((one: any) => one.number === id).labels.push({ name: "backlog" }));
 		const prior = structuredClone(finishing());
 		const attempted = await whileGhWaits(action, `issue view ${id} --repo`, "before", () => client.work(fresh, action, { id, ...(action === "edit" ? { title: "Do not edit" } : {}) }), () => access("read"));
 		assert.equal(attempted.isError, true, `${action} must recheck standing in its first intent: ${attempted.text}`);
