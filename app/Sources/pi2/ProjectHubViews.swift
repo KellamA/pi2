@@ -22,6 +22,7 @@ struct ProjectHubView: View {
             let panes = !layout.isBoardOnly
             let shown = fold.shown(narrow: narrow, agent: panes)
             let tab = model.hubs.tab(projectID)
+            let freshAsked = model.hubs.freshAsked.flatMap { $0.projectId == projectID ? $0 : nil }
             // Exactly one conversation takes the keyboard and ⌘Return: the focused pane's, which the person last opened or
             // clicked in, unless they clicked in the orchestrator's field, or the focused pane is the board, or the board's
             // side is folded. A pane just made has a field of its own.
@@ -60,13 +61,13 @@ struct ProjectHubView: View {
             .onChange(of: shown, initial: true) { _, shown in
                 if model.hubs.drawnFolds[projectID] != shown { model.hubs.drawnFolds[projectID] = shown }
             }
-            .alert("Start a fresh conversation with \(engine.agent(project.orchestratorId)?.name ?? "the orchestrator")?", isPresented: Binding(
-                get: { model.hubs.freshAsked == projectID },
-                set: { if !$0, model.hubs.freshAsked == projectID { model.hubs.freshAsked = nil } }
-            )) {
-                Button("Start Fresh") { model.hubs.startFresh(project, engine: engine) }
+            .alert("Start a fresh conversation with \(engine.agent(freshAsked?.orchestratorId)?.name ?? "the orchestrator")?", isPresented: Binding(
+                get: { model.hubs.freshAsked?.projectId == projectID },
+                set: { if !$0, model.hubs.freshAsked?.projectId == projectID { model.hubs.freshAsked = nil } }
+            ), presenting: freshAsked) { confirmed in
+                Button("Start Fresh") { model.hubs.startFresh(confirmed, engine: engine) }
                 Button("Cancel", role: .cancel) {}
-            } message: {
+            } message: { _ in
                 Text(Self.freshWords)
             }
             // A project with no conversation yet gets one as its hub opens (docs/projects.md, 3.2).
@@ -652,7 +653,7 @@ private struct HubContextMeter: View {
             let projectID = project.id
             ContextMeter(
                 engine: engine, id: id, state: state,
-                project: orchestrator ? ProjectFresh(refusal: engine.freshRefusal(project)) { model.hubs.freshAsked = projectID } : nil,
+                project: orchestrator ? ProjectFresh(refusal: engine.freshRefusal(project)) { model.hubs.askFresh(project) } : nil,
                 forked: orchestrator ? nil : { fork in model.openAgent(fork, in: projectID) }
             )
             .menuStyle(.borderlessButton)

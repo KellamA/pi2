@@ -661,6 +661,8 @@ struct ConversationBarTests {
         #expect(sent[2].params["instructions"] as? String == "Keep the dates")
         #expect(sent[3].params["note"] as? String == "Carry the plan")
         #expect(sent[4].params["id"] as? String == "p-1")
+        #expect(sent[4].params["conversation"] as? Int == 9)
+        #expect(sent[4].params["orchestratorId"] as? String == "orchestrator-1")
         #expect(sent[5].params["id"] as? Int == 9 && sent[5].params["entryId"] as? Int == 72)
         #expect(sent[6].params["id"] as? Int == 9 && sent[6].params["web"] as? Bool == false)
         // The agent is saved with its id and name and the one setting changed: the engine keeps the rest.
@@ -678,7 +680,14 @@ struct ConversationBarTests {
         #expect(await requests.export(.json) == .refused("Not exported. Refused for the test."))
         #expect(await requests.summarise() == "Not summarised. Refused for the test.")
         #expect(await requests.freshContext(note: "") == "Not started afresh. Refused for the test.")
-        #expect(await requests.startFresh(project: "p-1", conversation: 9, orchestrator: "orchestrator-1").refusal == "Not started afresh. Refused for the test.")
+        // The phone has not heard of a change yet. The engine's refusal goes to the bar instead of a conversation to open.
+        for words in [ConversationMenuReading.newerConversation,
+                      "This project's orchestrator has changed. Look at the project again before starting afresh."] {
+            transport.refusal = words
+            let refused = await requests.startFresh(project: "p-1", conversation: 9, orchestrator: "orchestrator-1")
+            #expect(refused.conversation == nil && refused.refusal == "Not started afresh. \(words)")
+        }
+        transport.refusal = "Refused for the test."
         #expect(await requests.fork(at: 72).refusal == "Not forked. Refused for the test.")
         #expect(await requests.setWeb(true) == "The web was not turned on. Refused for the test.")
         #expect(await requests.setModel(opus, for: owned(.conversation)) == "The model was not changed. Refused for the test.")
