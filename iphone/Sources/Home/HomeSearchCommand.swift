@@ -76,6 +76,23 @@ struct HomeSearchCommand: Identifiable {
         return commands
     }
 
+    /// Unlike a page command, this hands a live opening to a hub, not a route to a side chat of its own.
+    struct SideChat: Identifiable {
+        let id: String
+        let title: String
+        let projectID: String
+    }
+
+    @MainActor static func sideChats(_ query: String, projects: [ProjectRow], presentation: SideChatPresentation?) -> [SideChat] {
+        let needle = HomeSearch.needle(query)
+        guard !needle.isEmpty, presentation?.canOffer == true else { return [] }
+        return HomeSearch.activeProjects(projects).compactMap { project in
+            let title = String(localized: "\(project.name) › Side Chat")
+            guard HomeSearch.hasWords(needle, in: title) else { return nil }
+            return SideChat(id: "side-chat-\(project.id)", title: title, projectID: project.id)
+        }
+    }
+
     private static func projectCommands(_ project: ProjectRow) -> [Self] {
         let id = project.id
         let pages: [(String, String, String, Route)] = [

@@ -169,6 +169,8 @@ struct HomeSearchResults: View {
     let acting: HomeActingCommands
     let newChat: () async -> Void
     let act: (HomeActingCommand) async -> Void
+    let openSideChat: (String) -> Bool
+    @Environment(SideChatPresentation.self) private var sideChats: SideChatPresentation?
     @Environment(AppSession.self) private var session
     @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
@@ -176,7 +178,8 @@ struct HomeSearchResults: View {
     var body: some View {
         let commands = acting.matching(query, in: session, storage: .paired(link, connection: session.connection))
         let reachesMac = HomeSearch.canReachMac(in: session)
-        if !commands.isEmpty {
+        let sideChatCommands = HomeSearchCommand.sideChats(query, projects: session.engine.projects, presentation: sideChats)
+        if !commands.isEmpty || !sideChatCommands.isEmpty {
             Section("Commands") {
                 ForEach(commands) { command in
                     HomeSearchRow(title: command.title, detail: command.detail(reachesMac: reachesMac, makingChat: actions.makingChat),
@@ -184,6 +187,11 @@ struct HomeSearchResults: View {
                         Task { await command.action.run(in: session, using: actions, open: openRoute, newChat: newChat, act: act) }
                     }
                     .disabled(!command.enabled(reachesMac: reachesMac, makingChat: actions.makingChat))
+                }
+                ForEach(sideChatCommands) { command in
+                    HomeSearchRow(title: command.title, detail: "", icon: SideChatPresentation.icon) {
+                        _ = openSideChat(command.projectID)
+                    }
                 }
             }
         }

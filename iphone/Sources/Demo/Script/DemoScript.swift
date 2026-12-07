@@ -35,6 +35,7 @@ enum DemoScript {
         worktrees,      // Script/WorktreeAnswers.swift (#684, #696): worktree.suggest, .create, .remove
         pushes,         // Script/PushAnswers.swift (#1205): pushes.set
         conversationBar, // Script/ConversationBarAnswers.swift (#1358): conversation.export, conversation.configure
+        sideChat,       // Script/SideChatAnswers.swift (#1364): engine.info, sideChat.open, side-chat-specific actions
     ]
 
     /// The answers by method. Two features answering the same method is a mistake, which the tests catch.
@@ -50,7 +51,7 @@ enum DemoScript {
 
     /// The line answering `request`, as the engine would write it.
     static func reply(to request: DemoRequest, in world: DemoWorld) -> [String: Any] {
-        guard let answer = answers[request.method] else {
+        guard let answer = DemoSideChats.answer(for: request, in: world) ?? answers[request.method] else {
             world.unanswered.append(request.method)
             let refusal = "The demo does not do \(request.method): nothing was changed. On a Mac paired with this iPhone, pi² does it."
             world.asked.append((request.method, refusal))
