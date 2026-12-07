@@ -52,7 +52,7 @@ struct WorkItemScreen: View {
                 #endif
             }
             // Only on the channel: while the app shows the store's last state, the Mac is not there to read it.
-            .task(id: "\(itemID)|\(live)") { await fill() }
+            .task(id: "\(project.id)#\(itemID)|\(live)") { await fill() }
     }
 
     /// The client is on the channel to the Mac, not on the store's last state; or in the demo, which answers as a Mac
