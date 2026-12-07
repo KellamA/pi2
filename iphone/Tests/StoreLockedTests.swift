@@ -544,6 +544,7 @@ struct StoreLockedTests {
         // The same claims as the refusal's, past its first sentence.
         #expect(words.detail.hasPrefix("pi² can't read what it keeps on this iPhone right now."))
         #expect(Outbox.storeUnreadable.hasSuffix(String(words.detail.drop { $0 != "." }.dropFirst(2))))
+        #expect(words.detail.hasSuffix("If the store still can't be read after a minute with pi² open and your iPhone unlocked, pi² clears it."))
 
         // Read, and not opened yet: as before.
         #expect(store.sweep().isEmpty)

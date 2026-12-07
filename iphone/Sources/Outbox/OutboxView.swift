@@ -23,7 +23,7 @@ struct OutboxView: View {
         if store?.cannotReadUnlocked == true {
             return (
                 "The Outbox can't be read right now",
-                "pi² can't read what it keeps on this iPhone right now. It tries again each time you come back to it. If it still can't a minute after its first try, with your iPhone unlocked all that time, it starts again empty.")
+                "pi² can't read what it keeps on this iPhone right now. It tries again each time you come back to it. \(Outbox.storeRecovery)")
         }
         return ("The Outbox opens with Face ID", "What you write while your Mac can't be reached is kept here until it takes it.")
     }
