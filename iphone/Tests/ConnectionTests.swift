@@ -1853,12 +1853,13 @@ struct ConnectionTests {
     ///
     /// The Mac's `bye` of the stopped session's channel can still be on its way as the next channel begins, and come
     /// before that channel's answer: the phone's relay connection carries one channel at a time, and the Mac's frames on
-    /// it name none. That channel's handshake then fails on it, with nothing sent but its first message, and the next
-    /// round begins another, as remotekit.md says ("On the relay, a phone's slot holds one channel at a time"). Whether
-    /// the `bye` is that late is a matter of how fast the Mac runs (#1343), so `stray` makes it so: a message of the old
-    /// channel comes first.
-    @Test(arguments: [false, true])
-    func aStartRightAfterAStopEndsTheStopsSessionBeforeItsOwnChannel(stray: Bool) async throws {
+    /// it name none. Whether the `bye` is that late is a matter of how fast the Mac runs (#1343), so `strays` makes it so:
+    /// that many messages of the old channel come first. Up to `OpenChannel.strayBound` of them, the new channel's
+    /// handshake waits past them for its answer (#1350); one more, and it fails with nothing sent but its first message,
+    /// and the next round begins another, as remotekit.md says ("On the relay, a phone's slot holds one channel at a
+    /// time").
+    @Test(arguments: [0, 1, OpenChannel.strayBound, OpenChannel.strayBound + 1])
+    func aStartRightAfterAStopEndsTheStopsSessionBeforeItsOwnChannel(strays: Int) async throws {
         let paired = try await Self.paired(TestMac.Rules(attachAnswerAfter: .milliseconds(1_500)))
         defer { paired.mac.stop() }
         let relay = PassingRelay(.connected(paired.mac))
@@ -1866,7 +1867,10 @@ struct ConnectionTests {
         connection.start()
         defer { connection.stop() }
         #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay")
-        if stray { relay.strays.withLock { $0 = 1 } }
+        if strays > 0 {
+            relay.strays.withLock { $0 = 1 }
+            relay.straysEach.withLock { $0 = strays }
+        }
         connection.stop()
         connection.start()
 
@@ -1875,22 +1879,131 @@ struct ConnectionTests {
         #expect(
             await Wait.until(15) { paired.mac.state.withLock { $0.sessionEnds } == 1 },
             "the stopped session is ended at the Mac once it answered: \(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] })")
-        // A channel spoilt by a late message costs a round: the home path's dial, ten seconds, then another channel.
+        // A channel spoilt by late messages past the bound costs a round: the home path's dial, ten seconds, then another
+        // channel.
         #expect(await Wait.until(30) { connection.connection == .connected(.relay, relayReachable: true) }, "\(connection.connection)")
         #expect(paired.mac.state.withLock { [$0.attachedCount, $0.sessionEnds] as [Int] } == [2, 1], "the new session, after the old one ended")
         #expect(relay.connections.withLock { $0 } == 1, "on the same relay connection, taken back")
         // By the count of the phone's messages on each channel, in the order they began: the stopped session's, then the
-        // new session's; or, the old channel's message having come first, one that ended at its handshake between them.
+        // new session's; or, more of the old channel's messages having come first than the handshake lets pass, one that
+        // ended at its handshake between them.
         let channels = relay.fromPhone.withLock { $0 }
-        if stray {
+        if strays > OpenChannel.strayBound {
             #expect(channels.count == 3 && channels[1] == 1, "one channel after the other, the one between ended at its handshake: \(channels)")
         } else {
-            #expect(channels.count == 2 || (channels.count == 3 && channels[1] == 1), "one channel after the other: \(channels)")
+            #expect(channels.count == 2, "one channel after the other, the old channel's messages let pass: \(channels)")
         }
 
         // Taken back, it is the session's again: a socket the relay drops is replaced, and the session resumes on it.
         relay.dropAll()
         #expect(await Wait.until(20) { relay.connections.withLock { $0 } == 2 && Self.isConnected(connection) }, "\(connection.connection)")
+    }
+
+    // MARK: - The channel before's messages at a handshake over the relay (#1350)
+
+    /// A connection's two handshakes, the phone's and the Mac's, for one pairing and device.
+    static func connectionHandshakes() throws -> (phone: ChannelHandshake, mac: ChannelHandshake) {
+        let phoneKey = Curve25519.KeyAgreement.PrivateKey(), macKey = Curve25519.KeyAgreement.PrivateKey()
+        let pairing = PairingID.random(), device = DeviceID.random()
+        return (
+            try ChannelHandshake.connection(initiator: true, pairing: pairing, device: device, channelKey: phoneKey, remoteChannelKey: macKey.publicKey),
+            try ChannelHandshake.connection(initiator: false, pairing: pairing, device: device, channelKey: macKey, remoteChannelKey: phoneKey.publicKey))
+    }
+
+    /// What the Mac sent on a channel of the same phone before, as it comes through the relay: sealed under that channel's
+    /// keys, which the next channel's handshake knows nothing of. A `bye`, an ack, a line, and one padded as the phone pads.
+    static func theChannelBeforesMessages() throws -> [Data] {
+        let (phone, mac) = try connectionHandshakes()
+        try mac.readMessage(try phone.writeMessage())
+        try phone.readMessage(try mac.writeMessage())
+        let before = try mac.channel()
+        let padded = try connectionHandshakes()
+        try padded.mac.readMessage(try padded.phone.writeMessage())
+        try padded.phone.readMessage(try padded.mac.writeMessage())
+        let paddedChannel = try padded.mac.channel()
+        paddedChannel.padding = Frame.paddingBlock
+        return [try before.sealBye(), try before.sealAck(7), try before.seal(line: Data(#"{"event":"pi2-test","n":1}"#.utf8))[0], try paddedChannel.sealPing()]
+    }
+
+    /// Over the relay, the Mac's messages of the channel before that come ahead of its answer are let pass, up to the
+    /// bound: the handshake then completes on the answer exactly as with none before it, the two ends agreeing on the
+    /// channel binding and on the keys each way.
+    @Test(arguments: 1...OpenChannel.strayBound)
+    func overTheRelayTheChannelBeforesMessagesAreLetPassUpToTheBound(count: Int) async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        let strays = Array(try Self.theChannelBeforesMessages().prefix(count))
+        #expect(strays.allSatisfy { $0.count != OpenChannel.connectionAnswerLength })
+        let link = AnsweringLink(mac, before: strays)
+        let channel = try await OpenChannel.open(phone, over: link, path: .relay, within: .seconds(5))
+        defer { channel.drop() }
+
+        #expect(!phone.hasFailed && phone.isComplete && mac.isComplete)
+        let macChannel = try mac.channel()
+        #expect(channel.channel.handshakeHash == macChannel.handshakeHash, "the same channel binding at both ends")
+        let fromMac = Data(#"{"event":"pi2-test","n":2}"#.utf8)
+        let sealed = try macChannel.seal(line: fromMac)
+        #expect(try sealed.compactMap { try channel.channel.open($0) } == [.line(fromMac)], "the Mac's key to the phone agrees")
+        let fromPhone = Data(#"{"sessionEnd":{}}"#.utf8)
+        let back = try channel.channel.seal(line: fromPhone)
+        #expect(try back.compactMap { try macChannel.open($0) } == [.line(fromPhone)], "and the phone's to the Mac")
+    }
+
+    /// One more than the bound, and the handshake reads it as the answer and fails, as it did on the first before #1350:
+    /// the link is closed, and the true answer after it is never read.
+    @Test func pastTheBoundTheHandshakeFailsAsBefore() async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        let strays = try Self.theChannelBeforesMessages() + [Bytes.random(Frame.paddingBlock)]
+        #expect(strays.count == OpenChannel.strayBound + 1)
+        let link = AnsweringLink(mac, before: strays)
+        await #expect(throws: (any Error).self) { try await OpenChannel.open(phone, over: link, path: .relay, within: .seconds(5)) }
+        #expect(phone.hasFailed, "the last was read, and refused")
+        #expect(link.inbox.isFinished, "the link is closed")
+    }
+
+    /// On the home path and the direct one, nothing is let pass: the first message that is not the answer fails the
+    /// handshake at once, the true answer behind it unread, as before #1350.
+    @Test(arguments: [AppSession.Path.home, .direct])
+    func onAnyOtherPathTheFirstMessageThatIsNotTheAnswerFailsTheHandshake(path: AppSession.Path) async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        let link = AnsweringLink(mac, before: [try Self.theChannelBeforesMessages()[0]])
+        await #expect(throws: (any Error).self) { try await OpenChannel.open(phone, over: link, path: path, within: .seconds(5)) }
+        #expect(phone.hasFailed)
+    }
+
+    /// The pairing handshake lets nothing pass, over the relay too: its first channel is the phone's first, so there is
+    /// no channel before to have sent anything.
+    @Test func thePairingHandshakeLetsNothingPass() async throws {
+        let macKey = Curve25519.KeyAgreement.PrivateKey()
+        let payload = try PairingPayload(
+            pairing: .random(), macName: "Test Mac", channelKey: macKey.publicKey, identityKey: P256.Signing.PrivateKey().publicKey,
+            recordKey: P256.KeyAgreement.PrivateKey().publicKey, secret: Bytes.random(32), relay: "ws://127.0.0.1:9/v1", addresses: [],
+            expires: 1_900_000_000)
+        let phone = try ChannelHandshake.pairingInitiator(payload: payload, channelKey: Curve25519.KeyAgreement.PrivateKey())
+        let mac = try ChannelHandshake.pairingResponder(pairing: payload.pairing, secret: payload.secret, channelKey: macKey)
+        let link = AnsweringLink(mac, before: [Bytes.random(Frame.paddingBlock)])
+        await #expect(throws: (any Error).self) { try await OpenChannel.open(phone, over: link, path: .relay, within: .seconds(5)) }
+        #expect(phone.hasFailed)
+    }
+
+    /// A message of the answer's length is read as the answer, over the relay too: the handshake fails on one that is not
+    /// the Mac's, as before #1350, since it cannot be told from the answer without reading it.
+    @Test func aMessageOfTheAnswersLengthIsReadAsTheAnswer() async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        let link = AnsweringLink(mac, before: [Bytes.random(OpenChannel.connectionAnswerLength)])
+        await #expect(throws: (any Error).self) { try await OpenChannel.open(phone, over: link, path: .relay, within: .seconds(5)) }
+        #expect(phone.hasFailed)
+    }
+
+    /// Letting messages pass does not lengthen the wait: with no answer after them, the handshake ends at its limit.
+    @Test func theWaitKeepsItsLimitWhileMessagesAreLetPass() async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        let link = AnsweringLink(mac, before: Array(try Self.theChannelBeforesMessages().prefix(2)), answers: false)
+        let began = ContinuousClock.now
+        await #expect(throws: LinkError.timedOut) { try await OpenChannel.open(phone, over: link, path: .relay, within: .milliseconds(500)) }
+        let took = ContinuousClock.now - began
+        #expect(took >= .milliseconds(500) && took < .seconds(5), "\(took)")
+        #expect(!phone.hasFailed, "nothing was read")
+        #expect(link.inbox.isFinished)
     }
 
     /// A stop, a start and a second stop within a stop's limit (#1188): each stop's hold on the relay connection is its own.
@@ -2588,6 +2701,31 @@ final class SlowLink: MessageLink {
 }
 
 /// The Mac's engine sending lines on a thread of its own, until `stop`: an answer streaming while a session moves (#693).
+/// A link to a Mac's handshake in memory (#1350): the phone's first message is read by `mac`, and `before` comes back
+/// ahead of its answer, as messages of the channel before come through the relay; with `answers` false, no answer.
+final class AnsweringLink: MessageLink {
+    let inbox = Inbox<Data>()
+    private let mac: ChannelHandshake
+    private let before: [Data]
+    private let answers: Bool
+
+    init(_ mac: ChannelHandshake, before: [Data], answers: Bool = true) {
+        self.mac = mac
+        self.before = before
+        self.answers = answers
+    }
+
+    func send(_ message: Data) async throws {
+        guard !inbox.isFinished else { throw LinkError.closed }
+        guard !mac.isComplete else { return }
+        try mac.readMessage(message)
+        for stray in before { inbox.push(stray) }
+        if answers { inbox.push(try mac.writeMessage()) }
+    }
+
+    func close() { inbox.finish() }
+}
+
 final class LineSender: @unchecked Sendable {
     private let mac: TestMac
     private let every: useconds_t

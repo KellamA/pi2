@@ -35,6 +35,8 @@ final class PassingRelay: RelayConnector {
     /// of the channel before, still on its way to the phone as the next began, which comes before the new channel's answer,
     /// as through the real relay (remotekit.md, "On the relay, a phone's slot holds one channel at a time").
     let strays = Mutex(0)
+    /// How many such messages each of those channels gets, one after the other (#1350).
+    let straysEach = Mutex(1)
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[PassingSocket]>([])
 
@@ -114,7 +116,9 @@ final class PassingSocket: RelaySocket {
             }
             // Sealed under the old channel's keys, which the new one's handshake cannot read: random bytes read the same.
             // It is queued here, before the Mac has seen the new channel, so it comes before that channel's answer.
-            if stray { frames.push(.binary(Bytes.random(Frame.paddingBlock))) }
+            if stray {
+                for _ in 0..<relay.straysEach.withLock({ $0 }) { frames.push(.binary(Bytes.random(Frame.paddingBlock))) }
+            }
             link.inbox.push(bytes)
             if fresh { Task { await testMac.serve(link) } }
         }

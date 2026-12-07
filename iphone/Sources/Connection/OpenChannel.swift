@@ -41,12 +41,42 @@ final class OpenChannel: Sendable {
         }
     }
 
+    /// The length of the Mac's answer to a connection's first message: KK's second message, its `e` and the tag of its
+    /// empty payload (remotekit.md, "The handshakes"). A message of any other length is refused by the handshake whatever
+    /// its bytes: shorter, it lacks the key or the tag; longer, it carries a payload, which the handshake refuses.
+    static let connectionAnswerLength = Noise.dhLength + Noise.tagLength
+
+    /// How many of the Mac's messages that cannot be the answer, by their length, a connection's handshake over the relay
+    /// lets pass before it (#1350). The relay carries one channel at a time on the phone's socket and its frames name
+    /// none, so a message of the channel before (its `bye`, the Mac having ended it as the phone stopped) can come just
+    /// after the next channel's first message has gone. One is the case seen; three leaves room for an ack and a last
+    /// line already on their way with it, and no more: past it the handshake fails as before.
+    static let strayBound = 3
+
     /// Runs `handshake` over `link`: this side's message, then the Mac's within `limit`. A link that closes, a message
     /// that does not read, or none in time ends it, and the link is closed.
+    ///
+    /// Over the relay, a connection's handshake lets up to `strayBound` messages pass that are not the answer's length,
+    /// within the same `limit` (#1350): each is dropped unread, so the handshake never sees it and its state is as it was,
+    /// and nothing of it is kept. Any message of the answer's length is read as the answer, and one that does not read
+    /// fails the handshake, as on every other path and for the pairing handshake, which skip nothing. So no message is
+    /// taken that the handshake would refuse: a message it would refuse by its length alone is waited past, not failed on.
     static func open(_ handshake: ChannelHandshake, over link: any MessageLink, path: AppSession.Path, within limit: Duration = .seconds(10)) async throws -> OpenChannel {
         do {
             try await link.send(try handshake.writeMessage())
-            guard let answer = try await link.inbox.next(within: limit) else { throw LinkError.closed }
+            let deadline = ContinuousClock.now + limit
+            func next() async throws -> Data {
+                let left = deadline - .now
+                guard left > .zero else { throw LinkError.timedOut }
+                guard let message = try await link.inbox.next(within: left) else { throw LinkError.closed }
+                return message
+            }
+            var skips = path == .relay && handshake.kind == .connection ? strayBound : 0
+            var answer = try await next()
+            while skips > 0, answer.count != connectionAnswerLength {
+                skips -= 1
+                answer = try await next()
+            }
             try handshake.readMessage(answer)
             let channel = try handshake.channel()
             channel.padding = Frame.paddingBlock
