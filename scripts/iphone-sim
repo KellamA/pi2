@@ -3,7 +3,7 @@
 # caller gives, builds and tests the app for it, runs the app there with launch arguments and environment, takes its
 # picture in either appearance and any text size, and deletes it. Builds for the simulator only and signs nothing.
 #
-#   scripts/iphone-sim create <name> [--type <device type>] [--runtime <runtime>] [--derived-data <folder>]
+#   scripts/iphone-sim create <name> [--type <device type>] [--runtime <runtime>] [--derived-data <folder>] [--boot]
 #   scripts/iphone-sim build <name> [--release] [--derived-data <folder>] [-- <xcodebuild options>]
 #   scripts/iphone-sim test <name> [--derived-data <folder>] [--repeat N [--until-failure]] [-- <xcodebuild options>]
 #   scripts/iphone-sim run <name> [--release] [--fresh] [--derived-data <folder>] [--env NAME=VALUE]... [-- <launch arguments>]
@@ -41,7 +41,9 @@ pi2-681); every command but create works only on a simulator this checkout's cre
   create <name>          Make a simulator and print its id. --type <device type> (default "iPhone 18 Pro"),
                          --runtime <runtime id> (default: the newest iOS), --derived-data <folder> (where build,
                          test and run put and find the build; default $PI2_SCRATCH/iphone-build, or
-                         iphone/build/DerivedData without one; never under ~/Library).
+                         iphone/build/DerivedData without one; never under ~/Library). --boot starts its boot
+                         and returns at once; the next command that needs it booted waits for that boot to end,
+                         and test for SpringBoard to settle too, as for a boot of its own.
   build <name>           Build the app for it, unsigned, at nice 15, for the simulator's architecture alone.
                          --release for a Release build.
   test <name>            Run the app's unit tests on it, unsigned, at nice 15: build them, then run them. A
@@ -152,10 +154,11 @@ default_derived_data() {
 }
 
 # The simulator a name stands for, from this checkout's record, checked against what simctl has now. Sets udid,
-# derived_data and state.
+# derived_data, state and boot_mark.
 udid=
 derived_data=
 state=
+boot_mark=
 resolve() {
 	local name=$1 record json now
 	check_name "$name"
@@ -172,6 +175,11 @@ resolve() {
 	[[ $now == "$name" ]] ||
 		refuse "the simulator made as '$name' ($udid) is now called '$now': it is left alone"
 	state=$(jq -r --arg u "$udid" '[.devices[][] | select(.udid == $u)] | first | .state' <<<"$json")
+	# A boot `create --boot` started (#1434). simctl says Booted a second into a boot, long before it is over, so until
+	# this script has waited for that boot to end, a simulator so marked is taken as still booting: waited for with
+	# bootstatus, and by test given its SpringBoard settle, as a boot test starts itself is.
+	boot_mark=$record/booting
+	if [[ -f $boot_mark && $state == Booted ]]; then state=Booting; fi
 }
 
 # Seconds on the clock: what every wait here is bounded by, never a count of its turns (#1128).
@@ -328,6 +336,7 @@ boot() {
 		wait "$booting" || { booting=; die "could not boot $udid"; }
 		booting=
 		state=Booted
+		rm -f -- "$boot_mark"
 	fi
 	check_discovery_jobs || exit
 }
@@ -544,12 +553,14 @@ create)
 	type="iPhone 18 Pro"
 	runtime=
 	folder=$(default_derived_data)
+	boot_now=
 	while (($#)); do
 		case $1 in
 		--type) (($# >= 2)) || refuse "--type needs a device type, such as \"iPhone 18 Pro\""; type=$2; shift ;;
 		--runtime) (($# >= 2)) || refuse "--runtime needs a runtime's id"; runtime=$2; shift ;;
 		--derived-data) (($# >= 2)) || refuse "--derived-data needs a folder"; folder=$2; shift ;;
-		*) refuse "create takes --type, --runtime and --derived-data, not $1" ;;
+		--boot) boot_now=1 ;;
+		*) refuse "create takes --type, --runtime, --derived-data and --boot, not $1" ;;
 		esac
 		shift
 	done
@@ -570,7 +581,19 @@ create)
 	printf '%s\n' "$udid" >"$records/$name/udid"
 	printf '%s\n' "$folder" >"$records/$name/derived-data"
 	prepare_discovery_jobs
-	echo "iphone-sim: made '$name' ($type), its builds in $folder" >&2
+	if [[ -n $boot_now ]]; then
+		# Started here and not waited for (#1434), so that the caller can do something else meanwhile: CI's job checks
+		# scripts/iphone-release. On GitHub's runners, the build test starts beside a new simulator's first boot printed
+		# nothing for four to eight minutes before it compiled. Marked first, so that no command takes the boot as over
+		# before it has waited for it.
+		boot_mark=$records/$name/booting
+		: >"$boot_mark" || die "cannot write $boot_mark"
+		if ! xcrun simctl boot "$udid"; then
+			rm -f -- "$boot_mark"
+			die "made '$name' ($udid), but could not start its boot"
+		fi
+	fi
+	echo "iphone-sim: made '$name' ($type), its builds in $folder${boot_now:+; booting}" >&2
 	printf '%s\n' "$udid"
 	;;
 
@@ -756,7 +779,9 @@ text-size)
 shutdown)
 	(($# == 1)) || refuse "shutdown takes a simulator's name"
 	resolve "$1"
-	[[ $state == Shutdown ]] || xcrun simctl shutdown "$udid"
+	[[ $state == Shutdown ]] || xcrun simctl shutdown "$udid" || exit
+	# Its next boot is one this script starts, and waits for.
+	rm -f -- "$boot_mark"
 	;;
 
 delete)
