@@ -18,18 +18,36 @@ struct ConversationMenuRequests {
     let conversationID: Int
     /// The connection the action was asked on; nil when the Mac could not be reached then.
     let channel: (any EngineTransport)?
+    /// The connection's own word, read as each request goes, that it is attached to the Mac now (`PhoneLink`'s
+    /// `connectionAttachedNow`): the session's mirror of it follows a turn later, and a channel that has just gone would
+    /// hold the request until the Mac is back. Nil where there is no connection to ask: the demo, the recording, a test's
+    /// stand-in.
+    let attachedNow: (@MainActor () -> Bool)?
 
     var engine: EngineSession<MessageField> { session.engine }
 
     /// Bound to the connection that is live now.
-    init(session: AppSession, conversationID: Int) {
-        self.init(session: session, conversationID: conversationID, channel: Self.channel(in: session))
+    init(session: AppSession, conversationID: Int, attachedNow: (@MainActor () -> Bool)? = nil) {
+        self.init(session: session, conversationID: conversationID, channel: Self.channel(in: session), attachedNow: attachedNow)
     }
 
-    init(session: AppSession, conversationID: Int, channel: (any EngineTransport)?) {
+    init(session: AppSession, conversationID: Int, channel: (any EngineTransport)?, attachedNow: (@MainActor () -> Bool)? = nil) {
         self.session = session
         self.conversationID = conversationID
         self.channel = channel
+        self.attachedNow = attachedNow
+    }
+
+    /// The question to ask the paired Mac's connection itself, for `attachedNow`; nil with no Mac paired (the demo).
+    static func attachedNow(_ link: PhoneLink?) -> (@MainActor () -> Bool)? {
+        guard let link, link.paired else { return nil }
+        return { link.connectionAttachedNow }
+    }
+
+    /// Whether an action taken now would go to the Mac: the live connection, and the connection's own word that it is
+    /// attached. For what acts without a request of its own (opening Parent, or a Start Fresh link), looked at as it acts.
+    static func liveNow(in session: AppSession, attachedNow: (@MainActor () -> Bool)?) -> Bool {
+        channel(in: session) != nil && (attachedNow?() ?? true)
     }
 
     /// The live connection to the Mac (or the demo, or the recording): the client connected on a transport that is not
@@ -49,7 +67,7 @@ struct ConversationMenuRequests {
     /// as this look, so nothing comes between them.
     @discardableResult
     private func call(_ method: String, _ params: [String: Any]) async throws -> JSONValue {
-        guard let channel, Self.channel(in: session) === channel else { throw ConnectionChanged() }
+        guard let channel, Self.channel(in: session) === channel, attachedNow?() ?? true else { throw ConnectionChanged() }
         return try await engine.call(method, params)
     }
 
@@ -131,7 +149,20 @@ struct ConversationMenuRequests {
 
     /// The model: the agent's, for all its conversations, in a project (`EngineClient.setModel`); else the conversation's
     /// own (`ModelMenu`).
-    func setModel(_ model: ModelRef, owner: ConversationMenuReading.ModelOwner) async -> String? {
+    /// The model, for the owner `reading` names; with none (put away, a side chat, an agent not known), nothing is sent and
+    /// the reading's reason is said.
+    func setModel(_ model: ModelRef, for reading: ConversationMenuReading) async -> String? {
+        guard let owner = reading.owner else { return ConversationRequests.sentence("The model was not changed.", reading.modelUnavailable) }
+        return await setModel(model, owner: owner)
+    }
+
+    /// The thinking level, as `setModel(_:for:)`.
+    func setThinking(_ level: String, for reading: ConversationMenuReading) async -> String? {
+        guard let owner = reading.owner else { return ConversationRequests.sentence("The thinking level was not changed.", reading.modelUnavailable) }
+        return await setThinking(level, owner: owner)
+    }
+
+    private func setModel(_ model: ModelRef, owner: ConversationMenuReading.ModelOwner) async -> String? {
         let ref: [String: Any] = ["provider": model.provider, "modelId": model.modelId]
         switch owner {
         case .agent(let id, let name):
@@ -143,7 +174,7 @@ struct ConversationMenuRequests {
     }
 
     /// The thinking level, as `setModel` chooses whose (`EngineClient.setThinking`, `ModelMenu`).
-    func setThinking(_ level: String, owner: ConversationMenuReading.ModelOwner) async -> String? {
+    private func setThinking(_ level: String, owner: ConversationMenuReading.ModelOwner) async -> String? {
         switch owner {
         case .agent(let id, let name):
             return await request("agents.save", ["agent": ["id": id, "name": name, "thinkingLevel": level]], failing: "The thinking level was not changed.")

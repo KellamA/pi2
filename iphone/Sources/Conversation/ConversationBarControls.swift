@@ -29,10 +29,15 @@ struct ConversationBarControls: View {
     /// in the same open session, shows (#1358).
     @State private var shared: ConversationExportFile?
     @State private var exporting = ConversationExportHold()
-    @State private var showing = false
     #if DEBUG
     /// The menus' items drawn in a sheet, for a picture: a menu cannot be opened without a tap (`PI2_CONVERSATION_BAR`).
-    @State private var picturingMenus = false
+    @State private var picturingMenus: MenusPicture?
+
+    /// Which of the menus a picture draws: both, or the Conversation menu alone.
+    enum MenusPicture: String, Identifiable {
+        case both, menu
+        var id: String { rawValue }
+    }
     #endif
 
     /// A prompt the bar shows before it acts, as the Mac asks.
@@ -50,11 +55,28 @@ struct ConversationBarControls: View {
     }
 
     private func requests(on channel: (any EngineTransport)?) -> ConversationMenuRequests {
-        ConversationMenuRequests(session: session, conversationID: conversationID, channel: channel)
+        ConversationMenuRequests(session: session, conversationID: conversationID, channel: channel, attachedNow: ConversationMenuRequests.attachedNow(link))
+    }
+
+    /// Whether what acts now would reach the Mac, looked at as it acts: for Parent, which opens a conversation and reads
+    /// it from the Mac, with no request of its own.
+    private var liveNow: Bool {
+        ConversationMenuRequests.liveNow(in: session, attachedNow: ConversationMenuRequests.attachedNow(link))
+    }
+
+    /// Opens Parent, if the Mac can be reached as it is tapped; says so otherwise.
+    private func openParent(_ parent: Int) {
+        guard liveNow else {
+            problem = ConversationRequests.sentence("Not opened.", ConversationMenuReading.notLive)
+            return
+        }
+        openRoute(.conversation(parent))
     }
 
     /// Whether the session Face ID opened is open: the gate's own question (`presenceGate`), true with no Mac paired.
-    private var sessionOpen: Bool {
+    private var sessionOpen: Bool { Self.sessionOpen(link) }
+
+    static func sessionOpen(_ link: PhoneLink?) -> Bool {
         guard let link, link.paired else { return true }
         return link.keyring.session.state == .open
     }
@@ -100,8 +122,11 @@ struct ConversationBarControls: View {
         }
         .sheet(item: $shared) { file in
             ConversationShareSheet(file: file) { shared = nil }
-                .presentationDetents([.medium, .large])
                 .ignoresSafeArea()
+                // Covered whenever pi² is not active, as the root is, so the app switcher's picture shows nothing of the
+                // transcript; not taken down for it, since the share sheet's own steps can make pi² inactive (#1358).
+                .coveredInAppSwitcher()
+                .presentationDetents([.medium, .large])
         }
         // Start Fresh's question stands only for the conversation and the orchestrator it named: once the Mac has started
         // afresh, or changed the orchestrator, it is taken down, and the person is told (#1358).
@@ -123,17 +148,18 @@ struct ConversationBarControls: View {
             instantly.disablesAnimations = true
             withTransaction(instantly) { shared = nil }
         }
+        // An export still awaited is dropped as soon as pi² is not active: what comes after is shown nowhere (#1358).
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { exporting.drop() }
+            exporting.phaseChanged(active: phase == .active)
         }
-        .onAppear { showing = true }
+        .onAppear { exporting.showing = true }
         .onDisappear {
-            showing = false
+            exporting.showing = false
             exporting.drop()
         }
         #if DEBUG
-        .sheet(isPresented: $picturingMenus) {
-            ConversationBarMenusPicture(meter: reading.meter.map { meterItems(reading, $0, channel: channel) }, menu: conversationItems(reading, channel: channel))
+        .sheet(item: $picturingMenus) { picture in
+            ConversationBarMenusPicture(meter: picture == .menu ? nil : reading.meter.map { meterItems(reading, $0, channel: channel) }, menu: conversationItems(reading, channel: channel))
                 .environment(session)
         }
         // Once the conversation's state has come: out of reach too, so that the menus can be pictured saying so.
@@ -210,7 +236,7 @@ struct ConversationBarControls: View {
             // Opening a conversation reads it from the Mac: out of reach, it waits for the Mac.
             item("Parent", symbol: "arrow.turn.left.up", refusal: reading.live ? nil : ConversationMenuReading.notLive,
                  otherwise: "The conversation that handed this sub-chat its work") {
-                openRoute(.conversation(parent))
+                openParent(parent)
             }
             .accessibilityLabel("Parent conversation")
         }
@@ -227,9 +253,10 @@ struct ConversationBarControls: View {
         if let owner = reading.owner {
             modelSection(reading, owner: owner, channel: channel)
         } else if let why = reading.modelUnavailable {
+            // The model as it is, where it is not changed from here: a line, not a picker.
             Section {
                 Label {
-                    Text("Model and thinking")
+                    Text(reading.modelShown ?? "Model and thinking")
                     Text(why)
                 } icon: {
                     Image(systemName: "cpu")
@@ -253,9 +280,9 @@ struct ConversationBarControls: View {
         let requests = requests(on: channel)
         Section {
             ConversationModelMenu(reading: reading) { model in
-                run { await requests.setModel(model, owner: owner) }
+                run { await requests.setModel(model, for: reading) }
             } thinking: { level in
-                run { await requests.setThinking(level, owner: owner) }
+                run { await requests.setThinking(level, for: reading) }
             }
         } header: {
             if let header { Text(header) }
@@ -286,16 +313,18 @@ struct ConversationBarControls: View {
 
     private func export(_ format: ConversationMenuRequests.ExportFormat, name: String, on channel: (any EngineTransport)?) {
         let requests = requests(on: channel)
+        let exporting = exporting
         let ticket = exporting.begin()
+        let link = link
         Task { @MainActor in
-            switch await requests.export(format) {
-            case .text(let text):
-                // Shown only by this screen, still showing, in the session that asked, in front (#1358).
-                if exporting.take(ticket, sessionOpen: sessionOpen, showing: showing && scenePhase == .active) {
-                    shared = ConversationExportFile(text: text, name: name, format: format)
-                }
-            case .refused(let why):
-                if exporting.take(ticket, sessionOpen: sessionOpen, showing: showing) { problem = why }
+            let answer = await requests.export(format)
+            // Shown only by this screen, still showing, in the session that asked, with pi² active: each read as the answer
+            // comes, from where it is kept (the session, the app), not as this view was when the export was asked (#1358).
+            let shown = exporting.take(ticket, sessionOpen: { Self.sessionOpen(link) }, active: { UIApplication.shared.applicationState == .active }, showing: exporting.showing)
+            guard shown else { return }
+            switch answer {
+            case .text(let text): shared = ConversationExportFile(text: text, name: name, format: format)
+            case .refused(let why): problem = why
             }
         }
     }
@@ -345,10 +374,11 @@ struct ConversationBarControls: View {
         let id = conversationID
         let session = session
         let reading = { ConversationMenuReading.of(id, in: session) }
-        let now = { ConversationMenuRequests(session: session, conversationID: id) }
+        let attached = ConversationMenuRequests.attachedNow(link)
+        let now = { ConversationMenuRequests(session: session, conversationID: id, attachedNow: attached) }
         let channel = { ConversationMenuRequests.channel(in: session) }
         return ConversationBarDebug.Controls(
-            menus: { picturingMenus = true },
+            menus: { menuOnly in picturingMenus = menuOnly ? .menu : .both },
             summarise: { note in let requests = now(); run { await requests.summarise(note: note) } },
             askSummary: { ask(.summariseWithNote, on: channel()) },
             freshContext: { note in
@@ -374,23 +404,23 @@ struct ConversationBarControls: View {
                 return nil
             },
             model: { modelID in
-                guard let owner = reading().owner, let model = session.engine.allModels.first(where: { $0.id == modelID }) else { return "no such model" }
-                let requests = now()
-                run { await requests.setModel(model.ref, owner: owner) }
+                guard let model = session.engine.allModels.first(where: { $0.id == modelID }) else { return "no such model" }
+                let requests = now(), current = reading()
+                run { await requests.setModel(model.ref, for: current) }
                 return nil
             },
             thinking: { level in
-                guard let owner = reading().owner else { return "no model" }
-                let requests = now()
-                run { await requests.setThinking(level, owner: owner) }
+                let requests = now(), current = reading()
+                run { await requests.setThinking(level, for: current) }
                 return nil
             },
             export: { format in export(format, name: reading().exportName, on: channel()) },
             parent: {
                 guard let parent = reading().parent else { return "not a sub-chat" }
-                openRoute(.conversation(parent))
+                openParent(parent)
                 return nil
-            }
+            },
+            archive: { session.engine.perform("conversation.archive", ["id": id]) }
         )
     }
     #endif
@@ -410,25 +440,38 @@ struct ConversationBarControls: View {
 }
 
 /// An export waited for (#1358): its answer is shown only if it is still the one waited for, the session that asked is
-/// still open, and the screen that asked still shows. Dropped as the session ends, the screen goes, or pi² goes to the
-/// background, so a transcript that comes after is shown nowhere.
-struct ConversationExportHold: Equatable {
+/// still open, pi² is still active, and the screen that asked still shows, each looked at as the answer comes. Dropped as
+/// the session ends, the screen goes, or pi² stops being active (inactive too), so a transcript that comes after is shown
+/// nowhere.
+///
+/// A reference, kept by the bar, so that what the answer reads is what the bar's handlers last wrote, not a copy of the
+/// view as it was when the export was asked.
+@MainActor
+final class ConversationExportHold {
     private(set) var waiting: UUID?
+    /// The bar that asked is on screen.
+    var showing = false
 
-    mutating func begin() -> UUID {
+    func begin() -> UUID {
         let ticket = UUID()
         waiting = ticket
         return ticket
     }
 
-    mutating func drop() {
+    func drop() {
         waiting = nil
     }
 
-    /// Whether the answer to `ticket` may be shown now; it is taken either way.
-    mutating func take(_ ticket: UUID, sessionOpen: Bool, showing: Bool) -> Bool {
+    /// pi²'s scene changed: not active (inactive or in the background), the export waited for is dropped.
+    func phaseChanged(active: Bool) {
+        if !active { waiting = nil }
+    }
+
+    /// Whether the answer to `ticket` may be shown now; it is taken either way. `sessionOpen` and `active` are asked as
+    /// the answer comes, not before.
+    func take(_ ticket: UUID, sessionOpen: () -> Bool, active: () -> Bool, showing: Bool) -> Bool {
         defer { if waiting == ticket { waiting = nil } }
-        return waiting == ticket && sessionOpen && showing
+        return waiting == ticket && showing && sessionOpen() && active()
     }
 }
 
@@ -584,19 +627,21 @@ struct ConversationFreshLinks: View {
     let conversationID: Int
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
+    @State private var problem: String?
 
     var body: some View {
         let engine = session.engine
         let summary = engine.conversations.first { $0.id == conversationID }
         let links = ConversationMenuReading.links(conversationID, summary: summary, conversations: engine.conversations, archived: engine.archived)
         // Opening a conversation reads it from the Mac: out of reach, Open waits for the Mac, and says so.
-        let live = HubRequests.isLive(session)
+        let live = ConversationMenuRequests.liveNow(in: session, attachedNow: ConversationMenuRequests.attachedNow(self.link))
         if !links.isEmpty {
             VStack(spacing: 6) {
                 ForEach(links) { link in
                     ConversationNote(text: live ? link.text : "\(link.text). \(ConversationMenuReading.notLive)", symbol: link.symbol, tint: Color.secondary) {
-                        Button("Open") { openRoute(.conversation(link.id)) }
+                        Button("Open") { open(link.id) }
                             .buttonStyle(.bordered)
                             .disabled(!live)
                             .accessibilityLabel("Open: \(link.text)")
@@ -606,6 +651,20 @@ struct ConversationFreshLinks: View {
             }
             .padding(.vertical, 6)
             .background(.bar)
+            .alert("Not opened.", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(problem ?? "")
+            }
         }
+    }
+
+    /// Opens the other conversation, if the Mac can be reached as Open is tapped, not only as it was drawn (#1358).
+    private func open(_ id: Int) {
+        guard ConversationMenuRequests.liveNow(in: session, attachedNow: ConversationMenuRequests.attachedNow(self.link)) else {
+            problem = ConversationMenuReading.notLive
+            return
+        }
+        openRoute(.conversation(id))
     }
 }

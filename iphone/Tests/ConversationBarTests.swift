@@ -68,6 +68,13 @@ struct ConversationBarTests {
         )
     }
 
+    /// A reading whose model belongs to `owner`, for a request.
+    private func owned(_ owner: ConversationMenuReading.ModelOwner) -> ConversationMenuReading {
+        var reading = ConversationMenuReading(conversationID: 9)
+        reading.owner = owner
+        return reading
+    }
+
     /// A session on `transport`, once the client is connected and the projects event has come.
     private func connected(_ transport: any EngineTransport, as connection: AppSession.Connection = .connected(.home)) async throws -> AppSession {
         let session = AppSession()
@@ -257,24 +264,31 @@ struct ConversationBarTests {
 
     // MARK: Put away (#1358's review, point 1)
 
-    /// An archived project conversation is still its project's: its model is its agent's, never one of its own; and what
-    /// the engine refuses in the Archive is said, not offered. Export stays.
-    @Test func anArchivedConversationKeepsItsAgentsModelAndIsNotStartedAfreshOrForked() throws {
+    /// An archived conversation's model is not changed from the phone, whosever it is; what the engine refuses in the
+    /// Archive is said, not offered. Export stays.
+    @Test func anArchivedConversationIsNotGivenAModelStartedAfreshOrForked() throws {
         let answer = try decode(Item.self, #"{"id":71,"kind":"assistant","text":"Done.","stop":"stop"}"#)
         let forgeState = try state(#""agent":{"model":null,"thinkingLevel":null,"cwd":"/p","access":"ask","agentId":"forge","parent":null},"archived":true"#)
         let archived = try decode(ArchivedConversation.self, #"{"id":30,"title":"Old work","archivedAt":0,"agentId":"forge","subChats":0,"parent":null,"parentTitle":null,"projectId":"p-1"}"#)
         var bar = try reading(30, state: forgeState, items: [answer], conversations: [], archived: [archived])
-        #expect(bar.owner == .agent(id: "forge", name: "Forge"))
-        #expect(bar.modelUnavailable == nil)
+        #expect(bar.owner == nil)
+        #expect(bar.modelUnavailable == ConversationMenuReading.restoreToChange)
+        #expect(bar.modelShown == "Model: Demo model")
         #expect(bar.freshRefusal == ConversationMenuReading.archivedWords)
         #expect(bar.forkRefusal == ConversationMenuReading.archivedWords)
         #expect(bar.summaryRefusal == ConversationMenuReading.archivedWords)
         #expect(bar.exportName == "Old work")
 
-        // Its agent gone: no model is offered rather than one of the conversation's own, and the menu says why.
+        // Its agent gone: the same.
         let gone = try decode(ArchivedConversation.self, #"{"id":30,"title":"Old work","archivedAt":0,"agentId":"gone","subChats":0,"parent":null,"parentTitle":null,"projectId":"p-1"}"#)
         let goneState = try state(#""agent":{"model":null,"thinkingLevel":null,"cwd":"/p","access":"ask","agentId":"gone","parent":null},"archived":true"#)
         bar = try reading(30, state: goneState, conversations: [], archived: [gone])
+        #expect(bar.owner == nil)
+        #expect(bar.modelUnavailable == ConversationMenuReading.restoreToChange)
+
+        // In the library, a project's conversation whose agent is not known: no model of its own is offered either.
+        let unknown = try summary(32, #","agentId":"gone","projectId":"p-1""#)
+        bar = try reading(32, state: state(#""agent":{"model":null,"thinkingLevel":null,"cwd":"/p","access":"ask","agentId":"gone","parent":null}"#), conversations: [unknown])
         #expect(bar.owner == nil)
         #expect(bar.modelUnavailable == ConversationMenuReading.agentUnknown)
 
@@ -341,10 +355,15 @@ struct ConversationBarTests {
         }
         let away = AppSession()
         away.start(cached, as: .connected(.home))
+        // Once the kept copy is ready, the client is connected on it as on any transport: only the bar's own exclusion of
+        // it keeps a request from reaching it.
+        let ready = Date(timeIntervalSinceNow: 30)
+        while away.engine.status != .connected, Date() < ready { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(away.engine.status == .connected)
         #expect(ConversationMenuRequests.channel(in: away) == nil)
         let fromCache = ConversationMenuRequests(session: away, conversationID: 9, channel: cached)
         #expect(await fromCache.summarise() != nil)
-        #expect(await fromCache.setModel(ModelRef(provider: "demo", modelId: "demo-1"), owner: .conversation) != nil)
+        #expect(await fromCache.setModel(ModelRef(provider: "demo", modelId: "demo-1"), for: owned(.conversation)) != nil)
         #expect(writes == 0)
     }
 
@@ -380,30 +399,30 @@ struct ConversationBarTests {
     /// An exported transcript is shown only for the export still awaited, in the session that asked, on the screen that
     /// asked: one that comes after the session ended, the screen went or another export was asked for is shown nowhere.
     @Test func anExportIsShownOnlyInTheSessionAndOnTheScreenThatAskedForIt() {
-        var hold = ConversationExportHold()
+        let hold = ConversationExportHold()
         var ticket = hold.begin()
-        var shown = hold.take(ticket, sessionOpen: true, showing: true)
+        var shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
         #expect(shown)
-        shown = hold.take(ticket, sessionOpen: true, showing: true)
+        shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
         #expect(!shown, "an answer is shown once")
 
         ticket = hold.begin()
         hold.drop() // the session ended, the screen went, or pi² went to the background
-        shown = hold.take(ticket, sessionOpen: true, showing: true)
+        shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
         #expect(!shown)
 
         ticket = hold.begin()
-        shown = hold.take(ticket, sessionOpen: false, showing: true)
+        shown = hold.take(ticket, sessionOpen: { false }, active: { true }, showing: true)
         #expect(!shown, "the session that asked has ended")
         ticket = hold.begin()
-        shown = hold.take(ticket, sessionOpen: true, showing: false)
+        shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: false)
         #expect(!shown, "the screen that asked no longer shows")
 
         let older = hold.begin()
         let newer = hold.begin()
-        shown = hold.take(older, sessionOpen: true, showing: true)
+        shown = hold.take(older, sessionOpen: { true }, active: { true }, showing: true)
         #expect(!shown, "a later export was asked for")
-        shown = hold.take(newer, sessionOpen: true, showing: true)
+        shown = hold.take(newer, sessionOpen: { true }, active: { true }, showing: true)
         #expect(shown)
     }
 
@@ -429,6 +448,101 @@ struct ConversationBarTests {
         #expect(ConversationMenuReading.exportName("Plan\u{0}\u{7}\nnext") == "Plan   next")
         #expect(ConversationMenuReading.exportName("\u{1B}[31mred").unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) })
         #expect(ConversationMenuReading.exportName("invoice\u{202E}fdp.exe") == "invoicefdp.exe", "no mark turns the name right to left")
+        #expect(ConversationMenuReading.exportName("a\u{061C}b\u{200E}c\u{200F}d") == "abcd", "nor the Arabic letter, left-to-right or right-to-left mark")
+    }
+
+    // MARK: The last round (#1358's second review)
+
+    /// Put away, a conversation's model is shown as it is, not offered: the Archive names the agent it was started with,
+    /// which can be a template whose project copy is kept apart. Nothing about the model can be sent from there.
+    @Test func aConversationPutAwayShowsItsModelAndSendsNothingForIt() async throws {
+        let agents = try decode([AgentProfile].self, """
+        [{"id":"scout-template","name":"Scout","description":"","color":"green","instructions":"","access":"ask","delegates":[],"createdAt":0},
+         {"id":"scout-p1","name":"Scout","description":"","color":"green","instructions":"","access":"ask","delegates":[],"createdAt":0,"projectId":"p-1"}]
+        """)
+        func bar(_ id: Int, state: ConversationState, archived: [ArchivedConversation]) throws -> ConversationMenuReading {
+            ConversationMenuReading.make(
+                conversationID: id, live: true, state: state, items: [], conversations: [], archived: archived, projects: [try project()],
+                agents: agents, models: try models(), defaultModel: nil, inbox: [], outgoing: []
+            )
+        }
+        // An archived conversation carried over: its row names the template.
+        let row = try decode(ArchivedConversation.self, #"{"id":30,"title":"Old work","archivedAt":0,"agentId":"scout-template","subChats":0,"parent":null,"parentTitle":null,"projectId":"p-1"}"#)
+        let archivedState = try state(#""agent":{"model":{"provider":"anthropic","modelId":"opus"},"thinkingLevel":"high","cwd":"/p","access":"ask","agentId":"scout-template","parent":null},"archived":true"#)
+        let carried = try bar(30, state: archivedState, archived: [row])
+        #expect(carried.owner == nil)
+        #expect(carried.modelUnavailable == ConversationMenuReading.restoreToChange)
+        #expect(carried.modelShown == "Model: Claude Opus 5.5 · Thinking: High")
+        // A sub-chat whose parent is in the Archive and not in the library, its own state not saying it is put away.
+        let parent = try decode(ArchivedConversation.self, #"{"id":12,"title":"Parent","archivedAt":0,"agentId":"orch","subChats":1,"parent":null,"parentTitle":null,"projectId":"p-1"}"#)
+        let subState = try state(#""agent":{"model":null,"thinkingLevel":null,"cwd":"/p","access":"ask","agentId":"scout-p1","parent":12}"#)
+        let sub = try bar(338, state: subState, archived: [parent])
+        #expect(sub.owner == nil)
+        #expect(sub.modelUnavailable == ConversationMenuReading.restoreToChange)
+        #expect(sub.freshRefusal == ConversationMenuReading.archivedWords)
+
+        // Asked anyway, neither sends anything.
+        let transport = BarRecordingTransport()
+        let session = try await connected(transport)
+        for reading in [carried, sub] {
+            let requests = ConversationMenuRequests(session: session, conversationID: reading.conversationID)
+            #expect(await requests.setModel(ModelRef(provider: "anthropic", modelId: "opus"), for: reading) == "The model was not changed. \(ConversationMenuReading.restoreToChange)")
+            #expect(await requests.setThinking("low", for: reading) == "The thinking level was not changed. \(ConversationMenuReading.restoreToChange)")
+        }
+        #expect(transport.sent.isEmpty)
+    }
+
+    /// The connection's own word is read as each request goes: the session's mirror still saying connected on the same
+    /// transport does not let a request through once the connection says it is not attached.
+    @Test func aRequestAsksTheConnectionItselfAsItGoes() async throws {
+        let transport = BarRecordingTransport()
+        let session = try await connected(transport)
+        var attached = true
+        let requests = ConversationMenuRequests(session: session, conversationID: 9, attachedNow: { attached })
+        #expect(await requests.summarise() == nil)
+        attached = false
+        #expect(ConversationMenuRequests.channel(in: session) === transport, "the mirror still says connected")
+        #expect(await requests.summarise() == "Not summarised. \(ConversationMenuRequests.notOnItsConnection)")
+        #expect(await requests.export(.json) == .refused("Not exported. \(ConversationMenuRequests.notOnItsConnection)"))
+        let goneNow = ConversationMenuRequests.liveNow(in: session, attachedNow: { attached })
+        #expect(!goneNow, "Parent and Open look at it as they act")
+        #expect(transport.sent.map(\.method) == ["conversation.compact"])
+        attached = true
+        let backNow = ConversationMenuRequests.liveNow(in: session, attachedNow: { attached })
+        #expect(backNow)
+    }
+
+    /// Start Fresh is offered for the conversation shown only while the project names it as its current one.
+    @Test func startFreshIsOfferedOnlyOnTheProjectsCurrentConversation() throws {
+        let shown = try summary(9, #","projectId":"p-1","orchestrator":"current""#)
+        let newer = try reading(state: state(), conversations: [shown], projects: [project(conversation: 12)])
+        #expect(newer.fresh == .project(id: "p-1", orchestrator: "Orchestrator", conversation: 9, orchestratorID: "orch"))
+        #expect(newer.freshRefusal == ConversationMenuReading.newerConversation)
+        #expect(try reading(state: state(), conversations: [shown]).freshRefusal == nil)
+    }
+
+    /// pi² stops being active: the export waited for is dropped, an answer after it shows nothing, and whether pi² is
+    /// active and the session open are asked as the answer comes.
+    @Test func anExportWaitedForIsDroppedWhenPiIsNotActive() {
+        let hold = ConversationExportHold()
+        var ticket = hold.begin()
+        hold.phaseChanged(active: false)
+        var shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
+        #expect(!shown, "inactive drops it, and an answer coming after shows nothing")
+
+        ticket = hold.begin()
+        hold.phaseChanged(active: true)
+        var active = true
+        var asked = 0
+        active = false // pi² went inactive while the answer was on its way, with no change seen yet
+        shown = hold.take(ticket, sessionOpen: { true }, active: { asked += 1; return active }, showing: true)
+        #expect(!shown && asked == 1, "the phase is read as the answer comes")
+
+        ticket = hold.begin()
+        var open = true
+        open = false
+        shown = hold.take(ticket, sessionOpen: { open }, active: { true }, showing: true)
+        #expect(!shown, "the session is read as the answer comes")
     }
 
     // MARK: The demo
@@ -493,10 +607,10 @@ struct ConversationBarTests {
         #expect(await requests.fork(at: 72).conversation == 40)
         #expect(await requests.setWeb(false) == nil)
         let opus = ModelRef(provider: "anthropic", modelId: "opus")
-        #expect(await requests.setModel(opus, owner: .agent(id: "forge", name: "Forge")) == nil)
-        #expect(await requests.setThinking("high", owner: .agent(id: "forge", name: "Forge")) == nil)
-        #expect(await requests.setModel(opus, owner: .conversation) == nil)
-        #expect(await requests.setThinking("low", owner: .conversation) == nil)
+        #expect(await requests.setModel(opus, for: owned(.agent(id: "forge", name: "Forge"))) == nil)
+        #expect(await requests.setThinking("high", for: owned(.agent(id: "forge", name: "Forge"))) == nil)
+        #expect(await requests.setModel(opus, for: owned(.conversation)) == nil)
+        #expect(await requests.setThinking("low", for: owned(.conversation)) == nil)
 
         let sent = transport.sent
         try #require(sent.count == 11)
@@ -529,7 +643,7 @@ struct ConversationBarTests {
         #expect(await requests.startFresh(project: "p-1", conversation: 9, orchestrator: "orchestrator-1").refusal == "Not started afresh. Refused for the test.")
         #expect(await requests.fork(at: 72).refusal == "Not forked. Refused for the test.")
         #expect(await requests.setWeb(true) == "The web was not turned on. Refused for the test.")
-        #expect(await requests.setModel(opus, owner: .conversation) == "The model was not changed. Refused for the test.")
+        #expect(await requests.setModel(opus, for: owned(.conversation)) == "The model was not changed. Refused for the test.")
     }
 }
 

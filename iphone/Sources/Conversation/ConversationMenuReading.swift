@@ -61,6 +61,8 @@ struct ConversationMenuReading: Equatable {
     /// Why the model and thinking are not offered here, when the conversation has a state and still is not given them:
     /// a side chat's are pi²'s, and a project's conversation whose agent is not known is not given a model of its own.
     var modelUnavailable: String?
+    /// The model and thinking as they are, shown without a picker where they are not changed from here (put away).
+    var modelShown: String?
     /// The model ticked in the list: the agent's own (nil for the app's default), or the conversation's.
     var selectedModel: ModelRef?
     /// The model's name as the menu says it ("Opus 5.5"), the app default's for an agent with none.
@@ -80,6 +82,10 @@ struct ConversationMenuReading: Equatable {
     static let sideChatFork = "A side chat cannot be forked."
     static let sideChatModel = "A side chat’s model and tools are set by pi²."
     static let projectArchived = "This project is archived. Restore it first."
+    /// A conversation put away: its model is shown, and changed only once it is restored (#1358).
+    static let restoreToChange = "Restore the conversation to change its model."
+    /// Start Fresh offered on a conversation the project no longer names as its current one with its orchestrator.
+    static let newerConversation = "This project has a newer conversation with its orchestrator. Start afresh from that one."
     /// A project's conversation whose agent this iPhone does not know: its model is its agent's, which cannot be named.
     static let agentUnknown = "This conversation’s agent isn’t among your Mac’s agents now, so its model and thinking can’t be changed here."
 
@@ -97,8 +103,10 @@ struct ConversationMenuReading: Equatable {
         let summary = conversations.first { $0.id == conversationID }
         let archivedRow = archived.first { $0.id == conversationID }
         let chat = summary?.isChat == true || archivedRow?.isChat == true || state?.chat == true
-        // Put away: in the Archive, or a sub-chat of a conversation that is (its state says so).
-        let putAway = archivedRow != nil || state?.archived == true
+        // Put away: in the Archive, or a sub-chat of a conversation that is (its state says so, or the Archive lists its
+        // parent), whether or not the parent is in the library.
+        let parentID = summary?.parent ?? archivedRow?.parent ?? state?.agent.parent
+        let putAway = archivedRow != nil || state?.archived == true || parentID.map { parent in archived.contains { $0.id == parent } } == true
         let sideChat = archivedRow?.sideChat != nil || state?.sideChat != nil
 
         if let state {
@@ -119,10 +127,14 @@ struct ConversationMenuReading: Equatable {
         let projectID = projectID(of: summary, in: conversations) ?? archivedRow?.projectId
             ?? archivedRow?.parent.flatMap { parent in conversations.first { $0.id == parent }?.projectId } ?? agent?.projectId
         let project = projectID.flatMap { id in projects.first { $0.id == id } }
-        if summary?.orchestrator == "current", let project, let current = project.conversation {
+        if summary?.orchestrator == "current", let project {
             let name = agents.first { $0.id == project.orchestratorId }?.name ?? "the orchestrator"
-            reading.fresh = .project(id: project.id, orchestrator: name, conversation: current, orchestratorID: project.orchestratorId)
-            reading.freshRefusal = live ? projectFreshRefusal(project, state: state, conversations: conversations, inbox: inbox, outgoing: outgoing) : notLive
+            // The question is for the conversation shown, and only while it is the project's current one with its
+            // orchestrator: the project naming another one (a newer one the library has not caught up with) says so.
+            reading.fresh = .project(id: project.id, orchestrator: name, conversation: conversationID, orchestratorID: project.orchestratorId)
+            reading.freshRefusal = !live ? notLive
+                : project.conversation != conversationID ? newerConversation
+                : projectFreshRefusal(project, state: state, conversations: conversations, inbox: inbox, outgoing: outgoing)
         } else {
             reading.fresh = .context
             // The engine refuses a fresh context in a conversation put away, and a fork of one, of a side chat, or in an
@@ -146,6 +158,15 @@ struct ConversationMenuReading: Equatable {
         if sideChat {
             // Configure is refused for a side chat: its model and tools are pi²'s.
             if state != nil { reading.modelUnavailable = sideChatModel }
+        } else if putAway {
+            // Put away, whose agent it runs as cannot be told for sure: the Archive names the agent it was started with,
+            // which can be a template the project keeps a copy of (engine carryover). Shown as it is, and changed only once
+            // restored, so that nothing changes a template, or the conversation's own model, from here.
+            if let info = state?.agent {
+                reading.modelUnavailable = restoreToChange
+                let name = (info.model ?? defaultModel).map { ref in models.first { $0.ref == ref }?.name ?? ref.modelId } ?? "Default model"
+                reading.modelShown = info.thinkingLevel.map { "Model: \(name) · Thinking: \($0.capitalized)" } ?? "Model: \(name)"
+            }
         } else if !chat, projectID != nil, agent == nil {
             // A project's conversation runs on its agent's model. Choosing one for the conversation itself would take it
             // out of following its agent (`ownModel`), so nothing is offered rather than that.
@@ -244,10 +265,12 @@ struct ConversationMenuReading: Equatable {
     /// between letters; "Conversation" when nothing is left.
     static func exportName(_ title: String?) -> String {
         var name = String((title ?? "").prefix(60))
-        // Control characters (Cc) and line breaks become spaces; the marks that turn text right to left, which could make a
-        // name read as another extension, go. Joiners stay: emoji and some scripts need them.
+        // Control characters (Cc) and line breaks become spaces; the marks that set the text's direction (embeddings,
+        // overrides, isolates, and the Arabic letter, left-to-right and right-to-left marks), which could make a name read
+        // as another extension, go. Joiners stay: emoji and some scripts need them.
         name = String(String.UnicodeScalarView(name.unicodeScalars.compactMap { scalar -> Unicode.Scalar? in
-            if (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value) { return nil }
+            if (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
+                || [0x061C, 0x200E, 0x200F].contains(scalar.value) { return nil }
             if scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar) { return " " }
             return "/\\:".unicodeScalars.contains(scalar) ? "-" : scalar
         }))

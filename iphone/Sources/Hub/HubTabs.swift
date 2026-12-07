@@ -106,6 +106,7 @@ struct HubTitle: View {
     let project: ProjectRow
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @State private var problem: String?
 
     var body: some View {
@@ -130,15 +131,15 @@ struct HubTitle: View {
         Menu {
             if let reading, let owner = reading.owner, case .agent(_, let name) = owner {
                 // Bound to the connection the menu is drawn on: sent on it or not at all (#1358).
-                let requests = ConversationMenuRequests(session: session, conversationID: reading.conversationID)
+                let requests = ConversationMenuRequests(session: session, conversationID: reading.conversationID, attachedNow: ConversationMenuRequests.attachedNow(link))
                 if !reading.live {
                     Section { Text(ConversationMenuReading.notLive) }
                 }
                 Section {
                     ConversationModelMenu(reading: reading) { model in
-                        change { await requests.setModel(model, owner: owner) }
+                        change { await requests.setModel(model, for: reading) }
                     } thinking: { level in
-                        change { await requests.setThinking(level, owner: owner) }
+                        change { await requests.setThinking(level, for: reading) }
                     }
                 } header: {
                     Text("For all of \(name)’s conversations")
