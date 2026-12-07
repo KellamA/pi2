@@ -234,6 +234,8 @@ function reached(view: View, projectId: string): Team[] {
 
 /** Top first: the project's id, then each team down to `id`. A loop in what is stored (never written) is refused. */
 function path(view: View, id: string): string[] {
+	// With no document the view has an empty tree; a stored document without a readable project map is damaged.
+	if (recordOf(view.teams?.projects) === undefined) throw new Error(STANDING_UNREADABLE);
 	const { projectId, team } = resolve(view, id);
 	const teams = view.teams.projects[projectId]?.teams ?? {};
 	const out: string[] = [];

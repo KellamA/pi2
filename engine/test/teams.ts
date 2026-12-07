@@ -399,6 +399,11 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	local.set(Teams, []);
 	await assert.rejects(storedTeamOfAgentIn(tx, "p1", "worker"), { message: STANDING_UNREADABLE });
 	step("stored team, tree and membership reads are detached, preview-independent, keyed and fail closed on damaged maps");
+	local.set(Teams, { preview: { on: true, at: 1 } });
+	for (const id of ["p1", T1]) {
+		await assert.rejects(effectiveSwitches(id, tx), { message: STANDING_UNREADABLE }, "effective switches fail closed with fixed words when the stored projects key is absent");
+	}
+	step("a stored Teams document missing its projects map refuses switch reads with the fixed unreadable-standing words");
 
 	docs = draft();
 	const active = docs.get(Teams);
