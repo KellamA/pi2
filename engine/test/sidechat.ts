@@ -16,7 +16,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -810,6 +810,9 @@ try {
 			assert.equal(result.isError, false, result.text);
 			assert.equal(result.text, outsideText);
 		});
+		await check("a new side chat records the project's real root in the Library", async () => {
+			assert.deepEqual(storedDoc("pi2.library").conversations[String(sc)].sideChat, { projectId: A, root: folder });
+		});
 		await check("a side chat of a folderless project only offers project_read, and says file reading is off", async () => {
 			const { id } = await c.call("sideChat.open", { projectId: unopened.id });
 			await c.open(id);
@@ -821,6 +824,14 @@ try {
 			assert.equal((await fileTool(id, "read", { path: inside })).isError, true);
 			const result = await fileTool(id, "project_read", { action: "work" });
 			assert.equal(result.isError, false, result.text);
+			const added = join(scratch, "folder-chosen-later");
+			mkdirSync(added);
+			await c.call("projects.set", { id: unopened.id, folder: added });
+			const after = await c.answer(id, "/system side_chat");
+			assert.match(after, /\nTOOLS: project_read$/);
+			assert.match(after, /File reading is off\./);
+			assert.equal((await fileTool(id, "read", { path: inside })).isError, true);
+			assert.deepEqual(storedDoc("pi2.library").conversations[String(id)].sideChat, { projectId: unopened.id, root: null });
 		});
 		await check("side chat read keeps its original working folder when the project moves", async () => {
 			const before = join(scratch, "original-folder");
@@ -837,6 +848,24 @@ try {
 			const moved = await fileTool(id, "read", { path: join(after, inside) });
 			assert.equal(moved.isError, true);
 			assert.match(moved.text, /outside this conversation's folder/);
+			// Moving the project changes neither the saved root nor the other file tools' folder.
+			assert.equal(storedDoc("pi2.library").conversations[String(id)].sideChat.root, before);
+		});
+		await check("the saved root is not followed if its path is later replaced by a symlink", async () => {
+			const original = join(scratch, "replaced-root");
+			const target = join(scratch, "separate-folder");
+			mkdirSync(original);
+			mkdirSync(target);
+			writeFileSync(join(target, inside), second);
+			const project = await c.call("projects.create", { folder: original, name: "Project whose root is replaced" });
+			const { id } = await c.call("sideChat.open", { projectId: project.id });
+			await c.open(id);
+			renameSync(original, `${original}-moved`);
+			symlinkSync(target, original);
+			const calls = [["read", { path: inside }], ["list_files", {}], ["find_files", { pattern: inside }], ["search_files", { query: second }]] as const;
+			const results = await c.tools(id, `/tools ${JSON.stringify(calls.map(([name, args]) => ({ name, arguments: args })))}`, calls.length);
+			assert.deepEqual(results.map((result) => result.isError), calls.map(() => true));
+			assert.ok(results.every((result) => !result.text.includes(second)));
 		});
 		assert.deepEqual(failures, []);
 	}
@@ -994,6 +1023,14 @@ try {
 	assert.equal(briefsBefore, asked, "every question was briefed, once");
 	c.close();
 	await stop(engine);
+	// Simulate a side chat made before root was recorded, in the stopped test engine's store only.
+	const legacy = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		const latest = legacy.prepare("SELECT r.document_id AS doc, r.seq FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.library"))!;
+		assert.equal(legacy.prepare("UPDATE document_revisions SET content = json_remove(content, ?) WHERE document_id = ? AND seq = ?").run(`$.conversations.\"${sc}\".sideChat.root`, latest.doc!, latest.seq!).changes, 1);
+	} finally {
+		legacy.close();
+	}
 	engine = boot();
 	c = client = await Client.connect(engine, home);
 	await c.until("first events", () => c.events.agents && c.events.projects && c.events.library);
@@ -1007,6 +1044,11 @@ try {
 	await c.answer(sc, "And now?");
 	assert.match(lastBrief(c, sc), /Nothing new from the orchestrator since your last question\./, "briefed from what was recorded");
 	step("after a restart: the same side chat, no second brief, its record kept with sideChat and no projectId, briefed from what was recorded");
+	const legacyReads = await c.tools(sc, `/tools ${JSON.stringify(["NOTES.md", "../outside.txt"].map((path) => ({ name: "read", arguments: { path } })))}`, 2);
+	assert.equal(legacyReads.filter((result) => result.isError === false && result.text.includes("Project notes for the side chat.")).length, 1);
+	assert.equal(legacyReads.filter((result) => result.isError === true && result.text.includes("outside this conversation's folder")).length, 1);
+	assert.deepEqual(storedDoc("pi2.library").conversations[String(sc)].sideChat, { projectId: A });
+	step("a legacy side chat reads inside its own folder, refuses outside reads and keeps root absent");
 
 	// ---- Start fresh: the next brief follows the project's current conversation
 

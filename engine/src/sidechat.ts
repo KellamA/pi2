@@ -22,7 +22,7 @@
 // Everything a brief or `project_read` gives from a transcript or a report is masked as a phone's copy is (`maskKeys`,
 // devices.ts): key shapes, and the values of the secrets the engine knows, masked as it is given, then cut.
 
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import {
@@ -51,6 +51,7 @@ import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { pullLines } from "./github.ts";
 import { Memory, type MemoryDoc } from "./knowledge.ts";
+import { sideChatFileRoot } from "./look.ts";
 import { CATCH_UP_ENTRY, orchestratorStanding, STATE_ENTRY, type Standing, stateNow } from "./orchestrator.ts";
 import { projectNotesFor } from "./projectnotes.ts";
 import { projectRulesSection } from "./projectrules.ts";
@@ -70,10 +71,6 @@ export const BRIEF_ENTRY = "pi2.sideChatBrief";
 export const SIDE_CHAT_TITLE = "Side chat";
 /** The tools a side chat can have, by name. At use the engine also checks the orchestrator's file access. */
 export const sideChatTools = (files: boolean): string[] => files ? ["read", "list_files", "find_files", "search_files", "project_read"] : ["project_read"];
-
-/** The workspace fallback isn't a project folder. Keep it off even if a folder is later chosen for the project. */
-export const sideChatHasFolder = (project: Project | undefined, cwd: string | null | undefined, workspace: string): boolean =>
-	project?.folder != null && cwd != null && cwd !== workspace;
 
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
 export const isOpenSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined;
@@ -767,14 +764,15 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	const known = openOf(engine!.library().conversations, projectId);
 	if (known !== undefined) return { id: known, made: false };
 	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
+	const folder = liveProjectOf({ projects: allProjects() }, projectId).folder;
 	const { model, thinkingLevel } = sideChatNext(projectId).next;
 	const change: AgentChange = {
 		model,
 		thinkingLevel: thinkingLevel as never,
 		instructions: null,
-		tools: parts.tools(sideChatHasFolder(project, project.folder, parts.workspace)) as never,
-		// Keep the folder as it was at creation; the workspace fallback doesn't grant file tools.
-		cwd: project.folder ?? parts.workspace,
+		tools: parts.tools(folder !== null) as never,
+		// The workspace fallback is used by the conversation, but never grants file tools.
+		cwd: folder ?? parts.workspace,
 		maxTurns: null,
 	};
 	const now = Date.now();
@@ -784,11 +782,13 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 				ownership: { kind: "ownerless" },
 				agent: change,
 				init: async (tx, id) => {
-					liveProjectOf(await tx.doc(Projects), projectId);
+					const current = liveProjectOf(await tx.doc(Projects), projectId);
 					const conversations = (await tx.doc(Library)).conversations;
 					const there = openOf(conversations, projectId);
 					if (there !== undefined) throw new Found(there);
-					conversations[String(id)] = { title: SIDE_CHAT_TITLE, renamed: true, createdAt: now, updatedAt: now, access: "read", sideChat: { projectId } };
+					if (current.folder !== folder) throw new Error("The project's folder changed while opening the side chat. Try again.");
+					const root = folder === null ? null : realpathSync.native(folder);
+					conversations[String(id)] = { title: SIDE_CHAT_TITLE, renamed: true, createdAt: now, updatedAt: now, access: "read", sideChat: { projectId, root } };
 				},
 			},
 			engine!.context(),
@@ -1167,7 +1167,7 @@ export const sideChat: Feature = (given, running) => {
 				const memory = await input.read.snapshot(Memory, context);
 				const current = project.conversation === null ? undefined : running.library().conversations[String(project.conversation)];
 				const own = await input.read.snapshot(AgentDoc, input.conversationId, context);
-				const files = parts !== undefined && sideChatFileAccess(sideChatHasFolder(project, own?.cwd, parts.workspace), agent, current);
+				const files = parts !== undefined && sideChatFileAccess(sideChatFileRoot(meta.sideChat, own?.cwd, parts.workspace) !== null, agent, current);
 				return sideChatSection(project, name, projectRulesSection(project.id, true), notesText(memory, project), files);
 			}),
 		],

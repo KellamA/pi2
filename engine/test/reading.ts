@@ -5,12 +5,13 @@
 // others, and keeps to the call's limits.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AgentDoc } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createReadTool } from "@earendil-works/pi-durable/tools";
-import { CALL_MAX_BYTES, headerOf, MAX_FILES, MAX_IMAGES, prepareArguments, READ_DESCRIPTION, reading } from "../src/reading.ts";
+import { CALL_MAX_BYTES, headerOf, MAX_FILES, MAX_IMAGES, prepareArguments, READ_DESCRIPTION, readForSideChat, reading } from "../src/reading.ts";
 
 const folder = mkdtempSync(join(tmpdir(), "pi2-reading-"));
 process.on("exit", () => rmSync(folder, { recursive: true, force: true }));
@@ -134,6 +135,40 @@ try {
 	assert.equal((result.output ?? []).filter((block) => block.type === "image").length, MAX_IMAGES);
 	assert.match((result.structuredOutput as { error?: string }[]).at(-1)!.error!, new RegExp(`at most ${MAX_IMAGES} images`));
 	step("pictures come back under their own line, at most five in a call");
+
+	// Swap in a link after the reader has read the checked path but before the wrapper can publish its result.
+	// Both directories contain only test fixtures, and the swap is made by the stand-in, with no timing dependence.
+	const root = realpathSync(folder);
+	const replacement = join(root, "replacement");
+	mkdirSync(replacement);
+	writeFileSync(join(replacement, "sample"), "Another file");
+	const scopedApi = { ...(api as object), conversationId: 1, snapshot: async (doc: unknown) => doc === AgentDoc ? { cwd: root } : undefined } as never;
+	const swap = (name: string, data: string | Buffer) => {
+		const parent = join(root, name);
+		mkdirSync(parent);
+		writeFileSync(join(parent, "sample"), data);
+		return readForSideChat({
+			...library,
+			execute: async (args, api, context) => {
+				const request = args as Parameters<typeof library.execute>[0];
+				const result = await library.execute(request, api, context);
+				if (request.path === join(parent, "sample")) {
+					renameSync(parent, `${parent}-old`);
+					symlinkSync(replacement, parent);
+				}
+				return result;
+			},
+		}, root);
+	};
+	const scoped = swap("text-swap", "Read but do not return this text.");
+	await assert.rejects(scoped.execute({ path: "text-swap/sample" }, scopedApi, context), /"text-swap\/sample" changed while it was read/);
+	const scopedBatch = swap("image-swap", Buffer.from(TINY_PNG, "base64"));
+	const batch = await scopedBatch.execute({ files: [{ path: "image-swap/sample", limit: 1 }, { path: "a.txt" }] } as never, scopedApi, context);
+	assert.equal(batch.isError, undefined);
+	assert.deepEqual(batch.structuredOutput, [{ path: "image-swap/sample", error: '"image-swap/sample" changed while it was read. Nothing from it was returned.' }, { path: "a.txt", text: "alpha\nbeta\n" }]);
+	assert.deepEqual(batch.output?.map((block) => block.type), ["text", "text", "text", "text"]);
+	assert.match(texts(batch), /^==> image-swap\/sample \(lines 1-1\) <==\n/);
+	step("side chat read discards a result after a checked path is replaced by a link, keeping other files and original headers");
 } finally {
 	rmSync(folder, { recursive: true, force: true });
 }

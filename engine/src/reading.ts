@@ -17,6 +17,7 @@
 // - The result's `details` list the files for the conversation page, which shows one row naming them, and opens to a
 //   section per file (app/Web/transcript/tools.js).
 
+import { realpath } from "node:fs/promises";
 import type { Context } from "@earendil-works/chord/context";
 import { type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration, wrapTool } from "@earendil-works/pi-durable";
 import { createReadTool } from "@earendil-works/pi-durable/tools";
@@ -232,7 +233,12 @@ export function readForSideChat<T extends ToolRegistration>(read: T, workspace: 
 					exists: async () => ({ ok: true as const, value: true }),
 					openBinaryReader: (_path, options, context) => env.openBinaryReader(there.real, { ...options, noFollow: true }, context),
 				} satisfies Partial<typeof env>);
-				return await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
+				const result = await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
+				// If the approved path no longer names itself, withhold the whole result, including images and diagnostics.
+				if (await realpath(there.real).catch(() => undefined) !== there.real) {
+					throw new Error(`"${path}" changed while it was read. Nothing from it was returned.`);
+				}
+				return result;
 			}, given as Args, api, context);
 		},
 	};
