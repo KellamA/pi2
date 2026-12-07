@@ -1922,7 +1922,10 @@ struct ConnectionTests {
         try padded.phone.readMessage(try padded.mac.writeMessage())
         let paddedChannel = try padded.mac.channel()
         paddedChannel.padding = Frame.paddingBlock
-        return [try before.sealBye(), try before.sealAck(7), try before.seal(line: Data(#"{"event":"pi2-test","n":1}"#.utf8))[0], try paddedChannel.sealPing()]
+        // The `bye` is sealed last, since a channel seals nothing after it, and comes first: the case seen (#1343).
+        let ack = try before.sealAck(7)
+        let line = try before.seal(line: Data(#"{"event":"pi2-test","n":1}"#.utf8))[0]
+        return [try before.sealBye(), ack, line, try paddedChannel.sealPing()]
     }
 
     /// Over the relay, the Mac's messages of the channel before that come ahead of its answer are let pass, up to the
@@ -1952,8 +1955,8 @@ struct ConnectionTests {
     /// the link is closed, and the true answer after it is never read.
     @Test func pastTheBoundTheHandshakeFailsAsBefore() async throws {
         let (phone, mac) = try Self.connectionHandshakes()
-        let strays = try Self.theChannelBeforesMessages() + [Bytes.random(Frame.paddingBlock)]
-        #expect(strays.count == OpenChannel.strayBound + 1)
+        var strays = Array(try Self.theChannelBeforesMessages().prefix(OpenChannel.strayBound + 1))
+        while strays.count < OpenChannel.strayBound + 1 { strays.append(Bytes.random(Frame.paddingBlock)) }
         let link = AnsweringLink(mac, before: strays)
         await #expect(throws: (any Error).self) { try await OpenChannel.open(phone, over: link, path: .relay, within: .seconds(5)) }
         #expect(phone.hasFailed, "the last was read, and refused")
