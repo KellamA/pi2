@@ -227,7 +227,7 @@ struct PaletteView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { model.openSideChat(project.id) }
                 })
             }
-            for tab in HubTab.allCases where has("\(project.name) \(tab.title)") {
+            for tab in model.engine.hubTabs(for: project.id) where has("\(project.name) \(tab.title)") {
                 result.append(Entry(id: "pt-\(project.id)-\(tab.rawValue)", icon: "rectangle.split.2x1", title: "\(project.name) › \(tab.title)", detail: "Tab") {
                     model.showProject(project.id, tab: tab)
                     if model.hubs.fold(project.id) == .boardFolded { model.hubs.setFold(.both, for: project.id) }

@@ -11,13 +11,14 @@ import WindowKit
 /// The board's tabs, which are the project's navigation, in the order they show. The raw values are the ones
 /// `PI2_SHOW=project:<name>#<tab>` and the app's preferences use.
 enum HubTab: String, CaseIterable, Identifiable {
-    case now, work, agents, rules, notes, branches, settings
+    case now, teams, work, agents, rules, notes, branches, settings
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .now: "Now"
+        case .teams: "Teams"
         case .work: "Work"
         case .agents: "Agents"
         case .rules: "Rules"
@@ -188,6 +189,11 @@ final class ProjectHubs {
 }
 
 extension EngineClient {
+    func hubTabs(for project: String) -> [HubTab] {
+        if visibleTeams(in: project) != nil { return HubTab.allCases }
+        return HubTab.allCases.filter { $0 != .teams }
+    }
+
     /// A project the window can show: in the `projects` event, and not deleted.
     func project(_ id: String) -> ProjectRow? {
         projects.first { $0.id == id && $0.deletedAt == nil }
