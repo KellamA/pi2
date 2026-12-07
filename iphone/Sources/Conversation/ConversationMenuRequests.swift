@@ -7,10 +7,56 @@ import PiModels
 /// `conversation.compact`, `.reset` and `projects.startFresh` the person's ordinary acts; `conversation.fork`,
 /// `conversation.configure` and `agents.save` changes the Mac tells the person of. Each answers with what to tell the
 /// person when the engine refused it, in its words, or nil once it was taken.
+///
+/// Each is bound to the connection it was asked on (`channel`, taken at the tap, or as its prompt opened), and is sent
+/// only while that same connection is the live one, looked at in the turn the request goes: never to the phone's kept
+/// copy of the Mac's state, never to a channel that is still reaching for the Mac and would hold it until the Mac is
+/// back, and never on a connection that came after the one the person saw. Refused so, nothing is sent or kept.
 @MainActor
 struct ConversationMenuRequests {
-    let engine: EngineSession<MessageField>
+    let session: AppSession
     let conversationID: Int
+    /// The connection the action was asked on; nil when the Mac could not be reached then.
+    let channel: (any EngineTransport)?
+
+    var engine: EngineSession<MessageField> { session.engine }
+
+    /// Bound to the connection that is live now.
+    init(session: AppSession, conversationID: Int) {
+        self.init(session: session, conversationID: conversationID, channel: Self.channel(in: session))
+    }
+
+    init(session: AppSession, conversationID: Int, channel: (any EngineTransport)?) {
+        self.session = session
+        self.conversationID = conversationID
+        self.channel = channel
+    }
+
+    /// The live connection to the Mac (or the demo, or the recording): the client connected on a transport that is not
+    /// the phone's kept copy, while the connection bar says the Mac is reached. Nil otherwise.
+    static func channel(in session: AppSession) -> (any EngineTransport)? {
+        guard HubRequests.isLive(session), let transport = session.engine.transport, !(transport is CachedTransport) else { return nil }
+        return transport
+    }
+
+    /// Said, after what was not done, when the connection the action was asked on is no longer the live one.
+    static let notOnItsConnection = "Your Mac can’t be reached on the connection this was asked on, so nothing was sent. Try again."
+
+    /// Thrown before anything is sent when the connection has changed.
+    struct ConnectionChanged: Error {}
+
+    /// `engine.call`, only while the connection the action was asked on is the live one. `call` sends in the same turn
+    /// as this look, so nothing comes between them.
+    @discardableResult
+    private func call(_ method: String, _ params: [String: Any]) async throws -> JSONValue {
+        guard let channel, Self.channel(in: session) === channel else { throw ConnectionChanged() }
+        return try await engine.call(method, params)
+    }
+
+    private static func words(_ what: String, _ error: Error) -> String {
+        if error is ConnectionChanged { return ConversationRequests.sentence(what, notOnItsConnection) }
+        return ConversationRequests.sentence(what, error.localizedDescription)
+    }
 
     /// The transcript, as the Mac's Export saves it (`StorageActions.export`): Markdown or JSON, as text.
     enum ExportFormat: String, CaseIterable, Identifiable {
@@ -28,11 +74,11 @@ struct ConversationMenuRequests {
 
     func export(_ format: ExportFormat) async -> Exported {
         do {
-            let result = try await engine.call("conversation.export", ["id": conversationID, "format": format.rawValue])
+            let result = try await call("conversation.export", ["id": conversationID, "format": format.rawValue])
             guard let text = result["text"]?.stringValue else { return .refused("Not exported. Your Mac sent no transcript.") }
             return .text(text)
         } catch {
-            return .refused(ConversationRequests.sentence("Not exported.", error.localizedDescription))
+            return .refused(Self.words("Not exported.", error))
         }
     }
 
@@ -50,22 +96,31 @@ struct ConversationMenuRequests {
 
     /// The project's Start Fresh, once the person has confirmed it (`ProjectHubs.startFresh`). The `projects` event then
     /// names the new conversation; it is answered here too, so the screen can show it.
-    func startFresh(project: String) async -> (conversation: Int?, refusal: String?) {
+    /// Said when Start Fresh's question no longer stands for the project as it is.
+    static let freshChanged = "The project’s conversation with its orchestrator changed after you were asked, so nothing was sent. Look at it again before starting afresh."
+
+    /// Start Fresh, for the conversation and the orchestrator the person was asked about: refused, with nothing sent, if
+    /// the project's conversation with its orchestrator, or its orchestrator, is no longer those (#1358). The engine
+    /// starts afresh from whichever conversation is current when it is asked.
+    func startFresh(project: String, conversation: Int, orchestrator: String) async -> (conversation: Int?, refusal: String?) {
+        guard let row = engine.projects.first(where: { $0.id == project }), row.conversation == conversation, row.orchestratorId == orchestrator else {
+            return (nil, ConversationRequests.sentence("Not started afresh.", Self.freshChanged))
+        }
         do {
-            let result = try await engine.call("projects.startFresh", ["id": project])
+            let result = try await call("projects.startFresh", ["id": project])
             return (result["conversation"]?.intValue, nil)
         } catch {
-            return (nil, ConversationRequests.sentence("Not started afresh.", error.localizedDescription))
+            return (nil, Self.words("Not started afresh.", error))
         }
     }
 
     /// Fork From Last Answer (`EngineSession.fork`): a new conversation that goes on from that entry.
     func fork(at entry: Int) async -> (conversation: Int?, refusal: String?) {
         do {
-            let result = try await engine.call("conversation.fork", ["id": conversationID, "entryId": entry])
+            let result = try await call("conversation.fork", ["id": conversationID, "entryId": entry])
             return (result["id"]?.intValue, nil)
         } catch {
-            return (nil, ConversationRequests.sentence("Not forked.", error.localizedDescription))
+            return (nil, Self.words("Not forked.", error))
         }
     }
 
@@ -99,10 +154,10 @@ struct ConversationMenuRequests {
 
     private func request(_ method: String, _ params: [String: Any], failing: String) async -> String? {
         do {
-            try await engine.call(method, params)
+            try await call(method, params)
             return nil
         } catch {
-            return ConversationRequests.sentence(failing, error.localizedDescription)
+            return Self.words(failing, error)
         }
     }
 }

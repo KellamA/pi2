@@ -9,6 +9,9 @@ import LinkPresentation
 /// summarises the conversation or starts it afresh (`ContextMeter`), and the Conversation menu (`AgentPanelMenu`), with
 /// a sub-chat's Parent, a chat's Web switch, the model and thinking, and Export. On the conversation's own screen, and in
 /// a project's hub over the Chat tab. Only these controls, drawn by pi², act: the transcript page never does.
+///
+/// Every action is bound to the connection its menu was drawn on, and a prompt to the one it was opened on
+/// (`ConversationMenuRequests.channel`): sent only while that connection is still the live one, never kept to go later.
 struct ConversationBarControls: View {
     let conversationID: Int
     /// In a project's hub, which shows the orchestrator's new conversation by itself after Start Fresh; on its own screen,
@@ -16,10 +19,17 @@ struct ConversationBarControls: View {
     var inHub = false
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
-    @State private var asking: Asking?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var prompt: Prompt?
     @State private var note = ""
     @State private var problem: String?
+    /// The transcript exported and shown in the share sheet; the export waited for, which only this screen, still showing
+    /// in the same open session, shows (#1358).
+    @State private var shared: ConversationExportFile?
+    @State private var exporting = ConversationExportHold()
+    @State private var showing = false
     #if DEBUG
     /// The menus' items drawn in a sheet, for a picture: a menu cannot be opened without a tap (`PI2_CONVERSATION_BAR`).
     @State private var picturingMenus = false
@@ -29,23 +39,40 @@ struct ConversationBarControls: View {
     enum Asking: Equatable {
         case summariseWithNote
         case freshContext
-        case freshProject(id: String, orchestrator: String)
+        /// The project's Start Fresh, for this conversation with this orchestrator.
+        case freshProject(id: String, orchestrator: String, conversation: Int, orchestratorID: String)
     }
 
-    private var requests: ConversationMenuRequests { ConversationMenuRequests(engine: session.engine, conversationID: conversationID) }
+    /// A prompt, with the connection it was opened on: its answer is sent on that one or not at all.
+    struct Prompt {
+        let asking: Asking
+        let channel: (any EngineTransport)?
+    }
+
+    private func requests(on channel: (any EngineTransport)?) -> ConversationMenuRequests {
+        ConversationMenuRequests(session: session, conversationID: conversationID, channel: channel)
+    }
+
+    /// Whether the session Face ID opened is open: the gate's own question (`presenceGate`), true with no Mac paired.
+    private var sessionOpen: Bool {
+        guard let link, link.paired else { return true }
+        return link.keyring.session.state == .open
+    }
 
     var body: some View {
         let reading = ConversationMenuReading.of(conversationID, in: session)
+        // The connection the menus are drawn on: what their items are sent on.
+        let channel = ConversationMenuRequests.channel(in: session)
         HStack(spacing: 2) {
             if let meter = reading.meter {
-                meterMenu(reading, meter)
+                meterMenu(reading, meter, channel: channel)
             }
-            conversationMenu(reading)
+            conversationMenu(reading, channel: channel)
         }
         .alert("Summarise earlier messages?", isPresented: asked(.summariseWithNote)) {
             TextField("What should the summary keep? (optional)", text: $note)
             Button("Summarise") {
-                let note = note
+                let note = note, requests = requests(on: prompt?.channel)
                 run { await requests.summarise(note: note) }
             }
             Button("Cancel", role: .cancel) {}
@@ -53,15 +80,15 @@ struct ConversationBarControls: View {
         .alert("Start a fresh context?", isPresented: asked(.freshContext)) {
             TextField("Note to carry over (optional)", text: $note)
             Button("Start Fresh") {
-                let note = note
+                let note = note, requests = requests(on: prompt?.channel)
                 run { await requests.freshContext(note: note) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("The model stops seeing earlier messages. They stay in the conversation for you.")
         }
-        .alert(freshTitle, isPresented: freshAsked, presenting: freshProject) { project in
-            Button("Start Fresh") { startFresh(project) }
+        .alert(freshTitle, isPresented: freshAsked, presenting: prompt) { prompt in
+            Button("Start Fresh") { startFresh(prompt) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text(ConversationMenuReading.freshWords)
@@ -71,19 +98,47 @@ struct ConversationBarControls: View {
         } message: {
             Text(ConversationMenuProblem.message(problem))
         }
+        .sheet(item: $shared) { file in
+            ConversationShareSheet(file: file) { shared = nil }
+                .presentationDetents([.medium, .large])
+                .ignoresSafeArea()
+        }
+        // Start Fresh's question stands only for the conversation and the orchestrator it named: once the Mac has started
+        // afresh, or changed the orchestrator, it is taken down, and the person is told (#1358).
+        .onChange(of: freshStands(reading)) { _, stands in
+            if !stands { withdrawFresh() }
+        }
         .onChange(of: conversationID) {
-            asking = nil
+            if case .freshProject = prompt?.asking { withdrawFresh() } else { prompt = nil }
             note = ""
-            problem = nil
+            exporting.drop()
+            shared = nil
+        }
+        // The share sheet is the session's: taken down at once as the session ends, and an export still awaited is
+        // dropped (#1358).
+        .onChange(of: sessionOpen) { _, open in
+            guard !open else { return }
+            exporting.drop()
+            var instantly = Transaction()
+            instantly.disablesAnimations = true
+            withTransaction(instantly) { shared = nil }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { exporting.drop() }
+        }
+        .onAppear { showing = true }
+        .onDisappear {
+            showing = false
+            exporting.drop()
         }
         #if DEBUG
         .sheet(isPresented: $picturingMenus) {
-            ConversationBarMenusPicture(meter: reading.meter.map { meterItems(reading, $0) }, menu: conversationItems(reading))
+            ConversationBarMenusPicture(meter: reading.meter.map { meterItems(reading, $0, channel: channel) }, menu: conversationItems(reading, channel: channel))
                 .environment(session)
         }
         // Once the conversation's state has come: out of reach too, so that the menus can be pictured saying so.
-        .task(id: reading.owner != nil) {
-            guard reading.owner != nil else { return }
+        .task(id: reading.meter != nil) {
+            guard reading.meter != nil else { return }
             await ConversationBarDebug.run(debugControls)
         }
         #endif
@@ -91,9 +146,9 @@ struct ConversationBarControls: View {
 
     // MARK: The context meter
 
-    private func meterMenu(_ reading: ConversationMenuReading, _ meter: ConversationMenuReading.Meter) -> some View {
+    private func meterMenu(_ reading: ConversationMenuReading, _ meter: ConversationMenuReading.Meter, channel: (any EngineTransport)?) -> some View {
         Menu {
-            meterItems(reading, meter)
+            meterItems(reading, meter, channel: channel)
         } label: {
             ConversationMeterLabel(meter: meter)
         }
@@ -103,32 +158,31 @@ struct ConversationBarControls: View {
     }
 
     @ViewBuilder
-    private func meterItems(_ reading: ConversationMenuReading, _ meter: ConversationMenuReading.Meter) -> some View {
+    private func meterItems(_ reading: ConversationMenuReading, _ meter: ConversationMenuReading.Meter, channel: (any EngineTransport)?) -> some View {
         Section {
             ForEach(meter.lines, id: \.self) { Text($0) }
         }
         Section {
             item("Summarise Earlier Messages", symbol: "arrow.down.right.and.arrow.up.left", refusal: reading.summaryRefusal,
                  otherwise: "The model reads a summary of earlier messages. They stay here for you.") {
+                let requests = requests(on: channel)
                 run { await requests.summarise() }
             }
             item("Summarise With a Note…", symbol: "text.bubble", refusal: reading.summaryRefusal) {
-                note = ""
-                asking = .summariseWithNote
+                ask(.summariseWithNote, on: channel)
             }
             switch reading.fresh {
-            case .project(let id, let orchestrator):
+            case .project(let id, let orchestrator, let conversation, let orchestratorID):
                 item("Start Fresh…", symbol: "plus.bubble", refusal: reading.freshRefusal,
                      otherwise: "A new conversation with the orchestrator. This one is kept, to read.") {
-                    asking = .freshProject(id: id, orchestrator: orchestrator)
+                    ask(.freshProject(id: id, orchestrator: orchestrator, conversation: conversation, orchestratorID: orchestratorID), on: channel)
                 }
             case .context:
                 item("Start Fresh Context…", symbol: "eraser", refusal: reading.freshRefusal) {
-                    note = ""
-                    asking = .freshContext
+                    ask(.freshContext, on: channel)
                 }
                 item("Fork From Last Answer", symbol: "arrow.triangle.branch", refusal: reading.forkRefusal) {
-                    if let entry = reading.lastAnswer { fork(at: entry) }
+                    if let entry = reading.lastAnswer { fork(at: entry, on: channel) }
                 }
             }
         }
@@ -136,9 +190,9 @@ struct ConversationBarControls: View {
 
     // MARK: The Conversation menu
 
-    private func conversationMenu(_ reading: ConversationMenuReading) -> some View {
+    private func conversationMenu(_ reading: ConversationMenuReading, channel: (any EngineTransport)?) -> some View {
         Menu {
-            conversationItems(reading)
+            conversationItems(reading, channel: channel)
         } label: {
             Label("Conversation Menu", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)
@@ -148,32 +202,43 @@ struct ConversationBarControls: View {
     }
 
     @ViewBuilder
-    private func conversationItems(_ reading: ConversationMenuReading) -> some View {
+    private func conversationItems(_ reading: ConversationMenuReading, channel: (any EngineTransport)?) -> some View {
         if !reading.live {
             Section { Text(ConversationMenuReading.notLive) }
         }
         if let parent = reading.parent {
-            Button {
+            // Opening a conversation reads it from the Mac: out of reach, it waits for the Mac.
+            item("Parent", symbol: "arrow.turn.left.up", refusal: reading.live ? nil : ConversationMenuReading.notLive,
+                 otherwise: "The conversation that handed this sub-chat its work") {
                 openRoute(.conversation(parent))
-            } label: {
-                Label("Parent", systemImage: "arrow.turn.left.up")
-                Text("The conversation that handed this sub-chat its work")
             }
             .accessibilityLabel("Parent conversation")
         }
         if let web = reading.web {
-            Toggle(isOn: Binding(get: { web }, set: { on in run { await requests.setWeb(on) } })) {
+            Toggle(isOn: Binding(get: { web }, set: { on in
+                let requests = requests(on: channel)
+                run { await requests.setWeb(on) }
+            })) {
                 Label("Web", systemImage: web ? "globe" : "network.slash")
                 Text(web ? "The assistant can search the web and read pages, from your next message." : "Answers come from what the model already knows.")
             }
             .disabled(!reading.live)
         }
         if let owner = reading.owner {
-            modelSection(reading, owner: owner)
+            modelSection(reading, owner: owner, channel: channel)
+        } else if let why = reading.modelUnavailable {
+            Section {
+                Label {
+                    Text("Model and thinking")
+                    Text(why)
+                } icon: {
+                    Image(systemName: "cpu")
+                }
+            }
         }
         Menu {
             ForEach(ConversationMenuRequests.ExportFormat.allCases) { format in
-                Button(format.menuTitle) { export(format, name: reading.exportName) }
+                Button(format.menuTitle) { export(format, name: reading.exportName, on: channel) }
             }
         } label: {
             Label("Export", systemImage: "square.and.arrow.up")
@@ -183,8 +248,9 @@ struct ConversationBarControls: View {
     }
 
     @ViewBuilder
-    private func modelSection(_ reading: ConversationMenuReading, owner: ConversationMenuReading.ModelOwner) -> some View {
+    private func modelSection(_ reading: ConversationMenuReading, owner: ConversationMenuReading.ModelOwner, channel: (any EngineTransport)?) -> some View {
         let header: String? = if case .agent(_, let name) = owner { "For all of \(name)’s conversations" } else { nil }
+        let requests = requests(on: channel)
         Section {
             ConversationModelMenu(reading: reading) { model in
                 run { await requests.setModel(model, owner: owner) }
@@ -207,26 +273,35 @@ struct ConversationBarControls: View {
         .disabled(refusal != nil)
     }
 
+    private func ask(_ asking: Asking, on channel: (any EngineTransport)?) {
+        note = ""
+        prompt = Prompt(asking: asking, channel: channel)
+    }
+
     private func run(_ request: @escaping @MainActor () async -> String?) {
         Task { @MainActor in
             if let why = await request() { problem = why }
         }
     }
 
-    private func export(_ format: ConversationMenuRequests.ExportFormat, name: String) {
-        let requests = requests
+    private func export(_ format: ConversationMenuRequests.ExportFormat, name: String, on channel: (any EngineTransport)?) {
+        let requests = requests(on: channel)
+        let ticket = exporting.begin()
         Task { @MainActor in
             switch await requests.export(format) {
             case .text(let text):
-                ConversationShare.present(ConversationExportFile(text: text, name: name, format: format))
+                // Shown only by this screen, still showing, in the session that asked, in front (#1358).
+                if exporting.take(ticket, sessionOpen: sessionOpen, showing: showing && scenePhase == .active) {
+                    shared = ConversationExportFile(text: text, name: name, format: format)
+                }
             case .refused(let why):
-                problem = why
+                if exporting.take(ticket, sessionOpen: sessionOpen, showing: showing) { problem = why }
             }
         }
     }
 
-    private func fork(at entry: Int) {
-        let requests = requests
+    private func fork(at entry: Int, on channel: (any EngineTransport)?) {
+        let requests = requests(on: channel)
         Task { @MainActor in
             let forked = await requests.fork(at: entry)
             if let id = forked.conversation {
@@ -237,11 +312,12 @@ struct ConversationBarControls: View {
         }
     }
 
-    private func startFresh(_ project: String, open: Bool = true) {
-        let requests = requests
+    private func startFresh(_ prompt: Prompt, open: Bool = true) {
+        guard case .freshProject(let project, _, let conversation, let orchestratorID) = prompt.asking else { return }
+        let requests = requests(on: prompt.channel)
         let inHub = inHub || !open
         Task { @MainActor in
-            let fresh = await requests.startFresh(project: project)
+            let fresh = await requests.startFresh(project: project, conversation: conversation, orchestrator: orchestratorID)
             if let why = fresh.refusal {
                 problem = why
             } else if !inHub, let id = fresh.conversation {
@@ -251,45 +327,65 @@ struct ConversationBarControls: View {
         }
     }
 
+    /// Whether Start Fresh's open question still names the project's conversation with its orchestrator, and its
+    /// orchestrator; true with no such question open.
+    private func freshStands(_ reading: ConversationMenuReading) -> Bool {
+        guard case .freshProject(let project, _, let conversation, let orchestratorID) = prompt?.asking else { return true }
+        return ConversationMenuReading.freshStands(project: project, conversation: conversation, orchestrator: orchestratorID, in: session.engine.projects)
+    }
+
+    private func withdrawFresh() {
+        prompt = nil
+        problem = ConversationRequests.sentence("Not started afresh.", ConversationMenuRequests.freshChanged)
+    }
+
     #if DEBUG
-    /// The bar's controls, for `PI2_CONVERSATION_BAR`: each does what its item does.
+    /// The bar's controls, for `PI2_CONVERSATION_BAR`: each does what its item does, on the connection live as it is done.
     private var debugControls: ConversationBarDebug.Controls {
         let id = conversationID
         let session = session
         let reading = { ConversationMenuReading.of(id, in: session) }
+        let now = { ConversationMenuRequests(session: session, conversationID: id) }
+        let channel = { ConversationMenuRequests.channel(in: session) }
         return ConversationBarDebug.Controls(
             menus: { picturingMenus = true },
-            summarise: { note in run { await requests.summarise(note: note) } },
-            askSummary: { self.note = ""; asking = .summariseWithNote },
+            summarise: { note in let requests = now(); run { await requests.summarise(note: note) } },
+            askSummary: { ask(.summariseWithNote, on: channel()) },
             freshContext: { note in
-                if let note { run { await requests.freshContext(note: note) } } else { self.note = ""; asking = .freshContext }
+                if let note { let requests = now(); run { await requests.freshContext(note: note) } } else { ask(.freshContext, on: channel()) }
             },
             fresh: { go, open in
-                guard case .project(let project, let orchestrator) = reading().fresh else { return "not the orchestrator's current conversation" }
-                if go { startFresh(project, open: open) } else { asking = .freshProject(id: project, orchestrator: orchestrator) }
+                guard case .project(let project, let orchestrator, let conversation, let orchestratorID) = reading().fresh else {
+                    return "not the orchestrator's current conversation"
+                }
+                let asking = Asking.freshProject(id: project, orchestrator: orchestrator, conversation: conversation, orchestratorID: orchestratorID)
+                if go { startFresh(Prompt(asking: asking, channel: channel()), open: open) } else { ask(asking, on: channel()) }
                 return nil
             },
             fork: {
                 guard let entry = reading().lastAnswer else { return "no finished answer" }
-                fork(at: entry)
+                fork(at: entry, on: channel())
                 return nil
             },
             web: { on in
                 guard reading().web != nil else { return "not a chat" }
+                let requests = now()
                 run { await requests.setWeb(on) }
                 return nil
             },
             model: { modelID in
                 guard let owner = reading().owner, let model = session.engine.allModels.first(where: { $0.id == modelID }) else { return "no such model" }
+                let requests = now()
                 run { await requests.setModel(model.ref, owner: owner) }
                 return nil
             },
             thinking: { level in
                 guard let owner = reading().owner else { return "no model" }
+                let requests = now()
                 run { await requests.setThinking(level, owner: owner) }
                 return nil
             },
-            export: { format in export(format, name: reading().exportName) },
+            export: { format in export(format, name: reading().exportName, on: channel()) },
             parent: {
                 guard let parent = reading().parent else { return "not a sub-chat" }
                 openRoute(.conversation(parent))
@@ -299,20 +395,40 @@ struct ConversationBarControls: View {
     }
     #endif
 
-    private func asked(_ prompt: Asking) -> Binding<Bool> {
-        Binding(get: { asking == prompt }, set: { if !$0, asking == prompt { asking = nil } })
-    }
-
-    private var freshProject: String? {
-        if case .freshProject(let id, _) = asking { id } else { nil }
+    private func asked(_ asking: Asking) -> Binding<Bool> {
+        Binding(get: { prompt?.asking == asking }, set: { if !$0, prompt?.asking == asking { prompt = nil } })
     }
 
     private var freshAsked: Binding<Bool> {
-        Binding(get: { freshProject != nil }, set: { if !$0, freshProject != nil { asking = nil } })
+        Binding(get: { if case .freshProject = prompt?.asking { true } else { false } },
+                set: { if !$0, case .freshProject = prompt?.asking { prompt = nil } })
     }
 
     private var freshTitle: String {
-        if case .freshProject(_, let orchestrator) = asking { "Start a fresh conversation with \(orchestrator)?" } else { "" }
+        if case .freshProject(_, let orchestrator, _, _) = prompt?.asking { "Start a fresh conversation with \(orchestrator)?" } else { "" }
+    }
+}
+
+/// An export waited for (#1358): its answer is shown only if it is still the one waited for, the session that asked is
+/// still open, and the screen that asked still shows. Dropped as the session ends, the screen goes, or pi² goes to the
+/// background, so a transcript that comes after is shown nowhere.
+struct ConversationExportHold: Equatable {
+    private(set) var waiting: UUID?
+
+    mutating func begin() -> UUID {
+        let ticket = UUID()
+        waiting = ticket
+        return ticket
+    }
+
+    mutating func drop() {
+        waiting = nil
+    }
+
+    /// Whether the answer to `ticket` may be shown now; it is taken either way.
+    mutating func take(_ ticket: UUID, sessionOpen: Bool, showing: Bool) -> Bool {
+        defer { if waiting == ticket { waiting = nil } }
+        return waiting == ticket && sessionOpen && showing
     }
 }
 
@@ -408,7 +524,8 @@ enum ConversationMenuProblem {
 
 /// A transcript exported for the share sheet: what the Mac's Export writes to a file, held in memory only. Where it goes
 /// is the person's choice in the share sheet; pi² writes nothing of it on the phone.
-struct ConversationExportFile: Equatable {
+struct ConversationExportFile: Equatable, Identifiable {
+    let id = UUID()
     let text: String
     /// Before its extension.
     let name: String
@@ -431,10 +548,13 @@ struct ConversationExportFile: Equatable {
     }
 }
 
-/// The system's share sheet, over whatever shows now.
-@MainActor
-enum ConversationShare {
-    static func present(_ file: ConversationExportFile) {
+/// The system's share sheet, in a sheet of the bar's own: SwiftUI presents it from the screen that asked, and takes it
+/// down when the bar sets its file to nil, as it does when the session ends (#1358).
+struct ConversationShareSheet: UIViewControllerRepresentable {
+    let file: ConversationExportFile
+    let done: () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
         let configuration = UIActivityItemsConfiguration(itemProviders: [file.itemProvider()])
         // The sheet's header names the file, with a document's icon, as it does for a file shared from Files.
         let header = LPLinkMetadata()
@@ -442,21 +562,20 @@ enum ConversationShare {
         let icon = UIImage(systemName: "doc.text", withConfiguration: UIImage.SymbolConfiguration(pointSize: 60))?
             .withTintColor(.systemGray, renderingMode: .alwaysOriginal)
         header.iconProvider = icon.map { NSItemProvider(object: $0) }
+        let name = file.fileName
         configuration.metadataProvider = { key in
             switch key {
-            case .title: file.fileName
+            case .title: name
             case .linkPresentationMetadata: header
             default: nil
             }
         }
         let sheet = UIActivityViewController(activityItemsConfiguration: configuration)
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive } ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        guard var top = scene?.keyWindow?.rootViewController ?? scene?.windows.first?.rootViewController else { return }
-        while let presented = top.presentedViewController { top = presented }
-        sheet.popoverPresentationController?.sourceView = top.view
-        top.present(sheet, animated: true)
+        sheet.completionWithItemsHandler = { _, _, _, _ in done() }
+        return sheet
     }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 /// Above a conversation begun with Start Fresh, and above the one it followed: the link to the other (docs/projects.md,
@@ -471,14 +590,17 @@ struct ConversationFreshLinks: View {
         let engine = session.engine
         let summary = engine.conversations.first { $0.id == conversationID }
         let links = ConversationMenuReading.links(conversationID, summary: summary, conversations: engine.conversations, archived: engine.archived)
+        // Opening a conversation reads it from the Mac: out of reach, Open waits for the Mac, and says so.
+        let live = HubRequests.isLive(session)
         if !links.isEmpty {
             VStack(spacing: 6) {
                 ForEach(links) { link in
-                    ConversationNote(text: link.text, symbol: link.symbol, tint: Color.secondary) {
+                    ConversationNote(text: live ? link.text : "\(link.text). \(ConversationMenuReading.notLive)", symbol: link.symbol, tint: Color.secondary) {
                         Button("Open") { openRoute(.conversation(link.id)) }
                             .buttonStyle(.bordered)
+                            .disabled(!live)
                             .accessibilityLabel("Open: \(link.text)")
-                            .accessibilityHint(link.hint)
+                            .accessibilityHint(live ? link.hint : ConversationMenuReading.notLive)
                     }
                 }
             }

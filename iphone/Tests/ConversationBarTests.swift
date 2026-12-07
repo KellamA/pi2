@@ -68,6 +68,16 @@ struct ConversationBarTests {
         )
     }
 
+    /// A session on `transport`, once the client is connected and the projects event has come.
+    private func connected(_ transport: any EngineTransport, as connection: AppSession.Connection = .connected(.home)) async throws -> AppSession {
+        let session = AppSession()
+        session.start(transport, as: connection)
+        let end = Date(timeIntervalSinceNow: 30)
+        while session.engine.status != .connected || session.engine.projects.isEmpty, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(session.engine.status == .connected)
+        return session
+    }
+
     // MARK: The context meter
 
     @Test func theMeterSaysWhatTheMacsSays() throws {
@@ -91,7 +101,7 @@ struct ConversationBarTests {
     @Test func startFreshIsTheProjectsForItsCurrentConversation() throws {
         let current = try summary(9, #","projectId":"p-1","orchestrator":"current""#)
         var bar = try reading(state: state(), conversations: [current])
-        #expect(bar.fresh == .project(id: "p-1", orchestrator: "Orchestrator"))
+        #expect(bar.fresh == .project(id: "p-1", orchestrator: "Orchestrator", conversation: 9, orchestratorID: "orch"))
         #expect(bar.freshRefusal == nil)
         #expect(bar.summaryRefusal == nil)
 
@@ -245,6 +255,182 @@ struct ConversationBarTests {
         #expect(ConversationMenuProblem.message("Not summarised.") == "")
     }
 
+    // MARK: Put away (#1358's review, point 1)
+
+    /// An archived project conversation is still its project's: its model is its agent's, never one of its own; and what
+    /// the engine refuses in the Archive is said, not offered. Export stays.
+    @Test func anArchivedConversationKeepsItsAgentsModelAndIsNotStartedAfreshOrForked() throws {
+        let answer = try decode(Item.self, #"{"id":71,"kind":"assistant","text":"Done.","stop":"stop"}"#)
+        let forgeState = try state(#""agent":{"model":null,"thinkingLevel":null,"cwd":"/p","access":"ask","agentId":"forge","parent":null},"archived":true"#)
+        let archived = try decode(ArchivedConversation.self, #"{"id":30,"title":"Old work","archivedAt":0,"agentId":"forge","subChats":0,"parent":null,"parentTitle":null,"projectId":"p-1"}"#)
+        var bar = try reading(30, state: forgeState, items: [answer], conversations: [], archived: [archived])
+        #expect(bar.owner == .agent(id: "forge", name: "Forge"))
+        #expect(bar.modelUnavailable == nil)
+        #expect(bar.freshRefusal == ConversationMenuReading.archivedWords)
+        #expect(bar.forkRefusal == ConversationMenuReading.archivedWords)
+        #expect(bar.summaryRefusal == ConversationMenuReading.archivedWords)
+        #expect(bar.exportName == "Old work")
+
+        // Its agent gone: no model is offered rather than one of the conversation's own, and the menu says why.
+        let gone = try decode(ArchivedConversation.self, #"{"id":30,"title":"Old work","archivedAt":0,"agentId":"gone","subChats":0,"parent":null,"parentTitle":null,"projectId":"p-1"}"#)
+        let goneState = try state(#""agent":{"model":null,"thinkingLevel":null,"cwd":"/p","access":"ask","agentId":"gone","parent":null},"archived":true"#)
+        bar = try reading(30, state: goneState, conversations: [], archived: [gone])
+        #expect(bar.owner == nil)
+        #expect(bar.modelUnavailable == ConversationMenuReading.agentUnknown)
+
+        // A sub-chat of an archived conversation is in no list; its state says it is put away.
+        bar = try reading(338, state: forgeState, items: [answer], conversations: [])
+        #expect(bar.freshRefusal == ConversationMenuReading.archivedWords)
+        #expect(bar.forkRefusal == ConversationMenuReading.archivedWords)
+
+        // A side chat put away: not forked, its model pi²'s, no web switch.
+        let side = try decode(ArchivedConversation.self, #"{"id":40,"title":"Aside","archivedAt":0,"agentId":"orch","subChats":0,"parent":null,"parentTitle":null,"sideChat":{"projectId":"p-1"}}"#)
+        bar = try reading(40, state: state(#""archived":true,"web":true"#), items: [answer], conversations: [], archived: [side])
+        #expect(bar.forkRefusal == ConversationMenuReading.sideChatFork)
+        #expect(bar.owner == nil)
+        #expect(bar.modelUnavailable == ConversationMenuReading.sideChatModel)
+        #expect(bar.web == nil)
+
+        // A conversation of an archived project is not forked either, as the engine refuses it.
+        let forge = try summary(31, #","agentId":"forge","projectId":"p-1""#)
+        bar = try reading(31, state: state(), items: [answer], conversations: [forge], projects: [project(archived: true)])
+        #expect(bar.forkRefusal == ConversationMenuReading.projectArchived)
+    }
+
+    // MARK: The connection an action was asked on (point 2)
+
+    /// A request goes only on the connection its menu or prompt was opened on, while that is the live one: not on a
+    /// connection that came after it, not while the Mac is out of reach, not to the phone's kept copy, and nothing is kept.
+    @Test func anActionIsSentOnlyOnTheConnectionItWasAskedOn() async throws {
+        let first = BarRecordingTransport()
+        let session = try await connected(first)
+        let channel = try #require(ConversationMenuRequests.channel(in: session))
+        #expect(channel === first)
+        let asked = ConversationMenuRequests(session: session, conversationID: 9, channel: channel)
+        #expect(await asked.summarise() == nil)
+        #expect(first.sent.map(\.method) == ["conversation.compact"])
+
+        // The Mac out of reach, on the same transport: refused, nothing sent.
+        session.connection = .outOfReach(lastSeen: nil)
+        #expect(ConversationMenuRequests.channel(in: session) == nil)
+        #expect(await asked.summarise() == "Not summarised. \(ConversationMenuRequests.notOnItsConnection)")
+        #expect(await asked.freshContext(note: "n") == "Not started afresh. \(ConversationMenuRequests.notOnItsConnection)")
+        #expect(await asked.export(.markdown) == .refused("Not exported. \(ConversationMenuRequests.notOnItsConnection)"))
+        #expect(first.sent.count == 1)
+
+        // Another connection now: what was asked on the first is not sent on it.
+        let second = BarRecordingTransport()
+        session.start(second, as: .connected(.relay))
+        let end = Date(timeIntervalSinceNow: 30)
+        while session.engine.status != .connected || session.engine.transport !== second, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(ConversationMenuRequests.channel(in: session) === second)
+        #expect(await asked.setWeb(false) == "The web was not turned off. \(ConversationMenuRequests.notOnItsConnection)")
+        #expect(await asked.startFresh(project: "p-1", conversation: 9, orchestrator: "orchestrator-1").refusal
+                == "Not started afresh. \(ConversationMenuRequests.notOnItsConnection)")
+        #expect(await asked.fork(at: 72).refusal == "Not forked. \(ConversationMenuRequests.notOnItsConnection)")
+        #expect(second.sent.isEmpty && first.sent.count == 1)
+        // Asked with no live connection at all: refused.
+        #expect(await ConversationMenuRequests(session: session, conversationID: 9, channel: nil).summarise() != nil)
+        #expect(second.sent.isEmpty)
+
+        // The phone's kept copy is never a connection to send on, whatever the bar says: nothing reaches it to be kept.
+        var writes = 0
+        let cached = CachedTransport(StateCache()) { _, _ in
+            writes += 1
+            return .refused("kept")
+        }
+        let away = AppSession()
+        away.start(cached, as: .connected(.home))
+        #expect(ConversationMenuRequests.channel(in: away) == nil)
+        let fromCache = ConversationMenuRequests(session: away, conversationID: 9, channel: cached)
+        #expect(await fromCache.summarise() != nil)
+        #expect(await fromCache.setModel(ModelRef(provider: "demo", modelId: "demo-1"), owner: .conversation) != nil)
+        #expect(writes == 0)
+    }
+
+    // MARK: Start Fresh's question (point 3)
+
+    /// Start Fresh is asked for one conversation with one orchestrator: confirmed once either has changed, nothing is sent.
+    @Test func startFreshIsSentOnlyForTheConversationItAskedAbout() async throws {
+        let transport = BarRecordingTransport()
+        let session = try await connected(transport)
+        let requests = ConversationMenuRequests(session: session, conversationID: 9)
+        #expect(ConversationMenuReading.freshStands(project: "p-1", conversation: 9, orchestrator: "orchestrator-1", in: session.engine.projects))
+        #expect(!ConversationMenuReading.freshStands(project: "p-1", conversation: 9, orchestrator: "someone-else", in: session.engine.projects))
+        #expect(!ConversationMenuReading.freshStands(project: "p-2", conversation: 9, orchestrator: "orchestrator-1", in: session.engine.projects))
+
+        // Another orchestrator than the one asked about: refused here.
+        let other = await requests.startFresh(project: "p-1", conversation: 9, orchestrator: "someone-else")
+        #expect(other.refusal == "Not started afresh. \(ConversationMenuRequests.freshChanged)")
+        // The Mac started afresh meanwhile: the question was for conversation 9, which is no longer the current one.
+        transport.startedFresh(12)
+        let end = Date(timeIntervalSinceNow: 30)
+        while session.engine.projects.first?.conversation != 12, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!ConversationMenuReading.freshStands(project: "p-1", conversation: 9, orchestrator: "orchestrator-1", in: session.engine.projects))
+        let stale = await requests.startFresh(project: "p-1", conversation: 9, orchestrator: "orchestrator-1")
+        #expect(stale.refusal == "Not started afresh. \(ConversationMenuRequests.freshChanged)")
+        #expect(transport.sent.isEmpty)
+        // Asked about the conversation that is current now, it goes.
+        #expect(await requests.startFresh(project: "p-1", conversation: 12, orchestrator: "orchestrator-1").refusal == nil)
+        #expect(transport.sent.map(\.method) == ["projects.startFresh"])
+    }
+
+    // MARK: The export's share sheet (point 4)
+
+    /// An exported transcript is shown only for the export still awaited, in the session that asked, on the screen that
+    /// asked: one that comes after the session ended, the screen went or another export was asked for is shown nowhere.
+    @Test func anExportIsShownOnlyInTheSessionAndOnTheScreenThatAskedForIt() {
+        var hold = ConversationExportHold()
+        var ticket = hold.begin()
+        var shown = hold.take(ticket, sessionOpen: true, showing: true)
+        #expect(shown)
+        shown = hold.take(ticket, sessionOpen: true, showing: true)
+        #expect(!shown, "an answer is shown once")
+
+        ticket = hold.begin()
+        hold.drop() // the session ended, the screen went, or pi² went to the background
+        shown = hold.take(ticket, sessionOpen: true, showing: true)
+        #expect(!shown)
+
+        ticket = hold.begin()
+        shown = hold.take(ticket, sessionOpen: false, showing: true)
+        #expect(!shown, "the session that asked has ended")
+        ticket = hold.begin()
+        shown = hold.take(ticket, sessionOpen: true, showing: false)
+        #expect(!shown, "the screen that asked no longer shows")
+
+        let older = hold.begin()
+        let newer = hold.begin()
+        shown = hold.take(older, sessionOpen: true, showing: true)
+        #expect(!shown, "a later export was asked for")
+        shown = hold.take(newer, sessionOpen: true, showing: true)
+        #expect(shown)
+    }
+
+    // MARK: The export's name (point 5)
+
+    @Test func anExportsNameIsOneFileNameOfBoundedBytes() {
+        let pathLike = ConversationMenuReading.exportName("../../etc/passwd")
+        #expect(!pathLike.contains("/") && !pathLike.hasPrefix("."))
+        #expect(pathLike == "-..-etc-passwd")
+        #expect(ConversationMenuReading.exportName(#"C:\Users\x"#) == "C--Users-x")
+
+        let title = String(repeating: "会話の記録", count: 30)
+        let long = ConversationMenuReading.exportName(title)
+        #expect(long.utf8.count <= ConversationMenuReading.exportNameBytes)
+        #expect(long.utf8.count > ConversationMenuReading.exportNameBytes - 4, "cut at the last whole letter that fits")
+        #expect(title.hasPrefix(long))
+        let emoji = ConversationMenuReading.exportName(String(repeating: "👩‍👩‍👧‍👦", count: 20))
+        #expect(emoji.utf8.count <= ConversationMenuReading.exportNameBytes && !emoji.isEmpty)
+        #expect(emoji.allSatisfy { $0 == "👩‍👩‍👧‍👦" }, "no family is cut in half")
+
+        #expect(ConversationMenuReading.exportName(".....") == "Conversation")
+        #expect(ConversationMenuReading.exportName(" . .hidden") == "hidden")
+        #expect(ConversationMenuReading.exportName("Plan\u{0}\u{7}\nnext") == "Plan   next")
+        #expect(ConversationMenuReading.exportName("\u{1B}[31mred").unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) })
+        #expect(ConversationMenuReading.exportName("invoice\u{202E}fdp.exe") == "invoicefdp.exe", "no mark turns the name right to left")
+    }
+
     // MARK: The demo
 
     /// The demo answers the bar's export and a chat's web switch as the engine does, and says what it does not do.
@@ -268,13 +454,13 @@ struct ConversationBarTests {
         let chat = try #require(try await engine.call("conversation.create", ["chat": true])["id"]?.intValue)
         engine.openConversation(chat)
         #expect(try await eventually { engine.open[chat]?.state?.web == true })
-        let chatBar = ConversationMenuRequests(engine: engine, conversationID: chat)
+        let chatBar = ConversationMenuRequests(session: session, conversationID: chat)
         #expect(await chatBar.setWeb(false) == nil)
         #expect(try await eventually { engine.open[chat]?.state?.web == false })
-        #expect(await ConversationMenuRequests(engine: engine, conversationID: 338).setWeb(false) == "The web was not turned off. Only a chat has a web switch")
+        #expect(await ConversationMenuRequests(session: session, conversationID: 338).setWeb(false) == "The web was not turned off. Only a chat has a web switch")
 
         // The transcript, with its title, the person's words and the agent's.
-        let bar = ConversationMenuRequests(engine: engine, conversationID: 338)
+        let bar = ConversationMenuRequests(session: session, conversationID: 338)
         guard case .text(let markdown) = await bar.export(.markdown) else { Issue.record("not exported"); return }
         #expect(markdown.hasPrefix("# Time the walkthrough\n"))
         #expect(markdown.contains("## You"))
@@ -292,12 +478,8 @@ struct ConversationBarTests {
 
     @Test func eachItemSendsWhatTheMacSends() async throws {
         let transport = BarRecordingTransport()
-        let session = AppSession()
-        session.start(transport, as: .connected(.home))
-        let end = Date(timeIntervalSinceNow: 30)
-        while session.engine.status != .connected, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
-        try #require(session.engine.status == .connected)
-        let requests = ConversationMenuRequests(engine: session.engine, conversationID: 9)
+        let session = try await connected(transport)
+        let requests = ConversationMenuRequests(session: session, conversationID: 9)
 
         transport.results["conversation.export"] = ["text": "# Plan the launch"]
         #expect(await requests.export(.markdown) == .text("# Plan the launch"))
@@ -305,7 +487,7 @@ struct ConversationBarTests {
         #expect(await requests.summarise(note: "Keep the dates") == nil)
         #expect(await requests.freshContext(note: "Carry the plan") == nil)
         transport.results["projects.startFresh"] = ["conversation": 12]
-        let fresh = await requests.startFresh(project: "p-1")
+        let fresh = await requests.startFresh(project: "p-1", conversation: 9, orchestrator: "orchestrator-1")
         #expect(fresh.conversation == 12 && fresh.refusal == nil)
         transport.results["conversation.fork"] = ["id": 40]
         #expect(await requests.fork(at: 72).conversation == 40)
@@ -344,7 +526,7 @@ struct ConversationBarTests {
         #expect(await requests.export(.json) == .refused("Not exported. Refused for the test."))
         #expect(await requests.summarise() == "Not summarised. Refused for the test.")
         #expect(await requests.freshContext(note: "") == "Not started afresh. Refused for the test.")
-        #expect(await requests.startFresh(project: "p-1").refusal == "Not started afresh. Refused for the test.")
+        #expect(await requests.startFresh(project: "p-1", conversation: 9, orchestrator: "orchestrator-1").refusal == "Not started afresh. Refused for the test.")
         #expect(await requests.fork(at: 72).refusal == "Not forked. Refused for the test.")
         #expect(await requests.setWeb(true) == "The web was not turned on. Refused for the test.")
         #expect(await requests.setModel(opus, owner: .conversation) == "The model was not changed. Refused for the test.")
@@ -365,9 +547,22 @@ private final class BarRecordingTransport: EngineTransport {
     private(set) var sent: [Request] = []
     private var handler: (@MainActor (EngineTransportEvent) -> Void)?
 
+    /// Sends the projects event as the engine does: project p-1, its conversation 9 with orchestrator-1.
     func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
         self.handler = handler
-        Task { @MainActor [weak self] in self?.handler?(.ready) }
+        var line = (try? JSONSerialization.data(withJSONObject: ["event": "projects", "projects": [HubRecordingTransport.projectJSON(conversation: 9)]])) ?? Data()
+        line.append(0x0A)
+        Task { @MainActor [weak self] in
+            self?.handler?(.ready)
+            self?.handler?(.received(line))
+        }
+    }
+
+    /// Sends the projects event again, with project p-1's conversation now `conversation`, as after Start Fresh.
+    func startedFresh(_ conversation: Int) {
+        var line = (try? JSONSerialization.data(withJSONObject: ["event": "projects", "projects": [HubRecordingTransport.projectJSON(conversation: conversation)]])) ?? Data()
+        line.append(0x0A)
+        handler?(.received(line))
     }
 
     func send(_ data: Data) {

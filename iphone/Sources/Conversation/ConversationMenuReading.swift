@@ -20,8 +20,10 @@ struct ConversationMenuReading: Equatable {
 
     /// Start Fresh, as the meter offers it.
     enum Fresh: Equatable {
-        /// The orchestrator's current conversation: the project's Start Fresh… (`projects.startFresh`, after asking).
-        case project(id: String, orchestrator: String)
+        /// The orchestrator's current conversation: the project's Start Fresh… (`projects.startFresh`, after asking). The
+        /// conversation and the orchestrator it is for are remembered with the question, which is not answered for
+        /// another (#1358).
+        case project(id: String, orchestrator: String, conversation: Int, orchestratorID: String)
         /// Any other: a fresh context of this conversation (`conversation.reset`), and Fork From Last Answer.
         case context
     }
@@ -56,6 +58,9 @@ struct ConversationMenuReading: Equatable {
     /// A chat's web switch; nil for any other conversation.
     var web: Bool?
     var owner: ModelOwner?
+    /// Why the model and thinking are not offered here, when the conversation has a state and still is not given them:
+    /// a side chat's are pi²'s, and a project's conversation whose agent is not known is not given a model of its own.
+    var modelUnavailable: String?
     /// The model ticked in the list: the agent's own (nil for the app's default), or the conversation's.
     var selectedModel: ModelRef?
     /// The model's name as the menu says it ("Opus 5.5"), the app default's for an agent with none.
@@ -69,6 +74,14 @@ struct ConversationMenuReading: Equatable {
 
     /// Said by every control while the Mac cannot be reached, as the phone's other controls say it.
     static let notLive = "Your Mac can’t be reached right now."
+    /// The engine's words for what it refuses in a conversation put away (`refuseIfPutAway`), a side chat
+    /// (`SIDE_CHAT_REFUSALS`) and an archived project (`PROJECT_ARCHIVED`).
+    static let archivedWords = "This conversation is archived. Restore it to carry on."
+    static let sideChatFork = "A side chat cannot be forked."
+    static let sideChatModel = "A side chat’s model and tools are set by pi²."
+    static let projectArchived = "This project is archived. Restore it first."
+    /// A project's conversation whose agent this iPhone does not know: its model is its agent's, which cannot be named.
+    static let agentUnknown = "This conversation’s agent isn’t among your Mac’s agents now, so its model and thinking can’t be changed here."
 
     /// The Mac's words for Start Fresh's confirmation (`ProjectHubView.freshWords`).
     static let freshWords = "The new conversation begins with the project as it stands: who is working, what waits for you, the reports not yet read and the work. It has the project’s rules and notes, as every conversation in the project does, but not this conversation’s messages. Work handed out and not yet reported goes on, and reports to the new one.\n\nThis conversation is kept and can be read, linked from the new one, but takes no more messages."
@@ -84,6 +97,9 @@ struct ConversationMenuReading: Equatable {
         let summary = conversations.first { $0.id == conversationID }
         let archivedRow = archived.first { $0.id == conversationID }
         let chat = summary?.isChat == true || archivedRow?.isChat == true || state?.chat == true
+        // Put away: in the Archive, or a sub-chat of a conversation that is (its state says so).
+        let putAway = archivedRow != nil || state?.archived == true
+        let sideChat = archivedRow?.sideChat != nil || state?.sideChat != nil
 
         if let state {
             reading.meter = meter(state)
@@ -93,20 +109,31 @@ struct ConversationMenuReading: Equatable {
         let earlier = summary?.orchestrator == "earlier" ? "This is an earlier conversation with the orchestrator. Write in the current one." : nil
         reading.summaryRefusal = live ? earlier
             ?? (state?.compacting == true ? "Earlier messages are being summarised now." : nil)
-            ?? (state?.archived == true || archivedRow != nil ? "This conversation is archived. Restore it to carry on." : nil)
+            ?? (putAway ? archivedWords : nil)
             : notLive
 
-        let project = projectID(of: summary, in: conversations).flatMap { id in projects.first { $0.id == id } }
-        if summary?.orchestrator == "current", let project {
+        let agentID = summary?.runsAs ?? summary?.agentId ?? archivedRow?.agentId ?? state?.agent.agentId
+        let agent = agents.first(where: { $0.id == agentID }) ?? agents.first(where: { $0.id == summary?.agentId })
+        // The project, from the library, the Archive's own row, or the agent's, so that a conversation put away is still
+        // known as the project's (#1358).
+        let projectID = projectID(of: summary, in: conversations) ?? archivedRow?.projectId
+            ?? archivedRow?.parent.flatMap { parent in conversations.first { $0.id == parent }?.projectId } ?? agent?.projectId
+        let project = projectID.flatMap { id in projects.first { $0.id == id } }
+        if summary?.orchestrator == "current", let project, let current = project.conversation {
             let name = agents.first { $0.id == project.orchestratorId }?.name ?? "the orchestrator"
-            reading.fresh = .project(id: project.id, orchestrator: name)
+            reading.fresh = .project(id: project.id, orchestrator: name, conversation: current, orchestratorID: project.orchestratorId)
             reading.freshRefusal = live ? projectFreshRefusal(project, state: state, conversations: conversations, inbox: inbox, outgoing: outgoing) : notLive
         } else {
             reading.fresh = .context
-            reading.freshRefusal = live ? earlier : notLive
+            // The engine refuses a fresh context in a conversation put away, and a fork of one, of a side chat, or in an
+            // archived project: said before either is chosen.
+            reading.freshRefusal = live ? earlier ?? (putAway ? archivedWords : nil) : notLive
             reading.lastAnswer = items.last { $0.kind == "assistant" && $0.stop == "stop" }?.id
             // A project has one conversation with its orchestrator, which Start Fresh begins again (6.5).
             reading.forkRefusal = !live ? notLive
+                : sideChat ? sideChatFork
+                : putAway ? archivedWords
+                : project?.archivedAt != nil ? projectArchived
                 : summary?.orchestrator != nil ? "A project has one conversation with its orchestrator. To begin it again, use Start Fresh…"
                 : reading.lastAnswer == nil ? "There is no finished answer to fork from yet." : nil
         }
@@ -114,24 +141,34 @@ struct ConversationMenuReading: Equatable {
         // The list knows a sub-chat's parent; for a sub-chat of an archived conversation, its state does.
         reading.parent = summary?.parent.flatMap { parent in conversations.first { $0.id == parent }?.id } ?? state?.agent.parent
 
-        if chat { reading.web = state?.web }
+        if chat, !sideChat { reading.web = state?.web }
 
-        let agentID = summary?.runsAs ?? summary?.agentId ?? archivedRow?.agentId ?? state?.agent.agentId
-        if project != nil, !chat, let agent = agents.first(where: { $0.id == agentID }) ?? agents.first(where: { $0.id == summary?.agentId }) {
+        if sideChat {
+            // Configure is refused for a side chat: its model and tools are pi²'s.
+            if state != nil { reading.modelUnavailable = sideChatModel }
+        } else if !chat, projectID != nil, agent == nil {
+            // A project's conversation runs on its agent's model. Choosing one for the conversation itself would take it
+            // out of following its agent (`ownModel`), so nothing is offered rather than that.
+            if state != nil { reading.modelUnavailable = agentUnknown }
+        } else if !chat, projectID != nil, let agent {
             reading.owner = .agent(id: agent.id, name: agent.name)
             reading.selectedModel = agent.model
             let current = models.first { $0.ref == (agent.model ?? defaultModel) }
             reading.modelName = current?.name ?? agent.model?.modelId ?? defaultModel?.modelId ?? "None"
             reading.thinkingLevels = current?.thinkingLevels ?? []
             reading.thinkingLevel = agent.thinkingLevel
-        } else if let agent = state?.agent {
-            // Left out until the conversation's state has come, as the Mac leaves its menu out (#502).
+        } else if !chat, agent == nil {
+            // Whose conversation it is cannot be told: no model is offered rather than one of its own.
+            if state != nil { reading.modelUnavailable = agentUnknown }
+        } else if let info = state?.agent {
+            // A chat, or a conversation outside projects: its own. Left out until the conversation's state has come, as
+            // the Mac leaves its menu out (#502).
             reading.owner = .conversation
-            reading.selectedModel = agent.model
-            let current = agent.model.flatMap { ref in models.first { $0.ref == ref } }
-            reading.modelName = current?.name ?? agent.model?.modelId ?? "Model"
+            reading.selectedModel = info.model
+            let current = info.model.flatMap { ref in models.first { $0.ref == ref } }
+            reading.modelName = current?.name ?? info.model?.modelId ?? "Model"
             reading.thinkingLevels = current?.thinkingLevels ?? []
-            reading.thinkingLevel = agent.thinkingLevel
+            reading.thinkingLevel = info.thinkingLevel
         }
 
         let title = ConversationNames.given(summary?.title) ?? ConversationNames.given(archivedRow?.title) ?? ConversationNames.given(state?.title)
@@ -186,15 +223,42 @@ struct ConversationMenuReading: Equatable {
         return nil
     }
 
+    /// Whether Start Fresh's question, asked for `conversation` with `orchestrator`, still stands for the project as the
+    /// Mac now lists it: the same conversation with its orchestrator, and the same orchestrator (#1358).
+    static func freshStands(project: String, conversation: Int, orchestrator: String, in projects: [ProjectRow]) -> Bool {
+        guard let row = projects.first(where: { $0.id == project }) else { return false }
+        return row.conversation == conversation && row.orchestratorId == orchestrator
+    }
+
     /// The project a conversation belongs to, or its parent's for a sub-chat, as the conversation's screen reads it.
     static func projectID(of summary: ConversationSummary?, in conversations: [ConversationSummary]) -> String? {
         summary?.projectId ?? summary?.parent.flatMap { parent in conversations.first { $0.id == parent }?.projectId }
     }
 
-    /// "Plan for Friday", as the Mac's save panel names the file: the title's first 60 characters, no slash.
+    /// The most bytes of UTF-8 an export's suggested name has before its extension: well inside the 255 a file's name may
+    /// have on the phone's and the Mac's disks, whatever letters the title is in.
+    static let exportNameBytes = 120
+
+    /// "Plan for Friday", as the Mac's save panel names the file: the title's first 60 characters, with no slash,
+    /// backslash or colon, no control character, no dot or space at its start, and at most `exportNameBytes` bytes, cut
+    /// between letters; "Conversation" when nothing is left.
     static func exportName(_ title: String?) -> String {
-        let name = title ?? "Conversation"
-        return String(name.prefix(60)).replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        var name = String((title ?? "").prefix(60))
+        // Control characters (Cc) and line breaks become spaces; the marks that turn text right to left, which could make a
+        // name read as another extension, go. Joiners stay: emoji and some scripts need them.
+        name = String(String.UnicodeScalarView(name.unicodeScalars.compactMap { scalar -> Unicode.Scalar? in
+            if (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value) { return nil }
+            if scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar) { return " " }
+            return "/\\:".unicodeScalars.contains(scalar) ? "-" : scalar
+        }))
+        name = String(name.drop { $0 == "." || $0.isWhitespace })
+        var cut = ""
+        for character in name {
+            guard cut.utf8.count + String(character).utf8.count <= exportNameBytes else { break }
+            cut.append(character)
+        }
+        cut = cut.trimmingCharacters(in: .whitespaces)
+        return cut.isEmpty ? "Conversation" : cut
     }
 
     /// A conversation with a project's orchestrator begun with Start Fresh, and the one it followed, each linking to the

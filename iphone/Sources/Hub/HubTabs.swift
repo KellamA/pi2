@@ -76,8 +76,8 @@ struct HubChatTab: View {
     static func barControls(_ project: ProjectRow, shown: Bool) -> some ToolbarContent {
         if shown, let id = project.conversation {
             ToolbarItem(placement: .topBarTrailing) {
+                // Kept as the conversation changes (Start Fresh), so that a question it had open is taken down saying so.
                 ConversationBarControls(conversationID: id, inHub: true)
-                    .id(id)
             }
         }
     }
@@ -113,9 +113,24 @@ struct HubTitle: View {
         let reading = ConversationMenuReading.orchestrator(
             of: project, live: HubRequests.isLive(session), agents: engine.allAgents, models: engine.allModels, defaultModel: engine.defaultModel
         )
+        // The title is drawn as it is, so the bar gives it the room between its buttons and it is cut short there; the menu
+        // lies over it, the size it is, and opens with a tap on it (#1358).
+        title(engine)
+            .overlay {
+                menu(reading)
+            }
+            .alert(ConversationMenuProblem.title(problem), isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(ConversationMenuProblem.message(problem))
+            }
+    }
+
+    private func menu(_ reading: ConversationMenuReading?) -> some View {
         Menu {
             if let reading, let owner = reading.owner, case .agent(_, let name) = owner {
-                let requests = ConversationMenuRequests(engine: engine, conversationID: reading.conversationID)
+                // Bound to the connection the menu is drawn on: sent on it or not at all (#1358).
+                let requests = ConversationMenuRequests(session: session, conversationID: reading.conversationID)
                 if !reading.live {
                     Section { Text(ConversationMenuReading.notLive) }
                 }
@@ -130,17 +145,11 @@ struct HubTitle: View {
                 }
             }
         } label: {
-            title(engine)
+            Color.clear
+                .contentShape(Rectangle())
         }
-        // The bar's title, in the title's colours rather than the accent a button in the bar takes.
-        .tint(Color.primary)
         .disabled(reading == nil)
-        .accessibilityHint("The orchestrator’s model and thinking")
-        .alert(ConversationMenuProblem.title(problem), isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(ConversationMenuProblem.message(problem))
-        }
+        .accessibilityLabel("\(project.name): the orchestrator’s model and thinking")
     }
 
     private func change(_ request: @escaping @MainActor () async -> String?) {
@@ -167,6 +176,7 @@ struct HubTitle: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             if let week {
                 ProgressView(value: week.usedPercent, total: 100)

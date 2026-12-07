@@ -37,13 +37,19 @@ enum ConversationBarDebug {
     static let steps = (ProcessInfo.processInfo.environment["PI2_CONVERSATION_BAR"] ?? "").split(separator: "|").map(String.init)
     @MainActor private static var done = false
 
-    /// Runs the steps once in the app's life, a second apart, on the first bar that can.
+    /// Runs the steps once in the app's life, a second apart, on the first bar that can. Stops, saying so, when the bar's
+    /// task is cancelled (the bar went away), rather than doing the rest on a bar that is gone.
     @MainActor
     static func run(_ controls: Controls) async {
         guard !steps.isEmpty, !done else { return }
         done = true
-        try? await Task.sleep(for: .seconds(1))
-        for step in steps {
+        for (index, step) in steps.enumerated() {
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                log.notice("bar: stopped before \(step, privacy: .public), its bar gone; \(steps.count - index) steps not done")
+                return
+            }
             let (name, argument) = step.firstIndex(of: ":").map { (String(step[..<$0]), String(step[step.index(after: $0)...])) } ?? (step, nil)
             var why: String?
             switch name {
@@ -63,7 +69,6 @@ enum ConversationBarDebug {
             default: why = "unknown step"
             }
             log.notice("bar \(step, privacy: .public): \(why ?? "done", privacy: .public)")
-            try? await Task.sleep(for: .seconds(1))
         }
     }
 }
