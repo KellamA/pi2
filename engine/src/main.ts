@@ -500,14 +500,14 @@ async function forTeams<Agent extends { tools: readonly ToolRegistration[]; call
  * feature gives one, so that the input is taken exactly as before. `person`: the app's own connection (`mayAnswer`) or a
  * paired device's session, which says whether its request came through the mailbox.
  */
-async function inputGate(client: Client | undefined, id: number): Promise<((tx: Tx) => Promise<void>) | undefined> {
+async function inputGate(client: Client | undefined, id: number, kind: "submit" | "continue"): Promise<((tx: Tx) => Promise<void>) | undefined> {
 	const gates = host.features.filter((feature) => feature.submitGate !== undefined);
 	if (gates.length === 0) return undefined;
 	const from =
 		client?.device !== undefined ? { person: true, device: { mailbox: client.device.session === "mailbox" } } : { person: client !== undefined && (await mayAnswer(client)).allowed };
 	return async (tx) => {
 		for (const feature of gates) {
-			const refused = await feature.submitGate!(tx, id, from);
+			const refused = await feature.submitGate!(tx, id, from, kind);
 			if (refused !== undefined) throw new Error(refused);
 		}
 	};
@@ -1429,7 +1429,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		// the commit that takes it (orchestrator.ts). Anywhere else the message is taken as it always was. A feature's gate on
 		// who it is from (`submitGate`), where one is given, is asked in the same commit, before it is taken.
 		const tell = tellOrchestrator(params.id as number);
-		const gate = await inputGate(client, conv.id as unknown as number);
+		const gate = await inputGate(client, conv.id as unknown as number, "submit");
 		const submission =
 			tell === undefined && gate === undefined
 				? await conv.submit(draft, context)
@@ -1474,7 +1474,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		await sideChatReady(library.conversations[String(conv.id)]);
 		await takeSwitch(conv.id);
 		// A feature's gate on who it is from (`submitGate`), where one is given, in the commit that takes it.
-		const gate = await inputGate(client, conv.id as unknown as number);
+		const gate = await inputGate(client, conv.id as unknown as number, "continue");
 		const inProject = library.conversations[String(conv.id)]?.projectId !== undefined;
 		if (!inProject && gate === undefined) await conv.submit({ type: "continue" }, context);
 		else await harness.commit(async (tx) => {

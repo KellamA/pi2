@@ -3844,7 +3844,7 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 		gate,
 		`import { appendFileSync } from "node:fs";
 import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
-FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from) => void appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from }) + "\\n") }));
+FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => void appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n") }));
 `,
 	);
 	const lastGate = () => (existsSync(gates) ? JSON.parse(readFileSync(gates, "utf8").trim().split("\n").at(-1)!) : undefined);
@@ -3913,11 +3913,13 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from) => void app
 		assert.deepEqual((await phone.ask("teams.list")).result, { preview: false, projects: {} });
 		const { id: chat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		assert.ok("result" in (await phone.ask("submit", { id: chat, text: "From the phone" })));
-		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: false } } }, "a phone's live message: the person, by a channel");
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: false } }, kind: "submit" }, "a phone's live message: the person, by a channel");
 		assert.equal((await mailbox(helper, "submit", { id: chat, text: "From the Outbox" })).outcome, "done");
-		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: true } } }, "one replayed from its mailbox, told apart");
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: true } }, kind: "submit" }, "one replayed from its mailbox, told apart");
 		await itsMac.call("submit", { id: chat, text: "From the Mac" });
-		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true } }, "the Mac's app");
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true }, kind: "submit" }, "the Mac's app");
+		await phone.ask("continue", { id: chat });
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: false } }, kind: "continue" }, "continue from a phone, said as such");
 		step("teams from a phone: the teams event placed for a device and teams.list read; submitGate told a phone's live message and one from its mailbox apart, and from the Mac's");
 
 		// The preview from the phone: on widens (the Mac told, the log keeps it apart), off narrows; neither by the mailbox.
@@ -3945,7 +3947,6 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from) => void app
 		const scout = (await itsMac.call("projects.addAgent", { projectId: shop, template: "scout" })).id as string;
 		const forge = (await itsMac.call("projects.addAgent", { projectId: shop, template: "forge" })).id as string;
 		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
-		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
 		await stopIt();
 		const web = `t-${randomUUID()}`;
 		const gone = `t-${randomUUID()}`;
@@ -3989,7 +3990,7 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from) => void app
 		for (const list of [`pi2:${web}`, `pi2:${gone}`]) await phone.ask("work.act", { projectId: shop, list, id: 999, action: "close" });
 		assert.deepEqual(
 			(await logOf("work.act")).map((entry) => entry.summary).reverse(),
-			[`close work #999 (${shopName} › list ${web.slice(0, 8)})`, `close work #999 (${shopName} › list pi2:${gone})`],
+			[`close work #999 (project ${shop.slice(0, 8)}, list ${web.slice(0, 8)})`, `close work #999 (project ${shop.slice(0, 8)}, list pi2:${gone})`],
 		);
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");

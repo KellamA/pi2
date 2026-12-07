@@ -245,12 +245,13 @@ export type FeatureParts = {
 	 */
 	narrowTools?(names: readonly string[], conversationId: number, read: DocumentReader): Promise<ReadonlySet<string> | undefined>;
 	/**
-	 * Who a `submit` or `continue` is from (15.14; piece 10 gives the rule): asked by both (main.ts) in the commit that
-	 * takes the input. `person` is true only for a connection the engine takes for the app (`mayAnswer`) or a paired
-	 * device's session, and `device` says which, and whether its request came through the mailbox. A string refuses the
-	 * input with it; to carry `data` (a limit's reading), throw a `RequestError` (requesterror.ts) instead.
+	 * Who a `submit` or `continue` is from (15.14; pieces 10, 16, 20 and 21 give the rules): asked by both (main.ts), with
+	 * `kind` saying which, in the commit that takes the input, before it is placed or queued. `person` is true only for a
+	 * connection the engine takes for the app (`mayAnswer`) or a paired device's session, and `device` says which, and
+	 * whether its request came through the mailbox, as the engine knows it, never from the request's parameters. A string
+	 * refuses the input with it; to carry `data` (a limit's reading), throw a `RequestError` (requesterror.ts) instead.
 	 */
-	submitGate?(tx: Tx, conversationId: number, from: { person: boolean; device?: { mailbox: boolean } }): Promise<string | undefined>;
+	submitGate?(tx: Tx, conversationId: number, from: { person: boolean; device?: { mailbox: boolean } }, kind: "submit" | "continue"): Promise<string | undefined>;
 	/**
 	 * A check inside a fork's own commit (15.9, 15.14): asked by `conversation.fork` (main.ts) in the fork's `init`, against
 	 * the source and the marks as committed there; a string refuses the fork, which then copies nothing.

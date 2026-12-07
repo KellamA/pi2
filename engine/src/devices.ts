@@ -1195,10 +1195,11 @@ function summaryLine(given: string, params: Params): string {
 	const project = typeof params.projectId === "string" ? names?.project(params.projectId) : undefined;
 	// A conversation not named yet has an empty title: it is left out, as one not found is.
 	const inConversation = title === undefined || title === "" ? "" : ` in “${title}”`;
-	// A `list` given to `work.*` or `github.*` (projects.md 15.6, T10): named in the line beside the project, by its id.
+	// A `list` given to `work.*` or `github.*` (projects.md 15.6, T10; iphone.md 4.6): the line names the project and the
+	// list by their ids, "(project p-6f0c1a, list t-3f2a9c)", never the project's name; with no `list`, today's line.
 	const list = (method.startsWith("work.") || method.startsWith("github.")) && params.list !== undefined ? listNamed(params.list) : undefined;
-	const named = project === undefined || project === "" ? undefined : project;
-	const inProject = list === undefined ? (named === undefined ? "" : ` (${named})`) : ` (${named === undefined ? "" : `${named} › `}${list})`;
+	const inProject =
+		list !== undefined ? ` (${params.projectId === undefined ? "" : `${projectNamed(params.projectId)}, `}${list})` : project === undefined || project === "" ? "" : ` (${project})`;
 	const lines: Record<string, () => string> = {
 		submit: () => `Sent a message${inConversation}`,
 		continue: () => `Continued${inConversation}`,
@@ -1267,10 +1268,10 @@ export function projectNamed(id: unknown): string {
 	return `project ${typeof id === "string" && deviceSees({ team: id }) ? shortId(id) : sentId(id)}`;
 }
 
-/** A list in a line: "list t-3f2a9c" for one kept by pi², a repository by GitHub's "owner/name"; the id as sent if unseen. */
+/** A list in a line: "list t-3f2a9c" for one kept by pi², "list acme/shop-api" for a repository's; the id as sent if unseen. */
 export function listNamed(list: unknown): string {
 	if (typeof list !== "string" || !deviceSees({ list })) return `list ${sentId(list)}`;
-	return list.startsWith("gh:") ? clip(list.slice(3), 100) : `list ${shortId(list.slice(4))}`;
+	return `list ${list.startsWith("gh:") ? clip(list.slice(3), 100) : shortId(list.slice(4))}`;
 }
 
 /** A wake-up in a line: "wake-up u12", or the id as sent for one the device may not see. */
