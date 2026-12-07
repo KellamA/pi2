@@ -57,8 +57,7 @@ reset_devices() {
 		{udid: $t, name: "pi2-taken", state: "Shutdown", isAvailable: true}]}}' >"$DEVICES"
 }
 
-# xcrun simctl: list, create (a new id each time, from a counter), boot (Booted at once, as the real one says long
-# before the boot is over; $T/boot-start-fails makes it fail), bootstatus -b, shutdown, delete, install, uninstall,
+# xcrun simctl: list, create (a new id each time, from a counter), bootstatus -b, shutdown, delete, install, uninstall,
 # launch (which writes down the SIMCTL_CHILD_ variables it would pass on), spawn, ui and io. $T/fail-create makes create
 # fail, $T/boot-fails makes bootstatus fail at once, and $T/boot-hangs makes it never end; with $T/ignores-term, what
 # never ends ignores TERM, and ends by itself after 30 seconds instead of 600. `spawn launchctl list` names SpringBoard with the pid each line of
@@ -101,12 +100,6 @@ create)
 	jq --arg u "$udid" --arg n "$2" '.devices["com.apple.CoreSimulator.SimRuntime.iOS-27-2"] += [{udid: $u, name: $n, state: "Shutdown", isAvailable: true}]' \
 		"$DEVICES" >"$DEVICES.new" && mv "$DEVICES.new" "$DEVICES"
 	echo "$udid"
-	;;
-boot)
-	[[ ! -f $(dirname "$LOG")/boot-start-fails ]] || { echo "Unable to boot device in current state: Booted" >&2; exit 149; }
-	file="$LAUNCHD_TMP/com.apple.CoreSimulator.SimDevice.$2/disabled.plist"
-	if [[ -f $file ]]; then plutil -convert json -o "$DEVICES.$2.running-overrides" -- "$file" || exit; else echo '{}' >"$DEVICES.$2.running-overrides"; fi
-	set_state "$2" Booted
 	;;
 bootstatus)
 	[[ ! -f $(dirname "$LOG")/boot-hangs ]] || { touch "$(dirname "$LOG")/boot-started"; hang boot-pid; }
@@ -284,8 +277,8 @@ expect_refused "is there already, and it may be someone else's"
 [[ ! -e $records/pi2-taken ]] || fail "recorded a name it refused"
 run "create an iPad" create pi2-1 --type "iPad Air 11-inch (M4)"
 expect_refused "is not an iPhone's device type"
-run "create with an unknown option" create pi2-1 --clone
-expect_refused "create takes --type, --runtime, --derived-data and --boot, not --clone"
+run "create with an unknown option" create pi2-1 --boot
+expect_refused "create takes --type, --runtime and --derived-data, not --boot"
 run "create with derived data under ~/Library" create pi2-1 --derived-data "$T/home/Library/Developer/Xcode/DerivedData"
 expect_refused "not under ~/Library"
 [[ ! -e $T/home/Library/Developer ]] || fail "made a folder under ~/Library"
@@ -870,59 +863,6 @@ expect_status 0
 expect_err "was gone already; forgetting it"
 expect_no_log "simctl delete"
 [[ ! -e $records/pi2-3 ]] || fail "kept the record of a simulator that is gone"
-
-# create --boot (#1434): the boot started once the discovery overrides are written, and not waited for. simctl says
-# Booted at once, so the next test waits for that boot with bootstatus and gives SpringBoard its 20 seconds before the
-# run, as for a boot of its own; the one after that finds it booted.
-run "create and start the boot" create pi2-boot --boot
-expect_status 0
-UB=$(cat "$records/pi2-boot/udid" 2>/dev/null)
-expect_out "$UB"
-expect_err "booting"
-expect_log "xcrun simctl boot $UB"
-expect_no_log "bootstatus"
-jq -e '. == {"com.apple.tvremoted":true, "com.apple.rapportd":true, "com.apple.homed":true}' "$DEVICES.$UB.running-overrides" >/dev/null ||
-	fail "the boot started before the launchd overrides were written"
-[[ -f $records/pi2-boot/booting ]] || fail "the boot it started is not marked"
-printf '%s\n' 7 8 >"$T/springboard"
-run "test after create --boot" test pi2-boot
-expect_status 0
-expect_log "xcrun simctl bootstatus $UB"
-expect_no_log "bootstatus $UB -b"
-grep -B1000 -F 'xcodebuild test-without-building' "$LOG" | grep -qF "simctl bootstatus $UB" || fail "the tests ran before the boot was over"
-[[ $(grep -c 'launchctl list' <(grep -B1000 -F 'xcodebuild test-without-building' "$LOG")) == 22 ]] ||
-	fail "SpringBoard was asked about $(grep -c 'launchctl list' "$LOG") times before the run, not 22: once before its crash, then 21"
-[[ ! -e $records/pi2-boot/booting ]] || fail "the mark outlived the wait for the boot"
-run "test again after create --boot" test pi2-boot
-expect_status 0
-expect_no_log "bootstatus"
-expect_no_log "launchctl list"
-run "create --boot, and another command before test" create pi2-boot-run --boot
-expect_status 0
-UR=$(cat "$records/pi2-boot-run/udid" 2>/dev/null)
-run "appearance waits for the boot create started" appearance pi2-boot-run dark
-expect_status 0
-expect_log "xcrun simctl bootstatus $UR"
-expect_log "simctl ui $UR appearance dark"
-[[ ! -e $records/pi2-boot-run/booting ]] || fail "the mark outlived the wait for the boot"
-run "create --boot, then shut it down" create pi2-boot-off --boot
-expect_status 0
-UO=$(cat "$records/pi2-boot-off/udid" 2>/dev/null)
-run "shut down a simulator create --boot started" shutdown pi2-boot-off
-expect_status 0
-expect_log "xcrun simctl shutdown $UO"
-[[ ! -e $records/pi2-boot-off/booting ]] || fail "the mark outlived the shutdown"
-touch "$T/boot-start-fails"
-run "create --boot when the boot cannot start" create pi2-boot-fails --boot
-expect_status 1
-expect_err "could not start its boot"
-[[ -f $records/pi2-boot-fails/udid ]] || fail "forgot the simulator it made"
-[[ ! -e $records/pi2-boot-fails/booting ]] || fail "marked a boot that did not start"
-rm "$T/boot-start-fails"
-for name in pi2-boot pi2-boot-run pi2-boot-off pi2-boot-fails; do
-	run "delete $name" delete "$name"
-	expect_status 0
-done
 
 # test --with-release-build (#1434): the Release build build --release makes, started once the tests are built, in a
 # derived-data folder of its own inside theirs, made while they run, its output shown after theirs; the run fails when
