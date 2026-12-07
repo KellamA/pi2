@@ -56,7 +56,6 @@ enum ConversationHandoff {
 /// The existing header menu, with one chat-only action. A native Menu item cannot itself host a sheet.
 struct ConversationHandoffMenu<Items: View, MenuLabel: View>: View {
     let conversationID: Int
-    let isChat: Bool
     @ViewBuilder let content: () -> Items
     @ViewBuilder let label: () -> MenuLabel
     @Environment(AppSession.self) private var session
@@ -64,6 +63,13 @@ struct ConversationHandoffMenu<Items: View, MenuLabel: View>: View {
     @Environment(\.openRoute) private var openRoute
     @State private var presenting = false
     @State private var continuedTo: Int?
+
+    private var isChat: Bool {
+        let engine = session.engine
+        return ConversationNames.isChat(summary: engine.conversations.first { $0.id == conversationID },
+                                        archived: engine.archived.first { $0.id == conversationID },
+                                        state: engine.open[conversationID]?.state)
+    }
 
     var body: some View {
         Menu {
@@ -171,7 +177,7 @@ struct ConversationHandoffSheet: View {
                     }
                     .accessibilityLabel("Project")
                     Picker("Agent", selection: $agentID) {
-                        Text(orchestrator.map { "\($0.name) (orchestrator)" } ?? "Its orchestrator").tag("")
+                        Text(orchestratorName).tag("")
                         ForEach(others) { Text($0.name).tag($0.id) }
                         if !agentID.isEmpty, agent == nil { Text("Choose an Agent").tag(agentID) }
                     }
@@ -226,12 +232,17 @@ struct ConversationHandoffSheet: View {
         }
     }
 
+    private var orchestratorName: String {
+        guard let name = orchestrator?.name else { return "Its orchestrator" }
+        return name.localizedCaseInsensitiveCompare("orchestrator") == .orderedSame ? name : "\(name) (orchestrator)"
+    }
+
     private var summary: String {
         guard let agent, let project else {
             return "The chat goes to a project’s orchestrator, or another of its agents, with its messages, pictures and files. The chat stays as it is."
         }
         if agentID.isEmpty {
-            return "The chat goes to \(agent.name), \(project.name)’s orchestrator, as a message from you in its conversation. The chat stays as it is and links to that conversation."
+            return "The chat goes to \(project.name)’s orchestrator as a message from you in its conversation. The chat stays as it is and links to that conversation."
         }
         return "The chat goes to \(agent.name) as the first message of a new conversation in \(project.name). The chat stays as it is, and each links to the other."
     }

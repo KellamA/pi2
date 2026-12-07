@@ -22,10 +22,10 @@ extension DemoScript {
             guard let agent = DemoSettings.agents(world).first(where: { $0["id"] as? String == agentID && $0["projectId"] as? String == projectID && $0["removedAt"] == nil }) else {
                 throw DemoRefusal("Choose one of the project's agents to continue with")
             }
-            let title = chat.state["title"] as? String ?? "From a chat"
+            let title = (chat.state["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "From a chat"
             let id: Int
-            if agentID == orchestrator, let current = project["conversation"] as? Int {
-                id = current
+            if agentID == orchestrator {
+                id = try (project["conversation"] as? Int) ?? DemoProjects.startFresh(projectID, world: world)
             } else {
                 id = try DemoLibrary.startWith(agent, title: title, world: world)
                 DemoLibrary.changeRow(id, world: world) { $0["continuedFrom"] = source }

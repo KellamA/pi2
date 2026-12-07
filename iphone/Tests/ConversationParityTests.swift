@@ -130,6 +130,10 @@ struct ConversationParityTests {
         #expect(toOrchestrator == .opened(orchestrator))
         let source = try #require(session.engine.conversations.first { $0.id == chat })
         #expect(Set(ConversationHandoff.links(source).map(\.id)) == [orchestrator, destination])
+        // A project may be archived between choosing it and sending. The engine's refusal is not reworded.
+        DemoProjects.change(project.id, world: demo.world) { $0["archivedAt"] = demo.world.now }
+        let refusal = await ConversationHandoff.send(chat: chat, project: project.id, otherAgent: nil, text: "", in: session)
+        #expect(refusal == .refused("This project is archived. Restore it first."))
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {

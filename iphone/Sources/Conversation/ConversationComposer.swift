@@ -31,6 +31,7 @@ struct ConversationComposer: View {
     #endif
     @FocusState private var focused: Bool
 
+    // The footer already gives us the exact EngineKit draft. Resolve its conversation by identity, never by title.
     private var conversationID: Int? { session.engine.open.first { $0.value.draft === draft }?.key }
     private var hasContent: Bool {
         !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pictures.ready.isEmpty || !files.isEmpty
@@ -231,8 +232,9 @@ struct ConversationComposer: View {
     }
 
     private func sendDraft() {
+        guard canSend else { return }
         guard !files.isEmpty else { send(); return }
-        guard canSend, let id = conversationID else { return }
+        guard let id = conversationID else { return }
         let notify = answerNotice?.wrappedValue == true
         guard !notify || ConversationRequests.answerNoticeAvailable(id, in: session) else {
             fileProblems = [ConversationRequests.answerNoticeUnavailable]
