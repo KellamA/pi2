@@ -869,33 +869,47 @@ enum RealEngine {
 
 		// The mailbox: a request the phone leaves while it holds no channel, which the engine checks and answers.
 		guard let client = wire.client else { return }
-		let id = ItemID.random()
-		let request = try! RequestItem.make(method: "abort", params: .object([("id", .integer(987_654))]), pairing: payload.pairing, device: device, id: id, deviceKey: keys.device, presenceKey: keys.presence)
-		let item = try! SealedItem.seal(request.plaintext, to: ItemAddress(pairing: payload.pairing, reader: .mac, id: id), readerKey: payload.recordKey, writerKey: keys.record)
-		let put = blocking { try await client.put(item, id: id, to: .mac) }
-		Check.expect((try? put.get()) == .stored, "the phone leaves a request in the Mac's mailbox")
 		let pairing = payload.pairing, identity = payload.identityKey, macRecord = payload.recordKey, reader = keys.record
-		var receipt: MacItem?
-		for _ in 0 ..< 40 where receipt == nil {
-			usleep(500_000)
-			let taken = blocking { () async throws -> MacItem? in
-				let found = Locked<MacItem?>(nil)
-				_ = try await client.take { taken in
-					var done = Set<ItemID>()
-					for item in taken.items {
-						if let opened = try? SealedItem.openMacItem(item.item, at: ItemAddress(pairing: pairing, reader: .device(device), id: item.id), readerKey: reader, writerRecordKey: macRecord, identityKey: identity) {
-							found.set(opened)
-							done.insert(item.id)
+		func mail(_ method: String, _ params: JSONValue, outcome: String, why: String, _ description: String) {
+			let id = ItemID.random()
+			let request = try! RequestItem.make(method: method, params: params, pairing: pairing, device: device, id: id, deviceKey: keys.device, presenceKey: keys.presence)
+			let item = try! SealedItem.seal(request.plaintext, to: ItemAddress(pairing: pairing, reader: .mac, id: id), readerKey: macRecord, writerKey: keys.record)
+			let put = blocking { try await client.put(item, id: id, to: .mac) }
+			Check.expect((try? put.get()) == .stored, "the phone leaves \(method) in the Mac's mailbox")
+			var receipt: MacItem?
+			for _ in 0 ..< 40 where receipt == nil {
+				usleep(500_000)
+				let taken = blocking { () async throws -> MacItem? in
+					let found = Locked<MacItem?>(nil)
+					_ = try await client.take { taken in
+						var done = Set<ItemID>()
+						for item in taken.items {
+							if let opened = try? SealedItem.openMacItem(item.item, at: ItemAddress(pairing: pairing, reader: .device(device), id: item.id), readerKey: reader, writerRecordKey: macRecord, identityKey: identity) {
+								if opened.kind == "receipt", opened.body["nonce"]?.stringValue == id.text { found.set(opened) }
+								done.insert(item.id)
+							}
 						}
+						return done
 					}
-					return done
+					return found.get()
 				}
-				return found.get()
+				receipt = (try? taken.get()) ?? nil
 			}
-			receipt = (try? taken.get()) ?? nil
+			Check.expect(receipt?.body["method"]?.stringValue == method && receipt?.body["outcome"]?.stringValue == outcome && receipt?.body["why"]?.stringValue == why,
+			             description, receipt.map { JSON.text($0.body) } ?? "none")
 		}
-		Check.expect(receipt?.kind == "receipt" && receipt?.body["nonce"]?.stringValue == id.text && receipt?.body["outcome"]?.stringValue == "failed",
-		             "the engine checked it again, handled it (an abort of no conversation fails) and left the phone a receipt, signed by the Mac and sealed for it", receipt.map { JSON.text($0.body) } ?? "none")
+		mail("abort", .object([("id", .integer(987_654))]), outcome: "refused", why: "Unknown conversation.",
+		     "the engine checked the request again and refused it, as it refuses an act on any conversation the phone cannot be shown, and left a signed, sealed receipt")
+
+		// Keep checking a failure from a handler as well as a refusal at the gate. An empty text fits the mailbox's
+		// bounds; the ordinary conversation passes the target check, then submit rejects the empty message.
+		let model = JSONValue.object([("provider", .string("demo")), ("modelId", .string("demo-1"))])
+		if case let .success(made) = app.call("conversation.create", .object([("model", model)])), let id = made["id"]?.integerValue {
+			mail("submit", .object([("id", .integer(id)), ("text", .string(""))]), outcome: "failed", why: "The message is empty",
+			     "the engine handled a message to a visible conversation, found it empty, and left a signed, sealed failure receipt")
+		} else {
+			Check.expect(false, "the Mac made an ordinary conversation for the failed mailbox request")
+		}
 
 		guard case .success = app.call("devices.revoke", .object([("device", .string(device.text))])) else { return Check.expect(false, "the device is revoked on the Mac") }
 		var told = false

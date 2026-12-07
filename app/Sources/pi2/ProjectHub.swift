@@ -148,19 +148,17 @@ final class ProjectHubs {
         keyboard[id] = conversation
     }
 
-    /// The project whose Start fresh confirmation shows, asked for from the context meter or the Conversation menu (#632).
-    var freshAsked: String?
+    /// What was current when Start Fresh was asked, not when its confirmation is pressed.
+    var freshAsked: StartFreshConfirmation?
 
-    /// A fresh conversation with the orchestrator (docs/projects.md, 6.5), once the person has confirmed it. The
-    /// `projects` event then names it, and the hub shows it; a refusal is said as any failed request is.
-    func startFresh(_ project: ProjectRow, engine: EngineClient) {
-        Task {
-            do {
-                _ = try await engine.call("projects.startFresh", ["id": project.id])
-            } catch {
-                engine.lastError = error.localizedDescription
-            }
-        }
+    func askFresh(_ project: ProjectRow) {
+        guard freshAsked?.projectId != project.id, let confirmation = StartFreshConfirmation(project: project) else { return }
+        freshAsked = confirmation
+    }
+
+    /// The `projects` event names the new conversation, and the hub shows it. A refusal is said as any failed request is.
+    func startFresh(_ confirmed: StartFreshConfirmation, engine: EngineClient) {
+        engine.perform("projects.startFresh", confirmed.parameters)
     }
 
     /// A pull request to open on a project's Work tab as it next shows, asked for from a Dashboard column (#618).

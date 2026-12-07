@@ -7,6 +7,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Engine } from "../src/features.ts";
 import { limits } from "../src/limits.ts";
+import { forDevice } from "../src/remote.ts";
+import { sideChat } from "../src/sidechat.ts";
+import type { Meta } from "../src/state.ts";
 
 test("limits.refresh suppresses requests until the minimum interval ends", async (t) => {
 	const home = mkdtempSync(join(tmpdir(), "pi2-limits-clock-"));
@@ -44,3 +47,42 @@ test("limits.refresh suppresses requests until the minimum interval ends", async
 	await refresh();
 	assert.equal(hits, 2, "the successful refresh starts another interval");
 });
+
+for (const privateFirst of [true, false]) {
+	for (const through of ["broadcast", "limits.refresh", ...(privateFirst ? ["reload"] as const : [])] as const) {
+		test(`${through} counts only visible limit runs (${privateFirst ? "visible run beyond the cap" : "private run beyond the cap"})`, async (t) => {
+			const home = mkdtempSync(join(tmpdir(), "pi2-limits-device-"));
+			const ids = Array.from({ length: 14 }, (_, i) => i + 1);
+			const hidden = privateFirst ? ids.slice(0, 13) : ids.slice(-1);
+			const visible = ids.filter((id) => !hidden.includes(id));
+			const conversations: Record<string, Meta> = Object.fromEntries(ids.map((id) => [id, { title: hidden.includes(id) ? "Side chat" : `Visible ${id}`, createdAt: 0, updatedAt: 0, access: "read", ...(hidden.includes(id) ? { sideChat: { projectId: `p-${id}` } } : {}) }]));
+			const providers = { subscriptionProviders: async () => new Set(), models: { getProviders: () => [] } };
+			let latest: any;
+			const engine = { home, library: () => ({ conversations }), agents: () => ({}), providers: () => providers, broadcast: (event: unknown) => { latest = event; }, log: () => {} } as unknown as Engine;
+			sideChat({} as never, engine);
+			const feature = limits({} as never, engine);
+			t.after(async () => {
+				await feature.stopping!();
+				rmSync(home, { recursive: true, force: true });
+			});
+			const at = Date.now();
+			feature.limitEpisode!({ phase: "reached", at, episode: { provider: "fixture", providerName: "Fixture", since: at, until: at + 60_000, told: true, waiting: ids, runs: ids } });
+			let mac = latest;
+			if (through === "limits.refresh") mac = await feature.handlers!["limits.refresh"]!({});
+			if (through === "reload") {
+				await feature.stopping!();
+				const reopened = limits({} as never, engine);
+				t.after(() => reopened.stopping!());
+				mac = reopened.greeting!()[0];
+			}
+			assert.deepEqual([mac.notices[0].runs.length, mac.notices[0].more, mac.notices[0].waiting], [12, 2, 14]);
+			const reply = through === "limits.refresh";
+			const wire = JSON.parse(forDevice(JSON.stringify(reply ? { id: 1, result: mac } : mac))!);
+			const notice = (reply ? wire.result : wire).notices[0];
+			assert.ok(notice, "a visible run is not lost just because it was after the Mac's cap");
+			assert.deepEqual(notice.runs.map((run: { conversationId: number }) => run.conversationId), visible.slice(0, 12));
+			assert.equal(notice.more, visible.length > 12 ? visible.length - 12 : undefined);
+			assert.equal(notice.waiting, visible.length);
+		});
+	}
+}

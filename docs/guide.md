@@ -119,7 +119,7 @@ The line across the top counts what needs you in all (⌥⌘0 brings the first i
 
 Columns can be dragged into your own order, folded to a narrow strip, and reached from the keyboard: ⌥⌘1 to ⌥⌘9 put the cursor in a column's field.
 
-On iPhone, swipe between watched projects. Tap **Projects** to choose them or drag their handles into your own order while pi² is open. Each page starts with the Dashboard totals and any plan or restart notices, followed by the project's own summary and spending. **Stop All** asks before stopping the watched projects' runs and is unavailable if your Mac is out of reach. In **To merge**, tap a pull request to open it; the list includes drafts and shows the checks and review so you can see what still needs work.
+On iPhone, swipe between watched projects. Tap **Projects** to choose them or drag their handles into your own order. Your iPhone remembers both without changing your Mac’s Dashboard. It forgets them when you unpair or after a week without hearing from your Mac. Each page starts with the Dashboard totals and any plan or restart notices, followed by the project's own summary and spending. **Stop All** asks before stopping the watched projects' runs and is unavailable if your Mac is out of reach. In **To merge**, tap a pull request to open it; the list includes drafts and shows the checks and review so you can see what still needs work.
 
 ## Needs you
 
@@ -198,6 +198,8 @@ An agent allowed to schedule its own work can set a schedule when you ask it to 
 
 When a chat turns into work, **Continue with an Agent…** (in the chat's header and its menu) hands it to a project: choose the project (or **New Project…**), and the orchestrator or another of its agents, and say what it should do next. To the orchestrator, the chat goes into its conversation as your message; to another agent, it starts a new conversation in the project. The agent is given the chat's messages, files and pictures, and the two conversations link to each other.
 
+On iPhone, choose **Continue with an Agent…** from the chat’s header menu while your Mac can be reached. Choose an existing project and its orchestrator or another agent, then say what to do next, or leave that blank to have the agent read the chat and wait. **Continue** opens the destination. The chat links to it, and a new agent conversation links back to the chat. Making a project from a Mac folder as part of a handoff stays on the Mac.
+
 ## Away from the window
 
 - **The menu bar item** shows what needs you and what is running, with a field that asks in a new chat.
@@ -233,7 +235,7 @@ On the iPhone, a conversation’s bar has its context meter and a menu, as the M
 
 On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversation to open a sheet for that entry. In a chat, **Try Again**, **Edit** and the version arrows work the same way. The sheet’s own buttons act only while your Mac can be reached.
 
-On the iPhone, **Save for pi²** in the share sheet saves a draft. Open pi² to send it to your Mac, or tap the reminder if you’ve allowed notifications. A photo or file goes only while your Mac can be reached and waits on the iPhone for a day at most.
+On the iPhone, use **Attach › Choose File** while writing, alongside **Photo Library** and **Take Photo**. Choose a picture, a PDF with readable text, or a text file; pi² sends the text of a document, not the original file. Photos and files go only while your Mac can be reached. From another app, **Save for pi²** in the share sheet saves a draft, with photos and files waiting for at most a day. Open pi² to send it, or tap the reminder if you’ve allowed notifications.
 
 ## Keys
 

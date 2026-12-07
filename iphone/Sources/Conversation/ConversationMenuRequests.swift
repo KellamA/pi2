@@ -117,15 +117,14 @@ struct ConversationMenuRequests {
     /// Said when Start Fresh's question no longer stands for the project as it is.
     static let freshChanged = "The project’s conversation with its orchestrator changed after you were asked, so nothing was sent. Look at it again before starting afresh."
 
-    /// Start Fresh, for the conversation and the orchestrator the person was asked about: refused, with nothing sent, if
-    /// the project's conversation with its orchestrator, or its orchestrator, is no longer those (#1358). The engine
-    /// starts afresh from whichever conversation is current when it is asked.
+    /// Start Fresh, for the conversation and orchestrator the person was asked about. Check what the phone knows before
+    /// sending; the engine checks the same pair when it starts afresh, even if the phone has not heard of a change yet.
     func startFresh(project: String, conversation: Int, orchestrator: String) async -> (conversation: Int?, refusal: String?) {
         guard let row = engine.projects.first(where: { $0.id == project }), row.conversation == conversation, row.orchestratorId == orchestrator else {
             return (nil, ConversationRequests.sentence("Not started afresh.", Self.freshChanged))
         }
         do {
-            let result = try await call("projects.startFresh", ["id": project])
+            let result = try await call("projects.startFresh", ["id": project, "conversation": conversation, "orchestratorId": orchestrator])
             return (result["conversation"]?.intValue, nil)
         } catch {
             return (nil, Self.words("Not started afresh.", error))

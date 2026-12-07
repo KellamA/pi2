@@ -736,7 +736,7 @@ Errors every new request can give, besides its own:
 | `projects.rename { id, name }` | `{}` | Refuses an empty name, one over 80 characters, or one taken |
 | `projects.set { id, folder?, settings? }` | `{ settings }` | Changes the folder (checked as in create; new conversations of its agents start there, those working stay where they are) and any part of the settings ([section 8](#8-settings-without-asking-waking-limits)), each checked; parts not given are kept |
 | `projects.setOrchestrator { id, agentId }` | `{ conversation }` | Makes another agent of the project its orchestrator and starts a fresh conversation with it, in one commit ([6.5](#65-start-fresh)) |
-| `projects.startFresh { id }` | `{ conversation }` | [6.5](#65-start-fresh) |
+| `projects.startFresh { id, conversation?, orchestratorId? }` | `{ conversation }` | [6.5](#65-start-fresh) |
 | `projects.archive { id }`, `projects.unarchive { id }`, `projects.delete { id }` | `{}` | [3.6](#36-archiving-and-deleting) |
 | `projects.restoreConversation { id, dryRun?, plan? }` | the report of what the restore would do ([9.8](#98-the-report-and-the-run)) | Restores one conversation of a deleted project into the project of its folder ([3.6](#36-archiving-and-deleting)). With `dryRun: true`, changes nothing. Without, `plan` must be the dry run's, and the move is one commit with a backup first; taken only from the app ([7.3](#73-who-answered)) |
 | `projects.carryOver { dryRun: true }` | the report ([9.8](#98-the-report-and-the-run)) | What a run would do now, changing nothing, for a script or a test; open to any connection since it changes nothing. Without `dryRun: true` it is refused: "Carrying over runs by itself when the engine starts. Only a dry run is taken: give dryRun: true." The run is the engine's own, at every start (9.8) |
@@ -1255,6 +1255,8 @@ Each part says "none" when empty; every list is whole up to 30 entries, then "an
 
 `projects.startFresh`, and `projects.setOrchestrator` (or allowing that request), which does the same with another agent and changes the roles in the same commit, are the engine's: the commit is made by the engine, whichever app, if any, is open.
 
+The Mac and iPhone confirmations send `conversation` and `orchestratorId` as they were when the person was asked. The engine checks both in the same commit that would start the new conversation. If the orchestrator changed, it says "This project's orchestrator has changed. Look at the project again before starting afresh." Otherwise, if the conversation changed, it says "This project has a newer conversation with its orchestrator. Start afresh from that one." Neither refusal starts a conversation. The pair is optional, but if given it must be a conversation id (a positive whole number) and an orchestrator id (a non-empty string). With neither, as in older clients, Start fresh uses the current conversation and orchestrator as before.
+
 It is refused while the current conversation is answering, while a message of the person's is queued in it ("Send or take back your queued message first."), or while it waits on an approval or an `ask_user` question ("Answer what the orchestrator is waiting for first."). Otherwise, in one commit:
 
 | What the old conversation has pending | What becomes of it |
@@ -1285,7 +1287,7 @@ A **side chat** is a conversation beside a project's orchestrator in which the p
 #### What a side chat is
 
 - **A conversation of its own kind.** Its record in `pi2.library` has `sideChat: { projectId }` ([3.5](#35-conversations-pi2library)), and no `agentId`, `projectId`, `parent` or `chat`. So it is in no project as [5.1](#51-who-is-offered-what) counts them (`inProject` gives undefined): it gets no `project` section and none of a project's tools, a message to it is not told to the orchestrator ([6.4](#64-the-catch-up-and-the-state-block)), and nothing that lists a project's conversations lists it. What it is given and offered instead is this section's.
-- **One per project.** A project has at most one open side chat (open: neither archived nor deleted). It is titled "Side chat", works in the project's folder as it was when the side chat was made (the data folder's `workspace` for a project with no folder), and has the access level Read files.
+- **One per project.** A project has at most one open side chat (open: neither archived nor deleted). It is titled "Side chat", works in the project's folder as it was when the side chat was made (the data folder's `workspace` for a project with no folder). Its file tools depend on what the project's orchestrator can use, as below.
 - **It starts nothing and is woken by nothing.** It is not a sub-chat and has none, nothing watches it, and it has no tool that could set a watch, start a run or put anything under Needs you. Making it and asking it are not starts ([8.3](#83-limits-and-the-one-admission-check)).
 
 #### Requests
@@ -1319,7 +1321,7 @@ Nothing asked or answered here reaches the orchestrator or any agent. If the per
 Before each question pi² tells you how the project stands at that moment, and what the orchestrator has said and done since you were last told. Answer from the newest of it, and say when something is not in what you can read rather than guess.
 ```
 
-followed by the project's rules as the orchestrator's `project_rules` section gives them (both groups, with their numbers, 6.1), and the project's notes as the orchestrator's `memory` section gives them (none while the orchestrator agent's memory is off), without `remember` or `forget`. Each part is left out when empty.
+When the orchestrator's settings leave the side chat without file tools, the prompt says that file reading is off instead. The prompt is followed by the project's rules as the orchestrator's `project_rules` section gives them (both groups, with their numbers, 6.1), and the project's notes as the orchestrator's `memory` section gives them (none while the orchestrator agent's memory is off), without `remember` or `forget`. Each part is left out when empty.
 
 **Before each question, a brief.** As an input is placed in a side chat (the `placeInput` seam, [12.1](#121-who-owns-what-several-issues-share): the person's question, a steer, a queued message placed), pi² puts an entry in front of it, `pi2.sideChatBrief`, in the same commit, which the model reads just before the question as one text. It is made then, from the documents as they are in that commit, so each answer is from now, and it is a new entry each time, never a prompt section: a section is worked out again at every request of an answer, tool calls' included, and would move under the model as it answered ([6.3](#63-why-the-projects-state-is-not-a-section)). It holds, in this order:
 
@@ -1353,7 +1355,7 @@ So the first brief is at most some 46,000 characters, about 11,500 tokens; a lat
 
 #### Its tools
 
-Exactly these, whatever the orchestrator agent's settings say: `read`, `list_files`, `find_files`, `search_files` (the access level Read files, [architecture.md](architecture.md#built-in-tools)), and `project_read`. Nothing else: no shell, no `write` or `edit`, no `write_document` or `present`, no `ask_user`, `needs_you`, `update_plan`, `work`, `reports`, `delegate`, `sub_chats`, `remember`, `forget`, project tool, schedule, web, browser, computer use, MCP server, code mode or reference file, and none of the orchestrator agent's variables. None of its tools asks, so a side chat never puts an approval under Needs you, and a call of any other tool is refused as a tool that does not exist.
+Always `project_read`. The side chat gets no file tools if the orchestrator agent or its current conversation has access None, or if the agent has the built-in file tools switched off. Otherwise it gets `read`, `list_files`, `find_files` and `search_files` (as at Read files, [architecture.md](architecture.md#built-in-tools)). This controls the tools, not the project text already included in its prompt and brief. The orchestrator agent's turn limit does not apply to a side chat. Nothing else: no shell, no `write` or `edit`, no `write_document` or `present`, no `ask_user`, `needs_you`, `update_plan`, `work`, `reports`, `delegate`, `sub_chats`, `remember`, `forget`, project tool, schedule, web, browser, computer use, MCP server, code mode or reference file, and none of the orchestrator agent's variables. None of its tools asks, so a side chat never puts an approval under Needs you, and a call of any other tool is refused as a tool that does not exist.
 
 ```ts
 project_read {
@@ -1388,7 +1390,7 @@ Each of these is a test (`engine/test/sidechat.ts`), with the orchestrator in ea
 7. `pi2.projects`, `pi2.work`, `pi2.github`'s intents, `pi2.changes`, `pi2.projectRules`, `pi2.memory`, `pi2.needs`, `pi2.reports` and `pi2.wakes` are the same before and after; nothing is written to GitHub. Only `github.json`, the listing's cache, may be read again.
 8. `admit` is not called: no start is made and no limit card put, and a side chat answers past a project's limit.
 9. It is in no list of the project: not among the `library` event's `conversations`, not in `activity`, not in the state block's `working`, not in any conversation's `sub_chats` list, and not in the `projects` event's `lastWords`.
-10. Its tools are exactly those above, whatever the orchestrator agent's settings: a conversation made with every tool switched on for the orchestrator agent is offered the same five.
+10. Its tools are exactly those above: both the file-tool switch and the orchestrator's access can take away file tools, and other switches cannot add any.
 11. Carrying over leaves it alone: its sweeps of conversations with no `projectId` ([9.9](#99-conversations-made-later)) pass a side chat by, and its record keeps `sideChat` and no `projectId`.
 
 #### How it is counted
@@ -1415,7 +1417,7 @@ The person's way back, from the app: **Send to the Orchestrator** on one of the 
 
 #### Left for later
 
-- **The phone.** pi² Remote gets nothing in this version: `sideChat.open` is the Mac's alone, nothing is added to what a device may send ([iphone.md 4.2](iphone.md#42-what-a-device-may-send)), and a phone is sent no open side chat (the `library` event's `conversations` never list one); every request of a device that names an open side chat, by its number (in `id`, `conversationId`, `conversation`, `chat`, `ids` or `chats`) or by a submission in it, is refused before its handler, "The side chat is the Mac's for now.": reading it (`conversation.open`, `.export`, `.image`, `submission.get`) and acting on it (`submit`, `continue`, `abort`, `withdraw`, `.compact`, `.reset`, `.rename`, `.pin`, `.archive` and the rest) alike, and a request added later too A side chat put away is among the `archived` rows a phone is sent, as any archived conversation is, and takes no messages there either.
+- **The phone.** pi² Remote gets nothing in this version: `sideChat.open` is the Mac's alone, nothing is added to what a device may send ([iphone.md 4.2](iphone.md#42-what-a-device-may-send)), and a phone is sent no open side chat in the Library, branch status, plan-limit notices or recovery. A device request that names an open side chat in a declared conversation or submission parameter is refused before its handler, exactly as if its target did not exist. The reply, mailbox receipt and new device log entries do not distinguish the two. A revoked device is refused for its revocation first, and a method without a declaration is refused. A side chat put away is among the `archived` rows a phone is sent, as any archived conversation is, and takes no messages there either.
 - A cheaper model chosen in the project's settings; several side chats of one project; a side chat on the Dashboard's columns.
 - A failed job's log, the web, and searching side chats.
 - Sending something to an agent other than the orchestrator, and a side chat that acts.

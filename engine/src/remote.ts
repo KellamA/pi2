@@ -52,7 +52,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
-import { deviceSideChatRefusal } from "./sidechat.ts";
+import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -102,6 +102,7 @@ import {
 } from "./devices.ts";
 import type { SwitchName } from "./projects.ts";
 import { type NeedItem, needItems } from "./needs.ts";
+import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
@@ -919,6 +920,31 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"device",
 ]);
 
+const recordOf = (value: unknown): Record<string, unknown> | undefined =>
+	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+/** What a phone sees of plan notices, on the event and in the answer to limits.refresh. */
+function hideSideChatLimits(fields: Record<string, unknown>): void {
+	if (!Array.isArray(fields.notices)) return;
+	fields.notices = fields.notices.flatMap((notice: unknown) => {
+		const one = recordOf(notice);
+		if (typeof one?.id !== "string" || !Array.isArray(one.runs)) return [];
+		const visible = deviceLimitNotice(one as LimitNotice, isOpenSideChatId);
+		return visible === undefined ? [] : [visible];
+	});
+}
+
+function hideSideChatBranches(fields: Record<string, unknown>): void {
+	const conversations = recordOf(fields.conversations);
+	if (conversations === undefined) return;
+	for (const id of Object.keys(conversations)) if (isOpenSideChatId(Number(id))) delete conversations[id];
+}
+
+function hideSideChatRecovery(fields: Record<string, unknown>): void {
+	const recovery = recordOf(fields.recovery);
+	if (Array.isArray(recovery?.conversations)) recovery.conversations = recovery.conversations.filter((row: unknown) => !isOpenSideChatId(recordOf(row)?.id));
+}
+
 /** When a line could not be made fit for a device, said in engine.log at most once a minute. */
 let droppedSaid = 0;
 
@@ -929,8 +955,8 @@ let droppedSaid = 0;
  * written again, and what is nested too deep replaced by a marker (devices.ts, `maskValue`), so that one deep call
  * does not keep a whole list from the phone. Anything that still goes wrong drops the line, but an answer, which is
  * answered with an error, so that no request goes unanswered: a line is
- * never sent unmasked, and never throws into what wrote it. It leaves nothing out by a field's name: the one answer
- * whose picture bytes go unmasked is put together by `deviceRequest` (PICTURE_ANSWERS).
+ * never sent unmasked, and never throws into what wrote it. The limits, branches and recovery views leave open side chats out.
+ * The answers whose picture bytes go unmasked are put together by `deviceRequest` (PICTURE_ANSWERS).
  */
 export function forDevice(line: string): string | null {
 	try {
@@ -940,7 +966,15 @@ export function forDevice(line: string): string | null {
 		if (Object.hasOwn(fields, "event")) {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
 			if (fields.event === "providers") endpointsByName(fields);
-		} else if (!Object.hasOwn(fields, "id") || !(Object.hasOwn(fields, "result") || Object.hasOwn(fields, "error"))) return null;
+			else if (fields.event === "limits") hideSideChatLimits(fields);
+			else if (fields.event === "branches") hideSideChatBranches(fields);
+			else if (fields.event === "recovery") hideSideChatRecovery(fields);
+		} else {
+			if (!Object.hasOwn(fields, "id") || !(Object.hasOwn(fields, "result") || Object.hasOwn(fields, "error"))) return null;
+			// limits.refresh returns the same view as the event, with an event name of its own.
+			const result = recordOf(fields.result);
+			if (result?.event === "limits") hideSideChatLimits(result);
+		}
 		return JSON.stringify(maskValue(fields));
 	} catch (error) {
 		const now = Date.now();
@@ -1200,7 +1234,7 @@ const deviceId = (id: unknown) => id === undefined || id === null || Number.isSa
 export const NOT_AN_ID = "A request from a phone must have a whole number or a text of at most 64 characters as its id.";
 
 /** A device's line in a session: refused outside one, checked against its table, handled as from the app, logged. */
-async function deviceLine(id: string, message: unknown): Promise<void> {
+export async function deviceLine(id: string, message: unknown): Promise<void> {
 	const session = sessions.get(id);
 	const request = (typeof message === "object" && message !== null && !Array.isArray(message) ? message : {}) as { id?: unknown; method?: unknown; params?: unknown };
 	// An id is answered back with every reply, masked and written each time: one of tens of megabytes, a list or an
@@ -1337,9 +1371,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
 	// A request refused for its text is summarized by its method alone: a summary reads the title, path or folder it
 	// names, which would clean and mask the whole of what was refused (#940's security read).
-	const summary = tooLong === null ? summarize(requestLogged(method), params as Params) : `${requestLogged(method)}: refused for the text it carries`;
+	const requestSummary = () => tooLong === null ? summarize(requestLogged(method), params as Params) : `${requestLogged(method)}: refused for the text it carries`;
 	const record = (outcome: "done" | "refused" | "failed", why?: string) =>
-		void logDevice({ device: deviceId, path, method: requestLogged(method), summary, presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
+		void logDevice({ device: deviceId, path, method: requestLogged(method), summary: requestSummary(), presence: true, outcome, ...(why === undefined ? {} : { why }) }).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
 	if (tooLong !== null) {
@@ -1354,32 +1388,34 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		record("refused", why);
 		return "refused";
 	}
-	// An open side chat is the Mac's for now (projects.md 6.7): refused here, for whatever request names one, so that a
-	// method added later is refused too (sidechat.ts, `deviceSideChatRefusal`).
-	// Logged as refused as any request the log keeps is; a read, which it does not keep (4.4), is not.
-	const sideChat = await deviceSideChatRefusal(method, params as Params);
-	if (sideChat !== undefined) {
-		answerOnce({ error: sideChat });
-		if (deviceLogged(method, params as Params)) record("refused", sideChat);
+	// A mailbox item may have waited on its nonce. Check the device before resolving the target, and again
+	// after the lookup (which may await a submission), with nothing awaited from there to the handler (#1088).
+	const refuseGone = () => {
+		const why = deviceHolds(deviceId);
+		if (why === null) return false;
+		answerOnce({ error: why });
+		record("refused", why);
+		return true;
+	};
+	if (refuseGone()) return "refused";
+	// An absent conversation and an open side chat look alike on both paths and in the device's log.
+	const unavailable = await deviceSideChatRefusal(method, params as Params, () => deviceHolds(deviceId) === null);
+	if (refuseGone()) return "refused";
+	if (unavailable !== undefined) {
+		answerOnce({ error: unavailable });
+		if (deviceLogged(method, params as Params)) record("refused", unavailable);
 		return "refused";
 	}
 	const logged = deviceLogged(method, params as Params);
+	const summary = requestSummary();
 	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
 	const widens = answer === "face";
 	const writeLog = (outcome: "done" | "failed", why?: string) =>
 		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
-	// The device again, at the last moment, with nothing awaited from here to the handler (#1088): a mailbox item waited
-	// on its nonce's read and write, and a revocation, a suspension or remote access turned off meanwhile stops it here.
-	const gone = deviceHolds(deviceId);
-	const device = pairedDevice(deviceId);
-	if (gone !== null || device === undefined) {
-		const why = gone ?? "No such device is paired with this Mac.";
-		answerOnce({ error: why });
-		record("refused", why);
-		return "refused";
-	}
+	// deviceHolds just checked that the device is still paired.
+	const device = pairedDevice(deviceId)!;
 	// No more than LOGGED_PER_MINUTE requests the log records, a minute (#1088).
 	if (logged) {
 		if (!loggedRoom(deviceId)) {

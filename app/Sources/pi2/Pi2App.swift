@@ -834,7 +834,7 @@ struct ConversationCommands: View {
         if let orchestrator {
             // The project's own (docs/projects.md, 6.5), after the hub's confirmation, never a fresh context.
             let refusal = engine.freshRefusal(orchestrator)
-            Button("Start Fresh…") { model.hubs.freshAsked = orchestrator.id }
+            Button("Start Fresh…") { model.hubs.askFresh(orchestrator) }
                 .disabled(refusal != nil)
                 .help(refusal ?? "Begin a new conversation with the orchestrator, which starts with the project as it stands. This one is kept, to read.")
         } else {

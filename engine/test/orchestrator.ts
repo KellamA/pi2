@@ -341,7 +341,9 @@ try {
 	assert.equal(typeof words?.text, "string");
 	assert.equal(typeof words?.at, "number");
 
-	const { conversation: nc } = await c.call("projects.startFresh", { id: projectId });
+	const orchestratorId = c.project(projectId)!.orchestratorId as string;
+	const confirmed = { id: projectId, conversation: oc, orchestratorId };
+	const { conversation: nc } = await c.call("projects.startFresh", confirmed);
 	assert.notEqual(nc, oc);
 	await c.until("the fresh conversation in the project", () => c.project(projectId)?.conversation === nc);
 	assert.deepEqual(c.project(projectId)!.earlier, [oc]);
@@ -368,7 +370,14 @@ try {
 	const freshSections = await c.answer(nc, "/system project project_rules memory");
 	assert.ok(freshSections.includes(rule) && freshSections.includes(note) && freshSections.includes("You are the orchestrator of the pi² project"));
 	assert.equal(c.markers(nc, CAUGHT_UP).length, 0, "the state block stood for the news");
-	step("Start fresh: a new conversation whose first context is the state block, with the rules and notes in its prompt, and nothing of the old one; the old one readable, taking no messages");
+	step("Start fresh with the current pair: a new conversation begins with the state block, and the old one stays readable, taking no messages");
+
+	const conversationChanged = "This project has a newer conversation with its orchestrator. Start afresh from that one.";
+	const orchestratorChanged = "This project's orchestrator has changed. Look at the project again before starting afresh.";
+	await assert.rejects(c.call("projects.startFresh", confirmed), { message: conversationChanged });
+	assert.equal(c.project(projectId)!.conversation, nc);
+	assert.deepEqual(c.project(projectId)!.earlier, [oc]);
+	step("Start fresh with a stale conversation is refused, without starting another");
 
 	// ---- The earlier conversation's sub-chats, and an answer to what it asked
 
@@ -391,7 +400,6 @@ try {
 
 	const planner = (await c.call("projects.addAgent", { projectId, agent: { name: "Planner", access: "ask" } })).id as string;
 	await assert.rejects(c.call("projects.setOrchestrator", { id: projectId, agentId: lead }), { message: "Lead is not an agent of this project" });
-	const orchestratorId = c.project(projectId)!.orchestratorId as string;
 	await assert.rejects(c.call("projects.setOrchestrator", { id: projectId, agentId: orchestratorId }), /is the project's orchestrator already/);
 	const { conversation: pc } = await c.call("projects.setOrchestrator", { id: projectId, agentId: planner });
 	await c.until("Planner orchestrates", () => c.project(projectId)?.orchestratorId === planner && c.project(projectId)?.conversation === pc);
@@ -404,6 +412,44 @@ try {
 	assert.equal(planned.at(-1), "/context");
 	assert.ok(planned[0]!.startsWith("[pi² — the project as it stands"));
 	step("setOrchestrator: another agent of the project orchestrates, with a fresh conversation, the roles changed in the same commit");
+
+	await assert.rejects(c.call("projects.startFresh", { ...confirmed, conversation: pc }), { message: orchestratorChanged });
+	await assert.rejects(c.call("projects.startFresh", confirmed), { message: orchestratorChanged });
+	assert.equal(c.project(projectId)!.conversation, pc);
+	assert.deepEqual(c.project(projectId)!.earlier, [oc, nc]);
+	step("Start fresh with a stale orchestrator is refused, even with the current conversation");
+
+	const malformed = [
+		{ conversation: pc }, { orchestratorId: planner }, { conversation: null, orchestratorId: planner },
+		{ conversation: String(pc), orchestratorId: planner }, { conversation: 1.5, orchestratorId: planner },
+		{ conversation: 0, orchestratorId: planner }, { conversation: Number.MAX_SAFE_INTEGER + 1, orchestratorId: planner },
+		{ conversation: pc, orchestratorId: 1 }, { conversation: pc, orchestratorId: "" },
+	];
+	for (const pair of malformed) {
+		await assert.rejects(c.call("projects.startFresh", { id: projectId, ...pair }), {
+			message: "Start Fresh needs both a conversation id and an orchestrator id, or neither.",
+		});
+	}
+	assert.equal(c.project(projectId)!.conversation, pc);
+	assert.deepEqual(c.project(projectId)!.earlier, [oc, nc]);
+	step(`Start fresh refuses ${malformed.length} malformed pairs, changing nothing`);
+
+	const { conversation: legacy } = await c.call("projects.startFresh", { id: projectId });
+	await c.until("Start fresh without a pair", () => c.project(projectId)?.conversation === legacy);
+	assert.notEqual(legacy, pc);
+	assert.deepEqual(c.project(projectId)!.earlier, [oc, nc, pc]);
+	step("Start fresh without a pair keeps the old behaviour");
+
+	const samePair = { id: projectId, conversation: legacy, orchestratorId: planner };
+	const simultaneous = () => c.call("projects.startFresh", samePair);
+	const attempts = await Promise.allSettled([simultaneous(), simultaneous()]);
+	const accepted = attempts.filter((attempt) => attempt.status === "fulfilled");
+	const rejected = attempts.filter((attempt) => attempt.status === "rejected");
+	assert.equal(accepted.length, 1);
+	assert.deepEqual(rejected.map((attempt) => attempt.reason.message), [conversationChanged]);
+	await c.until("only one simultaneous Start fresh succeeded", () => c.project(projectId)?.conversation === accepted[0]!.value.conversation);
+	assert.deepEqual(c.project(projectId)!.earlier, [oc, nc, pc, legacy]);
+	step("of two confirmations for the same pair, only one starts a conversation");
 
 	await unchanged("after all of it");
 	step("a conversation in no project is told the same, byte for byte, after all of it");
