@@ -5,12 +5,11 @@ import Observation
 import PiModels
 import SwiftUI
 
-/// Search, as the Mac's palette finds things (`PaletteView`): projects, chats and conversations by their names from what
-/// the engine sent, archived ones too once something is typed, and the words of messages through the engine's `search`.
+/// Search the lists the engine has sent and the words of messages, as the Mac's palette does (`PaletteView`).
 enum HomeSearch {
     /// One thing found, and the screen it opens.
     struct Found: Identifiable, Equatable {
-        enum Kind: Equatable { case project, chat, conversation, archived, message }
+        enum Kind: Equatable { case project, agent, template, chat, conversation, archived, message }
         let id: String
         let kind: Kind
         let title: String
@@ -18,17 +17,53 @@ enum HomeSearch {
         let route: Route
     }
 
-    /// What matches `query` among the names the engine sent, in the palette's order: projects, chats, agents'
-    /// conversations (named by their project, "Demo project › Check the build"), then archived ones.
+    static func needle(_ query: String) -> String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func showsResults(_ query: String, isSearching: Bool) -> Bool {
+        isSearching || !needle(query).isEmpty
+    }
+
+    static func activeProjects(_ projects: [ProjectRow]) -> [ProjectRow] {
+        projects.filter { $0.deletedAt == nil && $0.archivedAt == nil }
+    }
+
+    /// The client can also talk to the phone's cached copy. That is enough for name matches, not live requests.
+    @MainActor
+    static func canReachMac(in session: AppSession) -> Bool {
+        guard session.engine.status == .connected else { return false }
+        switch session.connection {
+        case .connected, .demo: return true
+        case .notPaired, .connecting, .outOfReach: return false
+        }
+    }
+
+    /// Projects, agent and template pages, chats and conversations from the lists the engine already sent.
     @MainActor
     static func names(_ query: String, in engine: EngineSession<MessageField>) -> [Found] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let needle = needle(query)
         guard !needle.isEmpty else { return [] }
         let matches = { (text: String) in text.lowercased().contains(needle) }
-        let projects = engine.projects.filter { $0.deletedAt == nil && $0.archivedAt == nil }
+        let projects = activeProjects(engine.projects)
         var found: [Found] = []
         for project in projects where matches(project.name) {
             found.append(Found(id: "p-\(project.id)", kind: .project, title: project.name, detail: String(localized: "Project"), route: .project(project.id)))
+        }
+        let agents = engine.allAgents.filter { $0.removedAt == nil }
+        let byProject = Dictionary(grouping: agents, by: \.projectId)
+        for project in projects {
+            for agent in byProject[project.id] ?? [] {
+                let title = "\(project.name) › \(agent.name)"
+                guard hasWords(needle, in: title) else { continue }
+                let detail = agent.id == project.orchestratorId ? String(localized: "Orchestrator") : String(localized: "Agent")
+                found.append(Found(id: "agent-\(agent.id)", kind: .agent, title: title, detail: detail,
+                                   route: .agent(agent.id, project: project.id)))
+            }
+        }
+        for template in byProject[nil] ?? [] where matches(template.name) || matches("\(String(localized: "Edit agent")) \(template.name)") {
+            found.append(Found(id: "template-\(template.id)", kind: .template, title: template.name,
+                               detail: String(localized: "Template"), route: .agent(template.id)))
         }
         for chat in HomeLists.chats(engine.conversations) where matches(chat.title) {
             found.append(Found(id: "c-\(chat.id)", kind: .chat, title: chat.title, detail: chat.busy ? String(localized: "Chat · answering") : String(localized: "Chat"), route: .conversation(chat.id)))
@@ -67,7 +102,7 @@ enum HomeSearch {
 
     /// Whether every word typed is in `text`, in any order: "demo walk" finds "Demo project › Put together a walkthrough".
     static func hasWords(_ needle: String, in text: String) -> Bool {
-        let words = needle.split(separator: " ")
+        let words = needle.split(whereSeparator: \.isWhitespace)
         let text = text.lowercased()
         return !words.isEmpty && words.allSatisfy { text.contains($0) }
     }
@@ -82,6 +117,7 @@ final class HomeMessageSearch {
         /// Fewer than two letters typed: nothing asked.
         case idle
         case searching
+        case needsMac
         case found([HomeSearch.Found])
         case failed(String)
     }
@@ -90,20 +126,25 @@ final class HomeMessageSearch {
     @ObservationIgnored private var task: Task<Void, Never>?
 
     /// Asks again for `query`, after a pause in typing.
-    func update(_ query: String, in engine: EngineSession<MessageField>, pause: Duration = .milliseconds(250)) {
+    func update(_ query: String, in session: AppSession, pause: Duration = .milliseconds(250)) {
         task?.cancel()
-        let needle = query.trimmingCharacters(in: .whitespaces)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard needle.count >= 2 else {
             state = .idle
+            return
+        }
+        guard HomeSearch.canReachMac(in: session) else {
+            state = .needsMac
             return
         }
         state = .searching
         task = Task {
             try? await Task.sleep(for: pause)
             guard !Task.isCancelled else { return }
-            let result = await Self.search(needle, in: engine)
+            guard HomeSearch.canReachMac(in: session) else { state = .needsMac; return }
+            let result = await Self.search(needle, in: session.engine)
             guard !Task.isCancelled else { return }
-            state = result
+            state = HomeSearch.canReachMac(in: session) ? result : .needsMac
         }
     }
 
@@ -120,21 +161,41 @@ final class HomeMessageSearch {
     }
 }
 
-/// The list while something is typed in the search field: names first, then messages.
+/// Search's commands, followed by the existing By Name and Messages groups when there is a query.
 struct HomeSearchResults: View {
     let query: String
     let messages: HomeMessageSearch
+    let actions: HomeActions
+    let newChat: () async -> Void
     @Environment(AppSession.self) private var session
     @Environment(\.openRoute) private var openRoute
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let names = HomeSearch.names(query, in: session.engine)
-        if !names.isEmpty {
-            Section("By Name") {
-                ForEach(names) { found in row(found) }
+        let commands = HomeSearchCommand.matching(query, projects: session.engine.projects, inDemo: session.connection == .demo)
+        let reachesMac = HomeSearch.canReachMac(in: session)
+        if !commands.isEmpty {
+            Section("Commands") {
+                ForEach(commands) { command in
+                    HomeSearchRow(title: command.title, detail: command.detail(reachesMac: reachesMac, makingChat: actions.makingChat),
+                                  icon: command.icon) {
+                        Task { await command.action.run(in: session, using: actions, open: openRoute, newChat: newChat) }
+                    }
+                    .disabled(!command.enabled(reachesMac: reachesMac, makingChat: actions.makingChat))
+                }
             }
         }
+        if !HomeSearch.needle(query).isEmpty {
+            let names = HomeSearch.names(query, in: session.engine)
+            if !names.isEmpty {
+                Section("By Name") {
+                    ForEach(names) { found in row(found) }
+                }
+            }
+            messageSection
+        }
+    }
+
+    private var messageSection: some View {
         Section("Messages") {
             switch messages.state {
             case .idle:
@@ -146,6 +207,8 @@ struct HomeSearchResults: View {
                     Text("Searching messages…").foregroundStyle(.secondary)
                 }
                 .accessibilityElement(children: .combine)
+            case .needsMac:
+                Text("Your Mac needs to be reached to search messages.").foregroundStyle(.secondary)
             case .found(let found) where found.isEmpty:
                 Text("No message has these words.").foregroundStyle(.secondary)
             case .found(let found):
@@ -165,38 +228,54 @@ struct HomeSearchResults: View {
     }
 
     private func row(_ found: HomeSearch.Found) -> some View {
+        HomeSearchRow(title: found.title, detail: found.detail, icon: icon(found.kind), titleLines: found.kind == .message ? 3 : 2) {
+            openRoute(found.route)
+        }
+    }
+
+    private func icon(_ kind: HomeSearch.Found.Kind) -> String {
+        switch kind {
+        case .project: "folder"
+        case .agent: "person.crop.circle"
+        case .template: "person.2"
+        case .chat: "bubble.left.and.bubble.right"
+        case .conversation: "bubble.left"
+        case .archived: "archivebox"
+        case .message: "text.magnifyingglass"
+        }
+    }
+}
+
+private struct HomeSearchRow: View {
+    let title: String
+    let detail: String
+    let icon: String
+    var titleLines = 2
+    let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
         let words = VStack(alignment: .leading, spacing: 2) {
-            Text(found.title).lineLimit(typeSize.isAccessibilitySize ? nil : found.kind == .message ? 3 : 2)
-            if !found.detail.isEmpty {
-                Text(found.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            Text(title).lineLimit(typeSize.isAccessibilitySize ? nil : titleLines)
+            if !detail.isEmpty {
+                Text(detail).font(.footnote).foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
             }
         }
-        .foregroundStyle(.primary)
-        return Button { openRoute(found.route) } label: {
-            // At the largest sizes the icon gives its room to the words, as in More's rows: beside them, the title wrapped
-            // under it and the detail did not.
+        return Button(action: action) {
+            // Give the words the icon's room at accessibility sizes, as More's rows do.
             if typeSize.isAccessibilitySize {
                 words.frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Label {
                     words
                 } icon: {
-                    Image(systemName: icon(found.kind)).foregroundStyle(.secondary)
+                    Image(systemName: icon).foregroundStyle(.secondary).accessibilityHidden(true)
                 }
             }
         }
-        .tint(.primary)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-    }
-
-    private func icon(_ kind: HomeSearch.Found.Kind) -> String {
-        switch kind {
-        case .project: "folder"
-        case .chat: "bubble.left.and.bubble.right"
-        case .conversation: "bubble.left"
-        case .archived: "archivebox"
-        case .message: "text.magnifyingglass"
-        }
+        .tint(isEnabled ? .primary : .secondary)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(detail))
     }
 }

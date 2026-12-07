@@ -14,6 +14,7 @@ struct HomeView: View {
     @State private var actions = HomeActions()
     @State private var messages = HomeMessageSearch()
     @State private var query = ""
+    @State private var searchPresented = false
     @State private var renaming: HomeProject?
     @State private var newName = ""
     @State private var allChats = false
@@ -26,10 +27,10 @@ struct HomeView: View {
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                 }
-                if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    lists
+                if HomeSearch.showsResults(query, isSearching: searchPresented) {
+                    HomeSearchResults(query: query, messages: messages, actions: actions, newChat: newChat)
                 } else {
-                    HomeSearchResults(query: query, messages: messages)
+                    lists
                 }
             }
             #if DEBUG
@@ -39,9 +40,12 @@ struct HomeView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
         .navigationTitle("pi²")
-        .searchable(text: $query, prompt: Text("Projects, conversations, messages"))
+        .searchable(text: $query, isPresented: $searchPresented, prompt: Text("Search or run a command"))
         .onChange(of: query) { _, text in
-            messages.update(text, in: session.engine)
+            messages.update(text, in: session)
+        }
+        .onChange(of: HomeSearch.canReachMac(in: session)) { _, _ in
+            messages.update(query, in: session)
         }
         .alert(actions.failure?.title ?? "", isPresented: Binding(
             get: { actions.failure != nil },
@@ -68,6 +72,11 @@ struct HomeView: View {
     /// `PI2_HOME` in a debug build's environment (`HomeDebugLaunch`), once the projects are in.
     private func debugLaunch(_ proxy: ScrollViewProxy) async {
         guard HomeDebugLaunch.value != nil else { return }
+        if let words = HomeDebugLaunch.search {
+            // Search can draw from cached lists before any contact with the Mac, or as the lists come in.
+            query = words
+            return
+        }
         // Once the Mac's own lists are in: the phone draws its store's copy first, while Face ID and the channel are
         // still on their way, and a request sent then would be the store's refusal, not the Mac's answer.
         let end = Date(timeIntervalSinceNow: 30)
@@ -75,7 +84,6 @@ struct HomeView: View {
             try? await Task.sleep(for: .milliseconds(100))
         }
         try? await Task.sleep(for: .milliseconds(500))
-        if let words = HomeDebugLaunch.search { query = words }
         if let section = HomeDebugLaunch.scroll {
             // Twice: a lazy list places a section far down by an estimate at first, which the second scroll corrects.
             for _ in 0..<2 {
