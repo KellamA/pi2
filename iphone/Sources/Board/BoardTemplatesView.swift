@@ -7,6 +7,7 @@ import SwiftUI
 /// lists them under Shared. A template's page opens with `openRoute(.agent(id))`.
 struct BoardTemplatesView: View {
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
     @State private var problem: String?
     @State private var adding = false
@@ -59,20 +60,19 @@ struct BoardTemplatesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("New Template", systemImage: "plus") { newTemplate(data) }
-                    .disabled(!data.connected || adding)
+                Button("New Template", systemImage: "plus") { newTemplate() }
+                    .disabled(!BoardAgentAction.live(in: session) || adding)
             }
         }
     }
 
-    private func newTemplate(_ data: BoardData) {
-        let name = BoardAgentDraft.uniqueName(among: data.templates)
-        let engine = session.engine
+    private func newTemplate() {
+        guard !adding else { return }
         adding = true
         Task {
-            switch await BoardRequests.newTemplate(engine, named: name) {
-            case .success(let id): problem = nil; openRoute(.agent(id))
-            case .failure(let failure): problem = "No template was made: \(failure.message)"
+            switch await BoardAgentAction.newAgent(project: nil).run(in: session, attachedNow: ConversationMenuRequests.attachedNow(link)) {
+            case .success(let route): problem = nil; openRoute(route)
+            case .failure(let failure): problem = failure.message
             }
             adding = false
         }
@@ -80,6 +80,6 @@ struct BoardTemplatesView: View {
 
     #if DEBUG
     /// For `BoardDebugAct`: what a tap would do.
-    func debugNew(_ data: BoardData) { newTemplate(data) }
+    func debugNew(_ data: BoardData) { newTemplate() }
     #endif
 }

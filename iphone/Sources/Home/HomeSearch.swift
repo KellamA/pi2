@@ -166,19 +166,22 @@ struct HomeSearchResults: View {
     let query: String
     let messages: HomeMessageSearch
     let actions: HomeActions
+    let acting: HomeActingCommands
     let newChat: () async -> Void
+    let act: (HomeActingCommand) async -> Void
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
 
     var body: some View {
-        let commands = HomeSearchCommand.matching(query, projects: session.engine.projects, inDemo: session.connection == .demo)
+        let commands = acting.matching(query, in: session, storage: .paired(link, connection: session.connection))
         let reachesMac = HomeSearch.canReachMac(in: session)
         if !commands.isEmpty {
             Section("Commands") {
                 ForEach(commands) { command in
                     HomeSearchRow(title: command.title, detail: command.detail(reachesMac: reachesMac, makingChat: actions.makingChat),
                                   icon: command.icon) {
-                        Task { await command.action.run(in: session, using: actions, open: openRoute, newChat: newChat) }
+                        Task { await command.action.run(in: session, using: actions, open: openRoute, newChat: newChat, act: act) }
                     }
                     .disabled(!command.enabled(reachesMac: reachesMac, makingChat: actions.makingChat))
                 }

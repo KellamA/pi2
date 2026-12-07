@@ -1,6 +1,12 @@
 import PiModels
 import SwiftUI
 
+extension View {
+    func dashboardProjects(isPresented: Binding<Bool>, watched: DashboardWatched) -> some View {
+        sheet(isPresented: isPresented) { DashboardProjects(watched: watched) }
+    }
+}
+
 /// The same watch picker for choosing pages and placing the watched ones in order.
 struct DashboardProjects: View {
     let watched: DashboardWatched
@@ -8,6 +14,12 @@ struct DashboardProjects: View {
     @Environment(AppSession.self) private var session
     @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.dismiss) private var dismiss
+
+    static func isOffered(in session: AppSession) -> Bool { !session.engine.hubListedProjects.isEmpty }
+
+    static func choose(in session: AppSession, showing: Binding<Bool>) {
+        if isOffered(in: session) { showing.wrappedValue = true }
+    }
 
     var body: some View {
         let listed = session.engine.hubListedProjects
@@ -52,7 +64,7 @@ struct DashboardProjects: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
-                        .accessibilityHint("Returns to the Dashboard")
+                        .accessibilityHint("Closes the Dashboard project picker")
                 }
             }
         }
