@@ -119,6 +119,25 @@ export const NEARLY_USED_UP = 80;
 export const NOTICE_PERCENT = 90;
 /** At most this many runs are named in a notice; the rest are counted. */
 const NOTICE_RUNS = 12;
+
+/** Cap only the view, not the source: clients can see different runs. Old stored notices may already have been capped. */
+function capNotice(notice: LimitNotice): LimitNotice {
+	const more = (notice.more ?? 0) + Math.max(0, notice.runs.length - NOTICE_RUNS);
+	return { ...notice, runs: notice.runs.slice(0, NOTICE_RUNS), ...(more === 0 ? {} : { more }) };
+}
+
+let tracker: LimitsTracker | undefined;
+
+/**
+ * The phone's view of the same notice. The on-wire Mac notice holds a notice ID and a capped list; look up its full
+ * source before filtering. Older persisted notices cannot recover the rows they had already cut; count known rows only.
+ */
+export function deviceLimitNotice(given: LimitNotice, hidden: (id: number) => boolean): LimitNotice | undefined {
+	const runs = (tracker?.notice(given.id)?.runs ?? given.runs).filter((run) => run != null && !hidden(run.conversationId) && !hidden(run.rootConversationId));
+	if (runs.length === 0) return undefined;
+	const { more: _more, ...visible } = given;
+	return capNotice({ ...visible, runs, ...(given.stage === "reached" ? { waiting: runs.length } : {}) });
+}
 /** How long a notice that work carried on stays in the Inbox when nobody dismisses it. */
 const CARRIED_ON_KEPT_MS = 12 * 3_600_000;
 
@@ -886,7 +905,11 @@ class LimitsTracker {
 	}
 
 	event(): { event: "limits"; providers: ProviderLimits[]; notices: LimitNotice[] } {
-		return { event: "limits", providers: this.views(), notices: this.#notices };
+		return { event: "limits", providers: this.views(), notices: this.#notices.map(capNotice) };
+	}
+
+	notice(id: string): LimitNotice | undefined {
+		return this.#notices.find((notice) => notice.id === id);
 	}
 
 	/** Every signed-in subscription's windows, as Usage shows them. */
@@ -957,9 +980,8 @@ class LimitsTracker {
 			this.#noticed.set(`${id}:${window.id}`, window.resetsAt);
 		}
 		notice.reachedAt ??= episode.since;
-		notice.runs = runs.slice(0, NOTICE_RUNS);
-		if (runs.length > NOTICE_RUNS) notice.more = runs.length - NOTICE_RUNS;
-		else delete notice.more;
+		notice.runs = runs;
+		delete notice.more;
 		const stage = phase === "reached" ? "reached" : "carried_on";
 		if (notice.stage !== stage || notice.waiting === undefined) {
 			const one = ids.length === 1;
@@ -1133,8 +1155,7 @@ class LimitsTracker {
 					at: now,
 					stage: "nearly",
 					nearlyAt: now,
-					runs: on.slice(0, NOTICE_RUNS),
-					...(on.length > NOTICE_RUNS ? { more: on.length - NOTICE_RUNS } : {}),
+					runs: on,
 				});
 				const reset = window.resetsAt === null ? "no reset time reported" : `resets ${new Date(window.resetsAt).toISOString()}`;
 				this.#engine.log(`limits: ${view.name}, ${window.label.toLowerCase()} ${window.usedPercent}% used (${reset}), with ${on.length} conversation${on.length === 1 ? "" : "s"} working on it: ${on.map((run) => run.conversationId).join(", ")}; a notice is in the Inbox`);
@@ -1324,7 +1345,14 @@ class LimitsTracker {
 			}
 			// Written by this file; one that is not what it wrote is left out rather than shown half.
 			const notices = Array.isArray(stored?.notices) ? (stored.notices as LimitNotice[]) : [];
+			const fullRuns = object(stored?.fullRuns) ?? {};
 			this.#notices = notices.filter((notice) => typeof notice?.id === "string" && typeof notice.provider === "string" && typeof notice.label === "string" && Array.isArray(notice.runs));
+			for (const notice of this.#notices) {
+				const runs = Object.hasOwn(fullRuns, notice.id) ? fullRuns[notice.id] : undefined;
+				if (!Array.isArray(runs)) continue;
+				notice.runs = runs as NoticeRun[];
+				delete notice.more;
+			}
 			this.#expire(Date.now());
 			this.#armExpiry(Date.now());
 		} catch {
@@ -1352,7 +1380,9 @@ class LimitsTracker {
 		this.#saveTimer = undefined;
 		const readings = Object.fromEntries([...this.#states].filter(([, state]) => state.reading !== undefined).map(([id, state]) => [id, state.reading]));
 		try {
-			writeFileSync(this.#path, JSON.stringify({ version: 1, readings, noticed: Object.fromEntries(this.#noticed), quiet: Object.fromEntries(this.#quiet), notices: this.#notices }, null, "\t"));
+			// Keep the old capped field readable by an older engine. Only notices over the cap need extra storage.
+			const fullRuns = Object.fromEntries(this.#notices.filter((notice) => notice.runs.length > NOTICE_RUNS).map((notice) => [notice.id, notice.runs]));
+			writeFileSync(this.#path, JSON.stringify({ version: 1, readings, noticed: Object.fromEntries(this.#noticed), quiet: Object.fromEntries(this.#quiet), notices: this.#notices.map(capNotice), fullRuns }, null, "\t"));
 		} catch (error) {
 			this.#engine.log("limits: could not save the last readings:", error instanceof Error ? error.message : String(error));
 		}
@@ -1360,14 +1390,15 @@ class LimitsTracker {
 }
 
 export const limits: Feature = (_host, engine) => {
-	const tracker = new LimitsTracker(engine);
+	const limits = new LimitsTracker(engine);
+	tracker = limits;
 	return {
-		handlers: { "limits.refresh": (params) => tracker.refresh(params), "limits.dismiss": (params) => tracker.dismiss(params) },
-		greeting: () => [tracker.event()],
-		planLimits: () => tracker.views(),
-		limitEpisode: (change) => tracker.episode(change),
-		runsChanged: (working) => tracker.runsChanged(working),
-		providersChanged: () => void tracker.providersChanged().catch((error) => engine.log("limits: after a sign-in change:", error instanceof Error ? error.name : "error")),
-		stopping: async () => tracker.stopping(),
+		handlers: { "limits.refresh": (params) => limits.refresh(params), "limits.dismiss": (params) => limits.dismiss(params) },
+		greeting: () => [limits.event()],
+		planLimits: () => limits.views(),
+		limitEpisode: (change) => limits.episode(change),
+		runsChanged: (working) => limits.runsChanged(working),
+		providersChanged: () => void limits.providersChanged().catch((error) => engine.log("limits: after a sign-in change:", error instanceof Error ? error.name : "error")),
+		stopping: async () => limits.stopping(),
 	};
 };
