@@ -4,12 +4,15 @@ import UIKit
 import UserNotifications
 
 /// This iPhone: which Mac it is paired with and how it reaches it, Face ID and Lock, its notifications as iOS has them,
-/// and unpairing (docs/iphone.md 3.6, 4.5; docs/iphone-app.md, "Pairing and the connection"). Lock and Unpair are the
-/// app's own (`PhoneLink`), never a request of the Mac's alone: Unpair sends `devices.forgetSelf` if the Mac is attached,
-/// tells the relay, wipes the keys and the store, and the first screen says so.
+/// what it did as the Mac logged it, and unpairing (docs/iphone.md 3.6, 4.4, 4.5; docs/iphone-app.md, "Pairing and the
+/// connection"). Lock and Unpair are the app's own (`PhoneLink`), never a request of the Mac's alone: Unpair sends
+/// `devices.forgetSelf` if the Mac is attached, tells the relay, wipes the keys and the store, and the first screen says
+/// so. **What It Did…** opens this iPhone's own log (`SettingsPhoneLog`, `devices.selfLog`, #1363).
 struct SettingsPhoneSection: View {
     let connection: AppSession.Connection
     let macName: String?
+    /// Whether this iPhone's log is open, which Settings shows on a screen of its own.
+    @Binding var showingLog: Bool
 
     @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openURL) private var openURL
@@ -50,6 +53,23 @@ struct SettingsPhoneSection: View {
                     .id("lock")
             }
             notificationRows
+            if Self.hasLog(connection) {
+                Button {
+                    showingLog = true
+                } label: {
+                    HStack {
+                        Text("What It Did…").foregroundStyle(Color.primary)
+                        Spacer()
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityAddTraits(.isLink)
+                .accessibilityHint("This iPhone’s log on your Mac: what it sent, and how each ended.")
+                .id("log")
+            }
             if paired {
                 Button(unpairing ? "Unpairing…" : "Unpair This iPhone", role: .destructive) { confirmingUnpair = true }
                     .disabled(unpairing)
@@ -144,6 +164,13 @@ struct SettingsPhoneSection: View {
     }
 
     // MARK: Words
+
+    /// Whether there is a Mac's log of this iPhone to open: once paired, or in the demo, which has one of its own. It is
+    /// read only while the Mac is reached; the screen says so meanwhile.
+    static func hasLog(_ connection: AppSession.Connection) -> Bool {
+        if case .notPaired = connection { return false }
+        return true
+    }
 
     static func isAttached(_ connection: AppSession.Connection) -> Bool {
         if case .connected = connection { return true }

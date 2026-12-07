@@ -21,7 +21,8 @@ struct ProjectHubView: View {
             // window is narrow, as an agent's conversation in place of the board did (#473).
             let panes = !layout.isBoardOnly
             let shown = fold.shown(narrow: narrow, agent: panes)
-            let tab = model.hubs.tab(projectID)
+            let chosenTab = model.hubs.tab(projectID)
+            let tab = model.engine.hubTabs(for: projectID).contains(chosenTab) ? chosenTab : .now
             let freshAsked = model.hubs.freshAsked.flatMap { $0.projectId == projectID ? $0 : nil }
             // Exactly one conversation takes the keyboard and ⌘Return: the focused pane's, which the person last opened or
             // clicked in, unless they clicked in the orchestrator's field, or the focused pane is the board, or the board's
@@ -467,6 +468,9 @@ struct HubBoard: View {
     var pane: HubPaneHeader? = nil
 
     var body: some View {
+        let teams = model.engine.visibleTeams(in: project.id)
+        let tabs = model.engine.hubTabs(for: project.id)
+        let selected = tabs.contains(tab) ? tab : .now
         VStack(spacing: 0) {
             PanelHeader(tint: pane?.focused == true) {
                 if shown == .conversationFolded {
@@ -477,7 +481,7 @@ struct HubBoard: View {
                         .foregroundStyle(Theme.tx3)
                         .help("Show the conversation with the orchestrator beside the board (⌥⌘[)")
                 }
-                BoardTabs(selected: tab) { model.hubs.setTab($0, for: project.id) }
+                BoardTabs(tabs: tabs, selected: selected) { model.hubs.setTab($0, for: project.id) }
             } trailing: {
                 if shown != .conversationFolded {
                     Button("Fold the Board", systemImage: "sidebar.right") { model.hubs.setFold(.boardFolded, for: project.id) }
@@ -488,8 +492,10 @@ struct HubBoard: View {
                         .help("Close the board's pane (⌃⌘W). The board comes back with Back to the Board, or in a new pane.")
                 }
             }
-            switch tab {
+            switch selected {
             case .now: ProjectNowTab(model: model, project: project)
+            case .teams:
+                if let teams { TeamsTab(engine: model.engine, project: teams) }
             case .work: ProjectWorkTab(model: model, project: project)
             case .agents: ProjectAgentsTab(model: model, project: project)
             case .rules: ProjectRulesTab(model: model, project: project)
@@ -503,13 +509,14 @@ struct HubBoard: View {
 
 /// The board's tabs, in a row that scrolls sideways when the panel is narrower than they are.
 private struct BoardTabs: View {
+    let tabs: [HubTab]
     let selected: HubTab
     let choose: (HubTab) -> Void
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 0) {
-                ForEach(HubTab.allCases) { tab in
+                ForEach(tabs) { tab in
                     let on = tab == selected
                     Button { choose(tab) } label: {
                         Text(tab.title)

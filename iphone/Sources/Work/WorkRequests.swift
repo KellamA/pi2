@@ -9,9 +9,9 @@ import PiModels
 ///
 /// Every one of them is a phone's to send in an open session (docs/iphone.md, 4.2): `work.create` and `work.act` without
 /// `confirmLimit` are the person's ordinary acts, `work.act` with it an answer that widens, of which the Mac notifies
-/// the person; `github.refresh` reads; `github.settle` with `happened: false` is a change the Mac notifies of. Only
-/// `github.show` is not named by the table, and so is the Mac's until the table names it: the screen says so when it
-/// is refused.
+/// the person; `github.refresh` reads; `github.settle` with `happened: false` is a change the Mac notifies of.
+/// `github.show` reads one issue or pull request whole, by the project and its number alone, as reading (#1363): the Mac
+/// runs it at most 30 times a minute for a phone, and the screen says its words when it does not read one.
 @MainActor
 enum WorkRequests {
     /// Files a piece of work as the person (`ProjectWorkTab.addWork`: `work.create`); on a project with a repository
@@ -63,7 +63,8 @@ enum WorkRequests {
     }
 
     /// Reads one issue whole into the listing (`ProjectWorkGitHub.fill`: `github.show`), when the list holds less of it
-    /// than its screen shows.
+    /// than its screen shows: its text, comments and checks, which the `github` event then lists, masked as everything a
+    /// phone is sent. Only `projectId` and `number`, the two the engine takes from a phone for an issue.
     static func show(_ engine: EngineSession<MessageField>, project: String, number: Int) async -> String? {
         await failure { try await engine.call("github.show", ["projectId": project, "number": number]) }
     }
