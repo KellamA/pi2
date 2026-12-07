@@ -18,6 +18,7 @@
 //   commit of its own: allowing it is checked in the commit that takes the answer, and made once that is stored.
 
 import { defineDoc, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { Memory } from "./knowledge.ts";
@@ -28,7 +29,7 @@ import { type ProjectNote, putBackProjectNote, removeProjectNote } from "./proje
 import { addRule, editRule, moveRule, type ProjectRule, putBackRule, removeRule, rulesIn } from "./projectrules.ts";
 import { addNews, allProjects, applyProjectChange, inProject, PROJECT_ARCHIVED, Projects, type Who } from "./projects.ts";
 import { projectTools, TOOL_NAMES } from "./projecttools.ts";
-import { agentFieldWidens, agentValues, copy, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
+import { agentFieldWidens, agentValues, checkDeviceReadFolders, copy, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
 import { type ReportWake, setWakeChoicesIn, wakeChoicesIn } from "./reports.ts";
 import type { CommandRule } from "./rules.ts";
 import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
@@ -188,7 +189,7 @@ export async function applyOp(tx: Tx, projectId: string, op: Op): Promise<void> 
 let running: Engine | undefined;
 let hosted: Host | undefined;
 
-const PROFILE_FIELDS = new Set(["name", "description", "color", "instructions", "model", "thinkingLevel", "maxTurns", "compactionTokens", "codeMode", "access", "toolsOff", "toolsOn", "computer", "browser", "mcpServers", "files", "schedule", "worktree", "setup", "delegates"]);
+const PROFILE_FIELDS = new Set(["name", "description", "color", "instructions", "model", "thinkingLevel", "maxTurns", "compactionTokens", "codeMode", "access", "readFolders", "toolsOff", "toolsOn", "computer", "browser", "mcpServers", "files", "schedule", "worktree", "setup", "delegates"]);
 
 /** An agent's memory switch, as stored in the commit `tx` (knowledge.ts keeps it outside the profile). */
 export async function memoryOf(tx: Tx, agentId: string): Promise<boolean> {
@@ -210,7 +211,7 @@ export async function applyAgentFields(tx: Tx, id: string, fields: Field[], mark
 		else if (field.name !== "commandRules" && field.name !== "allowEverything" && field.name !== "memory") throw new Error(`pi² cannot change ${field.name} for an agent`);
 	}
 	if (Object.keys(profile).length > 0 || marks !== undefined) {
-		await running.saveAgent({ ...(profile as Partial<AgentProfile>), id, name: (profile.name as string | undefined) ?? stored.name }, { tx, ...(marks === undefined ? {} : { marks }) });
+		await running.saveAgent({ ...(profile as Partial<AgentProfile>), id, name: (profile.name as string | undefined) ?? stored.name }, { tx, pinnedReadFolders: true, ...(marks === undefined ? {} : { marks }) });
 	}
 	const agent = (await tx.doc(Agents)).agents[id]!;
 	for (const field of fields) {
@@ -639,13 +640,16 @@ export function undoRefusal(found: { change: Change } | undefined, id: number): 
  * inverse, record that as a change of its own, and mark it undone. Answers the change the Undo made. Throws, changing
  * nothing, when any check fails.
  */
-export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who): Promise<Change> {
+export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, fromDevice = false): Promise<Change> {
 	const found = await changeIn(tx, id);
 	const refused = undoRefusal(found, id);
 	if (refused !== undefined) throw new Error(refused);
 	const { projectId, change } = found!;
 	const inverse = change.inverse!;
 	if (who.kind === "agent" && inverse.kind === "team.change" && opWidens(inverse)) throw new Error("The person must allow this Undo first.");
+	if (fromDevice && inverse.kind === "agent.change") {
+		for (const field of inverse.fields) if (field.name === "readFolders") checkDeviceReadFolders(field.before, field.after);
+	}
 	const why = await checkOp(tx, projectId, inverse);
 	if (why !== undefined) throw new Error(why);
 	const applied = await applyRecordedOp(tx, projectId, inverse);
@@ -903,9 +907,9 @@ export const changes: Feature = (host, engine) => {
 				return { changes: changesOf(params.projectId).filter((change) => change.id < before).reverse().slice(0, limit) };
 			},
 			/** `{ id }`: the person's Undo of a change (3.12). Never checked against reach: the person's own. */
-			"changes.undo": async (params) => {
+			"changes.undo": async (params, connection) => {
 				if (!Number.isInteger(params.id)) throw new Error("id must be a change's id");
-				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }), engine.context());
+				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }, (connection as Client | undefined)?.device !== undefined), engine.context());
 				await afterChanges();
 				await reload();
 				return {};

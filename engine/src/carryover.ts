@@ -192,6 +192,7 @@ export async function applyProject(tx: Tx, entry: PlannedProject, made: Made, gr
 		// Documents in a commit are not plain objects: copied through JSON, as every commit here copies them.
 		const copy: AgentProfile = JSON.parse(JSON.stringify(template));
 		delete copy.allowEverything;
+		delete copy.readFolders;
 		delete copy.madeBy;
 		delete copy.removedAt;
 		delete copy.role;

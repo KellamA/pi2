@@ -820,6 +820,7 @@ export const projects: Feature = (host, engine) => {
 					// variables' names and the memory switch are copied below, by the features that keep them.
 					agent = structuredClone(template);
 					delete agent.allowEverything;
+					delete agent.readFolders;
 					delete agent.variables;
 					delete agent.madeBy;
 					delete agent.removedAt;

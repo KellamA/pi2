@@ -19,7 +19,7 @@ import { putNeed } from "./needs.ts";
 import { removeAgentIn, TEMPLATE_DELETED, TEMPLATE_SETTINGS } from "./projectagents.ts";
 import { addRule, editRule, moveRule, type ProjectRule, ruleBinding, rulesIn, ruleText } from "./projectrules.ts";
 import { changeProjectSettings, checkFolder, inProject, type Project, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchHolds, switchHoldsIn, switchSiteIn, SWITCH_NAMES, type SwitchName, type SwitchPermission } from "./projects.ts";
-import { ACCESS_LABELS, AGENT_FIELDS, type AgentValues, agentFieldWidens, agentValues, copy, describeFields, type Field, labelOf, projectFieldWidens, projectFields, projectValues, render, same, splitNew } from "./reach.ts";
+import { ACCESS_LABELS, AGENT_FIELDS, type AgentValues, agentFieldWidens, agentValues, copy, describeFields, type Field, labelOf, pinReadFolders, projectFieldWidens, projectFields, projectValues, render, same, splitNew, validateReadFolders } from "./reach.ts";
 import { type CommandRule, type MadeWorktree, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
 import { ACCESS_LEVELS, type Access, type AgentProfile, Agents, type ModelRef } from "./state.ts";
 import { madeWorktrees } from "./worktrees.ts";
@@ -152,6 +152,7 @@ type Settings = {
 	browser?: { enabled?: boolean; ask?: boolean };
 	mcp_servers?: string[];
 	reference_files?: string[];
+	read_folders?: string[];
 	schedule?: boolean;
 	allowed_commands?: { add?: string[]; remove?: string[] };
 	allow_everything?: boolean;
@@ -227,6 +228,7 @@ function wanted(base: AgentValues, settings: Settings, at: { agents: Record<stri
 		next.browser = { enabled: settings.browser.enabled ?? was.enabled, ask: settings.browser.ask ?? was.ask };
 	}
 	if (settings.mcp_servers !== undefined) next.mcpServers = [...new Set(settings.mcp_servers.map((one) => one.trim()))];
+	if (settings.read_folders !== undefined) next.readFolders = pinReadFolders(validateReadFolders(settings.read_folders), base.readFolders as string[]);
 	if (settings.reference_files !== undefined) {
 		const was = next.files as { path: string; note: string }[];
 		next.files = [...new Set(settings.reference_files.map((one) => one.trim()))].map((path) => was.find((file) => file.path === path) ?? { path, note: "" });
@@ -331,6 +333,7 @@ function agentsTool(host: Host, engine: Engine) {
 						browser: opt(obj({ enabled: opt(bool()), ask: opt(bool()) })),
 						mcp_servers: opt(arr(str(), { description: "The ids of the person's MCP servers" })),
 						reference_files: opt(arr(str(), { description: "Absolute paths" })),
+						read_folders: opt(arr(str(), { description: "Extra absolute folder paths for Read files (at most 20). Adding one asks the person." })),
 						schedule: opt(bool({ description: "It may set schedules for itself" })),
 						allowed_commands: opt(obj({ add: opt(arr(str())), remove: opt(arr(str())) }, { description: "Commands it may run without asking, such as \"npm test\", in the project's folder" })),
 						allow_everything: opt(bool()),
@@ -431,6 +434,7 @@ function agentsTool(host: Host, engine: Engine) {
 								.sort((a, b) => a.createdAt - b.createdAt)[0]?.id;
 						base.delegates = template.delegates.map(copyOf).filter((id): id is string => id !== undefined);
 						base.allowEverything = false;
+						base.readFolders = [];
 					} else base = agentValues(NEW_AGENT, false);
 					const want = wanted(base, args.settings ?? {}, { agents: all, project, worktrees });
 					if (want.name === "") throw new Error("Give the new agent a name in settings, or a template to copy.");
