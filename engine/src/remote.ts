@@ -97,6 +97,7 @@ import {
 	requestLogged,
 	sessionsChanged,
 	summarize,
+	unknownListWords,
 	DEVICE_FAULT,
 	DEVICE_FAULT_AFTER,
 } from "./devices.ts";
@@ -107,7 +108,7 @@ import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { testSwitch } from "./testswitches.ts";
-import { deviceListRefusal, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
+import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -1434,7 +1435,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		return "refused";
 	}
 	// A `list` a `work.*` or `github.*` request names, until pieces 6 and 7 route by it: only the project's own (#1462).
-	const unknownList = deviceListRefusal(method, params as Params);
+	// Not recorded for a request of the Reading row, as iphone.md 4.4 has it: "Every request a device sends that is not in
+	// the Reading row of 4.2, taken or refused, is logged in `pi2.deviceLog`."
+	const unknownList = deviceListRefused(method, params as Params) ? unknownListWords((params as Params).list) : undefined;
 	if (unknownList !== undefined) {
 		answerOnce({ error: unknownList });
 		if (deviceLogged(method, params as Params)) record("refused", unknownList);

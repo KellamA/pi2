@@ -1279,6 +1279,15 @@ export function listNamed(list: unknown): string {
 	return `list ${list.startsWith("gh:") ? clip(logLine(list.slice(3)), 60) : shortId(list.slice(4))}`;
 }
 
+/**
+ * The refusal of a list a device may not name (teams.ts, `deviceListRefused`): "Unknown list: <list>", the list as sent
+ * cleaned and masked as a line is before it is cut to 60 characters, so that no part of a masked value survives the cut,
+ * in the answer or in the log's `why`.
+ */
+export function unknownListWords(list: unknown): string {
+	return `Unknown list: ${clip(logLine(said(list)), 60)}`;
+}
+
 /** A wake-up in a line: "wake-up u12", or the id as sent for one the device may not see. */
 export function wakeupNamed(id: unknown): string {
 	return `wake-up ${typeof id === "string" && deviceSees({ wakeup: id }) ? clip(id, 12) : sentId(id)}`;
