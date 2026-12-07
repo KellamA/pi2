@@ -36,7 +36,7 @@ extension DemoScript {
             let number = try DemoGitHub.number(request)
             if let recorded = world.recordedAnswer("github.diff", ["projectId": project, "number": number]) { return recorded }
             guard DemoGitHub.pull(number, of: project, world: world) != nil else {
-                throw DemoRefusal("GitHub refused it: no pull requests found for branch \"\(number)\"")
+                throw DemoRefusal("GitHub did not give your Mac this issue or pull request. Look on the Mac for why.")
             }
             return ["diff": ""]
         },
@@ -48,12 +48,12 @@ extension DemoScript {
                 throw DemoRefusal("There is no pull request #\(number) in \(DemoGitHub.repository(project, world: world)).")
             }
             switch pull["state"] as? String {
-            case "closed": throw DemoRefusal("Pull request #\(number) is closed, so it cannot be merged.")
+            case "closed": throw DemoRefusal("This pull request is closed. It cannot be merged.")
             case "merged": return [:]
             default: break
             }
             if pull["mergeable"] as? String == "no" {
-                throw DemoRefusal("Pull request #\(number) cannot be merged: it conflicts with \(pull["base"] as? String ?? "its base").")
+                throw DemoRefusal("This pull request conflicts with its base branch. Resolve the conflicts before merging.")
             }
             pull["state"] = "merged"
             pull.removeValue(forKey: "partial")
