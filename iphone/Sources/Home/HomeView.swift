@@ -12,6 +12,7 @@ struct HomeView: View {
     @Environment(AppSession.self) private var session
     @Environment(PhoneLink.self) private var link: PhoneLink?
     @Environment(\.openRoute) private var openRoute
+    @State private var sideChats: SideChatPresentation?
     @State private var actions = HomeActions()
     @State private var acting = HomeActingCommands()
     @State private var messages = HomeMessageSearch()
@@ -30,7 +31,9 @@ struct HomeView: View {
                         .listRowBackground(Color.clear)
                 }
                 if HomeSearch.showsResults(query, isSearching: searchPresented) {
-                    HomeSearchResults(query: query, messages: messages, actions: actions, acting: acting, newChat: newChat, act: act)
+                    HomeSearchResults(query: query, messages: messages, actions: actions, acting: acting,
+                                      newChat: newChat, act: act, openSideChat: openSideChat)
+                        .environment(sideChats)
                 } else {
                     lists
                 }
@@ -38,6 +41,9 @@ struct HomeView: View {
             #if DEBUG
             .task { await debugLaunch(proxy) }
             #endif
+        }
+        .task(id: ObjectIdentifier(session)) {
+            sideChats = SideChatPresentation.shared(in: session, link: link)
         }
         .modifier(HomeCommandPresentations(acting: acting))
         .listStyle(.insetGrouped)
@@ -71,6 +77,14 @@ struct HomeView: View {
         }
     }
 
+    private func openSideChat(_ projectID: String) -> Bool {
+        guard let sideChats, let opening = sideChats.opening(for: projectID, in: session, link: link) else { return false }
+        searchPresented = false
+        query = ""
+        sideChats.selectFromSearch(opening, open: openRoute)
+        return true
+    }
+
     private func act(_ command: HomeActingCommand) async {
         await acting.run(command, in: session, storage: .paired(link, connection: session.connection),
                          attachedNow: ConversationMenuRequests.attachedNow(link), open: openRoute)
@@ -87,6 +101,9 @@ struct HomeView: View {
                 // This switch can open a question or picker, but never answer or run a Board write.
                 let end = ContinuousClock.now + .seconds(30)
                 while !Task.isCancelled, ContinuousClock.now < end {
+                    if session.connection == .demo,
+                       let row = HomeSearchCommand.sideChats(words, projects: session.engine.projects, presentation: sideChats).first(where: { $0.id == id }),
+                       openSideChat(row.projectID) { break }
                     if let row = acting.matching(words, in: session, storage: .paired(link, connection: session.connection)).first(where: { $0.id == id && $0.status?.enabled == true }),
                        case .act(let action) = row.action {
                         switch action {
