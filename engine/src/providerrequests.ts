@@ -14,9 +14,11 @@ let settings: { hiddenModels?: Record<string, string[]> };
 let saveSettings: () => void;
 let announceProviders: () => Promise<void>;
 let log: (...parts: unknown[]) => void;
+/** A provider's change begins (a sign-in or out, a key, an endpoint or a model added or taken away): said before any of it is done. */
+let changing: () => void = () => {};
 
-export function wireProviderRequests(parts: { providers: Providers; settings: typeof settings; saveSettings: typeof saveSettings; announceProviders: typeof announceProviders; log: typeof log }): void {
-	({ providers, settings, saveSettings, announceProviders, log } = parts);
+export function wireProviderRequests(parts: { providers: Providers; settings: typeof settings; saveSettings: typeof saveSettings; announceProviders: typeof announceProviders; log: typeof log; changing: typeof changing }): void {
+	({ providers, settings, saveSettings, announceProviders, log, changing } = parts);
 }
 
 const pendingPrompts = new Map<string, (answer: string) => void>();
@@ -43,6 +45,7 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 			...(typeof params.api === "string" ? { api: params.api } : {}),
 		}),
 	"providers.addModel": async (params) => {
+		changing();
 		const model = await providers.addModel(params as never);
 		await announceProviders();
 		scheduleUsageRefresh();
@@ -55,6 +58,7 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 		return listing;
 	},
 	"providers.removeModel": async (params) => {
+		changing();
 		providers.removeModel(text(params, "provider"), text(params, "id"));
 		await announceProviders();
 		scheduleUsageRefresh();
@@ -62,16 +66,19 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 	},
 
 	"providers.setKey": async (params) => {
+		changing();
 		await providers.setKey(text(params, "id"), text(params, "key"));
 		await announceProviders();
 		return {};
 	},
 	"providers.logout": async (params) => {
+		changing();
 		await providers.logout(text(params, "id"));
 		await announceProviders();
 		return {};
 	},
 	"providers.login": async (params, client) => {
+		changing();
 		const loginId = `login-${nextLocalId++}`;
 		const abort = new AbortController();
 		logins.set(loginId, abort);
@@ -110,11 +117,13 @@ export const providerRequests: Record<string, (params: Params, client: Client) =
 
 	"endpoints.probe": async (params) => ({ models: await providers.probeEndpoint(text(params, "baseUrl"), params.key as string | undefined) }),
 	"endpoints.save": async (params) => {
+		changing();
 		const saved = await providers.saveEndpoint(params as never);
 		await announceProviders();
 		return { id: saved.id };
 	},
 	"endpoints.remove": async (params) => {
+		changing();
 		await providers.removeEndpoint(text(params, "id"));
 		await announceProviders();
 		return {};

@@ -472,7 +472,7 @@ struct StoreOutboxTests {
         #expect(outbox.items.first?.state == .notSent(widening.tooLate))
 
         // Sent again: a new item, a new id, the same answer.
-        let resent = try outbox.sendAgain(widening.id)
+        let resent = try outbox.sendAgain(#require(outbox.shown.first))
         #expect(resent.id != widening.id)
         #expect(resent.summary == "Allow")
         #expect(outbox.items.map(\.id) == [resent.id])

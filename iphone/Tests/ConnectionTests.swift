@@ -1181,9 +1181,15 @@ struct ConnectionTests {
     @Test func noActivityTokenGoesOnTheLeavesConnectionWhenItComesReadyAfterTheTap() async throws {
         // Unpair tapped as the session starts, before the relay is ready: the session's connection carries the leave, and
         // its `ready`, which comes after the tap, gives no activity's token and drops none.
+        //
+        // The relay holds its `ready` until a main-actor task enqueued before the tap releases it (#1430): that task runs
+        // only once `unpairHere` suspends at the leave, after it told the relay path to give none (`give(activities: nil)`).
+        // Without the gate, the relay path's own task (connect, proof, `ready`, then its giver) raced the main actor on its
+        // way from `start()` to that line; when the main actor was held up, the giver had read the ended activity's drop
+        // before the withdrawal, and sent it. Released before the tap instead, the gate fails this test every time.
         let paired = try await Self.paired()
         defer { paired.mac.stop() }
-        let relay = LyingRelay(.readyThenLeave)
+        let relay = LyingRelay(.readyThenLeave, holdingReady: true)
         let tokens = LiveActivityTokens()
         let running = ItemID.random(), ended = ItemID.random()
         tokens.give(Self.activityToken, for: running.text)
@@ -1191,7 +1197,10 @@ struct ConnectionTests {
         tokens.end(ended.text)
         let connection = try Self.relayed(paired, relay: relay, activityTokens: Self.activities(tokens))
         connection.start()
-        #expect(await connection.unpairHere())
+        Task { @MainActor in relay.releaseReady() }
+        // Called outside `#expect`, so that nothing comes between the task above and the tap.
+        let told = await connection.unpairHere()
+        #expect(told)
         try await Task.sleep(for: .milliseconds(500))
         #expect(relay.activities.withLock { $0.isEmpty }, "nothing: \(Self.said(relay.activities.withLock { $0 }).map(\.said))")
         #expect(relay.leaves.withLock { $0.count } == 1 && relay.connections.withLock { $0 } == 1, "one connection, one leave")

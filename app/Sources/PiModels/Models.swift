@@ -945,6 +945,30 @@ public struct ConversationState: Codable, Equatable, Sendable {
     /// A project's side chat (docs/projects.md, 6.7, #1271): the project it is beside. With `archived`, it says that a
     /// side chat on screen was put away. Nil for any other conversation, and from an engine older than the side chat.
     public var sideChat: SideChatOf? = nil
+    /// An open side chat's model (docs/projects.md, 6.7, #1347): where its next question's model comes from, and a model
+    /// chosen that is passed by because it is not offered now. Nil for any other conversation, one put away, and from an
+    /// engine older than the choice.
+    public var sideChatModel: SideChatModelSource? = nil
+}
+
+/// Where an open side chat's next question takes its model from (#1347): `project`, picked for its project's side chats;
+/// `last`, the one last picked for any side chat; `orchestrator`, the orchestrator's; `none`, when not one of them is
+/// offered now. `gone`: the first passed by because it is not offered now (its provider signed out, or the model
+/// removed). `next`: the model and thinking level the next question runs on, which differ from `agent`'s while an answer
+/// is being written on another; nil with `none`.
+public struct SideChatModelSource: Codable, Equatable, Sendable {
+    public let from: String
+    public let gone: ModelRef?
+    public var next: SideChatNextModel? = nil
+}
+
+/// The model a side chat's next question runs on, with the thinking level it will really be asked at (#1347).
+public struct SideChatNextModel: Codable, Equatable, Sendable {
+    public let provider: String
+    public let modelId: String
+    public var thinkingLevel: String? = nil
+
+    public var ref: ModelRef { ModelRef(provider: provider, modelId: modelId) }
 }
 
 /// What a message sent to steer a working agent waits for (engine/src/heed.ts): `holds`, the calls it comes after, such

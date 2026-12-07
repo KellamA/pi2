@@ -173,6 +173,24 @@ test("pictures: asked for by key, the right proportions meanwhile, Not available
 	for (const bad of ["p0/1/0", "p2/0/1", "p2/1/x", "../p2/1/0", "p2/1/10", 7]) assert.equal(Pr.parseKey(bad), null, String(bad));
 });
 
+test("a page pi² declined to draw says why on the card, in the window's own words, and other failures as before (#1428)", () => {
+	const refusal = "pi² cannot show this page safely on this version of macOS.";
+	const failed = (reason) => Pr.forCall(records([record([version(1, "c1", { items: [page("B", "b/index.html", "", { state: "failed", reason }, null)] })])]), "c1", null);
+	const said = (reason, over = {}) => one(Pr.card(document, failed(reason), ui(over)), "pa-status").textContent;
+	// A refusal's reason is its sentence, then what was missing in brackets: the card says the sentence and no more.
+	assert.equal(said(`${refusal} (WebKit's list of its switches could not be read)`), "The page could not be drawn: " + refusal);
+	assert.equal(said(refusal), "The page could not be drawn: " + refusal);
+	// Only from its start: a reason that mentions it in its middle keeps the plain line, as any other failure does.
+	assert.equal(said(`it drew nothing: ${refusal}`), "The page could not be drawn");
+	assert.equal(said("It took longer than 20 seconds"), "The page could not be drawn");
+	assert.equal(Pr.placeholder(page("B", "b/index.html", "", { state: "failed" }, null), undefined), "The page could not be drawn", "no reason at all");
+	// A phone is sent the same record, and says the same there, in its card and in its full screen.
+	assert.equal(said(`${refusal} (WebKit's list of its switches could not be read)`, { narrow: true }), "The page could not be drawn: " + refusal);
+	assert.equal(Pr.placeholder(page("B", "b/index.html", "", { state: "failed", reason: refusal }, null), undefined, { phone: true, outOfReach: true }), "The page could not be drawn: " + refusal);
+	assert.equal(Pr.fullStatus(page("B", "b/index.html", "", { state: "failed", reason: `${refusal} (…)` }, null), undefined, { phone: true }), "The page could not be drawn: " + refusal);
+	assert.equal(Pr.fullStatus(page("B", "b/index.html", "", { state: "failed", reason: "Too slow" }, null), undefined, { phone: true }), "The page could not be drawn");
+});
+
 test("Expand, and a click on an item, ask for that item", () => {
 	const v = Pr.forCall(records([record([version(1, "c1")])]), "c1", null);
 	const handlers = ui();

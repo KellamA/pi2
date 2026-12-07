@@ -29,6 +29,8 @@ enum HomeDebugLaunch {
 
     static var scroll: String? { argument("scroll") }
     static var search: String? { argument("search") }
+    /// For pictures only: choose a search result by stable ID, without confirming it.
+    static let searchSelection = ProcessInfo.processInfo.environment["PI2_HOME_SEARCH_SELECT"]
     static var archive: String? { argument("archive") }
     static var explains: Bool { value == "why" }
     static var stop: String? { argument("stop") }

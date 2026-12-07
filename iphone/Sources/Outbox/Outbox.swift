@@ -54,6 +54,8 @@ final class Outbox {
     let store: PhoneStore
     /// Whether a round of sending is under way.
     private(set) var sending = false
+    /// The row actually being delivered, distinct from a stored `.sending` left by a restart.
+    @ObservationIgnored private var sendingItemID: String?
     /// Rounds asked for while one ran, in order: each resumed with true when its turn comes, false when it gave up.
     @ObservationIgnored private var queued: [(number: Int, turn: CheckedContinuation<Bool, Never>)] = []
     @ObservationIgnored private var waiters = 0
@@ -170,7 +172,12 @@ final class Outbox {
     /// The person asks for an item that waits to go now (the Outbox's Send now): where each put asks Face ID, it is put
     /// in the mailbox by the next round, and asks Face ID once for it (#1254, item 64).
     func sendNow(_ id: String) throws {
-        guard items.contains(where: { $0.id == id && $0.isPending }) else { throw StoreError("That is no longer waiting in the Outbox.") }
+        guard let item = items.first(where: { $0.id == id }), item.isPending else {
+            throw StoreError("That is no longer waiting in the Outbox.")
+        }
+        if sending && item.state == .sending {
+            throw StoreError(sendingItemID == id ? "That is being sent now." : "That is no longer waiting in the Outbox.")
+        }
         let date = now()
         guard update(id, { $0.askedAt = date }) else { throw StoreError("The Outbox could not be saved.") }
     }
@@ -241,15 +248,18 @@ final class Outbox {
 
     /// Writes an item that was not sent again, as a new one: a new id and a new date, the same request, at the end.
     @discardableResult
-    func sendAgain(_ id: String) throws -> OutboxItem {
+    func sendAgain(_ shown: OutboxItem) throws -> OutboxItem {
+        let id = shown.id
         guard let old = items.first(where: { $0.id == id }) else { throw StoreError("That is no longer in the Outbox.") }
         var params = old.parameters
         // A message the Mac refused, or that never left the phone, is a new message to the engine, so it needs a request
         // id of its own. One the Mac may have taken (`notKnown`) keeps its own: the engine finds a submission by it and
-        // does not take it twice, whichever way the first one came (#1254, item 128). The card can already show that
-        // state before a round has written it to disk.
+        // does not take it twice, whichever way the first one came. Trust uncertainty shown by the card even if the
+        // phone's clock moved back since it was drawn; also keep the id if the item became uncertain after the draw.
         let date = now()
-        if old.method == "submit", effectiveState(of: old, at: date) != .notKnown { params["requestId"] = UUID().uuidString }
+        if old.method == "submit", shown.state != .notKnown, effectiveState(of: old, at: date) != .notKnown {
+            params["requestId"] = UUID().uuidString
+        }
         let rest = items.filter { $0.id != id }
         switch OutboxItem.make(old.method, params, at: date) {
         case .success(let item):
@@ -335,7 +345,9 @@ final class Outbox {
                     $0.askedAt = nil
                 }
             }) else { break }
+            sendingItemID = next.id
             let outcome = await courier.deliver(next, faceIDUntil: faceIDUntil)
+            sendingItemID = nil
             // What happened meanwhile stands: a receipt that came while it was on its way (#1207), or the person's remove.
             let stillSending = { (item: OutboxItem) in item.state == .sending }
             // A put that went, or may have, ended now: the Mac may take it until a lifetime from here (#1254, item 128).
@@ -345,11 +357,13 @@ final class Outbox {
                 guard (try? store.setOutbox(items.filter { $0.id != next.id })) != nil else { return report }
                 report.taken.append(next.id)
             case .refused(let why):
+                // A refusal can come before the Mac looks up the request ID, so it only settles this attempt.
+                let unansweredSubmit = next.method == "submit" && (next.tries > 0 || next.state == .sending)
                 guard update(next.id, {
                     putEnded(&$0)
-                    if stillSending($0) { $0.state = .notSent(why) }
+                    if stillSending($0) { $0.state = unansweredSubmit ? .notKnown : .notSent(why) }
                 }) else { return report }
-                report.notSent.append(next.id)
+                if !unansweredSubmit { report.notSent.append(next.id) }
             case .inMailbox:
                 let date = now()
                 guard update(next.id, {

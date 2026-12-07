@@ -46,9 +46,32 @@ final class LyingRelay: RelayConnector {
     let tokenDrops = Mutex<[Int]>([])
     /// The sockets it gave, for `dropAll`.
     private let sockets = Mutex<[LyingSocket]>([])
+    /// Whether each `ready` waits for `releaseReady` (#1430), and the sockets whose `ready` waits.
+    private let readyHeld: Mutex<(held: Bool, waiting: [LyingSocket])>
 
-    init(_ script: Script) {
+    /// `holdingReady`: no socket is told `ready` until `releaseReady` (#1430), so that a test orders the relay's ready
+    /// after a step of its own, by a gate rather than by time. `refuse` says no `ready`, and `readyThenSay`'s is not held.
+    init(_ script: Script, holdingReady: Bool = false) {
         self.script = script
+        readyHeld = Mutex((holdingReady, []))
+    }
+
+    /// Tells `ready` to every socket held for it, and to every socket from now on at once.
+    func releaseReady() {
+        let waiting = readyHeld.withLock { held in
+            held.held = false
+            defer { held.waiting = [] }
+            return held.waiting
+        }
+        for socket in waiting { socket.sayReady() }
+    }
+
+    /// Whether `socket`'s `ready` waits for `releaseReady`: kept to be told then if so.
+    fileprivate func readyWaits(_ socket: LyingSocket) -> Bool {
+        readyHeld.withLock { held in
+            if held.held { held.waiting.append(socket) }
+            return held.held
+        }
     }
 
     func connect(to url: URL, pairing: PairingID?) async throws -> any RelaySocket {
@@ -141,9 +164,13 @@ final class LyingSocket: RelaySocket {
                 frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
                 frames.push(.text(lie))
             case .readyThenSilent, .readyThenLeave, .refuseTokens, .neverAnswerTokens, .refuseActivities, .neverAnswerActivities, .answerLate:
-                frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
+                if relay?.readyWaits(self) != true { sayReady() }
             }
         }
+    }
+
+    fileprivate func sayReady() {
+        frames.push(.text(JSON.text(.object([("ready", .object([("mac", .bool(true)), ("mail", .integer(0))]))]))))
     }
 
     func receive() async throws -> RelayFrame {

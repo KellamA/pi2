@@ -7,14 +7,18 @@ struct HomeSearchCommand: Identifiable {
     enum Action: Equatable {
         case open(Route)
         case newChat
+        case act(HomeActingCommand)
 
-        @MainActor func run(in session: AppSession, using actions: HomeActions, open: OpenRoute, newChat: () async -> Void) async {
+        @MainActor func run(in session: AppSession, using actions: HomeActions, open: OpenRoute, newChat: () async -> Void,
+                            act: (HomeActingCommand) async -> Void = { _ in }) async {
             switch self {
             case .open(let route):
                 open(route)
             case .newChat:
                 guard HomeSearch.canReachMac(in: session), !actions.makingChat else { return }
                 await newChat()
+            case .act(let command):
+                await act(command)
             }
         }
     }
@@ -23,20 +27,26 @@ struct HomeSearchCommand: Identifiable {
     let title: String
     let icon: String
     let action: Action
+    var status: HomeActingCommand.Status? = nil
 
     func detail(reachesMac: Bool, makingChat: Bool) -> String {
         switch action {
         case .newChat where makingChat: String(localized: "Making a chat…")
         case .newChat, .open(.newProject): reachesMac ? "" : String(localized: "Needs your Mac")
+        case .act: status?.detail ?? (reachesMac ? "" : String(localized: "Needs your Mac"))
         default: ""
         }
     }
 
     func enabled(reachesMac: Bool, makingChat: Bool) -> Bool {
-        action != .newChat || (reachesMac && !makingChat)
+        switch action {
+        case .newChat: reachesMac && !makingChat
+        case .act: status?.enabled ?? reachesMac
+        default: true
+        }
     }
 
-    static func matching(_ query: String, projects: [ProjectRow], inDemo: Bool) -> [Self] {
+    static func matching(_ query: String, projects: [ProjectRow], inDemo: Bool, acting: [Self] = []) -> [Self] {
         let needle = HomeSearch.needle(query)
         var commands: [Self] = []
         func add(_ id: String, _ title: String, _ icon: String, _ action: Action) {
@@ -46,6 +56,7 @@ struct HomeSearchCommand: Identifiable {
         }
         add("new-project", String(localized: "New Project…"), "folder.badge.plus", .open(.newProject))
         add("dashboard", String(localized: "Go to Dashboard"), "square.grid.2x2", .open(.dashboard()))
+        commands += acting
         // Like the Mac, only bring in project-specific commands once there are words to match.
         if !needle.isEmpty {
             for project in HomeSearch.activeProjects(projects) {
@@ -55,6 +66,7 @@ struct HomeSearchCommand: Identifiable {
         add("usage", String(localized: "Go to Usage"), "chart.bar", .open(.usage))
         add("archive", String(localized: "Go to Archive"), "archivebox", .open(.archive))
         add("new-chat", String(localized: "New Chat"), "square.and.pencil", .newChat)
+        add("new-agent", String(localized: "New Agent…"), "person.badge.plus", .act(.board(.newAgent(project: nil))))
         add("settings", String(localized: "Settings"), "gearshape", .open(.settings))
         add("background-commands", String(localized: "Background Commands"), "terminal", .open(.backgroundCommands()))
         // The demo has no paired phone's store or Outbox.

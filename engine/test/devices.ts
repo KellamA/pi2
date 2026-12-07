@@ -84,7 +84,7 @@ import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
 import { GITHUB_READ_UNDER_WAY, githubExtraPages, githubFailedPages } from "../src/remote.ts";
 import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
-import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
+import { SIDE_CHAT_REFUSALS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
 import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
@@ -4420,8 +4420,24 @@ try {
 	});
 	assert.equal(app.events.library?.archived?.some((row: any) => row.id === sideChat), false, "none of it reached the side chat");
 	assert.ok("result" in (await ask("conversation.export", { id: sideProject.conversation })), "another conversation of the project is the device's as before");
+	// A model chosen at the Mac for the project's side chats stays on the Mac (#1347): in no projects event a device is
+	// sent, and in no answer to its project requests.
+	await app.call("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } });
+	const sentBefore = (remote.sessionLines.get(session) ?? []).length;
+	await app.call("projects.rename", { id: sideProject.id, name: "Side, renamed" });
+	await until("the renamed project sent to the phone", () => (remote.sessionLines.get(session) ?? []).slice(sentBefore).some((line: any) => line.event === "projects" && line.projects.some((row: any) => row.name === "Side, renamed")));
+	const phoneSaw = { events: remote.sessionLines.get(session), set: await ask("projects.set", { id: sideProject.id, settings: {} }), list: await ask("projects.list") };
+	assert.ok("result" in phoneSaw.set, JSON.stringify(phoneSaw.set));
+	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("sideChatModel"), `no side chat model in what the phone was sent: ${what}`);
+	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("no model offered"), `nor the side chat's stand-in model: ${what}`);
 	await app.call("conversation.archive", { id: sideChat });
 	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
+	const putAwayRead = await until("the side chat put away, as the phone reads it", () => (remote.sessionLines.get(session) ?? []).findLast((line: any) => line.event === "conversation" && line.id === sideChat));
+	assert.ok(!JSON.stringify(putAwayRead).includes("no model offered") && !JSON.stringify(putAwayRead).includes("sideChatModel"), "neither its choice nor the stand-in model in what the phone reads of it");
+	// The project's side chat model is the Mac's (#1347): not through a side chat put away, nor the project's settings.
+	assert.equal((await ask("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } })).error, SIDE_CHAT_REFUSALS.putAway, "a side chat put away takes no model from a device");
+	assert.equal((await ask("projects.set", { id: sideProject.id, settings: { sideChatModel: { model: { provider: "demo", modelId: "demo-1" }, thinkingLevel: null } } })).error, "Unknown setting: sideChatModel");
+	assert.ok(!JSON.stringify(app.events.projects).includes("sideChatModel"), "nor in the projects event the Mac's app is sent");
 	await ask("conversation.close", { id: sideChat });
 	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
 	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.

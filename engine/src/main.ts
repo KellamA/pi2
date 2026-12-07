@@ -26,6 +26,7 @@ import {
 	type Tx,
 	UsageDoc,
 } from "@earendil-works/pi-durable";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -88,7 +89,22 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { isOpenSideChat, isSideChat, isSubmissionId, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatFileAccess, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import {
+	chooseSideChatModel,
+	isOpenSideChat,
+	isSideChat,
+	isSubmissionId,
+	placeSideChatInput,
+	refuseSideChatMessage,
+	resetSideChat,
+	SIDE_CHAT_REFUSALS,
+	sideChatFileAccess,
+	sideChatNext,
+	sideChatProvidersMoved,
+	sideChatReady,
+	sideChatTools,
+	wireSideChat,
+} from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -317,7 +333,7 @@ const engine: Engine = {
 	activityChanged: () => announceActivity(),
 	libraryChanged: () => broadcast(libraryEvent()),
 	overBudget: () => (overBudget() ? `Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up.` : undefined),
-	providersChanged: () => void announceProviders(),
+	providersChanged: () => void providersMoved(),
 };
 host.features = FEATURES.map((feature) => feature(host, engine));
 // `read` shrinks a picture larger than the model takes (a Retina screenshot, say) and converts BMP, rather than refusing
@@ -556,7 +572,7 @@ const saveSettings = () => writeFileSync(settingsPath, JSON.stringify(settings, 
 // What the files moved out of this one use of it (#753), handed over as soon as it all exists.
 wireUsage({ harness, context, settings, providers, host, log, stopping: () => stopping });
 wireSchedules({ harness, context, log, host, takeSwitch, syncTools, agentChange });
-wireProviderRequests({ providers, settings, saveSettings, announceProviders, log });
+wireProviderRequests({ providers, settings, saveSettings, announceProviders: providersMoved, log, changing: sideChatProvidersMoved });
 wireAgentRequests({ harness, context, log, host });
 wireConversationEvents({ providers, host, context, log, conversation, followedModel, chatWeb });
 wireAppEvents({ settings, inbox, host });
@@ -654,12 +670,20 @@ function followedModel(id: number, meta: Meta | undefined): { model: ModelRef; t
 }
 
 /**
- * The model and thinking level a side chat of project `projectId` takes at its next question (docs/projects.md 6.7): what
- * the project's current conversation with its orchestrator would take at its next message (`followedModel`), else what a
- * new conversation of the orchestrator agent would start on: its own model while its provider offers it, else the
- * default for agents as it is now.
+ * The model and thinking level a side chat of project `projectId` takes at its next question (docs/projects.md 6.7):
+ * the one picked for its project's side chats, else the one last picked for any, else the orchestrator's, the first that
+ * is offered now (sidechat.ts, `sideChatNext`).
  */
 function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: string | null } {
+	return sideChatNext(projectId).next;
+}
+
+/**
+ * The orchestrator's tier of a side chat's model: what the project's current conversation with its orchestrator would
+ * take at its next message (`followedModel`), else what a new conversation of the orchestrator agent would start on: its
+ * own model while its provider offers it, else the default for agents as it is now.
+ */
+function sideChatOrchestrator(projectId: string): { model: ModelRef; thinkingLevel: string | null } {
 	const project = allProjects()[projectId];
 	const current = project?.conversation ?? null;
 	const orchestrating = current === null ? undefined : followedModel(current, library.conversations[String(current)]);
@@ -670,9 +694,36 @@ function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: str
 	return { model, thinkingLevel: agent?.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
 }
 
+/**
+ * A provider changed (a sign-in or out, an endpoint or a model added or taken away, a local model set up): the side
+ * chat's count of changes moves at once, before the providers are asked anything, so that a check of what is offered
+ * begun before it is dropped (sidechat.ts, #1347); then the apps are told, as before.
+ */
+function providersMoved(): Promise<void> {
+	sideChatProvidersMoved();
+	return announceProviders();
+}
+
 /** A side chat's tool registrations, before narrowing for the orchestrator agent's access (sidechat.ts). */
 const sideChatToolsNow = () => sideChatTools().flatMap((name) => tool(name) ?? []);
-wireSideChat({ tools: sideChatToolsNow, model: sideChatModel, workspace });
+wireSideChat({
+	tools: sideChatToolsNow,
+	orchestrator: sideChatOrchestrator,
+	workspace,
+	home,
+	// Each provider asked by itself, so that one whose check fails does not hide the others' models.
+	offered: () =>
+		Promise.all(
+			providers.models.getProviders().map(async ({ id }) => ({
+				provider: id,
+				models: await providers.models.getAvailable(id).then(
+					(models) => models.map((model) => ({ provider: model.provider, modelId: model.id, thinkingLevels: model.reasoning ? getSupportedThinkingLevels({ ...model, thinkingLevelMap: providers.reportedThinking(model) ?? model.thinkingLevelMap }) : [] })),
+					() => undefined,
+				),
+			})),
+		),
+	changed: () => followersChanged(),
+});
 
 /**
  * In commit `tx`, conversation `id` takes its agent's model and thinking level (`followedModel`) when it is not working:
@@ -1194,7 +1245,17 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	"conversation.configure": async (params, client) => {
 		const conv = await conversation(params.id);
 		const id = chatOf(conv.id);
-		if (library.conversations[String(id)]?.sideChat !== undefined) throw new Error(SIDE_CHAT_REFUSALS.configure);
+		const side = library.conversations[String(id)];
+		if (side?.sideChat !== undefined) {
+			// Its model and thinking level alone, the project's from its next question (sidechat.ts, #1347); a run going
+			// finishes on its own (`followAgent`).
+			if (await chooseSideChatModel(id, side, params)) {
+				await takeModel(conv.id);
+				await syncTools(conv).catch((error) => log("could not update the tools of conversation", params.id, error instanceof Error ? error.message : ""));
+				followersChanged();
+			}
+			return {};
+		}
 		const chat = isChat(library.conversations[String(id)]);
 		// A chat has no folder and no tool access to choose: its tools are the assistant's (chat.ts).
 		if (chat && params.cwd !== undefined) throw new Error("A chat has no folder");
@@ -1574,7 +1635,7 @@ void providers
 	.refreshCatalogs()
 	.then(async (errors) => {
 		for (const [id, error] of errors) log(`refreshing ${id}'s list of models failed: ${plainProviderError(error.message)}`);
-		await announceProviders();
+		await providersMoved();
 	})
 	.catch((error) => log("refreshing the providers' lists of models failed:", error));
 

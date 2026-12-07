@@ -401,8 +401,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 26
-      # app/Package.swift is not an owner's path, but it decides what the targets in the owner's folders are built from:
-      # this fails if a protected target's path, files, dependencies, settings or plugins changed, if a package was
+      # app/Package.swift decides what the targets in the owner's folders are built from, and is an owner's path itself
+      # since #1328 (.github/CODEOWNERS): this fails if a protected target's path, files, dependencies, settings or plugins changed, if a package was
       # added, or if anything but RemoteKit's checks names @_spi(Vectors) (#674).
       - name: Check the owner's targets in Package.swift
         run: scripts/check-protected-targets
@@ -536,10 +536,13 @@ jobs:
     # and iOS 26. The project was made with Xcode 27.2 (LastUpgradeVersion 2720), and its deployment target is iOS 18.
     # Or the owner's runner, which has Xcode 27.2 at the same path, by CI_MAC_RUNNER_MORE, as the relay's protocol test:
     # on attempt 1 only, and only when the first job found the runner free and gave it this job, which has first call
-    # of the four, gaining most there (about 11 minutes against 31 to 41 here; docs/ci-runner.md, #1235). xcode-27 for
-    # everything else, as with the variable unset.
+    # of the four, gaining most there (17 to 19 minutes against 34 to 44.5 here on 7 Dec 2026; docs/ci-runner.md, #1235).
+    # xcode-27 for everything else, as with the variable unset.
     runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'iphone' && vars.CI_MAC_RUNNER_MORE != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER_MORE || 'xcode-27' }}"
-    timeout-minutes: 45
+    # 45 from #1145 to #1434. On 7 Dec 2026 the job took 34 to 44.5 minutes on xcode-27 in ten of the eleven runs that
+    # passed, and one whose tests had passed was cancelled at 45 in its Release build: 60 so that a slow hosted runner
+    # no longer cancels a passing job, a stopgap while #1434 brings the time itself down.
+    timeout-minutes: 60
     env:
       # Named, not the image's default (27.1 when this was written), so that the image moving on changes nothing here.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer

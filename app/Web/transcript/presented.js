@@ -40,6 +40,14 @@
 	const ENDED = ["withdrawn", "messaged", "stopped"];
 	const SVG = "image/svg+xml";
 
+	/**
+	 * Why pi² declined to draw a page at all (#1340): it could not verify WebKit's walls on this macOS. The window says
+	 * this sentence, and so does the card (#1428); `PresentedPageRefusal.words` in
+	 * `app/Sources/TranscriptKit/PresentedPageView.swift` is its twin. A failure's reason begins with it in that case
+	 * (the rest says what was missing), and any other failure keeps the plain line.
+	 */
+	const REFUSAL = "pi² cannot show this page safely on this version of macOS.";
+
 	/** What the phone's form says where the Mac's has nothing to say, or something else. */
 	const PHONE = Object.freeze({
 		pageLine: "A picture of the page as your Mac drew it. Use it live on your Mac.",
@@ -259,7 +267,10 @@
 	 * `{ phone, outOfReach }`; on the Mac it is empty, and the frame says what it always has.
 	 */
 	function placeholder(item, picture, where = {}) {
-		if (item.kind === "page" && item.snapshot.state === "failed") return "The page could not be drawn";
+		if (item.kind === "page" && item.snapshot.state === "failed") {
+			// A refusal says why, in the window's own words (never the rest of the reason); the same on a phone.
+			return str(item.snapshot.reason).startsWith(REFUSAL) ? "The page could not be drawn: " + REFUSAL : "The page could not be drawn";
+		}
 		if (where.phone && item.kind === "picture" && !fetchable(item, true)) return PHONE.svg;
 		// A picture that came before the Mac went out of reach is still shown; one that has not waits for it.
 		if (where.phone && where.outOfReach && !(picture && picture.state === "ready")) return PHONE.outOfReach;

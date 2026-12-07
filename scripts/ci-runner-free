@@ -23,9 +23,10 @@
 #            take.
 #
 # That order is which job gains most from the owner's runner, measured on the night of 2 Dec 2026 and the weeks before:
-# the iPhone job took 7 to 11 minutes there and 31 to 41 on GitHub's (its limit is 45), the App job 16 to 17 against 22
-# to 31, the Engine job about 6.5 against 12 to 16, the protocol test 3 against 6. One job of a run at most: the runner
-# takes one job at a time, and a second job of the same run would only wait behind the first.
+# the iPhone job took 7 to 11 minutes there and 31 to 41 on GitHub's (17 to 19 against 34 to 44.5 on 7 Dec, #1434),
+# the App job 16 to 17 against 22 to 31, the Engine job about 6.5 against 12 to 16, the protocol test 3 against 6. One
+# job of a run at most: the runner takes one job at a time, and a second job of the same run would only wait behind the
+# first.
 #
 # "Free" is exactly one runner carrying the label, with its status "online" and its busy false. Anything else is not
 # free: no runner with the label, two of them, offline, busy, a missing field. The token's absence, a failed or slow
