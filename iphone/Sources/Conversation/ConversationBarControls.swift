@@ -3,6 +3,7 @@ import PiModels
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import LinkPresentation
 
 /// The controls in a conversation's bar (#1358), as the Mac's hub panels have them: the context meter, whose menu
 /// summarises the conversation or starts it afresh (`ContextMeter`), and the Conversation menu (`AgentPanelMenu`), with
@@ -434,7 +435,21 @@ struct ConversationExportFile: Equatable {
 @MainActor
 enum ConversationShare {
     static func present(_ file: ConversationExportFile) {
-        let sheet = UIActivityViewController(activityItemsConfiguration: UIActivityItemsConfiguration(itemProviders: [file.itemProvider()]))
+        let configuration = UIActivityItemsConfiguration(itemProviders: [file.itemProvider()])
+        // The sheet's header names the file, with a document's icon, as it does for a file shared from Files.
+        let header = LPLinkMetadata()
+        header.title = file.fileName
+        let icon = UIImage(systemName: "doc.text", withConfiguration: UIImage.SymbolConfiguration(pointSize: 60))?
+            .withTintColor(.systemGray, renderingMode: .alwaysOriginal)
+        header.iconProvider = icon.map { NSItemProvider(object: $0) }
+        configuration.metadataProvider = { key in
+            switch key {
+            case .title: file.fileName
+            case .linkPresentationMetadata: header
+            default: nil
+            }
+        }
+        let sheet = UIActivityViewController(activityItemsConfiguration: configuration)
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive } ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         guard var top = scene?.keyWindow?.rootViewController ?? scene?.windows.first?.rootViewController else { return }

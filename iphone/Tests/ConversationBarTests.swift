@@ -245,6 +245,49 @@ struct ConversationBarTests {
         #expect(ConversationMenuProblem.message("Not summarised.") == "")
     }
 
+    // MARK: The demo
+
+    /// The demo answers the bar's export and a chat's web switch as the engine does, and says what it does not do.
+    @Test func theDemoExportsAndSwitchesAChatsWeb() async throws {
+        let transport = try #require(DemoTransport.recorded())
+        transport.world.pace = 0.02
+        let session = AppSession()
+        session.start(transport, as: .demo)
+        let engine = session.engine
+        func eventually(_ condition: () -> Bool) async throws -> Bool {
+            let end = Date(timeIntervalSinceNow: 30)
+            while !condition() {
+                if Date() > end { return false }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return true
+        }
+        #expect(try await eventually { !engine.projects.isEmpty })
+
+        // A new chat's web switch starts on, as the chat settings say, and the bar turns it off.
+        let chat = try #require(try await engine.call("conversation.create", ["chat": true])["id"]?.intValue)
+        engine.openConversation(chat)
+        #expect(try await eventually { engine.open[chat]?.state?.web == true })
+        let chatBar = ConversationMenuRequests(engine: engine, conversationID: chat)
+        #expect(await chatBar.setWeb(false) == nil)
+        #expect(try await eventually { engine.open[chat]?.state?.web == false })
+        #expect(await ConversationMenuRequests(engine: engine, conversationID: 338).setWeb(false) == "The web was not turned off. Only a chat has a web switch")
+
+        // The transcript, with its title, the person's words and the agent's.
+        let bar = ConversationMenuRequests(engine: engine, conversationID: 338)
+        guard case .text(let markdown) = await bar.export(.markdown) else { Issue.record("not exported"); return }
+        #expect(markdown.hasPrefix("# Time the walkthrough\n"))
+        #expect(markdown.contains("## You"))
+        guard case .text(let json) = await bar.export(.json) else { Issue.record("not exported as JSON"); return }
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        #expect(object["title"] as? String == "Time the walkthrough")
+        #expect((object["items"] as? [Any])?.isEmpty == false)
+
+        // What the demo does not do is said, not done.
+        #expect(await bar.summarise()?.hasPrefix("Not summarised. The demo does not do conversation.compact") == true)
+
+    }
+
     // MARK: The requests, as the Mac sends them
 
     @Test func eachItemSendsWhatTheMacSends() async throws {
