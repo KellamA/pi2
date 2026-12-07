@@ -141,7 +141,8 @@ struct DashboardView: View {
         stopProblem = nil
         stopping = true
         Task {
-            stopProblem = await DashboardActions.stop(ids, in: session, on: request.channel)
+            stopProblem = await DashboardActions.stop(ids, in: session, on: request.channel,
+                                                      attachedNow: ConversationMenuRequests.attachedNow(link))
             stopping = false
         }
     }
