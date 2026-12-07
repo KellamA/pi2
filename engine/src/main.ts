@@ -4,7 +4,7 @@
 // "library", "providers", "conversation" (for opened conversations) and "auth" (during a sign-in).
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -113,6 +113,13 @@ import { delegateTargets } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
 import { engineBuild, ignoredLine, ignoredTestSwitches, testCopySuffix, testSwitch } from "./testswitches.ts";
 
+const namedHome = process.env.PI2_HOME;
+if (engineBuild === null && !namedHome) {
+	writeSync(2, "[pi2-engine] A development engine needs a non-empty PI2_HOME; use scripts/test-copy to run it in a throwaway copy.\n");
+	process.exit(1);
+}
+const home = namedHome ?? join(homedir(), "Library", "Application Support", "pi2");
+
 // Every line of engine.log starts with the time it was written (log.ts). Not when restoring a backup: what that writes
 // goes to the app, which reads its output and shows its error to the person as it is.
 if (!process.argv.includes("--restore")) {
@@ -121,7 +128,6 @@ if (!process.argv.includes("--restore")) {
 }
 
 const context = BACKGROUND_CONTEXT;
-const home = process.env.PI2_HOME ?? join(homedir(), "Library", "Application Support", "pi2");
 mkdirSync(home, { recursive: true });
 // The files of the runs of set-up and background commands, which tell what they started apart (processes.ts).
 useRunFolder(join(home, "runs"));
