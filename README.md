@@ -22,7 +22,7 @@
   <img src="docs/images/hero.png" alt="A project's hub in pi²: the conversation with the orchestrator on the left, and on the right the board's Now tab, with a command and a decision waiting for the person, two agents working and two finished" width="900">
 </p>
 
-<p align="center"><sub>The pictures show sample projects, with the models' answers scripted for them.</sub></p>
+<p align="center"><sub>The pictures show sample projects in a throwaway copy of pi²: the tools ran for real, the models' answers are scripted, and every project, agent and path in them is made up.</sub></p>
 
 ## What it is
 
@@ -60,7 +60,7 @@ To build it yourself, see [Building from source](#building-from-source).
 
 ## First run
 
-1. A new installation opens on a short welcome. Its second page offers the common sign-ins, and any Ollama or LM Studio server running on your Mac. Until you connect a model, pi² uses a scripted demo model, so you can look around first.
+1. A new installation opens on a short welcome, in three pages: what pi² is, connecting a model, and three things worth knowing. The second page offers the common sign-ins, and any Ollama or LM Studio server running on your Mac. Until you connect a model, pi² uses a scripted demo model, so you can look around first.
 2. Anything else is in **Settings › Providers**: sign in, add a key, add an endpoint, or get a model to run on your Mac. [Models and providers](docs/models.md).
 3. Choose the **Default model for new agents** in **Settings › General**, or a model for each agent in its settings.
 4. Make your first project: **New Project…**, then choose the folder it works in. Write to the orchestrator what you want done.
@@ -77,6 +77,10 @@ The orchestrator can change its project itself (make an agent, add a rule, chang
 ### Hand work to agents
 
 An agent is a model, instructions, tools, a folder and limits. Agents kept outside any project are **templates**, under Shared in the sidebar; a project's agents are made from them, or by hand. The orchestrator can give each piece of work a git worktree and branch of its own, and archives finished sub-chats itself. When a sub-chat ends, its answer is a report to the orchestrator. [The orchestrator and its agents](docs/guide.md#the-orchestrator-and-its-agents), [worktrees](docs/worktrees.md).
+
+### Ask about the project without interrupting
+
+A **side chat** sits beside the orchestrator's conversation to answer questions about the project: what an agent is waiting on, why a check failed, what a report said. Before each question it is told how the project stands and what the orchestrator has said and done since; it reads the project's files, work list, pull requests, sub-chats, reports and transcripts, and it changes nothing. Nothing in it reaches the orchestrator unless you use **Send to the Orchestrator** on one of its messages. Open it from the button beside the orchestrator's message field, **View › Side Chat** (⇧⌘J) or the palette. [The side chat](docs/guide.md#the-side-chat).
 
 ### Stay in control
 
