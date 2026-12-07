@@ -667,6 +667,13 @@ async function waitFor<T>(check: () => T | undefined): Promise<T> {
 	const damagedTeam = uuid();
 	docs.get(Teams).projects.p2 = { teams: { [damagedTeam]: team(damagedTeam, "stranger", "p2", 1, { projectId: "p2", withoutAsking: undefined as never }) }, members: { stranger: damagedTeam }, news: {} };
 	await assert.rejects(setPreview({ on: false }), { message: PREVIEW_STAYS_ON }, "a sound lead beside a damaged entry: refused");
+	// Nor does a project stored before it whose team map cannot be read at all (#1462's third read): the lookups made in the
+	// sound project's walk never stop at an earlier entry.
+	const withSound = docs.get(Teams).projects;
+	docs.get(Teams).projects = { p2: { teams: null, members: {}, news: {} }, ...Object.fromEntries(Object.entries(withSound).filter(([id]) => id !== "p2")) };
+	assert.deepEqual(Object.keys(docs.get(Teams).projects)[0], "p2", "the unreadable entry first");
+	await assert.rejects(setPreview({ on: false }), { message: PREVIEW_STAYS_ON }, "an unreadable team map stored before the sound project: refused");
+	docs.get(Teams).projects = withSound;
 	docs.get(Teams).projects.p1.teams[T1].removedAt = 52;
 	assert.deepEqual(await setPreview({ on: false }), {}, "only the damaged one and hidden ones left: off taken, the way out");
 	assert.deepEqual(await setPreview({ on: true }).catch((error: Error) => error.message), PREVIEW_UNREADABLE, "and on refused while it cannot be read");

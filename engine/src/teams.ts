@@ -201,7 +201,9 @@ const live = (project: ProjectTeams | undefined): Team[] =>
 function resolve(view: View, id: string): { projectId: string; team?: Team } {
 	if (Object.hasOwn(view.projects, id)) return { projectId: id };
 	for (const [projectId, project] of Object.entries(view.teams.projects)) {
-		if (Object.hasOwn(project.teams, id)) return { projectId, team: project.teams[id]! };
+		// An entry whose team map cannot be read holds no team: it never stops the lookup of another project's.
+		const teams = recordOf(recordOf(project)?.teams);
+		if (teams !== undefined && Object.hasOwn(teams, id)) return { projectId, team: teams[id] as Team };
 	}
 	throw new Error(unknownTeam(id));
 }
