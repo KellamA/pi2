@@ -19,9 +19,10 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { deviceLogged, deviceMay, devicePlacement, type DeviceSession, personOnly } from "../src/answers.ts";
@@ -31,6 +32,7 @@ import { defaultProjectSettings, type Project, projects, Projects, type Projects
 import { Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
 import { Work } from "../src/work.ts";
+import { listNamed, projectNamed, summarize, teamNamed, wakeupNamed } from "../src/devices.ts";
 import {
 	aboveOf,
 	addTeamNews,
@@ -810,6 +812,36 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	step("the teams fields of other events and answers to a device: library's and a conversation's lead and team, needs' askedIn, work's and github's lists, each kept only where it names what the device sees, and rebuilt of its own fields");
 }
 
+// ---- The devices' log names what teams add by id, and only through deviceSees (#1462, iphone.md 4.6)
+
+{
+	await committed();
+	assert.equal(teamNamed(T1), `team ${T1.slice(0, 8)}`, "a team by its id cut short, never its lead's name");
+	assert.equal(teamNamed(GONE), `team ${GONE}`, "a removed team by the id as sent, as one that does not exist");
+	assert.equal(teamNamed("t-nowhere"), "team t-nowhere");
+	assert.equal(teamNamed("t".repeat(100)), `team ${"t".repeat(59)}…`, "cut as any text a device sent");
+	assert.equal(teamNamed({ id: T1 }), "team ?");
+	assert.equal(projectNamed("p1"), "project p1");
+	assert.equal(listNamed(`pi2:${T1}`), `list ${T1.slice(0, 8)}`);
+	assert.equal(listNamed("pi2:p1"), "list p1");
+	assert.equal(listNamed("gh:acme/pixel"), "acme/pixel", "a repository by GitHub's owner/name");
+	assert.equal(listNamed(`pi2:${GONE}`), `list pi2:${GONE}`);
+	assert.equal(listNamed("gh:nobody/x"), "list gh:nobody/x");
+	assert.deepEqual([wakeupNamed("u1"), wakeupNamed("u2"), wakeupNamed("u".repeat(80))], ["wake-up u1", "wake-up u2", `wake-up ${"u".repeat(59)}…`]);
+	const close = (list?: string) => summarize("work.act", { projectId: "p1", id: 3, action: "close", ...(list === undefined ? {} : { list }) });
+	assert.equal(close(), "close work #3", "today's line, with no list");
+	assert.equal(close(`pi2:${T1}`), `close work #3 (list ${T1.slice(0, 8)})`);
+	assert.equal(close(`pi2:${GONE}`), `close work #3 (list pi2:${GONE})`, "a list it may not see, by the id as sent");
+	assert.equal(summarize("github.merge", { projectId: "p1", number: 9, list: "gh:acme/pixel" }), "Merged #9 (acme/pixel)");
+	assert.equal(summarize("conversation.rename", { id: 1, title: "x", list: `pi2:${T1}` }), "Renamed a conversation to “x”", "a list only for work.* and github.*");
+	assert.deepEqual(
+		[{ on: true }, { on: false }, { on: "yes" }].map((params) => summarize("teams.setPreview", params)),
+		["Turned the teams preview on", "Turned the teams preview off", "Turned the teams preview ?"],
+	);
+	for (const line of [teamNamed(T1), listNamed(`pi2:${T1}`), close(`pi2:${T1}`)]) assert.ok(!/Web|UI|Pixel/.test(line), `no agent's name: ${line}`);
+	step("the devices' log names a team, a list, a wake-up and a project by id, only through deviceSees, a hidden one as an unknown one; a list beside the project for work.* and github.*; the preview's line");
+}
+
 // ---- The seams later pieces fill (#1462, 15.14)
 
 {
@@ -1056,8 +1088,8 @@ function sameBesidesTeams(actual: any[], expected: any[], what: string): void {
  * Write `doc` as `pi2.teams`, with the engine stopped, as no request makes a team: in place of its last stored value,
  * which each write of it stores whole (`checkpointWhen`).
  */
-function storeTeams(doc: unknown): void {
-	const db = new DatabaseSync(join(home, "session.sqlite"));
+function storeTeams(doc: unknown, folder = home): void {
+	const db = new DatabaseSync(join(folder, "session.sqlite"));
 	try {
 		const changed = db
 			.prepare(
@@ -1224,4 +1256,210 @@ try {
 } finally {
 	client.close();
 	if (running !== undefined) await stop(running);
+}
+
+// ---- The seams of main.ts, agentrequests.ts and orchestrator.ts, on a real engine with a feature of this test's own
+// (#1462, 15.14). The feature is pushed into FEATURES by a module the engine's Node loads first (`--import`), so that
+// nothing of the engine changes for it: it says what each seam handed it in a file, and refuses what a file tells it
+// to. Without such a feature, the steps above show the engine as it was, byte for byte.
+
+{
+	const seams = mkdtempSync(join(tmpdir(), "pi2-teams-seams-"));
+	process.on("exit", () => rmSync(seams, { recursive: true, force: true }));
+	const seamsHome = join(seams, "home");
+	mkdirSync(seamsHome);
+	const shop = join(seams, "shop");
+	mkdirSync(shop);
+	const notApp = join(seams, "not-app");
+	const source = (name: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", name)).href);
+	const preload = join(seams, "feature.mjs");
+	writeFileSync(
+		preload,
+		`import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { FEATURES } from ${source("features.ts")};
+import { wireTopCheck, wireWatcher } from ${source("teams.ts")};
+import { Agents, Library } from ${source("state.ts")};
+const folder = process.env.TEAMS_SEAMS;
+const said = (what) => appendFileSync(join(folder, "seen.jsonl"), JSON.stringify(what) + "\\n");
+const control = () => { try { return JSON.parse(readFileSync(join(folder, "control.json"), "utf8")); } catch { return {}; } };
+const mark = async (tx, id, what) => { const meta = (await tx.doc(Library)).conversations[String(id)]; if (meta !== undefined) meta.title = meta.title + " " + what; };
+wireTopCheck(async (tx, projectId, agentId) => { said({ top: agentId, there: (await tx.doc(Agents)).agents[agentId] !== undefined }); return control().top === agentId ? "The test refuses this orchestrator." : undefined; });
+wireWatcher((teamId, tx) => { said({ watcher: teamId, inCommit: tx !== undefined }); return control().watcher === teamId; });
+FEATURES.push((host) => {
+	const parts = {
+		start: async () => {
+			const work = host.features.flatMap((feature) => feature.tools ?? []).find((tool) => tool.name === "work");
+			if (work !== undefined) parts.teamTools = [{ ...work, description: work.description + " (the test's team variant)" }];
+		},
+		submitGate: async (tx, conversationId, from) => {
+			said({ gate: conversationId, from });
+			await mark(tx, conversationId, "gated");
+			return control().gate === conversationId ? "The test's gate refuses this input." : undefined;
+		},
+		forkRefusalIn: async (tx, sourceId) => {
+			said({ fork: sourceId });
+			await mark(tx, sourceId, "forked");
+			return control().fork === sourceId ? "The test refuses this fork." : undefined;
+		},
+		agentSavingIn: async (tx, before, after) => { said({ saving: after.name, before: before === undefined ? null : before.name, there: (await tx.doc(Agents)).agents[after.id]?.name === after.name }); return control().save === after.name ? "The test refuses this save." : undefined; },
+		agentDuplicatingIn: async (tx, sourceId, copyId) => { said({ duplicating: sourceId, there: (await tx.doc(Agents)).agents[copyId] !== undefined }); return control().duplicate === sourceId ? "The test refuses this copy." : undefined; },
+		agentDeletingIn: async (tx, id) => { said({ deleting: id, there: (await tx.doc(Agents)).agents[id] !== undefined }); return control().delete === id ? "The test refuses this delete." : undefined; },
+		narrowTools: async (names, conversationId) => { said({ narrow: conversationId, offered: names.includes("work") }); const keep = control().narrow; return Array.isArray(keep) ? new Set(keep) : undefined; },
+	};
+	return parts;
+});
+`,
+	);
+	const peer = standInApp(`#!/bin/sh\nif [ -f ${JSON.stringify(notApp)} ]; then echo '{"app":false,"why":"the test says not the app"}'; else echo '{"app":true,"why":"the stand-in"}'; fi\n`);
+	const setControl = (value: Record<string, unknown>) => writeFileSync(join(seams, "control.json"), JSON.stringify(value));
+	const seen = (): any[] => (existsSync(join(seams, "seen.jsonl")) ? readFileSync(join(seams, "seen.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+	const seenSince = (count: number) => seen().slice(count);
+	let engine: ChildProcess | undefined;
+	const start = async () => {
+		engine = spawn(process.execPath, ["--import", pathToFileURL(preload).href, main], { env: { ...env, PI2_HOME: seamsHome, PI2_APP_BUNDLE: peer, TEAMS_SEAMS: seams }, stdio: ["ignore", "ignore", "inherit"] });
+		const connected = await Client.connect(engine, seamsHome);
+		await connected.until("teams", () => connected.events.teams);
+		return connected;
+	};
+	let app = await start();
+	try {
+		setControl({});
+		const made = await app.call("projects.create", { folder: shop });
+		const scout = (await app.call("projects.addAgent", { projectId: made.id, template: "scout" })).id as string;
+		const forge = (await app.call("projects.addAgent", { projectId: made.id, template: "forge" })).id as string;
+		const conv = made.conversation as number;
+		await app.call("conversation.open", { id: conv });
+		await app.call("conversation.rename", { id: conv, title: "Seams" });
+		const titleOf = async () => (await app.until("the conversation in the library", () => app.events.library?.conversations.find((row: any) => row.id === conv))).title as string;
+		assert.ok(seen().some((one) => one.saving === "Scout" && one.before === null && one.there), "agentSavingIn, in the commit that makes the agent (projects.addAgent)");
+
+		// What the request is given, with teams not on: the tool as registered, and narrowing asked.
+		const first = await app.told(conv);
+		const workTool = (told: { full: string }) => (JSON.parse(told.full.slice(5)).tools as any[]).find((tool) => tool.name === "work");
+		assert.ok(workTool(first) !== undefined && !JSON.stringify(workTool(first)).includes("the test's team variant"), "where teams are not on, no variant");
+		assert.ok(seen().some((one) => one.narrow === conv && one.offered), "narrowTools is asked, with the names the request is given");
+
+		// submit and continue: the gate in the commit that takes the input, which its refusal takes back whole.
+		let count = seen().length;
+		const titleNow = () => app.events.library?.conversations.find((row: any) => row.id === conv)?.title as string | undefined;
+		const unmarked = titleNow();
+		await app.answer(conv, "Through the gate");
+		assert.deepEqual(seenSince(count).filter((one) => one.gate !== undefined), [{ gate: conv, from: { person: true } }], "the app's own connection is the person");
+		assert.equal(await app.until("the title marked", () => (titleNow() === `${unmarked} gated` ? "marked" : undefined), 60_000), "marked", "what the gate wrote in its commit is kept with the input");
+		count = seen().length;
+		await app.call("continue", { id: conv });
+		await app.until("the run over", () => app.conversations.get(conv) !== undefined && !app.conversations.get(conv).state.busy, 60_000);
+		assert.deepEqual(seenSince(count).filter((one) => one.gate !== undefined), [{ gate: conv, from: { person: true } }], "continue asks it too");
+		setControl({ gate: conv });
+		const users = () => (app.conversations.get(conv)?.items ?? []).filter((item: any) => item.kind === "user").length;
+		const usersBefore = users();
+		const titleBefore = await titleOf();
+		await assert.rejects(app.call("submit", { id: conv, text: "Refused at the gate" }), { message: "The test's gate refuses this input." });
+		await assert.rejects(app.call("continue", { id: conv }), { message: "The test's gate refuses this input." });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(users(), usersBefore, "nothing of a refused input is taken");
+		assert.equal(await titleOf(), titleBefore, "and what the gate wrote in the same commit is taken back with it");
+		setControl({});
+		writeFileSync(notApp, "");
+		const other = await Client.connect(engine!, seamsHome);
+		try {
+			count = seen().length;
+			await other.call("submit", { id: conv, text: "From a script" });
+			assert.deepEqual(seenSince(count).filter((one) => one.gate !== undefined), [{ gate: conv, from: { person: false } }], "a connection the engine does not take for the app is not the person");
+		} finally {
+			other.close();
+			rmSync(notApp);
+		}
+		await app.until("the run over", () => !app.conversations.get(conv).state.busy && users() > usersBefore, 60_000);
+		step("submitGate: asked by submit and continue in the commit that takes the input, told whether it is the person; its refusal takes nothing, and takes back what it wrote");
+
+		// The fork: asked in the fork's own commit, which its refusal ends with nothing copied.
+		const entryId = app.conversations.get(conv).items.at(-1).id;
+		const conversations = () => app.events.library.conversations.length;
+		const before = conversations();
+		setControl({ fork: conv });
+		const titled = await titleOf();
+		await assert.rejects(app.call("conversation.fork", { id: conv, entryId }), { message: "The test refuses this fork." });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(conversations(), before, "no fork made");
+		assert.equal(await titleOf(), titled, "and nothing the check wrote in its commit kept");
+		setControl({});
+		const { id: forked } = await app.call("conversation.fork", { id: conv, entryId });
+		assert.equal(typeof forked, "number");
+		assert.ok(seen().filter((one) => one.fork === conv).length >= 2);
+		step("forkRefusalIn: asked in the fork's own commit; a refusal there makes no fork and keeps nothing of the commit");
+
+		// An agent's save, duplicate and delete: each asked in its own commit, which a refusal ends.
+		setControl({ save: "Forge" });
+		await assert.rejects(app.call("agents.save", { agent: { id: forge, name: "Forge", description: "Changed" } }), { message: "The test refuses this save." });
+		assert.notEqual(app.events.agents.agents.find((one: any) => one.id === forge).description, "Changed");
+		setControl({ duplicate: forge });
+		await assert.rejects(app.call("agents.duplicate", { id: forge }), { message: "The test refuses this copy." });
+		assert.ok(seen().some((one) => one.duplicating === forge && one.there), "with the copy there, in its commit");
+		assert.ok(!app.events.agents.agents.some((one: any) => one.name === "Forge copy"), "no copy made");
+		setControl({ delete: forge });
+		await assert.rejects(app.call("agents.delete", { id: forge }), { message: "The test refuses this delete." });
+		assert.ok(seen().some((one) => one.deleting === forge && one.there), "with the agent still there, in its commit");
+		assert.ok(app.events.agents.agents.some((one: any) => one.id === forge), "the agent kept");
+		setControl({});
+		const { id: copyOfScout } = await app.call("agents.duplicate", { id: scout });
+		step("agentSavingIn, agentDuplicatingIn and agentDeletingIn: each asked in its request's own commit, and a refusal there changes nothing");
+
+		// Teams on: a lead (Scout) and a member (Forge), with the engine stopped, as no request makes a team yet.
+		await app.call("teams.setPreview", { on: true });
+		app.close();
+		await stop(engine!);
+		const web = `t-${randomUUID()}`;
+		storeTeams(
+			{
+				preview: { on: true, at: 1 },
+				projects: { [made.id]: { teams: { [web]: { id: web, projectId: made.id, lead: scout, above: made.id, conversation: null, earlier: [], list: "own", withoutAsking: allOn(), madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2 } }, members: { [scout]: web, [forge]: web }, news: {} } },
+			},
+			seamsHome,
+		);
+		app = await start();
+		await app.until("the team", () => app.events.teams.projects[made.id]);
+		// A conversation begun now: the demo model reads its first tools whole (one changed later comes as a removal and an
+		// addition of the same name, which it does not replay in that order).
+		const { id: fresh } = await app.call("conversation.create", { agentId: forge });
+		await app.call("conversation.open", { id: fresh });
+		const teamed = await app.told(fresh);
+		assert.match(JSON.stringify(workTool(teamed)) ?? JSON.stringify(JSON.parse(teamed.full.slice(5)).tools.map((tool: any) => tool.name)), /the test's team variant/, "where teams are on, the variant in place of the tool, under its own name");
+		assert.equal((JSON.parse(teamed.full.slice(5)).tools as any[]).filter((tool) => tool.name === "work").length, 1);
+		setControl({ narrow: ["work", "read"] });
+		const narrowed = await app.told(fresh);
+		assert.deepEqual((JSON.parse(narrowed.full.slice(5)).tools as any[]).map((tool) => tool.name).sort(), ["read", "work"], "narrowing applied last, to what the model is offered");
+		setControl({});
+		step("teamTools and narrowTools in conversationAgent: the variant in place of its tool only where teams are on, then the narrowing, at each request");
+
+		// The top team's check, in the role change's commit (15.3), with the check wired in after it.
+		await assert.rejects(app.call("projects.setOrchestrator", { id: made.id, agentId: scout }), { message: "Scout leads a team: it cannot also be the orchestrator." });
+		await assert.rejects(app.call("projects.setOrchestrator", { id: made.id, agentId: forge }), { message: "Forge works under Scout: move it to the Orchestrator's team first." });
+		setControl({ top: copyOfScout });
+		await assert.rejects(app.call("projects.setOrchestrator", { id: made.id, agentId: copyOfScout }), { message: "The test refuses this orchestrator." });
+		assert.ok(seen().some((one) => one.top === copyOfScout && one.there), "wireTopCheck's check, in the role change's commit");
+		assert.equal(app.events.projects.projects.find((one: any) => one.id === made.id).orchestratorId !== copyOfScout, true, "the roles as they were");
+		setControl({});
+		const roles = await app.call("projects.setOrchestrator", { id: made.id, agentId: copyOfScout });
+		assert.equal(typeof roles.conversation, "number", "an agent of the top team becomes the orchestrator");
+		step("projects.setOrchestrator: refused for a lead and for a member of a team under the top, and by a check wired in, in the role change's commit; an agent of the top team taken");
+
+		// The feature's own checks in an agent's commits.
+		await assert.rejects(app.call("agents.delete", { id: scout }), { message: "Scout leads a team: remove its team first." });
+		const { id: forgeCopy } = await app.call("agents.duplicate", { id: forge });
+		assert.equal((await app.until("the copy in the team", () => app.events.teams.projects[made.id].members[forgeCopy])) as string, web, "a copy of a member is in its team, from the copy's commit");
+		setControl({ watcher: web });
+		const agentsBefore = app.events.agents.agents.length;
+		await assert.rejects(app.call("agents.duplicate", { id: forge }), { message: "Scout is a watcher: it can have no agents or leads under it." });
+		assert.equal(app.events.agents.agents.length, agentsBefore, "no copy made into a watcher's team");
+		setControl({});
+		await app.call("agents.delete", { id: forgeCopy });
+		assert.equal(await app.until("the member gone", () => (app.events.teams.projects[made.id].members[forgeCopy] === undefined ? "gone" : undefined)), "gone", "a member deleted leaves its team, in the delete's commit");
+		step("in a real engine: a lead cannot be deleted; a member's copy joins its team, refused into a watcher's; a member deleted leaves it");
+	} finally {
+		app.close();
+		if (engine !== undefined) await stop(engine);
+		rmSync(seams, { recursive: true, force: true });
+	}
 }
