@@ -2958,11 +2958,11 @@ test('every action is pinned to a full commit, with its version beside it', () =
 });
 
 /** How long each job of ci.yml and release.yml may run at most, in minutes: its `timeout-minutes` as these files gave
- * it when this list was written (#1168). A job may be given less. One given more fails until its number here is raised
- * in the same change, where a reviewer reads why; a job not listed may have at most the longest of its workflow's. Every
- * job says how long, since a job with none waits six hours, GitHub's default. */
+ * it when this list was written (#1168), and the iPhone job's 60 since #1434. A job may be given less. One given more
+ * fails until its number here is raised in the same change, where a reviewer reads why; a job not listed may have at most
+ * the longest of its workflow's. Every job says how long, since a job with none waits six hours, GitHub's default. */
 const TIMEOUT_CEILINGS = {
-	'ci.yml': { changes: 5, engine: 20, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, iphone: 45 },
+	'ci.yml': { changes: 5, engine: 20, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, iphone: 60 },
 	'release.yml': { test: 30, release: 60, draft: 10 },
 };
 
@@ -2994,11 +2994,11 @@ test('no job of ci.yml or release.yml may wait longer than it could when its lim
 });
 
 for (const [what, workflow, change, expect] of [
-	["the iPhone app's job given a minute more", 'ci.yml', text => text.replace(/^ {4}timeout-minutes: 45\n( {4}env:\n {6}# Named)/m, (_, env) => `    timeout-minutes: 46\n${env}`), /ci\.yml:\d+: timeout-minutes: 46: the job iphone may wait 46 minutes, more than the 45/],
+	["the iPhone app's job given a minute more", 'ci.yml', text => text.replace(/^ {4}timeout-minutes: 60\n( {4}env:\n {6}# Named)/m, (_, env) => `    timeout-minutes: 61\n${env}`), /ci\.yml:\d+: timeout-minutes: 61: the job iphone may wait 61 minutes, more than the 60/],
 	['the signing job given an hour more', 'release.yml', text => text.replace(/^ {4}timeout-minutes: 60$/m, () => '    timeout-minutes: 120'), /release\.yml:\d+: timeout-minutes: 120: the job release may wait 120 minutes, more than the 60/],
 	['the draft without a limit', 'release.yml', text => text.replace(/^ {4}timeout-minutes: 10\n( {4}permissions:\n {6}contents: write)/m, (_, rest) => rest), /release\.yml: the job draft has no timeout-minutes/],
 	['a limit from a variable', 'release.yml', text => text.replace(/^ {4}timeout-minutes: 30$/m, () => '    timeout-minutes: ${{ fromJSON(vars.T) }}'), /release\.yml:\d+: timeout-minutes: \$\{\{ fromJSON\(vars\.T\) \}\}: not a number of minutes/],
-	['a new job longer than any of its workflow', 'ci.yml', text => `${text.replace(/\n*$/, '')}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 90\n    steps:\n      - run: true\n`, /ci\.yml:\d+: timeout-minutes: 90: the job extra may wait 90 minutes, more than the 45/],
+	['a new job longer than any of its workflow', 'ci.yml', text => `${text.replace(/\n*$/, '')}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 90\n    steps:\n      - run: true\n`, /ci\.yml:\d+: timeout-minutes: 90: the job extra may wait 90 minutes, more than the 60/],
 ]) {
 	test(`a job's time limit, planted in ${workflow}: ${what} (#1168)`, () => {
 		const original = read(workflow);
