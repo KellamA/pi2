@@ -1,0 +1,85 @@
+import Foundation
+import PiModels
+
+/// The phone's command palette, in the Mac palette's order where both have the same command. A route opens a screen;
+/// it does not press a button there or skip the screen's confirmation.
+struct HomeSearchCommand: Identifiable {
+    enum Action: Equatable {
+        case open(Route)
+        case newChat
+
+        @MainActor func run(in session: AppSession, using actions: HomeActions, open: OpenRoute, newChat: () async -> Void) async {
+            switch self {
+            case .open(let route):
+                open(route)
+            case .newChat:
+                guard HomeSearch.canReachMac(in: session), !actions.makingChat else { return }
+                await newChat()
+            }
+        }
+    }
+
+    let id: String
+    let title: String
+    let icon: String
+    let action: Action
+
+    func detail(reachesMac: Bool, makingChat: Bool) -> String {
+        switch action {
+        case .newChat where makingChat: String(localized: "Making a chat…")
+        case .newChat, .open(.newProject): reachesMac ? "" : String(localized: "Needs your Mac")
+        default: ""
+        }
+    }
+
+    func enabled(reachesMac: Bool, makingChat: Bool) -> Bool {
+        action != .newChat || (reachesMac && !makingChat)
+    }
+
+    static func matching(_ query: String, projects: [ProjectRow], inDemo: Bool) -> [Self] {
+        let needle = HomeSearch.needle(query)
+        var commands: [Self] = []
+        func add(_ id: String, _ title: String, _ icon: String, _ action: Action) {
+            if needle.isEmpty || title.lowercased().contains(needle) {
+                commands.append(Self(id: id, title: title, icon: icon, action: action))
+            }
+        }
+        add("new-project", String(localized: "New Project…"), "folder.badge.plus", .open(.newProject))
+        add("dashboard", String(localized: "Go to Dashboard"), "square.grid.2x2", .open(.dashboard()))
+        // Like the Mac, only bring in project-specific commands once there are words to match.
+        if !needle.isEmpty {
+            for project in HomeSearch.activeProjects(projects) {
+                commands += projectCommands(project).filter { HomeSearch.hasWords(needle, in: $0.title) }
+            }
+        }
+        add("usage", String(localized: "Go to Usage"), "chart.bar", .open(.usage))
+        add("archive", String(localized: "Go to Archive"), "archivebox", .open(.archive))
+        add("new-chat", String(localized: "New Chat"), "square.and.pencil", .newChat)
+        add("settings", String(localized: "Settings"), "gearshape", .open(.settings))
+        add("background-commands", String(localized: "Background Commands"), "terminal", .open(.backgroundCommands()))
+        // The demo has no paired phone's store or Outbox.
+        if !inDemo { add("outbox", String(localized: "Outbox"), "tray.and.arrow.up", .open(.outbox)) }
+        add("templates", String(localized: "Templates"), "person.2", .open(.templates))
+        add("schedules", String(localized: "Schedules"), "calendar.badge.clock", .open(.schedules))
+        return commands
+    }
+
+    private static func projectCommands(_ project: ProjectRow) -> [Self] {
+        let id = project.id
+        let pages: [(String, String, String, Route)] = [
+            ("now", String(localized: "Now"), "bolt", .project(id, tab: .now)),
+            ("work", String(localized: "Work"), "checklist", .project(id, tab: .work)),
+            ("agents", String(localized: "Agents"), "person.2", .board(project: id, page: .agents)),
+            ("rules", String(localized: "Rules"), "list.bullet.rectangle", .board(project: id, page: .rules)),
+            ("notes", String(localized: "Notes"), "note.text", .board(project: id, page: .notes)),
+            ("branches", String(localized: "Branches"), "arrow.triangle.branch", .board(project: id, page: .branches)),
+            ("settings", String(localized: "Settings"), "gearshape", .projectSettings(id)),
+            ("chat", String(localized: "Chat"), "bubble.left.and.bubble.right", .project(id, tab: .chat)),
+            ("more", String(localized: "More"), "ellipsis", .project(id, tab: .more)),
+            ("conversations", String(localized: "Conversations"), "bubble.left.and.bubble.right", .conversations(project: id)),
+        ]
+        return pages.map { key, name, icon, route in
+            Self(id: "project-\(id)-\(key)", title: "\(project.name) › \(name)", icon: icon, action: .open(route))
+        }
+    }
+}

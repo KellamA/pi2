@@ -225,6 +225,8 @@ The copy holds every conversation, agent, project, note, rule and work item, and
 - Lost an iPhone away from the Mac? Erase it with Find My, then revoke it here.
 - While a device is connected, the menu bar item and the foot of the sidebar say so (*Alex’s iPhone · through the relay*). With notifications on in **Settings › General**, the Mac also tells you when a device pairs, when its Face ID changes, when it is suspended, and when it widens what agents may do.
 
+On the iPhone, **Search or run a command** on Home finds projects, agents, templates, chats, conversations and messages. Tap the empty search field to see commands such as **New Chat** and **Go to Dashboard**, or type a project and a tab, for example `demo work`. If your Mac is out of reach, you can still search names the phone has and open screens such as **Settings** and **Outbox**; starting a chat or searching message text needs the Mac.
+
 On the iPhone, **Save for pi²** in the share sheet saves a draft. Open pi² to send it to your Mac, or tap the reminder if you’ve allowed notifications. A photo or file goes only while your Mac can be reached and waits on the iPhone for a day at most.
 
 ## Keys

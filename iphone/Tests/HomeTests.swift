@@ -189,6 +189,106 @@ struct HomeTests {
         #expect(HomeSearch.names("handoff 2 demo", in: session.engine).contains { $0.title == "Demo project 2 › Check the handoff" })
     }
 
+    @Test func searchFindsLiveAgentPagesAndTemplatesFromTheAgentsEvent() async throws {
+        let profiles = [Lines.agent("o", "Night Watch", project: "p"), Lines.agent("a", "Night Reviewer", project: "p"),
+                        Lines.agent("t", "Night Reviewer"), Lines.agent("r", "Night Removed", project: "p", removed: true),
+                        Lines.agent("h", "Night Archived", project: "archived"), Lines.agent("d", "Night Deleted", project: "deleted")]
+        let (session, transport) = try await scripted([
+            Lines.library(conversations: [], archived: []),
+            #"{"event":"projects","projects":[\#(Lines.project("p", "Demo Site")),\#(Lines.project("archived", "Old Site", archivedAt: 5)),\#(Lines.project("deleted", "Gone Site", deletedAt: 6))]}"#,
+            #"{"event":"agents","agents":[\#(profiles.joined(separator: ","))]}"#,
+        ])
+        #expect(try await eventually { session.engine.projects.count == 3 && session.engine.allAgents.count == 6 })
+        session.connection = .outOfReach(lastSeen: nil)
+        let engine = session.engine
+        let night = HomeSearch.names("  NIGHT  ", in: engine)
+        #expect(night.map(\.route) == [.agent("o", project: "p"), .agent("a", project: "p"), .agent("t")])
+        #expect(night.map(\.detail) == ["Orchestrator", "Agent", "Template"])
+        #expect(Set(night.map(\.id)).count == 3)
+        #expect(HomeSearch.names("review site demo", in: engine).map(\.title) == ["Demo Site › Night Reviewer"])
+        #expect(HomeSearch.names("edit agent night", in: engine).map(\.route) == [.agent("t")])
+        #expect(transport.sent.isEmpty)
+    }
+
+    @Test func demoSearchFindsItsAgentsWithoutBreakingMessageSearch() async throws {
+        let session = AppSession()
+        let demo = try #require(DemoTransport.recorded())
+        session.start(demo, as: .demo)
+        #expect(try await eventually { HomeSearch.canReachMac(in: session) && !session.engine.allAgents.isEmpty })
+        let atlas = HomeSearch.names("atlas", in: session.engine)
+        #expect(atlas.contains { $0.kind == .agent && $0.title == "Demo project › Atlas" })
+        #expect(atlas.contains { $0.kind == .template && $0.title == "Atlas" })
+        guard case .found = await HomeMessageSearch.search("walkthrough", in: session.engine) else {
+            Issue.record("The demo did not answer message search")
+            return
+        }
+        #expect(demo.world.unanswered.isEmpty)
+    }
+
+    @Test func commandsAppearInActiveEmptySearchAndMatchPartsOfTheirNames() {
+        #expect(!HomeSearch.showsResults("", isSearching: false))
+        #expect(HomeSearch.showsResults(" \n", isSearching: true))
+        #expect(HomeSearch.showsResults("dashboard", isSearching: true))
+        let commands = HomeSearchCommand.matching("", projects: [], inDemo: false)
+        #expect(commands.map(\.title) == ["New Project…", "Go to Dashboard", "Go to Usage", "Go to Archive", "New Chat",
+                                         "Settings", "Background Commands", "Outbox", "Templates", "Schedules"])
+        #expect(commands.map(\.action) == [.open(.newProject), .open(.dashboard()), .open(.usage), .open(.archive), .newChat,
+                                          .open(.settings), .open(.backgroundCommands()), .open(.outbox), .open(.templates), .open(.schedules)])
+        #expect(HomeSearchCommand.matching("  USAG ", projects: [], inDemo: false).map(\.action) == [.open(.usage)])
+        #expect(HomeSearchCommand.matching("round comm", projects: [], inDemo: false).map(\.action) == [.open(.backgroundCommands())])
+        #expect(HomeSearchCommand.matching("outbox", projects: [], inDemo: true).isEmpty)
+    }
+
+    @Test func projectCommandsOpenExistingTabsAndPagesOnlyWhenTyped() async throws {
+        let (session, _) = try await scripted([
+            Lines.library(conversations: [], archived: []),
+            #"{"event":"projects","projects":[\#(Lines.project("p", "Demo Site")),\#(Lines.project("archived", "Demo Site Old", archivedAt: 5)),\#(Lines.project("deleted", "Demo Site Gone", deletedAt: 6))]}"#,
+        ])
+        #expect(try await eventually { session.engine.projects.count == 3 })
+        let projects = session.engine.projects
+        #expect(HomeSearchCommand.matching("", projects: projects, inDemo: false).count == 10)
+        let pages = HomeSearchCommand.matching("demo site", projects: projects, inDemo: false)
+        #expect(pages.map(\.action) == [.open(.project("p", tab: .now)), .open(.project("p", tab: .work)),
+                                        .open(.board(project: "p", page: .agents)), .open(.board(project: "p", page: .rules)),
+                                        .open(.board(project: "p", page: .notes)), .open(.board(project: "p", page: .branches)),
+                                        .open(.projectSettings("p")), .open(.project("p", tab: .chat)), .open(.project("p", tab: .more)),
+                                        .open(.conversations(project: "p"))])
+        #expect(HomeSearchCommand.matching("work demo", projects: projects, inDemo: false).map(\.title) == ["Demo Site › Work"])
+    }
+
+    @Test func newChatUsesTheExistingActionAndScreenCommandsWorkOutOfReach() async throws {
+        let (session, transport) = try await scripted([Lines.library(conversations: [], archived: [])], answers: ["conversation.create": #"{"id":12}"#])
+        let actions = HomeActions()
+        var opened: [Route] = []
+        let open = OpenRoute { opened.append($0) }
+        let commands = HomeSearchCommand.matching("", projects: [], inDemo: false)
+        let chat = try #require(commands.first { $0.action == .newChat })
+        let project = try #require(commands.first { $0.action == .open(.newProject) })
+        let outbox = try #require(commands.first { $0.action == .open(.outbox) })
+        func newChat() async {
+            if let id = await actions.newChat(in: session.engine) { open(.conversation(id)) }
+        }
+
+        session.connection = .outOfReach(lastSeen: nil)  // the engine transport can still be the phone's cache
+        #expect(!chat.enabled(reachesMac: HomeSearch.canReachMac(in: session), makingChat: false))
+        #expect(chat.detail(reachesMac: false, makingChat: false) == "Needs your Mac")
+        #expect(project.detail(reachesMac: false, makingChat: false) == "Needs your Mac")
+        #expect(outbox.enabled(reachesMac: false, makingChat: false))
+        for command in [chat, outbox, project] {
+            await command.action.run(in: session, using: actions, open: open, newChat: newChat)
+        }
+        #expect(opened == [.outbox, .newProject])
+        #expect(transport.sent.isEmpty)
+
+        session.connection = .connected(.relay)
+        #expect(chat.enabled(reachesMac: HomeSearch.canReachMac(in: session), makingChat: false))
+        #expect(!chat.enabled(reachesMac: true, makingChat: true))
+        await chat.action.run(in: session, using: actions, open: open, newChat: newChat)
+        #expect(opened.last == .conversation(12))
+        #expect(transport.sent.map(\.method) == ["conversation.create"])
+        #expect(transport.sent.first?.params == ["chat": .bool(true)])
+    }
+
     @Test func aRefusedMessageSearchIsShownNotTakenForNothingFound() async throws {
         let session = try await replay()
         let state = await HomeMessageSearch.search("walkthrough", in: session.engine)
@@ -209,10 +309,23 @@ struct HomeTests {
         #expect(transport.sent.last?.params["query"] == .string("walkthrough"))
 
         let search = HomeMessageSearch()
-        search.update("w", in: session.engine)
+        search.update("w", in: session)
         #expect(search.state == .idle)
-        search.update("walkthrough", in: session.engine, pause: .zero)
+        search.update("walkthrough", in: session, pause: .zero)
         #expect(try await eventually { if case .found = search.state { true } else { false } })
+    }
+
+    @Test func messageSearchSaysItNeedsTheMacInsteadOfAskingTheCache() async throws {
+        let (session, transport) = try await scripted([Lines.library(conversations: [], archived: [])], answers: ["search": #"{"results":[]}"#])
+        let search = HomeMessageSearch()
+        session.connection = .outOfReach(lastSeen: nil)
+        search.update("walk", in: session, pause: .zero)
+        #expect(search.state == .needsMac)
+        #expect(transport.sent.isEmpty)
+        session.connection = .connected(.relay)
+        search.update("walk", in: session, pause: .zero)
+        #expect(try await eventually { search.state == .found([]) })
+        #expect(transport.sent.map(\.method) == ["search"])
     }
 
     // MARK: Requests
@@ -313,6 +426,11 @@ private enum Lines {
 
     static func conversation(_ id: Int, _ title: String, updated: Double) -> String {
         #"{"id":\#(id),"title":"\#(title)","updatedAt":\#(updated),"busy":false,"agentId":"a","createdAt":1,"parent":null}"#
+    }
+
+    static func agent(_ id: String, _ name: String, project: String? = nil, removed: Bool = false) -> String {
+        let owner = project.map { "\"\($0)\"" } ?? "null"
+        return #"{"id":"\#(id)","name":"\#(name)","description":"","color":"blue","instructions":"","access":"ask","delegates":[],"createdAt":1,"projectId":\#(owner),"removedAt":\#(removed ? "1" : "null") }"#
     }
 
     static func project(_ id: String, _ name: String, archivedAt: Double? = nil, deletedAt: Double? = nil) -> String {
