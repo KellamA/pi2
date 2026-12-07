@@ -765,12 +765,20 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 	if (known !== undefined) return { id: known, made: false };
 	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
 	const folder = liveProjectOf({ projects: allProjects() }, projectId).folder;
+	let root: string | null = null;
+	if (folder !== null) {
+		try {
+			root = realpathSync.native(folder);
+		} catch {
+			// A missing or unmounted folder must not stop the side chat or give it another folder to read.
+		}
+	}
 	const { model, thinkingLevel } = sideChatNext(projectId).next;
 	const change: AgentChange = {
 		model,
 		thinkingLevel: thinkingLevel as never,
 		instructions: null,
-		tools: parts.tools(folder !== null) as never,
+		tools: parts.tools(root !== null) as never,
 		// The workspace fallback is used by the conversation, but never grants file tools.
 		cwd: folder ?? parts.workspace,
 		maxTurns: null,
@@ -787,7 +795,6 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 					const there = openOf(conversations, projectId);
 					if (there !== undefined) throw new Found(there);
 					if (current.folder !== folder) throw new Error("The project's folder changed while opening the side chat. Try again.");
-					const root = folder === null ? null : realpathSync.native(folder);
 					conversations[String(id)] = { title: SIDE_CHAT_TITLE, renamed: true, createdAt: now, updatedAt: now, access: "read", sideChat: { projectId, root } };
 				},
 			},

@@ -833,6 +833,23 @@ try {
 			assert.equal((await fileTool(id, "read", { path: inside })).isError, true);
 			assert.deepEqual(storedDoc("pi2.library").conversations[String(id)].sideChat, { projectId: unopened.id, root: null });
 		});
+		await check("a project with a missing folder still opens a side chat with no file tools", async () => {
+			const missing = join(scratch, "removed-project-folder");
+			mkdirSync(missing);
+			const project = await c.call("projects.create", { folder: missing, name: "Project with a missing folder" });
+			rmSync(missing, { recursive: true });
+			const { id, made } = await c.call("sideChat.open", { projectId: project.id });
+			assert.equal(made, true);
+			assert.deepEqual(storedDoc("pi2.library").conversations[String(id)].sideChat, { projectId: project.id, root: null });
+			await c.open(id);
+			const prompt = await c.answer(id, "/system side_chat");
+			assert.match(prompt, /\nTOOLS: project_read$/);
+			assert.match(prompt, /File reading is off\./);
+			assert.equal((await fileTool(id, "project_read", { action: "work" })).isError, false);
+			const denied = await fileTool(id, "read", { path: inside });
+			assert.equal(denied.isError, true);
+			assert.ok(!denied.text.includes(missing));
+		});
 		await check("side chat read keeps its original working folder when the project moves", async () => {
 			const before = join(scratch, "original-folder");
 			const after = join(scratch, "moved-folder");
