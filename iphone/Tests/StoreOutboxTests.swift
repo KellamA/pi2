@@ -487,7 +487,10 @@ struct StoreOutboxTests {
         #expect(outbox.items.map(\.id) == [resent.id])
         clock.advance(3_600 + 1)
         outbox.expire()
-        if case .notSent = outbox.items.first?.state {} else { Issue.record("a mailbox item with no receipt stays as if it might go") }
+        if case .inMailbox = outbox.items.first?.state {} else { Issue.record("the Mac may still take it: a lifetime from its put") }
+        clock.advance(OutboxItem.mailboxMargin)
+        outbox.expire()
+        #expect(outbox.items.first?.state == .notKnown, "a mailbox item with no receipt is not known to have gone")
     }
 
     @Test func theOutboxTakesOnlyWhatCanWaitForTheMac() throws {

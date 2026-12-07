@@ -330,7 +330,7 @@ struct StoreLockedTests {
         try drop.add(before)
         let surfaces = PhoneSurfaces(
             session: AppSession(), widgets: widgets.publisher, share: drop, paired: { true }, lastHeard: { nil },
-            shareWay: { .none }, keep: { _, _ in })
+            shareWay: { .none }, keep: { _ in })
 
         // The launch, as `Pi2App.init` makes it: the store unreadable with the phone unlocked, not wiped yet (two reads
         // for the store's own read, two for the sweep's).
