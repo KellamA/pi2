@@ -13,13 +13,13 @@ import RemoteKit
 //   with this phone's record key and verify against the Mac's identity key, for this pairing, this device and its own id
 //   (`SealedItem.openMacItem`). One that does not is dropped and counted, never shown, and acknowledged, since it never
 //   will open. A genuine item older than 25 hours, or dated more than an hour ahead, is refused as stale; the state's
-//   slot takes a state alone (the relay keeps an item a day; the item memory
-//   closes a replay for 25 hours, the age limit after). A receipt settles its Outbox item (`Outbox.receipt`); a state is
+//   slot takes a state alone. The item memory covers the full acceptance window; the age limit refuses older items.
+//   A receipt settles its Outbox item (`Outbox.receipt`); a state is
 //   held to the highest number shown (`PhoneStore.takeState`). Only what was kept, or certainly not genuine, is
 //   acknowledged; a failure that could pass later (the store closed, the record key not readable) acknowledges nothing,
 //   and the relay hands the items over again.
 // - **The item memory** (#1254, item 28): what was opened, verified and kept is remembered in the store
-//   (`PhoneStore.itemMemory`, sealed with the cache key), across launches, and an item remembered in the last 25 hours
+//   (`PhoneStore.itemMemory`, sealed with the cache key), across launches. A repeat within `memoryLifetime`
 //   is acknowledged and not acted on again. The memory is written after what the take kept and before `keep` returns,
 //   so before anything is acknowledged: a phone that ends between the two writes has kept the item and not remembered
 //   it, and takes it once more, harmlessly, where the other order would remember, and acknowledge, an item not kept.
@@ -88,14 +88,15 @@ final class PhoneMailbox {
     static let oldest: TimeInterval = 25 * 3_600
     /// A Mac item dated further ahead of this phone's clock than this is refused, as a push is (docs/iphone.md 7).
     static let ahead: TimeInterval = 3_600
+    /// An item dated an hour ahead can still pass the age check this long after the phone first takes it.
+    static let memoryLifetime = oldest + ahead
 
     let store: PhoneStore
     let outbox: Outbox
     private(set) var counts = Counts()
-    /// The items taken, opened, verified and kept in the last 25 hours (RemoteKit's `RelayItemMemory`), as the store keeps
-    /// it across launches (#1254, item 28): handed to each relay connection of this pairing, whose client drops what it
-    /// holds before `keep` sees it. Empty while the store is closed, when nothing is taken; `keep` checks the store's own
-    /// in any case, so that a client made before the store opened does not hand a repeat on.
+    /// The items kept across launches (#1254, item 28), handed to each relay connection. Its client can drop repeats
+    /// early, but `keep` checks the store's full window even if the client was made before it opened. Empty while the
+    /// store is closed, when nothing is taken.
     var itemMemory: RelayItemMemory { store.itemMemory }
     /// The pairing is ending or ended (Unpair, or the Mac's revocation): nothing more is kept or put.
     private(set) var isClosed = false
@@ -176,12 +177,13 @@ final class PhoneMailbox {
         var kept = MailboxKept()
         let date = now()
         let at = Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
+        let earliest = at - Int64(Self.memoryLifetime * 1_000)
         // The store's, read as it opened: what was kept before a relaunch too, which the relay client's own memory, made
         // before the store opened, may not hold.
         var memory = store.itemMemory
         for item in taken.items {
             // Kept before: acknowledged, and not acted on again.
-            if memory.contains(item, at: at) {
+            if memory.contains(item, since: earliest) {
                 counts.repeats += 1
                 kept.done.insert(item.id)
                 continue
@@ -198,9 +200,8 @@ final class PhoneMailbox {
             guard isCurrent(opened, at: date) else { continue }
             if try keepOpened(opened) { kept.genuine = true }
             kept.remember.append(item)
-            // Full of ids younger than 25 hours, it takes no more: those items are only not guarded against a repeat
-            // (remotekit.md).
-            _ = memory.remember(item, at: at)
+            // A memory full of ids still within the window takes no more (remotekit.md).
+            _ = memory.remember(item, at: at, since: earliest)
         }
         if let state = taken.state {
             // The state's slot holds a state and nothing else: another item there was moved by the relay, which could
@@ -219,7 +220,7 @@ final class PhoneMailbox {
         // not open, writes nothing.
         if !kept.remember.isEmpty {
             do {
-                try store.setItemMemory(memory)
+                try store.setItemMemory(memory, at: date)
             } catch {
                 log.error("mailbox: the item memory could not be kept, so nothing of this take is acknowledged")
                 throw MailboxNotNow.notKept
@@ -234,7 +235,7 @@ final class PhoneMailbox {
     private func isCurrent(_ item: MacItem, at date: Date) -> Bool {
         let at = Date(timeIntervalSince1970: TimeInterval(item.at) / 1000)
         // Older than a day and an hour, or dated more than an hour ahead of this phone's clock, as the push path refuses
-        // a push (docs/iphone.md 7): the 25 hours the item memory covers then mean what they say.
+        // a push (docs/iphone.md 7).
         guard date.timeIntervalSince(at) <= Self.oldest, at.timeIntervalSince(date) <= Self.ahead else {
             counts.stale += 1
             return false

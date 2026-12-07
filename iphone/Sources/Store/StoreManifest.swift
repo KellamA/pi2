@@ -15,8 +15,8 @@ struct StoreManifest: Codable, Equatable, Sendable {
     var outboxChangedAt: Date?
     /// The date of the newest notice kept, so an expired notices file can go without opening it.
     var newestNoticeAt: Date?
-    /// When the relay mailbox's item memory was last written (#1254, item 28), so that it goes 25 hours later, once it
-    /// remembers nothing a relay could still hand over, without opening it.
+    /// The latest write date of the relay mailbox's item memory. It never moves earlier, so the store can sweep the
+    /// file without its key once the acceptance window has passed for every remembered item.
     var itemMemoryAt: Date?
     /// The highest number of a Mac's state the phone has shown (5.3, RemoteKit's `StateNumbers.shown`): a state with a
     /// lower one is refused, so a relay cannot hand back an old one, after a restart too.
@@ -54,13 +54,6 @@ struct StoreManifest: Codable, Equatable, Sendable {
     /// The manifest, or nil when there is none it can read.
     static func read(_ folder: StoreFolder) -> StoreManifest? {
         if case .manifest(let manifest) = find(folder) { manifest } else { nil }
-    }
-
-    /// Do not let a future timestamp extend the memory's lifetime beyond 25 hours from this read.
-    mutating func clampItemMemoryDate(to now: Date) -> Bool {
-        guard let itemMemoryAt, itemMemoryAt > now else { return false }
-        self.itemMemoryAt = now
-        return true
     }
 
     func write(_ folder: StoreFolder) throws {

@@ -15,7 +15,7 @@ import UIKit
 /// | `cache.sealed` | the last state the Mac sent, its newest conversations, and the phone's Dashboard choice (`StateCache`) | with the cache key | until 7 days without the Mac |
 /// | `outbox.sealed` | what the person wrote that the Mac has not taken (`OutboxItem`) | with the cache key | until taken, removed, or 7 days untouched |
 /// | `notices.sealed` | what the notification extension kept for the current pairing (`PushInbox.Entry`) | with the cache key | newest 200, up to 7 days old |
-/// | `memory.sealed` | the relay mailbox's item memory: the ids of the Mac's items taken and kept, and when (`RelayItemMemory`) | with the cache key | until 25 hours after it was last written |
+/// | `memory.sealed` | the relay mailbox's item memory: the ids of the Mac's items taken and kept, and when (`RelayItemMemory`) | with the cache key | until the mailbox's acceptance window has passed since its latest write date |
 ///
 /// **The cache key behind the session.** The sealed parts open only with the cache key (`StoreSeal`), which `Keys/`
 /// reads under the authentication context Face ID evaluated for the session: `open(key:)` when the session opens,
@@ -37,8 +37,8 @@ import UIKit
 /// kept, so that the relay handing an item over again, after a relaunch too, is dropped (remotekit.md). Read with the
 /// other parts as the store opens, forgotten as it closes, and written at once by `setItemMemory(_:)`, which the
 /// mailbox calls after what it kept is written and before the take is acknowledged. It goes with every wipe, and the
-/// sweep removes it once it was last written 25 hours ago (`RelayItemMemory.keptFor`), when it remembers nothing the
-/// relay could still hand over.
+/// sweep removes it once its latest write date is past `PhoneMailbox.memoryLifetime`, when every item it remembers
+/// would be refused as too old.
 ///
 /// Nothing the store is given is kept in the clear: `StoreInTheClearTests`, the owner's, holds every way in to that.
 ///
@@ -289,23 +289,16 @@ final class PhoneStore {
         forgetUnreadable()
         let readManifest: StoreManifest? = if case .manifest(let manifest) = found { manifest } else { nil }
         isRead = true
+        // Do not clamp a future itemMemoryAt: after the phone's clock goes back, items already taken stay young longer.
         manifest = readManifest ?? StoreManifest()
         let plan = names.map { StoreMigrations.plan(readManifest, names: $0) } ?? .discard("The store's folder cannot be listed.")
         switch plan {
-        case .fresh:
+        case .fresh, .upToDate:
             break
-        case .upToDate:
-            if manifest.clampItemMemoryDate(to: now()) {
-                // Keep the first clamp across relaunches, rather than giving the memory another 25 hours each time.
-                do { try manifest.write(folder) } catch {
-                    log.error("The store could not save the corrected item memory date.")
-                }
-            }
         case .migrate(let version):
             do {
                 try StoreMigrations.migrate(folder, from: version)
                 manifest.version = StoreMigrations.current
-                _ = manifest.clampItemMemoryDate(to: now())
                 try manifest.write(folder)
             } catch {
                 wipeUnread(because: error.localizedDescription)
@@ -395,8 +388,8 @@ final class PhoneStore {
 
     /// Wipes what has gone seven days without the Mac: the cache once the Mac has not been heard from for seven days,
     /// the notices once their newest is seven days old, and the Outbox once it has not changed for seven days; and the
-    /// mailbox's item memory once it was last written 25 hours ago, when it remembers nothing a relay could still hand
-    /// over (#1254, item 28). Needs no key, so the session's owner calls it at every
+    /// mailbox's item memory once its latest write date is past the acceptance window (#1254, item 28).
+    /// Needs no key, so the session's owner calls it at every
     /// launch and every return to the foreground, before Face ID. Returns what it wiped.
     ///
     /// A store not read yet is read first; while it cannot be (the phone is locked), nothing is wiped: its dates are
@@ -421,7 +414,7 @@ final class PhoneStore {
         let hasOutbox = folder.has(Self.outboxFile) || !outbox.isEmpty
         let hasNotices = folder.has(Self.noticesFile) || !notices.isEmpty
         let hasMemory = folder.has(Self.memoryFile) || itemMemory.count > 0
-        let memoryLimit = now().addingTimeInterval(-TimeInterval(RelayItemMemory.keptFor) / 1_000)
+        let memoryLimit = now().addingTimeInterval(-PhoneMailbox.memoryLifetime)
         var wiped: Set<StorePart> = []
         // A part with no date has nothing to wait for.
         if hasCache, (manifest.lastHeard ?? .distantPast) < limit { wiped.insert(.cache) }
@@ -788,12 +781,14 @@ final class PhoneStore {
     ///
     /// The memory first, then its date: a date not written leaves the older one (or none), which only makes the sweep
     /// take the memory sooner.
-    func setItemMemory(_ memory: RelayItemMemory) throws {
+    func setItemMemory(_ memory: RelayItemMemory, at date: Date? = nil) throws {
         guard let key, isOpen else { throw StoreError("Open pi² with Face ID first.") }
         let data = try StoreSeal.seal(Self.encoder.encode(memory), part: StorePart.memory.rawValue, version: manifest.version, key: key)
         try folder.write(data, as: Self.memoryFile)
         var next = manifest
-        next.itemMemoryAt = now()
+        // Use the same clock reading as the entries and never lower the date if the clock went back.
+        let writtenAt = date ?? now()
+        next.itemMemoryAt = max(next.itemMemoryAt ?? writtenAt, writtenAt)
         try next.write(folder)
         manifest = next
         itemMemory = memory
