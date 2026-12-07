@@ -23,6 +23,7 @@ struct ConversationBarControls: View {
     @Environment(\.openRoute) private var openRoute
     @Environment(\.scenePhase) private var scenePhase
     @State private var prompt: Prompt?
+    @State private var freshPrompt: ConversationStartFresh.Request?
     @State private var note = ""
     @State private var problem: String?
     /// The transcript exported and shown in the share sheet; the export waited for, which only this screen, still showing
@@ -44,8 +45,6 @@ struct ConversationBarControls: View {
     enum Asking: Equatable {
         case summariseWithNote
         case freshContext
-        /// The project's Start Fresh, for this conversation with this orchestrator.
-        case freshProject(id: String, orchestrator: String, conversation: Int, orchestratorID: String)
     }
 
     /// A prompt, with the connection it was opened on: its answer is sent on that one or not at all.
@@ -117,12 +116,7 @@ struct ConversationBarControls: View {
         } message: {
             Text("The model stops seeing earlier messages. They stay in the conversation for you.")
         }
-        .alert(freshTitle, isPresented: freshAsked, presenting: prompt) { prompt in
-            Button("Start Fresh") { startFresh(prompt) }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text(ConversationMenuReading.freshWords)
-        }
+        .modifier(ConversationStartFreshConfirmation(request: $freshPrompt, problem: $problem, openResult: !inHub))
         .alert(ConversationMenuProblem.title(problem), isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -136,13 +130,12 @@ struct ConversationBarControls: View {
                 .coveredInAppSwitcher()
                 .presentationDetents([.medium, .large])
         }
-        // Start Fresh's question stands only for the conversation and the orchestrator it named: once the Mac has started
-        // afresh, or changed the orchestrator, it is taken down, and the person is told (#1358).
-        .onChange(of: freshStands(reading)) { _, stands in
-            if !stands { withdrawFresh() }
-        }
         .onChange(of: conversationID) {
-            if case .freshProject = prompt?.asking { withdrawFresh() } else { prompt = nil }
+            prompt = nil
+            if freshPrompt != nil {
+                freshPrompt = nil
+                problem = ConversationStartFresh.changed
+            }
             note = ""
             exporting.drop()
             shared = nil
@@ -207,10 +200,12 @@ struct ConversationBarControls: View {
                 ask(.summariseWithNote, on: channel)
             }
             switch reading.fresh {
-            case .project(let id, let orchestrator, let conversation, let orchestratorID):
-                item("Start Fresh…", symbol: "plus.bubble", refusal: reading.freshRefusal,
-                     otherwise: "A new conversation with the orchestrator. This one is kept, to read.") {
-                    ask(.freshProject(id: id, orchestrator: orchestrator, conversation: conversation, orchestratorID: orchestratorID), on: channel)
+            case .project:
+                if let fresh = ConversationStartFresh(reading) {
+                    item("Start Fresh…", symbol: "plus.bubble", refusal: fresh.refusal,
+                         otherwise: "A new conversation with the orchestrator. This one is kept, to read.") {
+                        freshPrompt = fresh.ask(in: session, on: channel)
+                    }
                 }
             case .context:
                 item("Start Fresh Context…", symbol: "eraser", refusal: reading.freshRefusal) {
@@ -351,33 +346,6 @@ struct ConversationBarControls: View {
         }
     }
 
-    private func startFresh(_ prompt: Prompt, open: Bool = true) {
-        guard case .freshProject(let project, _, let conversation, let orchestratorID) = prompt.asking else { return }
-        let requests = requests(on: prompt.channel)
-        let inHub = inHub || !open
-        Task { @MainActor in
-            let fresh = await requests.startFresh(project: project, conversation: conversation, orchestrator: orchestratorID)
-            if let why = fresh.refusal {
-                problem = why
-            } else if !inHub, let id = fresh.conversation {
-                // The hub shows the new conversation in its Chat tab by itself; this screen showed the one it followed.
-                openRoute(.conversation(id))
-            }
-        }
-    }
-
-    /// Whether Start Fresh's open question still names the project's conversation with its orchestrator, and its
-    /// orchestrator; true with no such question open.
-    private func freshStands(_ reading: ConversationMenuReading) -> Bool {
-        guard case .freshProject(let project, _, let conversation, let orchestratorID) = prompt?.asking else { return true }
-        return ConversationMenuReading.freshStands(project: project, conversation: conversation, orchestrator: orchestratorID, in: session.engine.projects)
-    }
-
-    private func withdrawFresh() {
-        prompt = nil
-        problem = ConversationRequests.sentence("Not started afresh.", ConversationMenuRequests.freshChanged)
-    }
-
     #if DEBUG
     /// The bar's controls, for `PI2_CONVERSATION_BAR`: each does what its item does, on the connection live as it is done.
     private var debugControls: ConversationBarDebug.Controls {
@@ -395,11 +363,14 @@ struct ConversationBarControls: View {
                 if let note { let requests = now(); run { await requests.freshContext(note: note) } } else { ask(.freshContext, on: channel()) }
             },
             fresh: { go, open in
-                guard case .project(let project, let orchestrator, let conversation, let orchestratorID) = reading().fresh else {
-                    return "not the orchestrator's current conversation"
+                guard let fresh = ConversationStartFresh(reading()), let request = fresh.ask(in: session, on: channel()) else {
+                    return "Start Fresh is unavailable"
                 }
-                let asking = Asking.freshProject(id: project, orchestrator: orchestrator, conversation: conversation, orchestratorID: orchestratorID)
-                if go { startFresh(Prompt(asking: asking, channel: channel()), open: open) } else { ask(asking, on: channel()) }
+                if go {
+                    Task {
+                        problem = await request.confirm(in: session, attachedNow: attached, openResult: !inHub && open, open: openRoute)
+                    }
+                } else { freshPrompt = request }
                 return nil
             },
             fork: {
@@ -439,13 +410,81 @@ struct ConversationBarControls: View {
         Binding(get: { prompt?.asking == asking }, set: { if !$0, prompt?.asking == asking { prompt = nil } })
     }
 
-    private var freshAsked: Binding<Bool> {
-        Binding(get: { if case .freshProject = prompt?.asking { true } else { false } },
-                set: { if !$0, case .freshProject = prompt?.asking { prompt = nil } })
+}
+
+/// The bar's project Start Fresh, also offered by Home without opening a transcript just to ask.
+struct ConversationStartFresh: Equatable {
+    let project: String
+    let conversation: Int
+    let orchestrator: String
+    let name: String
+    let refusal: String?
+    let live: Bool
+
+    init?(_ reading: ConversationMenuReading) {
+        guard case .project(let project, let name, let conversation, let orchestrator) = reading.fresh else { return nil }
+        self.project = project
+        self.conversation = conversation
+        self.orchestrator = orchestrator
+        self.name = name
+        refusal = reading.freshRefusal
+        live = reading.live
     }
 
-    private var freshTitle: String {
-        if case .freshProject(_, let orchestrator, _, _) = prompt?.asking { "Start a fresh conversation with \(orchestrator)?" } else { "" }
+    @MainActor func ask(in session: AppSession, on channel: (any EngineTransport)?) -> Request? {
+        guard refusal == nil, let channel, ConversationMenuRequests.channel(in: session) === channel,
+              let current = Self(ConversationMenuReading.of(conversation, in: session)), current.refusal == nil,
+              current.project == project, current.orchestrator == orchestrator else { return nil }
+        return Request(offer: current, channel: channel)
+    }
+
+    @MainActor static let changed = ConversationRequests.sentence("Not started afresh.", ConversationMenuRequests.freshChanged)
+
+    struct Request {
+        let offer: ConversationStartFresh
+        let channel: any EngineTransport
+
+        @MainActor func stands(in session: AppSession) -> Bool {
+            ConversationMenuReading.freshStands(project: offer.project, conversation: offer.conversation,
+                                                orchestrator: offer.orchestrator, in: session.engine.projects)
+        }
+
+        @MainActor func confirm(in session: AppSession, attachedNow: (@MainActor () -> Bool)?, openResult: Bool, open: OpenRoute) async -> String? {
+            let requests = ConversationMenuRequests(session: session, conversationID: offer.conversation, channel: channel, attachedNow: attachedNow)
+            let fresh = await requests.startFresh(project: offer.project, conversation: offer.conversation, orchestrator: offer.orchestrator)
+            // A hub shows the new conversation by itself; Home and the conversation screen open it.
+            if openResult, let id = fresh.conversation { open(.conversation(id)) }
+            return fresh.refusal
+        }
+    }
+}
+
+struct ConversationStartFreshConfirmation: ViewModifier {
+    @Binding var request: ConversationStartFresh.Request?
+    @Binding var problem: String?
+    let openResult: Bool
+    @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
+    @Environment(\.openRoute) private var openRoute
+
+    func body(content: Content) -> some View {
+        content.alert(request.map { "Start a fresh conversation with \($0.offer.name)?" } ?? "", isPresented: Binding(
+            get: { request != nil }, set: { if !$0 { request = nil } }
+        ), presenting: request) { request in
+            Button("Start Fresh") {
+                let attached = ConversationMenuRequests.attachedNow(link)
+                Task { problem = await request.confirm(in: session, attachedNow: attached, openResult: openResult, open: openRoute) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text(ConversationMenuReading.freshWords)
+        }
+        .onChange(of: request?.stands(in: session)) { _, stands in
+            if stands == false {
+                request = nil
+                problem = ConversationStartFresh.changed
+            }
+        }
     }
 }
 

@@ -5,9 +5,8 @@ import SwiftUI
 /// Scrolls with the project page, so the totals and notices never crowd out its contents at large text sizes.
 struct DashboardOverview: View {
     let pages: [ProjectRow]
-    let askToStop: () -> Void
-    let stopping: Bool
-    let problem: String?
+    let stop: DashboardStopAll
+    let watched: DashboardWatched
 
     @Environment(AppSession.self) private var session
     @Environment(\.openRoute) private var openRoute
@@ -17,7 +16,7 @@ struct DashboardOverview: View {
         let projects = Set(pages.map(\.id))
         let first = engine.needs.first { $0.projectId.map(projects.contains) == true }
         let needs = DashboardReading.needsCount(projects, needProjects: engine.needs.map(\.projectId))
-        let working = DashboardReading.stoppingIDs(engine.activity, in: projects).count
+        let offer = stop.offer(in: session, watched: watched)
         let usage = UsageReading(engine)
         #if DEBUG
         let sample = DashboardSample.enabled && session.connection == .demo
@@ -29,10 +28,9 @@ struct DashboardOverview: View {
         let recovery = engine.recovery
         #endif
         let notices = (sampleLimits ?? PlanLimits(engine.extras["limits"]))?.notices ?? []
-        let live = DashboardActions.channel(in: session) != nil
         Section("Across the Dashboard") {
             VStack(alignment: .leading, spacing: 10) {
-                activity(needs: needs, working: working, first: first)
+                activity(needs: needs, working: offer.count, first: first)
                     .labelStyle(.titleAndIcon)
                 if let spend = DashboardReading.spending(usage) {
                     Button { openRoute(.usage) } label: { Label(spend, systemImage: "chart.bar") }
@@ -46,16 +44,16 @@ struct DashboardOverview: View {
                 }
             }
             .buttonStyle(.borderless)
-            if working > 0 || stopping || !live {
-                Button(role: .destructive, action: askToStop) {
+            if offer.shown {
+                Button(role: .destructive, action: { stop.ask(in: session, watched: watched) }) {
                     Label("Stop All", systemImage: "stop.fill")
-                        .foregroundStyle(live && !stopping && working > 0 ? Color.red : Color.secondary)
+                        .foregroundStyle(offer.enabled ? Color.red : Color.secondary)
                 }
-                .disabled(!live || stopping || working == 0)
-                .accessibilityHint(live ? "Asks before stopping runs in the projects shown here." : DashboardActions.offline)
-                if !live { Text(DashboardActions.offline).font(.footnote).foregroundStyle(.secondary) }
+                .disabled(!offer.enabled)
+                .accessibilityHint(offer.live ? "Asks before stopping runs in the projects shown here." : DashboardActions.offline)
+                if !offer.live { Text(DashboardActions.offline).font(.footnote).foregroundStyle(.secondary) }
             }
-            if let problem { HubProblem(text: problem) }
+            if let problem = stop.problem { HubProblem(text: problem) }
         }
         if recovery != nil || !notices.isEmpty {
             Section("Notices") {
