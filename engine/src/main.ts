@@ -86,9 +86,9 @@ import { sweepRuns, useRunFolder } from "./processes.ts";
 import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from "./archive.ts";
 import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
-import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
+import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import { isOpenSideChat, isSideChat, isSubmissionId, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatFileAccess, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -452,9 +452,18 @@ const harness = await Harness.open(
 			// through, before pi durable checks the call's arguments, and it changes no declaration the model is sent.
 			const readStrings = (tool: (typeof agent.tools)[number]) => preparedTool(id, tool);
 			const withStringsRead = { ...agent, tools: agent.tools.map(readStrings), callable: agent.callable.map(readStrings) };
-			// A sub-chat is one from its first request. Read committed metadata even during crash recovery, before the
-			// library watch has caught up; choosing by anything transient would resend tool definitions mid-conversation.
-			if (!isSubChat((await read.snapshot(Library, context))?.conversations[String(id)])) return withStringsRead;
+			// Use committed metadata, even during recovery before the library watch has caught up.
+			const conversations = (await read.snapshot(Library, context))?.conversations;
+			const meta = conversations?.[String(id)];
+			if (meta?.sideChat !== undefined) {
+				const project = (await read.snapshot(Projects, context))?.projects[meta.sideChat.projectId];
+				const orchestrator = project === undefined ? undefined : (await read.snapshot(Agents, context))?.agents[project.orchestratorId];
+				const current = project?.conversation == null ? undefined : conversations?.[String(project.conversation)];
+				if (sideChatFileAccess(orchestrator, current)) return withStringsRead;
+				const allowed = (tool: (typeof agent.tools)[number]) => tool.name === "project_read";
+				return { ...withStringsRead, tools: withStringsRead.tools.filter(allowed), callable: withStringsRead.callable.filter(allowed) };
+			}
+			if (!isSubChat(meta)) return withStringsRead;
 			const forSubChat = (tool: (typeof agent.tools)[number]) =>
 				tool.name === "bash" ? bashForSubChat(tool) : tool.name === "background" ? backgroundForSubChat(tool) : tool;
 			return { ...withStringsRead, tools: withStringsRead.tools.map(forSubChat), callable: withStringsRead.callable.map(forSubChat) };
@@ -558,7 +567,10 @@ await wireDevices({
 	context,
 	log,
 	release: build !== null,
-	names: { conversation: (id) => library.conversations[String(id)]?.title, project: (id) => {
+	names: { conversation: (id) => {
+		const meta = library.conversations[String(id)];
+		return isOpenSideChat(meta) ? undefined : meta?.title;
+	}, project: (id) => {
 		// Its own key only: a name on Object's prototype (`constructor`) is no project.
 		const projects = allProjects();
 		return Object.hasOwn(projects, id) ? projects[id]?.name : undefined;
@@ -595,7 +607,7 @@ async function syncTools(conv: Conversation): Promise<void> {
 	const meta = library.conversations[String(id)];
 	const own = agentOf(meta, agents);
 	if (meta === undefined) return;
-	// A side chat's tools are fixed, whatever any agent's settings say (sidechat.ts, docs/projects.md 6.7).
+	// Restore the side chat's fixed tool set; conversationAgent narrows it at use (docs/projects.md 6.7).
 	if (meta.sideChat !== undefined) {
 		const agent = await harness.snapshot(AgentDoc, conv.id, context);
 		const wanted = keepingOrder(agent?.tools, sideChatToolsNow());
@@ -658,7 +670,7 @@ function sideChatModel(projectId: string): { model: ModelRef; thinkingLevel: str
 	return { model, thinkingLevel: agent?.thinkingLevel ?? (own ? defaultThinking(model) : defaultModelThinking(model)) };
 }
 
-/** A side chat's tools, as registered (sidechat.ts): the same five, whatever any agent's settings say. */
+/** A side chat's tool registrations, before narrowing for the orchestrator agent's access (sidechat.ts). */
 const sideChatToolsNow = () => sideChatTools().flatMap((name) => tool(name) ?? []);
 wireSideChat({ tools: sideChatToolsNow, model: sideChatModel, workspace });
 
@@ -1338,7 +1350,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	},
 	/** Read one admitted message's durable outcome, not a previous run's idle state (test-copy send). */
 	"submission.get": async (params) => {
-		if (!Number.isSafeInteger(params.submissionId)) throw new Error("submissionId must be a number");
+		if (!isSubmissionId(params.submissionId)) throw new Error("submissionId must be a number");
 		const conv = await conversation(params.id);
 		const submission = await harness.submission(params.submissionId as SubmissionId, context);
 		if (submission === undefined) throw new Error("No such submission");
@@ -1348,6 +1360,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		return { submission: record, busy: live?.run !== undefined };
 	},
 	withdraw: async (params) => {
+		if (!isSubmissionId(params.submissionId)) throw new Error("submissionId must be a number");
 		const submission = await harness.submission(params.submissionId as SubmissionId, context);
 		await submission?.abort(context);
 		return {};
