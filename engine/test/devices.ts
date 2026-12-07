@@ -79,6 +79,9 @@ import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
 import { toldTheDevice } from "../src/devices.ts";
+import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
+import { wireDefaultModel } from "../src/defaultmodel.ts";
+import type { ModelInfo, Providers } from "../src/providers.ts";
 import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
@@ -3616,6 +3619,60 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.notEqual(devicesState().devices.find((one) => one.id === phone.id)!.revokedAt, null, "and the device is revoked");
 	await harness.close(context);
 	step("a watcher of revocations that throws is logged, and the next watcher, pi² Remote and the device's sessions are still told");
+}
+
+// ---- #1363's security read: a device's choice of the default model for new agents is checked again at its write, after
+// the handler's own await (the thinking level's check reads the providers' list), with none between that check and the
+// write: a device revoked, or the model switched off, while the list is read is refused. The Mac's own call is not.
+
+{
+	const harness = await Harness.open(await openNodeSqliteStorage(join(mkdtempSync(join(work, "agent-default-")), "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+	const phone = new Phone("Default model iPhone");
+	phone.id = `dev_${b64url(randomBytes(16))}`;
+	await harness.commit(async (tx) => {
+		const doc = await tx.doc(Devices);
+		Object.assign(doc, { pairing: b64url(randomBytes(16)), relay: "ws://127.0.0.1:9/v1" });
+		doc.remote = { ...doc.remote, preview: true, on: true, relay: true };
+		doc.devices.push({ id: phone.id, ...phone.description(), pendingPresenceKey: null, attestKeyId: phone.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null });
+	}, context);
+	await wireDevices({ harness, context, log: () => {}, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const demo = { provider: "demo", modelId: "demo-1" };
+	const listed: ModelInfo[] = [{ provider: "demo", providerName: "Demo", id: "demo-1", name: "Demo model", thinkingLevels: ["low"], contextWindow: 32_000, vision: false }];
+	// The providers' list, held while `hold` is set until `release` is called: the handler's await, paused.
+	let hold = false;
+	let release = () => {};
+	const providers = {
+		models: { getModel: (provider: string, id: string) => (provider === "demo" && id === "demo-1" ? listed[0] : undefined), getAvailable: async () => [] },
+		listModels: () => (hold ? new Promise<ModelInfo[]>((resolve) => (release = () => ((hold = false), resolve(listed)))) : Promise.resolve(listed)),
+		listProviders: async () => [],
+	} as unknown as Providers;
+	const settings: { agentDefault?: unknown; hiddenModels?: Record<string, string[]> } = {};
+	let saves = 0;
+	wireSettingsRequests({ settings: settings as never, saveSettings: () => void saves++, providers, sweepArchive: async () => {} });
+	wireDefaultModel({ settings: settings as never, saveSettings: () => {}, providers, host: { features: [] } as never, log: () => {}, followersChanged: () => {} });
+	const fromPhone = { device: { id: phone.id, session: "s_test" } } as unknown as Client;
+	const setDefault = settingsRequests["settings.setAgentDefault"]!;
+	/** The request, with `meanwhile` done while its read of the providers' list is held. */
+	const held = async (client: Client | undefined, meanwhile: () => unknown) => {
+		hold = true;
+		const call = setDefault({ model: demo, thinkingLevel: "low" }, client);
+		await meanwhile();
+		release();
+		return call;
+	};
+	await assert.rejects(held(fromPhone, () => (settings.hiddenModels = { demo: ["demo-1"] })), (error: Error) => error.message === MODEL_NOT_OFFERED, "switched off while the list was read");
+	assert.deepEqual([settings.agentDefault, saves], [undefined, 0], "and nothing was written");
+	await held(undefined, () => {});
+	assert.deepEqual([(settings.agentDefault as { model?: unknown })?.model, saves], [demo, 1], "the Mac's own app is not held to it");
+	delete settings.agentDefault;
+	delete settings.hiddenModels;
+	await held(fromPhone, () => {});
+	assert.deepEqual([(settings.agentDefault as { model?: unknown })?.model, saves], [demo, 2], "with nothing changed meanwhile, the phone's is written");
+	delete settings.agentDefault;
+	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	await assert.rejects(held(fromPhone, () => deviceRequests["devices.revoke"]!({ device: phone.id }, mac)), /No such device is paired/, "revoked while the list was read");
+	assert.deepEqual([settings.agentDefault, saves], [undefined, 2], "and nothing was written");
+	step("a device's choice of the default model, held at the thinking level's read of the providers' list: refused at its write if the model was switched off or the device revoked meanwhile, written with nothing changed; the Mac's own call as before");
 }
 
 // ---- A real engine, and this test as its pi² Remote
