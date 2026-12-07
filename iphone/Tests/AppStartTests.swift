@@ -88,7 +88,8 @@ struct AppStartTests {
     /// A phone paired with the test Mac through the link's own pairing flow, its session not opened yet. (IntentsTests
     /// uses it too.)
     static func pairedPhone(
-        relay: (any RelayConnector)? = nil, storeReadable: @escaping @MainActor () -> Bool = { true }
+        relay: (any RelayConnector)? = nil, storeReadable: @escaping @MainActor () -> Bool = { true },
+        forgetSelfWithin: Duration? = nil
     ) async throws -> Phone {
         let mac = TestMac()
         let address = try await mac.listen()
@@ -98,6 +99,7 @@ struct AppStartTests {
         let session = AppSession()
         var routes = PairingTests.routes()
         if let relay { routes.relayConnector = relay }
+        if let forgetSelfWithin { routes.forgetSelfWithin = forgetSelfWithin }
         let link = PhoneLink(session: session, keyring: keyring, store: store, routes: routes, phone: { .test })
         #expect(!link.paired && link.record == nil)
         let flow = link.pairingFlow()
@@ -176,8 +178,8 @@ struct AppStartTests {
     }
 
     /// A phone paired with the test Mac, its first session on the channel and its Outbox sent.
-    private static func livePhone(relay: (any RelayConnector)? = nil) async throws -> Phone {
-        let phone = try await pairedPhone(relay: relay)
+    private static func livePhone(relay: (any RelayConnector)? = nil, forgetSelfWithin: Duration? = nil) async throws -> Phone {
+        let phone = try await pairedPhone(relay: relay, forgetSelfWithin: forgetSelfWithin)
         phone.link.didPair(phone.record)
         #expect(await Wait.until { phone.link.steps.contains(.outboxSent) && phone.session.engine.projects.count == 2 })
         #expect(phone.link.carrier == .live)
@@ -312,7 +314,7 @@ struct AppStartTests {
         // The Mac takes `devices.forgetSelf` and never answers: unpairing goes on after `forgetSelfWithin`, tells the
         // relay, and wipes, all within the two bounds.
         let relay = LyingRelay(.readyThenLeave)
-        let phone = try await Self.livePhone(relay: relay)
+        let phone = try await Self.livePhone(relay: relay, forgetSelfWithin: .seconds(1))
         defer { phone.stop() }
         phone.mac.rules.withLock { $0.forgetSelf = .silent }
         let started = ContinuousClock.now
@@ -418,6 +420,8 @@ struct AppStartTests {
         await phone.link.unpairThisIPhone()
         #expect(ContinuousClock.now - started < .seconds(2), "the second call did not wait for the Mac")
         #expect(phone.link.paired && endings.isEmpty, "and ended nothing: the first is still waiting")
+        // The first call had to be unanswered until here, but need not use up its timeout now.
+        phone.mac.dropChannels()
         await first.value
         await Self.settle()
         #expect(endings == [.unpaired], "ended once: \(endings)")
