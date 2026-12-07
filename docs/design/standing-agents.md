@@ -22,7 +22,7 @@
 
 Each has a recommendation, and what happens if you say nothing.
 
-1. **The words.** We call these agents **leads**; a lead with everything under it is a **team**; a lead that reads text from strangers is a **watcher**. *If you say nothing:* these words.
+1. **The words.** We call these agents **leads**; a lead with everything under it is a **team**; a lead that reads text from strangers is a **watcher**. Other words considered: "standing agent", "sub-orchestrator". *Recommended:* lead, team, watcher. *If you say nothing:* these words.
 2. **Where the tree lives on the Mac.** Drawing A1 puts the tree in the sidebar under the project, with a Teams tab on the board for the numbers; A2 keeps the sidebar as it is and draws the tree as a chart on the Teams tab. *Recommended:* A1, since a lead's working agents then sit right under it. *If you say nothing:* A1.
 3. **Who looks over what a watcher proposes, by default.** Either a separate turn of the lead above it, which sees the proposal but can only file it, edit it or drop it, or you yourself. *Recommended:* the lead above's separate turn, since you asked for the one above to look things over; your own look is the safest, and each watcher's page lets you choose it. *If you say nothing:* the lead above's separate turn.
 4. **Issues written by people outside the project.** On a public repository anyone can write an issue, and a lead with tools that opens it reads a stranger's words, as the orchestrator does today. pi² could hold such issues back until they are looked over, as a watcher's proposals are. *Recommended:* not in the first version; such issues are marked "from outside" wherever a lead is shown them. *If you say nothing:* marked, not held back.
