@@ -893,7 +893,12 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	retained.get(Teams).projects.p1.teams[GONE].conversation = 61;
 	retained.get(Teams).projects.p1.teams[GONE].outsideTextIn = [62];
 	const inRetained = commitOver(retained);
+	assert.deepEqual(await retainedTeamConversationIn(inRetained, 21), { preview: false, lead: true, lookOver: false, marked: false }, "a current lead conversation, the preview off");
 	assert.deepEqual(await retainedTeamConversationIn(inRetained, 22), { preview: false, lead: true, lookOver: false, marked: true }, "with the preview off, the same lineage");
+	retained.get(Teams).projects.p1.teams[T1].removedAt = 63;
+	assert.deepEqual(await retainedTeamConversationIn(inRetained, 21), { preview: false, lead: true, lookOver: false, marked: false }, "its team removed: still a lead's");
+	assert.deepEqual(await retainedTeamConversationIn(inRetained, 22), { preview: false, lead: true, lookOver: false, marked: true }, "and still marked after its team is removed");
+	assert.deepEqual(await retainedTeamConversation(21, reader(retained)), { preview: false, lead: true, lookOver: false, marked: false }, "as committed too");
 	assert.deepEqual(await retainedTeamConversationIn(inRetained, 61), { preview: false, lead: true, lookOver: false, marked: false }, "a removed team's conversation");
 	assert.deepEqual(await retainedTeamConversationIn(inRetained, 62), { preview: false, lead: false, lookOver: false, marked: true }, "a removed team's mark");
 	assert.deepEqual(await retainedTeamConversation(21, reader(new Map([...docs].filter(([token]) => token !== Teams)))), { preview: false, lead: false, lookOver: false, marked: false }, "no pi2.teams: nothing");
@@ -1323,7 +1328,7 @@ try {
 		`import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
-import { wireTopCheck, wireWatcher } from ${source("teams.ts")};
+import { retainedTeamConversation, retainedTeamConversationIn, wireTopCheck, wireWatcher } from ${source("teams.ts")};
 import { Agents, Library } from ${source("state.ts")};
 const folder = process.env.TEAMS_SEAMS;
 const said = (what) => appendFileSync(join(folder, "seen.jsonl"), JSON.stringify(what) + "\\n");
@@ -1339,6 +1344,7 @@ FEATURES.push((host) => {
 		},
 		submitGate: async (tx, conversationId, from, kind) => {
 			said({ gate: conversationId, from, kind });
+			said({ retainedIn: conversationId, value: await retainedTeamConversationIn(tx, conversationId) });
 			await mark(tx, conversationId, "gated");
 			return control().gate === conversationId ? "The test's gate refuses this input." : undefined;
 		},
@@ -1350,7 +1356,7 @@ FEATURES.push((host) => {
 		agentSavingIn: async (tx, before, after) => { said({ saving: after.name, before: before === undefined ? null : before.name, there: (await tx.doc(Agents)).agents[after.id]?.name === after.name }); return control().save === after.name ? "The test refuses this save." : undefined; },
 		agentDuplicatingIn: async (tx, sourceId, copyId) => { said({ duplicating: sourceId, there: (await tx.doc(Agents)).agents[copyId] !== undefined }); return control().duplicate === sourceId ? "The test refuses this copy." : undefined; },
 		agentDeletingIn: async (tx, id) => { said({ deleting: id, there: (await tx.doc(Agents)).agents[id] !== undefined }); return control().delete === id ? "The test refuses this delete." : undefined; },
-		narrowTools: async (names, conversationId) => { said({ narrow: conversationId, offered: names.includes("work") }); const keep = control().narrow; return Array.isArray(keep) ? new Set(keep) : undefined; },
+		narrowTools: async (names, conversationId, read) => { said({ narrow: conversationId, offered: names.includes("work") }); said({ retained: conversationId, value: await retainedTeamConversation(conversationId, read) }); const keep = control().narrow; return Array.isArray(keep) ? new Set(keep) : undefined; },
 	};
 	return parts;
 });
@@ -1449,6 +1455,13 @@ FEATURES.push((host) => {
 		assert.ok(app.events.agents.agents.some((one: any) => one.id === forge), "the agent kept");
 		setControl({});
 		const { id: copyOfScout } = await app.call("agents.duplicate", { id: scout });
+		// The retained reads, asked by the test's feature in each request and each input's commit of this flat project: all
+		// false, and no pi2.teams made by them in a data folder that never used teams.
+		const retainedSeen = seen().filter((one) => one.retained !== undefined || one.retainedIn !== undefined);
+		assert.ok(retainedSeen.some((one) => one.retained === conv) && retainedSeen.some((one) => one.retainedIn === conv), "both reads were asked");
+		for (const one of retainedSeen) assert.deepEqual(one.value, { preview: false, lead: false, lookOver: false, marked: false }, JSON.stringify(one));
+		assert.equal(storedText("pi2.teams", seamsHome), undefined, "stored data: no pi2.teams document");
+		step("retainedTeamConversation and its In, on a real engine: an ordinary conversation of a flat project reads all false, as committed and in the input's commit, and leaves no pi2.teams behind");
 		step("agentSavingIn, agentDuplicatingIn and agentDeletingIn: each asked in its request's own commit, and a refusal there changes nothing");
 
 		// Teams on: a lead (Scout) and a member (Forge), with the engine stopped, as no request makes a team yet.
