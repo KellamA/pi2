@@ -16,7 +16,7 @@ extension AppModel {
             return
         }
         if shownProject != project.id { showProject(project.id) }
-        hubs.freshAsked = project.id
+        hubs.askFresh(project)
     }
 
     /// Opens an agent's own page in its project's Agents tab, with the board showing.

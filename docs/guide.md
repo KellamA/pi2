@@ -198,6 +198,8 @@ An agent allowed to schedule its own work can set a schedule when you ask it to 
 
 When a chat turns into work, **Continue with an Agent…** (in the chat's header and its menu) hands it to a project: choose the project (or **New Project…**), and the orchestrator or another of its agents, and say what it should do next. To the orchestrator, the chat goes into its conversation as your message; to another agent, it starts a new conversation in the project. The agent is given the chat's messages, files and pictures, and the two conversations link to each other.
 
+On iPhone, choose **Continue with an Agent…** from the chat’s header menu while your Mac can be reached. Choose an existing project and its orchestrator or another agent, then say what to do next, or leave that blank to have the agent read the chat and wait. **Continue** opens the destination. The chat links to it, and a new agent conversation links back to the chat. Making a project from a Mac folder as part of a handoff stays on the Mac.
+
 ## Away from the window
 
 - **The menu bar item** shows what needs you and what is running, with a field that asks in a new chat.
@@ -233,7 +235,7 @@ On the iPhone, a conversation’s bar has its context meter and a menu, as the M
 
 On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversation to open a sheet for that entry. In a chat, **Try Again**, **Edit** and the version arrows work the same way. The sheet’s own buttons act only while your Mac can be reached.
 
-On the iPhone, **Save for pi²** in the share sheet saves a draft. Open pi² to send it to your Mac, or tap the reminder if you’ve allowed notifications. A photo or file goes only while your Mac can be reached and waits on the iPhone for a day at most.
+On the iPhone, use **Attach › Choose File** while writing, alongside **Photo Library** and **Take Photo**. Choose a picture, a PDF with readable text, or a text file; pi² sends the text of a document, not the original file. Photos and files go only while your Mac can be reached. From another app, **Save for pi²** in the share sheet saves a draft, with photos and files waiting for at most a day. Open pi² to send it, or tap the reminder if you’ve allowed notifications.
 
 On the iPhone, an issue or pull request opened under a project’s **Work** that your Mac lists only in part, such as a closed one, is read whole by your Mac as it is on the Mac: its text, comments and checks. Reading changes nothing on GitHub, and an iPhone may have 30 read a minute. In **Settings**, **Default model for new agents** chooses from the models your Mac offers now, or the one used last; your Mac’s **What It Did…** lists the change. **Settings › This iPhone › What It Did…** shows this iPhone’s own log, as the Mac shows it, older entries a page at a time, and never another device’s. Providers, keys and which models are offered stay on the Mac.
 

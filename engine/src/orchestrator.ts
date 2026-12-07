@@ -568,8 +568,10 @@ export const projectPrompt: Feature = (given) => {
 
 // ---- Start fresh (6.5)
 
+type FreshConfirmation = { conversation: number; orchestratorId: string };
+
 /** "Make a fresh conversation for project `id`, with `agentId` as its orchestrator if given": its id. */
-async function startFresh(host: Host, engine: Engine, id: string, agentId: string | undefined): Promise<number> {
+async function startFresh(host: Host, engine: Engine, id: string, agentId: string | undefined, confirmed?: FreshConfirmation): Promise<number> {
 	const project = allProjects()[id];
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${id}`);
 	if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
@@ -584,7 +586,8 @@ async function startFresh(host: Host, engine: Engine, id: string, agentId: strin
 	const old = project.conversation;
 	const oldMeta = old === null ? undefined : host.conversations()[String(old)];
 	const before = old !== null && oldMeta !== undefined && oldMeta.deleted !== true ? old : null;
-	if (before !== null && host.inbox.list().some((item) => item.conversationId === before)) throw new Error("Answer what the orchestrator is waiting for first.");
+	const waitingForAnswer = () => before !== null && host.inbox.list().some((item) => item.conversationId === before);
+	if (confirmed === undefined && waitingForAnswer()) throw new Error("Answer what the orchestrator is waiting for first.");
 	const now = Date.now();
 	const chosen = { ...agent, role: "orchestrator" as const, updatedAt: now };
 	const configured = await host.agentChange(chosen, { subChat: false });
@@ -594,15 +597,21 @@ async function startFresh(host: Host, engine: Engine, id: string, agentId: strin
 			agent: configured,
 			init: async (tx, conversation) => {
 				const fresh = conversation as unknown as number;
+				const doc = await tx.doc(Projects);
+				const stored = doc.projects[id];
+				if (stored === undefined || stored.deletedAt !== undefined) throw new Error(`Unknown project: ${id}`);
+				if (stored.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+				// The confirmation names what the person saw, not what was current when this request arrived.
+				if (confirmed !== undefined) {
+					if (stored.orchestratorId !== confirmed.orchestratorId) throw new Error("This project's orchestrator has changed. Look at the project again before starting afresh.");
+					if (stored.conversation !== confirmed.conversation) throw new Error("This project has a newer conversation with its orchestrator. Start afresh from that one.");
+					if (waitingForAnswer()) throw new Error("Answer what the orchestrator is waiting for first.");
+				}
 				if (before !== null) {
 					const queued = (await tx.doc(InboxDoc, before as unknown as ConversationId)).items.some((item) => item.mode !== "write");
 					if (queued) throw new Error("Send or take back your queued message first.");
 					if ((await tx.doc(LiveDoc, before as unknown as ConversationId)).run !== undefined) throw new Error("The orchestrator is answering. Let it finish, or stop it, first.");
 				}
-				const doc = await tx.doc(Projects);
-				const stored = doc.projects[id];
-				if (stored === undefined || stored.deletedAt !== undefined) throw new Error(`Unknown project: ${id}`);
-				if (stored.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 				if (stored.conversation !== old) throw new Error("The project's conversation changed meanwhile. Try again.");
 				if (before !== null) stored.earlier = [...stored.earlier, before];
 				stored.conversation = fresh;
@@ -806,10 +815,18 @@ export const orchestrator: Feature = (given, engine) => {
 			return projectId === undefined || projectDeleted(projectId) ? {} : { lastLine: lastLines.get(id) ?? null };
 		},
 		handlers: {
-			/** `{ id }`: a fresh conversation with the orchestrator, beginning with the state block (6.5). */
-			"projects.startFresh": async (params) => {
-				if (typeof params.id !== "string") throw new Error("id must be a project's id");
-				return { conversation: await startFresh(given, engine, params.id, undefined) };
+			/** `{ id, conversation?, orchestratorId? }`: a fresh conversation with the orchestrator (6.5). */
+			"projects.startFresh": async ({ id, conversation, orchestratorId }) => {
+				if (typeof id !== "string") throw new Error("id must be a project's id");
+				let confirmed: FreshConfirmation | undefined;
+				if (conversation !== undefined || orchestratorId !== undefined) {
+					if (typeof conversation !== "number" || !Number.isSafeInteger(conversation) || conversation < 1 ||
+						typeof orchestratorId !== "string" || orchestratorId.trim() === "") {
+						throw new Error("Start Fresh needs both a conversation id and an orchestrator id, or neither.");
+					}
+					confirmed = { conversation, orchestratorId };
+				}
+				return { conversation: await startFresh(given, engine, id, undefined, confirmed) };
 			},
 			/** `{ id, agentId }`: another agent of the project as its orchestrator, with a fresh conversation, in one commit (6.5). */
 			"projects.setOrchestrator": async (params) => {
