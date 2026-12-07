@@ -67,7 +67,7 @@ struct PushMailbox: OutboxCourier {
     /// Every item, one handed to the mailbox before among them: it goes only this way, or the general courier's.
     func carries(_ item: OutboxItem) -> Bool { true }
 
-    /// In fallback, what goes is the answer pressed and any other item the person asked for just now (#1254, item 64).
+    /// In fallback, the answer pressed and any other item just asked for are eligible in Outbox order (#1254, item 64).
     /// Read before each item and again after waiting for the relay. An unknown mode counts as asking.
     func putsAskFaceID() async -> Bool {
         if let mode { return mode() ?? true }
@@ -79,9 +79,9 @@ struct PushMailbox: OutboxCourier {
         await ready() ? nil : Self.unreachable
     }
 
-    func deliver(_ item: OutboxItem) async -> OutboxDelivery { await deliver(item, allowingFaceID: false) }
+    func deliver(_ item: OutboxItem) async -> OutboxDelivery { await deliver(item, faceIDUntil: nil) }
 
-    func deliver(_ item: OutboxItem, allowingFaceID: Bool) async -> OutboxDelivery {
+    func deliver(_ item: OutboxItem, faceIDUntil: ContinuousClock.Instant?) async -> OutboxDelivery {
         guard let ends = await ends() else { return .notCarried(Self.unreachable) }
         // A presence key made after Face ID was enrolled again signs nothing the Mac takes until the person accepts it
         // there (3.2, #891). Put in the mailbox, the item would be marked as there and its notification taken away, and
@@ -107,7 +107,8 @@ struct PushMailbox: OutboxCourier {
                 method: item.method, params: params, pairing: ends.pairing, device: ends.device, id: id, at: at,
                 deviceKey: throwaway, presenceKey: throwaway)
             let text = Data(draft.statement.text.utf8)
-            let signature = try await ends.presence.signPresence(text, allowingFaceID: allowingFaceID)
+            let prompt = faceIDUntil.map { PresencePromptPermission.mailbox(until: $0) } ?? .none
+            let signature = try await ends.presence.signPresence(text, prompt: prompt)
             let signed = try RequestItem.make(
                 method: item.method, params: params, pairing: ends.pairing, device: ends.device, id: id, at: at,
                 deviceKey: DeviceStatementSigner(ends.deviceKey),

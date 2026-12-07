@@ -16,13 +16,20 @@ protocol DeviceKeySigning: Sendable {
     func sign(_ data: Data) throws -> Data
 }
 
+/// Permission for a new Face ID check, not for signing under the context the session already has.
+enum PresencePromptPermission: Sendable {
+    case connection
+    case mailbox(until: ContinuousClock.Instant)
+    case none
+}
+
 /// The presence key, used only in a session Face ID opened (4.3). `PresenceSession` is the one that conforms.
 protocol PresenceSigning: Sendable {
     /// The public half, SPKI DER, 91 bytes; nil if the phone has no presence key (not paired).
     func presencePublicKeyDER() throws -> Data?
     /// The presence key's signature over `data`, 64 raw bytes as the device key's. Throws `KeysError.sessionNotOpen`
     /// if no session is open. In 4.3's fallback, asks Face ID only if this operation allows a fresh check.
-    func signPresence(_ data: Data, allowingFaceID: Bool) async throws -> Data
+    func signPresence(_ data: Data, prompt: PresencePromptPermission) async throws -> Data
     /// Whether the presence key was made after Face ID was enrolled again and waits for the person to accept it on the
     /// Mac (3.2): while it does, the connection offers it and never attaches with it (#891).
     func presenceKeyWaits() throws -> Bool
@@ -33,7 +40,7 @@ protocol PresenceSigning: Sendable {
 extension PresenceSigning {
     /// An attach, resume or key offer may ask for its own Face ID. Mailbox items give their permission explicitly.
     func signPresence(_ data: Data) async throws -> Data {
-        try await signPresence(data, allowingFaceID: true)
+        try await signPresence(data, prompt: .connection)
     }
 }
 

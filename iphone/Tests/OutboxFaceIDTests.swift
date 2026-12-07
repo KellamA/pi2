@@ -2,6 +2,7 @@
 import CryptoKit
 import Foundation
 import RemoteKit
+import Synchronization
 import Testing
 @testable import pi2
 
@@ -142,10 +143,11 @@ struct OutboxFaceIDTests {
         let faceID = FakeFaceID()
         let session = PresenceSession(keys: keys, faceID: faceID, mode: .checkPerConnection)
         await session.open()
+        let signer = PresenceCalls(session)
         let sealed = MailboxSealed()
         let item = try phone.outbox.add("abort", ["id": 1])
         var puts = 0
-        let first = mailboxCourier(phone, presence: session, sealed: sealed, recordKey: { phone.software.record }, put: { _, _, _ in
+        let first = mailboxCourier(phone, presence: signer, sealed: sealed, recordKey: { phone.software.record }, put: { _, _, _ in
             puts += 1
             return .unknown
         })
@@ -153,11 +155,11 @@ struct OutboxFaceIDTests {
             inner: first, asksFaceID: { true })).stopped != nil)
         let der = try #require(try session.presencePublicKeyDER())
         #expect(sealed.item(for: item.id, presenceKey: der) != nil)
-        #expect(faceID.checks == 2 && keys.signatures == 1 && puts == 1)
+        #expect(faceID.checks == 2 && keys.signatures == 1 && puts == 1 && signer.count == 1)
         #expect(phone.outbox.items.first?.askedAt == nil)
 
         var recordReads = 0
-        let next = mailboxCourier(phone, presence: session, sealed: sealed, recordKey: {
+        let next = mailboxCourier(phone, presence: signer, sealed: sealed, recordKey: {
             recordReads += 1
             sealed.keepOnly([])
             return phone.software.record
@@ -166,8 +168,139 @@ struct OutboxFaceIDTests {
         #expect(courier.putsWithoutSigning(item))
         #expect(await phone.outbox.send(through: courier).inMailbox.isEmpty)
         #expect(recordReads == 1, "the item was selected before its seal was dropped")
+        #expect(signer.count == 1, "the retry must not call even a noninteractive signer")
         #expect(faceID.checks == 2 && keys.signatures == 1 && puts == 1)
         #expect(phone.outbox.items.first.map { $0.id == item.id && $0.state == .waiting && $0.mailbox == true } == true)
+    }
+
+    /// Let a nearly spent mark cross the handoff, but hold the path to the session until the deadline is past.
+    @Test(arguments: [false, true])
+    func theItemsDeadlineStillAppliesAfterHandoff(_ notification: Bool) async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let uptime = HandClock()
+        let outbox = Outbox(store: phone.store, now: { phone.clock.date }, continuousNow: { uptime.now })
+        let keys = FakePresenceKeys()
+        let faceID = FakeFaceID()
+        let session = PresenceSession(keys: keys, faceID: faceID, mode: .checkPerConnection, now: { uptime.now })
+        await session.open()
+        let item = try outbox.add("abort", ["id": 1])
+        phone.clock.advance(Outbox.askedFor - 1)
+        uptime.advance(.seconds(Outbox.askedFor - 1))
+        let gate = MailboxTests.RelayGate()
+        var puts: [ItemID] = []
+        let courier: any OutboxCourier
+        if notification {
+            let ends = PushMailbox.Ends(
+                pairing: phone.pairing, device: phone.device, macRecordKey: phone.mac.recordKey,
+                recordKey: phone.software.record, deviceKey: phone.software.device, presence: session)
+            courier = PushMailbox(ends: { await gate.wait() ? ends : nil }, mode: { true }, put: { _, id, _ in puts.append(id) })
+        } else {
+            let held = PresenceCalls(session, before: { _ = await gate.wait() })
+            courier = RemoteConnection.ConnectionMailboxCourier(
+                inner: mailboxCourier(phone, presence: held, sealed: MailboxSealed(), recordKey: { phone.software.record },
+                    put: { _, id, _ in puts.append(id); return .stored }), asksFaceID: { true })
+        }
+
+        let round = Task { await outbox.send(through: courier) }
+        defer { gate.answer = true }
+        try #require(await Wait.until { gate.waiting })
+        #expect(outbox.items.first?.state == .sending && outbox.items.first?.askedAt == nil)
+        phone.clock.advance(2)
+        uptime.advance(.seconds(2))
+        gate.answer = true
+        #expect(await round.value.inMailbox.isEmpty)
+        #expect(faceID.checks == 1 && keys.signatures == 0 && puts.isEmpty)
+        #expect(outbox.items.first.map { $0.id == item.id && $0.state == .waiting && $0.mailbox == nil && $0.askedAt == nil } == true)
+    }
+
+    /// Automatic pickup keeps the date of Save for pi²; it must not turn opening the app into a fresh Send.
+    @Test func automaticPickupDatesTheMarkFromTheShare() async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        phone.paired.mac.stop()
+        let shareFolder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+        defer { try? shareFolder.remove() }
+        let drop = ShareDrop(folder: shareFolder.url)
+        let destination = ShareDestination(conversation: 9, kind: .orchestrator, title: "Demo project", project: "Demo project")
+        let date = phone.clock.date
+        let old = ShareDraft(writtenAt: date.addingTimeInterval(-Outbox.askedFor - 1), destination: destination, text: "Earlier share", attachments: [])
+        let fresh = ShareDraft(writtenAt: date.addingTimeInterval(-5), destination: destination, text: "Recent share", attachments: [])
+        let keys = FakePresenceKeys()
+        let faceID = FakeFaceID()
+        let session = PresenceSession(keys: keys, faceID: faceID, mode: .checkPerConnection)
+        await session.open()
+        var way = AppShareSender.Way.none
+        let surfaces = PhoneSurfaces(session: AppSession(connection: .outOfReach(lastSeen: nil)), share: drop,
+            paired: { true }, lastHeard: { nil }, shareWay: { way }, keep: { try phone.outbox.keepShare($0) }, activitiesFile: nil)
+        way = .outbox
+
+        var puts: [ItemID] = []
+        let courier = RemoteConnection.ConnectionMailboxCourier(
+            inner: mailboxCourier(phone, presence: session, sealed: MailboxSealed(), recordKey: { phone.software.record },
+                put: { _, id, _ in puts.append(id); return .stored }), asksFaceID: { true })
+        try drop.add(old)
+        #expect(await surfaces.pickUpShares(now: date)?.kept == [old.id])
+        let oldItem = try #require(phone.outbox.items.first)
+        #expect(oldItem.askedAt == old.writtenAt && !phone.outbox.isAsked(oldItem))
+        #expect(await phone.outbox.send(through: courier).inMailbox.isEmpty)
+        #expect(faceID.checks == 1 && keys.signatures == 0 && puts.isEmpty)
+        #expect(phone.outbox.items == [oldItem] && oldItem.isPending)
+
+        try drop.add(fresh)
+        #expect(await surfaces.pickUpShares(now: date)?.kept == [fresh.id])
+        let freshItem = try #require(phone.outbox.items.last)
+        #expect(freshItem.askedAt == fresh.writtenAt && phone.outbox.isAsked(freshItem))
+        #expect(await phone.outbox.send(through: courier).inMailbox == [freshItem.id])
+        #expect(faceID.checks == 2 && keys.signatures == 1 && puts.map(\.text) == [freshItem.id])
+        #expect(phone.outbox.items.first == oldItem)
+    }
+
+    /// A notification starts the ordinary whole-Outbox round. A fresh older item can stop it before the tapped answer.
+    @Test func aNotificationRoundCanStopOnAnEarlierAskedItem() async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let stale = try phone.outbox.add("abort", ["id": 1])
+        phone.clock.advance(Outbox.askedFor + 1)
+        let earlier = try phone.outbox.add("abort", ["id": 2])
+        phone.clock.advance(1)
+        let tapped = try phone.outbox.add("inbox.decide", ["id": "a-1", "decision": "deny"])
+        let faceID = FakeFaceID()
+        let session = PresenceSession(keys: FakePresenceKeys(), faceID: faceID, mode: .checkPerConnection)
+        await session.open()
+        let ends = PushMailbox.Ends(
+            pairing: phone.pairing, device: phone.device, macRecordKey: phone.mac.recordKey,
+            recordKey: phone.software.record, deviceKey: phone.software.device, presence: session)
+        var puts: [ItemID] = []
+        let courier = PushMailbox(ends: { ends }, mode: { true }, put: { _, id, _ in
+            puts.append(id)
+            if id.text == earlier.id { throw RemoteKitError("put", "no answer") }
+        })
+        let report = await phone.outbox.send(through: courier)
+        #expect(report.stopped == PushMailbox.unreachable && report.inMailbox.isEmpty)
+        #expect(puts.map(\.text) == [earlier.id] && faceID.checks == 2)
+        #expect(phone.outbox.items.first == stale && phone.outbox.items.last == tapped)
+    }
+
+    private final class PresenceCalls: PresenceSigning, Sendable {
+        let session: PresenceSession
+        private let calls = Mutex(0)
+        let before: @MainActor @Sendable () async -> Void
+
+        init(_ session: PresenceSession, before: @escaping @MainActor @Sendable () async -> Void = {}) {
+            self.session = session
+            self.before = before
+        }
+
+        var count: Int { calls.withLock { $0 } }
+        func presencePublicKeyDER() throws -> Data? { try session.presencePublicKeyDER() }
+        func presenceKeyWaits() throws -> Bool { try session.presenceKeyWaits() }
+        func presenceKeyWasAccepted() throws { try session.presenceKeyWasAccepted() }
+        func signPresence(_ data: Data, prompt: PresencePromptPermission) async throws -> Data {
+            calls.withLock { $0 += 1 }
+            await before()
+            return try await session.signPresence(data, prompt: prompt)
+        }
     }
 
     private func mailboxCourier(

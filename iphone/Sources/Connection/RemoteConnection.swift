@@ -607,11 +607,10 @@ final class RemoteConnection {
             return inner.sealed?.item(for: item.id, presenceKey: presenceKey)
         }
 
-        func deliver(_ item: OutboxItem) async -> OutboxDelivery { await deliver(item, allowingFaceID: false) }
+        func deliver(_ item: OutboxItem) async -> OutboxDelivery { await deliver(item, faceIDUntil: nil) }
 
-        func deliver(_ item: OutboxItem, allowingFaceID: Bool) async -> OutboxDelivery {
-            if allowingFaceID { return await inner.deliver(item) }
-            if asksFaceID() {
+        func deliver(_ item: OutboxItem, faceIDUntil: ContinuousClock.Instant?) async -> OutboxDelivery {
+            if faceIDUntil == nil, asksFaceID() {
                 // In fallback this is a put of these exact bytes or nothing. Never pass the item to a path that could
                 // sign it if the key or the cached bytes no longer match what the Outbox saw.
                 guard inner.carries(item), let id = ItemID(item.id), (try? inner.recordKey()) != nil,
@@ -622,27 +621,27 @@ final class RemoteConnection {
                 case .unknown: return .unreachable(MailboxCourier.relayDidNotTake)
                 }
             }
-            // The existing context may still sign. If it cannot, let the session record fallback but not prompt.
+            // Try the existing context. If it cannot sign, the session may prompt only within this item's deadline.
             let keys = inner.keys
-            let withoutPrompt = MailboxCourier(
-                mac: inner.mac, keys: PairedKeys(device: keys.device, presence: NoninteractivePresence(keys.presence),
+            let prompt = faceIDUntil.map { PresencePromptPermission.mailbox(until: $0) } ?? .none
+            let courier = MailboxCourier(
+                mac: inner.mac, keys: PairedKeys(device: keys.device, presence: ItemPresence(inner: keys.presence, permission: prompt),
                     channel: keys.channel, publicKeys: keys.publicKeys),
                 recordKey: inner.recordKey, isOpen: inner.isOpen, macAway: inner.macAway, put: inner.put,
                 now: inner.now, sealed: inner.sealed)
-            return await withoutPrompt.deliver(item)
+            return await courier.deliver(item)
         }
 
-        /// The general mailbox courier calls the connection-style signing entry point; limit it for this item only.
-        private struct NoninteractivePresence: PresenceSigning {
+        /// The general mailbox courier calls the connection-style signing entry point; carry this item's permission instead.
+        private struct ItemPresence: PresenceSigning {
             let inner: any PresenceSigning
-
-            init(_ inner: any PresenceSigning) { self.inner = inner }
+            let permission: PresencePromptPermission
 
             func presencePublicKeyDER() throws -> Data? { try inner.presencePublicKeyDER() }
             func presenceKeyWaits() throws -> Bool { try inner.presenceKeyWaits() }
             func presenceKeyWasAccepted() throws { try inner.presenceKeyWasAccepted() }
-            func signPresence(_ data: Data, allowingFaceID: Bool) async throws -> Data {
-                try await inner.signPresence(data, allowingFaceID: false)
+            func signPresence(_ data: Data, prompt: PresencePromptPermission) async throws -> Data {
+                try await inner.signPresence(data, prompt: permission)
             }
         }
     }
