@@ -58,8 +58,9 @@ struct ConversationMenuReading: Equatable {
     /// A chat's web switch; nil for any other conversation.
     var web: Bool?
     var owner: ModelOwner?
-    /// Why the model and thinking are not offered here, when the conversation has a state and still is not given them:
-    /// a side chat's are pi²'s, and a project's conversation whose agent is not known is not given a model of its own.
+    /// Why the model and thinking are not offered here, when the conversation has a state and still is not given them: a
+    /// project's conversation whose agent is not known is not given a model of its own. A side chat has no model line in
+    /// this menu: its model is chosen in its sheet, above its field, for the project's side chats (#1364).
     var modelUnavailable: String?
     /// The model and thinking as they are, shown without a picker where they are not changed from here (put away).
     var modelShown: String?
@@ -80,7 +81,6 @@ struct ConversationMenuReading: Equatable {
     /// (`SIDE_CHAT_REFUSALS`) and an archived project (`PROJECT_ARCHIVED`).
     static let archivedWords = "This conversation is archived. Restore it to carry on."
     static let sideChatFork = "A side chat cannot be forked."
-    static let sideChatModel = "A side chat’s model and tools are set by pi²."
     static let projectArchived = "This project is archived. Restore it first."
     /// A conversation put away: its model is shown, and changed only once it is restored (#1358).
     static let restoreToChange = "Restore the conversation to change its model."
@@ -153,8 +153,8 @@ struct ConversationMenuReading: Equatable {
         if chat, !sideChat { reading.web = state?.web }
 
         if sideChat {
-            // Configure is refused for a side chat: its model and tools are pi²'s.
-            if state != nil { reading.modelUnavailable = sideChatModel }
+            // Its model is the project's for its side chats, chosen above its field in the sheet (docs/projects.md 6.7), never
+            // here: the bar's model line for a side chat goes, put away or not.
         } else if putAway {
             // Put away, whose agent it runs as cannot be told for sure: the Archive names the agent it was started with,
             // which can be a template the project keeps a copy of (engine carryover). Shown as it is, and changed only once
