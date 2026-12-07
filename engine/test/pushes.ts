@@ -434,6 +434,15 @@ const alerts = (pushes: Push[]) => pushes.filter((push): push is Extract<Push, {
 		assert.equal(body.whole, false, what);
 		assert.ok(body.body.startsWith(`${(fields as { tool?: string }).tool ?? "bash"}: `), `${what}: the tool is named`);
 	}
+	// Who asks in a tree of teams (projects.md 15.4, T31; #1462): `askedIn` is part of the card's frame, so an approval that
+	// carries it is as whole as before, and says the same; piece 13 fills it without touching this file.
+	const askedIn = { team: "t-3f2a9c00-0000-4000-8000-000000000000", line: "Web › Worker", watcher: false };
+	for (const fields of [{}, { tool: "github_delete_repository", arguments: { path: "owner/repo" } }]) {
+		const plain = alert(fields);
+		const asking = alert({ ...fields, askedIn });
+		assert.deepEqual([asking.body, asking.title, asking.subtitle, asking.whole, asking.partHidden], [plain.body, plain.title, plain.subtitle, true, plain.partHidden], JSON.stringify(fields));
+	}
+	assert.equal(alert({ askedIn, background: true }).whole, false, "and a line the card shows still makes it not whole");
 	// A proposed rule: whom it binds, said; with a reason the card shows, or no binding known, not whole.
 	const rule = (fields: Record<string, unknown>) => alert({ kind: "rule", text: "Run the tests first", why: null, ...fields });
 	assert.deepEqual([rule({ binds: "orchestrator" }).body, rule({ binds: "orchestrator" }).whole], ["Proposes a rule for the orchestrator: Run the tests first", true]);

@@ -25,6 +25,7 @@ import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verify
 import type { Client } from "./clients.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
+import { deviceSees } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // ---- The records (3.2, 4.3, 4.4)
@@ -1198,7 +1199,11 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
 	const project = typeof params.projectId === "string" && (method !== "sideChat.open" || admittedSideChat) ? names?.project(params.projectId) : undefined;
 	// A conversation not named yet has an empty title: it is left out, as one not found is.
 	const inConversation = title === undefined || title === "" ? "" : ` in “${title}”`;
-	const inProject = project === undefined || project === "" ? "" : ` (${project})`;
+	// A `list` given to `work.*` or `github.*` (projects.md 15.6, T10; iphone.md 4.6): the line names the project and the
+	// list by their ids, "(project p-6f0c1a, list t-3f2a9c)", never the project's name; with no `list`, today's line.
+	const list = (method.startsWith("work.") || method.startsWith("github.")) && params.list !== undefined ? listNamed(params.list) : undefined;
+	const inProject =
+		list !== undefined ? ` (${params.projectId === undefined ? "" : `${projectNamed(params.projectId)}, `}${list})` : project === undefined || project === "" ? "" : ` (${project})`;
 	// Refusals at the door never look up a side chat's project. Only admitted requests get these lines.
 	if (admittedSideChat && typeof params.id === "number") {
 		const name = names?.sideChat?.(params.id);
@@ -1257,6 +1262,8 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
 			return `Notifications: ${[...switches, ...quieted].join(", ") || "read"}`;
 		},
 		"pushes.follow": () => `${params.on === true ? "Followed" : "Stopped following"}${inProject || " a project"} in a Live Activity`,
+		// Teams (iphone.md 4.6; #1462).
+		"teams.setPreview": () => `Turned the teams preview ${params.on === true ? "on" : params.on === false ? "off" : "?"}`,
 		// #698: the folders offered for a new project, a project made from one, and a file shown on the phone, by its name.
 		"projects.folders": () => "Asked for the folders offered for a new project",
 		"projects.create": () => `Made a project ${typeof params.folder === "string" ? `from the folder “${clip(params.folder.split("/").filter(Boolean).at(-1) ?? params.folder, 60)}”` : "with no folder"}${params.template != null ? " and a copy of a template" : ""}`,
@@ -1267,7 +1274,54 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
 		suspend: () => "Suspended",
 		leave: () => "Unpaired itself on the phone",
 	};
-	return clip(logLine(lines[method]?.() ?? `${method}${inConversation}${inProject}`), MAX_SUMMARY);
+	// With a list, the line a request with none falls back to names no conversation: the list is what it is about.
+	return clip(logLine(lines[method]?.() ?? `${method}${list === undefined ? inConversation : ""}${inProject}`), MAX_SUMMARY);
+}
+
+// ---- How the lines teams add name what they name (iphone.md 4.6, projects.md 15.9 "Names too"; #1462)
+//
+// By id, never by a name or a title an agent may have supplied (a lead's name, so a team's, a wake-up's title), and only
+// through `deviceSees` (teams.ts): what the device may see by its id cut short, as "team t-3f2a9c"; what it may not see,
+// or what does not exist, alike, by the id it sent, cut as any text a device sent is. The line is made before the
+// handler runs, as every line is, so it reads the same for a hidden one as for an unknown one.
+
+/**
+ * What a device sent where an id goes, as the log repeats it: cleaned and masked as a line is (`logLine`) before it is
+ * cut to 60 characters, and quoted as what it sent, never laid out as the line's own words (its own quotation marks made
+ * plain ones).
+ */
+const sentId = (value: unknown) => `“${clip(logLine(said(value)).replace(/[“”]/g, '"'), 60)}”`;
+/** A team's or a project's id cut to its kind's two characters and six more: "t-3f2a9c", "p-6f0c1a". */
+const shortId = (id: string) => id.slice(0, 8);
+
+/** A team in a line: "team t-3f2a9c" (the top team by its project's id), or the id as sent for one the device may not see. */
+export function teamNamed(id: unknown): string {
+	return `team ${typeof id === "string" && deviceSees({ team: id }) ? shortId(id) : sentId(id)}`;
+}
+
+/** A project in a line teams add: "project p-6f0c1a", by its id, never its name, which the orchestrator may set (15.9). */
+export function projectNamed(id: unknown): string {
+	return `project ${typeof id === "string" && deviceSees({ team: id }) ? shortId(id) : sentId(id)}`;
+}
+
+/** A list in a line: "list t-3f2a9c" for one kept by pi², "list acme/shop-api" for a repository's; the id as sent if unseen. */
+export function listNamed(list: unknown): string {
+	if (typeof list !== "string" || !deviceSees({ list })) return `list ${sentId(list)}`;
+	return `list ${list.startsWith("gh:") ? clip(logLine(list.slice(3)), 60) : shortId(list.slice(4))}`;
+}
+
+/**
+ * The refusal of a list a device may not name (teams.ts, `deviceListRefused`): "Unknown list: <list>", the list as sent
+ * cleaned and masked as a line is before it is cut to 60 characters, so that no part of a masked value survives the cut,
+ * in the answer or in the log's `why`.
+ */
+export function unknownListWords(list: unknown): string {
+	return `Unknown list: ${clip(logLine(said(list)), 60)}`;
+}
+
+/** A wake-up in a line: "wake-up u12", or the id as sent for one the device may not see. */
+export function wakeupNamed(id: unknown): string {
+	return `wake-up ${typeof id === "string" && deviceSees({ wakeup: id }) ? clip(id, 12) : sentId(id)}`;
 }
 
 /**

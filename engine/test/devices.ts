@@ -13,7 +13,7 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, sign } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, randomUUID, sign } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir, totalmem } from "node:os";
@@ -91,6 +91,7 @@ import { providerRequests, wireProviderRequests } from "../src/providerrequests.
 import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import { Library, type Meta } from "../src/state.ts";
+import { Teams } from "../src/teams.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 /**
@@ -214,6 +215,8 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	"settings.setAgentDefault": ["the default model for new agents, as chat.set's for chats: a model the Mac offers now, or none for the model used last (#1363)", "never"],
 	"recovery.dismiss": ["a notice dismissed", "never"],
 	"limits.dismiss": ["a notice dismissed", "never"],
+	// Teams (#1462): the preview, as on the Mac (the owner's answer 1 of projects.md 15.16).
+	"teams.setPreview": ["the teams preview, as on the Mac: off narrows; on offers agents a new tool, which widens (projects.md 15.16, answer 1)", "by its parameters"],
 };
 
 {
@@ -330,6 +333,24 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	for (const method of ["present.register", "present.drawn", "presented.network"]) assert.equal(personOnly(method, { ...picture, allow: false }), SETTINGS_ONLY_IN_THE_APP, `${method} on the socket is the app's alone`);
 	for (const method of ["presented.list", "presented.file", "presented.page"]) assert.equal(personOnly(method, picture), undefined, `${method} on the socket is open to any, as reading`);
 	step("presenting's requests: a phone may send presented.picture and presented.list, with a channel, as reading; the other five are the Mac's by every path, and three the app's alone on the socket");
+
+	// Teams (#1462; iphone.md 4.6): teams.list reads, on a channel, unlogged; teams.setPreview off narrows and on widens, on a
+	// channel only; on the socket the switch is the app's both ways and the list open to any.
+	assert.deepEqual(devicePlacement("teams.list"), { list: "FROM_A_DEVICE", why: "reading: the teams event's content, through the projection the event reaches a device through (projects.md 15.13)" });
+	for (const path of ["relay", "home", "direct"] as const) {
+		const on = { ...relay, path };
+		assert.deepEqual([deviceMay("teams.list", {}, on), deviceMay("teams.setPreview", { on: false }, on), deviceMay("teams.setPreview", { on: true }, on)], ["yes", "yes", "face"], path);
+	}
+	const outbox: DeviceSession = { ...relay, path: "mailbox" };
+	for (const params of [{}, { on: false }, { on: true }]) {
+		assert.equal(deviceMay("teams.list", params, outbox), "no", "reading needs a channel");
+		assert.equal(deviceMay("teams.setPreview", params, outbox), "no", `the preview ${JSON.stringify(params)} never waits in the mailbox`);
+	}
+	assert.deepEqual([deviceLogged("teams.list", {}), deviceLogged("teams.setPreview", { on: false }), deviceLogged("teams.setPreview", { on: true })], [false, true, true]);
+	assert.equal(personOnly("teams.list", {}), undefined);
+	for (const on of [true, false]) assert.equal(personOnly("teams.setPreview", { on }), SETTINGS_ONLY_IN_THE_APP);
+	assert.equal(typedRefusal("teams.setPreview", { on: true }), null);
+	step("teams: teams.list reads from a phone on a channel, unlogged; teams.setPreview off narrows and on widens there, by no mailbox; both the app's alone on the socket but the list");
 }
 
 // ---- #1363: what a paired phone could not do only for want of a row in the table, each a row with the parameters it
@@ -3965,7 +3986,12 @@ const main = join(import.meta.dirname, "..", "src", "main.ts");
 
 /** Whether the engine's store holds on disk now, read beside the running engine, a devices' log entry that `matches`. */
 function onDisk(matches: (entry: any) => boolean): boolean {
-	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	return onDiskIn(home, matches);
+}
+
+/** `onDisk` for the engine on data folder `folder`. */
+function onDiskIn(folder: string, matches: (entry: any) => boolean): boolean {
+	const db = new DatabaseSync(join(folder, "session.sqlite"), { readOnly: true });
 	try {
 		const rows = db
 			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ?")
@@ -4109,6 +4135,273 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	assert.match(errors + logged, /fatal: uncaught exception Error: Device lists in answers\.ts:\n\S* ?made\.up belongs to 0 device lists \(expected one\)/);
 	assert.ok(!existsSync(join(unplacedHome, "engine.sock")), "and never listened");
 	step("a handler placed in no device list stops the engine before it opens its socket");
+}
+
+// ---- Teams from a phone (#1462; projects.md 15.4, 15.13, iphone.md 4.6): an engine of its own, so that teams can be
+// stored with it stopped, as no request makes one yet, and a phone of its own paired to it. A gate of this test's own,
+// loaded before the engine (`--import`, nothing of the engine changed for it), says who each input is from.
+
+{
+	const teamsHome = mkdtempSync(join(work, "teams-"));
+	const itsHelper = join(teamsHome, "helper.sock");
+	const itsStandIn = join(teamsHome, "stand-in.mjs");
+	writeFileSync(
+		itsStandIn,
+		`import { connect, Socket } from "node:net";
+const engine = new Socket({ fd: 3, readable: true, writable: true });
+const test = connect(${JSON.stringify(itsHelper)});
+test.write(JSON.stringify({ standIn: { pid: process.pid, ppid: process.ppid } }) + "\\n");
+engine.pipe(test);
+test.pipe(engine);
+const end = () => process.exit(0);
+for (const side of [engine, test]) side.on("close", end).on("error", end);
+`,
+	);
+	const gates = join(teamsHome, "gates.jsonl");
+	const gate = join(teamsHome, "gate.mjs");
+	writeFileSync(
+		gate,
+		`import { appendFileSync } from "node:fs";
+import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
+FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => void appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n") }));
+`,
+	);
+	const lastGate = () => (existsSync(gates) ? JSON.parse(readFileSync(gates, "utf8").trim().split("\n").at(-1)!) : undefined);
+	const itsRemotes: Remote[] = [];
+	const itsServer = createServer((socket) => itsRemotes.push(new Remote(socket)));
+	await new Promise<void>((resolve) => itsServer.listen(itsHelper, resolve));
+	let child: ChildProcess | undefined;
+	let mac: App | undefined;
+	const ended = () => (child !== undefined && (child.exitCode !== null || child.signalCode !== null) ? "the engine ended" : undefined);
+	const startIt = async () => {
+		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn }, stdio: ["ignore", "ignore", "pipe"] });
+		engines.push(child);
+		child.stderr!.resume();
+		mac = await App.connect(child, teamsHome);
+		await mac.call("devices.watch");
+		return mac;
+	};
+	const stopIt = async () => {
+		mac?.close();
+		if (child !== undefined) await stop(child);
+	};
+	/** Write `pi2.teams` with the engine stopped, in place of what it holds. */
+	const storeTeams = async (doc: Record<string, unknown>) => {
+		const store = await Harness.open(await openNodeSqliteStorage(join(teamsHome, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+		await store.commit(async (tx) => {
+			const stored = (await tx.doc(Teams)) as unknown as Record<string, unknown>;
+			for (const key of Object.keys(stored)) delete stored[key];
+			Object.assign(stored, structuredClone(doc));
+		}, context);
+		await store.close(context);
+	};
+	try {
+		let itsMac = await startIt();
+		await itsMac.call("devices.set", { on: true });
+		await itsMac.call("devices.set", { preview: true, relayAddress: "ws://127.0.0.1:9/v1" });
+		const opened = itsMac.call("devices.pairStart");
+		const helper = await until("the teams engine's pi² Remote", () => (itsRemotes[0] !== undefined && itsRemotes[0].standIn !== null ? itsRemotes[0] : undefined), { over: ended });
+		const pairing = helper.pairing;
+		const { payload } = await opened;
+		const secret = Buffer.from(new URL(payload).searchParams.get("s")!, "base64url");
+		const itsPhone = new Phone("A teams iPhone");
+		const binding = randomBytes(32);
+		const claimChallenge = randomBytes(32);
+		await helper.call("remote.pairClaim", { claim: itsPhone.claim(pairing, binding, claimChallenge), binding: b64url(binding), challenge: b64url(claimChallenge), path: "relay" });
+		const digits = String(createHmac("sha256", secret).update(Buffer.concat([Buffer.from("pi2-digits"), Buffer.from([0]), binding])).digest().readUInt32BE(0) % 1_000_000).padStart(6, "0");
+		itsPhone.id = (await itsMac.call("devices.pairConfirm", { digits })).device;
+		const attachVia = async (via: Remote) => {
+			const channel = randomBytes(32);
+			const challenge = (await via.call("remote.attachBegin")).result.challenge;
+			const session = (await via.call("remote.attach", { attach: itsPhone.attach({ pairing, challenge, binding: channel }), binding: b64url(channel), path: "relay" })).result.session as string;
+			const teamsEvent = (preview: boolean) => until("the teams event on the phone", () => via.sessionLines.get(session)?.findLast((line) => line.event === "teams" && line.preview === preview), { over: ended });
+			/** A request's answer, and whether its log entry was on disk when the answer was first seen. */
+			const askWatchingDisk = async (method: string, params: Record<string, unknown>, onDisk: (entry: any) => boolean) => {
+				const id = `watched-${randomUUID()}`;
+				via.socket.write(`${JSON.stringify({ session, message: { id, method, params } })}\n`);
+				return until(`the answer to ${method}`, () => {
+					const answer = via.sessionLines.get(session)?.find((message) => message.id === id);
+					return answer === undefined ? undefined : { answer, onDisk: onDiskIn(teamsHome, onDisk), seenAt: Date.now() };
+				}, { over: ended });
+			};
+			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent, askWatchingDisk };
+		};
+		const mailbox = async (via: Remote, method: string, params: Record<string, unknown>) => {
+			const item = itsPhone.item(pairing, method, params);
+			const nonce = JSON.parse(item.signed).nonce;
+			const taken = (await via.call("remote.mailboxIn", { device: itsPhone.id, id: nonce, item })).result;
+			const receipt = await until("the mailbox's receipt", () => via.events.find((event) => event.kind === "mailboxOut" && event.item?.body?.nonce === nonce), { over: ended });
+			return { outcome: taken.outcome, why: receipt.item.body.why };
+		};
+		const logOf = async (method: string) => ((await mac!.call("devices.log", { device: itsPhone.id })).entries as DeviceLogEntry[]).filter((entry) => entry.method === method);
+
+		// No teams yet: the event reaches the phone, the preview off; who an input is from, by each path.
+		let phone = await attachVia(helper);
+		assert.deepEqual(await phone.teamsEvent(false), { event: "teams", preview: false, projects: {} }, "the teams event is placed for a device");
+		assert.deepEqual((await phone.ask("teams.list")).result, { preview: false, projects: {} });
+		const { id: chat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+		assert.ok("result" in (await phone.ask("submit", { id: chat, text: "From the phone" })));
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: false } }, kind: "submit" }, "a phone's live message: the person, by a channel");
+		assert.equal((await mailbox(helper, "submit", { id: chat, text: "From the Outbox" })).outcome, "done");
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: true } }, kind: "submit" }, "one replayed from its mailbox, told apart");
+		await itsMac.call("submit", { id: chat, text: "From the Mac" });
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true }, kind: "submit" }, "the Mac's app");
+		await phone.ask("continue", { id: chat });
+		assert.deepEqual(lastGate(), { conversationId: chat, from: { person: true, device: { mailbox: false } }, kind: "continue" }, "continue from a phone, said as such");
+		step("teams from a phone: the teams event placed for a device and teams.list read; submitGate told a phone's live message and one from its mailbox apart, and from the Mac's");
+
+		// The preview from the phone: on widens (the Mac told, the log keeps it apart), off narrows; neither by the mailbox.
+		const before = itsMac.devicesEvents.length;
+		// What this shows of the order (#1482 changes it, and tests it at its source): the log's line is on disk by the poll
+		// that first sees the answer, and the notice's time is not earlier than the line's. It shows nothing finer: not that
+		// the line was on disk at the very moment of the answer, nor when the handler's change took effect.
+		const turnedOn = await phone.askWatchingDisk("teams.setPreview", { on: true }, (entry) => entry.method === "teams.setPreview" && entry.widens === true);
+		assert.deepEqual(turnedOn.answer.result, {});
+		assert.equal(turnedOn.onDisk, true, "the log's line is on disk by the poll that first sees the answer");
+		const notice = await itsMac.notice("widening", before);
+		assert.match(notice.text, /Turned the teams preview on/, "the Mac tells the person");
+		const entryAt = ((await logOf("teams.setPreview"))[0] as any).at as number;
+		assert.ok(notice.at >= entryAt, `the notice's time is not earlier than the line's (${notice.at} against ${entryAt})`);
+		// Exactly { on } and exactly {}, from a phone as from the Mac: refused in fixed words, nothing changed.
+		assert.equal((await phone.ask("teams.setPreview", { on: false, projectId: "p-anything" })).error, "teams.setPreview takes on alone, true or false.");
+		assert.equal((await phone.ask("teams.list", { projectId: "p-anything" })).error, "teams.list takes no parameters.");
+		assert.equal((await phone.ask("teams.list")).result.preview, true, "the preview still on");
+		assert.deepEqual(await phone.teamsEvent(true), { event: "teams", preview: true, projects: {} });
+		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {});
+		await phone.teamsEvent(false);
+		const turned = await logOf("teams.setPreview");
+		assert.deepEqual(
+			turned.filter((entry) => entry.outcome === "done").map((entry) => [entry.summary, entry.outcome, entry.widens ?? false]).reverse(),
+			[
+				["Turned the teams preview on", "done", true],
+				["Turned the teams preview off", "done", false],
+			],
+		);
+		assert.ok(onDiskIn(teamsHome, (entry) => entry.method === "teams.setPreview" && entry.widens === true), "the widening on disk");
+		for (const on of [true, false]) assert.deepEqual(await mailbox(helper, "teams.setPreview", { on }), { outcome: "refused", why: ONLY_ON_THE_MAC }, `the preview ${on ? "on" : "off"} by the mailbox`);
+		assert.deepEqual(await logOf("teams.list"), [], "reading is not logged");
+		step("teams from a phone: the preview turned on widens, the Mac told and the log line kept apart, and off narrows; neither taken by the mailbox; the list unlogged");
+
+		// A lead, a member, a removed team and its member, and a property no projection names, stored with the engine stopped.
+		const { id: shop } = await itsMac.call("projects.create", { folder: null });
+		const scout = (await itsMac.call("projects.addAgent", { projectId: shop, template: "scout" })).id as string;
+		const forge = (await itsMac.call("projects.addAgent", { projectId: shop, template: "forge" })).id as string;
+		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
+		await stopIt();
+		const web = `t-${randomUUID()}`;
+		const gone = `t-${randomUUID()}`;
+		const switches = Object.fromEntries(["startAgents", "fileWork", "closeWork", "makeAgents", "addRules", "merge", "release", "passLimits", "answerQuestions"].map((name) => [name, true]));
+		const teamOf = (id: string, lead: string, extra: Record<string, unknown> = {}) => ({ id, projectId: shop, lead, above: shop, conversation: null, earlier: [], list: "own", withoutAsking: switches, madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2, ...extra });
+		const stored = {
+			preview: { on: true, at: 1 },
+			projects: {
+				[shop]: {
+					teams: { [web]: teamOf(web, scout, { secretly: "a stored property no projection names", outsideTextIn: [4] }), [gone]: teamOf(gone, hidden, { removedAt: 3 }) },
+					members: { [scout]: web, [forge]: web, [hidden]: gone },
+					news: {},
+				},
+			},
+		};
+		await storeTeams(stored);
+		itsMac = await startIt();
+		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
+		await second.event("start");
+		phone = await attachVia(second);
+		const toPhone = await phone.teamsEvent(true);
+		const macEvent = await itsMac.until("the Mac's teams event", () => itsMac.events.teams?.projects?.[shop]);
+		assert.equal(macEvent.teams[0].secretly, "a stored property no projection names", "the Mac's app is sent the record");
+		assert.equal(macEvent.members[hidden], gone);
+		const line = JSON.stringify(toPhone);
+		assert.ok(!line.includes("secretly") && !line.includes("outsideTextIn"), `no stored property the projection does not name reaches the phone: ${line}`);
+		assert.deepEqual(Object.keys(toPhone.projects), [shop]);
+		const row = toPhone.projects[shop];
+		assert.deepEqual(
+			row.teams.map((one: any) => one.id),
+			[web],
+		);
+		assert.deepEqual(row.members, { [scout]: web, [forge]: web }, "a member of a removed team, a reference the phone may not see, left out");
+		const { secretly: _, ...macRow } = macEvent.teams[0];
+		assert.deepEqual(row.teams[0], macRow, "each field the contract names, as the Mac's");
+		const listed = (await phone.ask("teams.list")).result;
+		const { event: __, ...content } = toPhone;
+		assert.deepEqual(listed, content, "teams.list answers the phone through the same projection");
+		assert.ok(!JSON.stringify(listed).includes("secretly"));
+		// Until pieces 6 and 7 route by list, a phone names only its project's own: a write with none, or that one, acts and
+		// is logged as today or by ids; any other list, seen or hidden, or a forged one, is refused before its handler as a
+		// list that does not exist, and logged as refused, never as done.
+		const shopName = itsMac.events.projects.projects.find((one: any) => one.id === shop).name as string;
+		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, title: "Filed from the phone" })), "a legacy write");
+		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, list: `pi2:${shop}`, title: "Filed on the project's own list" })), "on the project's own list");
+		const forged = `pi2:${"f".repeat(90)}\n) (project ${shop}, list t-${"g".repeat(100)}`;
+		// A key that spans the 60th character: masked whole before the cut, in the answer and in the log's `why` alike.
+		const spanning = `pi2:${"s".repeat(40)} sk-ant-api03-${"k".repeat(40)}`;
+		for (const list of [`pi2:${web}`, `pi2:${gone}`]) assert.equal((await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error, `Unknown list: ${list}`);
+		for (const list of [forged, spanning]) {
+			const refusal = (await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error as string;
+			assert.ok(refusal.startsWith("Unknown list: pi2:") && [...refusal.slice("Unknown list: ".length)].length <= 60 && !/[\n]|sk-ant|kkk/.test(refusal), refusal);
+		}
+		assert.deepEqual(
+			(await logOf("work.create")).map((entry) => [entry.summary, entry.outcome]).reverse(),
+			[
+				[`work.create (${shopName})`, "done"],
+				[`work.create (project ${shop.slice(0, 8)}, list ${shop.slice(0, 8)})`, "done"],
+			],
+		);
+		const acts = (await logOf("work.act")).reverse();
+		assert.deepEqual(
+			acts.slice(0, 2).map((entry) => [entry.summary, entry.outcome, entry.why]),
+			[
+				[`close work #1 (project ${shop.slice(0, 8)}, list ${web.slice(0, 8)})`, "refused", `Unknown list: pi2:${web}`],
+				[`close work #1 (project ${shop.slice(0, 8)}, list “pi2:${gone}”)`, "refused", `Unknown list: pi2:${gone}`],
+			],
+		);
+		const forgedLine = acts[2]!.summary;
+		assert.ok(forgedLine.startsWith(`close work #1 (project ${shop.slice(0, 8)}, list “pi2:fff`) && forgedLine.endsWith("…”)") && !forgedLine.includes("\n") && acts[2]!.outcome === "refused", forgedLine);
+		const spanned = acts[3]!;
+		assert.ok(spanned.outcome === "refused" && !/sk-ant|kkk/.test(`${spanned.summary} ${spanned.why}`) && spanned.why!.startsWith(`Unknown list: pi2:${"s".repeat(40)} `), `the stored summary and why: ${spanned.summary} / ${spanned.why}`);
+		assert.ok(!onDiskIn(teamsHome, (entry) => typeof entry.why === "string" && /sk-ant|kkkk/.test(entry.why)), "and on disk");
+		const refused = await phone.ask("teams.setPreview", { on: false });
+		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
+		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names a list by id, a hidden one as sent; off refused while a lead is there");
+
+		// Only leads the phone is not sent (a team under a removed one): turning the preview off is taken, and its refusal
+		// can tell the phone nothing of them.
+		await stopIt();
+		const hiddenOnly = structuredClone(stored);
+		const underGone = `t-${randomUUID()}`;
+		Object.assign(hiddenOnly.projects[shop]!.teams[web] as Record<string, unknown>, { removedAt: 5 });
+		(hiddenOnly.projects[shop]!.teams as Record<string, unknown>)[underGone] = teamOf(underGone, forge, { above: web });
+		await storeTeams(hiddenOnly);
+		itsMac = await startIt();
+		const hiddenRemote = await until("the teams engine's third pi² Remote", () => (itsRemotes[2] !== undefined && itsRemotes[2].standIn !== null ? itsRemotes[2] : undefined), { over: ended });
+		await hiddenRemote.event("start");
+		phone = await attachVia(hiddenRemote);
+		assert.deepEqual((await phone.teamsEvent(true)).projects[shop].teams, [], "none of them sent");
+		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {}, "off taken");
+		await phone.teamsEvent(false);
+		step("teams from a phone: with only leads it is not sent, turning the preview off is taken");
+
+		// A stored team that cannot be read: the phone is told the fixed sentences, never the cause.
+		await stopIt();
+		const damaged = structuredClone(stored);
+		delete (damaged.projects[shop]!.teams[web] as Record<string, unknown>).withoutAsking;
+		await storeTeams(damaged);
+		itsMac = await startIt();
+		const third = await until("the teams engine's fourth pi² Remote", () => (itsRemotes[3] !== undefined && itsRemotes[3].standIn !== null ? itsRemotes[3] : undefined), { over: ended });
+		await third.event("start");
+		phone = await attachVia(third);
+		assert.deepEqual(await phone.teamsEvent(false), { event: "teams", preview: false, projects: {} }, "shown as if the preview were off");
+		const unreadable = "The teams stored on this Mac cannot be read, so the teams preview stays off.";
+		assert.equal((await phone.ask("teams.list")).error, unreadable);
+		assert.deepEqual((await phone.ask("teams.setPreview", { on: false })).result, {}, "turning it off is the way out");
+		assert.equal((await phone.ask("teams.setPreview", { on: true })).error, unreadable);
+		const failed = (await logOf("teams.setPreview"))[0]!;
+		assert.deepEqual([failed.summary, failed.outcome, failed.why], ["Turned the teams preview on", "failed", unreadable], "the log keeps the fixed sentence, not the cause");
+		step("teams from a phone: a stored team that cannot be read is told in fixed sentences, never its cause: the list refused, off taken, on refused");
+	} finally {
+		await stopIt();
+		itsServer.close();
+	}
 }
 
 // Its log, kept to check what it never holds, and shown as it comes.

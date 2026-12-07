@@ -277,6 +277,8 @@ const APPROVAL_MEMBERS: Record<keyof Approval, "said" | "frame" | "answers" | "m
 	agentName: "frame",
 	blocking: "frame",
 	createdAt: "frame",
+	// Who asks in a tree of teams (projects.md 15.4, T31): the card's frame, nothing of what is asked.
+	askedIn: "frame",
 	tool: "said",
 	arguments: "said",
 	question: "said",
