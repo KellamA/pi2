@@ -2035,6 +2035,94 @@ struct ConnectionTests {
         #expect(link.inbox.isFinished)
     }
 
+    @Test(arguments: [1, 2, 3])
+    func scriptedRelayReadsShareOneCutoffAndTakeTheAnswer(strays: Int) async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        try mac.readMessage(try phone.writeMessage())
+        let answer = try mac.writeMessage()
+        let before = try Self.theChannelBeforesMessages().prefix(strays)
+        let reads = zip([200, 450, 900], before).map { ($0.0, Optional($0.1)) }
+        let script = RelayAnswerScript(reads + [(950, answer)])
+
+        let selected = try await script.answer()
+        let expected = [1_000, 800, 550, 100].prefix(strays + 1).map { Duration.milliseconds($0) }
+        #expect(script.waits == expected)
+        #expect(selected == answer)
+        try phone.readMessage(selected)
+        #expect(phone.isComplete)
+    }
+
+    @Test(arguments: [false, true])
+    func scriptedRelayReadAfterTheCutoffTimesOut(returnsAnswer: Bool) async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        try mac.readMessage(try phone.writeMessage())
+        let answer = try mac.writeMessage()
+        // Both outcomes are late for the handshake, but would be in time for a new one-second wait at 600 ms.
+        let script = RelayAnswerScript([(600, Data([0])), (1_100, returnsAnswer ? answer : nil)])
+
+        await #expect(throws: LinkError.timedOut) { try await script.answer() }
+        #expect(script.waits.count == 2)
+    }
+
+    @Test func scriptedRelayReadReturningNilBeforeTheCutoffIsClosed() async {
+        let script = RelayAnswerScript([(200, Data([0])), (450, nil)])
+
+        await #expect(throws: LinkError.closed) { try await script.answer() }
+        #expect(script.waits == [.seconds(1), .milliseconds(800)])
+    }
+
+    @Test func scriptedRelayReadTakesTheFourthStrayInsteadOfTheAnswer() async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        try mac.readMessage(try phone.writeMessage())
+        let answer = try mac.writeMessage()
+        let strays = try Self.theChannelBeforesMessages()
+        let reads = zip([200, 450, 900, 950], strays).map { ($0.0, Optional($0.1)) }
+        let script = RelayAnswerScript(reads + [(975, answer)])
+
+        let selected = try await script.answer()
+        #expect(script.waits == [.seconds(1), .milliseconds(800), .milliseconds(550), .milliseconds(100)])
+        #expect(selected == strays[3])
+        #expect(throws: (any Error).self) { try phone.readMessage(selected) }
+        #expect(phone.hasFailed)
+    }
+
+    private final class RelayAnswerScript: MessageLink {
+        let inbox = Inbox<Data>()
+        // The instant is just an origin. Only the script advances the clock.
+        private let start = ContinuousClock.now
+        private let reads: [(milliseconds: Int, message: Data?)]
+        private let state = Mutex((elapsed: Duration.zero, waits: [Duration]()))
+
+        init(_ reads: [(milliseconds: Int, message: Data?)]) { self.reads = reads }
+
+        var waits: [Duration] { state.withLock { $0.waits } }
+
+        func answer() async throws -> Data {
+            try await OpenChannel.relayAnswer(
+                over: self, cutoff: start + .seconds(1),
+                now: { self.state.withLock { self.start + $0.elapsed } },
+                next: { _, left in try self.read(within: left) })
+        }
+
+        private func read(within left: Duration) throws -> Data? {
+            try state.withLock { state in
+                let index = state.waits.count
+                state.waits.append(left)
+                try #require(reads.indices.contains(index), "the handshake made a read the script did not offer")
+                let read = reads[index]
+                state.elapsed = .milliseconds(read.milliseconds)
+                return read.message
+            }
+        }
+
+        func send(_ message: Data) async throws {
+            Issue.record("the scripted wait must not send on the link")
+            throw LinkError.closed
+        }
+
+        func close() { inbox.finish() }
+    }
+
     /// The bound is three, as remotekit.md says: written here as the number, not read from `OpenChannel.strayBound`, so
     /// that changing it is a change someone means. Three messages that cannot be the answer are let pass, and the answer
     /// after them completes the handshake; with four, the fourth is read as the answer and fails it, the true answer left
