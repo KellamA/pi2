@@ -29,7 +29,7 @@ import { deviceLogged, deviceMay, devicePlacement, type DeviceSession, personOnl
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
 import { defaultProjectSettings, type Project, projects, Projects, type ProjectsDoc, SWITCH_NAMES, switchHolds, switchHoldsIn, switchSiteIn, checkSwitchIn, PERMISSION_CHANGED } from "../src/projects.ts";
-import { Changes, CHANGED_SINCE, checkOp, inverseOf, opWidens, record, undoIn } from "../src/changes.ts";
+import { applyOp, ASKED_CHANGED, Changes, CHANGED_SINCE, checkOp, inverseOf, opWidens, record, undoIn } from "../src/changes.ts";
 import { copy, lowerForMove, movePlan, MOVE_REVIEW, teamFieldWidens } from "../src/reach.ts";
 import { admit, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { projectTools } from "../src/projecttools.ts";
@@ -446,6 +446,9 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	const inTx = commitOver(docs);
 	tree.members.worker = T2;
 	const site = await switchSiteIn(inTx, "p1", 20, "worker", false);
+	tree.teams[T1].paused = { at: 2, by: "person" };
+	await assert.rejects(switchSiteIn(inTx, "p1", 20, "worker", false), { message: PERMISSION_CHANGED }, "a paused ancestor blocks a worker's write");
+	delete tree.teams[T1].paused;
 	await assert.rejects(switchSiteIn(inTx, "p1", 20, "worker", true), { message: PERMISSION_CHANGED });
 	const call = { conversationId: 20, task: "task", call: "call" };
 	await checkSwitchIn(inTx, call, "fileWork", { ok: true, by: "switch" });
@@ -502,6 +505,30 @@ step("a part or a row's field is wired once: a second registration throws, so th
 			settings.withoutAsking[key] = true;
 		}
 		step("project_agents make and project_rules add both refuse switch drift in their own writing commits");
+
+		const agentsTool = tools.find((one) => one.name === "project_agents")!;
+		const project = docs.get(Projects).projects.p1;
+		for (const [label, drift, restore] of [
+			["caller standing", () => { project.conversation = 9; }, () => { project.conversation = 10; }],
+			["target team", () => { tree.members.gone = T4; }, () => { delete tree.members.gone; }],
+		] as const) {
+			await committed();
+			let commits = 0;
+			const api = {
+				conversationId: 10, taskId: label, callId: label,
+				snapshot: async () => undefined,
+				commit: async (edit: (tx: never) => Promise<unknown>) => {
+					if (++commits === 2) drift();
+					return edit({ doc: async (token: unknown) => docs.get(token) ?? { results: {} } } as never);
+				},
+			} as never;
+			const result = await agentsTool.execute({ action: "restore", agent: "gone" } as never, api, BACKGROUND_CONTEXT);
+			assert.equal(commits, 2);
+			assert.deepEqual(result, { output: [{ type: "text", text: PERMISSION_CHANGED }], isError: true }, `project_agents refuses ${label} drift with Make agents still on`);
+			assert.equal(docs.get(Agents).agents.gone.removedAt, 3);
+			restore();
+		}
+		step("project_agents rechecks its caller and target team even if Make agents stays on");
 	}
 
 	const moved = copy(tree.teams[T2]) as Team;
@@ -517,6 +544,24 @@ step("a part or a row's field is wired once: a second registration throws, so th
 	assert.equal((await storedProjectTeamsIn(inTx, "p1")).entry!.teams[T2]!.above, T1, "planning is read-only");
 	assert.equal(await checkOp(inTx, "p1", { kind: "team.change", teamId: T2, fields: [{ name: "above", before: T1, after: T4 }] }), MOVE_REVIEW, "an Undo cannot apply the residual gain");
 	step("moves lower latent switches and show residual folder, list and destination ancestor gains for confirmation");
+
+	{
+		const local = new Map([...docs].map(([token, value]) => [token, structuredClone(value)]));
+		const tx = commitOver(local);
+		const rows = local.get(Teams).projects.p1.teams;
+		rows[T1].list = rows[T2].list = rows[T3].list = rows[T4].list = "above";
+		delete rows[T1].folder;
+		rows[T4].withoutAsking.fileWork = false;
+		const place = { kind: "team.change", teamId: T2, fields: [{ name: "above", before: T1, after: T4 }] } as const;
+		await applyOp(tx, "p1", { ...place, fields: [...place.fields] });
+		const after = await storedTeamIn(tx, T2);
+		assert.equal(after?.above, T4);
+		assert.equal(after?.withoutAsking.fileWork, false, "applying a move clears a latent switch even when the destination also holds it off");
+	}
+	tree.teams[T1].removedAt = 2;
+	assert.equal(await checkOp(inTx, "p1", { kind: "team.change", teamId: T2, fields: [{ name: "withoutAsking.fileWork", before: true, after: false }] }), CHANGED_SINCE, "a live team's Undo refuses when its ancestor was removed");
+	delete tree.teams[T1].removedAt;
+	step("a team change applies lowering at the write and refuses Undo beneath a removed team");
 
 	docs.set(Changes, { projects: {}, next: 1 });
 	const change = { kind: "team.change", teamId: T1, fields: [{ name: "withoutAsking.fileWork", before: true, after: false }] } as const;
@@ -1730,11 +1775,18 @@ try {
 	await client.call("conversation.open", { id: made.conversation });
 	await settingsCall({ action: "undo", change: changeId });
 	const pending = (await client.call("needs.list", { projectId: made.id })).items as any[];
-	assert.ok(pending.some((item) => item.kind === "reach" && item.change?.undoes === changeId), "the tool's widening Undo card");
+	const undoCard = pending.find((item) => item.kind === "reach" && item.change?.undoes === changeId);
+	assert.ok(undoCard, "the tool's widening Undo card");
 	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, false);
 	await client.call("changes.undo", { id: changeId });
 	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, true);
 	step("the tool's widening Undo asks without applying; the person's checked Undo applies the switch and records it");
+	const { changes: [undoOfChange] } = await client.call("changes.list", { projectId: made.id, limit: 1 });
+	await client.call("changes.undo", { id: undoOfChange.id });
+	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, false, "the pending card's before-value holds again");
+	await assert.rejects(client.call("needs.answer", { id: undoCard.id, answer: { kind: "reach", allow: true } }), { message: ASKED_CHANGED }, "the same Undo must still be pending, even when its before-value holds again");
+	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, false);
+	step("an old widening Undo card cannot replay an Undo already taken, even after the setting returns to its before-value");
 
 	// A stored team that cannot be read (a restored or damaged document: its switches left out), the preview off.
 	await stop(running);
