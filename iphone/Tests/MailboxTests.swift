@@ -591,7 +591,7 @@ struct MailboxTests {
         let phone = try await Self.phone()
         defer { phone.end() }
         phone.paired.mac.stop()
-        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, refusePuts: "mailbox-full"))
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, failChannelSends: true, refusePuts: "mailbox-full"))
         let (connection, mailbox) = try Self.connection(phone, relay: relay)
         let stop = try phone.outbox.add("abort", ["id": 1])
         connection.start()
@@ -921,7 +921,7 @@ struct MailboxTests {
         let widening = try phone.outbox.add("needs.answer", ["id": "n-\(marker)", "answer": ["kind": "reach", "allow": true]])
         #expect(!message.widens && widening.widens)
 
-        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false))
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, failChannelSends: true))
         let (connection, _) = try Self.connection(phone, relay: relay)
         connection.start()
         defer { connection.stop() }
@@ -1021,7 +1021,7 @@ struct MailboxTests {
         let phone = try await Self.phone()
         defer { phone.end() }
         phone.paired.mac.stop()
-        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, holdPuts: true))
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, failChannelSends: true, holdPuts: true))
         let (connection, _) = try Self.connection(phone, relay: relay)
         let item = try phone.outbox.add("abort", ["id": 1])
         connection.start()
@@ -1097,7 +1097,7 @@ struct MailboxTests {
         let phone = try await Self.phone()
         defer { phone.end() }
         phone.paired.mac.stop()
-        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, holdLeave: true))
+        let relay = MailboxRelay(MailboxRelay.Script(macOnline: false, failChannelSends: true, holdLeave: true))
         let (connection, mailbox) = try Self.connection(phone, relay: relay, leaveWithin: .seconds(3))
         connection.start()
         #expect(await Wait.until { relay.takes.withLock { $0 } >= 1 })

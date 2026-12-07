@@ -247,6 +247,8 @@ This table is decision 2's one place. It is the content of the three device list
 
 **What a phone may send is decided by what a request does, not by its name.** `needs.answer` and `inbox.decide` that allow a merge, a release, a deletion, a start past a limit, or any change that [projects.md 7.1](projects.md#71-every-setting-classed) counts as widening are placed with the request that does the same thing by hand. So approving an agent's request to merge is exactly as possible from a phone as merging, no more.
 
+The requests leads and teams add ([projects.md 15](projects.md#15-teams)), none built yet, are placed in a table of their own, in [4.6](#46-teams-not-built-yet), until each piece that adds one moves its row into this table.
+
 | Requests | From a phone, in an open session | Mailbox |
 |---|---|---|
 | **Reading**: `engine.info`, `engine.lag`, `conversation.open`, `.older`, `.close`, `conversations.shown`, `search`, `submission.get`, `background.output`, `changes.list`, `github.refresh`, `github.diff`, `github.unknown`, `needs.list`, `projects.list`, `projects.watch`, `projects.restoreConversation` with `dryRun`, `work.list`, `worktree.suggest`, `branches.refresh`, `limits.refresh`, `settings.getCompaction`, `local.status`, `conversation.image`, `conversation.export`, `presented.list`, `presented.picture` | yes | |
@@ -382,6 +384,88 @@ So:
 - **Whatever the session**: every App Intent sets `authenticationPolicy` to `.requiresAuthentication`, so Siri and Shortcuts do nothing on a locked phone,[^intentauth] and an intent that sends a request asks Face ID as opening the app does; widgets on the Lock Screen and in StandBy mark their content `privacySensitive`; the Mac suspends a device after five refused presence signatures or attaches in ten minutes.
 
 **What was not taken, and what that leaves open.** The reading recommended Face ID to open each session *and* again for the risky answers inside it (the rows of 4.2 that widen reach). The owner chose the first alone. So within an open session everything a phone may send is one tap. A phone taken from the person's hand while pi² is open, or within a minute of leaving it, can until the session ends approve any waiting command, merge, change agents' settings, start past a limit, and message agents with Full access, with no further check. The Mac notifies the person of every widening request a device sends ([4.4](#44-the-devices-log)), and keeps `agents.allowEverything` on to itself, pending question 5; the rest is the cost of the choice, said plainly here and in [section 11](#11-what-the-mac-cannot-check).
+
+### 4.6 Teams (not built yet)
+
+*Not built yet. Leads and teams are [projects.md 15](projects.md#15-teams); this is what a paired phone may send of them, what it is sent, and the pairs of Mac and phone pieces. Everything here is behind the teams preview ([projects.md 15.2](projects.md#152-the-preview-switch)), off by default. Piece N is issue #(1370 + N). This first part covers the requests of pieces 1 to 13; the rest are placed by the contract's second part ([projects.md 15.18](projects.md#1518-what-the-second-part-adds)).*
+
+**Parity is the rule.** The phone shows and does everything the Mac does of teams, at the same time, but for the exceptions below. A release carries a piece and its phone pair together; until both are in, they stay behind the preview. On the phone, every screen of teams reads `preview` from the `teams` event and shows nothing of teams while it is false.
+
+**The exceptions**, each the Mac's alone, the two of decision 13:
+
+1. Saying a connected tool reads only the person's own data (`teams.setOwnData` with `ownData: true`, piece 16), as turning on Allow everything is (decision 13 of [projects.md 15.1](projects.md#151-words-and-what-the-owner-decided)). Taking that back narrows, and a phone may send it.
+2. The side chat, until #1364 (decision 13); what a side chat reads of the tree is the Mac's too.
+
+The teams preview itself is no exception: a phone turns it on and off as the Mac does (the owner's answer 1 of [projects.md 15.16](projects.md#1516-questions-for-the-owner), 7 December 2026: "we build it for the phone as we build it for the Mac"). Piece 2b places both rows; piece 35 builds the phone's switch, in the phone's Settings.
+
+A page an agent presented stays a picture on the phone, as today ([5.7](#57-what-is-never-sent-to-a-phone)).
+
+#### What a phone may send: teams (not built yet)
+
+Each row's request is placed in `answers.ts`'s device lists by the piece that adds its handler, with its bounds, its line in the devices' log and a test in `engine/test/devices.ts` of its refusal from a device where its row refuses it, as [4.1](#41-from-the-app-or-from-a-paired-device) says; that piece is protected, and moves the row into 4.2's table. The rows of [4.2](#42-what-a-device-may-send) keep their meaning: "widens" means the Mac notifies the person of it ([4.4](#44-the-devices-log)) and, from the mailbox, it waits an hour, not a day.
+
+Every row is sent over a channel only, none from the Outbox, unless its Mailbox column says otherwise. "Widens" is `"face"` in `deviceMay`. A team, a list or a wake-up the device may not see (`deviceSees`, [projects.md 15.13](projects.md#1513-the-phone)) is refused, and logged, exactly as one that does not exist.
+
+| Request, with its parameters | Row of 4.2 | From a phone, in an open session | Widens | Mailbox | Its line in the devices' log (`summarize`) | Piece |
+|---|---|---|---|---|---|---|
+| `teams.list {}` | Reading | yes; its answer through the projection below | no | no | none: reading is not logged | 2b (2a's function) |
+| `teams.setPreview { on: false }` | Changes that narrow | yes | no | no | "Turned the teams preview off" | 2b (2a's function) |
+| `teams.setPreview { on: true }` | Changes that widen (the owner's answer 1): it offers agents a new tool | yes, in the session Face ID opened; the Mac notifies the person ([4.4](#44-the-devices-log)) | yes | no | "Turned the teams preview on" | 2b (2a's function); the phone's switch, 35 |
+| `teams.startFresh { teamId, conversation, lead }` | Changes that narrow, or are the person's ordinary acts, as `projects.startFresh` is (the design's table put it under Messages, starts and stops: both rows are channel-only and neither widens, so only the row's name differs) | yes, with **both** `conversation` and `lead`, as the phone's confirmation was shown them: without both, refused by its row, "Start Fresh from a phone needs the conversation and the lead it showed you." (the Mac's app may send neither, [projects.md 15.4](projects.md#154-requests-and-events)) | no | no | "Started a fresh conversation with team t-3f2a9c (project p-6f0c1a)" | 3 |
+| `wakeups.save { wakeup }` | Changes that widen, a command check among them (decision 8): it stores the wake-up and puts its card, which the person then allows | yes; the Mac notifies the person | yes | no | "Saved wake-up u12 of team t-3f2a9c (project p-6f0c1a)", or "Made a wake-up of team t-3f2a9c (project p-6f0c1a)" for a new one | 10 |
+| `wakeups.turnOff { id }` | Changes that narrow | yes | no | no | "Turned wake-up u12 of team t-3f2a9c off (project p-6f0c1a)" | 10 |
+| `wakeups.delete { id }` | Changes that narrow | yes | no | no | "Deleted wake-up u12 of team t-3f2a9c (project p-6f0c1a)" | 10 |
+| `wakeups.runNow { id }` | Messages, starts and stops, as `schedules.runNow` | yes | no | no | "Ran wake-up u12 of team t-3f2a9c now (project p-6f0c1a)" | 10 |
+| `wakeups.runNow { id, confirmLimit }` | Answers that widen | yes; the Mac notifies the person | yes | no, as `schedules.runNow` | "Ran wake-up u12 of team t-3f2a9c now, past the project's limit (project p-6f0c1a)" | 10 |
+| `schedules.save { schedule }` naming a lead; `schedules.runNow { id, confirmLimit? }` of a lead's schedule | as 4.2 has them today: Changes that widen; Messages, starts and stops, and with `confirmLimit` Answers that widen | as today (a device is the person: "the person's alone" keeps scripts out, not phones) | as today | no | as today | 10 (its row for a lead's `schedules.runNow` reads the predicate of [projects.md 15.4](projects.md#154-requests-and-events)) |
+| `work.list { projectId, list?, states? }` | Reading | yes | no | no | none | 6 (no device change) |
+| `work.create { projectId, list?, title, text?, tier? }` | Changes that narrow, or are the person's ordinary acts | yes | no | no | today's line, the list named by its id: "(Shop › list t-3f2a9c)", or a repository's `owner/name` | 6; the line is piece 2b's |
+| `work.act { projectId, list?, id, action, text?, title?, tier?, agentId?, task?, as?, worktree?, from? }` (the parameters `work.act` takes today, `work.ts`, and `list`) without `confirmLimit` | Changes that narrow, or are the person's ordinary acts | yes | no | no | as above | 6; piece 2b's line |
+| `work.act { projectId, list?, id, action: "assign", agentId, task?, title?, worktree?, from?, confirmLimit }` | Answers that widen (`pastALimit`, as today) | yes; the Mac notifies the person | yes | no | as above, "past a limit" | 6; piece 2b's line |
+| `github.refresh { projectId, list? }`, `github.diff { projectId, number, list? }`, `github.unknown { projectId, list? }` | Reading | yes | no | no | none | 7 (no device change) |
+| `github.show { projectId, number, pull? }` | Reading, as pull request #1438 makes it (#1363, open at `ab2b1d73`: by the project, the number and `pull` alone, its row refusing any other parameter; at most 30 a minute; `gh`'s troubles in fixed words). **#1438 is a prerequisite of piece 7**: until it merges, `github.show` is the Mac's alone (`MAC_ONLY`, "not named in 4.2's table") | yes, once #1438 has merged | no | no | none | as #1438 |
+| `github.show { projectId, number, pull?, list }` | Reading, once piece 7 widens #1438's row to take `list` as a short text, whatever it names; the handler then refuses a list the device does not know or may not see with "Unknown list: <list>", the same words for both, before any GitHub read (15.13's `deviceSeesIn`) | yes, from piece 7 on; before it, refused by the row, as any other parameter is | no | no | none | 7 (**protected**; after #1438) |
+| `github.merge { projectId, number, list? }` | Changes that widen | yes; the Mac notifies the person | yes | no | "Merged #91 (Shop › acme/shop-api)" | 7; piece 2b's line |
+| `github.sendBack { projectId, number, reason, list? }` | Changes that narrow, or are the person's ordinary acts | yes | no | no | as today, the list named | 7; piece 2b's line |
+| `github.settle { projectId, intent, happened: true, list? }` | Changes that narrow, or are the person's ordinary acts | yes | no | no | as today, the list named | 7; piece 2b's line |
+| `github.settle { projectId, intent, happened: false, list? }` | Changes that widen (the write is made again) | yes; the Mac notifies the person | yes | no | as today, the list named | 7; piece 2b's line |
+
+Every `github.*` request above with a `list` the device does not know or may not see is refused by its handler, before any GitHub read or write, with "Unknown list: <list>", never by its row, whose refusal ("This can be done only on the Mac…") would tell a hidden list from an absent one. The `github` event's `lists` reach a device with #1438's fixed words for `gh`'s troubles, as its `projects` do (piece 7 makes #1438's sanitizer walk both).
+
+| Request, with its parameters | Row of 4.2 | From a phone, in an open session | Widens | Mailbox | Its line in the devices' log (`summarize`) | Piece |
+|---|---|---|---|---|---|---|
+| `inbox.decide { id, decision }` to an approval with `askedIn` | Answers: `once` or `deny` with no project switch, or with the switch to start agents or file and close work; Answers that widen: `always`, `rule`, or `once` past a widening switch (`approvalAnswer`) | yes; the Mac notifies the person of what widens | as today | yes: a day, or an hour for what widens | today's line | 13 (no device change; `askedIn` is a known member from piece 2b, [projects.md 15.15](projects.md#1515-decisions-amended-kept-and-made) T31) |
+| `inbox.answer { id, text }` to a question with `askedIn` | Answers | yes | no | yes, a day | today's line | 13 (no device change) |
+| `needs.answer { id, answer }` to an item with `askedIn`, `answer` a `NeedAnswer` ([projects.md 3.9](projects.md#39-needs-you-pi2needs-and-the-inbox)) | by the answer's kind, as today (`deviceMay`'s row for `needs.answer`) | as today | as today | yes, a day or an hour | today's line | 13 (no device change) |
+| `conversation.fork { id, entryId }` of a conversation holding outside text | Changes that widen, as today | refused inside the fork's own commit, on every path alike ([projects.md 15.9](projects.md#159-watchers-and-text-from-outside)): "This conversation holds text from outside the project, so it cannot be forked: a fork would read it with tools." | — | no | today's line, refused | 11 (no device change) |
+
+- **Bounds** (#940): `wakeups.save`'s `wakeup.words` is at most 20,000 characters and `wakeup.title` 200, listed in `TEXTS_WITH_FACE_ID`; its `wakeup.spec` counts among the other 65,536. `teams.startFresh`, `teams.setPreview`, `teams.list`, `wakeups.turnOff`, `wakeups.delete` and `wakeups.runNow` carry no long text.
+- **Conversation parameters** (`DEVICE_CONVERSATION_PARAMS`): each new request a phone may send is declared, since a method with no entry is refused: `teams.list`, `teams.setPreview`, `teams.startFresh`, `wakeups.save`, `wakeups.turnOff`, `wakeups.delete` and `wakeups.runNow` with `[]` (`teams.startFresh`'s `conversation` is a check, as `projects.startFresh`'s is, and names no conversation to act on). A request that names an open side chat is refused before its handler, as 4.2 says, whatever it is.
+- **What the log names.** The lines teams add name a team ("team t-3f2a9c", its id cut to six characters), a list kept by pi² ("list t-3f2a9c"), a wake-up ("u12") and a project ("project p-6f0c1a") by id, and a repository by GitHub's `owner/name`, never by a name or title an agent may have supplied, a lead's name among them ([projects.md 15.9](projects.md#159-watchers-and-text-from-outside), "Names too"), and only through `deviceSees`; a team, list or wake-up the device may not see is named by the id it sent, cut as any text a device sent is, as an unknown one is. So the line is the same whether it does not exist or may not be seen, and it is made before the handler, as every line is.
+- **Each piece that adds or changes a request a phone may send is protected**: in pieces 1 to 13, pieces 2b (#1462; 2a, #1372, places nothing for a device), 3, 7 and 10, one at a time in wave order, through `answers.ts`, `devices.ts` and `engine/test/devices.ts`. Pieces 6, 11 and 13 change no device file: their requests' rows do not change, the log's lines that name a list are piece 2b's, and so is `askedIn`'s place among an approval's members in `pushes.ts` ([projects.md 15.15](projects.md#1515-decisions-amended-kept-and-made), T10, T31).
+- **Placed by the second part**: `teams.make`, `teams.set` when it widens, `teams.restore`, `teams.join` (Changes that widen, the Mac telling the person; a folder only one the Mac offers, checked again); `teams.set` when it narrows, `teams.remove` (Changes that narrow); `teams.pause`, `teams.resume` (Messages, starts and stops); `needs.answer` to a proposal (file, edit, drop) or allowing a proposed team rule (Answers); allowing a proposed lead, a wake-up's card or a check's card (Answers that widen); `teams.setOwnData` (exception 1). Writing to a lead is `submit` to its conversation, as today, the mailbox included.
+
+#### What a phone is sent of teams
+
+- **The `teams` event** ([projects.md 15.4](projects.md#154-requests-and-events)), added to `TO_A_DEVICE` (`remote.ts`) by piece 2b, and `teams.list`'s answer, both through one projection, `teamsForDevice` in `forDevice`, then masked as every line is: the teams a device may see (`deviceSees`, applied to every nested reference too: `members`, hand-offs, messages and reports, and the teams fields of `library`, the conversation state, `needs` and the `lists` of `work` and `github`, each left out where it names what the device does not see or what cannot be resolved; [projects.md 15.13](projects.md#1513-the-phone)), their members and settings, and the parts later pieces add, hand-offs and their messages, watchers' reports to the person, wake-ups, proposals and what leads answered for the person among them. The projection: a wake-up's `spec` is replaced by its kind's `forDevice(spec)`, names alone (a server's, a tool's, an endpoint's; never an argument, a command line or a path), and nothing until a kind gives one; a run's failure and why a wake-up is off by fixed words of their kind, never the raw reason; a watcher's reasons name a tool server by its name only, as [5.7](#57-what-is-never-sent-to-a-phone) sends servers. Masking finds key shapes and known secrets; it is no such projection, and is applied after it.
+- **What events already sent gain** ([projects.md 15.4](projects.md#154-requests-and-events)): `work`'s and `github`'s `lists`, `wakes`' new kinds and holds, `needs`' `askedIn`, `library`'s and the conversation state's `lead` and `team`. Each is absent for a project with no team, so an older phone reads what it reads today; the phone's types read each as optional, and an unknown `kind` or `why` as text, as `WakeItem` and `WakeHold` do now.
+- **Leads' and watchers' conversations** are conversations: sent as their transcripts hold them, masked, as every conversation is. A watcher's holds the outside text it read; a proposal's and a watcher's report's words are in the `teams` event. They are the person's to read and to look over, on the phone as on the Mac, and they reach no agent through the phone.
+- **Never sent**: `pi2.teams`'s `ownData`, which is in no event; and anything [5.7](#57-what-is-never-sent-to-a-phone) keeps from a phone today.
+- **Notifications** say who asks ("Web › Forge needs approval") once piece 25 is built; until then, as [section 7](#7-notifications) has them.
+
+#### Each Mac piece and its phone pair
+
+| Mac pieces | Its phone pair | The phone's folder |
+|---|---|---|
+| 2 (the `teams` event), 5, 28 (the tree and Teams tab) | 35: types, the Teams screen, Now by team | `iphone/Sources/Teams/`, `Hub/`, `PiModels`'s `Teams.swift` |
+| 3, 9, 12, 14, 27, 31 (a lead's conversation, hand-offs, catch-up) | 36: a lead's page, its conversation and earlier ones; Pause, Remove, Restore | `Teams/Lead/` |
+| 4, 10, 11, 15 to 19, 26, 29, 30 (switches, wake-ups, checks, watchers, making and joining) | 37: making, editing, joining; switches, wake-ups and checks | `Teams/Edit/` |
+| 13, 20, 25, 32 (who asks, both look-over routes, pushes) | 38: who asks, both look-over routes, notifications (protected: the phone's notification code is the owner's) | `Needs/`, `Notifications/` |
+| 6, 7, 8, 33 (lists, GitHub, worktrees) | 39: Work and Branches by team | `Work/` |
+| 21 to 24, 34 (lifecycle, loops, spending, rules and notes) | 40: Pause All, loop notices, Rules and Notes by team, Dashboard and Usage per agent | `Usage/`, `Dashboard/`, `Board/` |
+| 41: one demo for both clients | itself | the demo's script and recording, piece 41's alone |
+
+On the phone, `Teams/` has one folder per screen, so phone pieces of one wave share no file; `PiModels`'s teams types are piece 35's, and a later piece adds the fields it reads beside them.
 
 ## 5. Transport
 
