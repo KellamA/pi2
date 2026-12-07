@@ -82,7 +82,7 @@ import { shownToTheDevice, toldTheDevice } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
-import { githubExtraPages } from "../src/remote.ts";
+import { GITHUB_READ_UNDER_WAY, githubExtraPages, githubFailedPages } from "../src/remote.ts";
 import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
@@ -3814,7 +3814,7 @@ const ghShim = join(work, "gh-1363");
 // With `<state>.diag` there, every gh fails saying what it holds, as gh says its own diagnostics.
 writeFileSync(
 	ghShim,
-	`#!/bin/sh\nif [ -f '${ghState}.diag' ]; then cat '${ghState}.diag' >&2; exit 1; fi\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`,
+	`#!/bin/sh\nif [ -f '${ghState}.diag' ]; then cat '${ghState}.diag' >&2; exit 1; fi\nif [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`,
 	{ mode: 0o755 },
 );
 {
@@ -6140,16 +6140,22 @@ try {
 		const relayAddress = app.devicesEvents.at(-1).relay;
 		assert.deepEqual((await remote.call("remote.state", { relay: { available: false, state: "off", why: "the check's", registered: "here", address: relayAddress } })).result, {});
 		({ device: jo.id } = await app.call("devices.pairConfirm", { digits: (await claimIn(jo)).digits }));
+		// A third, whose window of GitHub reads is untouched when it is held (#1363's security read).
+		const kai = new Phone("Kai's iPhone");
+		({ device: kai.id } = await app.call("devices.pairConfirm", { digits: (await claimIn(kai)).digits }));
 		assert.deepEqual((await remote.call("remote.state", { relay: { available: false, state: "stopped", why: "the relay refused, saying update-required", refused: "update-required" } })).result, {});
-		const attachJo = async () => {
+		const attachAs = async (who: Phone) => {
 			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
 			const binding = randomBytes(32);
-			const opened = (await remote.call("remote.attach", { attach: jo.attach({ pairing: remote.pairing, challenge, binding }), binding: b64url(binding), path: "relay" })).result.session as string;
-			await until("Jo's greeting", () => remote.sessionLines.get(opened)?.some((line) => line.event === "device"));
+			const opened = (await remote.call("remote.attach", { attach: who.attach({ pairing: remote.pairing, challenge, binding }), binding: b64url(binding), path: "relay" })).result.session as string;
+			await until(`${who.name}'s greeting`, () => remote.sessionLines.get(opened)?.some((line) => line.event === "device"));
 			return opened;
 		};
+		const attachJo = () => attachAs(jo);
 		let joSession = await attachJo();
 		const askJo = (method: string, params: Record<string, unknown> = {}) => remote.inSession(joSession, method, params);
+		const kaiSession = await attachAs(kai);
+		const askKai = (method: string, params: Record<string, unknown> = {}) => remote.inSession(kaiSession, method, params);
 		const byMailbox = async (from: Phone, method: string, params: Record<string, unknown>) => {
 			const item = from.item(remote.pairing, method, params);
 			const before = remote.events.length;
@@ -6204,6 +6210,11 @@ try {
 		writeFileSync(`${ghState}.diag`, "HTTP 403: Resource protected by SAML enforcement (https://ghe.internal.example/orgs/x) see /Users/someone/.config/gh/hosts.yml");
 		assert.equal((await show({ projectId: widgets.id, number: 7, pull: true })).error, GITHUB_TROUBLE.refused, "GitHub's refusal, in fixed words");
 		rmSync(`${ghState}.diag`);
+		// What gh printed that is not JSON, holding an address: the parse's error can quote it, so it is said in fixed words.
+		writeFileSync(`${ghState}.stdout`, "https://ghe.internal.example/legacy-api has moved; see /Users/someone/notes.txt\n");
+		assert.equal((await show({ projectId: widgets.id, number: 3 })).error, GITHUB_TROUBLE.unclear, "an answer that is not JSON, in fixed words");
+		rmSync(`${ghState}.stdout`);
+		await until("engine.log keeps the parse's own words", () => /remote: a device's github\.show failed:.*JSON/.test(engineLog));
 		assert.ok(!/ghe\.internal|\/Users\/someone/.test(JSON.stringify(remote.sessionLines.get(session)!.slice(troubleFrom))), "neither the address nor the path reached the phone");
 		await until("engine.log keeps what gh said", () => /remote: a device's github\.show failed:.*ghe\.internal\.example/.test(engineLog));
 		// A number that is not one never reaches gh, whatever it holds.
@@ -6229,6 +6240,29 @@ try {
 		assert.equal(githubExtraPages({ item: { notes: new Array(100), result: "Done" } }), 1, "and the comment its result came from makes 101");
 		assert.equal(githubExtraPages({ pull: { findings: new Array(250), failingChecks: new Array(101) } }), 3, "a pull request's lists, each by itself");
 		assert.equal(githubExtraPages({ item: { notes: new Array(100_000) } }), GITHUB_READS_PER_MINUTE, "one read charges a whole window at most");
+		// One read at a time for a device, and a read that fails charged for how long it ran (#1363's security read): Kai's
+		// read held in gh, a second of Kai's is refused at once (counted as one); the first, failed after four and a half
+		// seconds (the engine's clock is its own: no time can be handed it), counts 1 + 2 at least.
+		assert.deepEqual([githubFailedPages(1_999), githubFailedPages(2_000), githubFailedPages(4_500), githubFailedPages(1e9)], [0, 1, 2, GITHUB_READS_PER_MINUTE]);
+		const unheld = readFileSync(ghState, "utf8");
+		writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "issue view 3 ", when: "before", name: "kai" } }));
+		const heldRead = askKai("github.show", { projectId: widgets.id, number: 3 });
+		const heldPid = Number(await until("Kai's read held in gh", () => existsSync(`${ghState}.blocked.kai`) && readFileSync(`${ghState}.blocked.kai`, "utf8").trim()));
+		const whileHeld = await Promise.race([askKai("github.show", { projectId: widgets.id, number: 3 }), new Promise((resolve) => setTimeout(() => resolve({ error: "held as well" }), 10_000))]);
+		// Held too (the guard gone), it would wait in gh for good: both are let go before the test says so.
+		if ((whileHeld as { error?: string }).error === "held as well") writeFileSync(`${ghState}.release.kai`, "");
+		assert.equal((whileHeld as { error?: string }).error, GITHUB_READ_UNDER_WAY, "a second read while the first runs, refused at once");
+		await new Promise((resolve) => setTimeout(resolve, 4_500));
+		process.kill(heldPid, "SIGKILL");
+		assert.equal((await heldRead).error, GITHUB_TROUBLE.unclear, "the first, failed part way, answered");
+		writeFileSync(ghState, unheld);
+		rmSync(`${ghState}.blocked.kai`, { force: true });
+		let kaiLeft = 0;
+		for (let reply = await askKai("github.show", { projectId: bare.id, number: 3 }); reply.error !== TOO_MANY_GITHUB_READS; reply = await askKai("github.show", { projectId: bare.id, number: 3 })) {
+			assert.match(reply.error ?? "", /no repository attached/);
+			kaiLeft++;
+		}
+		assert.ok(kaiLeft <= 30 - 1 - 1 - 2, `${kaiLeft} left: the held read, the one refused while it ran, and at least 2 for the time the first ran`);
 		assert.equal((await app.call("github.show", { projectId: widgets.id, number: 3 })).item.id, 3, "and the Mac is not counted");
 		step(`from the phone: an issue and a pull request of the project's own repository read whole, masked, unlogged; refused with a repository, an address, a path or arguments beside them, by mailbox, for a project with none, and past ${GITHUB_READS_PER_MINUTE} a minute`);
 
@@ -6347,6 +6381,7 @@ try {
 		joSession = await attachJo();
 		assert.ok((await askJo("engine.info")).result, "opened again with Face ID");
 		await app.call("devices.revoke", { device: jo.id });
+		await app.call("devices.revoke", { device: kai.id });
 		for (const [method, params] of eachRow) assert.equal((await askJo(method, params)).error, OPEN_WITH_FACE_ID, `${method} from a phone unpaired`);
 		for (const [method, params] of eachRow) assert.equal((await remote.inSession("s_no-such-session", method, params)).error, OPEN_WITH_FACE_ID, `${method} outside any session`);
 		step(`from a phone locked, unpaired or with no session, none of #1363's rows is taken: ${eachRow.map(([method]) => method).join(", ")}`);

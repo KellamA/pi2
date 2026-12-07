@@ -1326,13 +1326,30 @@ export const GITHUB_TROUBLE: Readonly<Record<string, string>> = {
 };
 
 /**
- * A device's `github.show` that failed: a failure of `gh` in GITHUB_TROUBLE's words, said in engine.log with what `gh`
- * said; the engine's own words (no repository attached, an unknown project, issue or pull request) as they are.
+ * The refusals of a device's `github.show` passed on as they are, by an explicit list (#1363's security read): those
+ * the handler words for what the phone sent (a number that is not one, a project unknown or with no repository, an
+ * issue or pull request GitHub does not have), and remote.ts's own for its budget. Nothing in them is what gh printed.
+ */
+const GITHUB_SHOW_OWN_WORDS: readonly RegExp[] = [
+	/^number must be a pull request's number$/,
+	/^projectId must be a project's id$/,
+	/^Unknown project: /,
+	/^This project has no repository attached\.$/,
+	/^Unknown work item: #\d+$/,
+	/^There is no pull request #\d+ in [A-Za-z0-9-]+\/[A-Za-z0-9._-]+\.$/,
+];
+
+/**
+ * A device's `github.show` that failed: its own words where GITHUB_SHOW_OWN_WORDS or the budget's name them; a failure
+ * of `gh` in GITHUB_TROUBLE's words by its kind; and anything else (a parse of what gh printed that failed, which can
+ * quote it) in GITHUB_TROUBLE's `unclear` words. What it was is said in engine.log.
  */
 function githubShowRefusal(error: unknown): { error: string } {
-	if (!(error instanceof GhError)) return refusal(error);
-	log("remote: a device's github.show failed:", error.message);
-	return { error: GITHUB_TROUBLE[error.kind] ?? GITHUB_TROUBLE.unclear! };
+	const message = error instanceof Error ? error.message : String(error);
+	const own = message === TOO_MANY_GITHUB_READS || message === GITHUB_READ_UNDER_WAY || GITHUB_SHOW_OWN_WORDS.some((words) => words.test(message));
+	if (own && !(error instanceof GhError)) return { error: message };
+	log("remote: a device's github.show failed:", message);
+	return { error: (error instanceof GhError ? GITHUB_TROUBLE[error.kind] : undefined) ?? GITHUB_TROUBLE.unclear! };
 }
 
 /** The `github` event for a device: each project's trouble in GITHUB_TROUBLE's words by its state, never `gh`'s own. */
@@ -1411,11 +1428,49 @@ export function githubExtraPages(result: unknown): number {
 	return Math.min(extra, GITHUB_READS_PER_MINUTE);
 }
 
+/** How long a failed read is taken to have paged for each request it is charged for beyond its first: two seconds. */
+const FAILED_READ_PAGE_MS = 2_000;
+
+/**
+ * What a device's `github.show` that failed is charged beyond the one read it was counted for, with no answer to count
+ * pages from (#1363's security read): one for each whole two seconds it ran, at most a whole window, so that a read that
+ * paged through a long item and then failed is not free. An estimate that only ever makes the budget stricter.
+ */
+export function githubFailedPages(ms: number): number {
+	return Math.min(Math.max(0, Math.floor(ms / FAILED_READ_PAGE_MS)), GITHUB_READS_PER_MINUTE);
+}
+
+/** What a device is told of a `github.show` while another of its own is still being read. */
+export const GITHUB_READ_UNDER_WAY = "Your Mac is still reading an issue or pull request for this iPhone. Try again in a moment.";
+/** The devices with a `github.show` under way now, across all their sessions. */
+const githubReading = new Set<string>();
+
+/**
+ * A device's `github.show`, `read`, once it was counted (`githubReadCounted`), and then charged (#1363's security read):
+ * one at a time for a device, across its sessions, a second refused at once in GITHUB_READ_UNDER_WAY's words (counted
+ * as one read); once read, for the pages its answer shows it cost (`githubExtraPages`); failed, for how long it ran
+ * (`githubFailedPages`). A read under way cannot be stopped part way, so with the three together the most a device
+ * makes the Mac ask of GitHub in a minute is the window's 30 reads and the one read that overran it.
+ */
+async function githubShowFor<T>(device: string, read: () => Promise<T>): Promise<T> {
+	if (githubReading.has(device)) throw new Error(GITHUB_READ_UNDER_WAY);
+	githubReading.add(device);
+	const began = performance.now();
+	try {
+		const result = await read();
+		githubPagesCharged(device, githubExtraPages(result));
+		return result;
+	} catch (error) {
+		githubPagesCharged(device, githubFailedPages(performance.now() - began));
+		throw error;
+	} finally {
+		githubReading.delete(device);
+	}
+}
+
 /**
  * Charges `device`'s window of GITHUB_READS_PER_MINUTE for `pages` more reads, after one it was counted for came back
- * (`githubExtraPages`): a phone reading long items uses its minute up sooner. A read already under way is not stopped,
- * so the most a phone makes the Mac ask of GitHub in a minute is the window's 30 reads and the pages of the one read
- * that overran it.
+ * (`githubShowFor`): a phone reading long items uses its minute up sooner.
  */
 export function githubPagesCharged(device: string, pages: number, now = performance.now()): void {
 	if (pages <= 0) return;
@@ -1559,9 +1614,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		if (method === "github.show") githubReadCounted(deviceId);
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
-		const result = await handler(params as Params, client);
-		// What the read must have cost GitHub beyond its first page, charged now it is in hand (#1363's security read).
-		if (method === "github.show") githubPagesCharged(deviceId, githubExtraPages(result));
+		// A device's read of an issue or pull request: one at a time, and charged for what it cost (#1363's security read).
+		const result = method === "github.show" ? await githubShowFor(deviceId, () => handler(params as Params, client)) : await handler(params as Params, client);
 		if (logged) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;
