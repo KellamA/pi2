@@ -5707,9 +5707,10 @@ try {
 			return { before, reply: await remote.call("remote.mailboxIn", { device: phone.id, id, item }) };
 		};
 		const receipts = (before: number) => remote.events.slice(before).filter((event) => event.kind === "mailboxOut");
-		const aborted = phone.item(remote.pairing, "abort", { id: 987_654 });
+		// A malformed target still fails in the handler. The valid, absent target is refused at the gate above.
+		const aborted = phone.item(remote.pairing, "abort", { id: "not a conversation number" });
 		const failed = await leave(aborted);
-		assert.deepEqual(failed.reply.result, { taken: true, outcome: "failed" }, "an abort of no conversation is taken, and failed");
+		assert.deepEqual(failed.reply.result, { taken: true, outcome: "failed" }, "an abort with a malformed target is taken, and failed");
 		const receipt = await remote.event("mailboxOut", failed.before);
 		assert.equal(receipt.device, phone.id);
 		assert.equal(receipt.item.kind, "receipt");
