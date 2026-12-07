@@ -175,7 +175,8 @@ EOF
 # it saw: release-first (the Release build ends once the run has started, the run once the Release build has ended)
 # or tests-first (the run ends once the Release build has started, the Release build once the run has ended). With
 # $T/release-leaves-child the Release build starts a process that outlives it, and with $T/release-leaves-stubborn one
-# that ignores TERM, each writing its pid in $T/release-child-pid. With $T/link-during-build naming a path, the tests'
+# that lives through TERM, writing each TERM it gets in $T/release-child-saw; each writes its pid in
+# $T/release-child-pid once it is ready, which the Release build waits for before it goes on. With $T/link-during-build naming a path, the tests'
 # build makes a link there to $T/elsewhere-log, as another process could while it builds.
 cat >"$T/bin/xcodebuild" <<'EOF'
 #!/bin/bash
@@ -190,8 +191,8 @@ if [[ $1 == build && " $* " == *" -configuration Release "* ]]; then
 	ps -o pgid= -p $$ | tr -d ' ' >"$here/release-group"
 	if [[ -f $here/release-leaves-child ]]; then /bin/sleep 600 & echo $! >"$here/release-child-pid"; fi
 	if [[ -f $here/release-leaves-stubborn ]]; then
-		/bin/bash -c "trap '' TERM; exec /bin/sleep 600" &
-		echo $! >"$here/release-child-pid"
+		HERE=$here /bin/bash -c 'trap "echo TERM >>\"\$HERE/release-child-saw\"" TERM; echo $$ >"$HERE/release-child-pid"; while :; do /bin/sleep 0.1; done' &
+		await release-child-pid
 	fi
 	if [[ -f $here/release-hangs ]]; then echo $$ >"$here/release-pid"; exec /bin/sleep 600; fi
 	if [[ $order == release-first ]] && await tests-started && [[ ! -f $here/tests-ended ]]; then
@@ -226,13 +227,14 @@ if [[ $1 == build || $1 == build-for-testing ]]; then exit "$(cat "$here/build-s
 exit "$(cat "$here/xcodebuild-status" 2>/dev/null || echo 0)"
 EOF
 # sleep: written down, and over at once, the clock moved on by as many whole seconds (none for less than one), or by
-# $T/sleep-seconds.
+# $T/sleep-seconds; with $T/sleep-real, after sleeping that many seconds of real time.
 cat >"$T/bin/sleep" <<'EOF'
 #!/bin/bash
 printf -v line ' %q' "$@"
 printf 'sleep%s\n' "$line" >>"$LOG"
 clock=$(dirname "$LOG")/clock
 step=$(cat "$(dirname "$LOG")/sleep-seconds" 2>/dev/null || echo "${1%%.*}")
+[[ ! -f $(dirname "$LOG")/sleep-real ]] || /bin/sleep "$(cat "$(dirname "$LOG")/sleep-real")"
 echo $(($(cat "$clock") + step)) >"$clock.new" && mv "$clock.new" "$clock"
 EOF
 cat >"$T/bin/nice" <<'EOF'
@@ -906,7 +908,7 @@ release_log=$T/scratch/iphone-build/Logs/iphone-sim-release-build.log
 # after <seconds> of real time, which fails the case and stops what the stand-ins recorded, so that a case that never
 # ends cannot hang the suite. Started with job control, so that the script has INT as its own to handle (one started by
 # & without it inherits INT ignored). With SIGNAL set, it sends that signal to the script half a second after the file
-# of $T that AFTER names is there.
+# of $T that AFTER names is there, or once the script has said AFTER_ERR.
 stop_recorded() {
 	local file
 	for file in release-pid release-child-pid tests-pid boot-pid; do
@@ -930,8 +932,13 @@ run_bounded() {
 	(/bin/sleep "$limit" && touch "$T/watchdog-fired" && kill -KILL -- "-$pid") 2>/dev/null &
 	watchdog=$!
 	if [[ -n ${SIGNAL:-} ]]; then
-		for _ in $(seq 200); do [[ -e $T/$AFTER ]] && break; /bin/sleep 0.1; done
-		[[ -e $T/$AFTER ]] || fail "$AFTER never came, so no $SIGNAL was sent"
+		if [[ -n ${AFTER_ERR:-} ]]; then
+			for _ in $(seq 200); do grep -qF -- "$AFTER_ERR" "$T/err" && break; /bin/sleep 0.1; done
+			grep -qF -- "$AFTER_ERR" "$T/err" || fail "the script never said \"$AFTER_ERR\", so no $SIGNAL was sent"
+		else
+			for _ in $(seq 200); do [[ -e $T/$AFTER ]] && break; /bin/sleep 0.1; done
+			[[ -e $T/$AFTER ]] || fail "$AFTER never came, so no $SIGNAL was sent"
+		fi
 		/bin/sleep 0.5
 		kill "-$SIGNAL" "$pid"
 	fi
@@ -1009,13 +1016,13 @@ run "test when the Release build's output is gone" test pi2-beside --with-releas
 expect_status 1
 expect_err "the Release build's output could not be shown from $release_log"
 clear_marks
-mkdir -p "$(dirname "$release_log")" && : >"$release_log" && chmod 400 "$release_log"
-run "test when the Release build's log cannot be written" test pi2-beside --with-release-build
-expect_status 1
-expect_err "the Release build failed (exit 1)"
-expect_log "xcodebuild test-without-building"
+mkdir -p "$(dirname "$release_log")" && : >"$release_log" && chmod 500 "$(dirname "$release_log")"
+run "test when the Release build's log cannot be made afresh" test pi2-beside --with-release-build
+expect_status 2
+expect_err "cannot make $release_log afresh"
+expect_log "xcodebuild build-for-testing"
 expect_no_log "-configuration Release"
-chmod 600 "$release_log"
+chmod 700 "$(dirname "$release_log")"
 clear_marks
 # A boot given up: the set-up's status, and the Release build's, which had ended, with its output.
 run "shut it down before the boot fails beside a Release build that fails" shutdown pi2-beside
@@ -1069,8 +1076,34 @@ echo 1 >"$T/sleep-seconds"
 run_bounded 60 "test when the boot fails and the Release build beside left a process that ignores TERM" test pi2-beside --with-release-build
 expect_status 1
 expect_err "stopping the Release build beside the tests, which had not ended"
+grep -q TERM "$T/release-child-saw" 2>/dev/null || fail "the process that lives through TERM was sent none"
 expect_gone release-pid release-child-pid
 rm -f "$T/boot-fails" "$T/sleep-seconds"
+clear_marks
+# TERM to the script while it stops what the Release build left running, once the Release build has ended by itself
+# and been waited for: the group is still the script's to stop, and the trap's pass stops it (#1446's third read).
+# Each turn of the stop's wait takes half a second of real time here, so that the TERM lands within it.
+touch "$T/release-leaves-stubborn" "$T/sleep-real"
+echo 1 >"$T/sleep-seconds"
+echo 0.5 >"$T/sleep-real"
+SIGNAL=TERM AFTER_ERR="stopping what the Release build left running" run_bounded 60 \
+	"TERM to test while it stops what the Release build beside left running" test pi2-beside --with-release-build
+expect_status 143
+grep -q TERM "$T/release-child-saw" 2>/dev/null || fail "the process that lives through TERM was sent none"
+expect_out "release build output"
+expect_gone release-child-pid
+rm -f "$T/sleep-seconds" "$T/sleep-real"
+clear_marks
+# A hard link at the log's name, to a file outside the build folder: the log is made afresh, the file left as it was.
+mkdir -p "$(dirname "$release_log")"
+echo "outside, not to be truncated" >"$T/outside-log"
+rm -f "$release_log"
+ln "$T/outside-log" "$release_log"
+run "test with the Release build beside, and its log's name a hard link to a file elsewhere" test pi2-beside --with-release-build
+expect_status 0
+expect_out "release build output"
+[[ $(cat "$T/outside-log") == "outside, not to be truncated" ]] || fail "the file outside was written through its hard link"
+grep -qx "release build output" "$release_log" || fail "the log was not made afresh"
 clear_marks
 # TERM to the script while the tests run and the Release build goes: both stopped, nothing of the case left running.
 touch "$T/release-hangs" "$T/tests-hang"

@@ -526,6 +526,7 @@ xcodebuild_for() {
 # after the tests'.
 release_build=
 release_group=
+release_status=
 release_log=
 tests_run=
 # Refused before anything is built: a link at <derived data>/Release, Logs or the log would send the Release build or
@@ -543,11 +544,15 @@ start_release_build() {
 	check_release_paths
 	mkdir -p -- "$derived_data/Release" "$derived_data/Logs" || die "cannot make $derived_data/Release and $derived_data/Logs"
 	release_log=$derived_data/Logs/iphone-sim-release-build.log
+	# A fresh file, never what was at its name: the name removed, then made anew with noclobber, which fails if anything
+	# is there again. A hard link at the name to a file elsewhere would pass the checks above, and > would truncate it.
+	rm -f -- "$release_log" 2>/dev/null && (set -o noclobber && : >"$release_log") 2>/dev/null ||
+		refuse "cannot make $release_log afresh, for the Release build beside the tests: remove what is there"
 	echo "iphone-sim: the Release build starts beside the tests, in $derived_data/Release; its output follows theirs" >&2
 	# A process group of its own (set -m), so that stopping it reaches the xcodebuild under it and what that started,
 	# and nothing else. Its id is the leader's pid, and this script's own while any process of the group lives.
 	set -m
-	(derived_data=$derived_data/Release && xcodebuild_for build Release ${quiet:+-quiet}) </dev/null >"$release_log" 2>&1 &
+	(derived_data=$derived_data/Release && xcodebuild_for build Release ${quiet:+-quiet}) </dev/null >>"$release_log" 2>&1 &
 	release_build=$!
 	release_group=$release_build
 	set +m
@@ -557,19 +562,24 @@ start_release_build() {
 # fails it. The ordinary end and every catchable early one (a boot or a discovery check given up, INT, TERM) come here.
 finish_release_build() {
 	local mode=$1 first=$2 built shown=1
-	# The group's lifetime, not the leader's: an Xcode child can outlive the xcodebuild under the wrapper.
-	if [[ $mode == stop ]] && kill -0 -- "-$release_group" 2>/dev/null; then
+	# The group's lifetime, not the leader's: an Xcode child can outlive the xcodebuild under the wrapper. The group
+	# stays recorded until it is known gone, so that INT or TERM during its stop finds it in end_beside and stops it
+	# still; a pass that finds the leader waited for and the group gone stops nothing.
+	if [[ $mode == stop && -n $release_build ]] && kill -0 -- "-$release_group" 2>/dev/null; then
 		echo "iphone-sim: stopping the Release build beside the tests, which had not ended" >&2
 		stop_group "$release_group"
 	fi
-	wait "$release_build" 2>/dev/null
-	built=$?
-	release_build=
+	if [[ -n $release_build ]]; then
+		wait "$release_build" 2>/dev/null
+		release_status=$?
+		release_build=
+	fi
 	if kill -0 -- "-$release_group" 2>/dev/null; then
 		echo "iphone-sim: stopping what the Release build left running in its process group" >&2
 		stop_group "$release_group"
 	fi
 	release_group=
+	built=$release_status
 	echo "iphone-sim: the Release build, made beside the tests:"
 	if ! cat -- "$release_log"; then
 		echo "iphone-sim: the Release build's output could not be shown from $release_log" >&2
@@ -602,7 +612,7 @@ end_beside() {
 		stop_pid "$tests_run"
 		tests_run=
 	fi
-	[[ -z $release_build ]] || finish_release_build stop "$status"
+	[[ -z $release_group ]] || finish_release_build stop "$status"
 }
 
 check_text_size() {
