@@ -350,6 +350,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	void told;
 	const system = client.conversations.get(id).items.filter((item: any) => item.kind === "assistant").at(-1).text as string;
 	assert.ok(system.includes(describeScratch(own)), `the system prompt names it: ${system}`);
+	// The words, not the function's own output: an agent read the line as safe for the life of the conversation, and lost what it kept there at a restart (#1344).
+	assert.ok(system.includes("A restart of the Mac empties it too, so anything worth keeping longer belongs in the work list, a note, or the working folder."), `the system prompt says a restart empties it: ${system}`);
 	step("a conversation's commands get a scratch folder of its own, named in the system prompt, kept between commands");
 
 	const subFile = join(scratch, "sub.env");
