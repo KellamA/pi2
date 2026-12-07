@@ -14,6 +14,8 @@ struct SettingsView: View {
     @Environment(\.openRoute) private var openRoute
     @State private var problems = SettingsProblems()
     @State private var coauthorLine = ""
+    /// This iPhone's own log, opened from its section (#1363).
+    @State private var showingLog = false
     @FocusState private var editingLine: Bool
 
     var body: some View {
@@ -28,7 +30,7 @@ struct SettingsView: View {
                         #endif
                     }
                 }
-                SettingsPhoneSection(connection: session.connection, macName: session.macName).id("phone")
+                SettingsPhoneSection(connection: session.connection, macName: session.macName, showingLog: $showingLog).id("phone")
                 SettingsPushSection().id("notifications")
                 #if DEBUG
                 KeychainGroupsDebugSection()
@@ -56,6 +58,15 @@ struct SettingsView: View {
             #endif
         }
         .scrollDismissesKeyboard(.interactively)
+        .navigationDestination(isPresented: $showingLog) { SettingsPhoneLog() }
+        #if DEBUG
+        .task {
+            if SettingsSamples.open == "log", !SettingsSamples.opened {
+                SettingsSamples.opened = true
+                showingLog = true
+            }
+        }
+        #endif
         .navigationTitle("Settings")
         .onAppear { coauthorLine = source.coauthor?.line ?? "" }
         .onChange(of: source.coauthor?.line) { _, line in

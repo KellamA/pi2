@@ -39,7 +39,8 @@ struct SettingsSamples {
 
     static let scroll: String? = ProcessInfo.processInfo.environment["PI2_SETTINGS_SCROLL"]
     static let press: String? = ProcessInfo.processInfo.environment["PI2_SETTINGS_PRESS"]
-    /// `PI2_SETTINGS_OPEN=new` or a schedule's id: the schedule sheet, opened on Schedules once it has drawn.
+    /// `PI2_SETTINGS_OPEN=new` or a schedule's id: the schedule sheet, opened on Schedules once it has drawn; `log`: This
+    /// iPhone's What It Did…, opened from Settings (#1363).
     static let open: String? = ProcessInfo.processInfo.environment["PI2_SETTINGS_OPEN"]
     /// Whether `press` was done, and `open`: each once a launch.
     @MainActor static var pressed = false

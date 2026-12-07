@@ -1652,6 +1652,36 @@ async function logEntries(device: string | null, before: number | undefined, cou
 	return entries.slice(from).reverse();
 }
 
+/**
+ * The entries the Mac logs that are its own acts on a device, not the device's: the person's answer to a new Face ID key.
+ * A device reading its own log is not shown them (#1363).
+ */
+const THE_MACS_OWN: ReadonlySet<string> = new Set(["devices.acceptPresenceKey", "devices.refusePresenceKey"]);
+
+/**
+ * A device's own entries as the device itself is shown them (`devices.selfLog`, `devices.self`; #1363): nothing in
+ * them that it was not told. The Mac's own acts on it (`THE_MACS_OWN`) are left out. An entry the engine writes of its
+ * own (`LOG_OWN`: a pairing, an attach or resume, a suspension, an offer of a Face ID key, a leave) keeps its method,
+ * time, path and outcome, with the summary its method has with nothing named (a pairing taken back names the device it
+ * had replaced) and no `why`: an attach refused for a presence signature no key made and one waiting on the Mac are
+ * told the phone in the same words and logged in two (4.4), and a suspension's reason is the Mac's. Of a request, the
+ * `why` stays only where it is the words the device was answered: a request handled in a session or from the mailbox
+ * (`deviceRequest` and `requestFaulted` in remote.ts, which log `presence: true` and the answer itself, so that an
+ * absent conversation and an open side chat read alike here as on the phone, #1313); a mailbox item refused before it
+ * was opened (`checkRequestItem`, `presence: false`) may not have been answered at all (one taken before is not), so it
+ * is shown without one.
+ */
+export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
+	const shown: DeviceLogEntry[] = [];
+	for (const entry of entries) {
+		if (THE_MACS_OWN.has(entry.method)) continue;
+		const { why, ...rest } = entry;
+		if (LOG_OWN.has(entry.method) && entry.method !== "unknown") shown.push({ ...rest, summary: summarize(entry.method, {}) });
+		else shown.push(entry.presence && why !== undefined ? { ...rest, why } : rest);
+	}
+	return shown;
+}
+
 // ---- What the person at the Mac is told (4.4)
 
 type Notice = { kind: "claim" | "paired" | "widening" | "suspended" | "presenceKey"; device: string | null; text: string; at: number };
@@ -3138,7 +3168,8 @@ export async function checkRequestItem(device: string, item: unknown, approvals:
 	return { method, params, widens: answer === "face" };
 }
 
-// ---- The requests (devices.*), each in FOR_THE_PERSON_SETTINGS but devices.self and devices.forgetSelf (4.1)
+// ---- The requests (devices.*), each in FOR_THE_PERSON_SETTINGS but a device's own: devices.self, devices.selfLog and
+// devices.forgetSelf (4.1)
 
 const deviceId = (params: Params): string => {
 	if (typeof params.device !== "string") throw new Error("device must be a device's id");
@@ -3230,7 +3261,18 @@ export const deviceRequests: Record<string, (params: Params, client: Client) => 
 		const device = pairedDevice(client.device?.id);
 		if (device === undefined) throw new Error("Only a paired device asks this, of itself.");
 		const { id, name, model, system, build, pairedAt, lastSeenAt, lastPath } = device;
-		return { device: { id, name, model, system, build, pairedAt, lastSeenAt, lastPath }, log: await logEntries(id, undefined) };
+		return { device: { id, name, model, system, build, pairedAt, lastSeenAt, lastPath }, log: toldTheDevice(await logEntries(id, undefined)) };
+	},
+	/**
+	 * `{ before? }`: `{ entries }`, a page of the asking device's own entries, newest first, as `devices.log` pages the
+	 * Mac's (#1363). The device is the session's, never one the request names; each entry as `toldTheDevice` makes it.
+	 */
+	"devices.selfLog": async (params, client) => {
+		const device = pairedDevice(client.device?.id);
+		if (device === undefined) throw new Error("Only a paired device asks this, of itself.");
+		const before = params.before;
+		if (before !== undefined && (typeof before !== "number" || !Number.isFinite(before))) throw new Error("before must be a time");
+		return { entries: toldTheDevice(await logEntries(device.id, before)) };
 	},
 	"devices.forgetSelf": async (_params, client) => {
 		const device = pairedDevice(client.device?.id);

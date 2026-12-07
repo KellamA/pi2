@@ -152,8 +152,9 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	"local.download.resume": () => true, // as above
 	"local.download.cancel": () => true, // as above
 	"test-copy.fillProject": () => true, // invokes several of these handlers to build a demo project
-	// Paired devices (iphone.md 3, 4.1): every devices.* request but devices.self and devices.forgetSelf. A command that
-	// could call devices.pairStart would be given the pairing's secret, and one that could confirm would pair a phone.
+	// Paired devices (iphone.md 3, 4.1): every devices.* request but a device's own (devices.self, devices.selfLog,
+	// devices.forgetSelf). A command that could call devices.pairStart would be given the pairing's secret, and one that
+	// could confirm would pair a phone.
 	"devices.watch": () => true, // the `devices` event, with claims and the devices' keys, goes to the app alone
 	// Turning a switch on, or naming the relay; turning one off is open, as turning Allow everything off is.
 	"devices.set": (params) => params.relayAddress !== undefined || Object.values(params).some((value) => value === true),
@@ -247,6 +248,7 @@ const OPEN_TO_ANY = new Set([
 	"test-copy.answerer",
 	"test-copy.fill",
 	"devices.self", // a device's own record and log; refused outside a device session
+	"devices.selfLog", // a device's own log, a page at a time (#1363); refused outside a device session
 	"devices.forgetSelf", // a device unpairing itself; refused outside a device session
 	"pushes.set", // what a device is pushed: its own settings; refused outside a device session (iphone.md 7)
 	"pushes.follow", // which project a device's Live Activity follows; refused outside a device session
@@ -674,6 +676,10 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	// A device's own (4.2's last paragraph).
 	"devices.self": { why: "its own record and log" },
 	"devices.forgetSelf": { why: "it unpairs itself (3.6)" },
+	// #1363: its own entries of the devices' log, a page at a time, as Settings › Devices shows them: the device is the one
+	// that asks (the request names none), and each entry holds only what the device was told (`toldTheDevice`). Reading,
+	// so that reading the log never adds to it.
+	"devices.selfLog": { why: "its own log, a page at a time, never another device's (#1363)", reading: true, params: ["before"] },
 	// What it is pushed (7, #689): its own settings, which widen nothing; read alone when sent with none.
 	"pushes.set": { why: "its own notifications", reading: (params) => Object.keys(params).length === 0 },
 	"pushes.follow": { why: "its own Live Activities" },
@@ -789,6 +795,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"conversations.shown": ["ids"],
 	"devices.forgetSelf": [],
 	"devices.self": [],
+	"devices.selfLog": [],
 	"engine.info": [],
 	"engine.lag": [],
 	"files.preview": ["id"],
@@ -927,7 +934,8 @@ const MAC_ONLY: Record<string, string> = {
 	"test-copy.answerer": "test-copy.*",
 	"test-copy.fill": "test-copy.*",
 	"test-copy.fillProject": "test-copy.*",
-	// Every devices.* request but devices.self and devices.forgetSelf: pairing, and what decides who the person is.
+	// Every devices.* request but a device's own (devices.self, devices.selfLog, devices.forgetSelf): pairing, and what
+	// decides who the person is.
 	"devices.watch": "devices.*",
 	"devices.set": "devices.*",
 	"devices.pairStart": "devices.*",

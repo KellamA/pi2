@@ -34,6 +34,7 @@ enum DemoScript {
         worktrees,      // Script/WorktreeAnswers.swift (#684, #696): worktree.suggest, .create, .remove
         pushes,         // Script/PushAnswers.swift (#1205): pushes.set
         conversationBar, // Script/ConversationBarAnswers.swift (#1358): conversation.export, conversation.configure
+        phoneLog,       // Script/DeviceLogAnswers.swift (#1363): devices.selfLog
     ]
 
     /// The answers by method. Two features answering the same method is a mistake, which the tests catch.

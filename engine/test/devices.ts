@@ -78,6 +78,7 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
+import { toldTheDevice } from "../src/devices.ts";
 import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
@@ -393,6 +394,52 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.notEqual(may("settings.setAgentDefault", { model: demo }), "face", "and it widens nothing, so the Mac is not notified");
 	assert.equal(personOnly("settings.setAgentDefault", { model: demo }), SETTINGS_ONLY_IN_THE_APP, "on the socket it stays the app's alone");
 	step("#1363's settings.setAgentDefault: a logged ordinary act that widens nothing, with a channel; a model in any shape but { provider, modelId } or null, any other parameter and the mailbox refused");
+}
+
+// C. devices.selfLog: reading, so that reading the log never adds to it; `before` its one parameter, never a device.
+{
+	const may = may1363;
+	const channels = channels1363;
+	assert.deepEqual(devicePlacement("devices.selfLog"), { list: "FROM_A_DEVICE", why: "its own log, a page at a time, never another device's (#1363)" });
+	for (const path of channels) {
+		assert.equal(may("devices.selfLog", {}, path), "yes", `its log by ${path}`);
+		assert.equal(may("devices.selfLog", { before: 1_800_000_000_000 }, path), "yes", `an older page by ${path}`);
+	}
+	assert.equal(may("devices.selfLog", {}, "mailbox"), "no", "reading needs a channel");
+	for (const other of [{ device: "dev_other" }, { id: "dev_other" }, { devices: ["dev_other"] }, { all: true }]) assert.equal(may("devices.selfLog", other), "no", `devices.selfLog with ${Object.keys(other)[0]}`);
+	assert.equal(deviceLogged("devices.selfLog", {}), false, "not logged");
+	assert.equal(devicePlacement("devices.log")?.list, "MAC_ONLY", "the Mac's whole log stays the Mac's");
+	assert.equal(may("devices.log", { device: "dev_other" }), "no");
+	step("#1363's devices.selfLog: reading, unlogged, with a channel; `before` its one parameter, another device in any form refused, and the mailbox; devices.log stays the Mac's");
+
+	// A device's own entries as it is shown them: nothing it was not told.
+	const base = { at: 1, device: "dev_a", path: "relay" as const, presence: true };
+	const entries: DeviceLogEntry[] = [
+		{ ...base, method: "conversation.export", summary: "Exported", outcome: "refused", why: UNKNOWN_DEVICE_CONVERSATION },
+		{ ...base, method: "submit", path: "mailbox", summary: "Sent a message", outcome: "refused", why: ITEM_TOO_OLD, presence: false },
+		{ ...base, method: "attach", summary: "Attached", outcome: "refused", why: PRESENCE_BY_NEITHER_KEY, presence: false },
+		{ ...base, method: "attach", summary: "Attached", outcome: "refused", why: PRESENCE_KEY_WAITS, presence: false },
+		{ ...base, method: "suspend", summary: "Suspended", outcome: "done", why: "5 refused presence signatures or attaches in ten minutes", presence: false },
+		{ ...base, method: "pair", summary: "Pairing of “Alex's iPhone” taken back; it had replaced “Jo's iPhone”, which stays revoked", outcome: "failed", why: NOT_KEPT, presence: false },
+		{ ...base, method: "devices.acceptPresenceKey", summary: "Its new Face ID key was accepted on the Mac", outcome: "done", presence: false },
+		{ ...base, method: "devices.refusePresenceKey", summary: "Its new Face ID key was refused on the Mac", outcome: "done", presence: false },
+		{ ...base, method: "unknown", summary: "unknown", outcome: "refused", why: ONLY_ON_THE_MAC, count: 3, lastAt: 9 },
+		{ ...base, method: "settings.setAgentDefault", summary: "Set the default model for new agents to demo/demo-1", outcome: "done" },
+	];
+	const shown = toldTheDevice(entries);
+	assert.deepEqual(shown, [
+		entries[0],
+		{ ...base, method: "submit", path: "mailbox", summary: "Sent a message", outcome: "refused", presence: false },
+		{ ...base, method: "attach", summary: "Attached", outcome: "refused", presence: false },
+		{ ...base, method: "attach", summary: "Attached", outcome: "refused", presence: false },
+		{ ...base, method: "suspend", summary: "Suspended", outcome: "done", presence: false },
+		{ ...base, method: "pair", summary: "Paired", outcome: "failed", presence: false },
+		entries[8],
+		entries[9],
+	]);
+	assert.ok(!JSON.stringify(shown).includes("Jo's iPhone") && !JSON.stringify(shown).includes("presence signatures"), "neither another device's name nor the Mac's reasons");
+	assert.deepEqual(shown[2], shown[3], "an attach no key signed and one waiting on the Mac read alike, as the phone was told them");
+	step("a device's own log as it reads it: the words it was answered, never the Mac's reasons for an attach, a suspension or an item refused unopened, another device's name, or the Mac's answer to its Face ID key");
 }
 
 // ---- Readers, masking, what a device is sent
@@ -6103,6 +6150,67 @@ try {
 		assert.equal(app.events.agentDefault?.model, null, "none of the refused ones was chosen");
 		step("from the phone: the default model for new agents chosen, a model the Mac offers now or the model used last, logged with the model and never notified; one unknown, of a provider not connected or switched off refused, as is any other shape or parameter, and the mailbox");
 
+		// C. Its own log, and only its own: the device is the session's, never named.
+		eachRow.push(["devices.selfLog", {}]);
+		const nowhere = Number.MAX_SAFE_INTEGER - 1;
+		// An attach of Jo's refused for its presence signature: logged on the Mac with the Mac's reason, which the phone is
+		// told in other words (4.4), so its own log shows the refusal without it.
+		{
+			const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+			const binding = randomBytes(32);
+			const wrong = await remote.call("remote.attach", { attach: jo.attach({ pairing: remote.pairing, challenge, binding }, { presence: p256().privateKey }), binding: b64url(binding), path: "relay" });
+			assert.match(wrong.error ?? "", /presence signature/);
+		}
+		assert.deepEqual((await askJo("pushes.set", { needs: false })).result.needs, false, "Jo's own request, logged");
+		assert.equal((await askJo("conversation.export", { id: nowhere })).error, UNKNOWN_DEVICE_CONVERSATION);
+		const mine = (await ask("devices.selfLog")).result.entries as DeviceLogEntry[];
+		const jos = (await askJo("devices.selfLog")).result.entries as DeviceLogEntry[];
+		assert.ok(mine.length > 0 && mine.every((entry) => entry.device === phone.id), "the first phone's entries alone");
+		assert.ok(jos.length > 0 && jos.every((entry) => entry.device === jo.id), "and Jo's alone");
+		assert.ok(jos.some((entry) => entry.method === "pair" && entry.summary === "Paired") && jos.some((entry) => entry.method === "pushes.set" && entry.summary === "Notifications: needs off"));
+		const refusedAttach = (await logOf(jo.id)).find((entry) => entry.method === "attach" && entry.outcome === "refused");
+		assert.match(refusedAttach?.why ?? "", /presence signature/, "the Mac's log keeps its reason");
+		assert.deepEqual(jos.filter((entry) => entry.method === "attach" && entry.outcome === "refused").map((entry) => [entry.at, entry.why, entry.summary]), [[refusedAttach!.at, undefined, "Attached"]], "the phone's shows the refusal without it");
+		assert.ok(!JSON.stringify(mine).includes(jo.id) && !JSON.stringify(mine).includes("Jo's second iPhone"), "nothing of Jo's in the first phone's");
+		assert.ok(!JSON.stringify(jos).includes(phone.id) && !JSON.stringify(jos).includes("Alex's iPhone"), "nor of the first phone in Jo's");
+		for (const other of [{ device: jo.id }, { device: phone.id }, { id: jo.id }]) assert.equal((await ask("devices.selfLog", other)).error, ONLY_ON_THE_MAC, `with ${JSON.stringify(other)}`);
+		assert.equal((await ask("devices.log", { device: jo.id })).error, ONLY_ON_THE_MAC, "the Mac's log stays the Mac's");
+		assert.match((await ask("devices.selfLog", { before: "yesterday" })).error, /before must be a time/);
+		await assert.rejects(app.call("devices.selfLog"), /Only a paired device/, "which is no one else's to ask");
+		assert.deepEqual(await byMailbox(phone, "devices.selfLog", {}), ["refused", ONLY_ON_THE_MAC], "reading needs a channel");
+		// Read three times over, Jo's log grows by none of it.
+		const josLogged = (await logOf(jo.id)).length;
+		for (let i = 0; i < 3; i++) await askJo("devices.selfLog");
+		assert.equal((await logOf(jo.id)).length, josLogged, "reading its own log is not logged");
+		// Paged as the Mac's is, the same entries less the Mac's own acts, the next page strictly older.
+		// By time, outcome and count: what the phone is sent is masked as everything sent to a phone is, the Mac's is not.
+		const trace = (entry: DeviceLogEntry) => [entry.at, entry.outcome, entry.count ?? 1];
+		const macsOwn = new Set(["devices.acceptPresenceKey", "devices.refusePresenceKey"]);
+		const first = (await ask("devices.selfLog")).result.entries as DeviceLogEntry[];
+		assert.deepEqual(first.map(trace), (await logOf(phone.id)).filter((entry) => !macsOwn.has(entry.method)).map(trace), "its first page is the Mac's first page of it");
+		const oldest = first.at(-1)!.at;
+		const second = (await ask("devices.selfLog", { before: oldest })).result.entries as DeviceLogEntry[];
+		const macSecond = (await app.call("devices.log", { device: phone.id, before: oldest })).entries as DeviceLogEntry[];
+		assert.deepEqual(second.map(trace), macSecond.filter((entry) => !macsOwn.has(entry.method)).map(trace), "and its next page the Mac's next");
+		assert.ok(second.every((entry) => entry.at < oldest && entry.device === phone.id), "older, and its own");
+		for (const entry of [...first, ...second, ...jos]) {
+			if (["pair", "attach", "resume", "suspend", "presenceKey", "leave"].includes(entry.method) || !entry.presence) assert.equal(entry.why, undefined, `no reason of the Mac's own in ${entry.method}`);
+		}
+		// #1313's equal answers stay equal here: an absent conversation and an open side chat, refused in one set of words.
+		const { id: sideOfWidgets } = await app.call("sideChat.open", { projectId: widgets.id });
+		const newestExport = async () => ((await ask("devices.selfLog")).result.entries as DeviceLogEntry[]).find((entry) => entry.method === "conversation.export" && entry.outcome === "refused");
+		const toAbsent = await ask("conversation.export", { id: nowhere });
+		const absentEntry = (await newestExport())!;
+		const toSideChat = await ask("conversation.export", { id: sideOfWidgets });
+		const sideEntry = (await newestExport())!;
+		assert.equal(toSideChat.error, toAbsent.error);
+		const refusalOf = (entry: DeviceLogEntry) => ({ outcome: entry.outcome, why: entry.why, summary: entry.summary, path: entry.path });
+		assert.deepEqual(refusalOf(sideEntry), refusalOf(absentEntry), "the side chat's entry reads as the absent one's");
+		assert.deepEqual(refusalOf(sideEntry), { outcome: "refused", why: toAbsent.error, summary: "Exported", path: "relay" }, "in the words the phone was answered");
+		assert.ok(!JSON.stringify((await ask("devices.selfLog")).result).includes("Side chat"), "the side chat's title appears nowhere");
+		await app.call("conversation.archive", { id: sideOfWidgets });
+		step("from the phone: its own log, a page at a time as the Mac's, with none of another phone's entries and not logged as it is read; another device named, devices.log, the mailbox, the Mac's app refused; an open side chat's refusal reads as an absent conversation's");
+
 		// Locked, then unpaired: no session, nothing read or changed, by any of the rows.
 		await remote.call("remote.sessionEnd", { session: joSession });
 		for (const [method, params] of eachRow) assert.equal((await askJo(method, params)).error, OPEN_WITH_FACE_ID, `${method} from a phone locked`);
@@ -6160,7 +6268,7 @@ try {
 	assert.match((await offer(p256())).error, /suspended/, "and an offer of a new Face ID key");
 	assert.equal((await remote.inSession(session, "engine.info")).error, OPEN_WITH_FACE_ID);
 	// #1363's rows, suspended: by mailbox, the device's suspension refuses each before its row is read.
-	for (const [method, params] of [["github.show", { projectId: "p", number: 1 }], ["settings.setAgentDefault", { model: null }]] as const) {
+	for (const [method, params] of [["github.show", { projectId: "p", number: 1 }], ["settings.setAgentDefault", { model: null }], ["devices.selfLog", {}]] as const) {
 		assert.equal((await remote.inSession(session, method, params)).error, OPEN_WITH_FACE_ID, `${method} from a suspended device`);
 		const mailed = phone.item(remote.pairing, method, params);
 		assert.match((await remote.call("remote.mailboxIn", { device: phone.id, id: JSON.parse(mailed.signed).nonce, item: mailed })).error ?? "", /suspended/, `${method} by mailbox from a suspended device`);
