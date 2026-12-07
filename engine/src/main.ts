@@ -9,7 +9,7 @@ import { connect, createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
 	type AgentChange,
 	AgentDoc,
@@ -18,11 +18,13 @@ import {
 	type ConversationId,
 	type Cursor,
 	createRegistry,
+	type DocumentReader,
 	type EntryId,
 	type EntryRecord,
 	Harness,
 	LiveDoc,
 	type SubmissionId,
+	type ToolRegistration,
 	type Tx,
 	UsageDoc,
 } from "@earendil-works/pi-durable";
@@ -111,6 +113,7 @@ import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
+import { teamsOnFrom } from "./teams.ts";
 import { engineBuild, ignoredLine, ignoredTestSwitches, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 const namedHome = process.env.PI2_HOME;
@@ -462,6 +465,62 @@ async function agentChange(agent: AgentProfile, options: { subChat: boolean; pro
 const workspace = join(home, "workspace");
 mkdirSync(workspace, { recursive: true });
 
+/**
+ * Teams' part of what a request is given (docs/projects.md 15.14, T5, T24; piece 2b), last: in a project where teams are
+ * on, each feature's team variant in place of the resolved tool of the same name, in the tools offered and those that may
+ * be called alike; then each feature's narrowing, from the documents as committed. With no feature giving either, the
+ * agent as it was resolved, and nothing read.
+ */
+async function forTeams<Agent extends { tools: readonly ToolRegistration[]; callable: readonly ToolRegistration[] }>(
+	agent: Agent,
+	id: ConversationId,
+	meta: Meta | undefined,
+	read: DocumentReader,
+	context: Context,
+): Promise<Agent> {
+	const variants = host.features.flatMap((feature) => feature.teamTools ?? []);
+	const narrowing = host.features.filter((feature) => feature.narrowTools !== undefined);
+	if (variants.length === 0 && narrowing.length === 0) return agent;
+	let tools = agent.tools;
+	let callable = agent.callable;
+	if (variants.length > 0 && meta?.projectId !== undefined && (await teamsOnFrom(read, context, meta.projectId))) {
+		const byName = new Map(variants.map((tool) => [tool.name, tool]));
+		const swap = (tool: ToolRegistration) => {
+			const variant = byName.get(tool.name);
+			return variant === undefined ? tool : preparedTool(id, variant);
+		};
+		tools = tools.map(swap);
+		callable = callable.map(swap);
+	}
+	for (const feature of narrowing) {
+		const names = [...new Set([...tools, ...callable].map((tool) => tool.name))];
+		const kept = await feature.narrowTools!(names, id as unknown as number, read);
+		if (kept === undefined) continue;
+		tools = tools.filter((tool) => kept.has(tool.name));
+		callable = callable.filter((tool) => kept.has(tool.name));
+	}
+	return { ...agent, tools, callable };
+}
+
+/**
+ * The gates features give on who a `submit` or `continue` to conversation `id` is from (`submitGate`, 15.14; piece 2b
+ * makes the seam, piece 10 the rule), as one check to run in the commit that takes the input, or undefined when no
+ * feature gives one, so that the input is taken exactly as before. `person`: the app's own connection (`mayAnswer`) or a
+ * paired device's session, which says whether its request came through the mailbox.
+ */
+async function inputGate(client: Client | undefined, id: number, kind: "submit" | "continue"): Promise<((tx: Tx) => Promise<void>) | undefined> {
+	const gates = host.features.filter((feature) => feature.submitGate !== undefined);
+	if (gates.length === 0) return undefined;
+	const from =
+		client?.device !== undefined ? { person: true, device: { mailbox: client.device.session === "mailbox" } } : { person: client !== undefined && (await mayAnswer(client)).allowed };
+	return async (tx) => {
+		for (const feature of gates) {
+			const refused = await feature.submitGate!(tx, id, from, kind);
+			if (refused !== undefined) throw new Error(refused);
+		}
+	};
+}
+
 const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
 const harness = await Harness.open(
 	storage,
@@ -479,21 +538,23 @@ const harness = await Harness.open(
 			// Use committed metadata, even during recovery before the library watch has caught up.
 			const conversations = (await read.snapshot(Library, context))?.conversations;
 			const meta = conversations?.[String(id)];
+			// Teams' variants and narrowing (teams, piece 2b), last, on whichever tools are given below.
+			const teamed = (given: typeof agent) => forTeams(given, id, meta, read, context);
 			if (meta?.sideChat !== undefined) {
 				const project = (await read.snapshot(Projects, context))?.projects[meta.sideChat.projectId];
 				const orchestrator = project === undefined ? undefined : (await read.snapshot(Agents, context))?.agents[project.orchestratorId];
 				const current = project?.conversation == null ? undefined : conversations?.[String(project.conversation)];
 				if (sideChatFileAccess(sideChatFileRoot(meta.sideChat, agent.cwd, workspace) !== null, orchestrator, current)) {
 					const confined = (tool: (typeof agent.tools)[number]) => tool.name === "read" ? readForSideChat(tool, workspace) : tool;
-					return { ...withStringsRead, tools: withStringsRead.tools.map(confined), callable: withStringsRead.callable.map(confined) };
+					return teamed({ ...withStringsRead, tools: withStringsRead.tools.map(confined), callable: withStringsRead.callable.map(confined) });
 				}
 				const allowed = (tool: (typeof agent.tools)[number]) => tool.name === "project_read";
-				return { ...withStringsRead, tools: withStringsRead.tools.filter(allowed), callable: withStringsRead.callable.filter(allowed) };
+				return teamed({ ...withStringsRead, tools: withStringsRead.tools.filter(allowed), callable: withStringsRead.callable.filter(allowed) });
 			}
-			if (!isSubChat(meta)) return withStringsRead;
+			if (!isSubChat(meta)) return teamed(withStringsRead);
 			const forSubChat = (tool: (typeof agent.tools)[number]) =>
 				tool.name === "bash" ? bashForSubChat(tool) : tool.name === "background" ? backgroundForSubChat(tool) : tool;
-			return { ...withStringsRead, tools: withStringsRead.tools.map(forSubChat), callable: withStringsRead.callable.map(forSubChat) };
+			return teamed({ ...withStringsRead, tools: withStringsRead.tools.map(forSubChat), callable: withStringsRead.callable.map(forSubChat) });
 		},
 		// Local engine stops, network outages and provider limits use pi-durable's stored retry sleep (see patch-dependencies.ts).
 		// The features are read at every use, so they are made by then.
@@ -1123,6 +1184,12 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 			{
 				ownership: { kind: "ownerless" },
 				init: async (tx, id) => {
+					// A feature's check against the source and its marks as this commit holds them (teams, piece 2b's seam; 15.9): a
+					// refusal here ends the commit, which then copies nothing.
+					for (const feature of host.features) {
+						const refused = await feature.forkRefusalIn?.(tx, sourceId);
+						if (refused !== undefined) throw new Error(refused);
+					}
 					(await tx.doc(Library)).conversations[String(id)] = {
 						title: `${source?.title || "Conversation"} (fork)`,
 						createdAt: now,
@@ -1340,7 +1407,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		for (const switchedId of switched) for (const feature of host.features) feature.modelChanged?.(chatOf(switchedId));
 		return { switched };
 	},
-	submit: async (params) => {
+	submit: async (params, client) => {
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
 		refuseInArchivedProject(params.id as number);
@@ -1371,13 +1438,17 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 			...(typeof params.requestId === "string" ? { requestId: params.requestId } : {}),
 		};
 		// In a project, a message to an agent other than the orchestrator is told to the orchestrator at its next turn, in
-		// the commit that takes it (orchestrator.ts). Anywhere else the message is taken as it always was.
+		// the commit that takes it (orchestrator.ts). Anywhere else the message is taken as it always was. A feature's gate on
+		// who it is from (`submitGate`), where one is given, is asked in the same commit, before it is taken.
 		const tell = tellOrchestrator(params.id as number);
+		const gate = await inputGate(client, conv.id as unknown as number, "submit");
 		const submission =
-			tell === undefined
+			tell === undefined && gate === undefined
 				? await conv.submit(draft, context)
 				: {
 						id: await harness.commit(async (tx) => {
+							await gate?.(tx);
+							if (tell === undefined) return conv.submit(tx, draft);
 							// The same request sent again is the same message, told once.
 							const again = draft.requestId === undefined ? undefined : await tx.submissionByRequest(conv.id, draft.requestId);
 							const id = await conv.submit(tx, draft);
@@ -1406,7 +1477,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		for (const feature of host.features) feature.stopped?.(params.id as number);
 		return {};
 	},
-	continue: async (params) => {
+	continue: async (params, client) => {
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
 		refuseInArchivedProject(params.id as number);
@@ -1414,9 +1485,13 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		refuseSideChatMessage(library.conversations[String(conv.id)]);
 		await sideChatReady(library.conversations[String(conv.id)]);
 		await takeSwitch(conv.id);
-		if (library.conversations[String(conv.id)]?.projectId === undefined) await conv.submit({ type: "continue" }, context);
+		// A feature's gate on who it is from (`submitGate`), where one is given, in the commit that takes it.
+		const gate = await inputGate(client, conv.id as unknown as number, "continue");
+		const inProject = library.conversations[String(conv.id)]?.projectId !== undefined;
+		if (!inProject && gate === undefined) await conv.submit({ type: "continue" }, context);
 		else await harness.commit(async (tx) => {
-			await syncWorkForInput(tx, conv.id, (await tx.doc(Library)).conversations[String(conv.id)]);
+			await gate?.(tx);
+			if (inProject) await syncWorkForInput(tx, conv.id, (await tx.doc(Library)).conversations[String(conv.id)]);
 			await conv.submit(tx, { type: "continue" });
 		}, context);
 		return {};

@@ -551,6 +551,9 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 		params: ["projectId", "number", "pull"],
 		may: (params) => (params.pull === undefined || typeof params.pull === "boolean" ? "yes" : "no"),
 	},
+	// Teams (projects.md 15.4, iphone.md 4.6; #1462): the teams event's content, through the one projection a device is
+	// sent the event through (`teamsForDevice`, remote.ts), never the stored records.
+	"teams.list": { why: "reading: the teams event's content, through the projection the event reaches a device through (projects.md 15.13)", reading: true },
 	// Messages, starts and stops.
 	submit: {
 		why: "a message, as the person sends one at the Mac",
@@ -676,6 +679,10 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	},
 	"recovery.dismiss": { why: "a notice dismissed" },
 	"limits.dismiss": { why: "a notice dismissed" },
+	// The teams preview (projects.md 15.2, iphone.md 4.6; #1462): a phone turns it on and off as the Mac does (the owner's
+	// answer 1 of projects.md 15.16). Off narrows; on offers agents a new tool, so it widens: the Mac tells the person and
+	// the log keeps it apart. Neither waits in the mailbox.
+	"teams.setPreview": { why: "the teams preview, as on the Mac: off narrows; on offers agents a new tool, which widens (projects.md 15.16, answer 1)", may: (params) => (params.on === true ? "face" : "yes") },
 	// A device's own (4.2's last paragraph).
 	"devices.self": { why: "its own record and log" },
 	"devices.forgetSelf": { why: "it unpairs itself (3.6)" },
@@ -858,6 +865,8 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"settings.setCompaction": [],
 	"submission.get": ["id", "submissionId"],
 	submit: ["id"],
+	"teams.list": [],
+	"teams.setPreview": [],
 	"usage.setBudget": [],
 	"wakes.cancel": ["conversationId"],
 	"wakes.resume": ["conversationId"],
@@ -953,9 +962,6 @@ const MAC_ONLY: Record<string, string> = {
 	"devices.startAgain": "devices.*", // unpairs every device: the person's, at the Mac (#917)
 	// The side chat (projects.md 6.7): pi² Remote gets nothing of it in this version.
 	"sideChat.open": "the side chat is the Mac's for now",
-	// Teams (projects.md 15.4): the Mac's until #1462 places them for a phone (iphone.md 4.6), with what a device is sent.
-	"teams.list": "teams are the Mac's until #1462 places them",
-	"teams.setPreview": "teams are the Mac's until #1462 places them",
 };
 
 /**

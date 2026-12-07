@@ -45,6 +45,7 @@ import {
 	wireLastWords,
 } from "./projects.ts";
 import { type Report, Reports } from "./reports.ts";
+import { topRefusalIn } from "./teams.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { reloadWakes, wakeUp, Wakes } from "./wakes.ts";
 import { Work, type WorkState } from "./work.ts";
@@ -613,6 +614,13 @@ async function startFresh(host: Host, engine: Engine, id: string, agentId: strin
 					if ((await tx.doc(LiveDoc, before as unknown as ConversationId)).run !== undefined) throw new Error("The orchestrator is answering. Let it finish, or stop it, first.");
 				}
 				if (stored.conversation !== old) throw new Error("The project's conversation changed meanwhile. Try again.");
+				// The orchestrator leads the top team: an agent of it, no lead nor member of a team under it, and what later pieces
+				// check of a prospective top lead (docs/projects.md 15.3, `wireTopCheck`), in this commit, before any field of it
+				// changes, so that every check reads the project and the roles as they were.
+				if (agentId !== undefined) {
+					const refused = await topRefusalIn(tx, id, agentId);
+					if (refused !== undefined) throw new Error(refused);
+				}
 				if (before !== null) stored.earlier = [...stored.earlier, before];
 				stored.conversation = fresh;
 				stored.updatedAt = now;
