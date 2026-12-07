@@ -321,6 +321,12 @@ final class HubRecordingTransport: EngineTransport {
         Task { @MainActor [weak self] in self?.handler?(.received(line)) }
     }
 
+    func emit(_ event: [String: Any]) throws {
+        var line = try JSONSerialization.data(withJSONObject: event)
+        line.append(0x0A)
+        handler?(.received(line))
+    }
+
     func cancel() {
         handler = nil
     }

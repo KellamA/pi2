@@ -91,6 +91,25 @@ final class NeedPictures {
     private(set) var state = State.unavailable
     private(set) var items: [PresentedItem] = []
     private(set) var pictures: [Int: Picture] = [:]
+
+    /// One item with the position it was at when the row was made. The row draws the item it was given and never
+    /// looks one up by position again: a list that gets shorter between two draws (another card's pictures, a
+    /// reload) then leaves no row reading past its end (#1417).
+    struct Row: Identifiable {
+        let index: Int
+        let item: PresentedItem
+        var id: Int { index }
+    }
+
+    /// The items with their positions, as they are now.
+    var rows: [Row] { items.enumerated().map { Row(index: $0.offset, item: $0.element) } }
+
+    /// The item at a position, or nil once the list has got shorter (#1417). Anything asking about a position
+    /// rather than about an item goes through this, so an old position answers nothing instead of trapping.
+    func item(at index: Int) -> PresentedItem? {
+        items.indices.contains(index) ? items[index] : nil
+    }
+
     @ObservationIgnored private var visit: Visit?
     @ObservationIgnored private var records: [String: PresentationRecord] = [:]
     @ObservationIgnored private var visible: Set<Int> = []

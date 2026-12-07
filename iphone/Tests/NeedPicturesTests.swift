@@ -179,6 +179,28 @@ struct NeedPicturesTests {
         #expect(pictures.pictures.isEmpty && pictures.items.isEmpty)
     }
 
+    @Test func aRowKeepsItsItemAndAnOldPositionAnswersNothingOnceTheListGetsShorter() async throws {
+        let longer = Mac(records: [record(version(1, [item("A"), item("B"), item("C")]))])
+        let pictures = NeedPictures()
+        pictures.show(try presentation(), requests: longer.requests)
+        await pictures.worker?.value
+        #expect(pictures.item(at: 0)?.label == "A")
+        #expect(pictures.item(at: 2)?.label == "C")
+        #expect(pictures.item(at: 3) == nil, "a position past the end answers nothing")
+        let rows = pictures.rows
+        #expect(rows.map(\.id) == [0, 1, 2])
+
+        // Another card's pictures, a reload or the demo's new chat can make the list shorter between two draws.
+        let shorter = Mac(records: [record(version(1, [item("A")]))])
+        pictures.show(try presentation(), requests: shorter.requests)
+        await pictures.worker?.value
+        #expect(pictures.rows.map(\.index) == [0])
+        #expect(pictures.item(at: 1) == nil && pictures.item(at: 2) == nil,
+                "an old position must answer nothing rather than read past the end")
+        // A row drawn for the longer list still holds the item it was given: it draws that, not a lookup by position.
+        #expect(rows.map(\.item.label) == ["A", "B", "C"])
+    }
+
     @MainActor
     private final class Mac {
         let records: [PresentationRecord]
