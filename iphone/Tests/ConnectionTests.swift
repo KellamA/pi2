@@ -1853,8 +1853,10 @@ struct ConnectionTests {
     ///
     /// The Mac's `bye` of the stopped session's channel can still be on its way as the next channel begins, and come
     /// before that channel's answer: the phone's relay connection carries one channel at a time, and the Mac's frames on
-    /// it name none. Whether the `bye` is that late is a matter of how fast the Mac runs (#1343), so `strays` makes it so:
-    /// that many messages of the old channel come first. Up to `OpenChannel.strayBound` of them, the new channel's
+    /// it name none. Whether the `bye` is that late is a matter of how fast the Mac runs (#1343), so the relay here drops
+    /// every message of the old channel after the attach's answer (`quietAfter`), and `strays` puts that many in their
+    /// place, ahead of the new channel's answer: they are the only ones that can come, so the count of channels says what
+    /// they did, however fast the Mac and the phone ran. Up to `OpenChannel.strayBound` of them, the new channel's
     /// handshake waits past them for its answer (#1350); one more, and it fails with nothing sent but its first message,
     /// and the next round begins another, as remotekit.md says ("On the relay, a phone's slot holds one channel at a
     /// time").
@@ -1867,6 +1869,9 @@ struct ConnectionTests {
         connection.start()
         defer { connection.stop() }
         #expect(await Wait.until(30) { paired.mac.state.withLock { $0.attaches.count } == 1 }, "the attach reaches the Mac through the relay")
+        // The Mac's next message on this channel is the attach's answer, a second and a half on, which the stopped session
+        // waits for; nothing of the channel comes after it.
+        relay.quietAfter(1)
         if strays > 0 {
             relay.strays.withLock { $0 = 1 }
             relay.straysEach.withLock { $0 = strays }
@@ -2007,6 +2012,45 @@ struct ConnectionTests {
         #expect(took >= .milliseconds(500) && took < .seconds(5), "\(took)")
         #expect(!phone.hasFailed, "nothing was read")
         #expect(link.inbox.isFinished)
+    }
+
+    /// One cutoff for the whole wait, fixed when the first message has gone: strays coming one by one, the last just
+    /// before it, do not move it, and the answer after it is not taken. A wait made again for each read would have
+    /// taken it.
+    @Test func strayMessagesOverTimeDoNotMoveTheCutoff() async throws {
+        let (phone, mac) = try Self.connectionHandshakes()
+        let strays = Array(try Self.theChannelBeforesMessages().prefix(3))
+        let limit = Duration.seconds(1)
+        let link = AnsweringLink(mac, before: strays, at: [.milliseconds(300), .milliseconds(600), .milliseconds(900), .milliseconds(1_400)])
+        let began = ContinuousClock.now
+        await #expect(throws: LinkError.timedOut) { try await OpenChannel.open(phone, over: link, path: .relay, within: limit) }
+        let took = ContinuousClock.now - began
+        #expect(took >= limit && took < .seconds(5), "at the cutoff: \(took)")
+        #expect(!phone.hasFailed, "nothing was read as the answer")
+        #expect(link.inbox.isFinished)
+    }
+
+    /// The bound is three, as remotekit.md says: written here as the number, not read from `OpenChannel.strayBound`, so
+    /// that changing it is a change someone means. Three messages that cannot be the answer are let pass, and the answer
+    /// after them completes the handshake; with four, the fourth is read as the answer and fails it, the true answer left
+    /// unread behind it.
+    @Test func theBoundIsThree() async throws {
+        let three = try Self.connectionHandshakes()
+        let link = AnsweringLink(three.mac, before: Array(try Self.theChannelBeforesMessages().prefix(3)))
+        let channel = try await OpenChannel.open(three.phone, over: link, path: .relay, within: .seconds(5))
+        channel.drop()
+        #expect(!three.phone.hasFailed && three.phone.isComplete)
+
+        let four = try Self.connectionHandshakes()
+        let strays = try Self.theChannelBeforesMessages()
+        #expect(strays.count == 4)
+        let failing = AnsweringLink(four.mac, before: strays)
+        await #expect(throws: (any Error).self) { try await OpenChannel.open(four.phone, over: failing, path: .relay, within: .seconds(5)) }
+        #expect(four.phone.hasFailed)
+        #expect(failing.inbox.isFinished)
+        let left = await failing.inbox.next()
+        #expect(left?.count == OpenChannel.connectionAnswerLength, "the true answer is what is left: the fourth was the one read")
+        #expect(await failing.inbox.next() == nil)
     }
 
     /// A stop, a start and a second stop within a stop's limit (#1188): each stop's hold on the relay connection is its own.
@@ -2706,24 +2750,38 @@ final class SlowLink: MessageLink {
 /// The Mac's engine sending lines on a thread of its own, until `stop`: an answer streaming while a session moves (#693).
 /// A link to a Mac's handshake in memory (#1350): the phone's first message is read by `mac`, and `before` comes back
 /// ahead of its answer, as messages of the channel before come through the relay; with `answers` false, no answer.
+/// With `at`, each comes that long after the first message went, the answer last: one by one, over time.
 final class AnsweringLink: MessageLink {
     let inbox = Inbox<Data>()
     private let mac: ChannelHandshake
     private let before: [Data]
     private let answers: Bool
+    private let at: [Duration]?
 
-    init(_ mac: ChannelHandshake, before: [Data], answers: Bool = true) {
+    init(_ mac: ChannelHandshake, before: [Data], answers: Bool = true, at: [Duration]? = nil) {
         self.mac = mac
         self.before = before
         self.answers = answers
+        self.at = at
     }
 
     func send(_ message: Data) async throws {
         guard !inbox.isFinished else { throw LinkError.closed }
         guard !mac.isComplete else { return }
         try mac.readMessage(message)
-        for stray in before { inbox.push(stray) }
-        if answers { inbox.push(try mac.writeMessage()) }
+        let messages = before + (answers ? [try mac.writeMessage()] : [])
+        guard let at else {
+            for message in messages { inbox.push(message) }
+            return
+        }
+        let sent = ContinuousClock.now
+        let inbox = inbox
+        Task {
+            for (message, after) in zip(messages, at) {
+                try? await Task.sleep(until: sent + after)
+                inbox.push(message)
+            }
+        }
     }
 
     func close() { inbox.finish() }

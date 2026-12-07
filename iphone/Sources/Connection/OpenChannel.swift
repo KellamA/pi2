@@ -57,25 +57,20 @@ final class OpenChannel: Sendable {
     /// that does not read, or none in time ends it, and the link is closed.
     ///
     /// Over the relay, a connection's handshake lets up to `strayBound` messages pass that are not the answer's length,
-    /// within the same `limit` (#1350): each is dropped unread, so the handshake never sees it and its state is as it was,
-    /// and nothing of it is kept. Any message of the answer's length is read as the answer, and one that does not read
-    /// fails the handshake, as on every other path and for the pairing handshake, which skip nothing. So no message is
-    /// taken that the handshake would refuse: a message it would refuse by its length alone is waited past, not failed on.
+    /// within the same `limit` (#1350; `relayAnswer`): each is dropped unread, so the handshake never sees it and its
+    /// state is as it was, and nothing of it is kept. Any message of the answer's length is read as the answer, and one
+    /// that does not read fails the handshake, as on every other path and for the pairing handshake, which skip nothing
+    /// and read once, as before. So no message is taken that the handshake would refuse: a message it would refuse by its
+    /// length alone is waited past, not failed on.
     static func open(_ handshake: ChannelHandshake, over link: any MessageLink, path: AppSession.Path, within limit: Duration = .seconds(10)) async throws -> OpenChannel {
         do {
             try await link.send(try handshake.writeMessage())
-            let deadline = ContinuousClock.now + limit
-            func next() async throws -> Data {
-                let left = deadline - .now
-                guard left > .zero else { throw LinkError.timedOut }
-                guard let message = try await link.inbox.next(within: left) else { throw LinkError.closed }
-                return message
-            }
-            var skips = path == .relay && handshake.kind == .connection ? strayBound : 0
-            var answer = try await next()
-            while skips > 0, answer.count != connectionAnswerLength {
-                skips -= 1
-                answer = try await next()
+            let answer: Data
+            if path == .relay, handshake.kind == .connection {
+                answer = try await relayAnswer(over: link, cutoff: ContinuousClock.now + limit)
+            } else {
+                guard let message = try await link.inbox.next(within: limit) else { throw LinkError.closed }
+                answer = message
             }
             try handshake.readMessage(answer)
             let channel = try handshake.channel()
@@ -84,6 +79,23 @@ final class OpenChannel: Sendable {
         } catch {
             link.close()
             throw error
+        }
+    }
+
+    /// The Mac's answer to a connection's first message over the relay, or what is to be read as it: the first message
+    /// of the answer's length, or the one after `strayBound` that were not (#1350). One cutoff for the whole wait, fixed
+    /// when the first message has gone: each read is given the time left to it, and a read that returns after it is a
+    /// timeout whatever it brought, since `Inbox` starts each wait's own clock only when its timer runs. A message let
+    /// pass is held for one turn of the loop and dropped unread.
+    private static func relayAnswer(over link: any MessageLink, cutoff: ContinuousClock.Instant) async throws -> Data {
+        var skips = strayBound
+        while true {
+            let left = cutoff - .now
+            guard left > .zero else { throw LinkError.timedOut }
+            guard let message = try await link.inbox.next(within: left) else { throw LinkError.closed }
+            guard ContinuousClock.now <= cutoff else { throw LinkError.timedOut }
+            if message.count == connectionAnswerLength || skips == 0 { return message }
+            skips -= 1
         }
     }
 

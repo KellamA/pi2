@@ -54,6 +54,14 @@ final class PassingRelay: RelayConnector {
         return socket
     }
 
+    /// The Mac's channel open now on each socket passes `count` more of the Mac's messages to the phone, then none (#1350):
+    /// the rest of that channel's are dropped, as a relay drops what it held for a channel the next one ended. So none of
+    /// the channel's own late messages can come after the phone has begun the next channel, and `strays` are the only
+    /// ones that do: a test that counts channels then counts what it meant, not how fast the Mac and the phone ran.
+    func quietAfter(_ count: Int) {
+        for socket in sockets.withLock({ $0 }) { socket.quietAfter(count) }
+    }
+
     /// Closes every socket from the relay's side, with no word, as a relay that went away does: the client connects again.
     func dropAll() {
         for socket in sockets.withLock({ $0 }) { socket.drop() }
@@ -124,6 +132,10 @@ final class PassingSocket: RelaySocket {
         }
     }
 
+    func quietAfter(_ count: Int) {
+        channel.withLock { $0 }?.passes.withLock { $0 = count }
+    }
+
     func receive() async throws -> RelayFrame {
         if let frame = await frames.next() { return frame }
         throw RelaySocketClosed(code: 1000, reason: nil)
@@ -149,6 +161,8 @@ final class RelayedLink: MessageLink {
     let inbox = Inbox<Data>()
     private let toPhone: Inbox<RelayFrame>
     private let late: Mutex<Duration?>
+    /// How many more of the Mac's messages go to the phone (`PassingRelay.quietAfter`); nil, all of them.
+    let passes = Mutex<Int?>(nil)
 
     init(toPhone: Inbox<RelayFrame>, late: Duration) {
         self.toPhone = toPhone
@@ -157,6 +171,13 @@ final class RelayedLink: MessageLink {
 
     func send(_ message: Data) async throws {
         guard !inbox.isFinished else { throw LinkError.closed }
+        let passes = self.passes.withLock { left in
+            guard let count = left else { return true }
+            guard count > 0 else { return false }
+            left = count - 1
+            return true
+        }
+        guard passes else { return }
         if let wait = late.withLock({ late in
             defer { late = nil }
             return late
