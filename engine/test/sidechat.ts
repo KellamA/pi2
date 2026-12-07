@@ -16,15 +16,20 @@
 
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
+import { createModels, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import { entryLines, thinkingFor } from "../src/sidechat.ts";
+import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
+import { Providers } from "../src/providers.ts";
+import { entryLines, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
+import { makeScratch, scratchRoot } from "../src/scratch.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 function step(name: string): void {
@@ -66,6 +71,94 @@ function step(name: string): void {
 	assert.equal(thinkingFor(["medium"], "high", "low", "medium"), "medium", "else the model's own, if it takes it");
 	assert.equal(thinkingFor(undefined, "high", null, null), "high", "while what it takes is not known, the level chosen");
 	step("a side chat's question is asked at a thinking level its model takes, or none");
+}
+
+// ---- A catalog published by providers.ask, before that request's separate listing (#1426)
+
+{
+	const home = mkdtempSync(join(tmpdir(), "pi2-side-refresh-"));
+	const deferred = <T>() => {
+		let resolve!: (value: T) => void;
+		const promise = new Promise<T>((done) => { resolve = done; });
+		return { promise, resolve };
+	};
+	let listing = deferred<ServerResponse>();
+	const server = createServer((_request, response) => listing.resolve(response));
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	try {
+		const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+		const provider = "refreshable";
+		const model = (id: string): Model<"openai-completions"> => ({ id, name: id, api: "openai-completions", provider, baseUrl, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 });
+		let catalogId = "before";
+		const credentials = new InMemoryCredentialStore();
+		const providers = new Providers(home, credentials, () => "test", {
+			builtins: (options) => {
+				const models = createModels(options);
+				models.setProvider(createProvider({
+					id: provider, name: "Refreshable", api: openAICompletionsApi(), models: [],
+					auth: { apiKey: { name: "Stand-in", resolve: async () => ({ auth: { apiKey: "stand-in" } }) } },
+					fetchModels: async () => [model(catalogId)],
+				}));
+				return models;
+			},
+		});
+		const meta = { title: "Side chat", access: "read" as const, createdAt: 0, updatedAt: 0, sideChat: { projectId: "p-refresh" } };
+		const check = () => sideChatReady(meta);
+		const tier = () => sideChatNext(meta.sideChat.projectId).from;
+		let hold: { held(): void; release: Promise<void> } | undefined;
+		wireSideChat({
+			home, workspace: home, tools: () => [], changed: () => {},
+			orchestrator: () => ({ model: { provider, modelId: "before" }, thinkingLevel: null }),
+			offered: async () => {
+				const gate = hold;
+				hold = undefined;
+				const models = (await providers.models.getAvailable(provider)).map((model) => ({ provider, modelId: model.id, thinkingLevels: [] }));
+				gate?.held();
+				await gate?.release;
+				return [{ provider, models }];
+			},
+		});
+		// A normal announcement also advances the count; this stand-in rechecks instead of broadcasting.
+		const announced = async () => { sideChatProvidersMoved(); await check(); };
+		wireProviderRequests({ providers, settings: {}, saveSettings: () => {}, log: () => {}, announceProviders: announced, changing: sideChatProvidersMoved });
+		const observed: string[] = [];
+		for (const status of [200, 400]) {
+			catalogId = "before";
+			const initial = await providers.models.refresh({ providers: [provider], force: true });
+			assert.equal(initial.errors.size, 0);
+			await check();
+			assert.equal(tier(), "orchestrator", "the old model was offered");
+			const held = deferred<void>();
+			const release = deferred<void>();
+			hold = { held: held.resolve, release: release.promise };
+			const stale = check();
+			await held.promise;
+			catalogId = "after";
+			listing = deferred<ServerResponse>();
+			const ask = providerRequests["providers.ask"]!({ id: provider }, undefined!).catch((error: unknown) => error);
+			const response = await Promise.race([listing.promise, ask.then((ended) => { throw new Error(`providers.ask finished before listing: ${String(ended)}`); })]);
+			// The new catalog is in use already, but the RPC cannot yet announce its finished listing.
+			await check();
+			assert.equal(tier(), "none", "the refreshed catalog replaced the old one before listing finished");
+			if (status === 400) {
+				response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Stand-in refused listing" } }));
+				assert.match(String(await ask), /Stand-in refused listing/);
+			}
+			release.resolve();
+			await stale;
+			observed.push(tier());
+			if (status === 200) {
+				response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "after" }] }));
+				assert.equal((await ask as { refreshed?: boolean }).refreshed, true);
+			}
+		}
+		assert.deepEqual(observed, ["none", "none"], "a held check stays dropped both before listing finishes and after listing fails");
+		step("providers.ask drops a check begun before the refreshed catalog was published, even when listing throws");
+	} finally {
+		server.closeAllConnections();
+		server.close();
+		rmSync(home, { recursive: true, force: true });
+	}
 }
 
 // ---- A real engine
@@ -316,6 +409,7 @@ function storedDoc(kind: string): any {
 function removeWhatItMade(): void {
 	rmSync(home, { recursive: true, force: true });
 	rmSync(scratch, { recursive: true, force: true });
+	rmSync(scratchRoot(home), { recursive: true, force: true });
 	try {
 		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
 	} catch {
@@ -737,6 +831,154 @@ try {
 	assert.equal(noPulls!.text, "This project's work is kept by pi², which has no pull requests.");
 	step("project_read: an item, a transcript a part at a time back to its beginning, and refusals for what is not the project's");
 
+	// ---- File reach (#1451), with only synthetic files in this test's own folders.
+
+	{
+		const failures: unknown[] = [];
+		const check = async (title: string, run: () => Promise<void>) => {
+			try { await run(); step(title); } catch (error) { failures.push(error); console.error(`not ok  ${title}`, error); }
+		};
+		const fileTool = async (id: number, name: string, args: Record<string, unknown>) => (await c.tools(id, `/tool ${name} ${JSON.stringify(args)}`))[0]!;
+		const fileRead = (args: Record<string, unknown>) => fileTool(sc, "read", args);
+		const outside = join(scratch, "outside.txt");
+		const outsideText = "A synthetic file outside the project.";
+		const inside = "within.txt";
+		const first = "One line inside the project.";
+		const second = "Another line inside the project.";
+		writeFileSync(outside, outsideText);
+		writeFileSync(join(folder, inside), `${first}\n${second}`);
+		symlinkSync(outside, join(folder, "out-link.txt"));
+		symlinkSync(inside, join(folder, "in-link.txt"));
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+		const outsideImage = join(scratch, "outside.png");
+		writeFileSync(outsideImage, png);
+		writeFileSync(join(folder, "within.png"), png);
+		const fromScratch = "A file in this side chat's scratch folder.";
+		writeFileSync(join(makeScratch(home, sc), "scratch.txt"), fromScratch);
+		const refusal = (path: string) => `"${path}" is outside this conversation's folder (${folder}). read looks inside it, or in its scratch folder under $PI2_SCRATCH.`;
+		for (const [kind, path] of [["absolute", outside], ["relative with ..", "../outside.txt"], ["symlink", "out-link.txt"], ["image", outsideImage]] as const) {
+			await check(`side chat read: an outside ${kind} path is refused`, async () => {
+				const result = await fileRead({ path });
+				assert.equal(result.isError, true);
+				assert.ok(result.text.includes(refusal(path)), result.text);
+				assert.ok(!result.text.includes(outsideText));
+			});
+		}
+		await check("side chat read: a mixed batch keeps allowed ranges and refuses outside files and images", async () => {
+			const result = await fileRead({ path: inside, limit: 1, files: JSON.stringify([{ path: inside, offset: 2 }, "out-link.txt", outsideImage, "$PI2_SCRATCH/scratch.txt"]) });
+			assert.equal(result.isError, false, result.text);
+			for (const text of [first, second, refusal("out-link.txt"), refusal(outsideImage), fromScratch]) assert.ok(result.text.includes(text), result.text);
+			assert.ok(!result.text.includes(outsideText));
+			assert.deepEqual(result.details.files.map((file: Event) => file.failed === true), [false, false, true, true, false]);
+		});
+		await check("side chat read: a batch of only outside ranges fails", async () => {
+			const result = await fileRead({ files: [{ path: outside, limit: 1 }, { path: outside, offset: 2 }] });
+			assert.equal(result.isError, true);
+			assert.equal(result.text.split(refusal(outside)).length, 3, result.text);
+			assert.ok(!result.text.includes(outsideText));
+		});
+		await check("side chat read: $PI2_SCRATCH and files and images inside the project still read", async () => {
+			assert.equal((await fileRead({ path: "$PI2_SCRATCH/scratch.txt" })).text, fromScratch);
+			assert.equal((await fileRead({ path: "in-link.txt", offset: 2 })).text, second);
+			assert.equal((await fileRead({ path: "within.png" })).isError, false);
+		});
+		await check("side chat read opens the exact spelling approved by the folder check", async () => {
+			const literal = "literal\u202Fname.txt";
+			writeFileSync(join(folder, "literal name.txt"), second);
+			writeFileSync(join(folder, literal), first);
+			assert.equal((await fileRead({ path: literal })).text, first);
+		});
+		await check("side chat list, find and search still work inside the folder and refuse the parent", async () => {
+			for (const [name, args] of [["list_files", {}], ["find_files", { pattern: inside }], ["search_files", { query: first }]] as const) {
+				assert.match((await fileTool(sc, name, args)).text, /within\.txt/);
+				const denied = await fileTool(sc, name, { ...args, path: ".." });
+				assert.equal(denied.isError, true);
+				assert.match(denied.text, /These tools look inside it/);
+			}
+		});
+		await check("an ordinary agent still reads a file outside its own folder", async () => {
+			assert.equal(c.state(oc)!.agent.cwd, folder);
+			const result = await fileTool(oc, "read", { path: outside });
+			assert.equal(result.isError, false, result.text);
+			assert.equal(result.text, outsideText);
+		});
+		await check("a new side chat records the project's real root in the Library", async () => {
+			assert.deepEqual(storedDoc("pi2.library").conversations[String(sc)].sideChat, { projectId: A, root: folder });
+		});
+		await check("a side chat of a folderless project only offers project_read, and says file reading is off", async () => {
+			const { id } = await c.call("sideChat.open", { projectId: unopened.id });
+			await c.open(id);
+			const prompt = await c.answer(id, "/system side_chat");
+			assert.match(prompt, /\nTOOLS: project_read$/);
+			assert.match(prompt, /File reading is off\./);
+			assert.doesNotMatch(prompt, /you can read files/);
+			writeFileSync(join(home, "workspace", inside), first);
+			assert.equal((await fileTool(id, "read", { path: inside })).isError, true);
+			const result = await fileTool(id, "project_read", { action: "work" });
+			assert.equal(result.isError, false, result.text);
+			const added = join(scratch, "folder-chosen-later");
+			mkdirSync(added);
+			await c.call("projects.set", { id: unopened.id, folder: added });
+			const after = await c.answer(id, "/system side_chat");
+			assert.match(after, /\nTOOLS: project_read$/);
+			assert.match(after, /File reading is off\./);
+			assert.equal((await fileTool(id, "read", { path: inside })).isError, true);
+			assert.deepEqual(storedDoc("pi2.library").conversations[String(id)].sideChat, { projectId: unopened.id, root: null });
+		});
+		await check("a project with a missing folder still opens a side chat with no file tools", async () => {
+			const missing = join(scratch, "removed-project-folder");
+			mkdirSync(missing);
+			const project = await c.call("projects.create", { folder: missing, name: "Project with a missing folder" });
+			rmSync(missing, { recursive: true });
+			const { id, made } = await c.call("sideChat.open", { projectId: project.id });
+			assert.equal(made, true);
+			assert.deepEqual(storedDoc("pi2.library").conversations[String(id)].sideChat, { projectId: project.id, root: null });
+			await c.open(id);
+			const prompt = await c.answer(id, "/system side_chat");
+			assert.match(prompt, /\nTOOLS: project_read$/);
+			assert.match(prompt, /File reading is off\./);
+			assert.equal((await fileTool(id, "project_read", { action: "work" })).isError, false);
+			const denied = await fileTool(id, "read", { path: inside });
+			assert.equal(denied.isError, true);
+			assert.ok(!denied.text.includes(missing));
+		});
+		await check("side chat read keeps its original working folder when the project moves", async () => {
+			const before = join(scratch, "original-folder");
+			const after = join(scratch, "moved-folder");
+			mkdirSync(before);
+			mkdirSync(after);
+			writeFileSync(join(before, inside), first);
+			writeFileSync(join(after, inside), second);
+			const project = await c.call("projects.create", { folder: before, name: "Project that moves" });
+			const { id } = await c.call("sideChat.open", { projectId: project.id });
+			await c.open(id);
+			await c.call("projects.set", { id: project.id, folder: after });
+			assert.equal((await fileTool(id, "read", { path: inside })).text, first);
+			const moved = await fileTool(id, "read", { path: join(after, inside) });
+			assert.equal(moved.isError, true);
+			assert.match(moved.text, /outside this conversation's folder/);
+			// Moving the project changes neither the saved root nor the other file tools' folder.
+			assert.equal(storedDoc("pi2.library").conversations[String(id)].sideChat.root, before);
+		});
+		await check("the saved root is not followed if its path is later replaced by a symlink", async () => {
+			const original = join(scratch, "replaced-root");
+			const target = join(scratch, "separate-folder");
+			mkdirSync(original);
+			mkdirSync(target);
+			writeFileSync(join(target, inside), second);
+			const project = await c.call("projects.create", { folder: original, name: "Project whose root is replaced" });
+			const { id } = await c.call("sideChat.open", { projectId: project.id });
+			await c.open(id);
+			renameSync(original, `${original}-moved`);
+			symlinkSync(target, original);
+			const calls = [["read", { path: inside }], ["list_files", {}], ["find_files", { pattern: inside }], ["search_files", { query: second }]] as const;
+			const results = await c.tools(id, `/tools ${JSON.stringify(calls.map(([name, args]) => ({ name, arguments: args })))}`, calls.length);
+			assert.deepEqual(results.map((result) => result.isError), calls.map(() => true));
+			assert.ok(results.every((result) => !result.text.includes(second)));
+		});
+		assert.deepEqual(failures, []);
+	}
+
 	// ---- Another project, on GitHub: a pull request read, and nothing written
 
 	const githubProject = (await c.call("projects.create", { folder: repo, name: "Widgets" })).id as string;
@@ -890,6 +1132,14 @@ try {
 	assert.equal(briefsBefore, asked, "every question was briefed, once");
 	c.close();
 	await stop(engine);
+	// Simulate a side chat made before root was recorded, in the stopped test engine's store only.
+	const legacy = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		const latest = legacy.prepare("SELECT r.document_id AS doc, r.seq FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.library"))!;
+		assert.equal(legacy.prepare("UPDATE document_revisions SET content = json_remove(content, ?) WHERE document_id = ? AND seq = ?").run(`$.conversations.\"${sc}\".sideChat.root`, latest.doc!, latest.seq!).changes, 1);
+	} finally {
+		legacy.close();
+	}
 	engine = boot();
 	c = client = await Client.connect(engine, home);
 	await c.until("first events", () => c.events.agents && c.events.projects && c.events.library);
@@ -903,6 +1153,11 @@ try {
 	await c.answer(sc, "And now?");
 	assert.match(lastBrief(c, sc), /Nothing new from the orchestrator since your last question\./, "briefed from what was recorded");
 	step("after a restart: the same side chat, no second brief, its record kept with sideChat and no projectId, briefed from what was recorded");
+	const legacyReads = await c.tools(sc, `/tools ${JSON.stringify(["NOTES.md", "../outside.txt"].map((path) => ({ name: "read", arguments: { path } })))}`, 2);
+	assert.equal(legacyReads.filter((result) => result.isError === false && result.text.includes("Project notes for the side chat.")).length, 1);
+	assert.equal(legacyReads.filter((result) => result.isError === true && result.text.includes("outside this conversation's folder")).length, 1);
+	assert.deepEqual(storedDoc("pi2.library").conversations[String(sc)].sideChat, { projectId: A });
+	step("a legacy side chat reads inside its own folder, refuses outside reads and keeps root absent");
 
 	// ---- Start fresh: the next brief follows the project's current conversation
 
@@ -966,7 +1221,7 @@ try {
 	// Picked again here, it is the one last picked for any side chat once more.
 	await c.call("conversation.configure", { id: anew.id, model: demoText });
 	const N = unopened.id as string;
-	const ns = (await c.call("sideChat.open", { projectId: N })).id as number;
+	let ns = (await c.call("sideChat.open", { projectId: N })).id as number;
 	await c.open(ns);
 	assert.deepEqual([c.state(ns)!.agent.model, c.state(ns)!.sideChatModel], [demoText, { from: "last", gone: null, next: { ...demoText, thinkingLevel: null } }], "a project with none picked starts from the one last picked for any side chat");
 	assert.equal(chosenFor(N), undefined, "and has none chosen");
@@ -1061,7 +1316,8 @@ try {
 	const nameN = c.events.agents.agents.find((agent: Event) => agent.id === orchestratorN).name as string;
 	await c.call("agents.save", { agent: { id: orchestratorN, name: nameN, model: groq } });
 	const none = await c.until("not one model offered", () => c.state(ns)?.sideChatModel?.from === "none" && c.state(ns));
-	assert.match(none.failure.detail, /PROBE-1347-refusal/, "the earlier failure keeps its own words");
+	assert.match(none.failure.detail, /PROBE-1347-refusal/, "the earlier failure keeps its own words: its model is still offered, even if none of the tiers is");
+	step("a failure on a still-offered model keeps the provider's words, even when none of the side chat's tiers is offered");
 	// A failure on a real model, then the next question taken with not one model offered: nothing names the stand-in.
 	// The model is taken away while its provider's checks fail, so the question still runs on it and ends `no_model`.
 	await c.call("providers.setKey", { id: "groq", key: GROQ_KEY });
@@ -1073,10 +1329,12 @@ try {
 	await c.call("endpoints.save", { id: twin, name: "Twin", baseUrl: failingUrl, api: "openai-completions", models: twinModels.slice(0, 1) });
 	await c.call("submit", { id: ns, text: "On a model taken away." });
 	await c.until("failed on the model taken away", () => c.items(ns, "user").some((item) => item.text === "On a model taken away.") && c.state(ns)?.busy === false && c.state(ns)?.failure?.reason === "no_model");
+	assert.match(c.state(ns)!.failure.detail, /Twin has no model two now/, "a failed availability check kept this model as offered; the original error is still used");
 	openGate();
 	await c.call("conversation.configure", { id: ns, model: groq });
 	await c.call("providers.logout", { id: "groq" });
 	await c.until("not one model offered again", () => c.state(ns)?.sideChatModel?.from === "none");
+	const openStale = c.state(ns)!.failure.detail;
 	// The next question takes its model (the stand-in, in its agent's document) and is then refused by the day's budget:
 	// the state sent next has the earlier failure beside the stand-in.
 	await c.call("usage.setBudget", { daily: 0.000001 });
@@ -1086,6 +1344,15 @@ try {
 	await c.call("usage.setBudget", { daily: null });
 	assert.equal(c.state(ns)!.failure.reason, "no_model");
 	assert.deepEqual(c.namingNoModel, [], "an earlier failure on a real model is not said by the stand-in's name");
+	const afterBudget = c.state(ns)!.failure.detail;
+	await c.call("conversation.archive", { id: ns });
+	const archivedStale = await c.until("the side chat with a stale model put away", () => c.state(ns)?.archived === true && c.state(ns));
+	const staleWords = "The side chat's model is no longer offered: choose another in the menu below, or sign in to its provider again in Settings › Providers, then ask again.";
+	assert.deepEqual([openStale, afterBudget, archivedStale.failure.detail], [staleWords, staleWords, "The side chat's model was no longer offered when this was asked."]);
+	step("a run that fails on a removed real model says so, open and put away, even after the agent model changes");
+
+	ns = (await c.call("sideChat.open", { projectId: N })).id as number;
+	await c.open(ns);
 	const [refusals, outbound] = [failingRequests, proxied.length];
 	const { submissionId: unanswered } = await c.call("submit", { id: ns, text: "Is anyone there?" });
 	const ended = await c.until("the question ended", () => c.items(ns, "user").some((item) => item.text === "Is anyone there?") && c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));
@@ -1097,6 +1364,10 @@ try {
 	assert.equal(outcome.reason, "no_model");
 	assert.ok(!JSON.stringify(outcome).includes("no model offered"), `submission.get does not name the stand-in: ${JSON.stringify(outcome)}`);
 	assert.ok(c.items(ns, "user").some((item) => item.text === "Is anyone there?"), "the question is kept in the transcript");
+	await c.call("conversation.compact", { id: ns });
+	const failedSummary = await c.until("the summary ended without a model", () => c.state(ns)?.compactionError ?? undefined);
+	assert.equal(failedSummary, ended.failure.detail);
+	step("a summary without any model offered says so and never names the stand-in");
 	assert.deepEqual([failingRequests, proxied.length], [refusals, outbound], "no request left for any provider");
 	// The stand-in model is named nowhere a person reads: not the transcript, not an export.
 	assert.ok(!JSON.stringify(c.items(ns)).includes("no model offered"), "not in the transcript");
@@ -1105,6 +1376,7 @@ try {
 	await c.call("conversation.archive", { id: ns });
 	const putAway = await c.until("put away", () => c.state(ns)?.archived === true && c.state(ns));
 	assert.equal(putAway.failure.detail, "No model was available for the side chat when this was asked.");
+	assert.equal(putAway.compactionError, putAway.failure.detail, "the summary error in the Archive has no menu directions either");
 	assert.equal(putAway.sideChatModel, undefined, "no choice is read of a side chat put away");
 	assert.equal(putAway.agent.model, null, "nor the stand-in as its model");
 	assert.deepEqual(c.namingNoModel, [], "nothing the app was sent names the stand-in, open or put away");
@@ -1196,7 +1468,9 @@ try {
 	// A block of its own, so that its names and #1347's (`none`, `queued`) stay apart.
 	{
 	// The side chat's file reading follows the agent's access, not a conversation override; its turn limit does not.
-	const accessProject = await c.call("projects.create", { folder: null, name: "Side chat access" });
+	const accessFolder = join(scratch, "access");
+	mkdirSync(accessFolder);
+	const accessProject = await c.call("projects.create", { folder: accessFolder, name: "Side chat access" });
 	await c.until("access project's orchestrator", () => c.project(accessProject.id));
 	const accessAgent = c.project(accessProject.id)!.orchestratorId;
 	const setAccess = (access: string) => c.call("agents.save", { agent: { id: accessAgent, name: "Orchestrator", access, maxTurns: 1, model: { provider: "demo", modelId: "demo-1" } } });
@@ -1211,7 +1485,7 @@ try {
 		return [...tools].sort();
 	};
 	const allowedFile = "side-chat-test.txt";
-	writeFileSync(join(home, "workspace", allowedFile), "A synthetic file for the tool check.");
+	writeFileSync(join(accessFolder, allowedFile), "A synthetic file for the tool check.");
 	await setAccess("none");
 	const accessChat = (await c.call("sideChat.open", { projectId: accessProject.id })).id;
 	await c.open(accessChat);

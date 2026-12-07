@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Leads and teams — C: making a lead</title>
+<link rel="stylesheet" href="mac.css"></head>
+<body>
+<header>
+  <div class="crumbs"><a href="index.html">Leads and teams — drawings</a> › C</div>
+  <h1>C · Making a lead</h1>
+  <p><b>New Lead…</b> on the Teams tab opens this sheet. The person picks a template, and the sheet asks only what that kind needs. Here: the back end's team lead, API, for the two-repository project. A lead the Orchestrator proposed opens the same sheet, filled in, from its card under Needs you; only the person makes it.</p>
+</header>
+<section class="screen">
+<div class="win tall">
+  <div class="body" style="filter:saturate(.7)">
+    <div class="side"><div class="row" style="padding:2px 4px 10px"><div class="lights"><i></i><i></i><i></i></div></div>
+      <div class="seg2"><span class="on">Projects</span><span>Chat</span></div>
+      <div class="lbl">Projects</div>
+      <div class="it on"><span class="av a1">S</span><span class="n b">Shop</span></div>
+      <div class="subit l1"><span class="chev">▸</span><span class="av s a2">W</span><span class="n b">Web</span></div>
+    </div>
+    <div class="main"><div class="hubbar"><span class="av a1 big">S</span><span class="b">Shop</span></div><div class="board" style="border-left:0"></div></div>
+  </div>
+  <div class="scrim">
+    <div class="sheet">
+      <div class="row"><span class="b" style="font-size:16px">New lead in Shop</span><span class="sp"></span><span class="t3 sm">Levels used: 1 of 3</span></div>
+      <div class="row" style="gap:10px;align-items:stretch">
+        <div class="tpl"><div class="row"><span class="av s a5">◉</span><span class="b">Watcher</span></div><div class="t2 sm">Keeps an eye on something outside (an inbox, a page, a feed) and proposes work. No shell, no workers; what it proposes is looked over.</div></div>
+        <div class="tpl on"><div class="row"><span class="av s a3">▲</span><span class="b">Team lead</span></div><div class="t2 sm">Leads a team in a folder and repository of its own: its own work list, a worker and a reviewer, merging under its own switches.</div></div>
+        <div class="tpl"><div class="row"><span class="av s" style="background:#ffffff33">＋</span><span class="b">Blank</span></div><div class="t2 sm">A lead with only a name, a job and the one it reports to. Add the rest on its page.</div></div>
+      </div>
+      <div class="g2">
+        <div class="field"><label>Name</label><div class="in">API</div></div>
+        <div class="field"><label>Reports to</label><div class="in">Orchestrator<span class="sp"></span>▾</div></div>
+      </div>
+      <div class="field"><label>Its job</label><div class="in" style="min-height:52px;align-items:flex-start">Lead the back end. Take work from the Orchestrator, file it in acme/shop-api, hand each piece to the Worker, have the Reviewer look at every pull request, merge what passes, keep api-contract.md true, and report to the Orchestrator when a hand-off is done.</div></div>
+      <div class="g2">
+        <div class="field"><label>Folder</label><div class="in mono">~/code/shop-api<span class="sp"></span><span class="t2" style="font-family:inherit">Choose…</span></div></div>
+        <div class="field"><label>Work list</label><div class="seg"><span class="on">acme/shop-api's issues</span><span>Kept by pi²</span><span>The one above's</span></div></div>
+      </div>
+      <div class="g2">
+        <div class="field"><label>Model</label><div class="in">Opus<span class="sp"></span>▾</div></div>
+        <div class="field"><label>Made with it, in its team</label><div class="in">Worker (from the template Forge) · Reviewer (from Critic)</div></div>
+      </div>
+      <div class="field"><label>Without asking: never more than the Orchestrator's</label>
+        <div class="row" style="flex-wrap:wrap;gap:12px">
+          <span class="row sm"><span class="sw on"></span>Start agents</span>
+          <span class="row sm"><span class="sw on"></span>File and close work</span>
+          <span class="row sm"><span class="sw on"></span>Make agents</span>
+          <span class="row sm"><span class="sw"></span>Answer its team's questions for you</span>
+          <span class="row sm t3"><span class="sw dim"></span>Merge · off: the Orchestrator's is off</span>
+          <span class="row sm t3"><span class="sw dim"></span>Pass limits · off above</span>
+        </div></div>
+      <div class="field"><label>Shared files, read by both</label><div class="in mono">~/code/shop-api/docs/api-contract.md<span class="sp"></span><span class="t2" style="font-family:inherit">with Web</span></div></div>
+      <div class="field"><label>Wake-ups</label><div class="t2 sm">Built in: you, the Orchestrator, its workers' reports. Add more on its page once it is made.</div></div>
+      <div class="row" style="border-top:1px solid var(--line);padding-top:12px"><span class="t3 sm">API gets a conversation of its own that never ends. Folder, repository and switches widen what agents may do, so only you set them.</span><span class="sp"></span><span class="btn">Cancel</span><span class="btn pri">Make Lead</span></div>
+    </div>
+  </div>
+</div>
+<div class="notes">
+  <div><b>Watcher</b>Asks for: name, reports to, its job, a connected tool server and which of its reading tools, one check (how often, what it passes on), who looks over its proposals (a turn of the lead above, or you), and a box, unticked, to start fresh each night. It says before you make it: “Feedback will be a watcher: no shell, no file changes, no workers; its words reach only you and the look-over.”</div>
+  <div><b>Every check is allowed on its own</b>A check that comes with a template is shown on a card of its own, with its exact command or tool, folder, timer and the variables it gets, and is made only if you allow that card.</div>
+  <div><b>Team lead</b>Asks for a folder and a work list: its repository's issues, a list kept by pi², or the one above's. Makes a worker and a reviewer with it from your templates, in its team.</div>
+  <div><b>Capped, and said so</b>A switch that is off above is shown off and cannot be turned on here: “off: the Orchestrator's is off”.</div>
+  <div><b>The depth</b>The top line counts levels of leads under the Orchestrator; past the limit, Reports to offers no deeper lead.</div>
+</div>
+</section>
+</body></html>

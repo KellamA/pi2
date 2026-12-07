@@ -12,6 +12,9 @@ enum SettingsTab: String, CaseIterable {
 enum SettingsSection: String {
     // General
     case appearance, notifications, agents, summaries, awake, background, updates
+    #if PI2_DEVELOPMENT
+    case teams
+    #endif
     // Chat
     case instructions, newChats = "new-chats", memory, agentNotes = "agent-notes"
     // Providers
@@ -29,7 +32,7 @@ extension SettingsSection: CaseIterable {
     /// The tab the section is on, for a running copy's `show` to name the ones a tab has when refusing another.
     var tab: SettingsTab {
         switch self {
-        case .appearance, .notifications, .agents, .summaries, .awake, .background, .updates: .general
+        case .appearance, .notifications, .agents, .summaries, .awake, .background, .updates, .teams: .general
         case .instructions, .newChats, .memory, .agentNotes: .chat
         case .subscriptions, .endpoints, .local, .keys: .providers
         case .servers, .commits, .priority: .tools
@@ -265,6 +268,9 @@ struct GeneralSettings: View {
                 Text("Approvals and questions are shown as notifications while pi² is in the background. The Dock icon always shows how many are waiting. A run a provider refuses for its limit waits and carries on by itself; the Dashboard says so either way, and the second switch adds a notification once when the limit is reached and once when work carries on.").formFooter()
             }
             .id(SettingsSection.notifications)
+            #if PI2_DEVELOPMENT
+            TeamsPreviewSettings(engine: engine).id(SettingsSection.teams)
+            #endif
             AgentDefaultSettings(engine: engine)
                 .id(SettingsSection.agents)
             CompactionDefaultSettings(engine: engine)

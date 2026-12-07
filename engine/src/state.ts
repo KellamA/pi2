@@ -170,7 +170,7 @@ export type Meta = {
 	 * A side chat of this project (docs/projects.md 6.7, #1271, sidechat.ts): then no `agentId`, `projectId`, `parent` or
 	 * `chat`, so that nothing that reads `projectId` takes it for one of the project's conversations.
 	 */
-	sideChat?: { projectId: string };
+	sideChat?: { projectId: string; root?: string | null }; // Fixed real path, null for no folder, absent for pre-#1451 chats.
 };
 
 /**
