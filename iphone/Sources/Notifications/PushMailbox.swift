@@ -36,14 +36,20 @@ struct PushMailbox: OutboxCourier {
     /// Waits for the relay to be ready, within its limit: whether it is.
     private let ready: @MainActor () async -> Bool
     private let put: @MainActor (_ item: Data, _ id: ItemID, _ presence: Bool) async throws -> Void
+    /// Whether each presence signature asks Face ID, read from the session itself (`link.keyring.session`), not through
+    /// `ends`, whose key reads can fail (#1254, item 64); nil when it cannot be read, which counts as yes. Without it,
+    /// read through `ends`, a failed read counting as yes too.
+    private let mode: (@MainActor () -> Bool?)?
 
     init(
         ends: @escaping @MainActor () async -> Ends?,
         ready: @escaping @MainActor () async -> Bool = { true },
+        mode: (@MainActor () -> Bool?)? = nil,
         put: @escaping @MainActor (_ item: Data, _ id: ItemID, _ presence: Bool) async throws -> Void
     ) {
         self.ends = ends
         self.ready = ready
+        self.mode = mode
         self.put = put
     }
 
@@ -61,12 +67,21 @@ struct PushMailbox: OutboxCourier {
     /// Every item, one handed to the mailbox before among them: it goes only this way, or the general courier's.
     func carries(_ item: OutboxItem) -> Bool { true }
 
+    /// In fallback, the answer pressed and any other item just asked for are eligible in Outbox order (#1254, item 64).
+    /// Read before each item and again after waiting for the relay. An unknown mode counts as asking.
+    func putsAskFaceID() async -> Bool {
+        if let mode { return mode() ?? true }
+        return await ends()?.presence.asksFaceIDEachSignature ?? true
+    }
+
     /// The relay not ready within `ready`'s wait: the round stops before the mark, with the words `notReady` gives.
     func readyToPut() async -> String? {
         await ready() ? nil : Self.unreachable
     }
 
-    func deliver(_ item: OutboxItem) async -> OutboxDelivery {
+    func deliver(_ item: OutboxItem) async -> OutboxDelivery { await deliver(item, faceIDUntil: nil) }
+
+    func deliver(_ item: OutboxItem, faceIDUntil: ContinuousClock.Instant?) async -> OutboxDelivery {
         guard let ends = await ends() else { return .notCarried(Self.unreachable) }
         // A presence key made after Face ID was enrolled again signs nothing the Mac takes until the person accepts it
         // there (3.2, #891). Put in the mailbox, the item would be marked as there and its notification taken away, and
@@ -92,7 +107,8 @@ struct PushMailbox: OutboxCourier {
                 method: item.method, params: params, pairing: ends.pairing, device: ends.device, id: id, at: at,
                 deviceKey: throwaway, presenceKey: throwaway)
             let text = Data(draft.statement.text.utf8)
-            let signature = try await ends.presence.signPresence(text)
+            let prompt = faceIDUntil.map { PresencePromptPermission.mailbox(until: $0) } ?? .none
+            let signature = try await ends.presence.signPresence(text, prompt: prompt)
             let signed = try RequestItem.make(
                 method: item.method, params: params, pairing: ends.pairing, device: ends.device, id: id, at: at,
                 deviceKey: DeviceStatementSigner(ends.deviceKey),

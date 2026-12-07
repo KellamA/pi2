@@ -104,7 +104,7 @@ final class PhoneSurfaces {
         known: @escaping @MainActor () -> Bool = { true },
         lastHeard: @escaping @MainActor () -> Date?,
         shareWay: @escaping @MainActor () -> AppShareSender.Way = { .none },
-        keep: @escaping @MainActor (_ method: String, _ params: [String: Any]) throws -> Void = { _, _ in throw StoreError("Open pi² with Face ID first.") },
+        keep: @escaping @MainActor (ShareDraft) throws -> Void = { _ in throw StoreError("Open pi² with Face ID first.") },
         pushInbox: PushInbox? = nil,
         noticeRecords: (any PushNoticeRecords)? = nil,
         pairing: @escaping @MainActor () -> String? = { nil },
@@ -170,9 +170,9 @@ final class PhoneSurfaces {
             known: { [weak link] in link?.pairingKnown ?? false },
             lastHeard: { [weak link] in link?.store.lastHeard },
             shareWay: { [weak link] in link.map(AppShareSender.way(for:)) ?? .none },
-            keep: { [weak link] method, params in
+            keep: { [weak link] draft in
                 guard let link else { throw StoreError("Open pi² with Face ID first.") }
-                _ = try link.outbox.add(method, params)
+                try link.outbox.keepShare(draft)
             },
             pushInbox: PushInbox.shared,
             noticeRecords: records,
@@ -485,6 +485,8 @@ extension PushMailbox {
             ready: { [weak link] in
                 await link?.connection?.relayReady(within: PushActions.relayLimit) ?? false
             },
+            // Whether each put asks Face ID, from the session itself (#1254, item 64): nil, counted as yes, with no link.
+            mode: { [weak link] in link?.keyring.session.asksFaceIDEachSignature },
             put: { [weak link] item, id, presence in
                 // Nil: nothing went to the relay (no connection, or its relay not ready), so the item keeps no mark;
                 // false: it may have reached the relay, its answer lost (#1207).

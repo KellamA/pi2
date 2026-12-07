@@ -1,5 +1,6 @@
 
 import AppIntents
+import CryptoKit
 import EngineKit
 import Foundation
 import PiModels
@@ -277,8 +278,9 @@ struct IntentsTests {
 
     @Test func outOfReachTheMessageAndTheStopWaitInTheMailbox() async throws {
         let lastSeen = Date(timeIntervalSinceNow: -40 * 60)
-        let outbox = StandInOutbox()
-        let session = try await session(outbox, as: .outOfReach(lastSeen: lastSeen))
+        let (cache, outbox, folder) = try phonesCache()
+        defer { try? folder.remove() }
+        let session = try await session(cache, as: .outOfReach(lastSeen: lastSeen))
         #expect(await IntentSessions.reach(session) == .connected(outOfReach: true))
         let demo = try project(session)
         let away = IntentWords.away(lastSeen)
@@ -291,11 +293,35 @@ struct IntentsTests {
         let stop = await StopProject.stop(StopProject.runs(in: demo.row, session: session), in: demo.row, session: session, courier: IntentEngineCourier(session: session))
         #expect(stop.kept == 3)
         #expect(stop.dialog == "\(away), so the stop for 3 runs waits in the mailbox and reaches it when it wakes.")
-        #expect(outbox.kept.map(\.method) == ["submit", "abort", "abort", "abort"])
+        #expect(outbox.items.map(\.method) == ["submit", "abort", "abort", "abort"])
 
         let needs = WhatNeedsMe.list(session: session, project: demo.row, reach: .connected(outOfReach: true))
         #expect(needs.dialog.hasPrefix("\(away). When it was last heard from, 3 things need you in Demo project."))
         #expect(needs.asOf == "\(away). This is what it last sent.")
+    }
+
+    /// **Only the phone's own cache keeps** (#1254, item 126, as item 118 has it for cards, notifications and messages):
+    /// a transport that is not `CachedTransport`, the Mac's channel among them, answering `{ "outbox": <id> }` as the
+    /// cache does has not kept anything in the Outbox, so the intent does not say it waits there. The connection's state
+    /// says out of reach meanwhile, which once made the message kept too.
+    @Test func anOutboxAnswerFromAnythingButThePhonesCacheIsNotKept() async throws {
+        let notTheCache = StandInOutbox()
+        let session = try await session(notTheCache, as: .outOfReach(lastSeen: Date(timeIntervalSinceNow: -40 * 60)))
+        #expect(await IntentEngineCourier(session: session).request("abort", ["id": 17]) == .taken)
+        #expect(await IntentEngineCourier(session: session).message("Hello", to: 9, steer: false) == .taken)
+        #expect(notTheCache.kept.map(\.method) == ["abort", "submit"], "each answered as the cache answers")
+    }
+
+    /// The phone's cache standing in for an out-of-reach Mac, as `PhoneLink` runs it: the recording's state, kept in a
+    /// store as the Mac's lines are, and what is written kept in that store's Outbox.
+    private func phonesCache() throws -> (CachedTransport, Outbox, StoreFolder) {
+        let folder = StoreFolder(FileManager.default.temporaryDirectory.appending(path: "pi2-test-\(UUID().uuidString)", directoryHint: .isDirectory))
+        let store = PhoneStore(folder: folder)
+        store.open(key: SymmetricKey(size: .bits256))
+        let url = try #require(Bundle.main.url(forResource: "session", withExtension: "jsonl"))
+        store.take(lines: try Data(contentsOf: url))
+        let outbox = Outbox(store: store)
+        return (CachedTransport(store.cache, outbox: outbox), outbox, folder)
     }
 
     /// The app's own session, as Pi2App.init registers it, on a phone paired with the test Mac (#901): closed, an intent
@@ -432,8 +458,9 @@ final class StandInMac: EngineTransport {
     }
 }
 
-/// The phone's store standing in for an out-of-reach Mac, as #692's `CachedTransport` does: the last state (here the
-/// recording's), and every write kept in the Outbox and answered `{ "outbox": <id> }`.
+/// A transport that answers as the phone's cache does (#692's `CachedTransport`) without being it, as the Mac's channel
+/// could: the last state (here the recording's), and every write answered `{ "outbox": <id> }`, kept nowhere but
+/// `kept` (#1254, item 126).
 @MainActor
 final class StandInOutbox: EngineTransport {
     private let replay = ReplayTransport.recording()!
