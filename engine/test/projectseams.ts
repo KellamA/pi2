@@ -33,8 +33,8 @@ function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
 
-// Its place in FEATURES (4.4): only the projects' own features come after it.
-const epic = ["projects", "projectRules", "needs", "reports", "work", "github"];
+// Its place in FEATURES (4.4): only the projects' own features come after it, teams' last (docs/projects.md 15.14).
+const epic = ["projects", "projectRules", "needs", "reports", "work", "github", "teams"];
 assert.ok(FEATURES.includes(projects));
 assert.deepEqual(
 	FEATURES.slice(FEATURES.indexOf(projects)).map((feature) => feature.name).filter((name) => !epic.includes(name)),

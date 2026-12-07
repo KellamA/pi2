@@ -1,0 +1,758 @@
+// Teams, piece 2a (#1372; docs/projects.md section 15): the document `pi2.teams`, the preview switch, the reads of the
+// tree and the lists, the `teams` event and `teams.list`.
+//
+// First with no engine: the feature on a stand-in engine and host, and commits that are plain objects, as
+// projectseams.ts does for projects. A tree of three levels is made directly in the document, since no request makes a
+// team yet; each check of `putTeam` and `putMember` is refused with its words; every read answers from the documents as
+// committed and in a commit; a read never makes the document; the event's parts are wired by a test part.
+//
+// Then a real engine on a throwaway data folder, driven over its socket as the app drives it, for what must not change:
+//
+// - wire data (what an app is sent): with no teams, the `teams` event is `{ preview: false, projects: {} }`, and every
+//   other event of a connection's greeting, and the prompt and tools of the orchestrator's conversation, are the same
+//   byte for byte with the preview on as with it off; with leads present in the document and the preview off, the
+//   event and the prompt and tools are still as they were;
+// - stored data (the documents in session.sqlite): a data folder where nothing of teams was done has no `pi2.teams`
+//   document, after `teams.list` and turning off a preview never on too; and turning the preview on and off leaves
+//   `pi2.projects`, `pi2.agents` and `pi2.library` as they were, byte for byte.
+
+import assert from "node:assert/strict";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { deviceMay, devicePlacement, type DeviceSession, personOnly } from "../src/answers.ts";
+import type { Host } from "../src/extensions.ts";
+import { type Engine, FEATURES } from "../src/features.ts";
+import { defaultProjectSettings, type Project, projects, Projects, type ProjectsDoc } from "../src/projects.ts";
+import { Agents, Library, type Meta } from "../src/state.ts";
+import { TEAM_FEATURES } from "../src/teamfeatures.ts";
+import {
+	aboveOf,
+	addTeamNews,
+	directlyUnder,
+	effectiveSwitches,
+	folderNow,
+	leadOf,
+	levelOf,
+	listNow,
+	listOwner,
+	listsOf,
+	pathOf,
+	PREVIEW_STAYS_ON,
+	putMember,
+	putTeam,
+	type Team,
+	TEAM_SWITCHES,
+	teamName,
+	teamOf,
+	teamOfAgent,
+	teamOfConversation,
+	Teams,
+	type TeamsDoc,
+	teams,
+	teamsOn,
+	teamsUnder,
+	type TeamSwitch,
+	wireTeamCheck,
+	wireTeamRow,
+	wireTeamsPart,
+} from "../src/teams.ts";
+import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
+
+function step(name: string): void {
+	console.log(`ok  ${name}`);
+}
+
+// ---- Where it registers
+
+assert.equal(TEAM_FEATURES[0], teams);
+assert.equal(FEATURES.indexOf(teams), FEATURES.length - TEAM_FEATURES.length, "teams' features are spread once, at the end");
+assert.ok(FEATURES.findIndex((feature) => feature.name === "github") < FEATURES.indexOf(teams), "after github, so teams' greetings come last (4.4)");
+step("teams' features are spread once into FEATURES, after github");
+
+// The Mac's alone until #1462 places them for a phone: refused from a device by every path, and on the socket the
+// switch is the app's both ways while the list is open to any connection.
+for (const method of ["teams.list", "teams.setPreview"]) {
+	assert.deepEqual(devicePlacement(method), { list: "MAC_ONLY", why: "teams are the Mac's until #1462 places them" }, method);
+	for (const path of ["relay", "home", "direct", "mailbox"] as const) {
+		const session: DeviceSession = { path, approvalSwitch: () => null, approvalHidden: () => false };
+		for (const params of [{}, { on: false }, { on: true }]) assert.equal(deviceMay(method, params, session), "no", `${method} ${JSON.stringify(params)} by ${path}`);
+	}
+}
+assert.notEqual(personOnly("teams.setPreview", { on: true }), undefined, "turning the preview on is the person's");
+assert.notEqual(personOnly("teams.setPreview", { on: false }), undefined, "and turning it off (T4)");
+assert.equal(personOnly("teams.list", {}), undefined, "reading is open to any connection");
+step("teams.list and teams.setPreview are refused to a paired device; the switch is the app's alone, both ways");
+
+// ---- A stand-in engine: documents by token, and commits over them
+
+const uuid = () => `t-${randomUUID()}`;
+const T1 = uuid(); // Web, level 1
+const T2 = uuid(); // UI, level 2, under Web
+const T3 = uuid(); // Pixel, level 3, under UI
+const T4 = uuid(); // API, level 1, made after Web
+const GONE = uuid(); // removed
+const OTHER = uuid(); // a team of the other project
+
+const allOn = (except: Partial<Record<TeamSwitch, boolean>> = {}) => ({ ...Object.fromEntries(TEAM_SWITCHES.map((name) => [name, true])), ...except }) as Record<TeamSwitch, boolean>;
+const team = (id: string, lead: string, above: string, createdAt: number, extra: Partial<Team> = {}): Team => ({
+	id,
+	projectId: "p1",
+	lead,
+	above,
+	conversation: null,
+	earlier: [],
+	list: "above",
+	withoutAsking: allOn(),
+	madeBy: { kind: "person" },
+	createdAt,
+	updatedAt: createdAt,
+	...extra,
+});
+const project = (id: string, orchestratorId: string, extra: Partial<Project> = {}): Project => ({
+	id,
+	name: id,
+	folder: null,
+	repository: null,
+	orchestratorId,
+	conversation: null,
+	earlier: [],
+	settings: defaultProjectSettings("new"),
+	createdAt: 1,
+	updatedAt: 1,
+	...extra,
+});
+const agent = (id: string, name: string, projectId?: string, extra: Record<string, unknown> = {}) => ({ id, name, ...(projectId === undefined ? {} : { projectId }), ...extra });
+const meta = (agentId: string | undefined, projectId?: string): Meta => ({ title: "", createdAt: 1, updatedAt: 1, access: "ask", ...(agentId === undefined ? {} : { agentId }), ...(projectId === undefined ? {} : { projectId }) });
+
+function fixture() {
+	const projectsDoc: ProjectsDoc = {
+		projects: {
+			p1: project("p1", "orch", { folder: "/work/shop", conversation: 10, earlier: [9] }),
+			p2: project("p2", "orch2", { repository: { owner: "acme", name: "other" } }),
+			p3: project("p3", "orch3", { deletedAt: 5 }),
+		},
+		carry: { ranAt: null, backup: null, folders: {}, copies: {}, notes: {}, secrets: [] },
+		news: {},
+		nextNews: 1,
+	};
+	const agents = {
+		orch: agent("orch", "Orchestrator", "p1", { role: "orchestrator" }),
+		web: agent("web", "Web", "p1"),
+		ui: agent("ui", "UI", "p1"),
+		pixel: agent("pixel", "Pixel", "p1"),
+		api: agent("api", "API", "p1"),
+		deep: agent("deep", "Deep", "p1"),
+		worker: agent("worker", "Worker", "p1"),
+		gone: agent("gone", "Gone", "p1", { removedAt: 3 }),
+		orch2: agent("orch2", "Orchestrator", "p2", { role: "orchestrator" }),
+		stranger: agent("stranger", "Stranger", "p2"),
+		forge: agent("forge", "Forge"),
+	};
+	const conversations: Record<string, Meta> = {
+		9: meta("orch", "p1"),
+		10: meta("orch", "p1"),
+		20: meta("worker", "p1"),
+		21: meta("web", "p1"),
+		22: meta("web", "p1"),
+		23: meta("pixel", "p1"),
+		30: meta("forge"),
+		31: meta(undefined),
+	};
+	return new Map<unknown, any>([
+		[Projects, projectsDoc],
+		[Agents, { agents }],
+		[Library, { conversations }],
+	]);
+}
+
+/** A commit over `docs`, as pi durable's: a document read that does not exist is made, and stored even unchanged. */
+function commitOver(docs: Map<unknown, any>, made: unknown[] = []) {
+	return {
+		doc: async (token: unknown) => {
+			if (!docs.has(token)) {
+				assert.equal(token, Teams, "only pi2.teams is ever absent here");
+				made.push(token);
+				docs.set(token, { projects: {} });
+			}
+			return docs.get(token);
+		},
+	} as never;
+}
+
+let docs = fixture();
+const broadcasts: any[] = [];
+const observers: { advance(publication: any): void }[] = [];
+const engine = {
+	harness: () => ({
+		snapshot: async (token: unknown) => (docs.has(token) ? structuredClone(docs.get(token)) : undefined),
+		observeCommits: (observer: { advance(publication: any): void }) => {
+			observers.push(observer);
+			return { detach() {} };
+		},
+		commit: async (edit: (tx: never) => Promise<unknown>) => {
+			// All or nothing, as a commit is: a refusal leaves the documents as they were.
+			const draft = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
+			const value = await edit(commitOver(draft));
+			docs = draft;
+			return value;
+		},
+	}),
+	context: () => BACKGROUND_CONTEXT,
+	broadcast: (message: unknown) => void broadcasts.push(message),
+	log: () => {},
+	agents: () => docs.get(Agents).agents,
+} as unknown as Engine;
+const host = { conversations: () => docs.get(Library).conversations, agent: (id: string | undefined) => (id === undefined ? undefined : docs.get(Agents).agents[id]), working: () => false, features: [], inbox: { list: () => [] } } as unknown as Host;
+
+/** The features made again and started, so that what they keep as committed is read from `docs` now. */
+async function committed() {
+	await projects(host, engine).start!();
+	const feature = teams(host, engine);
+	await feature.start!();
+	return feature;
+}
+
+// ---- Nothing of teams done: no document is made
+
+{
+	let feature = await committed();
+	assert.deepEqual(feature.greeting!(), [{ event: "teams", preview: false, projects: {} }]);
+	assert.deepEqual(await feature.handlers!["teams.list"]!({}), { preview: false, projects: {} });
+	const made: unknown[] = [];
+	const tx = commitOver(docs, made);
+	assert.equal(await teamsOn("p1", tx), false);
+	assert.equal(await teamOf(20, tx), "p1");
+	assert.equal(await teamOfAgent("worker", tx), "p1");
+	assert.equal(await leadOf("web", tx), undefined);
+	assert.deepEqual(await teamOfConversation(10, tx), { team: "p1", current: true });
+	assert.deepEqual(await listsOf("p1", tx), ["pi2:p1"]);
+	assert.deepEqual(await effectiveSwitches("p1", tx), { ...defaultProjectSettings("new").withoutAsking, answerQuestions: false });
+	await putMember(tx, "p1", "worker", "p1");
+	assert.deepEqual(made, [], "no read in a commit, nor putting an agent in the top team, makes pi2.teams");
+	await feature.handlers!["teams.setPreview"]!({ on: false });
+	assert.equal(docs.has(Teams), false, "turning off a preview never on makes no document");
+	await assert.rejects(addTeamNews(tx, T1, { kind: "team", text: "x", ref: "1" }), { message: `Unknown team: ${T1}` });
+	assert.deepEqual(made, []);
+	feature = await committed();
+	assert.equal(await teamsOn("p1"), false);
+	assert.equal(await teamOf(20), "p1");
+	assert.deepEqual(await listsOf("p2"), ["gh:acme/other"]);
+	step("with nothing of teams done: no pi2.teams document is made by a read, the list or turning off the preview");
+}
+
+// ---- putTeam: every check, each refused with its words, the whole commit with it
+
+{
+	const write = async (one: Team, setUp?: (tx: never) => Promise<void>) => {
+		const draft = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
+		const tx = commitOver(draft);
+		await setUp?.(tx);
+		await putTeam(tx, one);
+		return draft;
+	};
+	// The tree of three levels: Web; UI under Web; Pixel under UI; and API beside Web, made after it.
+	docs = await write(team(T1, "web", "p1", 10, { list: "own", folder: "/work/shop-web", withoutAsking: allOn({ fileWork: false }), conversation: 21, earlier: [22], outsideTextIn: [22] }));
+	docs = await write(team(T2, "ui", T1, 11, { withoutAsking: allOn({ merge: true }) }));
+	docs = await write(team(T3, "pixel", T2, 12, { list: { owner: "acme", name: "pixel" }, withoutAsking: allOn({ answerQuestions: false }) }));
+	docs = await write(team(T4, "api", "p1", 13, { conversation: 40 }));
+	assert.deepEqual(docs.get(Teams).projects.p1.members, { web: T1, ui: T2, pixel: T3, api: T4 }, "each lead is put in the team it leads");
+	assert.equal(docs.get(Teams).projects.p1.depth, undefined, "no depth is written: 3 for every project");
+
+	const refused = async (one: Team, message: string, setUp?: (tx: never) => Promise<void>) => {
+		const before = JSON.stringify([...docs]);
+		await assert.rejects(write(one, setUp), (error: Error) => error.message === message, message);
+		assert.equal(JSON.stringify([...docs]), before);
+	};
+	const newTeam = uuid();
+	await refused(team(newTeam, "deep", "p1", 20, { projectId: "p9" }), "Unknown project: p9");
+	await refused(team(newTeam, "deep", "p1", 20, { projectId: "p3" }), "Unknown project: p3");
+	await refused(team("t-1", "deep", "p1", 20), 'A team\'s id is "t-" and a UUID: t-1');
+	await refused(team(newTeam, "stranger", "p1", 20), "Stranger is not an agent of this project.");
+	await refused(team(newTeam, "nobody", "p1", 20), "nobody is not an agent of this project.");
+	await refused(team(newTeam, "forge", "p1", 20), "Forge is not an agent of this project.");
+	await refused(team(newTeam, "gone", "p1", 20), "Gone was removed from this project: it cannot lead a team.");
+	await refused(team(newTeam, "orch", "p1", 20), "Orchestrator is this project's orchestrator: it cannot also lead a team.");
+	await refused(team(newTeam, "web", "p1", 20), "Web leads another team already.");
+	await refused(team(newTeam, "deep", "t-nowhere", 20), "Unknown team: t-nowhere");
+	await refused(team(newTeam, "deep", "p2", 20), "Unknown team: p2");
+	await refused(team(newTeam, "deep", T3, 20), "Deep would be at level 4; this project's leads go 3 levels deep.");
+	await refused({ ...docs.get(Teams).projects.p1.teams[T1], above: T3 }, "A team cannot be under itself, or under a team that is under it.");
+	await refused({ ...docs.get(Teams).projects.p1.teams[T2], above: T2 }, "A team cannot be under itself, or under a team that is under it.");
+	// A team that fits, whose move puts a team under it too deep: UI under a new team under API puts Pixel at level 4.
+	const T5 = uuid();
+	await refused({ ...docs.get(Teams).projects.p1.teams[T2], above: T5 }, "Pixel would be at level 4; this project's leads go 3 levels deep.", (tx) => putTeam(tx, team(T5, "deep", T4, 20)));
+	// A removed team cannot be above one; nor can another project's team id be taken.
+	await refused(team(newTeam, "deep", GONE, 20), `Unknown team: ${GONE}`, (tx) => putTeam(tx, team(GONE, "gone", "p1", 5, { removedAt: 6 })));
+	await refused(team(OTHER, "deep", "p1", 20), `Unknown team: ${OTHER}`, async (tx) => {
+		(await (tx as any).doc(Teams)).projects.p2 = { teams: { [OTHER]: team(OTHER, "stranger", "p2", 1, { projectId: "p2" }) }, members: { stranger: OTHER }, news: {} };
+	});
+	// Kept: a removed team (piece 21's), with none of the lead's checks; Pixel at level 3, the deepest the limit allows.
+	docs = await write(team(GONE, "gone", "p1", 5, { removedAt: 6 }));
+	assert.equal(docs.get(Teams).projects.p1.members.gone, undefined, "a removed team's lead is not put in it");
+	step("putTeam: each check of 15.3 refused with its words, refusing the whole commit; the lead put in its team; a removed team kept as given");
+}
+
+// ---- putMember
+
+{
+	const member = async (agentId: string, teamId: string, projectId = "p1") => {
+		const draft = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
+		await putMember(commitOver(draft), projectId, agentId, teamId);
+		return draft;
+	};
+	const refused = (agentId: string, teamId: string, message: string, projectId = "p1") => assert.rejects(member(agentId, teamId, projectId), (error: Error) => error.message === message, message);
+	await refused("worker", T2, "Unknown project: p9", "p9");
+	await refused("worker", T2, "Unknown project: p3", "p3");
+	await refused("stranger", T2, "Stranger is not an agent of this project.");
+	await refused("orch", T2, "Orchestrator is this project's orchestrator: it belongs to the top team.");
+	await refused("worker", "t-nowhere", "Unknown team: t-nowhere");
+	await refused("worker", GONE, `Unknown team: ${GONE}`);
+	await refused("worker", "p2", "Unknown team: p2");
+	await refused("web", T2, "Web leads a team: it belongs to the team it leads.");
+	await refused("web", "p1", "Web leads a team: it belongs to the team it leads.");
+	docs = await member("worker", T4);
+	assert.equal(docs.get(Teams).projects.p1.members.worker, T4);
+	docs = await member("worker", "p1");
+	assert.equal(docs.get(Teams).projects.p1.members.worker, undefined, "the top team: no entry");
+	docs = await member("worker", T2);
+	docs = await member("web", T1);
+	assert.deepEqual(docs.get(Teams).projects.p1.members, { web: T1, ui: T2, pixel: T3, api: T4, worker: T2 });
+	step("putMember: each check refused with its words; an agent of the top team has no entry");
+}
+
+// ---- The reads, as committed and in a commit
+
+const tree = {
+	on: async (tx?: never) => {
+		assert.equal(await teamsOn("p1", tx), true);
+		assert.equal(await teamsOn("p2", tx), false, "a project with no team record");
+		assert.equal(await teamOf(20, tx), T2, "a conversation of an agent of UI");
+		assert.equal(await teamOf(21, tx), T1, "the lead's own conversation");
+		assert.equal(await teamOf(10, tx), "p1", "the orchestrator's");
+		assert.equal(await teamOf(30, tx), undefined, "a conversation in no project");
+		assert.equal(await teamOf(31, tx), undefined, "a chat");
+		assert.equal(await teamOf(99, tx), undefined, "unknown");
+		assert.equal(await teamOfAgent("pixel", tx), T3);
+		assert.equal(await teamOfAgent("orch", tx), "p1");
+		assert.equal(await teamOfAgent("deep", tx), "p1", "an agent with no entry is of the top team");
+		assert.equal(await teamOfAgent("stranger", tx), "p2");
+		assert.equal(await teamOfAgent("forge", tx), undefined, "a template");
+		assert.deepEqual(await teamOfConversation(21, tx), { team: T1, current: true });
+		assert.deepEqual(await teamOfConversation(22, tx), { team: T1, current: false });
+		assert.deepEqual(await teamOfConversation(40, tx), { team: T4, current: true });
+		assert.deepEqual(await listsOf("p1", tx), ["pi2:p1", `pi2:${T1}`, "gh:acme/pixel"]);
+	},
+	off: async (tx?: never) => {
+		// With the preview off, what starts from a project, a conversation or an agent sees no team (15.2).
+		assert.equal(await teamsOn("p1", tx), false);
+		assert.equal(await teamOf(20, tx), "p1");
+		assert.equal(await teamOf(21, tx), "p1");
+		assert.equal(await teamOfAgent("pixel", tx), "p1");
+		assert.equal(await teamOfConversation(21, tx), undefined);
+		assert.equal(await teamOfConversation(40, tx), undefined);
+		assert.deepEqual(await listsOf("p1", tx), ["pi2:p1"]);
+	},
+	always: async (tx?: never) => {
+		// Whatever the preview: the orchestrator's conversations, who leads, and what starts from a team or a list.
+		assert.deepEqual(await teamOfConversation(10, tx), { team: "p1", current: true });
+		assert.deepEqual(await teamOfConversation(9, tx), { team: "p1", current: false });
+		assert.equal(await teamOfConversation(20, tx), undefined);
+		assert.equal(await leadOf("web", tx), T1);
+		assert.equal(await leadOf("worker", tx), undefined);
+		assert.equal(await leadOf("gone", tx), undefined, "a removed team's lead leads nothing");
+		assert.equal(await aboveOf(T3, tx), T2);
+		assert.equal(await aboveOf(T1, tx), "p1");
+		assert.equal(await aboveOf("p1", tx), null);
+		await assert.rejects(aboveOf("t-nowhere", tx), { message: "Unknown team: t-nowhere" });
+		assert.deepEqual(await pathOf(T3, tx), ["p1", T1, T2, T3]);
+		assert.deepEqual(await pathOf("p1", tx), ["p1"]);
+		assert.equal(await levelOf(T3, tx), 3);
+		assert.equal(await levelOf(T4, tx), 1);
+		assert.equal(await levelOf("p1", tx), 0);
+		assert.deepEqual(await directlyUnder("p1", tx), [T1, T4], "siblings by when they were made; the removed one left out");
+		assert.deepEqual(await directlyUnder(T1, tx), [T2]);
+		assert.deepEqual(await directlyUnder(T3, tx), []);
+		assert.deepEqual(await teamsUnder("p1", tx), [T1, T2, T3, T4], "every level, each before the teams under it");
+		assert.deepEqual(await teamsUnder(T1, tx), [T2, T3]);
+		assert.equal(await listNow("p1", tx), "pi2:p1");
+		assert.equal(await listNow("p2", tx), "gh:acme/other");
+		assert.equal(await listNow(T1, tx), `pi2:${T1}`, "its own");
+		assert.equal(await listNow(T2, tx), `pi2:${T1}`, "the one above's");
+		assert.equal(await listNow(T3, tx), "gh:acme/pixel", "its repository's");
+		assert.equal(await listNow(T4, tx), "pi2:p1", "the project's");
+		assert.equal(await listOwner(`pi2:${T1}`, tx), T1);
+		assert.equal(await listOwner("pi2:p1", tx), "p1");
+		assert.equal(await listOwner("gh:acme/pixel", tx), T3);
+		assert.equal(await listOwner("gh:Acme/Pixel", tx), T3, "GitHub's names in any case");
+		assert.equal(await listOwner("gh:acme/other", tx), "p2");
+		assert.equal(await listOwner("gh:acme/nothing", tx), undefined);
+		assert.equal(await listOwner("pi2:t-nowhere", tx), undefined);
+		assert.equal(await listOwner("elsewhere", tx), undefined);
+		await assert.rejects(listsOf("p9", tx), { message: "Unknown project: p9" });
+		assert.equal(await folderNow(T1, tx), "/work/shop-web");
+		assert.equal(await folderNow(T3, tx), "/work/shop-web", "the one above's, up the tree");
+		assert.equal(await folderNow(T4, tx), "/work/shop", "the project's");
+		assert.equal(await folderNow("p2", tx), null);
+		assert.equal(await teamName(T2, tx), "UI");
+		assert.equal(await teamName("p1", tx), "Orchestrator", "the top team is named by its lead, the orchestrator");
+		const project = defaultProjectSettings("new").withoutAsking;
+		assert.deepEqual(await effectiveSwitches("p1", tx), { ...project, answerQuestions: false }, "the project's, and the orchestrator never answers for the person");
+		assert.deepEqual(await effectiveSwitches(T1, tx), { ...project, fileWork: false, answerQuestions: true });
+		assert.deepEqual(await effectiveSwitches(T2, tx), { ...project, fileWork: false, merge: false, answerQuestions: true }, "UI's merge is on, the project's off: off");
+		assert.deepEqual(await effectiveSwitches(T3, tx), { ...project, fileWork: false, answerQuestions: false });
+	},
+};
+
+{
+	await committed();
+	await tree.always();
+	await tree.off();
+	await tree.always(commitOver(docs));
+	await tree.off(commitOver(docs));
+	step("with the preview off and teams in the document: no team is seen from a project, a conversation or an agent; the records still read");
+
+	docs.get(Teams).preview = { on: true, at: 1 };
+	await committed();
+	await tree.always();
+	await tree.on();
+	await tree.always(commitOver(docs));
+	await tree.on(commitOver(docs));
+	step("with the preview on, every read of the tree of three levels, as committed and in a commit");
+
+	// In a commit, what the commit changed; as committed, what was committed.
+	const draft = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
+	const tx = commitOver(draft);
+	await putMember(tx, "p1", "worker", T4);
+	draft.get(Projects).projects.p1.settings.withoutAsking.fileWork = false;
+	assert.equal(await teamOf(20, tx), T4);
+	assert.equal(await teamOf(20), T2);
+	assert.equal((await effectiveSwitches("p1", tx)).fileWork, false);
+	assert.equal((await effectiveSwitches("p1")).fileWork, true);
+	step("given a commit, a read answers from what that commit holds; without one, from what was committed");
+}
+
+// ---- News for a team
+
+{
+	const draft = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
+	const tx = commitOver(draft);
+	const top = await addTeamNews(tx, "p1", { kind: "team", text: "Web was made.", ref: T1, at: 5 });
+	assert.deepEqual(top, { id: "w1", at: 5, kind: "team", text: "Web was made.", ref: T1 }, "the top team's news is the project's own");
+	assert.deepEqual(draft.get(Projects).news.p1, [top]);
+	const first = await addTeamNews(tx, T1, { kind: "team", text: "UI finished.", ref: "h1", at: 6 });
+	assert.deepEqual(first, { id: "t1", at: 6, kind: "team", text: "UI finished.", ref: "h1" });
+	const second = await addTeamNews(tx, T2, { kind: "report", text: "Kept.", ref: "12", keep: true });
+	assert.equal(second.id, "t2", "numbered across all teams");
+	assert.equal(second.keep, true);
+	await assert.rejects(addTeamNews(tx, "t-nowhere", { kind: "team", text: "x", ref: "1" }), { message: "Unknown team: t-nowhere" });
+	assert.equal(draft.get(Teams).nextNews, 3);
+	for (let n = 0; n < 200; n++) await addTeamNews(tx, T1, { kind: "work", text: `#${n}`, ref: String(n), at: 100 + n });
+	const kept = draft.get(Teams).projects.p1.news[T1];
+	assert.equal(kept.length, 200, "at most 200 a team");
+	assert.equal(kept[0].text, "#0", "the oldest went first");
+	assert.equal(kept.at(-1).id, "t202");
+	assert.deepEqual(draft.get(Teams).projects.p1.news[T2], [second]);
+	assert.equal(draft.get(Projects).nextNews, 2, "a team's news takes no number of the project's");
+	step("addTeamNews: the project's news for the top team; \"t\" and a number for a team, 200 kept, the oldest going first");
+}
+
+// ---- The event and teams.list
+
+{
+	docs.get(Teams).preview = { on: false, at: 1 };
+	let feature = await committed();
+	assert.deepEqual(feature.greeting!(), [{ event: "teams", preview: false, projects: {} }], "with the preview off, nothing of any team");
+	assert.deepEqual(await feature.handlers!["teams.list"]!({}), { preview: false, projects: {} });
+
+	docs.get(Teams).preview = { on: true, at: 1 };
+	feature = await committed();
+	const [event] = feature.greeting!() as any[];
+	assert.deepEqual(Object.keys(event.projects), ["p1"], "only projects with a team record");
+	const row = event.projects.p1;
+	assert.equal(row.depth, 3);
+	assert.deepEqual(row.members, { web: T1, ui: T2, pixel: T3, api: T4, worker: T2 });
+	assert.deepEqual(
+		row.teams.map((one: any) => one.id),
+		[T1, T2, T3, T4],
+		"in tree order, the removed team left out",
+	);
+	const stored = docs.get(Teams).projects.p1.teams;
+	const { outsideTextIn: _, ...web } = stored[T1];
+	const project = defaultProjectSettings("new").withoutAsking;
+	assert.deepEqual(row.teams[0], { ...web, level: 1, listNow: `pi2:${T1}`, folderNow: "/work/shop-web", effective: { ...project, fileWork: false, answerQuestions: true }, watcher: null }, "the record without outsideTextIn, and what is worked out now");
+	assert.deepEqual(
+		row.teams.map((one: any) => [one.level, one.listNow, one.folderNow, one.watcher]),
+		[
+			[1, `pi2:${T1}`, "/work/shop-web", null],
+			[2, `pi2:${T1}`, "/work/shop-web", null],
+			[3, "gh:acme/pixel", "/work/shop-web", null],
+			[1, "pi2:p1", "/work/shop", null],
+		],
+	);
+	for (const part of ["handoffs", "reports", "wakeups", "proposals", "answered"]) assert.equal(part in row, false, `${part} absent until its piece`);
+	const { event: __, ...content } = event;
+	assert.deepEqual(await feature.handlers!["teams.list"]!({}), content, "teams.list answers the event's content");
+
+	// A later piece's parts, wired by a test part: each project's row gains them, and the event goes again when told.
+	broadcasts.length = 0;
+	let handoffs: unknown[] = [{ id: "h1" }];
+	const again = wireTeamsPart("handoffs", (projectId) => (projectId === "p1" ? handoffs : undefined));
+	const watcherAgain = wireTeamRow("watcher", async (one) => (one.id === T3 ? { why: ["it has the tool server Mail"] } : null));
+	again();
+	const sent = await waitFor(() => broadcasts.at(-1));
+	assert.deepEqual(sent.projects.p1.handoffs, [{ id: "h1" }]);
+	assert.deepEqual(sent.projects.p1.teams[2].watcher, { why: ["it has the tool server Mail"] });
+	assert.equal(sent.projects.p1.teams[0].watcher, null);
+	assert.deepEqual(Object.keys(sent.projects.p1), ["depth", "teams", "members", "handoffs"]);
+	watcherAgain();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(broadcasts.length, 1, "nothing changed: the event is not sent again");
+	handoffs = [];
+	again();
+	assert.deepEqual((await waitFor(() => (broadcasts.length === 2 ? broadcasts[1] : undefined))).projects.p1.handoffs, []);
+	assert.deepEqual(((await feature.handlers!["teams.list"]!({})) as any).projects.p1.handoffs, []);
+	step("the teams event: nothing with the preview off; with it on, the tree's rows worked out, and the parts later pieces wire in");
+}
+
+/** Waits for what `check` answers, a few turns of the event loop at most. */
+async function waitFor<T>(check: () => T | undefined): Promise<T> {
+	for (let turn = 0; turn < 200; turn++) {
+		const value = check();
+		if (value !== undefined) return value;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	throw new Error("Timed out");
+}
+
+// ---- teams.setPreview
+
+{
+	const feature = await committed();
+	const setPreview = feature.handlers!["teams.setPreview"]!;
+	for (const params of [{}, { on: "yes" }, { on: 1 }, { on: null }]) await assert.rejects(setPreview(params), { message: "on must be true or false" });
+	const at = docs.get(Teams).preview.at;
+	assert.deepEqual(await setPreview({ on: true }), {});
+	assert.equal(docs.get(Teams).preview.at, at, "on again changes nothing");
+	await assert.rejects(setPreview({ on: false }), { message: PREVIEW_STAYS_ON });
+	assert.equal(docs.get(Teams).preview.on, true);
+	// With no team not removed, off is taken, and on again.
+	for (const id of [T1, T2, T3, T4]) docs.get(Teams).projects.p1.teams[id].removedAt = 50;
+	broadcasts.length = 0;
+	assert.deepEqual(await setPreview({ on: false }), {});
+	assert.equal(docs.get(Teams).preview.on, false);
+	assert.ok(docs.get(Teams).preview.at > at);
+	assert.deepEqual(await waitFor(() => broadcasts.at(-1)), { event: "teams", preview: false, projects: {} });
+	assert.deepEqual(await setPreview({ on: true }), {});
+	assert.equal(docs.get(Teams).preview.on, true);
+	assert.deepEqual((await waitFor(() => (broadcasts.length === 2 ? broadcasts[1] : undefined))).projects.p1.teams, [], "a project whose teams were all removed keeps its entry, with none listed");
+	for (const id of [T1, T2, T3, T4]) delete docs.get(Teams).projects.p1.teams[id].removedAt;
+	step("teams.setPreview: on must be true or false; the same value changes nothing; off refused while a team is not removed");
+}
+
+// ---- A check wired in
+
+{
+	const seen: string[] = [];
+	wireTeamCheck(async (_tx, projectId) => {
+		seen.push(projectId);
+		return projectId === "p1" ? "Feedback is a watcher: it can have no agents but its lead." : undefined;
+	});
+	const draft = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
+	await assert.rejects(putMember(commitOver(draft), "p1", "deep", T1), { message: "Feedback is a watcher: it can have no agents but its lead." });
+	await assert.rejects(putTeam(commitOver(draft), { ...docs.get(Teams).projects.p1.teams[T4], updatedAt: 99 }), { message: "Feedback is a watcher: it can have no agents but its lead." });
+	assert.deepEqual(seen, ["p1", "p1"]);
+	step("a check wired in runs in putTeam's and putMember's commit, and refuses it with its words");
+}
+
+// ---- A real engine
+
+const home = mkdtempSync(join(tmpdir(), "pi2-teams-"));
+const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-teams-work-")));
+const main = join(import.meta.dirname, "..", "src", "main.ts");
+const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-teams-${process.pid}`);
+process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
+process.env.PI2_LOGIN_SHELL ??= "off";
+// The engine takes changes to what the person set only from its app's connection (#513): this test's stands for it.
+process.env.PI2_APP_BUNDLE = standInApp();
+const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE };
+
+let running: ChildProcess | undefined;
+process.on("exit", () => {
+	if (running !== undefined && running.exitCode === null && running.signalCode === null) running.kill("SIGKILL");
+	rmSync(home, { recursive: true, force: true });
+	rmSync(work, { recursive: true, force: true });
+	try {
+		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
+	} catch {
+		// None left.
+	}
+});
+
+class Client extends EngineClient {
+	/** Every event, as sent, in order. */
+	sent: any[] = [];
+	override receive(message: any): void {
+		if (typeof message.event === "string") this.sent.push(message);
+		super.receive(message);
+	}
+	/** What the demo model answers to `text`, once its run is over. */
+	async answer(id: number, text: string): Promise<string> {
+		const assistant = () => (this.conversations.get(id)?.items ?? []).filter((item: any) => item.kind === "assistant");
+		const before = assistant().length;
+		await this.call("submit", { id, text });
+		await this.until(`answer to ${text}`, () => {
+			const conv = this.conversations.get(id);
+			return conv !== undefined && !conv.state.busy && assistant().length > before;
+		});
+		return assistant().at(-1).text as string;
+	}
+	/** The whole prompt and every tool declaration the model was sent, and what each system message changed. */
+	async told(id: number): Promise<{ full: string; history: string }> {
+		const full = await this.answer(id, "/system full");
+		assert.ok(full.startsWith("FULL\n"), full.slice(0, 200));
+		return { full, history: await this.answer(id, "/system history") };
+	}
+}
+
+/** A document's value as last stored (each write of these is the whole of it, `checkpointWhen`), as text. */
+function storedText(kind: string): string | undefined {
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		const row = db
+			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
+			.get(JSON.stringify(kind)) as { text: string } | undefined;
+		return row?.text;
+	} finally {
+		db.close();
+	}
+}
+const storedOthers = () => JSON.stringify(["pi2.projects", "pi2.agents", "pi2.library"].map(storedText));
+
+/** The events a new connection is greeted with, up to the `teams` event, the last (4.4). */
+async function greeting(): Promise<any[]> {
+	const client = await Client.connect(running!, home);
+	try {
+		await client.until("the teams event", () => client.events.teams);
+		return client.sent.slice(0, client.sent.findIndex((one) => one.event === "teams") + 1);
+	} finally {
+		client.close();
+	}
+}
+/** Each event of two greetings but `teams` the same, byte for byte, in the same order; the first that is not named. */
+function sameBesidesTeams(actual: any[], expected: any[], what: string): void {
+	const names = (events: any[]) => events.map((one) => one.event).filter((name) => name !== "teams");
+	assert.deepEqual(names(actual), names(expected), what);
+	// The disk's free space, in the `local` event, is what other programs on the Mac make it: left out of the comparison.
+	const steady = (one: any) => (one.event === "local" && one.folder !== undefined ? { ...one, folder: { ...one.folder, free: null } } : one);
+	const others = (events: any[]) => events.filter((one) => one.event !== "teams").map(steady);
+	const [a, b] = [others(actual), others(expected)];
+	for (let n = 0; n < a.length; n++) assert.equal(JSON.stringify(a[n]), JSON.stringify(b[n]), `${what}: the ${a[n].event} event`);
+}
+
+running = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+let client = await Client.connect(running, home);
+try {
+	await client.until("teams", () => client.events.teams);
+	assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} });
+	const names = client.sent.map((one) => one.event);
+	assert.ok(names.indexOf("teams") > names.indexOf("projects"), names.join(" "));
+	assert.ok(names.indexOf("teams") > names.indexOf("github"), names.join(" "));
+	assert.deepEqual(await client.call("teams.list"), { preview: false, projects: {} });
+	step("a new data folder: the teams event, preview off and no project, after the projects' greetings; teams.list the same");
+
+	const shop = join(work, "shop");
+	mkdirSync(shop);
+	const made = await client.call("projects.create", { folder: shop });
+	const scout = (await client.call("projects.addAgent", { projectId: made.id, template: "scout" })).id as string;
+	await client.call("conversation.open", { id: made.conversation });
+	const before = await client.told(made.conversation);
+	assert.ok(JSON.parse(before.full.slice(5)).tools.length > 4);
+	assert.equal(storedText("pi2.teams"), undefined, "stored data: no pi2.teams document");
+	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
+	assert.equal(storedText("pi2.teams"), undefined, "stored data: turning off a preview never on stores nothing");
+	await assert.rejects(client.call("teams.setPreview", { on: "on" }), { message: "on must be true or false" });
+	const off = await greeting();
+	const others = storedOthers();
+	step("stored data: a project made, its conversation answered, the list read and the preview turned off: no pi2.teams document");
+
+	// The preview on, with no team: only the teams event changes.
+	assert.deepEqual(await client.call("teams.setPreview", { on: true }), {});
+	assert.deepEqual(await client.until("the preview on", () => client.events.teams.preview === true && client.events.teams), { event: "teams", preview: true, projects: {} });
+	assert.deepEqual(await client.call("teams.list"), { preview: true, projects: {} });
+	assert.equal(JSON.parse(storedText("pi2.teams")!).preview.on, true);
+	assert.equal(storedOthers(), others, "stored data: pi2.projects, pi2.agents and pi2.library as they were");
+	const on = await greeting();
+	sameBesidesTeams(on, off, "wire data: every other event of the greeting, byte for byte");
+	assert.deepEqual(on.at(-1), { event: "teams", preview: true, projects: {} });
+	step("a project with no teams, the preview on: only the teams event says so; the greeting and the other documents as before");
+
+	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
+	await client.until("the preview off", () => client.events.teams.preview === false);
+	const offAgain = await greeting();
+	sameBesidesTeams(offAgain, off, "wire data: the greeting with the preview off again, byte for byte");
+	assert.deepEqual(offAgain.at(-1), off.at(-1), "the teams event included");
+	assert.equal(storedOthers(), others);
+	assert.deepEqual(JSON.parse(storedText("pi2.teams")!), { projects: {}, preview: { on: false, at: JSON.parse(storedText("pi2.teams")!).preview.at } });
+	step("the preview off again: the greeting byte for byte as before it was ever on");
+
+	// What the model is told and offered, which answering changes nothing of: the same with the preview on.
+	assert.deepEqual(await client.call("teams.setPreview", { on: true }), {});
+	await client.until("the preview on", () => client.events.teams.preview === true);
+	assert.deepEqual(await client.told(made.conversation), before, "wire data: the orchestrator's prompt and tools, byte for byte");
+	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
+	await client.until("the preview off", () => client.events.teams.preview === false);
+	step("a project with no teams, the preview on: the orchestrator's prompt and tools byte for byte as with it off");
+
+	// Leads present in the document, the preview off: written into the store with the engine stopped, as no request makes one.
+	await stop(running);
+	client.close();
+	const web = `t-${randomUUID()}`;
+	const withLeads: TeamsDoc = {
+		preview: { on: false, at: 1 },
+		projects: { [made.id]: { teams: { [web]: { id: web, projectId: made.id, lead: scout, above: made.id, conversation: null, earlier: [], list: "own", withoutAsking: allOn({ merge: false }), madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2 } }, members: { [scout]: web }, news: {} } },
+	};
+	{
+		const db = new DatabaseSync(join(home, "session.sqlite"));
+		try {
+			const changed = db
+				.prepare(
+					"UPDATE document_revisions SET content = ? WHERE kind = 'base' AND (document_id, seq) = (SELECT r.document_id, max(r.seq) FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL)",
+				)
+				.run(JSON.stringify(withLeads), JSON.stringify("pi2.teams"));
+			assert.equal(changed.changes, 1);
+		} finally {
+			db.close();
+		}
+	}
+	running = spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
+	client = await Client.connect(running, home);
+	await client.until("teams", () => client.events.teams);
+	assert.deepEqual(client.events.teams, { event: "teams", preview: false, projects: {} }, "wire data: nothing of the leads");
+	assert.deepEqual(await client.call("teams.list"), { preview: false, projects: {} });
+	await client.call("conversation.open", { id: made.conversation });
+	assert.deepEqual(await client.told(made.conversation), before, "wire data: the orchestrator's prompt and tools, byte for byte");
+	assert.deepEqual(await client.call("teams.setPreview", { on: false }), {});
+	step("leads present in the document with the preview off: the event, the list, the prompt and tools as before");
+
+	assert.deepEqual(await client.call("teams.setPreview", { on: true }), {});
+	const shown = await client.until("the tree", () => client.events.teams.preview === true && client.events.teams);
+	assert.deepEqual(Object.keys(shown.projects), [made.id]);
+	const row = shown.projects[made.id];
+	assert.equal(row.depth, 3);
+	assert.deepEqual(row.members, { [scout]: web });
+	assert.deepEqual(
+		row.teams.map((one: any) => [one.id, one.lead, one.level, one.listNow, one.folderNow, one.effective.merge, one.effective.startAgents, one.effective.answerQuestions, one.watcher]),
+		[[web, scout, 1, `pi2:${web}`, shop, false, true, true, null]],
+	);
+	await assert.rejects(client.call("teams.setPreview", { on: false }), { message: PREVIEW_STAYS_ON });
+	assert.equal(client.events.teams.preview, true);
+	step("the preview on with a lead: the event's row worked out from the project; turning it off refused while the lead is there");
+} finally {
+	client.close();
+	if (running !== undefined) await stop(running);
+}
