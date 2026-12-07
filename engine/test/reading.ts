@@ -5,12 +5,14 @@
 // others, and keeps to the call's limits.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { AgentDoc } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createReadTool } from "@earendil-works/pi-durable/tools";
-import { CALL_MAX_BYTES, headerOf, MAX_FILES, MAX_IMAGES, prepareArguments, READ_DESCRIPTION, reading } from "../src/reading.ts";
+import { CALL_MAX_BYTES, headerOf, MAX_FILES, MAX_IMAGES, prepareArguments, READ_DESCRIPTION, readForSideChat, reading } from "../src/reading.ts";
 
 const folder = mkdtempSync(join(tmpdir(), "pi2-reading-"));
 process.on("exit", () => rmSync(folder, { recursive: true, force: true }));
@@ -134,6 +136,85 @@ try {
 	assert.equal((result.output ?? []).filter((block) => block.type === "image").length, MAX_IMAGES);
 	assert.match((result.structuredOutput as { error?: string }[]).at(-1)!.error!, new RegExp(`at most ${MAX_IMAGES} images`));
 	step("pictures come back under their own line, at most five in a call");
+
+	// A stand-in at the library boundary changes only test fixtures, after the wrapper's check and before the open.
+	const root = join(realpathSync(folder), "scope");
+	const outside = join(realpathSync(folder), "outside");
+	mkdirSync(root);
+	mkdirSync(outside);
+	writeFileSync(join(outside, "sample"), "Synthetic outside text.");
+	writeFileSync(join(root, "a.txt"), "alpha\nbeta\n");
+	writeFileSync(join(root, "long.txt"), numbered(3000));
+	writeFileSync(join(root, "shot.png"), Buffer.from(TINY_PNG, "base64"));
+	const scopedApi = { ...(api as object), conversationId: 1, snapshot: async (doc: unknown) => doc === AgentDoc ? { cwd: root } : undefined } as never;
+	const parent = join(root, "replace-parent");
+	mkdirSync(parent);
+	writeFileSync(join(parent, "sample"), "Original text.");
+	const fifo = join(root, "pipe");
+	execFileSync("mkfifo", [fifo]);
+	const directory = join(root, "directory");
+	mkdirSync(directory);
+	const attempted = new Set<string>();
+	let formattedSwappedFile = false;
+	const scoped = readForSideChat({
+		...library,
+		execute: async (args, api, context) => {
+			const request = args as Parameters<typeof library.execute>[0];
+			attempted.add(request.path);
+			if (request.path === join(parent, "sample")) {
+				renameSync(parent, `${parent}-old`);
+				symlinkSync(outside, parent);
+			}
+			const result = await library.execute(request, api, context);
+			if (request.path === join(parent, "sample")) formattedSwappedFile = true;
+			return result;
+		},
+	}, root);
+	const scopedCall = (args: Record<string, unknown>) => scoped.execute(args, scopedApi, context);
+	const refused = async (path: string) => scopedCall({ path }).then(() => "not refused", (error: Error) => error.message);
+	const batch = await scopedCall({ files: [{ path: "replace-parent/sample", limit: 1 }, { path: "a.txt", offset: 2 }] });
+	const fifoRefusal = await refused("pipe");
+	const directoryRefusal = await refused("directory");
+	assert.deepEqual({
+		formattedSwappedFile,
+		nonFilesReachedReader: [fifo, directory].filter((path) => attempted.has(path)),
+		fifoRefused: /not a regular file/i.test(fifoRefusal),
+		directoryRefused: /not a regular file/i.test(directoryRefusal),
+	}, { formattedSwappedFile: false, nonFilesReachedReader: [], fifoRefused: true, directoryRefused: true });
+	assert.equal(batch.isError, undefined);
+	assert.match(texts(batch), /^==> replace-parent\/sample \(lines 1-1\) <==\n\[.*changed.*\]/);
+	assert.doesNotMatch(texts(batch), /Synthetic outside text/);
+	assert.match(texts(batch), /==> a\.txt \(from line 2\) <==\nbeta\n/);
+	assert.deepEqual((batch.details as { files: unknown[] }).files, [{ path: "replace-parent/sample", limit: 1, failed: true }, { path: "a.txt", offset: 2 }]);
+	step("side chat read refuses a descriptor for the wrong file before formatting any bytes, and refuses FIFOs and directories");
+
+	for (const args of [{ path: "a.txt" }, { path: "long.txt", offset: 10, limit: 5 }, { path: "long.txt" }, { path: "shot.png" }]) {
+		assert.deepEqual(await scopedCall(args), await library.execute(args, api, context), JSON.stringify(args));
+	}
+	const pictured = await scopedCall({ files: [{ path: "shot.png" }] });
+	assert.deepEqual(pictured.output?.find((block) => block.type === "image"), { type: "image", data: TINY_PNG, mimeType: "image/png" });
+	step("side chat descriptors keep the library's text, ranges, truncation notes and images");
+
+	// After the verified descriptor reaches the library, a rename must not change the bytes read from it.
+	const original = join(root, "renamed-after-open.txt");
+	writeFileSync(original, "Before the rename.");
+	const renamed = readForSideChat({
+		...library,
+		execute: async (args, api, context) => {
+			const env = api.env!;
+			const wrapped = Object.assign(Object.create(env) as typeof env, {
+				openBinaryReader: async (path, options, context) => {
+					const opened = await env.openBinaryReader(path, options, context);
+					renameSync(original, `${original}-old`);
+					symlinkSync("a.txt", original);
+					return opened;
+				},
+			} satisfies Partial<typeof env>);
+			return await library.execute(args as Parameters<typeof library.execute>[0], { ...api, env: wrapped }, context);
+		},
+	}, root);
+	assert.equal((await renamed.execute({ path: basename(original) }, scopedApi, context)).structuredOutput, "Before the rename.");
+	step("a rename after the descriptor was verified leaves the result on the original file");
 } finally {
 	rmSync(folder, { recursive: true, force: true });
 }
