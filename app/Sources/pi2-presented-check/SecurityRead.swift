@@ -304,6 +304,7 @@ func unverifiedWebKit() async {
             ("no class for WebKit's features", .withoutFeatureClass, "switches could not be read"),
             ("no call to end the page's process", .withoutEnding, "no call to end"),
             ("a call to end it of another shape", .endingOfAnotherShape, "no call to end"),
+            ("a list of WebKit's switches readable in part", .withUnreadableEntry, "switches could not be read"),
         ]
         for (name, shape, said) in shapes {
             let asked = CountingFiles(files)
@@ -346,7 +347,7 @@ final class CountingFiles: PresentedFiles, @unchecked Sendable {
 
 /// A page's process is seen gone before its place is given back, and only then (#1340): a number of 0, which a process
 /// still being started reads as, or none, is never taken as gone; nothing is signalled where WebKit's call to end it
-/// could not be made; SIGKILL by number is the last step only after that call, and only to the same number read again.
+/// could not be made; and nothing is ever signalled by number, so one asked to end and still there stays not gone.
 /// Stand-ins for what reads the number and asks it to end, against a process of the check's own.
 @MainActor
 func processEnding() async {
@@ -366,17 +367,13 @@ func processEnding() async {
         let unasked = await PresentedPageView.ending(read: { pid }, kill: { false }, settle: quick.settle, wait: quick.wait)
         check("where WebKit's call could not be made: nothing is signalled, not gone", unasked == .init(gone: false, process: pid) && child.isRunning, "\(unasked)")
         var reads = 0
+        let stays = await PresentedPageView.ending(read: { pid }, kill: { true }, settle: quick.settle, wait: quick.wait)
+        check("asked, and still there, its number read the same again: nothing is signalled, not gone", stays == .init(gone: false, process: pid) && child.isRunning, "\(stays)")
         let forgotten = await PresentedPageView.ending(read: { reads += 1; return reads == 1 ? pid : 0 }, kill: { true }, settle: quick.settle, wait: quick.wait)
         check("asked, still there, and its number no longer read: nothing is signalled, not gone", forgotten == .init(gone: false, process: pid) && child.isRunning, "\(forgotten)")
         reads = 0
         let started = await PresentedPageView.ending(read: { reads += 1; return reads < 4 ? 0 : pid }, kill: { child.terminate(); return true }, settle: .seconds(2), wait: .seconds(5))
         check("one read as 0 while it starts, then numbered and ended: seen gone", started == .init(gone: true, process: pid), "\(started)")
-
-        guard let stubborn = sleeper() else { return }
-        defer { if stubborn.isRunning { stubborn.terminate() } }
-        let last = await PresentedPageView.ending(read: { stubborn.processIdentifier }, kill: { true }, settle: quick.settle, wait: quick.wait)
-        check("asked and still there, the same number read again: SIGKILL as the last step, and seen gone",
-              last == .init(gone: true, process: stubborn.processIdentifier), "\(last)")
     }
 }
 

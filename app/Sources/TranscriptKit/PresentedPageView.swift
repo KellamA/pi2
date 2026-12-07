@@ -104,9 +104,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
 
     /// Turns `switchedOff` off in `preferences`, and says which of them are off now. Every call it makes to WebKit is
     /// one it is not given publicly, so each is first looked up with its types (`answers`), and what it is handed is an
-    /// object of WebKit's own feature class from WebKit's own list: a WebKit that lacks one, or gives it another shape,
-    /// has that switch missing, which is said and leaves `takenAway` to stand; one that WebKit lists but is left on, or a
-    /// list that cannot be read at all, and no page is loaded (`unverified`, #1340). (What the runtime cannot say is the class
+    /// object of WebKit's own feature class from WebKit's own list: a WebKit that lacks one has that switch missing,
+    /// which is said and leaves `takenAway` to stand; one that WebKit lists but is left on, an entry of the list that
+    /// cannot be read, or a list that cannot be read at all, and no page is loaded (`switches`, `unverified`, #1340). (What the runtime cannot say is the class
     /// of an object a method takes, so a WebKit whose call took an object of another class under the same name would
     /// still be called: `answers` says why.)
     @discardableResult
@@ -130,13 +130,16 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     }
 
     /// Every switch WebKit's own list has, by its name, and whether it is on in `preferences`: empty where WebKit gives
-    /// no such list or no way to read one. Read from WebKit, not from `switchedOff`, so that pi2-presented-check can
-    /// tell a switch WebKit has but the view leaves on from one WebKit lacks.
+    /// no such list or no way to read one, and where any entry of it cannot be read (#1340): an entry whose class or name
+    /// cannot be read may be a switch of `switchedOff`, so it is never taken for one WebKit lacks. Read from WebKit, not
+    /// from `switchedOff`, so that pi2-presented-check can tell a switch WebKit has but the view leaves on from one
+    /// WebKit lacks.
     public static func switches(in preferences: WKPreferences, as webKit: WebKitShape = .this) -> [String: Bool] {
         guard let (kind, features) = webKitFeatures(webKit), let calls = switchCalls(preferences) else { return [:] }
         var found: [String: Bool] = [:]
         for item in features {
-            if let (feature, name) = feature(item, of: kind) { found[name] = calls.isOn(feature) }
+            guard let (feature, name) = feature(item, of: kind) else { return [:] }
+            found[name] = calls.isOn(feature)
         }
         return found
     }
@@ -147,7 +150,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         let list = NSSelectorFromString("_features")
         guard let name = webKit.featureClass, let kind = NSClassFromString(name), answers(WKPreferences.self, list, returning: "@", taking: []),
               let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [Any] else { return nil }
-        return (kind, features)
+        guard webKit == .withUnreadableEntry else { return (kind, features) }
+        // The entry of the connection ahead of a link made one that cannot be read, as a WebKit that changed it would give.
+        return (kind, features.map { item in feature(item, of: kind)?.1 == "LinkPreconnect" ? NSObject() : item })
     }
 
     /// One of WebKit's features and its name, if it is an object of `kind` whose name (`key`) is text.
@@ -218,11 +223,14 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         case withoutEnding
         /// A call by the ending's place of another shape: WebKit's process id's, which gives a number.
         case endingOfAnotherShape
+        /// The list of WebKit's features readable in part: the entry of a switch of `switchedOff` (`LinkPreconnect`)
+        /// is an object that cannot be read as one, so that switch can be neither turned off nor read.
+        case withUnreadableEntry
 
         var featureClass: String? { self == .withoutFeatureClass ? nil : "_WKFeature" }
         var ending: String? {
             switch self {
-            case .this, .withoutFeatureClass: "_killWebContentProcessAndResetState"
+            case .this, .withoutFeatureClass, .withUnreadableEntry: "_killWebContentProcessAndResetState"
             case .withoutEnding: nil
             case .endingOfAnotherShape: "_webProcessIdentifier"
             }
@@ -382,8 +390,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     /// security read; each was measured). No public call ends it. So this uses WebKit's own
     /// `_killWebContentProcessAndResetState`, not public, called as the method returning nothing that it is, and sees
     /// the process gone by the number WebKit gives for it (`_webProcessIdentifier`). A view is made only where both are
-    /// there in that shape (`unverified`), so this is never without them (#1340). Not seen gone: the caller counts it as
-    /// alive and keeps its place (`PresentedProcesses`).
+    /// there in that shape (`unverified`), so this is never without them (#1340). Nothing else ends it: never a signal by
+    /// number, which cannot be proved to reach this view's process. Not seen gone (which is not known to be alive): the
+    /// caller keeps its place, as stuck, until it is (`PresentedProcesses`).
     public func end(wait: Duration = .seconds(5)) async -> Ended {
         isEnding = true
         close()
@@ -399,13 +408,9 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
     /// be asked) given, so that pi2-presented-check can give stand-ins: `end` gives the view's own.
     ///
     /// The number is read before it is asked to end, since WebKit may forget it as it ends it. A process still being
-    /// started reads as 0, so it is read again for `settle`; a number that never names one process (`signallable`) is
-    /// never taken as gone. Gone is a number seen to name no process any more (ESRCH) within `wait`.
-    ///
-    /// Only once it was asked and is still there, SIGKILL by number is the last step, to the number read for it now,
-    /// and only if that is the same as before. A number cannot be proved to still be this view's process: the process
-    /// may have gone and its number been given to another of the person's. So it is never the way to end a page's process
-    /// where WebKit's own call is missing, and a view is not made there at all.
+    /// started reads as 0, so it is read again for `settle`; a number that never names one other process (`signallable`)
+    /// is never taken as gone. Gone is a number seen to name no process any more (ESRCH) within `wait`; nothing is sent
+    /// to it but the check for that, which sends no signal.
     public static func ending(read: () -> pid_t?, kill: () -> Bool, settle: Duration = .seconds(2), wait: Duration = .seconds(5)) async -> Ended {
         var pid = signallable(read())
         let settled = ContinuousClock.now + settle
@@ -415,10 +420,7 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         }
         // Asked whatever was read: a process with no number yet is still asked to end, though it cannot be seen gone.
         guard kill(), let pid else { return Ended(gone: false, process: pid) }
-        if await gone(pid, within: wait) { return Ended(gone: true, process: pid) }
-        guard let now = signallable(read()), now == pid else { return Ended(gone: false, process: pid) }
-        Darwin.kill(now, SIGKILL)
-        return Ended(gone: await gone(pid, within: .seconds(1)), process: pid)
+        return Ended(gone: await gone(pid, within: wait), process: pid)
     }
 
     /// Whether the process numbered `pid` is seen to be gone within `wait`.
@@ -460,9 +462,10 @@ public final class PresentedPageView: WKWebView, WKNavigationDelegate, WKUIDeleg
         return true
     }
 
-    /// A number WebKit gave as its process's id, if it may be signalled.
-    /// A number of 0 or below names no single process (a negative one is a group, -1 every process of the person's), 1
-    /// is launchd, and this process's own would end pi²: each is taken as WebKit not saying.
+    /// A number WebKit gave as its process's id, if it names one other process, to be watched for its going (`kill` with
+    /// signal 0, which sends nothing). A number of 0 or below names no single process (a negative one is a group, -1
+    /// every process of the person's), 1 is launchd, and this process's own is not the page's: each is taken as WebKit
+    /// not saying.
     public static func signallable(_ number: pid_t?) -> pid_t? {
         guard let number, number > 1, number != getpid() else { return nil }
         return number
