@@ -752,7 +752,7 @@ final class RemoteConnection {
                     // a refusal that counts towards suspending the device (a relay can hold back the answer).
                     let answer: Attach.OfferOutcome
                     do {
-                        answer = try await Attach.offer(proved, mac: mac, keys: keys, build: build, now: now)
+                        answer = try await Attach.offer(proved, mac: mac, keys: keys, build: build, now: now, within: routes.presenceOfferWithin)
                     } catch let Attach.Failure.presence(error) {
                         stopTrying(.faceID(error))
                         return

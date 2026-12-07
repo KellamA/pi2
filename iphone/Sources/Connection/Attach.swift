@@ -140,7 +140,10 @@ enum Attach {
     /// Offers the presence key that waits to be accepted on the Mac (3.2, #891), on the channel that came first, in
     /// place of an attach: the offer signed by the device key and by the new key, once, and the Mac's answer. Nothing is
     /// attached on it: the channel is dropped once answered.
-    static func offer(_ proved: Proved, mac: PairedMac, keys: PairedKeys, build: String, now: @Sendable () -> Date = { Date() }) async throws -> OfferOutcome {
+    static func offer(
+        _ proved: Proved, mac: PairedMac, keys: PairedKeys, build: String, now: @Sendable () -> Date = { Date() },
+        within limit: Duration = answerWithin
+    ) async throws -> OfferOutcome {
         defer { proved.channel.drop() }
         let channel = proved.channel
         let offer: PresenceKeyOffer
@@ -155,7 +158,7 @@ enum Attach {
         try channel.send(.presenceKey(offer))
         // As `nextLine`, but a `bye` is told from a link that ended with nothing (#1016): the first is the Mac's refusal
         // with no reason, the second no answer at all.
-        let deadline = ContinuousClock.now + answerWithin
+        let deadline = ContinuousClock.now + limit
         let answer: Data
         reading: while true {
             let left = deadline - .now
