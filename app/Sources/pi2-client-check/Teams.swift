@@ -84,6 +84,9 @@ func checkTeams(fixture: URL) async {
     expect(rows(original).map(\.id) == ids && rows(original).map(\.indentLevel) == [1, 2, 3, 1], "tree order and indentation match the sent above/level")
     expect(tree.map(\.id) == Array(ids.prefix(3)) && later.currentConversations == [21], "removed teams do not appear or get selection tags")
     expect(tree.map(\.name) == ["Web platform", "Interfaces", "Pixel"] && tree.first?.leadName == "Web", "confirmed name first, then the lead's agent name")
+    let noProfiles = TeamOverview.rows(later, agentName: { _ in nil }, activity: [], needs: [])
+    expect(noProfiles.map(\.name) == ["Web platform", "t-d91b5e", "t-fd8f39"],
+           "without a lead profile, keep the confirmed name or use t- and the first six characters of the team id")
     expect(tree.map(\.isWatcher) == [true, false, false] && tree.map(\.isPaused) == [false, true, false], "watcher and paused marks")
     expect(tree.map(\.agentCount) == [1, 2, 1], "direct agents by membership, including the lead")
     expect(tree.map(\.working) == [1, 0, 0] && tree.map(\.needs) == [2, 0, 0] && rows(original).last?.working == 0,

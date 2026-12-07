@@ -124,7 +124,8 @@ public struct TeamOverview: Equatable, Identifiable, Sendable {
         let waiting = counts(needs.lazy.map(\.conversationId))
         return project.activeTeams.map { team in
             let lead = agentName(team.lead)
-            return Self(team: team, name: team.confirmedName ?? lead ?? "Lead", leadName: lead ?? "Lead",
+            let name = team.confirmedName ?? lead ?? String(team.id.prefix(8))
+            return Self(team: team, name: name, leadName: lead ?? name,
                         agentCount: members[team.id, default: 0],
                         working: team.conversation.map { working[$0, default: 0] } ?? 0,
                         needs: team.conversation.map { waiting[$0, default: 0] } ?? 0)
