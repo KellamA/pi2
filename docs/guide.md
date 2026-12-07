@@ -196,6 +196,8 @@ An agent allowed to schedule its own work can set a schedule when you ask it to 
 
 When a chat turns into work, **Continue with an Agent…** (in the chat's header and its menu) hands it to a project: choose the project (or **New Project…**), and the orchestrator or another of its agents, and say what it should do next. To the orchestrator, the chat goes into its conversation as your message; to another agent, it starts a new conversation in the project. The agent is given the chat's messages, files and pictures, and the two conversations link to each other.
 
+On iPhone, choose **Continue with an Agent…** from the chat’s header menu while your Mac can be reached. Choose an existing project and its orchestrator or another agent, then say what to do next, or leave that blank to have the agent read the chat and wait. **Continue** opens the destination. The chat links to it, and a new agent conversation links back to the chat. Making a project from a Mac folder as part of a handoff stays on the Mac.
+
 ## Away from the window
 
 - **The menu bar item** shows what needs you and what is running, with a field that asks in a new chat.
@@ -225,7 +227,7 @@ The copy holds every conversation, agent, project, note, rule and work item, and
 - Lost an iPhone away from the Mac? Erase it with Find My, then revoke it here.
 - While a device is connected, the menu bar item and the foot of the sidebar say so (*Alex’s iPhone · through the relay*). With notifications on in **Settings › General**, the Mac also tells you when a device pairs, when its Face ID changes, when it is suspended, and when it widens what agents may do.
 
-On the iPhone, **Save for pi²** in the share sheet saves a draft. Open pi² to send it to your Mac, or tap the reminder if you’ve allowed notifications. A photo or file goes only while your Mac can be reached and waits on the iPhone for a day at most.
+On the iPhone, use **Attach › Choose File** while writing, alongside **Photo Library** and **Take Photo**. Choose a picture, a PDF with readable text, or a text file; pi² sends the text of a document, not the original file. Photos and files go only while your Mac can be reached. From another app, **Save for pi²** in the share sheet saves a draft, with photos and files waiting for at most a day. Open pi² to send it, or tap the reminder if you’ve allowed notifications.
 
 ## Keys
 

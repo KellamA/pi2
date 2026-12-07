@@ -72,6 +72,7 @@ extension DemoScript {
 @MainActor
 enum DemoAttachments {
     private static let picturesKey = "DemoAttachments.pictures"
+    private static let handoffKey = "DemoAttachments.handoff"
     static let most = 10
     static let types = ["image/png", "image/jpeg", "image/gif", "image/webp"]
 
@@ -116,12 +117,21 @@ enum DemoAttachments {
     }
 
     static func keep(_ attachments: [[String: Any]], for entry: Int, world: DemoWorld) {
+        if !attachments.isEmpty {
+            var kept = world.kept[handoffKey] as? [Int: [[String: Any]]] ?? [:]
+            kept[entry] = attachments
+            world.kept[handoffKey] = kept
+        }
         let pictures = attachments.filter { $0["kind"] as? String == "image" }
             .map { ["type": "image", "data": $0["data"] ?? "", "mimeType": $0["mimeType"] ?? ""] as [String: Any] }
         guard !pictures.isEmpty else { return }
         var kept = world.kept[picturesKey] as? [Int: [[String: Any]]] ?? [:]
         kept[entry] = pictures
         world.kept[picturesKey] = kept
+    }
+
+    static func forHandoff(entry: Int, world: DemoWorld) -> [[String: Any]] {
+        (world.kept[handoffKey] as? [Int: [[String: Any]]])?[entry] ?? []
     }
 
     static func pictures(of entry: Int, world: DemoWorld) -> [[String: Any]] {
