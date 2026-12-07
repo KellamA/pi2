@@ -6,6 +6,7 @@ import SwiftUI
 /// without its switch), then what the orchestrator last said, and a button to the project's hub.
 struct DashboardPage: View {
     let project: ProjectRow
+    let overview: DashboardOverview
 
     @Environment(AppSession.self) private var session
     @Environment(\.openRoute) private var openRoute
@@ -13,7 +14,10 @@ struct DashboardPage: View {
     var body: some View {
         ScrollViewReader { scroller in
             List {
+                overview
+                projectSummary
                 HubProjectSections(project: project, showsEmptyFinished: false)
+                DashboardPulls(project: project)
                 Section {
                     DashboardLastWords(project: project)
                         .id("words")
@@ -31,7 +35,47 @@ struct DashboardPage: View {
             .listStyle(.insetGrouped)
             #if DEBUG
             .task { await HubDebugScroll.scroll(scroller) }
+            .task {
+                if let section = DashboardSample.scroll {
+                    await HubDebugAct.whenLive(session)
+                    if !Task.isCancelled { scroller.scrollTo(section, anchor: .top) }
+                }
+            }
             #endif
+        }
+    }
+
+    private var projectSummary: some View {
+        let engine = session.engine
+        let needs = engine.hubNeeds(project.id).count
+        let runs = engine.hubRuns(project.id)
+        let reports = engine.hubReports(project.id)
+        let unread = reports.count { $0.deliveredBy == nil }
+        let spending = DashboardReading.spending(UsageReading(engine), project: project)
+        let wait = runs.compactMap(\.limit).map(\.until).max()
+        return Section {
+            Button {
+                openRoute(.project(project.id, tab: .now))
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("\(needs) \(needs == 1 ? "needs" : "need") you · \(runs.count) working")
+                    if let wait {
+                        Text("\(runs.count { $0.limit != nil }) on a limit until \(LimitsFormat.date(wait).formatted(date: .omitted, time: .shortened))")
+                            .foregroundStyle(.orange)
+                    }
+                    Text("\(reports.count) finished today\(unread == 0 ? "" : ", \(unread) unread")")
+                }
+                .multilineTextAlignment(.leading)
+            }
+            .accessibilityHint("Opens the project’s Now tab")
+            .id("project")
+            if let spending {
+                Button { openRoute(.projectSettings(project.id)) } label: { Label(spending, systemImage: "chart.bar") }
+                    .accessibilityLabel("\(project.name): \(spending)")
+                    .accessibilityHint("Opens the project’s settings and limits")
+            }
+        } header: {
+            Text(project.name)
         }
     }
 }
