@@ -167,6 +167,8 @@ enum DemoLibrary {
         ]
         add(newRow(id, title: "", agentId: nil, parent: nil, projectId: nil, chat: true, now: world.now),
             state: newState(title: "", chat: true, agent: agent, project: nil), world: world)
+        // A new chat's web switch starts as Settings › Chat says (#1358).
+        world.changeState(of: id) { $0["web"] = world.event("chat")?["web"] as? Bool ?? true }
         return id
     }
 

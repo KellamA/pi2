@@ -1,0 +1,346 @@
+import EngineKit
+import Foundation
+import PiModels
+import Testing
+@testable import pi2
+
+/// A conversation's bar (#1358): what its context meter and Conversation menu offer, read as the Mac's hub panels read
+/// it, with each refusal in the Mac's words, and the requests each item sends, as the Mac app sends them.
+@MainActor
+struct ConversationBarTests {
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        try JSONDecoder().decode(type, from: Data(json.utf8))
+    }
+
+    private static let agentInfo = #""agent":{"model":{"provider":"demo","modelId":"demo-1"},"thinkingLevel":"low","cwd":"/p","access":"ask","agentId":"orch","parent":null}"#
+
+    /// A conversation's state as the engine sends it, idle, with `fields` in place of its own.
+    private func state(_ fields: String = "") throws -> ConversationState {
+        let base = """
+        {"busy":false,"partial":null,"retry":null,"tools":[],"failure":null,"queued":[],\(Self.agentInfo),
+         "usage":{"cost":3.4,"tokens":1200000},"context":{"used":90000,"window":200000},"lastRequestInputTokens":12000,
+         "compacting":false,"compactionError":null,"plan":null,"projectInstructions":null,"projectInstructionFiles":null,
+         "title":null,"archived":null,"setup":null,"local":null}
+        """
+        var object = try #require(try JSONSerialization.jsonObject(with: Data(base.utf8)) as? [String: Any])
+        let changes = try #require(try JSONSerialization.jsonObject(with: Data("{\(fields)}".utf8)) as? [String: Any])
+        object.merge(changes) { $1 }
+        return try JSONDecoder().decode(ConversationState.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    /// A row of the library, the orchestrator's unless `fields` (`,"agentId":"forge"`) say otherwise.
+    private func summary(_ id: Int, _ fields: String = "") throws -> ConversationSummary {
+        var object: [String: Any] = ["id": id, "title": "Plan the launch", "updatedAt": 0, "busy": false, "agentId": "orch", "parent": NSNull()]
+        let changes = try #require(try JSONSerialization.jsonObject(with: Data("{\(fields.drop(while: { $0 == "," }))}".utf8)) as? [String: Any])
+        object.merge(changes) { $1 }
+        return try JSONDecoder().decode(ConversationSummary.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    private func agents() throws -> [AgentProfile] {
+        try decode([AgentProfile].self, """
+        [{"id":"orch","name":"Orchestrator","description":"","color":"violet","instructions":"","access":"ask","delegates":[],"createdAt":0,
+          "model":{"provider":"anthropic","modelId":"opus"},"thinkingLevel":"high"},
+         {"id":"forge","name":"Forge","description":"","color":"green","instructions":"","access":"ask","delegates":[],"createdAt":0}]
+        """)
+    }
+
+    private func models() throws -> [ModelInfo] {
+        try decode([ModelInfo].self, """
+        [{"provider":"anthropic","providerName":"Anthropic","id":"opus","name":"Claude Opus 5.5","thinkingLevels":["low","medium","high"]},
+         {"provider":"demo","providerName":"Demo","id":"demo-1","name":"Demo model","thinkingLevels":[]}]
+        """)
+    }
+
+    private func project(conversation: Int? = 9, archived: Bool = false, orchestrator: String = "orch") throws -> ProjectRow {
+        var json = HubRecordingTransport.projectJSON(conversation: conversation, archived: archived)
+        json["orchestratorId"] = orchestrator
+        return try JSONDecoder().decode(ProjectRow.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    private func reading(
+        _ id: Int = 9, live: Bool = true, state: ConversationState?, items: [Item] = [], conversations: [ConversationSummary],
+        archived: [ArchivedConversation] = [], projects: [ProjectRow]? = nil, inbox: [InboxItem] = [], outgoing: [OutgoingMessage] = []
+    ) throws -> ConversationMenuReading {
+        ConversationMenuReading.make(
+            conversationID: id, live: live, state: state, items: items, conversations: conversations, archived: archived,
+            projects: try projects ?? [project()], agents: try agents(), models: try models(),
+            defaultModel: ModelRef(provider: "demo", modelId: "demo-1"), inbox: inbox, outgoing: outgoing
+        )
+    }
+
+    // MARK: The context meter
+
+    @Test func theMeterSaysWhatTheMacsSays() throws {
+        let meter = ConversationMenuReading.meter(try state())
+        #expect(meter.label == "45%")
+        #expect(meter.fraction == 0.45)
+        #expect(meter.lines == ["Context: 90k of 200k tokens", "Last request read 12k tokens", "This conversation: 1.2M · $3.40"])
+        // With no window known, the tokens used; with no price, tokens alone.
+        let unknown = ConversationMenuReading.meter(try state(#""context":{"used":3000,"window":null},"usage":{"cost":0,"tokens":3000},"lastRequestInputTokens":null"#))
+        #expect(unknown.label == "3k")
+        #expect(unknown.fraction == nil)
+        #expect(unknown.lines == ["Context: 3k tokens", "This conversation: 3k tokens"])
+        #expect(ConversationMeterLabel.symbol(0.45) == "gauge.with.dots.needle.50percent")
+        #expect(ConversationMeterLabel.symbol(0.95) == "gauge.with.dots.needle.100percent")
+        // No meter before the conversation's state has come.
+        #expect(try reading(state: nil, conversations: [summary(9, #","projectId":"p-1","orchestrator":"current""#)]).meter == nil)
+    }
+
+    /// The orchestrator's current conversation is started afresh by its project, after asking, and is not forked; any
+    /// other has a fresh context of its own and Fork From Last Answer.
+    @Test func startFreshIsTheProjectsForItsCurrentConversation() throws {
+        let current = try summary(9, #","projectId":"p-1","orchestrator":"current""#)
+        var bar = try reading(state: state(), conversations: [current])
+        #expect(bar.fresh == .project(id: "p-1", orchestrator: "Orchestrator"))
+        #expect(bar.freshRefusal == nil)
+        #expect(bar.summaryRefusal == nil)
+
+        // Each refusal the engine would give, said before it is chosen (docs/projects.md, 6.5).
+        let inbox = try decode([InboxItem].self, """
+        [{"id":"i1","kind":"approval","conversationId":9,"callId":"c","tool":"bash","arguments":{},"question":null,
+          "title":"Run npm test","agentName":"Orchestrator","rootConversationId":9,"createdAt":0}]
+        """)
+        #expect(try reading(state: state(), conversations: [current], inbox: inbox).freshRefusal == "Answer what the orchestrator is waiting for first.")
+        #expect(try reading(state: state(#""queued":[{"id":4,"mode":"steer","text":"And this"}]"#), conversations: [current]).freshRefusal
+                == "Send or take back your queued message first.")
+        #expect(try reading(state: state(), conversations: [current], outgoing: [OutgoingMessage(id: "r1", summary: "Hi")]).freshRefusal
+                == "Send or take back your queued message first.")
+        #expect(try reading(state: state(#""busy":true"#), conversations: [current]).freshRefusal == "The orchestrator is answering. Let it finish, or stop it, first.")
+        #expect(try reading(state: state(), conversations: [current], projects: [project(archived: true)]).freshRefusal == "This project is archived. Restore it first.")
+
+        // Out of reach, nothing is offered, and each says why: nothing goes to the Outbox.
+        bar = try reading(live: false, state: state(), conversations: [current])
+        #expect(bar.freshRefusal == ConversationMenuReading.notLive)
+        #expect(bar.summaryRefusal == ConversationMenuReading.notLive)
+    }
+
+    @Test func anEarlierConversationIsNotSummarisedStartedAfreshOrForked() throws {
+        let earlier = try summary(5, #","projectId":"p-1","orchestrator":"earlier""#)
+        let answer = try decode(Item.self, #"{"id":71,"kind":"assistant","text":"Done.","stop":"stop"}"#)
+        let bar = try reading(5, state: state(), items: [answer], conversations: [earlier])
+        #expect(bar.fresh == .context)
+        #expect(bar.summaryRefusal == "This is an earlier conversation with the orchestrator. Write in the current one.")
+        #expect(bar.freshRefusal == bar.summaryRefusal)
+        #expect(bar.forkRefusal == "A project has one conversation with its orchestrator. To begin it again, use Start Fresh…")
+    }
+
+    @Test func anAgentsConversationForksFromItsLastFinishedAnswer() throws {
+        let forge = try summary(30, #","agentId":"forge","projectId":"p-1""#)
+        let items = try decode([Item].self, """
+        [{"id":70,"kind":"assistant","text":"First.","stop":"stop"},{"id":71,"kind":"user","text":"More"},
+         {"id":72,"kind":"assistant","text":"Second.","stop":"stop"},{"id":73,"kind":"assistant","text":"Cut","stop":"aborted"}]
+        """)
+        var bar = try reading(30, state: state(), items: items, conversations: [forge])
+        #expect(bar.lastAnswer == 72)
+        #expect(bar.forkRefusal == nil)
+        #expect(bar.freshRefusal == nil)
+        bar = try reading(30, state: state(), conversations: [forge])
+        #expect(bar.forkRefusal == "There is no finished answer to fork from yet.")
+        // Summarising waits while a summary is being made, and an archived conversation is restored first.
+        #expect(try reading(30, state: state(#""compacting":true"#), conversations: [forge]).summaryRefusal == "Earlier messages are being summarised now.")
+        #expect(try reading(30, state: state(#""archived":true"#), conversations: [forge]).summaryRefusal == "This conversation is archived. Restore it to carry on.")
+    }
+
+    // MARK: The Conversation menu
+
+    @Test func aSubChatHasItsParent() throws {
+        let parent = try summary(9, #","projectId":"p-1","orchestrator":"current""#)
+        let sub = try summary(338, #","agentId":"forge","parent":9,"projectId":"p-1""#)
+        #expect(try reading(338, state: state(), conversations: [parent, sub]).parent == 9)
+        // A sub-chat of an archived conversation is in no list: its state names the parent.
+        let subState = try state(#""agent":{"model":null,"thinkingLevel":null,"cwd":"/p","access":"ask","agentId":"forge","parent":12}"#)
+        #expect(try reading(338, state: subState, conversations: []).parent == 12)
+        #expect(try reading(9, state: state(), conversations: [parent, sub]).parent == nil)
+    }
+
+    /// In a project the model and thinking are the agent's, for all its conversations, as the Mac's hub changes them; in
+    /// a chat the conversation's own, with its web switch.
+    @Test func theModelIsTheAgentsInAProjectAndTheChatsOwnInAChat() throws {
+        let forge = try summary(30, #","agentId":"forge","projectId":"p-1""#)
+        var bar = try reading(30, state: state(), conversations: [forge])
+        #expect(bar.owner == .agent(id: "forge", name: "Forge"))
+        // Forge has no model of its own: the default for agents, ticked nowhere.
+        #expect(bar.selectedModel == nil)
+        #expect(bar.modelName == "Demo model")
+        #expect(bar.thinkingLevels.isEmpty)
+        #expect(bar.web == nil)
+        let orchestrator = try reading(state: state(), conversations: [summary(9, #","projectId":"p-1","orchestrator":"current""#)])
+        #expect(orchestrator.owner == .agent(id: "orch", name: "Orchestrator"))
+        #expect(orchestrator.modelName == "Claude Opus 5.5")
+        #expect(orchestrator.thinkingLevels == ["low", "medium", "high"])
+        #expect(orchestrator.thinkingLevel == "high")
+        #expect(ConversationModelMenu.thinkingTitle(orchestrator) == "Thinking: High")
+
+        let chatState = try state(#""chat":true,"web":false,"agent":{"model":{"provider":"anthropic","modelId":"opus"},"thinkingLevel":null,"cwd":"/c","access":"ask","agentId":null,"parent":null}"#)
+        let chat = try decode(ConversationSummary.self, #"{"id":223,"title":"Trip ideas","updatedAt":0,"busy":false,"agentId":null,"parent":null,"chat":true}"#)
+        bar = try reading(223, state: chatState, conversations: [chat])
+        #expect(bar.owner == .conversation)
+        #expect(bar.selectedModel == ModelRef(provider: "anthropic", modelId: "opus"))
+        #expect(bar.thinkingLevel == nil)
+        #expect(ConversationModelMenu.thinkingTitle(bar) == "Thinking")
+        #expect(bar.web == false)
+        #expect(bar.fresh == .context)
+        // Nothing to choose before the chat's state has come.
+        #expect(try reading(223, state: nil, conversations: [chat]).owner == nil)
+    }
+
+    /// The hub's title changes the orchestrator's model and thinking, as the Mac's hub bar does.
+    @Test func theHubsTitleChangesTheOrchestrator() throws {
+        let hub = try #require(ConversationMenuReading.orchestrator(of: project(), live: true, agents: agents(), models: models(), defaultModel: nil))
+        #expect(hub.owner == .agent(id: "orch", name: "Orchestrator"))
+        #expect(hub.selectedModel == ModelRef(provider: "anthropic", modelId: "opus"))
+        #expect(hub.thinkingLevels == ["low", "medium", "high"])
+        #expect(try ConversationMenuReading.orchestrator(of: project(orchestrator: "nobody"), live: true, agents: agents(), models: models(), defaultModel: nil) == nil)
+        #expect(try ConversationMenuReading.orchestrator(of: project(), live: false, agents: agents(), models: models(), defaultModel: nil)?.live == false)
+    }
+
+    @Test func freshConversationsLinkEachOther() throws {
+        let old = try summary(5, #","projectId":"p-1","orchestrator":"earlier""#)
+        let new = try summary(9, #","projectId":"p-1","orchestrator":"current","freshFrom":5"#)
+        let fromNew = ConversationMenuReading.links(9, summary: new, conversations: [old, new], archived: [])
+        #expect(fromNew.map(\.id) == [5])
+        #expect(fromNew.first?.text == "Started fresh from an earlier conversation with the orchestrator")
+        let fromOld = ConversationMenuReading.links(5, summary: old, conversations: [old, new], archived: [])
+        #expect(fromOld.map(\.id) == [9])
+        #expect(fromOld.first?.text == "Continued in a fresh conversation")
+        // A link to a conversation that is gone is not drawn; one in the Archive is.
+        #expect(ConversationMenuReading.links(9, summary: new, conversations: [new], archived: []).isEmpty)
+        let archived = try decode(ArchivedConversation.self, #"{"id":5,"title":"Old","archivedAt":0,"agentId":"orch","subChats":0,"parent":null,"parentTitle":null}"#)
+        #expect(ConversationMenuReading.links(9, summary: new, conversations: [new], archived: [archived]).map(\.id) == [5])
+    }
+
+    @Test func anExportIsNamedAsTheMacNamesIt() throws {
+        #expect(ConversationMenuReading.exportName("Plan the launch") == "Plan the launch")
+        #expect(ConversationMenuReading.exportName(nil) == "Conversation")
+        #expect(ConversationMenuReading.exportName("a/b: c") == "a-b- c")
+        #expect(ConversationMenuReading.exportName(String(repeating: "x", count: 80)).count == 60)
+        let file = ConversationExportFile(text: "# Plan", name: "Plan the launch", format: .markdown)
+        #expect(file.fileName == "Plan the launch.md")
+        #expect(file.type.conforms(to: .plainText))
+        #expect(file.itemProvider().suggestedName == "Plan the launch.md")
+        let json = ConversationExportFile(text: "{}", name: "Plan", format: .json)
+        #expect(json.fileName == "Plan.json")
+        #expect(json.type == .json)
+        #expect(json.itemProvider().hasItemConformingToTypeIdentifier("public.json"))
+    }
+
+    @Test func aChatWithTheWebOffSaysSoAboveItsField() throws {
+        let off = ConversationStatus.make(
+            conversationID: 223, state: try state(#""chat":true,"web":false"#), agentName: nil, outgoing: [], connected: true,
+            inbox: [], needs: [], archivedInLibrary: false, models: []
+        )
+        #expect(off.banners.map(\.id) == ["web-off"])
+        #expect(off.banners.first?.text == "The web is off for this chat. Answers come from what the model already knows.")
+        let on = ConversationStatus.make(
+            conversationID: 223, state: try state(#""chat":true,"web":true"#), agentName: nil, outgoing: [], connected: true,
+            inbox: [], needs: [], archivedInLibrary: false, models: []
+        )
+        #expect(on.banners.isEmpty)
+    }
+
+    @Test func aRefusalIsSaidWithItsFirstSentenceAsTheTitle() {
+        #expect(ConversationMenuProblem.title("Not summarised. The demo does not do it.") == "Not summarised.")
+        #expect(ConversationMenuProblem.message("Not summarised. The demo does not do it.") == "The demo does not do it.")
+        #expect(ConversationMenuProblem.title("Not summarised.") == "Not summarised.")
+        #expect(ConversationMenuProblem.message("Not summarised.") == "")
+    }
+
+    // MARK: The requests, as the Mac sends them
+
+    @Test func eachItemSendsWhatTheMacSends() async throws {
+        let transport = BarRecordingTransport()
+        let session = AppSession()
+        session.start(transport, as: .connected(.home))
+        let end = Date(timeIntervalSinceNow: 30)
+        while session.engine.status != .connected, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(session.engine.status == .connected)
+        let requests = ConversationMenuRequests(engine: session.engine, conversationID: 9)
+
+        transport.results["conversation.export"] = ["text": "# Plan the launch"]
+        #expect(await requests.export(.markdown) == .text("# Plan the launch"))
+        #expect(await requests.summarise() == nil)
+        #expect(await requests.summarise(note: "Keep the dates") == nil)
+        #expect(await requests.freshContext(note: "Carry the plan") == nil)
+        transport.results["projects.startFresh"] = ["conversation": 12]
+        let fresh = await requests.startFresh(project: "p-1")
+        #expect(fresh.conversation == 12 && fresh.refusal == nil)
+        transport.results["conversation.fork"] = ["id": 40]
+        #expect(await requests.fork(at: 72).conversation == 40)
+        #expect(await requests.setWeb(false) == nil)
+        let opus = ModelRef(provider: "anthropic", modelId: "opus")
+        #expect(await requests.setModel(opus, owner: .agent(id: "forge", name: "Forge")) == nil)
+        #expect(await requests.setThinking("high", owner: .agent(id: "forge", name: "Forge")) == nil)
+        #expect(await requests.setModel(opus, owner: .conversation) == nil)
+        #expect(await requests.setThinking("low", owner: .conversation) == nil)
+
+        let sent = transport.sent
+        try #require(sent.count == 11)
+        #expect(sent.map(\.method) == [
+            "conversation.export", "conversation.compact", "conversation.compact", "conversation.reset", "projects.startFresh",
+            "conversation.fork", "conversation.configure", "agents.save", "agents.save", "conversation.configure", "conversation.configure",
+        ])
+        #expect(sent[0].params["id"] as? Int == 9 && sent[0].params["format"] as? String == "markdown")
+        #expect(sent[1].params["id"] as? Int == 9 && sent[1].params["instructions"] == nil)
+        #expect(sent[2].params["instructions"] as? String == "Keep the dates")
+        #expect(sent[3].params["note"] as? String == "Carry the plan")
+        #expect(sent[4].params["id"] as? String == "p-1")
+        #expect(sent[5].params["id"] as? Int == 9 && sent[5].params["entryId"] as? Int == 72)
+        #expect(sent[6].params["id"] as? Int == 9 && sent[6].params["web"] as? Bool == false)
+        // The agent is saved with its id and name and the one setting changed: the engine keeps the rest.
+        let agent = try #require(sent[7].params["agent"] as? [String: Any])
+        #expect(agent["id"] as? String == "forge" && agent["name"] as? String == "Forge")
+        #expect((agent["model"] as? [String: Any])?["modelId"] as? String == "opus")
+        #expect(agent.count == 3)
+        let thinking = try #require(sent[8].params["agent"] as? [String: Any])
+        #expect(thinking["thinkingLevel"] as? String == "high" && thinking.count == 3)
+        #expect((sent[9].params["model"] as? [String: Any])?["provider"] as? String == "anthropic")
+        #expect(sent[10].params["thinkingLevel"] as? String == "low")
+
+        // A refusal is said in the engine's words, after what was not done.
+        transport.refusal = "Refused for the test."
+        #expect(await requests.export(.json) == .refused("Not exported. Refused for the test."))
+        #expect(await requests.summarise() == "Not summarised. Refused for the test.")
+        #expect(await requests.freshContext(note: "") == "Not started afresh. Refused for the test.")
+        #expect(await requests.startFresh(project: "p-1").refusal == "Not started afresh. Refused for the test.")
+        #expect(await requests.fork(at: 72).refusal == "Not forked. Refused for the test.")
+        #expect(await requests.setWeb(true) == "The web was not turned on. Refused for the test.")
+        #expect(await requests.setModel(opus, owner: .conversation) == "The model was not changed. Refused for the test.")
+    }
+}
+
+/// A stand-in for a Mac that keeps every request a screen sends it and answers each with `results[method]`, or an empty
+/// result, or with `refusal` as the engine's error.
+@MainActor
+private final class BarRecordingTransport: EngineTransport {
+    struct Request {
+        let method: String
+        let params: [String: Any]
+    }
+
+    var refusal: String?
+    var results: [String: [String: Any]] = [:]
+    private(set) var sent: [Request] = []
+    private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+
+    func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+        self.handler = handler
+        Task { @MainActor [weak self] in self?.handler?(.ready) }
+    }
+
+    func send(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["id"] as? Int, let method = object["method"] as? String else { return }
+        // What the session says by itself on connecting, which no screen sends, is answered and not kept.
+        if method != "conversations.shown" {
+            sent.append(Request(method: method, params: object["params"] as? [String: Any] ?? [:]))
+        }
+        let answer: [String: Any] = refusal.map { ["id": id, "error": $0] } ?? ["id": id, "result": results[method] ?? [String: Any]()]
+        var line = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data()
+        line.append(0x0A)
+        Task { @MainActor [weak self] in self?.handler?(.received(line)) }
+    }
+
+    func cancel() {
+        handler = nil
+    }
+}

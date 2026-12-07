@@ -1,0 +1,93 @@
+#if DEBUG
+import OSLog
+import SwiftUI
+
+/// What a debug build's environment asks a conversation's bar to do (#1358), as a tap on its menus would, so that each
+/// item, its prompt and the engine's answer can be pictured with no hand on the simulator (docs/iphone-app.md, "Launch
+/// arguments"). Each goes through the item's own code and the real request. None of it is in a release build.
+///
+/// `PI2_CONVERSATION_BAR` holds one step or several separated by `|`, done in order once the Mac is reached and the
+/// conversation's state has come:
+/// - `menus`: draws the items of the context meter's menu and of the Conversation menu in a sheet, as a list, since a
+///   menu cannot be opened without a tap.
+/// - `summarise`, `summarise:<note>`: Summarise Earlier Messages, or with a note. `summarise-note` opens the prompt.
+/// - `fresh-context`, `fresh-context:<note>`: opens Start Fresh Context…'s prompt, or starts afresh with the note.
+/// - `fresh`, `fresh-go`: opens Start Fresh…'s confirmation, or confirms it; `fresh-stay` confirms it and stays on the
+///   conversation it followed, which then links to the new one.
+/// - `fork`: Fork From Last Answer. `parent`: Parent.
+/// - `web:on`, `web:off`: a chat's web switch. `model:<model id>`, `thinking:<level>`: the model and thinking.
+/// - `export:markdown`, `export:json`: Export, which opens the share sheet.
+enum ConversationBarDebug {
+    struct Controls {
+        let menus: () -> Void
+        let summarise: (String?) -> Void
+        let askSummary: () -> Void
+        let freshContext: (String?) -> Void
+        /// Each answers why it could not be done, or nil.
+        let fresh: (_ go: Bool, _ open: Bool) -> String?
+        let fork: () -> String?
+        let web: (Bool) -> String?
+        let model: (String) -> String?
+        let thinking: (String) -> String?
+        let export: (ConversationMenuRequests.ExportFormat) -> Void
+        let parent: () -> String?
+    }
+
+    private static let log = Logger(subsystem: "dev.pi2.ios", category: "conversation")
+    static let steps = (ProcessInfo.processInfo.environment["PI2_CONVERSATION_BAR"] ?? "").split(separator: "|").map(String.init)
+    @MainActor private static var done = false
+
+    /// Runs the steps once in the app's life, a second apart, on the first bar that can.
+    @MainActor
+    static func run(_ controls: Controls) async {
+        guard !steps.isEmpty, !done else { return }
+        done = true
+        try? await Task.sleep(for: .seconds(1))
+        for step in steps {
+            let (name, argument) = step.firstIndex(of: ":").map { (String(step[..<$0]), String(step[step.index(after: $0)...])) } ?? (step, nil)
+            var why: String?
+            switch name {
+            case "menus": controls.menus()
+            case "summarise": controls.summarise(argument)
+            case "summarise-note": controls.askSummary()
+            case "fresh-context": controls.freshContext(argument)
+            case "fresh": why = controls.fresh(false, true)
+            case "fresh-go": why = controls.fresh(true, true)
+            case "fresh-stay": why = controls.fresh(true, false)
+            case "fork": why = controls.fork()
+            case "parent": why = controls.parent()
+            case "web": why = controls.web(argument == "on")
+            case "model": why = controls.model(argument ?? "")
+            case "thinking": why = controls.thinking(argument ?? "")
+            case "export": controls.export(argument == "json" ? .json : .markdown)
+            default: why = "unknown step"
+            }
+            log.notice("bar \(step, privacy: .public): \(why ?? "done", privacy: .public)")
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+}
+
+/// The bar's menus' items, drawn as a list in a sheet for a picture (`PI2_CONVERSATION_BAR=menus`): the same items, with
+/// the same titles, lines under them and disabled states, that the menus hold.
+struct ConversationBarMenusPicture<Meter: View, Menu: View>: View {
+    let meter: Meter?
+    let menu: Menu
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // The items hold sections of their own, as the menus do: each list begins with a header of its own.
+                if let meter {
+                    Section {} header: { Text("Context meter").font(.headline) }
+                    meter
+                }
+                Section {} header: { Text("Conversation Menu").font(.headline) }
+                menu
+            }
+            .navigationTitle("The bar’s menus")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+#endif

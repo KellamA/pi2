@@ -129,6 +129,11 @@ struct ConversationStatus: Equatable {
                 : "The request failed and will be retried: \(retry.error)"
             status.banners.append(Banner(id: "retry", text: text, symbol: "arrow.clockwise", tone: .warning))
         }
+        // A chat whose web switch is off says so above its field, so an answer that reads no pages is understood (the
+        // Mac's `ChatWebOffNote`, #1358).
+        if status.isChat, state?.web == false {
+            status.banners.append(Banner(id: "web-off", text: "The web is off for this chat. Answers come from what the model already knows.", symbol: "network.slash", tone: .accent))
+        }
 
         if let failure = state?.failure, !status.busy {
             status.failure = Failure(

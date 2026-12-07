@@ -104,6 +104,7 @@ struct ConversationView: View {
                     )
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) { if !pictureFullscreen { ConversationFreshLinks(conversationID: conversationID) } }
             .modifier(ConversationChrome(placement: placement, header: header(status)))
             // SwiftUI carries the visibility up to the enclosing navigation stack and, in a hub, its tab view.
             .toolbarVisibility(pictureFullscreen ? .hidden : .automatic, for: .navigationBar, .tabBar)
@@ -371,6 +372,7 @@ private struct ConversationChrome: ViewModifier {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .principal) { header }
+                    ToolbarItem(placement: .topBarTrailing) { ConversationBarControls(conversationID: header.conversationID) }
                 }
                 .tint(Color.pi2Accent)
         } else {
