@@ -193,6 +193,25 @@ struct OutboxLateTests {
         #expect(try outbox.sendAgain(#require(outbox.shown.first { $0.id == lost.id })).parameters["requestId"] as? String == "r-lost")
     }
 
+    @Test func aRefusalDoesNotSettleAnEarlierUnansweredSubmit() async throws {
+        let (_, outbox, folder) = open(StoreOutboxTests.Clock())
+        defer { try? folder.remove() }
+        let uncertain = try outbox.add("submit", ["id": 9, "text": "First", "requestId": "r-unanswered"])
+        let refused = try outbox.add("submit", ["id": 9, "text": "Second", "requestId": "r-refused"])
+        let channel = MailboxTests.Courier(.unreachable("No reply."), mailbox: false)
+        #expect(await outbox.send(through: channel).stopped != nil)
+
+        // A refusal can come before the Mac looks up the request ID. It knows only about this attempt.
+        let why = "The conversation is archived."
+        channel.outcome = .refused(why)
+        let report = await outbox.send(through: channel)
+        #expect(channel.handed == [uncertain.id, uncertain.id, refused.id])
+        #expect(report.notSent == [refused.id])
+        #expect(outbox.shown.map(\.state) == [.notKnown, .notSent(why)])
+        #expect(outbox.notKnownCount == 1 && outbox.notSentCount == 1)
+        #expect(try outbox.sendAgain(#require(outbox.shown.first)).parameters["requestId"] as? String == "r-unanswered")
+    }
+
     /// The channel's courier with the client on no connection: `call` would refuse before it sends, so nothing left the
     /// phone, and the item is not counted as handed over with no answer (#1254, item 129): not sent once its day ends.
     @Test func theChannelsCourierCountsNothingWhenTheClientIsNotConnected() async throws {

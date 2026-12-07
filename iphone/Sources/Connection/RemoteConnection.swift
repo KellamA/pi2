@@ -628,28 +628,7 @@ final class RemoteConnection {
                 case .unknown: return .unreachable(MailboxCourier.relayDidNotTake)
                 }
             }
-            // Try the existing context. If it cannot sign, the session may prompt only within this item's deadline.
-            let keys = inner.keys
-            let prompt = faceIDUntil.map { PresencePromptPermission.mailbox(until: $0) } ?? .none
-            let courier = MailboxCourier(
-                mac: inner.mac, keys: PairedKeys(device: keys.device, presence: ItemPresence(inner: keys.presence, permission: prompt),
-                    channel: keys.channel, publicKeys: keys.publicKeys),
-                recordKey: inner.recordKey, isOpen: inner.isOpen, macAway: inner.macAway, put: inner.put,
-                now: inner.now, sealed: inner.sealed)
-            return await courier.deliver(item)
-        }
-
-        /// The general mailbox courier calls the connection-style signing entry point; carry this item's permission instead.
-        private struct ItemPresence: PresenceSigning {
-            let inner: any PresenceSigning
-            let permission: PresencePromptPermission
-
-            func presencePublicKeyDER() throws -> Data? { try inner.presencePublicKeyDER() }
-            func presenceKeyWaits() throws -> Bool { try inner.presenceKeyWaits() }
-            func presenceKeyWasAccepted() throws { try inner.presenceKeyWasAccepted() }
-            func signPresence(_ data: Data, prompt: PresencePromptPermission) async throws -> Data {
-                try await inner.signPresence(data, prompt: permission)
-            }
+            return await inner.deliver(item, faceIDUntil: faceIDUntil)
         }
     }
 

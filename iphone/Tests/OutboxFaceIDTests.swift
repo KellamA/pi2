@@ -135,6 +135,24 @@ struct OutboxFaceIDTests {
         #expect(phone.outbox.items.first?.askedAt == nil)
     }
 
+    @Test func theMailboxCourierDoesNotPromptWithoutAnItemsPermission() async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let keys = FakePresenceKeys()
+        let faceID = FakeFaceID()
+        let session = PresenceSession(keys: keys, faceID: faceID, mode: .checkPerConnection)
+        await session.open()
+        let item = try phone.outbox.add("abort", ["id": 1])
+        var puts = 0
+        let courier = mailboxCourier(phone, presence: session, sealed: MailboxSealed(),
+            recordKey: { phone.software.record }, put: { _, _, _ in puts += 1; return .stored })
+
+        #expect(await courier.deliver(item) == .notCarried(MailboxCourier.cannotSign))
+        #expect(faceID.checks == 1 && keys.signatures == 0 && puts == 0)
+        #expect(await courier.deliver(item, faceIDUntil: .now + .seconds(60)) == .inMailbox)
+        #expect(faceID.checks == 2 && keys.signatures == 1 && puts == 1)
+    }
+
     /// The cached bytes can disappear after Outbox selection. Sealed-only delivery must not try signing instead.
     @Test func aSealThatStopsQualifyingAfterSelectionDoesNotSign() async throws {
         let phone = try await MailboxTests.phone()

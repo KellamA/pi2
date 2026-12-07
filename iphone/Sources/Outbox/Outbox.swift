@@ -350,11 +350,13 @@ final class Outbox {
                 guard (try? store.setOutbox(items.filter { $0.id != next.id })) != nil else { return report }
                 report.taken.append(next.id)
             case .refused(let why):
+                // A refusal can come before the Mac looks up the request ID, so it only settles this attempt.
+                let unansweredSubmit = next.method == "submit" && (next.tries > 0 || next.state == .sending)
                 guard update(next.id, {
                     putEnded(&$0)
-                    if stillSending($0) { $0.state = .notSent(why) }
+                    if stillSending($0) { $0.state = unansweredSubmit ? .notKnown : .notSent(why) }
                 }) else { return report }
-                report.notSent.append(next.id)
+                if !unansweredSubmit { report.notSent.append(next.id) }
             case .inMailbox:
                 let date = now()
                 guard update(next.id, {
