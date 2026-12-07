@@ -44,6 +44,46 @@ struct DashboardTests {
         #expect(transport.sent.count == sent)
     }
 
+    /// Stop All and a notice's Dismiss ask the connection's own word as each request is sent, not the session's copy of
+    /// it, which follows a turn later (#1358, #1425).
+    @Test func stopAndDismissAskTheConnectionsOwnWordAsEachRequestIsSent() async throws {
+        let transport = HubRecordingTransport(refusal: nil)
+        let session = AppSession()
+        session.start(transport, as: .demo)
+        let deadline = ContinuousClock.now + .seconds(30)
+        while session.engine.status != .connected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(session.engine.status == .connected)
+        try transport.emit(["event": "recovery", "recovery": ["at": 5, "conversations": []]])
+        try #require(session.engine.recovery?.at == 5)
+
+        // The Mac has just gone: the session's copy still says it is there, and nothing may be sent.
+        #expect(await DashboardActions.stop([1, 2], in: session, on: transport, attachedNow: { false })
+            == "2 stops were not sent. The connection changed.")
+        #expect(await DashboardActions.dismiss(.limit("one-window"), in: session, on: transport, attachedNow: { false })
+            == DashboardActions.offline)
+        #expect(await DashboardActions.dismiss(.recovery(5), in: session, on: transport, attachedNow: { false })
+            == DashboardActions.offline)
+        #expect(transport.sent.isEmpty)
+
+        // Asked before every stop, not only the first: the one after the word changes is not sent.
+        let word = AttachedForTheFirstAnswer()
+        #expect(await DashboardActions.stop([1, 2], in: session, on: transport, attachedNow: { word.attached })
+            == "1 stop was not sent. The connection changed.")
+        #expect(transport.sent.map(\.method) == ["abort"])
+        #expect(transport.sent.compactMap { $0.params["id"] as? Int } == [1])
+
+        // A word that says the Mac is there, and no word at all (the demo, a test's stand-in), send as before.
+        #expect(await DashboardActions.stop([3], in: session, on: transport, attachedNow: { true }) == nil)
+        #expect(await DashboardActions.dismiss(.limit("one-window"), in: session, on: transport, attachedNow: { true }) == nil)
+        #expect(await DashboardActions.dismiss(.recovery(5), in: session, on: transport, attachedNow: { true }) == nil)
+        #expect(await DashboardActions.stop([4], in: session, on: transport) == nil)
+        #expect(await DashboardActions.dismiss(.limit("two-window"), in: session, on: transport) == nil)
+        #expect(transport.sent.map(\.method) == ["abort", "abort", "limits.dismiss", "recovery.dismiss", "abort", "limits.dismiss"])
+        #expect(transport.sent.compactMap { $0.params["id"] as? Int } == [1, 3, 4])
+    }
+
     @Test func spendingUsesMacTotalAndProjectLimit() throws {
         var projectJSON = HubRecordingTransport.projectJSON(conversation: 9)
         projectJSON["settings"] = ["wakeOnReports": false, "limits": ["dailySpend": 4.0]]
@@ -110,6 +150,16 @@ struct DashboardTests {
         watched.move(from: [1], to: 0, listed: listed)
         watched.toggle("a", listed: listed)
         #expect(watched.watched(listed).map(\.id) == ["b", "a", "c"])
+    }
+
+    /// A stand-in for the connection's own word: attached when first asked, gone from then on.
+    @MainActor private final class AttachedForTheFirstAnswer {
+        private var asked = false
+
+        var attached: Bool {
+            defer { asked = true }
+            return !asked
+        }
     }
 
     private func run(_ id: Int, parent: Int? = nil, project: String? = "p-1", chat: Bool = false) throws -> ActivityRun {

@@ -72,6 +72,14 @@ struct HomeActingCommandTests {
         try await choose(command, search: search, session: session)
         #expect(search.stop.request == nil)
         #expect(transport.sent.count == 2)
+
+        // The session can still look connected a turn after the channel stopped taking requests.
+        session.connection = .connected(.relay)
+        try await choose(command, search: search, session: session)
+        let detached = try #require(search.stop.request)
+        await search.stop.confirm(detached, in: session, watched: watched, attachedNow: { false })
+        #expect(transport.sent.count == 2)
+        #expect(search.stop.problem == "2 stops were not sent. The connection changed.")
     }
 
     @Test func stopAllMatchesAndConfirmsUsingThePairingsSavedDashboardSelection() async throws {

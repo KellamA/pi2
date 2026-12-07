@@ -153,14 +153,15 @@ final class DashboardStopAll {
         return DashboardReading.stoppingIDs(session.engine.activity, in: request.projects.intersection(current))
     }
 
-    func confirm(_ request: Request, in session: AppSession, watched: DashboardWatched, storage: DashboardWatched.Storage? = nil) async {
+    func confirm(_ request: Request, in session: AppSession, watched: DashboardWatched, storage: DashboardWatched.Storage? = nil,
+                 attachedNow: (@MainActor () -> Bool)? = nil) async {
         guard canConfirm(request, in: session), !stopping else { return }
         self.request = nil
         let ids = ids(request, in: session, watched: watched, storage: storage)
         guard !ids.isEmpty else { return }
         problem = nil
         stopping = true
-        problem = await DashboardActions.stop(ids, in: session, on: request.channel)
+        problem = await DashboardActions.stop(ids, in: session, on: request.channel, attachedNow: attachedNow)
         stopping = false
     }
 
@@ -187,7 +188,8 @@ struct DashboardStopConfirmation: ViewModifier {
         ) {
             if count > 0, let request {
                 Button(count == 1 ? "Stop 1 Run" : "Stop \(count) Runs", role: .destructive) {
-                    Task { await stop.confirm(request, in: session, watched: watched, storage: storage) }
+                    let attachedNow = ConversationMenuRequests.attachedNow(link)
+                    Task { await stop.confirm(request, in: session, watched: watched, storage: storage, attachedNow: attachedNow) }
                 }
                 .disabled(!available)
             }
