@@ -11,9 +11,10 @@ import TranscriptKit
 /// (`conversation.image`), and one of its presented pictures (`presented.picture`), each checked against what the
 /// conversation holds before it is asked (the last by `PresentedPictureQueue`, against the Mac's list). A `present`
 /// question's buttons open the phone's own answer card, outside the page, for a question the Mac's list has waiting
-/// here (`ConversationQuestion`); the person answers there. Any other would have to be a new case here, read in review. A file link opens the file's own screen (#698), as a hand-off's opens its sub-chat's: that screen asks
-/// the engine for the file by the link's text (`files.preview`), and the engine shows only a file this conversation's
-/// agent linked to, under its folder.
+/// here (`ConversationQuestion`); the person answers there. Undo, Fork, Try Again, Edit, versions and Output links
+/// only open native sheets for targets from this conversation. A file link opens the file's own screen (#698), as a
+/// hand-off's opens its sub-chat's: that screen asks the engine for the file by the link's text (`files.preview`), and
+/// the engine shows only a file this conversation's agent linked to, under its folder.
 enum ConversationPageResponse: Equatable {
     /// The page has loaded: send it the whole conversation.
     case sendEverything
@@ -38,6 +39,8 @@ enum ConversationPageResponse: Equatable {
     /// Open the phone's own answer card for this `present` question, once `ConversationQuestion` finds it waiting in this
     /// conversation in the Mac's list; otherwise say it no longer waits. Nothing is answered from the page.
     case openQuestion(String)
+    /// Open a native sheet for a checked target. Only its own controls can act, with a fresh check.
+    case openEntry(ConversationEntryShortcut)
     /// A short line at the foot of the page, saying where to do what was asked.
     case notice(String)
     /// Nothing to do.
@@ -55,7 +58,9 @@ enum ConversationPagePolicy {
     /// What a checked message from the page leads to. `subChats` are the conversations this conversation's hand-offs
     /// opened, as the engine named them; the page may ask to show only those. `items` are the entries the client has,
     /// which a picture asked for must be among.
-    static func response(to action: TranscriptAction, subChats: Set<Int>, items: [Item] = []) -> ConversationPageResponse {
+    static func response(to action: TranscriptAction, subChats: Set<Int>, items: [Item] = [],
+                         state: ConversationState? = nil) -> ConversationPageResponse {
+        let context = ConversationEntryContext(items: items, state: state)
         switch action {
         case .ready:
             return .sendEverything
@@ -82,18 +87,26 @@ enum ConversationPagePolicy {
         case .decide, .answer, .answerNeed, .choose, .answerPresented:
             // The page is sent no cards to answer on the phone; what waits is answered under Needs you.
             return .notice("Answer it under Needs you, above the message field.")
-        case .undo:
-            return .notice("Undo a change on the Mac for now.")
-        case .fork:
-            return .notice("Fork from here is on the Mac for now.")
-        case .retry, .edit, .version:
-            return .notice("Trying again and editing a message are on the Mac for now.")
+        case .undo(let change):
+            return openEntry(.undo(change), in: context)
+        case .fork(let entry):
+            return openEntry(.fork(entry), in: context)
+        case .retry(let entry, _):
+            // The native sheet offers its own models; nothing from the page selects one.
+            return openEntry(.retry(entry), in: context)
+        case .edit(let entry, _):
+            // Read the original message from the conversation, never the words the page sent.
+            return openEntry(.edit(entry), in: context)
+        case .version(let after, let index):
+            guard case .versions(let point) = context.target(.versions(after)), (0..<point.count).contains(index),
+                  index == point.index - 1 || index == point.index + 1 else { return .ignore }
+            return .openEntry(.versions(after))
         case .save, .savePicture, .openDocument, .saveDocument:
             return .notice("Saving to a file is on the Mac for now.")
         case .showFile(let target):
             return .previewFile(target)
-        case .output:
-            return .notice("A background command’s output opens on the Mac for now.")
+        case .output(let id):
+            return openEntry(.output(id), in: context)
         case .fileMenu:
             // A right-click on the Mac; a phone has none.
             return .ignore
@@ -113,17 +126,7 @@ enum ConversationPagePolicy {
         return ids
     }
 
-    /// The changes made in this conversation, as the page draws their lines, without Undo: an Undo pressed in the page
-    /// would be a request made from the page. Each says to undo it on the Mac.
-    static func changesWithoutUndo(_ changes: [ProjectChangeLine]) -> [ProjectChangeLine] {
-        guard !changes.isEmpty, let data = try? JSONEncoder().encode(changes),
-              var lines = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
-        for index in lines.indices where lines[index]["canUndo"] as? Bool == true {
-            lines[index]["canUndo"] = false
-            lines[index]["noUndo"] = "undo it on the Mac"
-        }
-        guard let changed = try? JSONSerialization.data(withJSONObject: lines),
-              let result = try? JSONDecoder().decode([ProjectChangeLine].self, from: changed) else { return [] }
-        return result
+    private static func openEntry(_ shortcut: ConversationEntryShortcut, in context: ConversationEntryContext) -> ConversationPageResponse {
+        context.target(shortcut) != nil ? .openEntry(shortcut) : .ignore
     }
 }

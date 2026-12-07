@@ -23,7 +23,7 @@ struct ConversationPageContent {
 
 /// A conversation's transcript on the phone: TranscriptKit's page in its UIKit view (docs/transcript.md, "On a phone"),
 /// loaded from this build's bundle under the page's content security policy, and the bridge between it and the screen.
-struct ConversationPage: UIViewRepresentable {
+struct ConversationPage: View {
     let folder: URL
     let content: ConversationPageContent
     /// The page has drawn the conversation and is shown.
@@ -46,26 +46,38 @@ struct ConversationPage: UIViewRepresentable {
     var openQuestion: @MainActor (String) -> Bool = { _ in false }
     var onPictureFullscreen: @MainActor (Bool) -> Void = { _ in }
 
+    var body: some View {
+        ConversationPageWebView(page: self)
+            .modifier(ConversationEntrySheetHost(content: content))
+    }
+}
+
+private struct ConversationPageWebView: UIViewRepresentable {
+    let page: ConversationPage
+    @Environment(\.openConversationEntry) private var openEntry
+    @Environment(\.conversationEntrySample) private var sample
+
     func makeCoordinator() -> ConversationPageBridge {
         ConversationPageBridge()
     }
 
     func makeUIView(context: Context) -> TranscriptUIKitView {
-        context.coordinator.makeView(folder: folder)
+        context.coordinator.makeView(folder: page.folder)
     }
 
     func updateUIView(_ view: TranscriptUIKitView, context: Context) {
         let bridge = context.coordinator
-        bridge.onShown = onShown
-        bridge.onLink = onLink
-        bridge.onOpenConversation = onOpenConversation
-        bridge.onFile = onFile
-        bridge.loadOlder = loadOlder
-        bridge.fetchPicture = fetchPicture
-        bridge.fetchPresented = fetchPresented
-        bridge.openQuestion = openQuestion
-        bridge.onPictureFullscreen = onPictureFullscreen
-        bridge.show(content)
+        bridge.onShown = page.onShown
+        bridge.onLink = page.onLink
+        bridge.onOpenConversation = page.onOpenConversation
+        bridge.onFile = page.onFile
+        bridge.loadOlder = page.loadOlder
+        bridge.fetchPicture = page.fetchPicture
+        bridge.fetchPresented = page.fetchPresented
+        bridge.openQuestion = page.openQuestion
+        bridge.openEntry = openEntry
+        bridge.onPictureFullscreen = page.onPictureFullscreen
+        bridge.show(sample?(page.content) ?? page.content)
     }
 
     static func dismantleUIView(_ view: TranscriptUIKitView, coordinator: ConversationPageBridge) {
@@ -94,6 +106,7 @@ final class ConversationPageBridge {
     var fetchPicture: (_ entry: Int, _ index: Int) async -> (data: String, mimeType: String)? = { _, _ in nil }
     var fetchPresented: @MainActor (PresentedPictureRef) async -> PresentedPicture? = { _ in nil }
     var openQuestion: @MainActor (String) -> Bool = { _ in false }
+    var openEntry: @MainActor (ConversationEntryShortcut) -> Void = { _ in }
     var onPictureFullscreen: @MainActor (Bool) -> Void = { _ in }
     /// The page's asks for presented pictures, checked and answered one at a time.
     private lazy var presentedPictures = PresentedPictureQueue(
@@ -192,15 +205,17 @@ final class ConversationPageBridge {
             return
         }
         let palette = ConversationPalette.colors(for: view.traitCollection)
-        // No cards to answer: what waits for the person is shown and answered outside the page (section 8), and
-        // changes are drawn without Undo.
+        // No cards to answer: what waits for the person is shown and answered outside the page (section 8).
+        // Try Again's model list is native; the page is sent no choices. The other entry links only open native sheets.
+        let chat = TranscriptFeed.Chat.shown(for: content.state)
+            ? TranscriptFeed.Chat(enabled: true, versions: content.state?.versions ?? [], models: [], model: "") : .none
         // The presentations in the Mac's order of their numbers (p1, p2, …, p10), as the Mac's bridge sends them; the feed
         // sends only those that changed since it last did.
         let presented = content.presented.values.sorted { $0.id.count == $1.id.count ? $0.id < $1.id : $0.id.count < $1.id.count }
         guard let message = feed.update(
             items: content.items, earlier: content.earlier, older: content.older, state: content.state, inbox: [],
-            changes: ConversationPagePolicy.changesWithoutUndo(content.state?.projectChanges ?? []), needs: [],
-            names: content.names, palette: palette, chat: .none, presented: presented, withOlder: !olderOnTheWay
+            changes: content.state?.projectChanges ?? [], needs: [],
+            names: content.names, palette: palette, chat: chat, presented: presented, withOlder: !olderOnTheWay
         ), let json = TranscriptFeed.json(message) else {
             drawn?()
             return
@@ -221,12 +236,13 @@ final class ConversationPageBridge {
 
     private func perform(_ action: TranscriptAction) {
         let subChats = ConversationPagePolicy.subChats(items: content?.items ?? [], state: content?.state)
-        switch ConversationPagePolicy.response(to: action, subChats: subChats, items: content?.items ?? []) {
+        switch ConversationPagePolicy.response(to: action, subChats: subChats, items: content?.items ?? [], state: content?.state) {
         case .sendEverything:
             ready = true
             feed.restart()
             olderOnTheWay = false
             applyTextSize()
+            if let view { ConversationEntryLinks.install(in: view) }
             // The Mac's reach before the cards, so that a card drawn while it is out of reach asks for nothing.
             toldReachable = nil
             tellReach()
@@ -262,6 +278,8 @@ final class ConversationPageBridge {
         case .openQuestion(let need):
             // The page names the question; whether it waits here, and what its card shows, is the Mac's list's to say.
             if !openQuestion(need) { send(["notice": ConversationQuestion.notWaiting]) }
+        case .openEntry(let shortcut):
+            openEntry(shortcut)
         case .notice(let text):
             send(["notice": text])
         case .ignore:
