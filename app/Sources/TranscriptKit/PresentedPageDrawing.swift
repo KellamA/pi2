@@ -16,10 +16,12 @@ public enum PresentedPageDrawing {
     static let longestQuiet: Duration = .seconds(10)
 
     /// Draws `page` and says what it found. `kept`, if given, is handed the view while it is still in its window, after
-    /// the findings are made and before it is closed: pi2-presented-check asks the page what it could and could not do.
+    /// the findings are made and before it is closed: pi2-presented-check asks the page what it could and could not do,
+    /// and gives `webKit` to see a WebKit without some part refused.
     public static func draw(
         page: PresentedPage, source: any PresentedFiles, width: Int = 1280, height: Int = 800,
-        processes: PresentedProcesses = .shared, kept: ((PresentedPageView) async -> Void)? = nil
+        processes: PresentedProcesses = .shared, as webKit: PresentedPageView.WebKitShape = .this,
+        kept: ((PresentedPageView) async -> Void)? = nil
     ) async -> PresentedPageFindings {
         var findings = PresentedPageFindings()
         // A place for the page's process first: without one, nothing is drawn.
@@ -31,7 +33,12 @@ public enum PresentedPageDrawing {
         let start = ContinuousClock.now
         let view: PresentedPageView
         do {
-            view = try await PresentedPageView.make(page: page, source: source, mode: .drawing) { reason in ended.end(reason) }
+            view = try await PresentedPageView.make(page: page, source: source, mode: .drawing, webKit: webKit) { reason in ended.end(reason) }
+        } catch let refusal as PresentedPageRefusal {
+            // Nothing of the page was loaded, so no process of its own was started: its place goes back.
+            place.release()
+            findings.reason = "\(PresentedPageRefusal.words) (\(refusal.what))"
+            return findings
         } catch {
             place.release()
             findings.reason = "the network's rules could not be made: \(error.localizedDescription)"
