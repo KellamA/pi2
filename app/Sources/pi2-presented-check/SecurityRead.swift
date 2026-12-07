@@ -391,41 +391,6 @@ func honestShadowRoots(listener: Listener, net: String) async {
     }
 }
 
-/// Diagnostics for #1340, to be taken out again: before macOS 27 the person's click on an http link in a closed shadow
-/// root is stopped but not said. The first round on CI's macOS 26 runner found the navigation delegate never asked for
-/// any navigation to http://127.0.0.1:9, a link in a closed root, an open one or none, and a script's from either world:
-/// port 9 is one browsers refuse. This round compares it with the listener's own port.
-@MainActor
-func honestShadowRootDiagnostics(listener: Listener, net: String) async {
-    await group("diagnostics (#1340): an http link in a closed shadow root, what reaches the app") {
-        let fills = "style=\"display:block;position:fixed;inset:0;width:100%;height:100%;margin:0\""
-        func page(_ link: String) -> Data {
-            html("<!doctype html><html><head><style>body { margin: 0 }</style></head><body>\(link)</body></html>")
-        }
-        @MainActor func tried(_ name: String, _ page: Data, _ act: @MainActor (PresentedPageView) async -> Void) async {
-            let files = folder("diagnose-\(name)", ["index.html": page])
-            guard let (window, view) = await live(files) else { return }
-            defer { close(window, view) }
-            var stopped: [String] = []
-            view.onBlockedNavigation = { stopped.append($0.absoluteString) }
-            let before = listener.counts.connections
-            await act(view)
-            try? await Task.sleep(for: .seconds(3))
-            info("\(name): told \(stopped); seen by the delegate \(view.record.blockedSeen); connections \(listener.counts.connections - before); at \(view.url?.path ?? "none")")
-        }
-        for (port, address) in [("port 9", "http://127.0.0.1:9"), ("the listener's port", net)] {
-            await tried("closed root, \(port)", page("<div id=h><template shadowrootmode=\"closed\"><a href=\"\(address)/closed\" \(fills)>away</a></template></div>")) { personClicks($0) }
-            await tried("no root, \(port)", page("<a href=\"\(address)/plain\" \(fills)>away</a>")) { personClicks($0) }
-            await tried("page's script, \(port)", page("<p>x</p>")) { view in _ = await js(view, "location.href = '\(address)/script'; return 0") }
-            if let world = PresentedPageView.linkWorld {
-                await tried("link world's script, \(port)", page("<p>x</p>")) { view in
-                    _ = try? await view.callAsyncJavaScript("top.location.href = '\(address)/world'; return 0", arguments: [:], in: nil, contentWorld: world)
-                }
-            }
-        }
-    }
-}
-
 /// What a page could use to ask the person or put up the system's own sheets, refused on the owner's word (#1328) and
 /// never called here: sharing, the clipboard, notifications, speech recognition, the location and credentials. WebKit's
 /// own switches take them out of every document of the page (`PresentedPageView.switchedOff`), a frame's first document
