@@ -134,8 +134,11 @@ extension ProjectsSidebar {
     /// project's board, that agent's row, when the sidebar lists one for it, or else the row of the conversation it
     /// belongs to, such as a finished sub-chat's parent (#644).
     fileprivate var listSelection: Selection? {
-        guard case .project(let id) = model.selection, let agent = model.hubs.agent(id),
-              let row = model.sidebarRow(for: agent, in: id) else { return model.selection }
+        guard case .project(let id) = model.selection, let agent = model.hubs.agent(id) else { return model.selection }
+        if engine.visibleTeams(in: id)?.currentConversations.contains(agent) == true {
+            return .projectAgent(project: id, conversation: agent)
+        }
+        guard let row = model.sidebarRow(for: agent, in: id) else { return model.selection }
         return .projectAgent(project: id, conversation: row)
     }
 }
@@ -245,7 +248,10 @@ private struct ProjectBlock: View {
             // agent and on (#600). Choosing one opens its conversation in place of the board, and the window's selection
             // stays the project's; while it shows, the list marks its row (`listSelection`).
             let agent = model.hubs.agent(project.id).flatMap { model.sidebarRow(for: $0, in: project.id) }
-            ForEach(live.runs, id: \.self) { id in
+            let teams = engine.visibleTeams(in: project.id)
+            let leads = teams?.currentConversations ?? []
+            if let teams { TeamsSidebarRows(model: model, project: project.id, teams: teams) }
+            ForEach(live.runs.filter { !leads.contains($0) }, id: \.self) { id in
                 if let run = engine.projectStore.run(id) {
                     RunRow(engine: engine, id: id, run: run) { model.openAgent(id, in: project.id) }
                         .contextMenu(previewAs: run.title.isEmpty ? engine.agent(run.agentId)?.name ?? "New conversation" : run.title, String(id)) {
@@ -265,7 +271,7 @@ private struct ProjectBlock: View {
                         }
                 }
             }
-            OtherConversations(model: model, project: project, live: live, agent: agent)
+            OtherConversations(model: model, project: project, live: live, agent: agent, leads: leads)
         }
     }
 }
@@ -435,9 +441,10 @@ private struct OtherConversations: View {
     let live: ProjectLive
     /// The conversation in place of the board, whose row the list marks (#473, #600).
     let agent: Int?
+    let leads: Set<Int>
 
     var body: some View {
-        let others = live.others
+        let others = live.others.filter { !leads.contains($0.id) }
         // Open while one of the group is the conversation in place of the board: an agent that stops working moves out of
         // the working rows and into this group, and its marked row would be hidden until the person unfolded it (#553).
         let shown = model.projectsSidebar.othersShown.contains(project.id)
