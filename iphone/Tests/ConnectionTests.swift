@@ -1450,7 +1450,9 @@ struct ConnectionTests {
         let relay = PassingRelay(.connected(paired.mac))
         relay.holdsAfter.withLock { $0 = 1 }
         defer { relay.release() }
-        let connection = try Self.connection(paired, relay: relay, dialer: homeReachable ? LateDialer() : UnansweredDialer())
+        let homeTimeouts = Mutex(0)
+        let unanswered = UnansweredDialer(after: .milliseconds(150), didTimeOut: { homeTimeouts.withLock { $0 += 1 } })
+        let connection = try Self.connection(paired, relay: relay, dialer: homeReachable ? LateDialer() : unanswered)
         connection.start()
         defer { connection.stop() }
         let path: AppSession.Path = homeReachable ? .direct : .relay
@@ -1464,6 +1466,8 @@ struct ConnectionTests {
             try await Task.sleep(for: .seconds(1))
         } else {
             #expect(await Wait.until { relay.fromPhone.withLock { $0 } == [1] }, "the relay path is waiting for its answer")
+            // A relay answer that arrives after the home dial gave up must still win the race.
+            try #require(await Wait.until { homeTimeouts.withLock { $0 } > 0 }, "the home dial timed out before the relay answered")
             relay.release()
             #expect(await Wait.until { connection.connection == .connected(path, relayReachable: true) }, "\(connection.connection)")
         }
@@ -2959,12 +2963,14 @@ struct LateDialer: Dialer {
     }
 }
 
-/// A home path whose dial nothing answers: it waits its whole limit, as a network with no way to the Mac.
+/// A home path whose dial nothing answers: it waits its limit unless the test gives a shorter one.
 struct UnansweredDialer: Dialer {
     var after: Duration? = nil
+    var didTimeOut: (@Sendable () -> Void)? = nil
 
     func dial(_ endpoint: NWEndpoint, within limit: Duration) async throws -> any MessageLink {
         try await Task.sleep(for: min(after ?? limit, limit))
+        defer { didTimeOut?() }
         throw LinkError.timedOut
     }
 }
