@@ -249,7 +249,8 @@ struct SettingsPhoneLog: View {
             case .entries:
                 if let problem = book.problem { Section { failed(problem) } }
                 Section {
-                    ForEach(book.entries) { entry in
+                    // By place: entries of one millisecond can read alike (a method's name, masked words), and pages only add below.
+                    ForEach(Array(book.entries.enumerated()), id: \.offset) { _, entry in
                         SettingsPhoneLogRow(entry: entry)
                     }
                     if book.more {
