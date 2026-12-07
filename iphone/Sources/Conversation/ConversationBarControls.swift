@@ -73,6 +73,14 @@ struct ConversationBarControls: View {
         openRoute(.conversation(parent))
     }
 
+    /// Drops the export awaited and takes the share sheet down at once: the session or the pairing ended.
+    private func endShare() {
+        exporting.drop()
+        var instantly = Transaction()
+        instantly.disablesAnimations = true
+        withTransaction(instantly) { shared = nil }
+    }
+
     /// Whether the session Face ID opened is open: the gate's own question (`presenceGate`), true with no Mac paired.
     private var sessionOpen: Bool { Self.sessionOpen(link) }
 
@@ -142,11 +150,12 @@ struct ConversationBarControls: View {
         // The share sheet is the session's: taken down at once as the session ends, and an export still awaited is
         // dropped (#1358).
         .onChange(of: sessionOpen) { _, open in
-            guard !open else { return }
-            exporting.drop()
-            var instantly = Transaction()
-            instantly.disablesAnimations = true
-            withTransaction(instantly) { shared = nil }
+            if !open { endShare() }
+        }
+        // And as the pairing ends (revoked, or unpaired): the phone not paired counts as open, which the session ending
+        // just before must not turn back into showing a transcript (#1358).
+        .onChange(of: link?.paired == true) { wasPaired, paired in
+            if wasPaired, !paired { endShare() }
         }
         // An export still awaited is dropped as soon as pi² is not active: what comes after is shown nowhere (#1358).
         .onChange(of: scenePhase) { _, phase in
@@ -314,13 +323,14 @@ struct ConversationBarControls: View {
     private func export(_ format: ConversationMenuRequests.ExportFormat, name: String, on channel: (any EngineTransport)?) {
         let requests = requests(on: channel)
         let exporting = exporting
-        let ticket = exporting.begin()
         let link = link
+        // Told apart by the pairing as the export is asked: the demo and the recording are never paired.
+        let ticket = exporting.begin(paired: link?.paired == true)
         Task { @MainActor in
             let answer = await requests.export(format)
             // Shown only by this screen, still showing, in the session that asked, with pi² active: each read as the answer
             // comes, from where it is kept (the session, the app), not as this view was when the export was asked (#1358).
-            let shown = exporting.take(ticket, sessionOpen: { Self.sessionOpen(link) }, active: { UIApplication.shared.applicationState == .active }, showing: exporting.showing)
+            let shown = exporting.take(ticket, paired: { link?.paired == true }, sessionOpen: { Self.sessionOpen(link) }, active: { UIApplication.shared.applicationState == .active }, showing: exporting.showing)
             guard shown else { return }
             switch answer {
             case .text(let text): shared = ConversationExportFile(text: text, name: name, format: format)
@@ -420,7 +430,7 @@ struct ConversationBarControls: View {
                 openParent(parent)
                 return nil
             },
-            archive: { session.engine.perform("conversation.archive", ["id": id]) }
+            archive: { let requests = now(); run { await requests.archiveForPicture() } }
         )
     }
     #endif
@@ -441,20 +451,25 @@ struct ConversationBarControls: View {
 
 /// An export waited for (#1358): its answer is shown only if it is still the one waited for, the session that asked is
 /// still open, pi² is still active, and the screen that asked still shows, each looked at as the answer comes. Dropped as
-/// the session ends, the screen goes, or pi² stops being active (inactive too), so a transcript that comes after is shown
-/// nowhere.
+/// the session ends, the pairing ends, the screen goes, or pi² stops being active (inactive too), so a transcript that
+/// comes after is shown nowhere. An export begun with a Mac paired is shown only while it still is: a phone that is not
+/// paired counts as open (the demo, the recording), and the pairing ending must not make it so.
 ///
 /// A reference, kept by the bar, so that what the answer reads is what the bar's handlers last wrote, not a copy of the
 /// view as it was when the export was asked.
 @MainActor
 final class ConversationExportHold {
     private(set) var waiting: UUID?
+    /// Whether a Mac was paired as the export awaited was asked.
+    private var pairedAtStart = false
     /// The bar that asked is on screen.
     var showing = false
 
-    func begin() -> UUID {
+    /// `paired`: a Mac is paired as the export is asked; false in the demo and the recording, which are never paired.
+    func begin(paired: Bool) -> UUID {
         let ticket = UUID()
         waiting = ticket
+        pairedAtStart = paired
         return ticket
     }
 
@@ -469,9 +484,12 @@ final class ConversationExportHold {
 
     /// Whether the answer to `ticket` may be shown now; it is taken either way. `sessionOpen` and `active` are asked as
     /// the answer comes, not before.
-    func take(_ ticket: UUID, sessionOpen: () -> Bool, active: () -> Bool, showing: Bool) -> Bool {
+    /// `paired` is asked too, for an export begun paired: the pairing it was asked in must still be there.
+    func take(_ ticket: UUID, paired: () -> Bool = { false }, sessionOpen: () -> Bool, active: () -> Bool, showing: Bool) -> Bool {
         defer { if waiting == ticket { waiting = nil } }
-        return waiting == ticket && showing && sessionOpen() && active()
+        guard waiting == ticket, showing else { return false }
+        if pairedAtStart, !paired() { return false }
+        return sessionOpen() && active()
     }
 }
 

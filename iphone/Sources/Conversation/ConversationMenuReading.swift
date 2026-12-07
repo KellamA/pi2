@@ -103,10 +103,7 @@ struct ConversationMenuReading: Equatable {
         let summary = conversations.first { $0.id == conversationID }
         let archivedRow = archived.first { $0.id == conversationID }
         let chat = summary?.isChat == true || archivedRow?.isChat == true || state?.chat == true
-        // Put away: in the Archive, or a sub-chat of a conversation that is (its state says so, or the Archive lists its
-        // parent), whether or not the parent is in the library.
-        let parentID = summary?.parent ?? archivedRow?.parent ?? state?.agent.parent
-        let putAway = archivedRow != nil || state?.archived == true || parentID.map { parent in archived.contains { $0.id == parent } } == true
+        let putAway = isPutAway(conversationID, state: state, conversations: conversations, archived: archived)
         let sideChat = archivedRow?.sideChat != nil || state?.sideChat != nil
 
         if let state {
@@ -200,11 +197,18 @@ struct ConversationMenuReading: Equatable {
 
     /// The hub's bar: the orchestrator's model and thinking, for all its conversations (the Mac's `HubBar`:
     /// `OrchestratorModelMenu` and `ThinkingChoices`). Nil while the project's orchestrator is not among the agents.
+    /// A project's conversation with its orchestrator that is put away (archived by hand) is no way to change the
+    /// orchestrator: as in the conversation's own menu, the model is changed only once it is restored (#1358).
     static func orchestrator(
-        of project: ProjectRow, live: Bool, agents: [AgentProfile], models: [ModelInfo], defaultModel: ModelRef?
+        of project: ProjectRow, live: Bool, agents: [AgentProfile], models: [ModelInfo], defaultModel: ModelRef?,
+        conversations: [ConversationSummary] = [], archived: [ArchivedConversation] = [], state: ConversationState? = nil
     ) -> ConversationMenuReading? {
         guard let agent = agents.first(where: { $0.id == project.orchestratorId }) else { return nil }
         var reading = ConversationMenuReading(conversationID: project.conversation ?? 0, live: live)
+        if let id = project.conversation, isPutAway(id, state: state, conversations: conversations, archived: archived) {
+            reading.modelUnavailable = restoreToChange
+            return reading
+        }
         reading.owner = .agent(id: agent.id, name: agent.name)
         reading.selectedModel = agent.model
         let current = models.first { $0.ref == (agent.model ?? defaultModel) }
@@ -212,6 +216,15 @@ struct ConversationMenuReading: Equatable {
         reading.thinkingLevels = current?.thinkingLevels ?? []
         reading.thinkingLevel = agent.thinkingLevel
         return reading
+    }
+
+    /// Whether conversation `id` is put away: in the Archive, or a sub-chat of a conversation that is (its state says so,
+    /// or the Archive lists its parent), whether or not the parent is in the library. Asked as the bar is drawn, and again
+    /// as a model or thinking change would be sent.
+    static func isPutAway(_ id: Int, state: ConversationState?, conversations: [ConversationSummary], archived: [ArchivedConversation]) -> Bool {
+        let archivedRow = archived.first { $0.id == id }
+        let parentID = conversations.first { $0.id == id }?.parent ?? archivedRow?.parent ?? state?.agent.parent
+        return archivedRow != nil || state?.archived == true || parentID.map { parent in archived.contains { $0.id == parent } } == true
     }
 
     /// The meter's label and lines, as the Mac's `ContextMeter` says them.

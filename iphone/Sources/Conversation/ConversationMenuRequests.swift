@@ -148,19 +148,36 @@ struct ConversationMenuRequests {
     }
 
     /// The model: the agent's, for all its conversations, in a project (`EngineClient.setModel`); else the conversation's
-    /// own (`ModelMenu`).
-    /// The model, for the owner `reading` names; with none (put away, a side chat, an agent not known), nothing is sent and
-    /// the reading's reason is said.
+    /// own (`ModelMenu`). For the owner `reading` names; with none (put away, a side chat, an agent not known), nothing is
+    /// sent and the reading's reason is said. The conversation is looked at again as it is now: put away since the menu
+    /// was drawn, it is refused, never sent for another owner (#1358).
     func setModel(_ model: ModelRef, for reading: ConversationMenuReading) async -> String? {
-        guard let owner = reading.owner else { return ConversationRequests.sentence("The model was not changed.", reading.modelUnavailable) }
+        let failing = "The model was not changed."
+        if putAwayNow { return ConversationRequests.sentence(failing, ConversationMenuReading.restoreToChange) }
+        guard let owner = reading.owner else { return ConversationRequests.sentence(failing, reading.modelUnavailable) }
         return await setModel(model, owner: owner)
     }
 
     /// The thinking level, as `setModel(_:for:)`.
     func setThinking(_ level: String, for reading: ConversationMenuReading) async -> String? {
-        guard let owner = reading.owner else { return ConversationRequests.sentence("The thinking level was not changed.", reading.modelUnavailable) }
+        let failing = "The thinking level was not changed."
+        if putAwayNow { return ConversationRequests.sentence(failing, ConversationMenuReading.restoreToChange) }
+        guard let owner = reading.owner else { return ConversationRequests.sentence(failing, reading.modelUnavailable) }
         return await setThinking(level, owner: owner)
     }
+
+    /// Whether this conversation is put away by what the phone knows now (`ConversationMenuReading.isPutAway`).
+    private var putAwayNow: Bool {
+        ConversationMenuReading.isPutAway(conversationID, state: engine.open[conversationID]?.state, conversations: engine.conversations, archived: engine.archived)
+    }
+
+    #if DEBUG
+    /// Puts the conversation away (`conversation.archive`, as the lists' Archive sends it), for a picture of the bar on a
+    /// conversation put away (`PI2_CONVERSATION_BAR=archive`): through the same guard as every other request.
+    func archiveForPicture() async -> String? {
+        await request("conversation.archive", ["id": conversationID], failing: "Not archived.")
+    }
+    #endif
 
     private func setModel(_ model: ModelRef, owner: ConversationMenuReading.ModelOwner) async -> String? {
         let ref: [String: Any] = ["provider": model.provider, "modelId": model.modelId]

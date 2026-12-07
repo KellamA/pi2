@@ -400,26 +400,26 @@ struct ConversationBarTests {
     /// asked: one that comes after the session ended, the screen went or another export was asked for is shown nowhere.
     @Test func anExportIsShownOnlyInTheSessionAndOnTheScreenThatAskedForIt() {
         let hold = ConversationExportHold()
-        var ticket = hold.begin()
+        var ticket = hold.begin(paired: false)
         var shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
         #expect(shown)
         shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
         #expect(!shown, "an answer is shown once")
 
-        ticket = hold.begin()
+        ticket = hold.begin(paired: false)
         hold.drop() // the session ended, the screen went, or pi² went to the background
         shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
         #expect(!shown)
 
-        ticket = hold.begin()
+        ticket = hold.begin(paired: false)
         shown = hold.take(ticket, sessionOpen: { false }, active: { true }, showing: true)
         #expect(!shown, "the session that asked has ended")
-        ticket = hold.begin()
+        ticket = hold.begin(paired: false)
         shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: false)
         #expect(!shown, "the screen that asked no longer shows")
 
-        let older = hold.begin()
-        let newer = hold.begin()
+        let older = hold.begin(paired: false)
+        let newer = hold.begin(paired: false)
         shown = hold.take(older, sessionOpen: { true }, active: { true }, showing: true)
         #expect(!shown, "a later export was asked for")
         shown = hold.take(newer, sessionOpen: { true }, active: { true }, showing: true)
@@ -525,12 +525,12 @@ struct ConversationBarTests {
     /// active and the session open are asked as the answer comes.
     @Test func anExportWaitedForIsDroppedWhenPiIsNotActive() {
         let hold = ConversationExportHold()
-        var ticket = hold.begin()
+        var ticket = hold.begin(paired: false)
         hold.phaseChanged(active: false)
         var shown = hold.take(ticket, sessionOpen: { true }, active: { true }, showing: true)
         #expect(!shown, "inactive drops it, and an answer coming after shows nothing")
 
-        ticket = hold.begin()
+        ticket = hold.begin(paired: false)
         hold.phaseChanged(active: true)
         var active = true
         var asked = 0
@@ -538,11 +538,49 @@ struct ConversationBarTests {
         shown = hold.take(ticket, sessionOpen: { true }, active: { asked += 1; return active }, showing: true)
         #expect(!shown && asked == 1, "the phase is read as the answer comes")
 
-        ticket = hold.begin()
+        ticket = hold.begin(paired: false)
         var open = true
         open = false
         shown = hold.take(ticket, sessionOpen: { open }, active: { true }, showing: true)
         #expect(!shown, "the session is read as the answer comes")
+    }
+
+    // MARK: The third read (#1358)
+
+    /// A model or thinking chosen from a menu drawn before the conversation was put away is not sent: the setters look at
+    /// the conversation as it is now, and refuse rather than choose another owner. The hub's title is held to the same.
+    @Test func aPickerDrawnBeforeTheConversationWasPutAwaySendsNothing() async throws {
+        let transport = BarRecordingTransport()
+        let session = try await connected(transport)
+        let drawn = owned(.agent(id: "forge", name: "Forge"))
+        let requests = ConversationMenuRequests(session: session, conversationID: 9)
+        transport.archive(9)
+        let end = Date(timeIntervalSinceNow: 30)
+        while !session.engine.archived.contains(where: { $0.id == 9 }), Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(await requests.setModel(ModelRef(provider: "anthropic", modelId: "opus"), for: drawn) == "The model was not changed. \(ConversationMenuReading.restoreToChange)")
+        #expect(await requests.setThinking("high", for: drawn) == "The thinking level was not changed. \(ConversationMenuReading.restoreToChange)")
+        #expect(transport.sent.isEmpty)
+
+        let hub = try #require(ConversationMenuReading.orchestrator(
+            of: project(), live: true, agents: agents(), models: models(), defaultModel: nil, archived: session.engine.archived
+        ))
+        #expect(hub.owner == nil)
+        #expect(hub.modelUnavailable == ConversationMenuReading.restoreToChange)
+    }
+
+    /// An export begun with a Mac paired is shown only while it still is: the pairing gone before the answer, nothing
+    /// shows, though a phone not paired counts as open. The demo, never paired, still shows its export.
+    @Test func anExportBegunPairedIsNotShownOnceThePairingIsGone() {
+        let hold = ConversationExportHold()
+        var ticket = hold.begin(paired: true)
+        var shown = hold.take(ticket, paired: { false }, sessionOpen: { true }, active: { true }, showing: true)
+        #expect(!shown, "the pairing ended before the answer")
+        ticket = hold.begin(paired: true)
+        shown = hold.take(ticket, paired: { true }, sessionOpen: { true }, active: { true }, showing: true)
+        #expect(shown, "still paired, the session open")
+        ticket = hold.begin(paired: false)
+        shown = hold.take(ticket, paired: { false }, sessionOpen: { true }, active: { true }, showing: true)
+        #expect(shown, "the demo's export, never paired, shows")
     }
 
     // MARK: The demo
@@ -670,6 +708,14 @@ private final class BarRecordingTransport: EngineTransport {
             self?.handler?(.ready)
             self?.handler?(.received(line))
         }
+    }
+
+    /// Sends the library event again with conversation `id` in the Archive, as after it is archived on the Mac.
+    func archive(_ id: Int) {
+        let row: [String: Any] = ["id": id, "title": "Plan the launch", "archivedAt": 0, "agentId": "forge", "subChats": 0, "parent": NSNull(), "parentTitle": NSNull(), "projectId": "p-1"]
+        var line = (try? JSONSerialization.data(withJSONObject: ["event": "library", "conversations": [Any](), "archived": [row], "autoArchiveDays": NSNull()])) ?? Data()
+        line.append(0x0A)
+        handler?(.received(line))
     }
 
     /// Sends the projects event again, with project p-1's conversation now `conversation`, as after Start Fresh.

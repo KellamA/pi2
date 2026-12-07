@@ -112,7 +112,8 @@ struct HubTitle: View {
     var body: some View {
         let engine = session.engine
         let reading = ConversationMenuReading.orchestrator(
-            of: project, live: HubRequests.isLive(session), agents: engine.allAgents, models: engine.allModels, defaultModel: engine.defaultModel
+            of: project, live: HubRequests.isLive(session), agents: engine.allAgents, models: engine.allModels, defaultModel: engine.defaultModel,
+            conversations: engine.conversations, archived: engine.archived, state: project.conversation.flatMap { engine.open[$0]?.state }
         )
         // The title is drawn as it is, so the bar gives it the room between its buttons and it is cut short there; the menu
         // lies over it, the size it is, and opens with a tap on it (#1358).
@@ -144,6 +145,9 @@ struct HubTitle: View {
                 } header: {
                     Text("For all of \(name)’s conversations")
                 }
+            }
+            if let why = reading?.modelUnavailable, reading?.owner == nil {
+                Section { Text(why) }
             }
         } label: {
             Color.clear
