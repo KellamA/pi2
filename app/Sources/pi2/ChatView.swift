@@ -462,7 +462,7 @@ struct ChatView: View {
                 if isChat, let web = state?.web { ChatWebSwitch(engine: engine, id: id, on: web) }
                 // A side chat's model, the project's for its side chats from the next question (#1347).
                 if isSideChat, let agent = state?.agent {
-                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel))
+                    ModelMenu(engine: engine, id: id, agent: agent, help: SideChatWords.modelHelp(state?.sideChatModel), next: state?.sideChatModel?.next)
                         .menuStyle(.button)
                         .buttonStyle(.borderless)
                         .controlSize(.small)
@@ -666,29 +666,36 @@ struct ModelMenu: View {
     let agent: AgentInfo?
     /// What the model choice is for, where it is not this conversation alone (a side chat's, #1347).
     var help: String? = nil
+    /// A side chat's next question's model and thinking level, which a choice changes, shown in place of the ones an
+    /// answer being written runs on (#1347).
+    var next: SideChatNextModel? = nil
+
+    /// The model and thinking level the menus show and change.
+    private var model: ModelRef? { next?.ref ?? agent?.model }
+    private var thinkingLevel: String? { next != nil ? next?.thinkingLevel : agent?.thinkingLevel }
 
     private var current: ModelInfo? {
-        guard let ref = agent?.model else { return nil }
+        guard let ref = model else { return nil }
         return engine.allModels.first { $0.ref == ref }
     }
 
     var body: some View {
         Menu {
-            ModelChoices(engine: engine, selected: agent?.model) { model in
+            ModelChoices(engine: engine, selected: model) { model in
                 engine.configure(id, ["model": ["provider": model.provider, "modelId": model.id]])
             }
             Divider()
             SettingsLink { Text("Connect More Providers…") }
         } label: {
-            Label(current?.name ?? agent?.model?.modelId ?? "Model", systemImage: "cpu")
+            Label(current?.name ?? model?.modelId ?? "Model", systemImage: "cpu")
                 .labelStyle(.titleAndIcon)
         }
-        .help(current == nil && agent?.model != nil ? "This model's provider is not connected. Pick another model or connect it in Settings." : help ?? "Model for this conversation")
+        .help(current == nil && model != nil ? "This model's provider is not connected. Pick another model or connect it in Settings." : help ?? "Model for this conversation")
 
         if let current, !current.thinkingLevels.isEmpty {
             Menu {
                 Picker("Thinking", selection: Binding(
-                    get: { agent?.thinkingLevel ?? "" },
+                    get: { thinkingLevel ?? "" },
                     set: { engine.configure(id, ["thinkingLevel": $0]) }
                 )) {
                     ForEach(current.thinkingLevels, id: \.self) { level in
@@ -697,7 +704,7 @@ struct ModelMenu: View {
                 }
                 .pickerStyle(.inline)
             } label: {
-                Label(agent?.thinkingLevel.map { "Thinking: \($0.capitalized)" } ?? "Thinking", systemImage: "brain")
+                Label(thinkingLevel.map { "Thinking: \($0.capitalized)" } ?? "Thinking", systemImage: "brain")
                     .labelStyle(.titleAndIcon)
             }
             .help("How much the model reasons before answering")

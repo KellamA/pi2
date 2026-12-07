@@ -89,7 +89,7 @@ import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
-import { chooseSideChatModel, isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatNext, sideChatPlacing, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
+import { chooseSideChatModel, isSideChat, placeSideChatInput, refuseSideChatMessage, resetSideChat, SIDE_CHAT_REFUSALS, sideChatNext, sideChatReady, sideChatTools, wireSideChat } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
 import { delegateTargets } from "./projectagents.ts";
@@ -479,8 +479,6 @@ const harness = await Harness.open(
 			// durable, scripts/patch-inputs.ts). It does nothing anywhere else. An input that starts a run of a project's
 			// conversation takes its agent's model and thinking level first (`followAgent`).
 			placeInput: async (tx, id, now) => {
-				// A side chat's question takes its model from what is offered as it is placed (sidechat.ts); elsewhere, nothing.
-				await sideChatPlacing(id as unknown as number);
 				await followAgent(tx, id as unknown as number);
 				await placeInput(tx, id as unknown as number, now);
 				// A side chat's question gets its brief in front of it (sidechat.ts, docs/projects.md 6.7); anywhere else, nothing.

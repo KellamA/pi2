@@ -233,7 +233,7 @@ struct SideChatPane: View {
             header(conversation, busy: state?.busy == true)
             if let gone = state?.sideChatModel?.gone {
                 // The model the next question runs on, not the one an answer being written runs on.
-                goneLine(gone, using: state?.sideChatModel?.next)
+                goneLine(gone, using: state?.sideChatModel?.next?.ref)
             }
             Group {
                 if let conversation {

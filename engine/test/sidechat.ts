@@ -122,11 +122,13 @@ writeFileSync(
 );
 // A provider of the test's own on 127.0.0.1 that offers one model and refuses every request with `failWith`'s words.
 let failWith = "PROBE-1271-refusal";
+let failingRequests = 0;
 const failing = createServer((request, response) => {
 	if (request.method === "GET") {
 		response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: [{ id: "failing", object: "model" }] }));
 		return;
 	}
+	failingRequests += 1;
 	request.resume().on("end", () => response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { type: "invalid_request_error", message: failWith } })));
 });
 await new Promise<void>((resolve) => failing.listen(0, "127.0.0.1", resolve));
@@ -134,9 +136,32 @@ const failingUrl = `http://127.0.0.1:${(failing.address() as AddressInfo).port}/
 
 const ghCalls = (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line).args as string[]) : []);
 
+// Whatever the engine would send off this Mac goes to a stand-in on 127.0.0.1 instead (Node's own proxy switch), which
+// counts it and answers nothing: no question can reach a real provider, whatever model it is put on (#1347).
+const proxied: string[] = [];
+const proxy = createServer((request, response) => {
+	proxied.push(`${request.method} ${request.url}`);
+	request.resume().on("end", () => response.writeHead(502).end());
+});
+proxy.on("connect", (request, socket) => {
+	proxied.push(`CONNECT ${request.url}`);
+	socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+});
+await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+
+// The engine is given only these of this process's variables: no provider's key or sign-in among them, so that a
+// provider the test signs out is signed out (#1347). Nothing is read here but the names.
+const KEPT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "PI2_RUN"];
+const kept = Object.fromEntries(KEPT.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
+
 // A summary gate that is never closed: the demo model answers `/compaction-history` briefly, and summarises at once.
 const env = {
-	...process.env,
+	...kept,
+	NODE_USE_ENV_PROXY: "1",
+	HTTPS_PROXY: proxyUrl,
+	HTTP_PROXY: proxyUrl,
+	NO_PROXY: "127.0.0.1,localhost",
 	PI2_HOME: home,
 	PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE,
 	PI2_DEMO_TOKENS_PER_SECOND: "100000",
@@ -733,7 +758,7 @@ try {
 	const demo1 = { provider: "demo", modelId: "demo-1" };
 	const demoText = { provider: "demo", modelId: "demo-text" };
 	assert.deepEqual(c.state(sc)!.agent.model, demo1, "none chosen anywhere: the orchestrator's");
-	assert.deepEqual(c.state(sc)!.sideChatModel, { from: "orchestrator", gone: null, next: demo1 });
+	assert.deepEqual(c.state(sc)!.sideChatModel, { from: "orchestrator", gone: null, next: { ...demo1, thinkingLevel: null } });
 	// Each write is checked against what is offered now: an unknown id, an id of another provider, a level the model lacks.
 	for (const [given, said] of [
 		[{ model: { provider: "demo", modelId: "demo-none" } }, "Model is not available: demo/demo-none"],
@@ -749,7 +774,7 @@ try {
 	assert.deepEqual(chosenFor(A), { thinkingLevel: "low" }, "a thinking level alone is kept by itself");
 	assert.equal(lastPicked(), undefined, "and makes no model the one last picked");
 	await c.until("the thinking level chosen", () => c.state(sc)?.agent.thinkingLevel === "low");
-	assert.deepEqual(c.state(sc)!.sideChatModel, { from: "orchestrator", gone: null, next: demo1 }, "the model goes on following the orchestrator's");
+	assert.deepEqual(c.state(sc)!.sideChatModel, { from: "orchestrator", gone: null, next: { ...demo1, thinkingLevel: "low" } }, "the model goes on following the orchestrator's");
 	assert.ok(!JSON.stringify(c.events.projects).includes("sideChatModel"), "the projects event does not carry it");
 	const sideTokens = () => (c.events.usage?.projects ?? []).find((each: Event) => each.id === A)?.sideChat?.tokens ?? 0;
 	await c.call("submit", { id: sc, text: `/slow Answer on the model you began with, ${"slowly ".repeat(30)}` });
@@ -760,11 +785,13 @@ try {
 	// While the answer is written on the model it began with, the state names the next question's apart from it.
 	const during = await c.until("the choice in the state while answering", () => c.state(sc)?.busy === true && c.state(sc)?.sideChatModel?.from === "project" && c.state(sc));
 	assert.deepEqual(during.agent.model, demo1, "a run going keeps the model it began with");
-	assert.deepEqual(during.sideChatModel.next, demoText, "and the state names the next question's model apart from it");
+	// demo-text takes no thinking level: the one kept for the project is not carried to it, and `next` says so.
+	assert.deepEqual(during.sideChatModel.next, { ...demoText, thinkingLevel: null }, "and the state names the next question's model and level apart from it");
 	await c.until("the slow answer done", () => c.state(sc)?.busy === false);
 	assert.equal(c.items(sc, "assistant").at(-1)!.model, "demo-1", "the run finished on the model it began with");
 	await c.until("its next question's model", () => c.state(sc)?.agent.model?.modelId === "demo-text");
-	assert.equal(c.state(sc)!.agent.thinkingLevel, "low");
+	assert.equal(c.state(sc)!.agent.thinkingLevel, null, "a level the model does not take: the model's own");
+	assert.equal(chosenFor(A).thinkingLevel, "low", "while the level chosen is kept");
 	const tokensBefore = sideTokens();
 	await c.answer(sc, "Which model answers now?");
 	assert.equal(c.items(sc, "assistant").at(-1)!.model, "demo-text", "the next question runs on the model chosen");
@@ -878,7 +905,7 @@ try {
 	// ---- Its model outlives one side chat, starts another project's, and a model no longer offered is passed by (#1347)
 
 	await c.open(anew.id);
-	assert.deepEqual([c.state(anew.id)!.agent.model, c.state(anew.id)!.agent.thinkingLevel, c.state(anew.id)!.sideChatModel], [demoText, "low", { from: "project", gone: null, next: demoText }], "the project's choice, in its next side chat");
+	assert.deepEqual([c.state(anew.id)!.agent.model, c.state(anew.id)!.agent.thinkingLevel, c.state(anew.id)!.sideChatModel], [demoText, null, { from: "project", gone: null, next: { ...demoText, thinkingLevel: null } }], "the project's choice, in its next side chat");
 	// One put away keeps its model: nothing changes the project's choice through the Archive, which a paired phone reads.
 	await assert.rejects(c.call("conversation.configure", { id: sc, model: demo1 }), { message: "This side chat is put away: choose the model in its project's open side chat." });
 	assert.deepEqual(chosenFor(A), { model: demoText, thinkingLevel: "low" });
@@ -887,7 +914,7 @@ try {
 	const N = unopened.id as string;
 	const ns = (await c.call("sideChat.open", { projectId: N })).id as number;
 	await c.open(ns);
-	assert.deepEqual([c.state(ns)!.agent.model, c.state(ns)!.sideChatModel], [demoText, { from: "last", gone: null, next: demoText }], "a project with none picked starts from the one last picked for any side chat");
+	assert.deepEqual([c.state(ns)!.agent.model, c.state(ns)!.sideChatModel], [demoText, { from: "last", gone: null, next: { ...demoText, thinkingLevel: null } }], "a project with none picked starts from the one last picked for any side chat");
 	assert.equal(chosenFor(N), undefined, "and has none chosen");
 	// A model is found by its provider and its id, as two fields: an id that holds a "/" is not another provider's.
 	const { id: slashProvider } = await c.call("endpoints.save", { name: "Slash", baseUrl: failingUrl, api: "openai-completions", models: [{ id: "org/light" }] });
@@ -921,14 +948,14 @@ try {
 	const failingModel = { provider: failingProvider, modelId: "failing" };
 	await c.call("conversation.configure", { id: ns, model: failingModel });
 	await c.until("the failing model chosen", () => c.state(ns)?.agent.model?.provider === failingProvider);
-	assert.deepEqual(c.state(ns)!.sideChatModel, { from: "project", gone: null, next: failingModel });
+	assert.deepEqual(c.state(ns)!.sideChatModel, { from: "project", gone: null, next: { ...failingModel, thinkingLevel: null } });
 	await c.call("endpoints.remove", { id: failingProvider });
 	// Picked for this project and last picked for any: both passed by, so the orchestrator's, as if none were picked.
 	await c.until("the model removed, passed by and said", () => c.state(ns)?.sideChatModel?.gone?.modelId === "failing" && c.state(ns)?.sideChatModel?.from === "orchestrator");
 	assert.equal(c.state(ns)!.sideChatModel.next.provider, "demo", "the orchestrator's model");
 	await c.answer(ns, "Do you still answer?");
 	assert.equal(c.items(ns, "assistant").at(-1)!.model, c.state(ns)!.sideChatModel.next.modelId, "answered on the orchestrator's model, not failed");
-	assert.deepEqual(c.state(anew.id)!.sideChatModel, { from: "project", gone: null, next: demoText }, "another project's own choice is untouched");
+	assert.deepEqual(c.state(anew.id)!.sideChatModel, { from: "project", gone: null, next: { ...demoText, thinkingLevel: null } }, "another project's own choice is untouched");
 	step("a side chat's model is the project's: its next side chat has it, a project with none starts from the last picked, a model is found by provider and id, and one removed is passed by and said");
 
 	// ---- A provider signed out, checked by the question itself; and not one model offered (#1347)
@@ -946,7 +973,15 @@ try {
 	await c.answer(ns, "Who answers now that it is signed out?");
 	assert.equal(c.items(ns, "assistant").at(-1)!.model, "demo-text", "the project's pick signed out: the last picked, which is offered");
 	await c.until("the sign-out said", () => c.state(ns)?.sideChatModel?.from === "last");
-	assert.deepEqual(c.state(ns)!.sideChatModel, { from: "last", gone: groq, next: demoText });
+	assert.deepEqual(c.state(ns)!.sideChatModel, { from: "last", gone: groq, next: { ...demoText, thinkingLevel: null } });
+	// A question that fails on its provider's own refusal keeps the provider's words, through what follows.
+	const { id: refuser } = await c.call("endpoints.save", { name: "Refuser", baseUrl: failingUrl, api: "openai-completions", models: [{ id: "failing" }] });
+	await c.until("the refusing provider offered", () => c.events.providers?.models?.some((model: Event) => model.provider === refuser));
+	failWith = "PROBE-1347-refusal";
+	await c.call("conversation.configure", { id: ns, model: { provider: refuser, modelId: "failing" } });
+	await c.call("submit", { id: ns, text: "Fail on the provider's own words." });
+	const refused = await c.until("refused by the provider", () => c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));
+	assert.match(refused.failure.detail, /PROBE-1347-refusal/);
 	// The project's pick, the last picked and the orchestrator's, all on the provider signed out.
 	await c.call("providers.setKey", { id: "groq", key: GROQ_KEY });
 	await c.call("conversation.configure", { id: ns, model: groq });
@@ -954,11 +989,17 @@ try {
 	const orchestratorN = c.project(N)!.orchestratorId as string;
 	const nameN = c.events.agents.agents.find((agent: Event) => agent.id === orchestratorN).name as string;
 	await c.call("agents.save", { agent: { id: orchestratorN, name: nameN, model: groq } });
+	const none = await c.until("not one model offered", () => c.state(ns)?.sideChatModel?.from === "none" && c.state(ns));
+	assert.match(none.failure.detail, /PROBE-1347-refusal/, "the earlier failure keeps its own words");
+	const [refusals, outbound] = [failingRequests, proxied.length];
 	await c.call("submit", { id: ns, text: "Is anyone there?" });
-	const ended = await c.until("the question ended", () => c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));
+	const ended = await c.until("the question ended", () => c.items(ns, "user").some((item) => item.text === "Is anyone there?") && c.state(ns)?.busy === false && c.state(ns)?.failure != null && c.state(ns));
+	assert.equal(ended.failure.reason, "no_model", "an outcome of its own, with no request");
 	assert.equal(ended.failure.detail, "No model is available for the side chat: sign in to its provider again in Settings › Providers, or choose a model that is offered in the menu below, then ask again.");
 	assert.deepEqual(ended.sideChatModel, { from: "none", gone: groq, next: null });
-	step("a provider signed out: the question asked at once takes the last picked; with not one model offered, it ends with one plain sentence");
+	assert.ok(c.items(ns, "user").some((item) => item.text === "Is anyone there?"), "the question is kept in the transcript");
+	assert.deepEqual([failingRequests, proxied.length], [refusals, outbound], "no request left for any provider");
+	step("a provider signed out: the question asked at once takes the last picked; with not one model offered, it ends without a request, in one plain sentence, and an earlier failure keeps its words");
 
 	// ---- Put away while the choice is asked: nothing stored (#1347)
 
@@ -973,12 +1014,15 @@ try {
 	assert.equal((chose as PromiseRejectedResult).reason.message, "This side chat is put away: choose the model in its project's open side chat.");
 	assert.equal(chosenFor(race), undefined, "nothing chosen for the project");
 	assert.deepEqual(lastPicked(), lastBefore, "nor last picked");
+	assert.deepEqual(proxied, [], "nothing was sent off this Mac");
 	step("a side chat put away while its choice is asked: the commit that would store it refuses, and nothing is stored");
 
 	console.log("PASS");
 	passed = true;
 } finally {
 	failing.close();
+	proxy.close();
+	if (proxied.length > 0) console.log(`sent toward the stand-in in place of off this Mac: ${proxied.join(", ")}`);
 	writeFileSync(all, "");
 	client?.close();
 	if (running(engine)) {
