@@ -22,7 +22,8 @@ import SwiftUI
 /// `more`, `onlyMac`; `project`, `repository`, `orchestrator`, `switches`, `reports`, `limits`, `schedules`,
 /// `lifecycle`), for a picture of what is below the screen. `PI2_SETTINGS_PRESS=<row>` makes one change once the screen
 /// has drawn and the Mac is reached, as a tap would, so that the engine's answer to it can be pictured: `awake`
-/// (Settings), `lock` and `unpair` (Settings' This iPhone, Unpair as confirmed), `reports` and `daily-spend:<dollars>` (a
+/// (Settings), `agent-default:<provider>/<model id>` (Settings' default model for new agents, empty for the model used
+/// last, #1363), `lock` and `unpair` (Settings' This iPhone, Unpair as confirmed), `reports` and `daily-spend:<dollars>` (a
 /// project's; empty for No Limit), `run`, `pause` and `delete` (the first schedule, on Schedules: Run Now, Turn Off or On,
 /// and Delete as confirmed), `live-activity` (a project's Live Activity switch, turned on; with
 /// `PI2_LIVE_ACTIVITY_SWITCH=off-in-ios`, drawn as while iOS has Live Activities off).

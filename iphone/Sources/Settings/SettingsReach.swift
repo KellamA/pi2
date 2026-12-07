@@ -16,7 +16,8 @@ enum SettingsReach: Equatable {
         switch method {
         // Names, pins, notes; the person's ordinary acts; starts.
         case "projects.rename", "projects.archive", "github.detach", "settings.setAwake", "settings.setAutoArchive",
-             "settings.setCompaction", "coauthor.set", "schedules.delete":
+             "settings.setCompaction", "settings.setAgentDefault", "coauthor.set", "schedules.delete":
+            // The default model for new agents since #1363: a model never widens, as chat.set's default model does not.
             return .phone
         case "schedules.runNow":
             return params["confirmLimit"] == nil ? .phone : .widens
@@ -42,7 +43,6 @@ enum SettingsReach: Equatable {
     /// why"; docs/iphone.md 4.2's last row). Drawn as a list, so the person knows where to go.
     static let onTheMac: [(title: String, why: String, symbol: String)] = [
         ("Providers, keys and sign-ins", "Secrets never leave the Mac.", "key"),
-        ("Default model for new agents", "Set on the Mac until the engine lets a phone choose it.", "cpu"),
         ("Models for pictures", "They spend on the Mac’s keys.", "photo"),
         ("Agents’ variables", "Their values are secrets; agents’ pages show the names.", "lock"),
         ("MCP servers, computer use and pi²’s browser", "Programs and permissions of the Mac.", "desktopcomputer"),

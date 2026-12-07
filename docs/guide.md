@@ -235,7 +235,7 @@ On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversatio
 
 On the iPhone, **Save for pi²** in the share sheet saves a draft. Open pi² to send it to your Mac, or tap the reminder if you’ve allowed notifications. A photo or file goes only while your Mac can be reached and waits on the iPhone for a day at most.
 
-On the iPhone, an issue or pull request opened under a project’s **Work** that your Mac lists only in part, such as a closed one, is read whole by your Mac as it is on the Mac: its text, comments and checks. Reading changes nothing on GitHub, and an iPhone may have 30 read a minute.
+On the iPhone, an issue or pull request opened under a project’s **Work** that your Mac lists only in part, such as a closed one, is read whole by your Mac as it is on the Mac: its text, comments and checks. Reading changes nothing on GitHub, and an iPhone may have 30 read a minute. In **Settings**, **Default model for new agents** chooses from the models your Mac offers now, or the one used last; your Mac’s **What It Did…** lists the change. Providers, keys and which models are offered stay on the Mac.
 
 ## Keys
 

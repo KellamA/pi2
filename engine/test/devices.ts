@@ -78,7 +78,7 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
-import { GITHUB_READS_PER_MINUTE, githubReadCounted, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
+import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
 import * as answers from "../src/answers.ts";
@@ -204,6 +204,7 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	"settings.setCompaction": ["the person's ordinary act", "never"],
 	"settings.setAutoArchive": ["the person's ordinary act", "never"],
 	"settings.setAwake": ["the person's ordinary act", "never"],
+	"settings.setAgentDefault": ["the default model for new agents, as chat.set's for chats: a model the Mac offers now, or none for the model used last (#1363)", "never"],
 	"recovery.dismiss": ["a notice dismissed", "never"],
 	"limits.dismiss": ["a notice dismissed", "never"],
 };
@@ -261,7 +262,7 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	offerFolders([]);
 	assert.equal(deviceMay("projects.create", { folder: null }, relay), "yes");
 	assert.equal(deviceMay("projects.create", { folder: null, template: "forge" }, relay), "face", "a template copies an agent with its reach, as agents.duplicate does");
-	for (const method of ["providers.setKey", "variables.set", "mcp.save", "devices.pairStart", "devices.pairConfirm", "devices.set", "remote.attach", "test-copy.answerer", "settings.setAgentDefault", "no.such"]) {
+	for (const method of ["providers.setKey", "variables.set", "mcp.save", "devices.pairStart", "devices.pairConfirm", "devices.set", "devices.log", "remote.attach", "test-copy.answerer", "pictures.setModel", "no.such"]) {
 		assert.equal(deviceMay(method, {}, relay), "no", method);
 	}
 	const mailbox: DeviceSession = { path: "mailbox", approvalSwitch: () => null, approvalHidden: () => false };
@@ -360,6 +361,38 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.doesNotThrow(() => githubReadCounted("dev_reader", at + 60_000), "a minute after the first, one more");
 	assert.equal(TOO_MANY_GITHUB_READS, "This phone asked for more than 30 issues or pull requests in a minute. Wait a minute, then try again.");
 	step(`a device may have ${GITHUB_READS_PER_MINUTE} issues or pull requests read whole in a minute, each device its own; one more is refused in words the phone shows`);
+}
+
+// B. settings.setAgentDefault: the person's ordinary act, as chat.set's default model; a model as { provider, modelId }
+// and nothing else, or null; never one that widens (projects.md 7.1: a model never does). Which models the Mac offers
+// now is the live engine's to check (remote.ts), below.
+{
+	const may = may1363;
+	const channels = channels1363;
+	const demo = { provider: "demo", modelId: "demo-1" };
+	for (const path of channels) {
+		assert.equal(may("settings.setAgentDefault", { model: demo }, path), "yes", `a model by ${path}`);
+		assert.equal(may("settings.setAgentDefault", { model: null }, path), "yes", `the model used last by ${path}`);
+	}
+	assert.equal(may("settings.setAgentDefault", { model: demo, thinkingLevel: "low" }), "yes", "with a thinking level");
+	assert.equal(may("settings.setAgentDefault", { model: demo }, "mailbox"), "no", "a setting needs a channel");
+	for (const [what, params] of [
+		["no model", {}],
+		["a model as text", { model: "demo/demo-1" }],
+		["a list", { model: ["demo", "demo-1"] }],
+		["a provider alone", { model: { provider: "demo" } }],
+		["a number for its id", { model: { provider: "demo", modelId: 1 } }],
+		["an address with it", { model: { ...demo, baseUrl: "http://127.0.0.1:9/v1" } }],
+		["a key with it", { model: { ...demo, key: "sk-x" } }],
+		["a provider's setting beside it", { model: demo, hidden: [] }],
+		["another device", { model: demo, device: "dev_x" }],
+	] as const) {
+		assert.equal(may("settings.setAgentDefault", params as Record<string, unknown>), "no", what);
+	}
+	assert.equal(deviceLogged("settings.setAgentDefault", { model: demo }), true, "logged, as the phone's other settings are");
+	assert.notEqual(may("settings.setAgentDefault", { model: demo }), "face", "and it widens nothing, so the Mac is not notified");
+	assert.equal(personOnly("settings.setAgentDefault", { model: demo }), SETTINGS_ONLY_IN_THE_APP, "on the socket it stays the app's alone");
+	step("#1363's settings.setAgentDefault: a logged ordinary act that widens nothing, with a channel; a model in any shape but { provider, modelId } or null, any other parameter and the mailbox refused");
 }
 
 // ---- Readers, masking, what a device is sent
@@ -6041,6 +6074,35 @@ try {
 		assert.equal((await app.call("github.show", { projectId: widgets.id, number: 3 })).item.id, 3, "and the Mac is not counted");
 		step(`from the phone: an issue and a pull request of the project's own repository read whole, masked, unlogged; refused with a repository, an address, a path or arguments beside them, by mailbox, for a project with none, and past ${GITHUB_READS_PER_MINUTE} a minute`);
 
+		// B. The default model for new agents: one the Mac offers now, or the model used last; logged, never notified.
+		eachRow.push(["settings.setAgentDefault", { model: null }]);
+		const demo = { provider: "demo", modelId: "demo-1" };
+		const noticed = app.devicesEvents.length;
+		const chosen = (await ask("settings.setAgentDefault", { model: demo })).result;
+		assert.deepEqual([chosen.model, chosen.using], [demo, demo], "chosen from the phone");
+		await app.until("the Mac's Settings told", () => app.events.agentDefault?.model?.modelId === "demo-1" && app.events.agentDefault);
+		assert.ok((await logOf(phone.id)).some((entry) => entry.method === "settings.setAgentDefault" && entry.outcome === "done" && entry.summary === "Set the default model for new agents to demo/demo-1"), "in the devices' log, by its model");
+		assert.deepEqual((await ask("settings.setAgentDefault", { model: null })).result.model, null, "the model used last");
+		assert.ok((await logOf(phone.id)).some((entry) => entry.summary === "Set the default model for new agents to the model used last"));
+		await app.call("engine.info");
+		assert.ok(!app.devicesEvents.slice(noticed).some((event) => event.notice?.kind === "widening"), "a model never widens: the Mac is not notified");
+		assert.equal((await ask("settings.setAgentDefault", { model: { provider: "demo", modelId: "demo-9" } })).error, MODEL_NOT_OFFERED, "one the Mac does not know");
+		await assert.rejects(app.call("settings.setAgentDefault", { model: { provider: "demo", modelId: "demo-9" } }), /Unknown model: demo\/demo-9/, "which the Mac's app is told in the handler's words");
+		const catalogued = { provider: "anthropic", modelId: "claude-sonnet-4-5" };
+		if (!(app.events.providers?.models ?? []).some((model: any) => model.provider === catalogued.provider && model.id === catalogued.modelId)) {
+			assert.equal((await ask("settings.setAgentDefault", { model: catalogued })).error, MODEL_NOT_OFFERED, "one the Mac knows of a provider not connected");
+		}
+		await app.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-1"] });
+		assert.equal((await ask("settings.setAgentDefault", { model: demo })).error, MODEL_NOT_OFFERED, "one switched off on the Mac");
+		await app.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+		assert.equal((await ask("settings.setAgentDefault", { model: { ...demo, baseUrl: "http://127.0.0.1:9/v1" } })).error, ONLY_ON_THE_MAC, "a model with an address beside it");
+		assert.equal((await ask("settings.setAgentDefault", { model: demo, hidden: [] })).error, ONLY_ON_THE_MAC, "a parameter it does not name");
+		assert.match((await ask("settings.setAgentDefault", { model: demo, thinkingLevel: "sideways" })).error, /has no thinking level sideways/, "the handler's own checks still hold");
+		assert.deepEqual(await byMailbox(phone, "settings.setAgentDefault", { model: demo }), ["refused", ONLY_ON_THE_MAC], "a setting needs a channel");
+		assert.ok((await logOf(phone.id)).some((entry) => entry.method === "settings.setAgentDefault" && entry.outcome === "refused" && entry.why === MODEL_NOT_OFFERED), "a model refused is logged in the words the phone was told");
+		assert.equal(app.events.agentDefault?.model, null, "none of the refused ones was chosen");
+		step("from the phone: the default model for new agents chosen, a model the Mac offers now or the model used last, logged with the model and never notified; one unknown, of a provider not connected or switched off refused, as is any other shape or parameter, and the mailbox");
+
 		// Locked, then unpaired: no session, nothing read or changed, by any of the rows.
 		await remote.call("remote.sessionEnd", { session: joSession });
 		for (const [method, params] of eachRow) assert.equal((await askJo(method, params)).error, OPEN_WITH_FACE_ID, `${method} from a phone locked`);
@@ -6098,7 +6160,7 @@ try {
 	assert.match((await offer(p256())).error, /suspended/, "and an offer of a new Face ID key");
 	assert.equal((await remote.inSession(session, "engine.info")).error, OPEN_WITH_FACE_ID);
 	// #1363's rows, suspended: by mailbox, the device's suspension refuses each before its row is read.
-	for (const [method, params] of [["github.show", { projectId: "p", number: 1 }]] as const) {
+	for (const [method, params] of [["github.show", { projectId: "p", number: 1 }], ["settings.setAgentDefault", { model: null }]] as const) {
 		assert.equal((await remote.inSession(session, method, params)).error, OPEN_WITH_FACE_ID, `${method} from a suspended device`);
 		const mailed = phone.item(remote.pairing, method, params);
 		assert.match((await remote.call("remote.mailboxIn", { device: phone.id, id: JSON.parse(mailed.signed).nonce, item: mailed })).error ?? "", /suspended/, `${method} by mailbox from a suspended device`);

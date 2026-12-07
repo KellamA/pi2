@@ -98,12 +98,16 @@ struct SettingsCompaction: Equatable {
 struct SettingsAgentDefault: Equatable {
     /// What the person chose; nil for the model used last.
     var model: ModelRef?
+    /// The thinking level chosen with it; nil for the model's own.
+    var thinkingLevel: String?
     /// What such an agent starts on now.
     var using: ModelRef?
+    /// The chosen model is switched off or its provider is gone, so agents start on `using` instead.
     var fellBack: Bool
 
-    init(model: ModelRef?, using: ModelRef?, fellBack: Bool = false) {
+    init(model: ModelRef?, thinkingLevel: String? = nil, using: ModelRef?, fellBack: Bool = false) {
         self.model = model
+        self.thinkingLevel = thinkingLevel
         self.using = using
         self.fellBack = fellBack
     }
@@ -111,8 +115,25 @@ struct SettingsAgentDefault: Equatable {
     init?(_ event: JSONValue?) {
         guard let event, case .object = event else { return nil }
         model = SettingsModelRef.read(event["model"])
+        thinkingLevel = event["thinkingLevel"]?.stringValue
         using = SettingsModelRef.read(event["using"])
         fellBack = event["fellBack"].flag ?? false
+    }
+
+    /// What the picker calls the choice of none, as the Mac's Settings › General does, with the model it is now.
+    @MainActor
+    static func usedLast(_ source: SettingsSource) -> String {
+        "The model used last" + (source.agentDefault.flatMap { source.modelName($0.using) }.map { " (\($0))" } ?? "")
+    }
+
+    /// What Settings says under the picker when the chosen model is not what agents start on, in the Mac's words.
+    @MainActor
+    static func fellBackWords(_ state: SettingsAgentDefault, _ source: SettingsSource) -> String? {
+        guard state.fellBack, let model = state.model else { return nil }
+        let chosen = source.allModels.first { $0.ref == model }
+        let name = chosen.map { "\($0.providerName) · \($0.name)" } ?? model.modelId
+        let why = chosen?.hidden == true ? "switched off" : "not available, as its provider is signed out or no longer offers it"
+        return "\(name) is \(why), so agents start on \(source.modelName(state.using) ?? "the demo model") instead until it is back."
     }
 }
 

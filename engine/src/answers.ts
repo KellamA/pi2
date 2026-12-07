@@ -661,6 +661,14 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"settings.setCompaction": { why: "the person's ordinary act" },
 	"settings.setAutoArchive": { why: "the person's ordinary act" },
 	"settings.setAwake": { why: "the person's ordinary act" },
+	// #1363: as chat.set's default model for chats. A model never widens reach (projects.md 7.1). The model is null (the
+	// model used last, the app's own default) or exactly { provider, modelId }, and remote.ts refuses one the Mac does not
+	// offer now (`MODEL_NOT_OFFERED`); which models are offered, and the providers and keys, stay the Mac's.
+	"settings.setAgentDefault": {
+		why: "the default model for new agents, as chat.set's for chats: a model the Mac offers now, or none for the model used last (#1363)",
+		params: ["model", "thinkingLevel"],
+		may: (params) => (params.model === null || modelRef(params.model) ? "yes" : "no"),
+	},
 	"recovery.dismiss": { why: "a notice dismissed" },
 	"limits.dismiss": { why: "a notice dismissed" },
 	// A device's own (4.2's last paragraph).
@@ -671,6 +679,14 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"pushes.follow": { why: "its own Live Activities" },
 	// remote.mailboxIn (#678, P10) is pi² Remote's, in FOR_THE_HELPER.
 };
+
+/** Whether `value` is exactly `{ provider, modelId }`, two texts, as a model is named (#1363). */
+function modelRef(value: unknown): value is { provider: string; modelId: string } {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const keys = Object.keys(value).sort();
+	const { provider, modelId } = value as Params;
+	return keys.length === 2 && keys[0] === "modelId" && keys[1] === "provider" && typeof provider === "string" && typeof modelId === "string";
+}
 
 /**
  * The folders `projects.folders` offered last (folders.ts tells each offering here), by their real paths as sent. A
@@ -826,6 +842,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"schedules.save": [],
 	search: [],
 	"settings.getCompaction": [],
+	"settings.setAgentDefault": [],
 	"settings.setAutoArchive": [],
 	"settings.setAwake": [],
 	"settings.setCompaction": [],
@@ -847,8 +864,10 @@ export function deviceConversationParams(method: string): readonly ConversationP
 	return Object.hasOwn(DEVICE_CONVERSATION_PARAMS, method) ? DEVICE_CONVERSATION_PARAMS[method] : undefined;
 }
 
-/** What only the Mac may do, with why. `NOT_NAMED`: a handler 4.2 does not name, kept to the Mac until one places it. */
-const NOT_NAMED = "not named in 4.2's table";
+/**
+ * What only the Mac may do, with why. A handler 4.2 does not name is kept here, "not named in 4.2's table", until an
+ * issue places it; the last two, `github.show` and `settings.setAgentDefault`, were placed by #1363.
+ */
 const MAC_ONLY: Record<string, string> = {
 	// Secrets and sign-ins.
 	"variables.set": "a secret",
@@ -923,8 +942,6 @@ const MAC_ONLY: Record<string, string> = {
 	"devices.startAgain": "devices.*", // unpairs every device: the person's, at the Mac (#917)
 	// The side chat (projects.md 6.7): pi² Remote gets nothing of it in this version.
 	"sideChat.open": "the side chat is the Mac's for now",
-	// The handlers the table does not name, listed for the owner in #673's pull request; github.show placed by #1363.
-	"settings.setAgentDefault": NOT_NAMED,
 };
 
 /**

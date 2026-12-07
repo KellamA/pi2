@@ -1210,6 +1210,13 @@ function summaryLine(given: string, params: Params): string {
 		"needs.answer": () => `Answered under Needs you${inProject}`,
 		"agents.allowEverything": () => `Turned Allow everything ${params.on === true ? "on" : "off"}`,
 		"agents.save": () => "Changed an agent's settings",
+		// #1363: the model by its provider and id, as the request names it; none is the model used last.
+		"settings.setAgentDefault": () => {
+			const model = typeof params.model === "object" && params.model !== null ? (params.model as Params) : null;
+			return model === null
+				? "Set the default model for new agents to the model used last"
+				: `Set the default model for new agents to ${clip(`${said(model.provider)}/${said(model.modelId)}`, 80)}`;
+		},
 		"github.merge": () => `Merged #${said(params.number)}${inProject}`,
 		"github.settle": () => `Marked a write ${params.happened === true ? "done" : "not done"}${inProject}`,
 		"work.act": () => `${clip(said(params.action ?? "Acted on"), 24)} work #${clip(said(params.id), 12)}${inProject}`,

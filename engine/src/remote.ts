@@ -53,6 +53,7 @@ import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
+import { providersEvent } from "./defaultmodel.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -1310,6 +1311,21 @@ function loggedSpent(device: string, now = Date.now()): void {
 	loggedRan.set(device, [...(loggedRan.get(device) ?? []), now].slice(-LOGGED_PER_MINUTE));
 }
 
+/** What a device is told when it would make a model the default for new agents that the Mac does not offer now (#1363). */
+export const MODEL_NOT_OFFERED = "That model is not one your Mac offers now. Choose one it offers, or choose it on the Mac.";
+
+/**
+ * Why a device's `settings.setAgentDefault` is refused for its model, or undefined (#1363): a model is taken from a
+ * device only while the Mac offers it, as Settings › General's menu offers models on the Mac, a model of a connected
+ * provider that is not switched off (the `providers` event's `models`, which the phone's menu lists); null, the model
+ * used last, is not asked about. The Mac's own app is not held to it: its handler takes any model the Mac knows.
+ */
+async function modelRefusal(params: Params): Promise<string | undefined> {
+	const { provider, modelId } = (params.model ?? {}) as Params;
+	const { models } = await providersEvent();
+	return models.some((model) => model.provider === provider && model.id === modelId && !model.hidden) ? undefined : MODEL_NOT_OFFERED;
+}
+
 /**
  * How many issues or pull requests a device may have read whole in a minute (#1363): each runs gh, a request to GitHub
  * on the Mac's sign-in, so a device's are counted as its files shown are (`PREVIEWS_PER_MINUTE` in folders.ts), for a
@@ -1432,6 +1448,17 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		answerOnce({ error: unavailable });
 		if (deviceLogged(method, params as Params)) record("refused", unavailable);
 		return "refused";
+	}
+	// A default model for agents only one the Mac offers now (#1363), looked up with the providers: checked again after,
+	// with nothing awaited from there to the handler.
+	if (method === "settings.setAgentDefault" && (params as Params).model !== null) {
+		const unoffered = await modelRefusal(params as Params);
+		if (refuseGone()) return "refused";
+		if (unoffered !== undefined) {
+			answerOnce({ error: unoffered });
+			record("refused", unoffered);
+			return "refused";
+		}
 	}
 	const logged = deviceLogged(method, params as Params);
 	const summary = requestSummary();
