@@ -6134,6 +6134,12 @@ try {
 		rmSync(`${ghState}.diag`);
 		assert.ok(!/ghe\.internal|\/Users\/someone/.test(JSON.stringify(remote.sessionLines.get(session)!.slice(troubleFrom))), "neither the address nor the path reached the phone");
 		await until("engine.log keeps what gh said", () => /remote: a device's github\.show failed:.*ghe\.internal\.example/.test(engineLog));
+		// A number that is not one never reaches gh, whatever it holds.
+		const beforeMalformed = ghCalls().length;
+		for (const number of ["3", "3; rm -rf /", "--repo=evil/other", -1, 0, 1.5, 2 ** 53, null, [3], { n: 3 }]) {
+			assert.match((await show({ projectId: widgets.id, number })).error, /number must be/, `number ${JSON.stringify(number)}`);
+		}
+		assert.equal(ghCalls().length, beforeMalformed, "none of them ran gh");
 		// At most GITHUB_READS_PER_MINUTE a minute from one phone, counted before the work, read or refused; the other's own.
 		while (reads < GITHUB_READS_PER_MINUTE) await show({ projectId: bare.id, number: 3 });
 		const readsBefore = ghCalls().length;
