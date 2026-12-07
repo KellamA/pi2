@@ -9,7 +9,7 @@ import SwiftUI
 /// `PI2_CONVERSATION_BAR` holds one step or several separated by `|`, done in order once the Mac is reached and the
 /// conversation's state has come:
 /// - `menus`: draws the items of the context meter's menu and of the Conversation menu in a sheet, as a list, since a
-///   menu cannot be opened without a tap.
+///   menu cannot be opened without a tap; `menus:menu` the Conversation menu's alone.
 /// - `summarise`, `summarise:<note>`: Summarise Earlier Messages, or with a note. `summarise-note` opens the prompt.
 /// - `fresh-context`, `fresh-context:<note>`: opens Start Fresh Context…'s prompt, or starts afresh with the note.
 /// - `fresh`, `fresh-go`: opens Start Fresh…'s confirmation, or confirms it; `fresh-stay` confirms it and stays on the
@@ -17,9 +17,12 @@ import SwiftUI
 /// - `fork`: Fork From Last Answer. `parent`: Parent.
 /// - `web:on`, `web:off`: a chat's web switch. `model:<model id>`, `thinking:<level>`: the model and thinking.
 /// - `export:markdown`, `export:json`: Export, which opens the share sheet.
+/// - `archive`: puts the conversation away (`conversation.archive`, as the lists' Archive sends it), to picture the bar
+///   on a conversation put away.
 enum ConversationBarDebug {
     struct Controls {
-        let menus: () -> Void
+        /// Draws the menus' items; with `menuOnly`, the Conversation menu's alone.
+        let menus: (_ menuOnly: Bool) -> Void
         let summarise: (String?) -> Void
         let askSummary: () -> Void
         let freshContext: (String?) -> Void
@@ -31,23 +34,31 @@ enum ConversationBarDebug {
         let thinking: (String) -> String?
         let export: (ConversationMenuRequests.ExportFormat) -> Void
         let parent: () -> String?
+        /// Puts the conversation away, as the lists' Archive does, so that the bar can be pictured on one put away.
+        let archive: () -> Void
     }
 
     private static let log = Logger(subsystem: "dev.pi2.ios", category: "conversation")
     static let steps = (ProcessInfo.processInfo.environment["PI2_CONVERSATION_BAR"] ?? "").split(separator: "|").map(String.init)
     @MainActor private static var done = false
 
-    /// Runs the steps once in the app's life, a second apart, on the first bar that can.
+    /// Runs the steps once in the app's life, a second apart, on the first bar that can. Stops, saying so, when the bar's
+    /// task is cancelled (the bar went away), rather than doing the rest on a bar that is gone.
     @MainActor
     static func run(_ controls: Controls) async {
         guard !steps.isEmpty, !done else { return }
         done = true
-        try? await Task.sleep(for: .seconds(1))
-        for step in steps {
+        for (index, step) in steps.enumerated() {
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                log.notice("bar: stopped before \(step, privacy: .public), its bar gone; \(steps.count - index) steps not done")
+                return
+            }
             let (name, argument) = step.firstIndex(of: ":").map { (String(step[..<$0]), String(step[step.index(after: $0)...])) } ?? (step, nil)
             var why: String?
             switch name {
-            case "menus": controls.menus()
+            case "menus": controls.menus(argument == "menu")
             case "summarise": controls.summarise(argument)
             case "summarise-note": controls.askSummary()
             case "fresh-context": controls.freshContext(argument)
@@ -60,10 +71,10 @@ enum ConversationBarDebug {
             case "model": why = controls.model(argument ?? "")
             case "thinking": why = controls.thinking(argument ?? "")
             case "export": controls.export(argument == "json" ? .json : .markdown)
+            case "archive": controls.archive()
             default: why = "unknown step"
             }
             log.notice("bar \(step, privacy: .public): \(why ?? "done", privacy: .public)")
-            try? await Task.sleep(for: .seconds(1))
         }
     }
 }

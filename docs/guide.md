@@ -119,6 +119,8 @@ The line across the top counts what needs you in all (⌥⌘0 brings the first i
 
 Columns can be dragged into your own order, folded to a narrow strip, and reached from the keyboard: ⌥⌘1 to ⌥⌘9 put the cursor in a column's field.
 
+On iPhone, swipe between watched projects. Tap **Projects** to choose them or drag their handles into your own order while pi² is open. Each page starts with the Dashboard totals and any plan or restart notices, followed by the project's own summary and spending. **Stop All** asks before stopping the watched projects' runs and is unavailable if your Mac is out of reach. In **To merge**, tap a pull request to open it; the list includes drafts and shows the checks and review so you can see what still needs work.
+
 ## Needs you
 
 Everything that waits for you, from every project, is one list. It shows on each project's Now tab, in each Dashboard column, in the menu bar item, in the Dock's badge and as notifications, and as a card in the conversation where the agent asked. Answer it in any of those places; once answered, it is gone from all of them.
@@ -227,7 +229,9 @@ The copy holds every conversation, agent, project, note, rule and work item, and
 - Lost an iPhone away from the Mac? Erase it with Find My, then revoke it here.
 - While a device is connected, the menu bar item and the foot of the sidebar say so (*Alex’s iPhone · through the relay*). With notifications on in **Settings › General**, the Mac also tells you when a device pairs, when its Face ID changes, when it is suspended, and when it widens what agents may do.
 
-On the iPhone, a conversation’s bar has its context meter, with Summarise and Start Fresh…, and a menu with Parent, Web, the model and thinking level, and Export, which opens the share sheet; tap a project’s name at the top of its hub for the orchestrator's model and thinking.
+On the iPhone, a conversation’s bar has its context meter and a menu, as the Mac’s hub panels have them. The meter offers Summarise; Start Fresh… for a project’s current conversation with its orchestrator, after asking; and Start Fresh Context… and Fork From Last Answer in any other conversation. The menu has Parent in a sub-chat, Web in a chat, the model and thinking level (in a project, the agent’s, for all its conversations), and Export, which opens the share sheet. Tap a project’s name at the top of its hub for the orchestrator’s model and thinking. While your Mac can’t be reached, each says so and does nothing.
+
+On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversation to open a sheet for that entry. In a chat, **Try Again**, **Edit** and the version arrows work the same way. The sheet’s own buttons act only while your Mac can be reached.
 
 On the iPhone, use **Attach › Choose File** while writing, alongside **Photo Library** and **Take Photo**. Choose a picture, a PDF with readable text, or a text file; pi² sends the text of a document, not the original file. Photos and files go only while your Mac can be reached. From another app, **Save for pi²** in the share sheet saves a draft, with photos and files waiting for at most a day. Open pi² to send it, or tap the reminder if you’ve allowed notifications.
 

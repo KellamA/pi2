@@ -76,8 +76,8 @@ struct HubChatTab: View {
     static func barControls(_ project: ProjectRow, shown: Bool) -> some ToolbarContent {
         if shown, let id = project.conversation {
             ToolbarItem(placement: .topBarTrailing) {
+                // Kept as the conversation changes (Start Fresh), so that a question it had open is taken down saying so.
                 ConversationBarControls(conversationID: id, inHub: true)
-                    .id(id)
             }
         }
     }
@@ -106,41 +106,55 @@ struct HubTitle: View {
     let project: ProjectRow
 
     @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
     @State private var problem: String?
 
     var body: some View {
         let engine = session.engine
         let reading = ConversationMenuReading.orchestrator(
-            of: project, live: HubRequests.isLive(session), agents: engine.allAgents, models: engine.allModels, defaultModel: engine.defaultModel
+            of: project, live: HubRequests.isLive(session), agents: engine.allAgents, models: engine.allModels, defaultModel: engine.defaultModel,
+            conversations: engine.conversations, archived: engine.archived, state: project.conversation.flatMap { engine.open[$0]?.state }
         )
+        // The title is drawn as it is, so the bar gives it the room between its buttons and it is cut short there; the menu
+        // lies over it, the size it is, and opens with a tap on it (#1358).
+        title(engine)
+            .overlay {
+                menu(reading)
+            }
+            .alert(ConversationMenuProblem.title(problem), isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(ConversationMenuProblem.message(problem))
+            }
+    }
+
+    private func menu(_ reading: ConversationMenuReading?) -> some View {
         Menu {
             if let reading, let owner = reading.owner, case .agent(_, let name) = owner {
-                let requests = ConversationMenuRequests(engine: engine, conversationID: reading.conversationID)
+                // Bound to the connection the menu is drawn on: sent on it or not at all (#1358).
+                let requests = ConversationMenuRequests(session: session, conversationID: reading.conversationID, attachedNow: ConversationMenuRequests.attachedNow(link))
                 if !reading.live {
                     Section { Text(ConversationMenuReading.notLive) }
                 }
                 Section {
                     ConversationModelMenu(reading: reading) { model in
-                        change { await requests.setModel(model, owner: owner) }
+                        change { await requests.setModel(model, for: reading) }
                     } thinking: { level in
-                        change { await requests.setThinking(level, owner: owner) }
+                        change { await requests.setThinking(level, for: reading) }
                     }
                 } header: {
                     Text("For all of \(name)’s conversations")
                 }
             }
+            if let why = reading?.modelUnavailable, reading?.owner == nil {
+                Section { Text(why) }
+            }
         } label: {
-            title(engine)
+            Color.clear
+                .contentShape(Rectangle())
         }
-        // The bar's title, in the title's colours rather than the accent a button in the bar takes.
-        .tint(Color.primary)
         .disabled(reading == nil)
-        .accessibilityHint("The orchestrator’s model and thinking")
-        .alert(ConversationMenuProblem.title(problem), isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(ConversationMenuProblem.message(problem))
-        }
+        .accessibilityLabel("\(project.name): the orchestrator’s model and thinking")
     }
 
     private func change(_ request: @escaping @MainActor () async -> String?) {
@@ -167,6 +181,7 @@ struct HubTitle: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             if let week {
                 ProgressView(value: week.usedPercent, total: 100)

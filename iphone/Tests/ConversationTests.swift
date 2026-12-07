@@ -56,10 +56,9 @@ struct ConversationTests {
         // Everything that would act on the engine at the Mac only says where to do it.
         let acting: [TranscriptAction] = [
             .decide(inbox: "i1", decision: "once"), .answer(inbox: "i1", text: "yes"),
-            .answerNeed(id: "n1", answer: .reach(allow: true)), .undo(change: 3), .fork(entry: 2),
-            .retry(entry: 2, model: nil), .edit(entry: 2, text: "x"), .version(after: nil, index: 1),
+            .answerNeed(id: "n1", answer: .reach(allow: true)),
             .save(text: "x", name: "a.txt"), .savePicture(entry: 2, index: 0), .openDocument(entry: 2),
-            .saveDocument(entry: 2), .output("bg-3"),
+            .saveDocument(entry: 2),
         ]
         for action in acting {
             guard case .notice = ConversationPagePolicy.response(to: action, subChats: [12]) else {
@@ -78,17 +77,14 @@ struct ConversationTests {
         #expect(ConversationPagePolicy.subChats(items: items, state: nil) == [214])
     }
 
-    @Test func changesAreDrawnWithoutUndo() throws {
-        let changes = try decode([ProjectChangeLine].self, """
-        [{"id":1,"summary":"Made Reviewer use opus","undone":false,"canUndo":true,"noUndo":null},
-         {"id":2,"summary":"Added a rule","undone":true,"canUndo":false,"noUndo":null}]
-        """)
-        let drawn = ConversationPagePolicy.changesWithoutUndo(changes)
-        #expect(drawn.count == 2)
-        #expect(drawn.allSatisfy { !$0.canUndo })
-        #expect(drawn[0].noUndo == "undo it on the Mac")
-        #expect(drawn[1].noUndo == nil)
-        #expect(drawn.map(\.summary) == changes.map(\.summary))
+    @Test func transcriptActionShortcutsRequireTargetsFromThisConversation() {
+        let actions: [TranscriptAction] = [
+            .undo(change: 3), .fork(entry: 2), .retry(entry: 2, model: nil), .edit(entry: 2, text: "x"),
+            .version(after: nil, index: 1), .output("bg-3"),
+        ]
+        for action in actions {
+            #expect(ConversationPagePolicy.response(to: action, subChats: []) == .ignore, "\(action)")
+        }
     }
 
     @Test func paletteIsInTheFormThePageTakes() throws {
