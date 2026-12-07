@@ -160,6 +160,15 @@ final class PhoneLink {
         (pairingKnown && !paired) || keyring.session.state == .open
     }
 
+    /// Whether the connection itself says, now, that it is attached to the Mac: its own state, read as it is asked, not
+    /// `session.connection`, which mirrors it a turn later (`follow`). A conversation's bar asks it as each request goes
+    /// (#1358), so a request made just after the channel went is refused rather than held for the resume. False with no
+    /// connection.
+    var connectionAttachedNow: Bool {
+        guard let connection, case .connected = connection.connection else { return false }
+        return true
+    }
+
     /// For Shortcuts (`IntentSessions.register`): whether a session Face ID just opened is still being put on its
     /// transport (the store, the connection, the client), so that an intent waits for it rather than taking the locked
     /// session's closed client for a Mac out of reach.
