@@ -87,12 +87,11 @@ struct HubView: View {
         .sheet(isPresented: Binding(
             get: { sideChat.id != nil }, set: { if !$0 { hideSideChat() } }
         ), onDismiss: sideChatDismissed) {
-            if let id = sideChat.id, let sideChats {
-                SideChatSheet(id: id, projectID: projectID, capability: sideChats.capability, height: $sideChatHeight,
-                              done: hideSideChat, newSideChat: openSideChat)
-                    .id(id)
+            if let sideChats, let sheet = sideChat.sheet(for: projectID, presentation: sideChats, height: $sideChatHeight,
+                                                        in: session, link: link) {
+                sheet.id(sheet.id)
                     #if DEBUG
-                    .task { debugUseSheet() }
+                    .task { await debugUseSheet(sheet) }
                     #endif
             }
         }
@@ -103,7 +102,7 @@ struct HubView: View {
         }
         #endif
         .alert("Couldn't open the side chat", isPresented: Binding(
-            get: { sideChat.refusal != nil }, set: { if !$0 { sideChat.refusal = nil } }
+            get: { sideChat.id == nil && sideChat.refusal != nil }, set: { if !$0 { sideChat.refusal = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -143,15 +142,27 @@ struct HubView: View {
         return ProcessInfo.processInfo.environment["PI2_SIDE_CHAT"]
     }
 
-    private func debugUseSheet() {
+    private func debugUseSheet(_ sheet: SideChatSheet) async {
         switch debugSideChat {
         case "large": sideChatHeight = .large
-        case "done": hideSideChat()
+        case "done": sheet.done()
         case "reopen" where !debugDidReopen:
             debugDidReopen = true
             debugReopen = true
-            hideSideChat()
+            sheet.done()
         case "now": selection = .now
+        case "put-away", "put-away-elsewhere", "new-side-chat":
+            guard !debugDidReopen else { return }
+            debugDidReopen = true
+            // The demo can put it away while the sheet stays on it, as if it happened on the Mac.
+            let context = sheet.conversation.sideChat
+            let requests = SideChatRequests(session: session, link: link)
+            guard await requests.archive(sheet.id) == nil, !Task.isCancelled else { return }
+            if debugSideChat == "put-away" { context?.putAway() }
+            if debugSideChat == "new-side-chat" {
+                guard ConversationSideChatScreen.controls(sheet.id, sideChat: context, in: session).newSideChat == true else { return }
+                context?.newSideChat()
+            }
         default: break
         }
     }

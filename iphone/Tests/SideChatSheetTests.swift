@@ -1,6 +1,7 @@
 import EngineKit
 import Foundation
 import PiModels
+import SwiftUI
 import Testing
 @testable import pi2
 
@@ -60,7 +61,8 @@ struct SideChatSheetTests {
         #expect(session.engine.keptFromIdleSweep.contains(chatID))
         try await eventually { wire.methods.contains("conversation.open") }
         session.engine.open[chatID]?.draft.text = "A draft, not sent"
-        sheet.hide(in: session, link: nil)
+        let visible = try #require(sheet.sheet(for: projectID, presentation: presentation, height: .constant(.medium), in: session, link: nil))
+        visible.done()
         #expect(sheet.id == nil && session.engine.open[chatID] == nil)
         #expect(!session.engine.keptFromIdleSweep.contains(chatID))
         try await eventually { wire.methods.contains("conversation.close") }
@@ -75,6 +77,74 @@ struct SideChatSheetTests {
         #expect(sheet.id == nil && session.engine.open[chatID] == nil)
         #expect(wire.methods.count(where: { $0 == "conversation.close" }) == 1)
         #expect(wire.methods.count(where: { $0 == "engine.info" }) == 1)
+    }
+
+    @Test func openingDrawsTheRealSideChatBeforeItsFirstState() async throws {
+        let session = AppSession()
+        let wire = SheetWire(info: ["sideChat": 2], chatID: chatID)
+        let presentation = SideChatPresentation.shared(in: session, link: nil)
+        session.start(wire, as: .demo)
+        try await eventually { presentation.canOffer }
+        let chat = HubSideChat()
+        let opening = try #require(presentation.opening(for: projectID, in: session, link: nil))
+        await chat.open(opening, in: session, link: nil)?.value
+        let sheet = try #require(chat.sheet(for: projectID, presentation: presentation, height: .constant(.medium), in: session, link: nil))
+        #expect(sheet.conversation.conversationID == chatID)
+        #expect(sheet.conversation.sideChat?.projectID == projectID)
+        #expect(sheet.conversation.sideChat?.capability === presentation.capability)
+        #expect(session.engine.open[chatID]?.state == nil)
+
+        // A real mounted side-chat view adds its idle-sweep exemption even before the transcript arrives. An ordinary
+        // conversation or a placeholder won't; an ordinary conversation would also tell the Mac it is shown.
+        session.engine.keptFromIdleSweep.remove(chatID)
+        func scene() -> UIWindowScene? { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first }
+        try await eventually { scene() != nil }
+        let window = UIWindow(windowScene: try #require(scene()))
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        window.rootViewController = UIHostingController(rootView: sheet.environment(session))
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            sheet.done()
+        }
+        window.layoutIfNeeded()
+        try await eventually { session.engine.keptFromIdleSweep.contains(chatID) || wire.shown.contains(chatID) }
+        #expect(session.engine.keptFromIdleSweep.contains(chatID))
+        #expect(!wire.shown.contains(chatID))
+        #expect(session.engine.open[chatID]?.state == nil)
+    }
+
+    @Test func newSideChatFromThePutAwayLineReplacesTheOpenID() async throws {
+        let session = AppSession()
+        let transport = try #require(DemoTransport.recorded())
+        transport.world.pace = 0
+        session.start(transport, as: .demo)
+        defer { transport.cancel() }
+        let presentation = SideChatPresentation.shared(in: session, link: nil)
+        try await eventually { presentation.canOffer && !session.engine.hubListedProjects.isEmpty }
+        let project = try #require(session.engine.hubListedProjects.first)
+        let chat = HubSideChat()
+        let opening = try #require(presentation.opening(for: project.id, in: session, link: nil))
+        await chat.open(opening, in: session, link: nil)?.value
+        let first = try #require(chat.sheet(for: project.id, presentation: presentation, height: .constant(.medium), in: session, link: nil))
+        let context = try #require(first.conversation.sideChat)
+        // Put away elsewhere: the sheet stays open on the archived side chat until the person chooses New Side Chat.
+        #expect(await SideChatRequests(session: session, link: nil).archive(first.id) == nil)
+        try await eventually { ConversationSideChatScreen.controls(first.id, sideChat: context, in: session).newSideChat == true }
+        context.newSideChat()
+        try #require(chat.opening, "New Side Chat did not ask to replace the opened conversation")
+        try await eventually { chat.id != first.id && !chat.opening }
+        let second = try #require(chat.sheet(for: project.id, presentation: presentation, height: .constant(.medium), in: session, link: nil))
+        #expect(second.id != first.id && second.conversation.conversationID == second.id)
+        #expect(session.engine.open[first.id] == nil && !session.engine.keptFromIdleSweep.contains(first.id))
+        try await eventually { session.engine.open[second.id]?.state?.sideChat?.projectId == project.id }
+        #expect(session.engine.open[second.id]?.state?.archived != true && session.engine.open[second.id]?.items.isEmpty == true)
+        context.putAway() // A response from the old menu must not close the replacement.
+        #expect(chat.id == second.id)
+        let secondContext = try #require(second.conversation.sideChat)
+        #expect(await SideChatRequests(session: session, link: nil).archive(second.id) == nil)
+        secondContext.putAway()
+        #expect(chat.id == nil && session.engine.open[second.id] == nil)
     }
 
     @Test func openKeepsTheMacsRefusalAndDiscardsAReplyAfterTheHubIsLeft() async throws {
@@ -124,6 +194,7 @@ private final class SheetWire: EngineTransport {
     private var handler: (@MainActor (EngineTransportEvent) -> Void)?
     private var sent: [DemoRequest] = []
     var methods: [String] { sent.map(\.method) }
+    var shown: Set<Int> { Set(sent.filter { $0.method == "conversations.shown" }.flatMap { $0.params["ids"] as? [Int] ?? [] }) }
     var openedProjects: [String] { sent.filter { $0.method == "sideChat.open" }.compactMap { $0.string("projectId") } }
 
     init(info: [String: Any], chatID: Int = 0) { self.info = info; self.chatID = chatID }

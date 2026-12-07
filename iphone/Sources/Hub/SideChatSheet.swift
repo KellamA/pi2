@@ -80,6 +80,23 @@ final class HubSideChat {
         return task
     }
 
+    func sheet(for projectID: String, presentation: SideChatPresentation, height: Binding<PresentationDetent>,
+               in session: AppSession, link: PhoneLink?) -> SideChatSheet? {
+        guard let id else { return nil }
+        return SideChatSheet(
+            id: id, projectID: projectID, capability: presentation.capability, height: height,
+            openingRefusal: Binding(get: { self.refusal }, set: { self.refusal = $0 }),
+            done: {
+                guard self.id == id else { return }
+                self.hide(in: session, link: link)
+            },
+            newSideChat: {
+                guard self.id == id, let opening = presentation.opening(for: projectID, in: session, link: link) else { return }
+                self.open(opening, in: session, link: link)
+            }
+        )
+    }
+
     func hide(in session: AppSession, link: PhoneLink?) {
         attempt?.cancel()
         attempt = nil
@@ -97,36 +114,32 @@ struct SideChatSheet: View {
     let projectID: String
     let capability: SideChatCapability
     @Binding var height: PresentationDetent
-    let done: () -> Void
-    let newSideChat: () -> Void
+    @Binding var openingRefusal: String?
+    let done: @MainActor () -> Void
+    let newSideChat: @MainActor () -> Void
     @Environment(AppSession.self) private var session
     @Environment(PhoneLink.self) private var link: PhoneLink?
     @State private var refusal: String?
+    #if DEBUG
+    @State private var picturingMenu = false
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
             bar
             Divider()
-            if !capability.availability.canOpen {
-                Text(SideChatRequests.notOnItsConnection)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-                    .padding(.vertical, 8)
-            }
-            conversation
+            conversation.id(id)
         }
         .background(Color(uiColor: .systemBackground))
         .presentationDetents([.medium, .large], selection: $height)
         .presentationDragIndicator(.visible)
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-        .alert("Couldn't stop the side chat", isPresented: Binding(
-            get: { refusal != nil }, set: { if !$0 { refusal = nil } }
+        .alert(openingRefusal != nil ? "Couldn't open the side chat" : "Couldn't stop the side chat", isPresented: Binding(
+            get: { openingRefusal != nil || refusal != nil }, set: { if !$0 { openingRefusal = nil; refusal = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text(refusal ?? "")
+            Text(openingRefusal ?? refusal ?? "")
         }
     }
 
@@ -150,7 +163,25 @@ struct SideChatSheet: View {
                 .disabled(!capability.availability.canOpen)
                 .frame(minWidth: 44, minHeight: 44)
             }
-            // The side chat's menu belongs beside Stop, supplied by Conversation/ in piece (iii-b).
+            let menu = SideChatMenu(conversationID: id, sideChat: sideChat)
+            menu
+                .disabled(!capability.availability.canOpen)
+                .frame(minWidth: 44, minHeight: 44)
+                #if DEBUG
+                .task {
+                    picturingMenu = session.connection == .demo && ProcessInfo.processInfo.environment["PI2_SIDE_CHAT"] == "menu"
+                }
+                .popover(isPresented: $picturingMenu, arrowEdge: .top) {
+                    // The simulator launch control draws the real menu rows without tapping a native menu.
+                    List {
+                        menu.items(ConversationSideChatScreen.controls(id, sideChat: sideChat, in: session))
+                    }
+                    .listStyle(.plain)
+                    .font(.footnote)
+                    .frame(width: 330, height: 310)
+                    .presentationCompactAdaptation(.popover)
+                }
+                #endif
             Button("Done", action: done)
                 .fontWeight(.semibold)
                 .frame(minHeight: 44)
@@ -158,22 +189,14 @@ struct SideChatSheet: View {
         .padding(.horizontal, 16)
         .padding(.top, 16)
         .padding(.bottom, 4)
+        // Like the navigation bar, leave room for the sheet's content even at accessibility sizes.
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
-    /// One call site for piece (iii-b)'s side-chat entry point. Until it lands, draw the demo with no ordinary
-    /// conversation actions. Never give a paired phone the ordinary composer for a side chat.
-    @ViewBuilder private var conversation: some View {
-        #if DEBUG
-        if session.connection == .demo, session.engine.open[id]?.state?.sideChat != nil {
-            ConversationView(conversationID: id)
-                .environment(\.placement, .inline)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        } else {
-            ProgressView("Opening the side chat…").frame(maxHeight: .infinity)
-        }
-        #else
-        ProgressView("Opening the side chat…").frame(maxHeight: .infinity)
-        #endif
+    private var sideChat: ConversationSideChat {
+        ConversationSideChat(projectID: projectID, capability: capability, newSideChat: newSideChat, putAway: done)
     }
+
+    /// The id comes from sideChat.open. Don't wait for the transcript's state to tell the view what kind it is.
+    var conversation: ConversationView { ConversationView(conversationID: id, sideChat: sideChat) }
 }
