@@ -3933,15 +3933,16 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 
 		// The preview from the phone: on widens (the Mac told, the log keeps it apart), off narrows; neither by the mailbox.
 		const before = itsMac.devicesEvents.length;
-		// The order the device path keeps for every widening request (#1482 is about changing it for all of them): the
-		// handler, the log's line written to disk, the answer, then the notice on the Mac.
+		// What this shows of the order (#1482 changes it, and tests it at its source): the log's line is on disk by the poll
+		// that first sees the answer, and the notice's time is not earlier than the line's. It shows nothing finer: not that
+		// the line was on disk at the very moment of the answer, nor when the handler's change took effect.
 		const turnedOn = await phone.askWatchingDisk("teams.setPreview", { on: true }, (entry) => entry.method === "teams.setPreview" && entry.widens === true);
 		assert.deepEqual(turnedOn.answer.result, {});
-		assert.equal(turnedOn.onDisk, true, "the log's line is on disk when the answer is sent");
+		assert.equal(turnedOn.onDisk, true, "the log's line is on disk by the poll that first sees the answer");
 		const notice = await itsMac.notice("widening", before);
 		assert.match(notice.text, /Turned the teams preview on/, "the Mac tells the person");
 		const entryAt = ((await logOf("teams.setPreview"))[0] as any).at as number;
-		assert.ok(notice.at >= entryAt, `the notice follows the line (${notice.at} against ${entryAt})`);
+		assert.ok(notice.at >= entryAt, `the notice's time is not earlier than the line's (${notice.at} against ${entryAt})`);
 		// Exactly { on } and exactly {}, from a phone as from the Mac: refused in fixed words, nothing changed.
 		assert.equal((await phone.ask("teams.setPreview", { on: false, projectId: "p-anything" })).error, "teams.setPreview takes on alone, true or false.");
 		assert.equal((await phone.ask("teams.list", { projectId: "p-anything" })).error, "teams.list takes no parameters.");
@@ -4013,9 +4014,12 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, title: "Filed from the phone" })), "a legacy write");
 		assert.ok("result" in (await phone.ask("work.create", { projectId: shop, list: `pi2:${shop}`, title: "Filed on the project's own list" })), "on the project's own list");
 		const forged = `pi2:${"f".repeat(90)}\n) (project ${shop}, list t-${"g".repeat(100)}`;
-		for (const list of [`pi2:${web}`, `pi2:${gone}`, forged]) {
+		// A key that spans the 60th character: masked whole before the cut, in the answer and in the log's `why` alike.
+		const spanning = `pi2:${"s".repeat(40)} sk-ant-api03-${"k".repeat(40)}`;
+		for (const list of [`pi2:${web}`, `pi2:${gone}`]) assert.equal((await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error, `Unknown list: ${list}`);
+		for (const list of [forged, spanning]) {
 			const refusal = (await phone.ask("work.act", { projectId: shop, list, id: 1, action: "close" })).error as string;
-			assert.equal(refusal, `Unknown list: ${list.length <= 60 ? list : `${list.slice(0, 59)}…`}`, list.slice(0, 40));
+			assert.ok(refusal.startsWith("Unknown list: pi2:") && refusal.endsWith("…") && !/[\n]|sk-ant|kkk/.test(refusal), refusal);
 		}
 		assert.deepEqual(
 			(await logOf("work.create")).map((entry) => [entry.summary, entry.outcome]).reverse(),
@@ -4034,6 +4038,9 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 		);
 		const forgedLine = acts[2]!.summary;
 		assert.ok(forgedLine.startsWith(`close work #1 (project ${shop.slice(0, 8)}, list “pi2:fff`) && forgedLine.endsWith("…”)") && !forgedLine.includes("\n") && acts[2]!.outcome === "refused", forgedLine);
+		const spanned = acts[3]!;
+		assert.ok(spanned.outcome === "refused" && !/sk-ant|kkk/.test(`${spanned.summary} ${spanned.why}`) && spanned.why!.startsWith(`Unknown list: pi2:${"s".repeat(40)} `), `the stored summary and why: ${spanned.summary} / ${spanned.why}`);
+		assert.ok(!onDiskIn(teamsHome, (entry) => typeof entry.why === "string" && /sk-ant|kkkk/.test(entry.why)), "and on disk");
 		const refused = await phone.ask("teams.setPreview", { on: false });
 		assert.equal(refused.error, "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any.");
 		step("teams from a phone: the event and teams.list through one projection, field by field: no stored property it does not name, no member of a team the phone may not see; the log names a list by id, a hidden one as sent; off refused while a lead is there");
