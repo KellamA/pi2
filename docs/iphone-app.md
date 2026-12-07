@@ -101,7 +101,7 @@ An open side chat on the phone is designed and not built yet: [projects.md 6.7, 
 
 ## Which folder is whose
 
-Each screen issue owns its folder under `iphone/Sources/` and nothing else ([iphone.md 12.2](iphone.md#122-each-issue)): `Home/` #685, `Hub/` and `Dashboard/` #688, `Conversation/` #687, `Needs/` #686, `Demo/` #684, `Store/` and `Outbox/` #692, `Work/` #694, `PullRequest/` #695, `Board/` #696, `Settings/` and `Usage/` #697, `Conversations/` #698, `Push/` #690 (built into the notification service extension too). The extensions' folders beside `Sources/` are their issues' ([The extensions](#the-extensions)): `NotificationService/` #690, `Widgets/` #699 (its `LiveActivity/` #700), `ShareExtension/` #702. `App/` (the session, the routes, the root, the launch, the first screen) and `pi2.xcodeproj` are #680's: a screen's issue does not edit them. If yours needs something there (a route, a field of the session), say so in your report rather than changing it.
+Each screen issue owns its folder under `iphone/Sources/` and nothing else ([iphone.md 12.2](iphone.md#122-each-issue)): `Home/` #685, `Hub/` and `Dashboard/` #688, `Conversation/` #687, `Needs/` #686, `Demo/` #684, `Store/` and `Outbox/` #692, `Work/` #694, `PullRequest/` #695, `Board/` #696, `Settings/` and `Usage/` #697, `Conversations/` #698, `Push/` #690 (built into the notification service extension too); `Teams/` and its folders #1405 to #1410, not built yet ([Teams](#teams-not-built-yet), which names each piece's one call in a folder not its own). The extensions' folders beside `Sources/` are their issues' ([The extensions](#the-extensions)): `NotificationService/` #690, `Widgets/` #699 (its `LiveActivity/` #700), `ShareExtension/` #702. `App/` (the session, the routes, the root, the launch, the first screen) and `pi2.xcodeproj` are #680's: a screen's issue does not edit them. If yours needs something there (a route, a field of the session), say so in your report rather than changing it.
 
 **Shared views** are in `App/Shared/`, for what two features or more draw alike: `AgentMark(agent:)` (or `AgentMark(name:color:)`), an agent's or a project's mark in the Mac's pastels (`AgentColor`), and `Color.pi2Accent`, the app's tint, which the root sets. Use them rather than a copy of your own; ask for another in your report. The texts iOS shows when the app asks for a permission (the camera, the microphone, speech recognition, photos, Face ID) are the project's (`INFOPLIST_KEY_…` in `pi2.xcodeproj`); a feature that needs another asks for it the same way.
 
@@ -385,3 +385,132 @@ The app carries three app extensions, each a target of `pi2.xcodeproj` embedded 
 - **The device token to the relay** (#1203, `Connection/PushTokenHandOver.swift`, `RelayPath.give`): `RemoteConnection` reads `RemoteNotificationRegistration.shared.deviceToken` under observation (`PushTokenSource.registration`) from its first `start`, and hands it to the session's relay path, which gives it with `setPushToken(_:environment:)` (`token { apns, environment }`: the token as lowercase hex and `PushEnvironment.current`, nothing else) at each `ready`, every socket being a new connection, and at once whenever iOS gives a new token. One at a time, the newest last; one the relay refused or never answered is sent once on that socket and given again at the next `ready`, holding up neither the session nor a leave (at a `ready` the mailbox is taken first, and a take asked for later waits behind one unanswered request at most, until `RelayOptions.answerWithin` takes the socket for dead: [The phone's store and the Outbox](#the-phones-store-and-the-outbox), #1207). Nothing is given while there is no token (before registering, in the demo, which never registers, or once a pairing ended, which forgets it), with a build that names no environment, once the phone is unpaired or unpairing (as either begins, every relay connection it holds, the one that carries the leave and one an earlier stop left open, is told to give none, even at a `ready` to come), or on the relay connection opened for a leave alone; and at the end of a pairing nothing is taken back: the relay drops the token with the phone's slot (`leave`, or the Mac's `removeDevice`). A token iOS takes away while the phone stays paired is taken back with `dropToken {}` (`RelayPath.takeTokenBack`, RemoteKit's `dropToken()`, #1188), once, on the first socket that takes it, whichever session's, unless a new token comes first (the connection does this for any token its source stops giving; `RemoteNotificationRegistration` lets its token go when iOS says the registration failed, as well as when the pairing ends, and registers again at the next return to the foreground, once for each failure, #1254; `pi2-relay-check`'s protocol test drops a token at the local relay and finds a push for it `no-token`); once the phone is unpaired or unpairing the token is not even read again, the observation ending there. The token is never logged. `ConnectionTests` checks each case against relays in memory, and `RelayNotificationsTests` against the local relay: the Mac's sealed push reaching the stand-in for Apple's service (`PUSH_STAND_IN=on`) at the phone's token and environment and opening with its keys, and none once it unpaired.
 - **The Live Activities' tokens to the relay** (#1204, `Connection/ActivityTokenHandOver.swift`, `RelayPath.give(activities:)`): `ProjectActivityFollowing` puts each running activity's token, and each activity that ended, in `LiveActivityTokens.shared` (in memory: an activity iOS still shows gives its token again at the next launch), only while a Mac is paired and never in the demo; `RemoteConnection` reads them under observation (`ActivityTokenSource`) from its first `start`, as it reads the device token, and its relay path gives `activityToken { activity, apns, environment }` for each running activity at each `ready` and whenever its token changes, and `dropActivity { activity }` once for each that ended, after which `LiveActivityTokens` forgets it (eight ended at most are kept to drop: the relay holds five a device, twelve hours each). The device token goes first, then the drops, which make room among the relay's five, then the activities' tokens, one at a time, a request that failed not asked again on that socket. Under the device token's rules: nothing with a build that names no environment, once the phone is unpaired or unpairing (`give(activities: nil)` on every relay connection it holds), nor on the leave's own connection; at the end of a pairing nothing is dropped, the relay forgetting them with the slot. No token and no activity's id is logged. `ConnectionTests` checks each case, and `RelayNotificationsTests` the Mac's Live Activity push reaching the stand-in for Apple's service at the activity's token, as a Live Activity push with the numbers alone, and finding no token once the activity ended.
 - **Tests**: `PushTests.swift` seals pushes with `PushSealing.seal`, the call pi² Remote seals with, under test keys, and opens them with the extension's own code and with an opening worked out apart in CryptoKit: every kind of alert and a background push, and a wrong key, a push opened before and a cut one refused. **A picture**: `xcrun simctl push` with a payload that already carries the opened text and the category (`aps.alert`, `aps.category`, `aps.thread-id`) shows the notification as the extension would make it, once the app is allowed notifications in that simulator (provisionally allowed, they come quietly, with no banner); the extension itself does not run (above), and a button shows only with a long press.
+
+## Teams (not built yet)
+
+*Part three of the teams contract ([#1473](https://github.com/KellamA/pi2/issues/1473)). Not built yet; all of it is behind the teams preview ([projects.md 15.2](projects.md#152-the-preview-switch)). What a phone may send of teams, and what it is sent, is [iphone.md 4.6](iphone.md#46-teams-not-built-yet); the Mac's views, whose rows these name, are [projects.md 15.19](projects.md#1519-the-macs-views-pieces-28-to-34). Pieces 35 to 40 are issues #1405 to #1410.*
+
+**Parity is the rule.** Each row below is a Mac row (named by its number, "28.6"), with the same words and the same controls, unless the row says what differs on a phone and why. The only things the phone does not do are decision 13's two, saying a tool server reads only one's own data and the side chat until #1364, and a page an agent presented stays a picture, as today ([What an agent presented](#what-an-agent-presented)). A "T" and a number is a decision of [projects.md 15.15](projects.md#1515-decisions-amended-kept-and-made); a lack's number is one of [projects.md 15.20](projects.md#what-the-views-need-that-the-engine-contract-lacks).
+
+### On every teams screen of the phone
+
+- **Reading and words.** Every screen reads `session.engine`'s events through PiModels' `Teams.swift` (35's, for both clients) and words a team's name and state with PiModels' `TeamWords`, so the phone's words are the Mac's ([projects.md 15.19, Common to every view](projects.md#common-to-every-view)): names, the state word, the plan review's lines, the refusal places. While `preview` is false, no screen of teams shows anything but the switch (35.1), and a team's card left under Needs you is one line with **Decline** (T50).
+- **Out of reach, and the kept copy** (T57). While the connection bar says the Mac is out of reach, or the client shows the store's last state, the screens show the kept copy as every screen does. Every request teams add goes only on the live channel, none to the Outbox ([iphone.md 4.6](iphone.md#46-teams-not-built-yet)), so each control that sends one is unavailable, saying "Needs your Mac" as Home's commands do; each is bound to the connection it was drawn on, as a conversation's bar is ([A conversation's bar](#a-conversations-bar)). What 4.6 lets wait in the Outbox waits there as today: a message to a lead that is not paused (`submit`), and an answer to a card of a kind of today (an approval, a question, a decision) asked in a team. A message to a paused lead does not: its field says "<name> is paused: a message resumes it, which needs your Mac."
+- **What widens** (T58). Under each control whose request 4.6 marks as widening (35.1 on, 37's make, set with a gain, depth raised, join and its reversal, wake-ups saved, 36's Resume, a removal with a gain, a restore, Run Now past a limit, a message that resumes, the Allow of a new card), one line: "Your Mac will show that this was done from this iPhone." Nothing more is asked inside a session ([iphone.md 4.5](iphone.md#45-a-stolen-or-unlocked-phone-the-owners-choice)).
+- **A part hidden** (T59). A card or a plan the engine marks `partHidden` shows what it was sent; its Allow, File, Edit and File, and apply buttons are unavailable, saying "Answer this on the Mac: part of this request is hidden from the phone." (4.5's words); **Deny**, **Decline** and **Drop** stay.
+- **What it may not see** reads as what does not exist: the engine's "Unknown team: <id>", "Unknown list: <list>", "Unknown wake-up: <id>", "This plan is no longer available." are shown as worded, and no screen guesses why.
+- **Refusals** are shown as the engine worded them, in the Mac's three places (T47): a sheet's line above its buttons, a card's line under its buttons, an alert titled with the act.
+- **VoiceOver** reads the Mac's labels (15.19), and each row's own below.
+- **Not on the phone** (decision 13): the switch "Reads only my own data" (Mac 30.8). Taking a declaration back, which a phone may send, is not drawn either: the phone is sent neither the declarations nor the servers to name them by (lacks 4 and 7 of [projects.md 15.20](projects.md#what-the-views-need-that-the-engine-contract-lacks)). The side chat's reading of the tree waits for #1364.
+
+### The routes and folders
+
+Piece 35 adds every route of teams at once, as its one change to `App/` (`Route.swift`, `RouteView`, `DemoRoute` and the launch values), each opening `FeaturePlaceholder` until its piece builds it (T56). Views the teams screens share go in `Teams/Shared/`, each the first piece's that needs it (T66).
+
+| Route | Screen | Entry view | Folder | Piece |
+|---|---|---|---|---|
+| `.teams(project: id)` | The Teams screen, from the hub's More tab | `TeamsView(projectID: String)` | `Teams/` | 35 |
+| `.lead(team: id, project: id)` | A lead's page | `LeadView(teamID: String, projectID: String)` | `Teams/Lead/` | 36 |
+| `.teamEdit(project: id, team: id?, start: TeamEditStart)` | New Lead (`.make(template)`), Make Lead from an agent (`.makeFrom(agent)`), Edit Team (`.edit`), Join as a Team (`.join`), a proposed lead or change (`.proposal(need)`) | `TeamEditView(projectID: String, teamID: String?, start: TeamEditStart)` | `Teams/Edit/` | 37 |
+| `.wakeUpEdit(team: id, wakeUp: id?)` | Add or edit a wake-up | `WakeUpEditView(teamID: String, wakeUpID: String?)` | `Teams/Edit/` | 37 |
+
+Launch values (`PI2_SHOW`): `teams:<project>`, `lead:<project>#<team id>`, `team-edit:<project>[#watcher|lead|blank]`, beside today's. The demo (`PI2_TRANSPORT=demo`) holds the fixture of piece 41.
+
+### 35: types, the Teams screen, Now by team (finished)
+
+| Row | Mac row | On the phone | Same, or what differs and why |
+|---|---|---|---|
+| 35.1 | 28.1 | **Settings: "Teams (preview)"**, with the same lines, in the phone's Settings; on and off send `teams.setPreview { on }` after the same confirmations | Same words and confirmations. Differs: in the phone's Settings (`SettingsView`, one call), where the phone's switches are; turning it on widens from a phone (the owner's answer 1), so the line of T58 is under it |
+| 35.2 | 28.5 | **The hub's More tab lists "Teams"**, opening `.teams(project:)` | Differs: the phone has no board tab strip; More lists the board's pages (drawing D) |
+| 35.3 | 28.6, 28.9 | **The Teams screen**: a row per lead in tree order, one step in per level, the Orchestrator first: mark, name, tags "watcher", "paused"; a second line "<state word or n working> · <its work>"; at the row's end the needs count as a badge, else the team's spending today. No lead: the Mac's empty line | Same words. Differs: the Mac's five columns are two lines and an end, for the width; a row opens the lead's page (36), since a phone row has one target and the page has **Open** (before 36, the lead's conversation) |
+| 35.4 | 28.7 | **"Hand-offs open"**, the same lines | Same |
+| 35.5 | 28.2, 28.3 | **Now by team**: the Now tab's working rows grouped under a heading per team in tree order, "<name>" with its state word; the top team's first, as "Orchestrator" | Differs: the phone has no sidebar, and Now is where it shows who works (drawing D); the same grouping as the Mac's tree |
+| 35.6 | 28.8 | **"New Lead"** in the navigation bar (37's) | Same; before 37, absent |
+| 35.7 | 28.10 | **Home's search**: "<project> › Teams", "<project> › <name>" (its page) | Same entries; differs: Home's search is the phone's palette (one call in `Home/`) |
+
+Others place their parts on the Teams screen through one call each in `TeamsView`: Left for you and the look-over turns (38.5, 38.6), Pause All and loop notices (40.1, 40.2).
+
+**Files**: `Teams/` (its screen), `Hub/` (More's row, Now by team), PiModels `Teams.swift` (the whole of 15.4, T54) and `TeamWords.swift` (T45); one call each in `Settings/` (the switch) and `Home/` (search); the routes of T56 in `App/`. **Tests**, failing without: `TeamsTests` decodes a recorded `teams` event (every part, and an older one with none) and draws the tree's order, levels and words; the preview off shows nothing; Now groups a recorded `activity` by team; `DemoTests` opens `.teams` in the demo with no refusal. **Pictures** (`app/build/shots/1405/`): the Teams screen (drawing D 1), Now by team, the switch and its confirmation, a paused lead, a watcher, no lead, out of reach. **Prerequisites**: 2b; its words matched with 28's.
+
+### 36: a lead's page, its conversation and earlier ones; Pause, Remove, Restore
+
+| Row | Mac row | On the phone | Same, or what differs and why |
+|---|---|---|---|
+| 36.1 | 29.1 | **Header**: name, "Reports to <above>", model, "made by … on …"; tags; **Pause** in the navigation bar (36.13) | Same words; differs: **Open**, **Start Fresh** and **Remove** are buttons at the page's end (drawing D 2), for the thumb |
+| 36.2 | 29.2 | **"Its job"**, with **Edit**, which opens the agent's page (`.agent`) | Same |
+| 36.3 | 29.3 | **"Its team"**: the same lines; **Edit Team** (37) | Same |
+| 36.4 | 29.4 | **Wake-ups**: each row as the Mac's, but what it does is said from the kind's device projection (15.8): "Runs a command, with <n> variables, when its output <is not empty, or changes>", "Calls <server> › <tool> with <n> arguments", a work list's as the Mac's; its switch, **Run Now**, **Delete**; a check's loop notice (34.7) | Differs: a phone is never sent a check's command, path or arguments outside its card (T36), so the row says what it does without them; turning a command or tool check **on** opens 37's editor to enter it again (lack 11), and before 37 is unavailable, saying "Turn it on on your Mac, or enter it again."; off, Run Now and Delete as the Mac's; Run Now past a limit widens (T58) |
+| 36.5 | 29.6 | **Conversation**: **Open** (`.conversation`), "<n> earlier conversations" (each opening read-only), **Start Fresh** with 6.5's confirmation, sending `teams.startFresh { teamId, conversation, lead }`, both always (4.6); "Start fresh by itself" shown, changed in 37 | Same words |
+| 36.6 | 29.7 | **Text from outside**: one box, "watcher", "reads text written by people outside the project", "No commands, files, web or workers.", the look-over route and the day's turns; **More** opens the Mac's whole wording | Same words; differs: folded for the width (drawing D 2) |
+| 36.7 | 29.8 | **"Without asking"**: a row with what holds in a few words, opening the Mac's lines | Same lines; changes are 37's |
+| 36.8 | 29.9 | **"Today"** | Same |
+| 36.9 | 34.10 | **"Rules and notes"**: "<n> rules ›", opening the Rules page at the team's section (40) | Same |
+| 36.10 | 31.1, 31.2 | **The conversation's header** for a lead: tag "lead", **Page**, **Pause**; a paused lead's field as the Mac's; an earlier conversation's line and **Open Current** | Same words; differs: out of reach, a paused lead's field (above), since the Outbox cannot resume a lead (4.6) |
+| 36.11 | 31.3 to 31.6 | **The transcript's rows** of hand-offs, wakes, catch-up and a look-over | Same: the transcript page is the Mac's (T53); 36 checks it at a phone's width and builds nothing in it |
+| 36.12 | 31.7 | **The conversation bar's generic actions** on a lead's conversation: unavailable, with the Mac's words | Same |
+| 36.13 | 34.1 | **Pause**: "Pause <name>", "Pause <name>'s Team"; "Resume <name>", "Resume <name>'s Team" | Same words; differs: Resume widens from a phone (4.6), so its line of T58 |
+| 36.14 | 34.3, 34.4 | **Remove**: the same sheet, choice and plan review (`Teams/Shared/`); a proposed removal's card (in 38's frame) with **Review and Allow** and **Deny** | Same words; differs: a removal whose plan has a gain widens (T58); a plan or card with a part hidden (T59) |
+| 36.15 | 34.5 | **The Archive's "Removed leads"** and **Restore** with the same words and plan review | Same; Restore widens (T58) |
+
+**Files**: `Teams/Lead/`; `Teams/Shared/` (the plan review, the phone's of Mac 29's); one call each in `Conversation/` (the header) and `Conversations/` (the Archive). **Tests**, failing without: each wake-up line from a recorded device projection with no command or argument; Start Fresh sends both ids; a paused lead out of reach does not put a message in the Outbox; the plan review's lines equal the Mac's for the same recorded plan (PiModels). **Pictures**: a team lead's and a watcher's page (drawing D 2), a paused lead, Remove's sheet and plan, Restore, an earlier conversation, a lead's conversation at a phone's width. **Prerequisites**: 35, 29, 31, 34's PiModels file, 38.
+
+### 37: making, editing, joining; switches, wake-ups and checks
+
+| Row | Mac row | On the phone | Same, or what differs and why |
+|---|---|---|---|
+| 37.1 | 30.1 | **New Lead** (`.teamEdit`, `.make`): the three templates and their fields, **Review**, the plan review, **Make Lead** | Same words. Differs: "Folder" offers only the Mac's folders (`projects.folders`, iphone.md 4.2), never a path typed or browsed; the Watcher's "Tool server", "Tools it may use" and its tool check offer nothing until lack 4 is met, saying "Choose its tool server on your Mac."; making widens (T58) |
+| 37.2 | 30.2 | **Make Lead** on an agent's page (`Board/`, one call) | Same |
+| 37.3 | 30.3 | **Edit Team** | Same fields; differs: folders as 37.1; a shared file is a path typed inside the team's folder, which the Mac checks (the design's "On the phone"); tool servers as 37.1 |
+| 37.4 | 30.4 | **The lead page's switches, "Its reports wake …", Look-over, Start fresh by itself**, each through the plan review | Same; a change with a gain widens (T58) |
+| 37.5 | 30.5 | **"Leads go <n> levels deep"** in the project's settings (`Settings/`, one call) | Same words; differs: where the phone shows a project's settings; raising widens (T58) |
+| 37.6 | 30.6 | **Join as a Team** (project's settings) and **Make a Project Again** (lead page) | Same; both widen (T58) |
+| 37.7 | 30.7 | **"Answer its own sub-chats' questions for you"**, beside the project's 8.1 switches (`Settings/ProjectSettingsSwitch`'s screen) | Same words; differs: the phone shows the 8.1 switches in the project's settings, the Mac on the Agents tab |
+| 37.8 | 30.8 | Saying a tool server reads only your own data | **Not on the phone** (decision 13) |
+| 37.9 | 30.9 | **A proposed lead or change**: the card's lines, **Review and Allow** (this screen filled from it), **Deny** | Same; a card with a part hidden (T59) |
+| 37.10 | 29.5 | **The wake-up editor** (`.wakeUpEdit`): the same kinds, fields and line | Same words. Differs: a command check's "Variables it gets" offers none (lack 8); a tool check's server and tool wait for lack 4; editing a command or tool check starts with its command or arguments empty, saying "Enter it again: your iPhone is not sent what this check runs." (T36); saving widens (T58), and the check's card is then allowed on its own (38.8) |
+
+**Files**: `Teams/Edit/`; one call each in `Board/` (Make Lead) and `Settings/` (depth, Join, the question switch). **Tests**, failing without: each template's form gives exactly 15.7's `input` (the same PiModels code as the Mac's); a folder not in the Mac's offer is never sent; an edited check never sends a spec it was not given. **Pictures**: New Lead for each template (drawing D 5), the plan review with items, Edit Team, the wake-up editor of each kind, a proposed lead's card, out of reach. **Prerequisites**: 35, 36, 30.
+
+### 38: who asks, both look-over routes, notifications
+
+Protected: the phone's notification code is the owner's.
+
+| Row | Mac row | On the phone | Same, or what differs and why |
+|---|---|---|---|
+| 38.1 | 32.1 | **Who asks** on every card under Needs you and in a conversation: "<path> asks", "<name> asks (reads outside text)" | Same (PiModels' `TeamAsks`) |
+| 38.2 | 32.2 | **The notification**: 15.10's push framing, title "<name> needs approval" or "<name> needs you", the project by id as subtitle, the body status only; Lock Screen details hidden; every action opens the card after Face ID | Same title; differs: the subtitle and body are 15.10's, for the Lock Screen; no notification answers a card teams add (15.10) |
+| 38.3 | 32.3 | **"Answered for you"** under Needs you | Same (drawing D 3) |
+| 38.4 | 32.4 | **A proposal's card**: **Drop**, **Edit**, **File It** | Same words; differs: with a part hidden, File and Edit and File are unavailable and Drop stays (15.9, T59) |
+| 38.5 | 32.5 | **"Left for you"** on the Teams screen (one call in `TeamsView`) | Same |
+| 38.6 | 32.6 | **The look-over turns**: the day's line and **Read Them**, each turn opening its conversation read-only | Same |
+| 38.7 | 32.7 | **A plan's item** | Same; a part hidden (T59) |
+| 38.8 | 32.8 | **A check's card**, its fields and the exact arguments the card carries | Same; a part hidden (T59), Allow widens (T58) |
+| 38.9 | 32.9 | **A proposed rule** | Same; a part hidden (T59) |
+| 38.10 | 32.10 | **The frame** of 37.9's and 36.14's cards | Same |
+
+Out of reach, a card teams add says "Needs your Mac"; a card of today's kinds asked in a team goes to the Outbox as today (T57). **Files**: `Needs/`, `Notifications/`; one call in `Teams/` (Left for you). **Tests**, failing without: the path for a worker, a lead and a watcher (PiModels); each card from a recorded card of each kind; a partial card refuses Allow on the phone and offers Deny; a notification of a team's card carries no question or argument; no new card kind goes to the Outbox. **Pictures**: Needs you with who asks and Answered for you (drawing D 3), a notification (drawing D 4), each card, a partial card. **Prerequisites**: 35, 32, 25.
+
+### 39: Work and Branches by team
+
+| Row | Mac row | On the phone | Same, or what differs and why |
+|---|---|---|---|
+| 39.1 | 33.1 | **Work's list menu** "List: <name>" at the top of the hub's Work tab | Same |
+| 39.2 | 33.2 | **Items named by list** | Same |
+| 39.3 | 33.3 | **New Item**, **Assign** and the owner's actions with `list` | Same; out of reach "Needs your Mac" (4.6: no Outbox for these) |
+| 39.4 | 33.4 | **From watcher** on an item | Same |
+| 39.5 | 33.5 | **The Branches page grouped by team** (`Board/`, its Branches page only) | Same |
+
+**Files**: `Work/`; `Board/`'s Branches page. **Tests**, failing without: the lists and their names from recorded events, the same as the Mac's (PiModels' `TeamLists`); each request carries `list`. **Pictures**: Work with three lists and its menu, Branches by team. **Prerequisites**: 35, 33's PiModels file.
+
+### 40: Pause All, loop notices, Rules and Notes by team, the Dashboard and Usage
+
+| Row | Mac row | On the phone | Same, or what differs and why |
+|---|---|---|---|
+| 40.1 | 34.2 | **Pause All** (a wide button on the Teams screen, drawing D 1), its confirmation; **Resume All** | Same words; differs: Resume All widens (T58) |
+| 40.2 | 34.7 | **Loop notices** on the Teams screen, with **Pause Both** | Same; the lead page's are 36.4's |
+| 40.3 | 34.8, 34.9 | **Rules and Notes by team** on the Board's Rules and Notes pages | Same words |
+| 40.4 | 34.11 | **The Dashboard's leads line** | Same |
+| 40.5 | 34.12 | **Usage by agent**, and the Dashboard's "<project> today" (drawing D 6) | Same figures and words |
+| 40.6 | 34.6 | **Releases** on the Work tab | Same |
+
+**Files**: `Teams/Lifecycle/`; `Usage/`, `Dashboard/`, `Board/`'s Rules and Notes pages; one call each in `Teams/` (Pause All, notices) and `Work/` (releases). **Tests**, failing without: spending rows that reconcile with the day (PiModels' `TeamSpend`); Pause All sends `scope: "all"`; a stale notice's refusal shown as worded. **Pictures**: Pause All and its confirmation, a loop notice, Rules and Notes by team, the Dashboard's day by agent (drawing D 6), Usage. **Prerequisites**: 35, 34, 21 to 24.
