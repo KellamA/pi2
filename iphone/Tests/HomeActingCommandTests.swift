@@ -120,7 +120,7 @@ struct HomeActingCommandTests {
         #expect(await request.confirm(in: session, attachedNow: nil, openResult: true, open: open) == nil)
         #expect(opened == [.conversation(12)])
         #expect(transport.sent.map(\.method) == ["projects.startFresh"])
-        #expect(transport.sent.first?.params == ["id": .string("p")])
+        #expect(transport.sent.first?.params == ["id": .string("p"), "conversation": .number(9), "orchestratorId": .string("o")])
 
         let renamed = HomeTestLines.project("p", "Demo").replacingOccurrences(of: #""orchestratorId":"o""#, with: #""orchestratorId":"different""#)
         transport.emit(#"{"event":"projects","projects":[\#(renamed)]}"#)
