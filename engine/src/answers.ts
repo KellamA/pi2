@@ -341,6 +341,12 @@ type DeviceRow = {
 	typed?: Typed;
 	/** The other texts it may carry past MAX_OTHER_FROM_A_DEVICE, each with its own bound (`typedRefusal`, #940). */
 	texts?: Texts;
+	/**
+	 * The only parameters it takes from a device, where its row names them (#1363): a request with any other is refused
+	 * before its handler, so that nothing a handler would ignore today (a repository, a path, another device) can be
+	 * read by it tomorrow.
+	 */
+	params?: readonly string[];
 };
 
 /** What a request's typed text is, for its refusal's words, and where it is in the parameters (as a `Texts` key). */
@@ -531,6 +537,15 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"files.preview": { why: "reading a text file the conversation links to, under its folder, not ignored by git, at most 256 KB; logged, since it copies a file out (4.4, 5.7)" },
 	"presented.picture": { why: "reading: a picture an agent presented, or a page's snapshot, as conversation.image is (#946); a phone is given a copy the Mac makes at its size, never the file (#1213)", reading: true },
 	"presented.list": { why: "reading: a conversation's presentations, as its transcript shows them, for the phone's card (#1213)", reading: true },
+	// #1363: one issue or pull request of a project's own repository read whole (its text, comments and checks), named by
+	// the project and its number alone, as the Mac reads one it opens; a device's at most GITHUB_READS_PER_MINUTE a minute
+	// (remote.ts), as files.preview's are counted. It writes nothing on GitHub, and on the Mac only the listing's cache.
+	"github.show": {
+		why: "reading one issue or pull request of the project's own repository whole, by the project and its number, as the Mac reads one it opens (#1363)",
+		reading: true,
+		params: ["projectId", "number", "pull"],
+		may: (params) => (params.pull === undefined || typeof params.pull === "boolean" ? "yes" : "no"),
+	},
 	// Messages, starts and stops.
 	submit: {
 		why: "a message, as the person sends one at the Mac",
@@ -768,6 +783,7 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	"github.refresh": [],
 	"github.sendBack": [],
 	"github.settle": [],
+	"github.show": [],
 	"github.unknown": [],
 	"inbox.answer": [],
 	"inbox.decide": [],
@@ -907,8 +923,7 @@ const MAC_ONLY: Record<string, string> = {
 	"devices.startAgain": "devices.*", // unpairs every device: the person's, at the Mac (#917)
 	// The side chat (projects.md 6.7): pi² Remote gets nothing of it in this version.
 	"sideChat.open": "the side chat is the Mac's for now",
-	// The handlers the table does not name, listed for the owner in #673's pull request.
-	"github.show": NOT_NAMED,
+	// The handlers the table does not name, listed for the owner in #673's pull request; github.show placed by #1363.
 	"settings.setAgentDefault": NOT_NAMED,
 };
 
@@ -932,6 +947,7 @@ export function deviceMay(method: string, params: Params, session: DeviceSession
 	if (!Object.hasOwn(FROM_A_DEVICE, method)) return "no";
 	const row = FROM_A_DEVICE[method]!;
 	if (session.path === "mailbox" && row.mailbox?.(params) !== true) return "no";
+	if (row.params !== undefined && Object.keys(params).some((key) => !row.params!.includes(key))) return "no";
 	return row.may?.(params, session) ?? "yes";
 }
 

@@ -25,7 +25,7 @@ struct WorkItemScreen: View {
     @State private var editing = false
     @State private var noteText = ""
     @State private var filling = false
-    /// The engine's words when it would not read the issue whole for the phone (`github.show`).
+    /// The engine's words when it did not read the issue whole for the phone (`github.show`).
     @State private var unread: String?
 
     var body: some View {
@@ -51,9 +51,13 @@ struct WorkItemScreen: View {
             .task(id: "\(itemID)|\(live)") { await fill() }
     }
 
-    /// The client is on the channel to the Mac, not on the store's last state.
+    /// The client is on the channel to the Mac, not on the store's last state; or in the demo, which answers as a Mac
+    /// does (`PullRequestSource.live` alike), so that the demo's closed issue is read whole there too (#1363).
     private var live: Bool {
-        if case .connected = session.connection { true } else { false }
+        switch session.connection {
+        case .connected, .demo: true
+        case .notPaired, .connecting, .outOfReach: false
+        }
     }
 
     @ViewBuilder
@@ -351,17 +355,17 @@ struct WorkItemScreen: View {
 
     /// Whether the screen asks the Mac to read an issue whole: on the channel, for one the list holds only briefly (a
     /// closed one) or not at all. The Mac also reads one again that is whole but was read over a minute ago; the phone
-    /// does not, since the engine takes `github.show` from the Mac alone (iphone.md 4.2 does not name it), and the
-    /// listing it already has is read again by Pull to Refresh and while the tab shows.
+    /// does not, since the engine counts a phone's reads (30 a minute, #1363), and the listing it already has is read
+    /// again by Pull to Refresh and while the tab shows.
     static func wantsWholeRead(_ listing: WorkListing, itemID: Int, live: Bool) -> Bool {
         guard listing.onGitHub, live, !listing.firstRead else { return false }
         return listing.item(itemID)?.partial ?? true
     }
 
-    /// What the screen says where an issue's text would be when the Mac would not read it whole for the phone, with
-    /// the engine's words.
+    /// What the screen says where an issue's text would be when the Mac did not read it whole for the phone, with the
+    /// engine's words: GitHub out of reach, an issue it does not have, or a phone that asked for more than 30 in a minute.
     static func unreadWords(_ refusal: String) -> String {
-        "Its text and comments were not read for this iPhone. Your Mac answered: “\(refusal.trimmingCharacters(in: .whitespacesAndNewlines))” Open it on GitHub, or on your Mac, to read them."
+        "Its text and comments were not read for this iPhone. Your Mac answered: “\(refusal.trimmingCharacters(in: .whitespacesAndNewlines))” Open it again to try again, or read it on GitHub or on your Mac."
     }
 
     #if DEBUG

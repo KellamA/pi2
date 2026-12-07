@@ -149,9 +149,9 @@ struct WorkTests {
 
     /// Found against a copy (#694's second part): an issue's screen asked `github.show` as it opened, while the app still
     /// showed the store's last state (refused there as "Your Mac can't be reached"), and again for every issue read over a
-    /// minute before, which the engine takes from the Mac alone ("This can be done only on the Mac, in the pi² app.").
-    /// Now it asks only on the channel, only for what the list holds briefly or not at all, and says the refusal where
-    /// the text would be.
+    /// minute before, which the engine then took from the Mac alone. Since #1363 a phone may send it, 30 a minute; the
+    /// screen still asks only on the channel, only for what the list holds briefly or not at all, and says the Mac's
+    /// words where the text would be when it did not read one.
     @Test func anIssueIsReadWholeOnlyOnTheChannelAndOnlyWhenTheListHoldsLess() throws {
         let ms = Date().timeIntervalSince1970 * 1000
         let event = try json("""
@@ -172,8 +172,8 @@ struct WorkTests {
         #expect(!WorkItemScreen.wantsWholeRead(.github(nil, project: "p-1", repository: "example/widgets"), itemID: 3, live: true))
         #expect(!WorkItemScreen.wantsWholeRead(.kept(try json(#"{"projects": {}}"#), project: "p-1"), itemID: 3, live: true))
 
-        #expect(WorkItemScreen.unreadWords("This can be done only on the Mac, in the pi² app.\n") ==
-            "Its text and comments were not read for this iPhone. Your Mac answered: “This can be done only on the Mac, in the pi² app.” Open it on GitHub, or on your Mac, to read them.")
+        #expect(WorkItemScreen.unreadWords("This phone asked for more than 30 issues or pull requests in a minute. Wait a minute, then try again.\n") ==
+            "Its text and comments were not read for this iPhone. Your Mac answered: “This phone asked for more than 30 issues or pull requests in a minute. Wait a minute, then try again.” Open it again to try again, or read it on GitHub or on your Mac.")
     }
 
     @Test func aChangeOnItsWayShowsAtOnce() throws {
@@ -222,6 +222,8 @@ struct WorkTests {
         // No folder of its own: the engine gives the same default an agent's `assign` gets, as from the Mac's Give.
         #expect(sent[3].params["worktree"] == nil && sent[3].params["confirmLimit"] == nil)
         #expect(sent[5].params["number"] as? Int == 600)
+        // By the project and the number alone, the two the engine's row takes from a phone (#1363).
+        #expect(Set(sent[5].params.keys) == ["projectId", "number"])
         #expect(sent[6].params["intent"] as? String == "merge:12")
         #expect(sent[6].params["happened"] as? Bool == false)
 
@@ -288,6 +290,27 @@ struct WorkTests {
         #expect(try await eventually { transport.sent.count == 2 })
         #expect(transport.sent.map(\.method) == ["projects.watch", "projects.watch"])
         #expect(transport.sent.map { $0.params["tabs"] as? [String] } == [["work"], []])
+    }
+
+    /// #1363: a phone may have an issue read whole, by the project and its number alone. In the demo, Demo site's closed
+    /// issue, listed in brief, is read whole into the listing, its text there, and the screen asks for it no more.
+    @Test func theDemoReadsAClosedIssueWhole() async throws {
+        let transport = try #require(DemoTransport.recorded())
+        transport.world.pace = 0.02
+        let session = AppSession()
+        session.start(transport, as: .demo)
+        let engine = session.engine
+        #expect(try await eventually { engine.projects.contains { $0.name == "Demo site" } && engine.extras["github"] != nil })
+        let site = try #require(engine.projects.first { $0.name == "Demo site" })
+        let closed = try #require(engine.workListing(site).items.first { $0.partial })
+        #expect(WorkItemScreen.wantsWholeRead(engine.workListing(site), itemID: closed.id, live: true))
+        #expect(await WorkRequests.show(engine, project: site.id, number: closed.id) == nil)
+        #expect(try await eventually { engine.workListing(site).item(closed.id)?.partial == false })
+        let whole = try #require(engine.workListing(site).item(closed.id))
+        #expect(!whole.text.isEmpty)
+        #expect(!WorkItemScreen.wantsWholeRead(engine.workListing(site), itemID: closed.id, live: true))
+        #expect(transport.world.asked.contains { $0.method == "github.show" && $0.refusal == nil })
+        #expect(transport.world.unanswered.isEmpty)
     }
 
     @Test func theDemoFilesAndChangesWorkAsTheEngineDoes() async throws {

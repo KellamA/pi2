@@ -1311,6 +1311,33 @@ function loggedSpent(device: string, now = Date.now()): void {
 }
 
 /**
+ * How many issues or pull requests a device may have read whole in a minute (#1363): each runs gh, a request to GitHub
+ * on the Mac's sign-in, so a device's are counted as its files shown are (`PREVIEWS_PER_MINUTE` in folders.ts), for a
+ * person opening them one by one, never a script reading a repository.
+ */
+export const GITHUB_READS_PER_MINUTE = 30;
+export const TOO_MANY_GITHUB_READS = `This phone asked for more than ${GITHUB_READS_PER_MINUTE} issues or pull requests in a minute. Wait a minute, then try again.`;
+/** When each device last had one read whole, the last minute's, by device, in `performance.now()`'s milliseconds. */
+const githubReadsBy = new Map<string, number[]>();
+
+/**
+ * Counts one `github.show` from `device`, or refuses it in words the phone shows when it asked for
+ * GITHUB_READS_PER_MINUTE in the last minute, as `previewCounted` counts files: before any of the work, whether it is
+ * then read or refused; one refused here is not counted. On a monotonic clock, so that a change of the Mac's clock
+ * neither holds a phone back nor gives it a new count.
+ */
+export function githubReadCounted(device: string, now = performance.now()): void {
+	for (const [id, times] of githubReadsBy) if (times.length === 0 || now - times.at(-1)! >= 60_000) githubReadsBy.delete(id);
+	const recent = (githubReadsBy.get(device) ?? []).filter((at) => now - at < 60_000);
+	if (recent.length >= GITHUB_READS_PER_MINUTE) {
+		githubReadsBy.set(device, recent);
+		throw new Error(TOO_MANY_GITHUB_READS);
+	}
+	recent.push(now);
+	githubReadsBy.set(device, recent);
+}
+
+/**
  * The answers whose picture bytes a device is sent as they are, unmasked and unsearched (#956), by the request that
  * fills them, never by a field's name or by how a string looks: `conversation.image`'s `data`, which the engine takes
  * from the entry's own image block (`imagesOf`, transcript.ts) and sends only once `isPicture` (attachments.ts) finds
@@ -1430,6 +1457,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
 	if (tellMe) pushes?.answerWanted(device.id, conversation);
 	try {
+		// An issue or pull request read whole runs gh, a request to GitHub: a device's are counted, as its files shown are (#1363).
+		if (method === "github.show") githubReadCounted(deviceId);
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
 		const result = await handler(params as Params, client);
