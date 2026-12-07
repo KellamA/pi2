@@ -1,6 +1,8 @@
 
 import EngineKit
 import Foundation
+import Observation
+import os
 import PiModels
 
 /// What became of a request an intent sent (docs/iphone.md 4.2, the mailbox column).
@@ -11,7 +13,7 @@ enum IntentDelivery: Equatable, Sendable {
     case kept
     /// The Mac, or what stands in for it, refused it: the engine's own words.
     case refused(String)
-    /// It could not be sent, and nothing kept it.
+    /// No confirmed delivery: nothing was sent, or pi² cannot tell where it went.
     case unreachable(String)
 }
 
@@ -42,13 +44,18 @@ struct IntentEngineCourier: IntentCourier {
     func message(_ text: String, to conversation: Int, steer: Bool) async -> IntentDelivery {
         // `submit` waits up to a minute for an engine that is not there; nothing is waiting to answer it.
         guard engine.status == .connected else { return .unreachable(IntentWords.unreachableNotSent) }
-        // The Mac's own call for a message to an orchestrator (`HubStrip.send`), with its request id and its retry.
+        // Submit keeps the outgoing chip and can retry with the same request ID. Its success doesn't say which
+        // transport answered, so only an uninterrupted transport proves which kind of success it was.
+        let changed = OSAllocatedUnfairLock(initialState: false)
+        let onThePhone = withObservationTracking {
+            engine.transport is CachedTransport
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
         switch await engine.submit(text, to: conversation, steer: steer) {
         case .sent:
-            // Kept only when the cache took it: the client is on it as the answer comes, since a change of transport
-            // fails a call still waiting and `submit` sends it again on the next. Not the connection's state, which can
-            // say out of reach while the client's line still goes to the Mac (#1254, item 126).
-            return engine.transport is CachedTransport ? .kept : .taken
+            if changed.withLock({ $0 }) { return .unreachable(IntentWords.submitTransportChanged) }
+            return onThePhone ? .kept : .taken
         case .refused:
             return .refused(engine.lastError ?? "The message was not sent.")
         case .unconfirmed:

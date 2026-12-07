@@ -12,6 +12,7 @@ enum IntentWords {
 
     /// The Mac cannot be reached and nothing on the phone stands in for it, so nothing was sent.
     static let unreachableNotSent = "Your Mac can’t be reached, so nothing was sent. Try again once your Mac is awake."
+    static let submitTransportChanged = "The connection changed, so pi² can’t tell whether your Mac got the message or it was kept on this iPhone. Check before sending it again."
     static let unreachableNeeds = "Your Mac can’t be reached, so pi² can’t say what needs you now. Try again once your Mac is awake."
 
     /// The Mac out of reach, as the start of a sentence: "Your Mac has been out of reach since 23:10", or without the
