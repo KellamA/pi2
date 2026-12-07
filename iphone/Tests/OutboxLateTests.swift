@@ -212,6 +212,26 @@ struct OutboxLateTests {
         #expect(try outbox.sendAgain(#require(outbox.shown.first)).parameters["requestId"] as? String == "r-unanswered")
     }
 
+    @Test func aRefusalDoesNotSettleASubmitLeftSendingByARestart() async throws {
+        let (store, outbox, folder) = open(StoreOutboxTests.Clock())
+        defer { try? folder.remove() }
+        var item = try outbox.add("submit", ["id": 9, "text": "Interrupted", "requestId": "r-interrupted"])
+        item.state = .sending
+        try store.setOutbox([item])
+        #expect(item.tries == 0, "pi² stopped before the attempt could come back unanswered")
+
+        let channel = MailboxTests.Courier(.refused("The conversation is archived."), mailbox: false)
+        let report = await outbox.send(through: channel)
+        #expect(channel.handed == [item.id])
+        #expect(report.notSent.isEmpty)
+        let drawn = try #require(outbox.shown.first)
+        #expect(drawn.state == .notKnown)
+        // A build before item 130 ignores the marker and uses only these exact words to recognize uncertainty.
+        let legacy = try JSONDecoder().decode(StateBefore.self, from: JSONEncoder().encode(drawn.state))
+        #expect(legacy == .notSent("Your Mac did not say whether it took this before it was too late. Check on your Mac before sending it again."))
+        #expect(try outbox.sendAgain(drawn).parameters["requestId"] as? String == "r-interrupted")
+    }
+
     /// The channel's courier with the client on no connection: `call` would refuse before it sends, so nothing left the
     /// phone, and the item is not counted as handed over with no answer (#1254, item 129): not sent once its day ends.
     @Test func theChannelsCourierCountsNothingWhenTheClientIsNotConnected() async throws {
