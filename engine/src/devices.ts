@@ -1631,7 +1631,7 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
  * if 200 newer entries of its device come within its minute, which that device's limits keep from happening in all but
  * a flood of refusals in different words (4.4); it is then on the next page, with its count, not lost.
  */
-async function logEntries(device: string | null, before: number | undefined, count = 200): Promise<DeviceLogEntry[]> {
+async function logEntries(device: string | null, before: number | undefined, count = 200, shown: (entry: DeviceLogEntry) => boolean = () => true): Promise<DeviceLogEntry[]> {
 	const stored = ((await harness.snapshot(DeviceLog, context))?.entries ?? []).map((entry) => ({ ...entry }));
 	for (const one of [...refusalsMade.values(), ...refusalsOwed]) {
 		if (one.more === 0) continue;
@@ -1642,7 +1642,7 @@ async function logEntries(device: string | null, before: number | undefined, cou
 	}
 	// Appends need not be in clock order, including across a flush. Preserve append order within a millisecond.
 	const entries = [...stored, ...pendingLog.map((entry) => ({ ...entry }))]
-		.filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before))
+		.filter((entry) => (device === null || entry.device === device) && (before === undefined || entry.at < before) && shown(entry))
 		.sort((a, b) => a.at - b.at);
 	// Finish the boundary millisecond, since the next page is strictly older. The 400-row ceiling can leave
 	// older ties unread in an exceptional burst; a device is limited to 60 logged requests run per minute.
@@ -1659,25 +1659,38 @@ async function logEntries(device: string | null, before: number | undefined, cou
 const THE_MACS_OWN: ReadonlySet<string> = new Set(["devices.acceptPresenceKey", "devices.refusePresenceKey"]);
 
 /**
- * A device's own entries as the device itself is shown them (`devices.selfLog`, `devices.self`; #1363): nothing in
- * them that it was not told. The Mac's own acts on it (`THE_MACS_OWN`) are left out. An entry the engine writes of its
- * own (`LOG_OWN`: a pairing, an attach or resume, a suspension, an offer of a Face ID key, a leave) keeps its method,
- * time, path and outcome, with the summary its method has with nothing named (a pairing taken back names the device it
- * had replaced) and no `why`: an attach refused for a presence signature no key made and one waiting on the Mac are
- * told the phone in the same words and logged in two (4.4), and a suspension's reason is the Mac's. Of a request, the
- * `why` stays only where it is the words the device was answered: a request handled in a session or from the mailbox
- * (`deviceRequest` and `requestFaulted` in remote.ts, which log `presence: true` and the answer itself, so that an
- * absent conversation and an open side chat read alike here as on the phone, #1313); a mailbox item refused before it
- * was opened (`checkRequestItem`, `presence: false`) may not have been answered at all (one taken before is not), so it
- * is shown without one.
+ * Whether a device is shown `entry` of its own log (`devices.selfLog`, `devices.self`; #1363), asked of every entry before
+ * the page is cut, so that what is left out moves no page's edge: nothing in what it is shown that it was not told. Left
+ * out: the Mac's own acts on it (`THE_MACS_OWN`); an entry the engine writes of its own (`LOG_OWN`: a pairing, an attach
+ * or resume, a suspension, an offer of a Face ID key, a leave) that was refused or failed, since such refusals are made
+ * one entry by the Mac's own reason (an attach no key signed and one whose key waits on the Mac are told the phone in
+ * the same words, 4.4), so their counts and times would tell apart what the phone was told was alike, and a pairing
+ * taken back names the device it replaced; and a request refused before it was opened (`checkRequestItem`, `presence:
+ * false`), whose reason the device may not have been told and by which it was grouped. Kept: what it did, and a request
+ * the engine answered (`deviceRequest` and `requestFaulted` in remote.ts, `presence: true`), grouped by the words it was
+ * answered.
+ */
+export function shownToTheDevice(entry: DeviceLogEntry): boolean {
+	if (THE_MACS_OWN.has(entry.method)) return false;
+	if (LOG_OWN.has(entry.method) && entry.method !== "unknown") return entry.outcome === "done";
+	return entry.presence;
+}
+
+/**
+ * A device's own entries as the device itself is shown them (#1363): those `shownToTheDevice` keeps, each with a summary
+ * the engine can vouch for, never the stored one, which an entry written before #1313 can hold an open side chat's
+ * title in: an entry of its own the summary its kind has with nothing named ("Paired", "Attached"), and a request its
+ * method's name, which the phone puts in words. A request keeps its `why`, the words the device was answered; an entry
+ * of the engine's own has none.
  */
 export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
 	const shown: DeviceLogEntry[] = [];
 	for (const entry of entries) {
-		if (THE_MACS_OWN.has(entry.method)) continue;
-		const { why, ...rest } = entry;
-		if (LOG_OWN.has(entry.method) && entry.method !== "unknown") shown.push({ ...rest, summary: summarize(entry.method, {}) });
-		else shown.push(entry.presence && why !== undefined ? { ...rest, why } : rest);
+		if (!shownToTheDevice(entry)) continue;
+		if (LOG_OWN.has(entry.method) && entry.method !== "unknown") {
+			const { why: _, ...rest } = entry;
+			shown.push({ ...rest, summary: summarize(entry.method, {}) });
+		} else shown.push({ ...entry, summary: loggedMethod(entry.method) });
 	}
 	return shown;
 }
@@ -3261,7 +3274,7 @@ export const deviceRequests: Record<string, (params: Params, client: Client) => 
 		const device = pairedDevice(client.device?.id);
 		if (device === undefined) throw new Error("Only a paired device asks this, of itself.");
 		const { id, name, model, system, build, pairedAt, lastSeenAt, lastPath } = device;
-		return { device: { id, name, model, system, build, pairedAt, lastSeenAt, lastPath }, log: toldTheDevice(await logEntries(id, undefined)) };
+		return { device: { id, name, model, system, build, pairedAt, lastSeenAt, lastPath }, log: toldTheDevice(await logEntries(id, undefined, 200, shownToTheDevice)) };
 	},
 	/**
 	 * `{ before? }`: `{ entries }`, a page of the asking device's own entries, newest first, as `devices.log` pages the
@@ -3272,7 +3285,7 @@ export const deviceRequests: Record<string, (params: Params, client: Client) => 
 		if (device === undefined) throw new Error("Only a paired device asks this, of itself.");
 		const before = params.before;
 		if (before !== undefined && (typeof before !== "number" || !Number.isFinite(before))) throw new Error("before must be a time");
-		return { entries: toldTheDevice(await logEntries(device.id, before)) };
+		return { entries: toldTheDevice(await logEntries(device.id, before, 200, shownToTheDevice)) };
 	},
 	"devices.forgetSelf": async (_params, client) => {
 		const device = pairedDevice(client.device?.id);

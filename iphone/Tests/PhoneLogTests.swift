@@ -57,6 +57,15 @@ struct PhoneLogTests {
         #expect(PhoneLogWords.what(merged, now: now) == "Merged #4", "a count of one is not said")
         #expect(PhoneLogWords.detail(merged, now: now).hasSuffix(" · at home · under Face ID · your Mac told you"))
         #expect(PhoneLogWords.path("direct") == "direct" && PhoneLogWords.path("elsewhere") == nil)
+        // A request comes by its method's name, which the phone puts in words; a method it has no words for, as it is.
+        let byMethod = PhoneLogEntry(at: at, path: "relay", method: "conversation.export", summary: "conversation.export", presence: true, outcome: "refused",
+                                     why: "Unknown conversation.", count: 2, lastAt: at, widens: nil)
+        #expect(PhoneLogWords.what(byMethod, now: now).hasPrefix("Exported a conversation · 2 times"))
+        let unnamed = PhoneLogEntry(at: at, path: "relay", method: "memory.add", summary: "memory.add", presence: true, outcome: "done",
+                                    why: nil, count: nil, lastAt: nil, widens: nil)
+        #expect(PhoneLogWords.label(unnamed) == "memory.add")
+        #expect(PhoneLogWords.label(PhoneLogEntry(at: at, path: "home", method: "pair", summary: "Paired", presence: false, outcome: "done",
+                                                  why: nil, count: nil, lastAt: nil, widens: nil)) == "Paired")
         let yesterday = PhoneLogWords.when(at - 86_400_000, now: now)
         #expect(yesterday != PhoneLogWords.when(at, now: now), "another day says its day")
         #expect(PhoneLogWords.footer.contains("never another device’s") && PhoneLogWords.footer.contains("adds nothing"))

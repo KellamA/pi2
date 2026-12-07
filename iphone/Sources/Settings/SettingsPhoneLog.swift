@@ -50,9 +50,56 @@ enum PhoneLogWords {
 
     /// The entry's summary, with how many times a refusal came within its minute and when the last did.
     static func what(_ entry: PhoneLogEntry, now: Date = Date()) -> String {
-        guard let count = entry.count, count > 1 else { return entry.summary }
-        return "\(entry.summary) · \(count) times, the last at \(when(entry.lastAt ?? entry.at, now: now))"
+        let words = label(entry)
+        guard let count = entry.count, count > 1 else { return words }
+        return "\(words) · \(count) times, the last at \(when(entry.lastAt ?? entry.at, now: now))"
     }
+
+    /// An entry in words. The Mac sends a request by its method's name, never the summary it stored, which an entry written
+    /// before #1313 could have an open side chat's title in; what the engine did of its own comes in words ("Paired").
+    static func label(_ entry: PhoneLogEntry) -> String {
+        guard entry.summary == entry.method else { return entry.summary }
+        return requests[entry.method] ?? entry.method
+    }
+
+    /// The requests a phone sends, in the words of the Mac's own log, with nothing of what they named.
+    static let requests: [String: String] = [
+        "submit": "Sent a message",
+        "continue": "Continued",
+        "abort": "Stopped a conversation",
+        "withdraw": "Took back a message",
+        "conversation.create": "Started a conversation",
+        "conversation.export": "Exported a conversation",
+        "conversation.rename": "Renamed a conversation",
+        "conversation.pin": "Pinned a conversation",
+        "conversation.archive": "Archived a conversation",
+        "conversation.unarchive": "Restored a conversation",
+        "conversation.delete": "Deleted a conversation",
+        "conversation.configure": "Changed a conversation’s settings",
+        "conversation.compact": "Summarised a conversation",
+        "conversation.reset": "Started a conversation afresh",
+        "conversation.fork": "Forked a conversation",
+        "conversation.retry": "Tried an answer again",
+        "conversation.edit": "Edited a message",
+        "inbox.decide": "Answered an approval",
+        "inbox.answer": "Answered a question",
+        "needs.answer": "Answered under Needs you",
+        "agents.save": "Changed an agent’s settings",
+        "agents.allowEverything": "Changed Allow everything",
+        "github.merge": "Merged a pull request",
+        "github.sendBack": "Sent back a pull request",
+        "work.create": "Filed work",
+        "work.act": "Acted on work",
+        "files.preview": "Showed a file",
+        "projects.create": "Made a project",
+        "projects.set": "Changed a project’s settings",
+        "schedules.save": "Saved a schedule",
+        "pushes.set": "Changed its notifications",
+        "pushes.follow": "Changed a Live Activity",
+        "settings.setAgentDefault": "Chose the default model for new agents",
+        "devices.forgetSelf": "Unpaired itself",
+        "unknown": "A request your Mac does not know",
+    ]
 
     /// The line under it: when, how it came, and whether Face ID opened it, and that the Mac told you if it widened.
     static func detail(_ entry: PhoneLogEntry, now: Date = Date()) -> String {

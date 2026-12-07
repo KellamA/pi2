@@ -4,7 +4,8 @@ import Foundation
 /// first, a page at a time by time (`before`), each entry in the shape the engine sends a device (`toldTheDevice`). The
 /// demo keeps no log of what was done in it, so it answers with a few entries of a phone paired three days ago, dated
 /// from now, of each kind the screen draws: done, refused in the words the phone was told, failed, a repeat counted, one
-/// that widened and that the Mac told the person of, and the pairing and an attach, as the engine writes them.
+/// that widened and that the Mac told the person of, and the pairing and an attach, as the engine sends them: a request
+/// by its method's name, what the engine did of its own in words, and no refused attach (`shownToTheDevice`).
 extension DemoScript {
     static let phoneLog: [String: DemoAnswer] = [
         "devices.selfLog": { request, world in
@@ -38,15 +39,15 @@ enum DemoPhoneLog {
         }
         return [
             entry(2, "attach", "Attached", path: "home"),
-            entry(14, "inbox.decide", "Answered an approval: once"),
-            entry(16, "submit", "Sent a message in “Plan the Friday walkthrough”"),
-            entry(48, "github.merge", "Merged #4 (Demo site)", widens: true),
-            entry(50, "agents.allowEverything", "Turned Allow everything on", outcome: "refused", why: "This can be done only on the Mac, in the pi² app.", count: 2),
-            entry(52, "files.preview", "Showed the file “docs/walkthrough.md” in “Write the walkthrough”"),
-            entry(65, "submit", "Sent a message", path: "mailbox", outcome: "refused", why: "Unknown conversation."),
-            entry(70, "settings.setAgentDefault", "Set the default model for new agents to demo/demo-1"),
+            entry(14, "inbox.decide", "inbox.decide"),
+            entry(16, "submit", "submit"),
+            entry(48, "github.merge", "github.merge", widens: true),
+            entry(50, "agents.allowEverything", "agents.allowEverything", outcome: "refused", why: "This can be done only on the Mac, in the pi² app.", count: 2),
+            entry(52, "files.preview", "files.preview"),
+            entry(65, "submit", "submit", path: "mailbox", outcome: "refused", why: "Unknown conversation."),
+            entry(70, "settings.setAgentDefault", "settings.setAgentDefault"),
             entry(24 * 60, "resume", "Resumed", path: "direct"),
-            entry(24 * 60 + 5, "work.act", "close work #3 (Demo project)", outcome: "failed", why: "That piece of work is closed already."),
+            entry(24 * 60 + 5, "work.act", "work.act", outcome: "failed", why: "That piece of work is closed already."),
             entry(3 * 24 * 60, "pair", "Paired", path: "home", presence: false),
         ]
     }
