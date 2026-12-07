@@ -34,6 +34,7 @@ struct SettingsView: View {
                 KeychainGroupsDebugSection()
                 #endif
                 generalSection(source).id("mac")
+                TeamsPreviewSection().id("teams")
                 chatSection(source).id("chat")
                 coauthorSection(source).id("commits")
                 moreSection.id("more")
