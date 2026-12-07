@@ -434,6 +434,23 @@ const tree = {
 	assert.equal((await effectiveSwitches("p1", tx)).fileWork, false);
 	assert.equal((await effectiveSwitches("p1")).fileWork, true);
 	step("given a commit, a read answers from what that commit holds; without one, from what was committed");
+
+	// Answering for the person (the owner's answer of 7 December 2026): the orchestrator's switch is its own alone, not one
+	// of the switches above a lead; a lead's holds where its own and every lead's between it and the top are on.
+	const answers = async (teamId: string, edit: (teams: TeamsDoc) => void) => {
+		const changed = new Map([...docs].map(([token, doc]) => [token, structuredClone(doc)]));
+		edit(changed.get(Teams));
+		return (await effectiveSwitches(teamId, commitOver(changed))).answerQuestions;
+	};
+	assert.equal(docs.get(Teams).projects.p1.answerQuestions, undefined);
+	assert.equal(await answers("p1", () => {}), false, "the orchestrator's, absent: off");
+	assert.equal(await answers("p1", (teams) => (teams.projects.p1!.answerQuestions = true)), true, "the orchestrator's on: on");
+	assert.equal(await answers(T2, () => {}), true, "a lead's on, with the orchestrator's off, holds");
+	assert.equal(await answers(T2, (teams) => (teams.projects.p1!.answerQuestions = false)), true, "the orchestrator's off is not above it");
+	assert.equal(await answers(T2, (teams) => (teams.projects.p1!.teams[T1]!.withoutAsking.answerQuestions = false)), false, "a lead's on, under a lead whose is off, does not hold");
+	assert.equal(await answers(T1, (teams) => (teams.projects.p1!.teams[T2]!.withoutAsking.answerQuestions = false)), true, "a lead under it changes nothing above");
+	assert.equal(await answers(T3, (teams) => (teams.projects.p1!.answerQuestions = true)), false, "a lead's own off: off");
+	step("answerQuestions: the orchestrator's is its own alone; a lead's holds where its own and every lead's above it, up to the top, are on");
 }
 
 // ---- News for a team
@@ -475,6 +492,7 @@ const tree = {
 	assert.deepEqual(Object.keys(event.projects), ["p1"], "only projects with a team record");
 	const row = event.projects.p1;
 	assert.equal(row.depth, 3);
+	assert.equal(row.answerQuestions, false, "the orchestrator's switch, absent: off");
 	assert.deepEqual(row.members, { web: T1, ui: T2, pixel: T3, api: T4, worker: T2 });
 	assert.deepEqual(
 		row.teams.map((one: any) => one.id),
@@ -495,6 +513,13 @@ const tree = {
 		],
 	);
 	for (const part of ["handoffs", "reports", "wakeups", "proposals", "answered"]) assert.equal(part in row, false, `${part} absent until its piece`);
+	docs.get(Teams).projects.p1.answerQuestions = true;
+	feature = await committed();
+	const turned = ((await feature.handlers!["teams.list"]!({})) as any).projects.p1;
+	assert.equal(turned.answerQuestions, true, "the orchestrator's switch on");
+	assert.equal(turned.teams[1].effective.answerQuestions, true);
+	delete docs.get(Teams).projects.p1.answerQuestions;
+	feature = await committed();
 	const { event: __, ...content } = event;
 	assert.deepEqual(await feature.handlers!["teams.list"]!({}), content, "teams.list answers the event's content");
 
@@ -508,7 +533,7 @@ const tree = {
 	assert.deepEqual(sent.projects.p1.handoffs, [{ id: "h1" }]);
 	assert.deepEqual(sent.projects.p1.teams[2].watcher, { why: ["it has the tool server Mail"] });
 	assert.equal(sent.projects.p1.teams[0].watcher, null);
-	assert.deepEqual(Object.keys(sent.projects.p1), ["depth", "teams", "members", "handoffs"]);
+	assert.deepEqual(Object.keys(sent.projects.p1), ["depth", "answerQuestions", "teams", "members", "handoffs"]);
 	watcherAgain();
 	await new Promise((resolve) => setTimeout(resolve, 20));
 	assert.equal(broadcasts.length, 1, "nothing changed: the event is not sent again");
@@ -744,6 +769,7 @@ try {
 	assert.deepEqual(Object.keys(shown.projects), [made.id]);
 	const row = shown.projects[made.id];
 	assert.equal(row.depth, 3);
+	assert.equal(row.answerQuestions, false, "the orchestrator's switch, absent: off; the lead's own still holds");
 	assert.deepEqual(row.members, { [scout]: web });
 	assert.deepEqual(
 		row.teams.map((one: any) => [one.id, one.lead, one.level, one.listNow, one.folderNow, one.effective.merge, one.effective.startAgents, one.effective.answerQuestions, one.watcher]),

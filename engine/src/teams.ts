@@ -52,7 +52,10 @@ export type Team = {
 	list: "above" | "own" | { owner: string; name: string };
 	/** Its own switches. What holds is these and every one above (15.7). */
 	withoutAsking: Record<TeamSwitch, boolean>;
-	/** Whether its reports wake the lead above. Absent: false (question 4 of 15.16). The person's alone, as `wakeOnReports` is. */
+	/**
+	 * Whether its reports wake the lead above at once. Absent: true (the owner's answer 4 of 15.16): a report wakes as a
+	 * sub-chat's report does today; false, it waits for the lead above's next turn. The person's alone, as `wakeOnReports` is.
+	 */
 	wakeAbove?: boolean;
 	/** Who looks over its proposals while it is a watcher (decision 3; piece 20 acts on it). Absent: "turn". */
 	lookOver?: "person" | "turn";
@@ -84,6 +87,11 @@ export type ProjectTeams = {
 	members: Record<string, string>;
 	/** By team id: what its lead has not been told yet (piece 14 delivers it). The top team's news is the project's own `news` (3.2). */
 	news: Record<string, News[]>;
+	/**
+	 * The orchestrator's switch to answer its own team's questions for the person (the owner's answer 6 of 15.16). Absent:
+	 * off. The person's alone; piece 16's request sets it, by the project's id; piece 13 reads it.
+	 */
+	answerQuestions?: boolean;
 };
 
 export type TeamsDoc = {
@@ -237,9 +245,10 @@ function switchesOf(view: View, id: string): Record<TeamSwitch, boolean> {
 	const own = project(view, projectId!).settings.withoutAsking;
 	const effective = {} as Record<TeamSwitch, boolean>;
 	for (const name of SWITCH_NAMES) effective[name] = own[name] === true && below.every((team) => teams[team]!.withoutAsking[name] === true);
-	// The project has no such switch (T15): the orchestrator never answers for the person; a lead, by its own and those
-	// of every team between it and the top.
-	effective.answerQuestions = below.length > 0 && below.every((team) => teams[team]!.withoutAsking.answerQuestions === true);
+	// The project's settings have no such switch: the orchestrator's is its own, in `pi2.teams` (the owner's answer 6), and
+	// it is not one of the switches above a lead (the owner's word of 7 December 2026, which corrects 15.7 and T15 as first
+	// merged). A lead's is its own and that of every lead between it and the top.
+	effective.answerQuestions = below.length === 0 ? view.teams.projects[projectId!]?.answerQuestions === true : below.every((team) => teams[team]!.withoutAsking.answerQuestions === true);
 	return effective;
 }
 
@@ -385,7 +394,8 @@ export async function teamName(teamId: string, tx?: Tx): Promise<string> {
 
 /**
  * What holds of each switch for team `teamId` (15.7): its own and every one above it, up to the project's. For the top
- * team, the project's switches, and `answerQuestions` off.
+ * team, the project's switches. `answerQuestions` is the orchestrator's own alone (off when absent), and a lead's its own
+ * and that of every lead between it and the top, the orchestrator's not among them (the owner's answer).
  */
 export async function effectiveSwitches(teamId: string, tx?: Tx): Promise<Record<TeamSwitch, boolean>> {
 	return switchesOf(await viewOf(tx), teamId);
@@ -538,6 +548,8 @@ export type TeamsPart = (typeof TEAMS_PARTS)[number];
 
 export type TeamsRow = {
 	depth: number;
+	/** The orchestrator's switch to answer its own team's questions for the person (15.3; the owner's answer 6). */
+	answerQuestions: boolean;
 	/** Every team not removed, in tree order: each team before the teams under it, siblings by when they were made. */
 	teams: TeamRow[];
 	members: Record<string, string>;
@@ -577,7 +589,7 @@ async function teamsEventOf(view: View): Promise<TeamsEvent> {
 			const { outsideTextIn: _, ...kept } = structuredClone(team);
 			rows.push({ ...kept, level: path(view, team.id).length - 1, listNow: listOf(view, team.id), folderNow: folderOf(view, team.id), effective: switchesOf(view, team.id), watcher: (await fillWatcher?.(team)) ?? null });
 		}
-		const row: TeamsRow = { depth: teams.depth ?? DEFAULT_DEPTH, teams: rows, members: structuredClone(teams.members) };
+		const row: TeamsRow = { depth: teams.depth ?? DEFAULT_DEPTH, answerQuestions: teams.answerQuestions === true, teams: rows, members: structuredClone(teams.members) };
 		for (const name of TEAMS_PARTS) {
 			const value = await parts.get(name)?.(projectId);
 			if (value !== undefined) row[name] = value;
