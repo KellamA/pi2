@@ -205,7 +205,7 @@ export const scratchPaths = (
 
 /** The line of the system prompt that names the folder. */
 export const describeScratch = (folder: string): string =>
-	`Your scratch folder is ${folder}, also in ${SCRATCH_VARIABLE} for every command: keep temporary files there rather than in /tmp or the working folder. A path you give a file tool may begin with $${SCRATCH_VARIABLE}, which stands for this folder, and the tool answers with the real path. It is this conversation's alone, kept between commands, and removed when the conversation is deleted.`;
+	`Your scratch folder is ${folder}, also in ${SCRATCH_VARIABLE} for every command: keep temporary files there rather than in /tmp or the working folder. A path you give a file tool may begin with $${SCRATCH_VARIABLE}, which stands for this folder, and the tool answers with the real path. It is this conversation's alone, kept between commands, and removed when the conversation is deleted. A restart of the Mac empties it too, so anything worth keeping longer belongs in the work list, a note, or the working folder.`;
 
 export const scratch: Feature = (host, engine: Engine | undefined) => {
 	// Without an engine (a test of what the tools say), there is no folder to name.
