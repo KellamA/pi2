@@ -243,15 +243,18 @@ final class Outbox {
 
     /// Writes an item that was not sent again, as a new one: a new id and a new date, the same request, at the end.
     @discardableResult
-    func sendAgain(_ id: String) throws -> OutboxItem {
+    func sendAgain(_ shown: OutboxItem) throws -> OutboxItem {
+        let id = shown.id
         guard let old = items.first(where: { $0.id == id }) else { throw StoreError("That is no longer in the Outbox.") }
         var params = old.parameters
         // A message the Mac refused, or that never left the phone, is a new message to the engine, so it needs a request
         // id of its own. One the Mac may have taken (`notKnown`) keeps its own: the engine finds a submission by it and
-        // does not take it twice, whichever way the first one came (#1254, item 128). The card can already show that
-        // state before a round has written it to disk.
+        // does not take it twice, whichever way the first one came. Trust uncertainty shown by the card even if the
+        // phone's clock moved back since it was drawn; also keep the id if the item became uncertain after the draw.
         let date = now()
-        if old.method == "submit", effectiveState(of: old, at: date) != .notKnown { params["requestId"] = UUID().uuidString }
+        if old.method == "submit", shown.state != .notKnown, effectiveState(of: old, at: date) != .notKnown {
+            params["requestId"] = UUID().uuidString
+        }
         let rest = items.filter { $0.id != id }
         switch OutboxItem.make(old.method, params, at: date) {
         case .success(let item):

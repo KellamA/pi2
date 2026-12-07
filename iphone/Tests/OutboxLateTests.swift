@@ -87,7 +87,7 @@ struct OutboxLateTests {
         #expect(outbox.notKnownCount == 1 && outbox.notSentCount == 0)
 
         // Sent again: a new item, the same message, the same request id.
-        let again = try outbox.sendAgain(message.id)
+        let again = try outbox.sendAgain(#require(outbox.shown.first))
         #expect(again.id != message.id)
         #expect(again.parameters["requestId"] as? String == "r-late")
         #expect(outbox.items.map(\.id) == [again.id])
@@ -121,6 +121,7 @@ struct OutboxLateTests {
     }
 
     /// The card can offer Send again from `shown` without `expire()` ever having written `.notKnown` to disk.
+    /// A correction to the phone's clock before the tap must not turn what was shown as uncertain into a new message.
     @Test(arguments: [false, true])
     func sendAgainKeepsTheRequestIDWhenOnlyTheCardShowsNotKnown(_ mailbox: Bool) async throws {
         let clock = StoreOutboxTests.Clock()
@@ -134,10 +135,13 @@ struct OutboxLateTests {
             channel.otherwise = .unreachable
             #expect(await outbox.send(through: channel).stopped != nil)
         }
+        let beforeCutoff = clock.date
         clock.advance(Self.day + Self.margin + 1)
-        #expect(outbox.shown.map(\.state) == [.notKnown])
-        #expect(outbox.items.first?.state == (mailbox ? .inMailbox(message.writtenAt) : .waiting))
-        let again = try outbox.sendAgain(message.id)
+        let drawn = try #require(outbox.shown.first)
+        #expect(drawn.state == .notKnown)
+        clock.date = beforeCutoff
+        #expect(outbox.shown.first?.state == (mailbox ? .inMailbox(message.writtenAt) : .waiting))
+        let again = try outbox.sendAgain(drawn)
         #expect(again.id != message.id && outbox.items.map(\.id) == [again.id])
         #expect(again.parameters["requestId"] as? String == "r-drawn")
     }
@@ -151,7 +155,7 @@ struct OutboxLateTests {
         clock.advance(Self.day + 1)
         outbox.expire()
         #expect(outbox.items.map(\.state) == [.notSent(message.tooLate)])
-        #expect(try outbox.sendAgain(message.id).parameters["requestId"] as? String != "r-never")
+        #expect(try outbox.sendAgain(#require(outbox.shown.first)).parameters["requestId"] as? String != "r-never")
     }
 
     // MARK: - Item 129: over the channel with no answer
@@ -186,7 +190,7 @@ struct OutboxLateTests {
         #expect(mac.handed == [lost.id], "nothing handed over past its day")
 
         // Sent again, the message keeps its request id: the engine takes it once if the first did arrive.
-        #expect(try outbox.sendAgain(lost.id).parameters["requestId"] as? String == "r-lost")
+        #expect(try outbox.sendAgain(#require(outbox.shown.first { $0.id == lost.id })).parameters["requestId"] as? String == "r-lost")
     }
 
     /// The channel's courier with the client on no connection: `call` would refuse before it sends, so nothing left the

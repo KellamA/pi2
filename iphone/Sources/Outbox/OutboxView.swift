@@ -116,7 +116,7 @@ struct OutboxCard: View {
             OutboxStateLine(state: item.state, widens: item.widens)
             if item.state.isSettled {
                 HStack(spacing: 12) {
-                    Button("Send again") { act { try outbox.sendAgain(item.id) } }
+                    Button("Send again") { act { try outbox.sendAgain(item) } }
                         .buttonStyle(.borderedProminent)
                     Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
                         .buttonStyle(.bordered)
