@@ -173,7 +173,33 @@ struct WorkTests {
         #expect(!WorkItemScreen.wantsWholeRead(.kept(try json(#"{"projects": {}}"#), project: "p-1"), itemID: 3, live: true))
 
         #expect(WorkItemScreen.unreadWords("This phone asked for more than 30 issues or pull requests in a minute. Wait a minute, then try again.\n") ==
-            "Its text and comments were not read for this iPhone. Your Mac answered: “This phone asked for more than 30 issues or pull requests in a minute. Wait a minute, then try again.” Open it again to try again, or read it on GitHub or on your Mac.")
+            "Its text and comments were not read for this iPhone. Your Mac answered: “This phone asked for more than 30 issues or pull requests in a minute. Wait a minute, then try again.” You can also read it on GitHub or on your Mac.")
+    }
+
+    @Test func tryAgainReadsTheSameIssueAfterARefusal() async throws {
+        let words = "Your Mac cannot reach GitHub now. Try again later."
+        let transport = WorkRecordingTransport(refusal: words)
+        let session = AppSession()
+        session.start(transport, as: .connected(.home))
+        #expect(try await eventually { session.engine.status == .connected })
+
+        var reads = WorkWholeReads()
+        #expect(reads.request(project: "p-1", item: 3, retry: true) == nil)
+        let opened = try #require(reads.request(project: "p-1", item: 3, retry: false))
+        let refused = await opened(session.engine)
+        #expect(refused == words)
+        reads.took(refused, project: "p-1", item: 3, cancelled: false)
+        #expect(reads.request(project: "p-1", item: 3, retry: false) == nil)
+        #expect(reads.request(project: "p-2", item: 3, retry: true) == nil)
+        #expect(reads.request(project: "p-1", item: 4, retry: true) == nil)
+        let retry = try #require(reads.request(project: "p-1", item: 3, retry: true))
+        #expect(await retry(session.engine) == words)
+        #expect(transport.sent.map(\.method) == ["github.show", "github.show"])
+        for request in transport.sent {
+            #expect(Set(request.params.keys) == ["projectId", "number"])
+            #expect(request.params["projectId"] as? String == "p-1")
+            #expect(request.params["number"] as? Int == 3)
+        }
     }
 
     @Test func aChangeOnItsWayShowsAtOnce() throws {

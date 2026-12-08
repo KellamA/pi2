@@ -80,12 +80,12 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
-import { shownToTheDevice, toldTheDevice } from "../src/devices.ts";
+import { GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
-import { GITHUB_READ_UNDER_WAY, githubExtraPages, githubFailedPages } from "../src/remote.ts";
-import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
+import { GITHUB_READ_UNDER_WAY, githubElapsedPages, githubExtraPages, githubShowFor } from "../src/remote.ts";
+import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { SIDE_CHAT_REFUSALS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
 import * as answers from "../src/answers.ts";
@@ -3888,10 +3888,19 @@ class App extends EngineClient {
 const KEY_IN_AN_ISSUE = "sk-ant-api03-aKeyShapedStringInAnIssue0123456789";
 const ghState = join(work, "gh-1363.json");
 const ghShim = join(work, "gh-1363");
-// With `<state>.diag` there, every gh fails saying what it holds, as gh says its own diagnostics.
+// With `<state>.diag` there, gh fails saying what it holds, optionally only for the command in `.diagCommand`.
 writeFileSync(
 	ghShim,
-	`#!/bin/sh\nif [ -f '${ghState}.diag' ]; then cat '${ghState}.diag' >&2; exit 1; fi\nif [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`,
+	`#!/bin/sh
+if [ -f '${ghState}.diag' ]; then
+  if [ ! -f '${ghState}.diagCommand' ] || [ "$1 $2" = "$(cat '${ghState}.diagCommand')" ]; then
+    cat '${ghState}.diag' >&2
+    exit 1
+  fi
+fi
+if [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi
+GH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
+`,
 	{ mode: 0o755 },
 );
 {
@@ -3911,7 +3920,13 @@ writeFileSync(
 		...issue, number, title: `An issue of ${count} comments`, url: `https://github.com/example/widgets/issues/${number}`, body: "Long.",
 		comments: Array.from({ length: count }, (_, i) => ({ id: `IC_${number}_${i}`, author: { login: "reader" }, body: `Comment ${i}.`, createdAt: at, url: `https://github.com/example/widgets/issues/${number}#c${i}` })),
 	});
-	writeFileSync(ghState, JSON.stringify({ repos: { "example/widgets": { defaultBranch: "main", labels: [], issues: [issue, commented(4, 950), commented(5, 100)], pulls: [pull], next: 8 } } }));
+	const open = { ...pull, number: 8, state: "OPEN", closedAt: null, mergedAt: null, mergeable: "MERGEABLE" };
+	const closed = { ...pull, number: 9, state: "CLOSED", mergedAt: null };
+	const conflict = { ...open, number: 10, mergeable: "CONFLICTING", baseRefName: "example-base" };
+	writeFileSync(ghState, JSON.stringify({ repos: {
+		"example/widgets": { defaultBranch: "main", labels: [], issues: [issue, commented(4, 950), commented(5, 100)], pulls: [pull, open, closed, conflict], next: 11 },
+		"example/unread": { defaultBranch: "main", labels: [], issues: [], pulls: [], next: 1 },
+	} }));
 }
 const ghCalls = (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line).args as string[]) : []);
 
@@ -4938,6 +4953,70 @@ try {
 	assert.ok(savedLine.endsWith(`agent forge: settings changed by the person from the paired device ${phone.id}: instructions: changed`), savedLine);
 	assert.ok(!engineLog.includes(phoneInstructions) && !engineLog.slice(savedFrom).includes("Alex's iPhone"), "neither the text nor the device's name");
 	await app.call("agents.save", { agent: { id: "forge", name: "Forge", instructions: forgeInstructions } });
+
+	const originalFolder = join(work, "readable-fixture");
+	const anotherFolder = join(work, "another-readable-fixture");
+	mkdirSync(originalFolder);
+	mkdirSync(anotherFolder);
+	const forge = () => app.events.agents?.agents?.find((agent: any) => agent.id === "forge");
+	const setFolders = async (folders: string[]) => {
+		await app.call("agents.save", { agent: { id: "forge", name: "Forge", readFolders: folders, description: "" } });
+		await app.until("the Mac's folder list", () => forge()?.description === "" && JSON.stringify(forge()?.readFolders) === JSON.stringify(folders));
+	};
+	const folderPhoneRefusals: unknown[] = [];
+	for (const candidate of [[originalFolder, anotherFolder], [], [anotherFolder]]) {
+		await setFolders([originalFolder]);
+		const before = structuredClone(forge());
+		const answer = await ask("agents.save", { agent: { id: "forge", name: "Forge", description: "Must not be written", readFolders: candidate } });
+		folderPhoneRefusals.push([answer.error, before.readFolders, forge().readFolders, forge().description]);
+	}
+	await setFolders([originalFolder]);
+	for (const [description, settings] of [["No list", {}], ["Same list", { readFolders: [originalFolder] }]] as const) {
+		assert.deepEqual((await ask("agents.save", { agent: { id: "forge", name: "Forge", description, ...settings } })).result, { id: "forge" });
+		await app.until("the phone saved another setting", () => forge()?.description === description);
+		assert.deepEqual(forge().readFolders, [originalFolder]);
+	}
+	const phoneCopy = (await ask("agents.duplicate", { id: "forge" })).result?.id;
+	assert.ok(phoneCopy);
+	const copiedByPhone = await app.until("the phone's duplicate", () => app.events.agents?.agents?.find((a: any) => a.id === phoneCopy));
+	await setFolders([]);
+	const projectAgent = { name: "Phone folder fixture", access: "read" };
+	const added = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, readFolders: [originalFolder] } });
+	const madeWithoutFolder = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, name: "Phone no folder fixture" } });
+	assert.ok(madeWithoutFolder.result?.id);
+	await app.until("the project agent without folders", () => app.events.agents?.agents?.some((a: any) => a.id === madeWithoutFolder.result.id));
+	assert.deepEqual({ saves: folderPhoneRefusals, make: added.error, wroteNewAgent: app.events.agents?.agents?.some((a: any) => a.name === projectAgent.name) }, {
+		saves: Array.from({ length: 3 }, () => [ONLY_ON_THE_MAC, [originalFolder], [originalFolder], ""]),
+		make: ONLY_ON_THE_MAC,
+		wroteNewAgent: false,
+	});
+	step("only the Mac adds, removes or replaces allowed folders; a phone may save other settings or make a project agent without them");
+
+	const folderTarget = madeWithoutFolder.result.id;
+	const targetName = "Phone no folder fixture";
+	const readFolderList = () => app.events.agents?.agents?.find((a: any) => a.id === folderTarget)?.readFolders;
+	await app.call("projects.set", { id: sideProject.id, settings: { withoutAsking: { makeAgents: true } } });
+	const askFolders = (read_folders: string[]) => app.call("submit", { id: sideProject.conversation, text: `/tool project_agents ${JSON.stringify({ action: "change", agent: targetName, settings: { read_folders }, why: "Device folders fixture" })}` });
+	await askFolders([originalFolder]);
+	const folderNeed = await app.until("the folder reach request", () => app.events.needs?.items?.find((item: any) => item.kind === "reach" && item.why === "Device folders fixture"));
+	const reachAnswer = { id: folderNeed.id, answer: { kind: "reach", allow: true } };
+	const phoneReach = await ask("needs.answer", reachAnswer);
+	if (phoneReach.error === undefined) await app.until("the unguarded phone approved the addition", () => readFolderList()?.length === 1);
+	const afterPhoneReach = structuredClone(readFolderList());
+	if (phoneReach.error !== undefined) await app.call("needs.answer", reachAnswer);
+	await app.until("the Mac approved the addition", () => readFolderList()?.length === 1);
+	await askFolders([]);
+	await app.until("the tool removed the folder", () => readFolderList()?.length === 0);
+	const folderChanges = await app.call("changes.list", { projectId: sideProject.id });
+	const removal = folderChanges.changes.find((change: any) => change.op?.id === folderTarget && change.op.fields?.some((field: any) => field.name === "readFolders" && field.after.length === 0));
+	assert.ok(removal, "the folder removal was recorded");
+	const phoneUndo = await ask("changes.undo", { id: removal.id });
+	if (phoneUndo.error === undefined) await app.until("the unguarded phone undid the removal", () => readFolderList()?.length === 1);
+	assert.deepEqual({ copy: copiedByPhone.readFolders, approval: [phoneReach.error, afterPhoneReach], undo: [phoneUndo.error, readFolderList()] }, {
+		copy: [], approval: [ONLY_ON_THE_MAC, []], undo: [ONLY_ON_THE_MAC, []],
+	});
+	step("a paired session cannot copy allowed folders, approve a folder addition or undo a folder removal");
+
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);
 	assert.match((await app.notice("widening", widened)).text, /^Alex's iPhone: usage\.setBudget/, "the Mac is told of a request that widens");
@@ -6747,7 +6826,7 @@ try {
 		// One read at a time for a device, and a read that fails charged for how long it ran (#1363's security read): Kai's
 		// read held in gh, a second of Kai's is refused at once (counted as one); the first, failed after four and a half
 		// seconds (the engine's clock is its own: no time can be handed it), counts 1 + 2 at least.
-		assert.deepEqual([githubFailedPages(1_999), githubFailedPages(2_000), githubFailedPages(4_500), githubFailedPages(1e9)], [0, 1, 2, GITHUB_READS_PER_MINUTE]);
+		assert.deepEqual([githubElapsedPages(1_999), githubElapsedPages(2_000), githubElapsedPages(4_500), githubElapsedPages(1e9)], [0, 1, 2, GITHUB_READS_PER_MINUTE]);
 		const unheld = readFileSync(ghState, "utf8");
 		writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "issue view 3 ", when: "before", name: "kai" } }));
 		const heldRead = askKai("github.show", { projectId: widgets.id, number: 3 });
@@ -6769,6 +6848,213 @@ try {
 		assert.ok(kaiLeft <= 30 - 1 - 1 - 2, `${kaiLeft} left: the held read, the one refused while it ran, and at least 2 for the time the first ran`);
 		assert.equal((await app.call("github.show", { projectId: widgets.id, number: 3 })).item.id, 3, "and the Mac is not counted");
 		step(`from the phone: an issue and a pull request of the project's own repository read whole, masked, unlogged; refused with a repository, an address, a path or arguments beside them, by mailbox, for a project with none, and past ${GITHUB_READS_PER_MINUTE} a minute`);
+
+		const replies: Record<string, unknown> = {};
+		const expected: Record<string, unknown> = {};
+		const checkPhone = (label: string, value: unknown, words: string) => {
+			replies[label] = value;
+			expected[label] = words;
+		};
+
+		// A successful PR read that returns no countable extra pages still spends its time charge. Hold the same gh
+		// stand-in, but use a clock we advance only when it has reached the gate, not a wait for elapsed wall time.
+		{
+			let now = performance.now();
+			const clock = () => now;
+			const reader = "held-success";
+			const release = `${ghState}.release.success`;
+			writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
+			githubReadCounted(reader, clock());
+			const read = githubShowFor(reader, async () => {
+				const { stdout } = await execFileAsync(ghShim, ["pr", "view", "7", "--repo", "example/widgets", "--json", "number"]);
+				return { pull: JSON.parse(stdout) };
+			}, clock);
+			try {
+				await until("the successful read held in gh", () => existsSync(`${ghState}.blocked.success`));
+				now += 4_500;
+			} finally {
+				writeFileSync(release, "");
+				writeFileSync(ghState, unheld);
+			}
+			assert.deepEqual(await read, { pull: { number: 7 } });
+			for (let left = GITHUB_READS_PER_MINUTE - 3; left > 0; left--) githubReadCounted(reader, clock());
+			let refusal: string | undefined;
+			try {
+				githubReadCounted(reader, clock());
+			} catch (error) {
+				refusal = (error as Error).message;
+			}
+			checkPhone("successful held read spends two extra reads by time", refusal, TOO_MANY_GITHUB_READS);
+		}
+
+		// Without a cached list, work.list propagates a read failure instead of falling back to the last list.
+		const unread = await app.call("projects.create", { folder: realpathSync(mkdtempSync(join(work, "unread-"))), name: "Unread repository" });
+		const setDiagnostic = (command: string, words: string) => {
+			writeFileSync(`${ghState}.diagCommand`, command);
+			writeFileSync(`${ghState}.diag`, words);
+		};
+		const clearDiagnostic = () => {
+			rmSync(`${ghState}.diag`);
+			rmSync(`${ghState}.diagCommand`);
+		};
+		setDiagnostic("issue list", diagnostic);
+		await app.call("github.attach", { projectId: unread.id, repository: "example/unread" });
+		await app.until("the fresh listing's failed read", () => {
+			const listing = app.events.github?.projects?.[unread.id];
+			return listing?.reading === false && listing?.error?.includes(diagnostic);
+		});
+		clearDiagnostic();
+
+		const changeRefused = "GitHub refused this change. Look on the Mac for why.";
+		const listRefused = "GitHub did not give your Mac this list. Look on the Mac for why.";
+		const unknownWords = "pi² could not tell whether GitHub took this change. Look at the repository before trying again.";
+		const addressAndPath = "https://ghe.internal.example/api from /Users/someone/.config/gh/hosts.yml";
+		const diffParams = { projectId: widgets.id, number: 8 };
+		const failedRows = [
+			["github.diff", diffParams, "pr diff", "error connecting to", "GitHub cannot be reached", GITHUB_TROUBLE.unreachable],
+			["github.refresh", { projectId: unread.id }, "issue list", "gh auth login required at", "gh is not signed in to GitHub", GITHUB_TROUBLE.signed_out],
+			["github.merge", diffParams, "pr merge", "GraphQL: a required review is missing at", "GitHub would not merge pull request #8", unknownWords],
+			["github.merge", diffParams, "pr view", "HTTP 403: cannot read at", "GitHub refused it", changeRefused],
+			["github.sendBack", { ...diffParams, reason: "Needs changes." }, "pr comment", "HTTP 403: cannot comment at", "GitHub refused it", unknownWords],
+			["github.attach", { projectId: unread.id, repository: "example/unread" }, "repo view", "HTTP 503 from", "gh cannot reach example/unread", GITHUB_TROUBLE.unclear],
+			["work.list", { projectId: unread.id }, "issue list", "rate limit at", "GitHub's rate limit is reached", GITHUB_TROUBLE.rate_limited],
+			["github.refresh", { projectId: unread.id }, "issue list", "HTTP 403: refresh refused at", "GitHub refused it", listRefused],
+			["work.list", { projectId: unread.id }, "issue list", "HTTP 403: list refused at", "GitHub refused it", listRefused],
+			["work.create", { projectId: widgets.id, title: "File this", text: "For the test." }, "issue create", "HTTP 403: cannot file at", "GitHub refused it", unknownWords],
+			["work.act", { projectId: widgets.id, id: 3, action: "reopen" }, "issue reopen", "HTTP 403: cannot reopen at", "GitHub refused it", unknownWords],
+		] as const;
+		for (const [method, params, command, prefix, macPrefix, words] of failedRows) {
+			const said = `${prefix} ${addressAndPath} (${method}).`;
+			const suffix = prefix.startsWith("gh auth login") ? ". The person can sign in with gh auth login." : prefix.startsWith("rate limit") ? ". Try again later." : "";
+			const macWords = `${macPrefix}: ${said}${suffix}`;
+			setDiagnostic(command, said);
+			try {
+				const from = engineLog.length;
+				const calls = ghCalls().length;
+				const reply = await ask(method, params);
+				checkPhone(`${method}: ${prefix}`, reply.error, words);
+				if (command === "pr view") assert.ok(!ghCalls().slice(calls).some((args) => args[1] === "merge"), "a refusal before the merge never starts its write");
+				if (reply.error === words) {
+					assert.doesNotMatch(JSON.stringify(reply), /ghe\.internal|\/Users\/someone/, method);
+					await until(`${method}'s own diagnostic in engine.log`, () => engineLog.slice(from).includes(macWords));
+					if (deviceLogged(method, params)) {
+						const own = (await app.call("devices.log", { device: phone.id })).entries as DeviceLogEntry[];
+						assert.ok(own.some((entry) => entry.method === method && entry.why === words), `${method}'s log entry matches the reply`);
+					}
+				}
+				await assert.rejects(app.call(method, params), (error: Error) => error.message === macWords, `${method} on the Mac`);
+			} finally {
+				clearDiagnostic();
+			}
+		}
+		const issues = (): { number: number; state: string; comments: unknown[] }[] => JSON.parse(readFileSync(ghState, "utf8")).repos["example/widgets"].issues;
+		const beforeCreate = issues().length;
+		setDiagnostic("issue view", `error connecting to ${addressAndPath} on read-back`);
+		try {
+			const reply = await ask("work.create", { projectId: widgets.id, title: "Filed before its read failed", text: "Once only." });
+			checkPhone("work.create fails while reading back the new issue", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		assert.equal(issues().length, beforeCreate + 1, "the issue was filed exactly once despite the failed reply");
+		const created = issues().at(-1)!;
+		const beforeClose = created.comments.length;
+		setDiagnostic("issue close", `HTTP 403: cannot close at ${addressAndPath}`);
+		try {
+			const reply = await ask("work.act", { projectId: widgets.id, id: created.number, action: "close", as: "done", text: "Finished once." });
+			checkPhone("work.act posts a comment before a later step is refused", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		const partlyClosed = issues().at(-1)!;
+		assert.equal(partlyClosed.comments.length, beforeClose + 1, "the comment was posted once");
+		assert.equal(partlyClosed.state, "OPEN", "but the issue was not closed");
+
+		const demoWorker = { provider: "demo", modelId: "demo-1" };
+		const worker = await app.call("projects.addAgent", { projectId: widgets.id, agent: { name: "Worktree check", access: "full", model: demoWorker } });
+		const assign = { projectId: widgets.id, id: created.number, action: "assign", agentId: worker.id, worktree: "main" };
+		const worktreeWords = "No worktree could be made for the sub-chat, so nothing was handed over. Look on the Mac for why.";
+		const worktreeReply = await ask("work.act", assign);
+		checkPhone("work.act cannot make a worktree", worktreeReply.error, worktreeWords);
+		await assert.rejects(app.call("work.act", assign), (error: Error) => error.message.startsWith("No worktree could be made for the sub-chat, so nothing was handed over: ") && error.message.includes(repoFolder));
+		assert.deepEqual(await byMailbox(phone, "work.act", assign), ["refused", ONLY_ON_THE_MAC], "assign is not a mailbox row");
+		if (worktreeReply.error === worktreeWords) {
+			assert.ok((await logOf(phone.id)).some((entry) => entry.method === "work.act" && entry.why === worktreeWords), "the devices' log keeps the fixed worktree refusal");
+			assert.ok((await ask("devices.selfLog")).result.entries.some((entry: DeviceLogEntry) => entry.method === "work.act" && entry.why === worktreeWords), "the phone's copy keeps the same fixed refusal");
+		}
+
+		// Old log entries may still have what gh or git said. Exact fixed words survive, not a prefix with more text.
+		const legacy = { at: 1, device: phone.id, path: "relay" as const, presence: true, outcome: "failed" as const, summary: "Old GitHub failure" };
+		const reasons = toldTheDevice([
+			{ ...legacy, method: "github.merge", why: `GitHub refused it: ${addressAndPath}` },
+			{ ...legacy, method: "work.act", why: `${worktreeWords} ${addressAndPath}` },
+			{ ...legacy, method: "github.sendBack", why: unknownWords },
+			{ ...legacy, method: "work.create", outcome: "done" },
+			{ ...legacy, method: "work.act", outcome: "refused", why: TOO_MANY_LOGGED },
+		]).map((entry) => entry.why);
+		checkPhone("old GitHub log entry", reasons[0], "Look on the Mac for why.");
+		checkPhone("old log entry mimicking a fixed refusal", reasons[1], "Look on the Mac for why.");
+		assert.deepEqual(reasons.slice(2, 4), [unknownWords, undefined], "exact fixed words and absent reasons are left alone");
+		checkPhone("a refused entry keeps the engine's own reason", reasons[4], TOO_MANY_LOGGED);
+
+		const invalidJson = `${addressAndPath} is not JSON`;
+		writeFileSync(`${ghState}.stdout`, invalidJson);
+		try {
+			const params = { projectId: unread.id };
+			const reply = await ask("github.refresh", params);
+			checkPhone("github.refresh with malformed JSON", reply.error, GITHUB_TROUBLE.unclear);
+			if (reply.error === GITHUB_TROUBLE.unclear) assert.doesNotMatch(JSON.stringify(reply), /ghe\.internal|\/Users\/someone/);
+			await assert.rejects(app.call("github.refresh", params), /JSON/);
+		} finally {
+			rmSync(`${ghState}.stdout`);
+		}
+		for (const [number, phoneWords, macWords] of [
+			[9, "This pull request is closed. It cannot be merged.", "Pull request #9 is closed, so it cannot be merged."],
+			[10, "This pull request conflicts with its base branch. Resolve the conflicts before merging.", "Pull request #10 cannot be merged: it conflicts with example-base."],
+		] as const) {
+			const params = { ...diffParams, number };
+			checkPhone(`merge #${number}`, (await ask("github.merge", params)).error, phoneWords);
+			await assert.rejects(app.call("github.merge", params), (error: Error) => error.message === macWords);
+		}
+		assert.deepEqual((await ask("github.merge", { ...diffParams, number: 7 })).result, {}, "a pull request already merged still succeeds");
+
+		// A write whose outcome is unknown calls for looking, not retrying. Settling it succeeds even when its
+		// background refresh fails. That failure reaches the phone in the listing alone, in fixed words.
+		const sendBack = { ...diffParams, reason: "Still needs changes." };
+		const connectionReset = `connection reset at ${addressAndPath}`;
+		setDiagnostic("pr comment", connectionReset);
+		const unknownFrom = engineLog.length;
+		const uncertain = await ask("github.sendBack", sendBack);
+		checkPhone("an uncertain write", uncertain.error, unknownWords);
+		if (uncertain.error === unknownWords) await until("engine.log keeps the uncertain write's original failure", () => engineLog.slice(unknownFrom).includes(connectionReset));
+		const { unknown } = await app.call("github.unknown", { projectId: widgets.id });
+		const intent = unknown.find((write: { summary: string }) => write.summary === "sending back pull request #8")?.intent;
+		assert.equal(typeof intent, "string", "the uncertain write is still offered for settlement");
+		clearDiagnostic();
+		const afterSettle = `gh auth login required at ${addressAndPath} (after github.settle)`;
+		setDiagnostic("issue list", afterSettle);
+		const settleFrom = remote.sessionLines.get(session)!.length;
+		assert.deepEqual((await ask("github.settle", { projectId: widgets.id, intent, happened: false })).result, {});
+		await app.until("the Mac keeps the failed refresh after settling", () => app.events.github?.projects?.[widgets.id]?.error?.includes(afterSettle));
+		await until("engine.log keeps the failed refresh after settling", () => engineLog.includes(`gh is not signed in to GitHub: ${afterSettle}. The person can sign in with gh auth login.`));
+		const settledEvent = await until("the phone's listing after settling", () => remote.sessionLines.get(session)!.slice(settleFrom).findLast((line) =>
+			line.event === "github" && line.projects?.[widgets.id]?.reading === false && line.projects[widgets.id].state === "signed_out",
+		));
+		checkPhone("github.settle's refresh event", settledEvent.projects[widgets.id].error, GITHUB_TROUBLE.signed_out);
+		assert.doesNotMatch(JSON.stringify(remote.sessionLines.get(session)!.slice(settleFrom)), /ghe\.internal|\/Users\/someone/);
+		clearDiagnostic();
+
+		// The repository check is a read. Refusing the local attachment must not sound like an uncertain GitHub write.
+		const local = await app.call("projects.create", { folder: realpathSync(mkdtempSync(join(work, "attach-"))), name: "Work before attaching" });
+		const title = "Left open in pi²";
+		const left = await app.call("work.create", { projectId: local.id, title });
+		const attach = { projectId: local.id, repository: "example/widgets" };
+		const openWork = `Close or move this project's open work first: #${left.id} “${title}”.`;
+		checkPhone("github.attach refuses open local work after checking the repository", (await ask("github.attach", attach)).error, openWork);
+		await assert.rejects(app.call("github.attach", attach), (error: Error) => error.message === openWork);
+
+		assert.deepEqual(replies, expected, "device GitHub replies, by row and kind");
+		step(`fixed device GitHub replies: ${Object.keys(expected).length} cases; the Mac keeps gh's words`);
 
 		// B. The default model for new agents: one the Mac offers now, or the model used last; logged, never notified.
 		eachRow.push(["settings.setAgentDefault", { model: null }]);

@@ -5,7 +5,7 @@ import type { Host } from "./extensions.ts";
 import type { Feature } from "./features.ts";
 import { type ProviderLimits, subscriptionWords, windowWords } from "./limits.ts";
 import { putNeed } from "./needs.ts";
-import { addNews, type LimitReading, type Project, Projects, type Start } from "./projects.ts";
+import { addNews, type LimitReading, type Project, Projects, type Start, switchHoldsIn } from "./projects.ts";
 import { RequestError } from "./requesterror.ts";
 import { Agents, Library, type ModelRef } from "./state.ts";
 import { installLimitAnswers } from "./projectlimitstarts.ts";
@@ -91,7 +91,7 @@ export function rememberReading(previous: readonly LimitReading[], next: LimitRe
 }
 
 function startKey(start: Start, model: AdmissionSite["model"], projectId: string): string {
-	return JSON.stringify([projectId, model?.provider, model?.modelId, start.kind, start.agentId, start.parent, start.chat, start.work, start.title, start.task, Object.entries(start.options).sort(([a], [b]) => a.localeCompare(b))]);
+	return JSON.stringify([projectId, model?.provider, model?.modelId, start.kind, start.agentId, start.parent, start.chat, start.work, start.list, start.title, start.task, Object.entries(start.options).sort(([a], [b]) => a.localeCompare(b))]);
 }
 
 export function confirmLimit(given: unknown): string | undefined {
@@ -130,7 +130,10 @@ export async function admit(start: Start, confirm: string | undefined, site: Adm
 	const approved = site.card ?? (matched ? token!.readings : []);
 	const blocked = uncovered(breaches, approved);
 	const notes = missing ? ["Plan limits: no reading of this plan's windows yet."] : [];
-	if (blocked === undefined || (start.by.kind === "agent" && site.card === undefined && project.settings.withoutAsking.passLimits)) {
+	const mayPass = blocked !== undefined && start.by.kind === "agent" && site.card === undefined &&
+		(await tx.doc(Library)).conversations[String(start.by.conversationId)]?.projectId === projectId &&
+		await switchHoldsIn(tx, start.by.conversationId, "passLimits");
+	if (blocked === undefined || mayPass) {
 		if (blocked !== undefined) for (const reading of breaches) notes.push(`Passed a project limit: ${reading.reason}.`);
 		return notes.length === 0 ? { ok: true } : { ok: true, note: notes.join("\n") };
 	}
@@ -149,12 +152,17 @@ export async function admit(start: Start, confirm: string | undefined, site: Adm
 	return { ok: false, limit };
 }
 
-/** Only report wakes call this, with the receiving conversation's actual model. No card, even with passLimits on. */
-export async function reportPastLimit(tx: Tx, projectId: string, conversationId: number): Promise<boolean> {
+/** What holds a wake for this receiving conversation, even with passLimits on. This never puts a card. */
+export async function wakePastLimit(tx: Tx, projectId: string, conversationId: number): Promise<LimitReading | null> {
 	const project = (await tx.doc(Projects)).projects[projectId];
-	if (project === undefined || project.deletedAt !== undefined || (project.settings.limits.planShare === null && project.settings.limits.dailySpend === null)) return false;
+	if (project === undefined || project.deletedAt !== undefined || (project.settings.limits.planShare === null && project.settings.limits.dailySpend === null)) return null;
 	const model = host?.features.some((feature) => feature.planLimits !== undefined) ? (await tx.doc(AgentDoc, conversationId as unknown as ConversationId)).model : undefined;
-	return (await readings(tx, project, model)).breaches.length > 0;
+	const first = (await readings(tx, project, model)).breaches[0];
+	return first === undefined ? null : { ...first, id: randomUUID() };
+}
+
+export async function reportPastLimit(tx: Tx, projectId: string, conversationId: number): Promise<boolean> {
+	return (await wakePastLimit(tx, projectId, conversationId)) !== null;
 }
 
 export const projectLimits: Feature = (wired, engine) => {

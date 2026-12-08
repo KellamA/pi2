@@ -23,6 +23,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, defineDoc, defineTool, type JsonObject, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
+import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { allProjects, inProject, type LimitReading, Projects, type Start, type SwitchName } from "./projects.ts";
@@ -32,6 +33,7 @@ import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { repeated } from "./requests.ts";
+import { checkDeviceReadFolders } from "./reach.ts";
 
 // ---- What is stored (3.9)
 
@@ -379,7 +381,7 @@ function checkStored(need: StoredNeed, answer: NeedAnswer): void {
  * An approval or `ask_user` question answers the call that waits on it, as `inbox.decide` and `inbox.answer` did. A
  * stored need is taken in one commit with what its kind's handler (`onAnswer`) does.
  */
-export async function claim(id: string, answer: NeedAnswer): Promise<AnswerResult> {
+export async function claim(id: string, answer: NeedAnswer, fromDevice = false): Promise<AnswerResult> {
 	if (wired === undefined || running === undefined) throw new Error("Needs you is not running");
 	if (wired.inbox.get(id) !== undefined) {
 		if (wired.inbox.take(id, (item) => inboxAnswer(item, answer)) === undefined) throw new Error(GONE);
@@ -393,6 +395,9 @@ export async function claim(id: string, answer: NeedAnswer): Promise<AnswerResul
 		const need = doc.items[id];
 		if (need === undefined) throw new Error(GONE);
 		checkStored(need, answer);
+		if (fromDevice && need.kind === "reach" && answer.kind === "reach" && answer.allow) {
+			for (const field of need.change.fields) if (field.name === "readFolders") checkDeviceReadFolders(field.before, field.after);
+		}
 		if (need.kind === "limit" && seen.kind === "limit" && answer.kind === "limit" && answer.start && need.limit.id !== seen.limit.id) {
 			throw new Error("The limit reading changed. Look at it again before allowing this start.");
 		}
@@ -718,9 +723,9 @@ export const needs: Feature = (host, engine) => {
 			 * `{ id, answer }`: answers an item of any kind with a `NeedAnswer`, through `claim`. `{}`, or `{ held: true, limit }`
 			 * when Start Anyway found the start past a limit its card did not cover, and the card stays with that reading.
 			 */
-			"needs.answer": async (params) => {
+			"needs.answer": async (params, connection) => {
 				if (typeof params.id !== "string") throw new Error("id must be the id of an item waiting");
-				return await claim(params.id, checkAnswer(params.answer));
+				return await claim(params.id, checkAnswer(params.answer), (connection as Client | undefined)?.device !== undefined);
 			},
 		},
 	};

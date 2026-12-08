@@ -24,7 +24,8 @@ import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { plainProviderError } from "./providererror.ts";
-import { headerOf } from "./reading.ts";
+import { readScope } from "./look.ts";
+import { headerOf, readForAgent } from "./reading.ts";
 import type { Access, AgentProfile, ModelRef } from "./state.ts";
 
 type SeesModel = Model<Api>;
@@ -150,7 +151,8 @@ export const pictureLook: Feature = (host: Host, engine: Engine) => {
 				);
 			}
 			// `read` itself opens each file, so look reaches only what it could read, with its kinds and size limits.
-			const opener = read ?? createReadTool();
+			const reader = (read ?? createReadTool()) as ToolRegistration;
+			const opener = await readScope(api, host.scratchFolder(), context) === undefined ? reader : readForAgent(reader, host.scratchFolder());
 			const pictures: { path: string; data: string; mimeType: string }[] = [];
 			const notes: string[] = [];
 			for (const path of paths) {

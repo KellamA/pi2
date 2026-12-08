@@ -82,6 +82,7 @@ const NAMED_ONLY: [keyof ReturnType<typeof agentValues>, string][] = [
 	["compactionTokens", "early summarizing"],
 	["codeMode", "code mode"],
 	["files", "reference files"],
+	["readFolders", "folders it may read"],
 	["setup", "set-up command"],
 ];
 

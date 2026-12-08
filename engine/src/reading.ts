@@ -17,8 +17,7 @@
 // - The result's `details` list the files for the conversation page, which shows one row naming them, and opens to a
 //   section per file (app/Web/transcript/tools.js).
 
-import { constants } from "node:fs";
-import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { basename } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration, wrapTool } from "@earendil-works/pi-durable";
@@ -26,8 +25,9 @@ import { type BinaryReader, LineScanner, ok } from "@earendil-works/pi-durable/e
 import { createReadTool } from "@earendil-works/pi-durable/tools";
 import { arr, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { Feature } from "./features.ts";
-import { locate, rootOf } from "./look.ts";
+import { locateReadPath, type ReadScope, readScope, rootOf } from "./look.ts";
 import { conversationScratch } from "./scratch.ts";
+import { checkedFile } from "./verifiedfile.ts";
 
 /** The most text one call shows, over all its files. */
 export const CALL_MAX_BYTES = 100 * 1024;
@@ -159,13 +159,18 @@ async function readMany(read: ReadOne, entries: Entry[], api: ToolExecutionApi, 
 				context.abortSignal?.throwIfAborted();
 				const result = await read({ path: entry.path, ...(entry.offset === undefined ? {} : { offset: entry.offset }), ...(entry.limit === undefined ? {} : { limit: entry.limit }) }, api, context);
 				const diagnostics = result.diagnostics ?? [];
-				const picture = (result.output ?? []).find((block) => block.type === "image") as (Block & { type: "image" }) | undefined;
+				const shownPicture = (result.output ?? []).find((block) => block.type === "image") as Read["image"];
+				// The picture wrapper may have replaced the image block with words for a text-only model.
+				const structured = result.structuredOutput as Partial<NonNullable<Read["image"]>> | undefined;
+				const picture = shownPicture ?? (structured?.type === "image" && typeof structured.data === "string" && typeof structured.mimeType === "string"
+					? { type: "image" as const, data: structured.data, mimeType: structured.mimeType } : undefined);
 				if (result.isError) notRead(diagnostics.map((d) => d.message).join(" ") || "It could not be read.");
 				else if (picture !== undefined) {
 					if (images >= MAX_IMAGES) notRead(`Not shown: one call shows at most ${MAX_IMAGES} images. Read it in another call.`);
 					else {
 						images++;
-						own.push(picture);
+						if (shownPicture !== undefined) own.push(shownPicture);
+						else for (const block of result.output ?? []) if (block.type === "text") own.push(block);
 						done.image = picture;
 						page.image = true;
 						const note = diagnostics.map((d) => d.message).join(" ");
@@ -256,48 +261,52 @@ function descriptorReader(file: FileHandle, path: string): BinaryReader {
 	};
 }
 
-const OPEN_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
-
-/** For a side chat alone, check each file before handing its descriptor to the resolved single-file reader. */
-export function readForSideChat<T extends ToolRegistration>(read: T, workspace: string): T {
+/** Check each name before handing its verified descriptor to the resolved single-file reader. */
+function confinedRead<T extends ToolRegistration>(read: T, workspace: string, agentScope?: (api: ToolExecutionApi, context: Context) => Promise<ReadScope | undefined>): T {
 	return {
 		...read,
-		description: `${read.description} Looks inside this conversation's folder or its scratch folder under $PI2_SCRATCH.`,
+		// Keep the ordinary declaration stable when switching access, so a cached prompt need not be rebuilt.
+		description: agentScope === undefined ? `${read.description} Looks inside this conversation's folder or its scratch folder under $PI2_SCRATCH.` : read.description,
 		execute: async (given, api, context) => {
 			const root = await rootOf(api, workspace, context);
+			const scope = await agentScope?.(api, context);
+			const scratch = () => conversationScratch(api.conversationId);
 			return await executeRead(async ({ path, offset, limit }, api, context) => {
-				const there = await locate(root, path, () => conversationScratch(api.conversationId), "read looks");
+				const there = await locateReadPath(root, path, scratch, agentScope === undefined ? undefined : scope ?? []);
 				if ("refused" in there) throw new Error(there.refused);
-				const checked = await lstat(there.real, { bigint: true });
-				if (!checked.isFile()) throw new Error(`"${path}" is not a regular file.`);
+				const openVerified = await checkedFile(there.real, path);
+				const shown = agentScope === undefined ? there.real : path;
 				const env = api.env;
 				if (env === undefined) throw new Error("No execution environment is configured");
 				const changed = () => new Error(`"${path}" changed before it could be read. Nothing from it was returned.`);
 				let file: FileHandle | undefined;
-				// Pi durable still formats the result. Its path resolver cannot choose what supplies the bytes.
+				// The formatter gets the agent's spelling for a Read files call; only the pinned environment can supply bytes.
 				const pinned = Object.assign(Object.create(env) as typeof env, {
 					absolutePath: async () => ok(there.real),
 					exists: async () => ok(true),
 					openBinaryReader: async (_path, _options, context) => {
 						context.abortSignal?.throwIfAborted();
 						if (file !== undefined) throw changed();
-						const opened = file = await open(there.real, OPEN_FLAGS);
-						const actual = await opened.stat({ bigint: true });
-						// Check the descriptor before reading. The realpath also catches a parent link that
-						// appeared before we got the checked identity; no bytes are ever read by that name.
-						if (!actual.isFile() || actual.dev !== checked.dev || actual.ino !== checked.ino ||
-							await realpath(there.real).catch(() => undefined) !== there.real) throw changed();
-						return ok(descriptorReader(opened, there.real));
+						file = await openVerified();
+						return ok(descriptorReader(file, shown));
 					},
 				} satisfies Partial<typeof env>);
 				try {
-					return await read.execute({ path: there.real, offset, limit }, { ...api, env: pinned }, context);
+					return await read.execute({ path: shown, offset, limit }, { ...api, env: pinned }, context);
 				} finally {
 					await file?.close().catch(() => undefined);
 				}
 			}, given as Args, api, context);
 		},
 	};
+}
+
+export function readForSideChat<T extends ToolRegistration>(read: T, workspace: string): T {
+	return confinedRead(read, workspace);
+}
+
+export function readForAgent<T extends ToolRegistration>(read: T, workspace: string): T {
+	return confinedRead(read, workspace, (api, context) => readScope(api, workspace, context));
 }
 
 /** The wrap of `read`: the library's tool for one `path`, and several files with `files`. */

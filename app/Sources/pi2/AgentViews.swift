@@ -1,3 +1,5 @@
+import BrowserKit
+import Darwin
 import MenuKit
 import PiModels
 import SwiftUI
@@ -63,6 +65,18 @@ struct AgentEditor: View {
     /// Called instead of leaving the page when the agent is deleted, when this page is shown inside another (the
     /// Agents tab of a project's board, #475). Nil on the window's own pages, which move away as before.
     var onDeleted: (() -> Void)? = nil
+    /// Tests supply a folder without opening a system panel.
+    var pickReadFolder: () -> String? = {
+        let picked = FilePanels.open("agent-read-folder", selecting: .folders) { panel in
+            panel.prompt = "Add"
+            panel.message = "Choose a folder this agent may read."
+        }?.first?.path
+        // Show the same spelling the engine will store, even while the grant is still a draft.
+        guard let picked else { return nil }
+        guard let real = picked.withCString({ realpath($0, nil) }) else { return picked }
+        defer { free(real) }
+        return String(cString: real)
+    }
 
     @State private var draft: AgentProfile?
     /// The saved agent the draft was last brought up to date with: what the person's edits are measured from.
@@ -340,6 +354,13 @@ struct AgentEditor: View {
                 }
                 .id(AgentSection.tools)
 
+                if AgentReadFolders.isVisible(access: agent.access) {
+                    ReadFoldersSection(folders: Binding(
+                        get: { draft.wrappedValue.readFolders ?? [] },
+                        set: { draft.wrappedValue.readFolders = $0 }
+                    ), pickFolder: pickReadFolder)
+                }
+
                 AllowEverythingSection(engine: engine, agentID: agentID)
                     .id(AgentSection.everything)
 
@@ -523,6 +544,37 @@ struct AgentEditor: View {
             } catch {
                 self.error = error.localizedDescription
             }
+        }
+    }
+}
+
+/// The folder picker is supplied by the editor so a fixture never opens a system panel.
+struct ReadFoldersSection: View {
+    @Binding var folders: [String]
+    let pickFolder: () -> String?
+
+    var body: some View {
+        Section {
+            Text("The conversation’s folder is always included.")
+                .foregroundStyle(.secondary)
+            ForEach(folders, id: \.self) { path in
+                HStack {
+                    Text(path).font(.body).lineLimit(1).truncationMode(.middle).help(path)
+                    Spacer()
+                    Button("Remove folder", systemImage: "minus.circle") {
+                        folders = AgentReadFolders.removing(path, from: folders)
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityLabel("Remove folder \(path)")
+                    .help("Remove this folder")
+                }
+            }
+            Button("Add Folder…", systemImage: "plus") {
+                folders = AgentReadFolders.adding(to: folders, pick: pickFolder)
+            }
+            .disabled(folders.count >= AgentReadFolders.limit)
+        } header: {
+            Text("Folders it may read")
         }
     }
 }

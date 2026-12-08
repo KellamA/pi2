@@ -10,7 +10,7 @@ import { isAbsolute, resolve } from "node:path";
 import { isPutAway } from "./archive.ts";
 import { giveWorktree, startedWords, titleOf } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
-import { addNews, allProjects, inProject, type LimitReading, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, type Start, type SwitchName, type Who } from "./projects.ts";
+import { addNews, allProjects, inProject, type LimitReading, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type SwitchName, type SwitchPermission, type Who } from "./projects.ts";
 import { admit, limitError, limitRefusal, rememberReading } from "./projectlimits.ts";
 import { onLimitAssignment } from "./projectlimitstarts.ts";
 import { recordWorkChange } from "./changes.ts";
@@ -110,7 +110,10 @@ export type GithubAssign = {
 	admit(tx: Tx, project: Project, item: WorkItem): Promise<{ ok: true; note?: string } | { ok: false; limit: LimitReading }>;
 	start(tx: Tx, project: Project, item: WorkItem, admitted: { note?: string }): Promise<NonNullable<WorkItem["takenBy"]>>;
 };
-export type GithubWriting = { call?: Call; confirmedSwitch?: SwitchName; assign?: GithubAssign };
+export type WorkGate = { site: string; list: string; permission?: SwitchPermission };
+
+const legacyList = (project: Project) => project.repository === null ? `pi2:${project.id}` : `gh:${project.repository.owner}/${project.repository.name}`;
+export type GithubWriting = { call?: Call; gate?: WorkGate; assign?: GithubAssign };
 
 /** What github.ts (#468) supplies for a project with a repository attached. */
 export type GithubWork = {
@@ -382,7 +385,7 @@ export function workTransition(before: WorkItem | null, id: number, action: Work
 type Launched = { holder: NonNullable<WorkItem["takenBy"]>; note?: string };
 type Runner = (tx: Tx, project: Project, item: WorkItem) => Promise<Launched | { limit: LimitReading }>;
 export type Call = { api: ToolExecutionApi; context: Context };
-type Write = { call?: Call; launch?: Runner; confirmedSwitch?: SwitchName; assign?: GithubAssign };
+type Write = { call?: Call; launch?: Runner; gate?: WorkGate; assign?: GithubAssign };
 
 /** The line of news for a change to a work item. */
 export const workNewsText = (item: Pick<WorkItem, "id" | "title">, action: string) => `Work #${item.id}: ${item.title.replace(/\s+/g, " ")} (${action}).`;
@@ -590,7 +593,7 @@ export function actedAnswer(action: Exclude<WorkAction, "assign">, item: WorkIte
  * kind of list expected; for an agent, its conversation current in the project, its access, its role, and the switch it
  * was asked about still the one that holds. Answers the project and the agents as stored.
  */
-export async function checkWriterIn(tx: Tx, projectId: string, by: Who, action: WorkAction, confirmedSwitch: SwitchName | undefined, onGithub: boolean): Promise<{ project: Project; agents: Record<string, AgentProfile> }> {
+export async function checkWriterIn(tx: Tx, projectId: string, by: Who, action: WorkAction, writing: { call?: Call; gate?: WorkGate }, onGithub: boolean): Promise<{ project: Project; agents: Record<string, AgentProfile> }> {
 	const current = liveProject((await tx.doc(Projects)).projects[projectId], projectId, true);
 	if ((current.repository !== null) !== onGithub) throw new Error("The project's work list changed. Look at it again.");
 	const meta = by.kind === "agent" ? (await tx.doc(Library)).conversations[String(by.conversationId)] : undefined;
@@ -600,8 +603,14 @@ export async function checkWriterIn(tx: Tx, projectId: string, by: Who, action: 
 	}
 	actor(current, by, action, meta?.access);
 	const gate = table[action].switch;
-	if (by.kind === "agent" && gate !== undefined && !current.settings.withoutAsking[gate] && confirmedSwitch !== gate) {
-		throw new Error("The project's permission changed. Ask the person before trying again.");
+	if (by.kind === "agent") {
+		const { call, gate: checked } = writing;
+		const site = await switchSiteIn(tx, projectId, by.conversationId, by.agentId, table[action].agent === "orchestrator", legacyList(current));
+		if (checked !== undefined && (site !== checked.site || checked.list !== legacyList(current))) throw new Error(PERMISSION_CHANGED);
+		if (gate !== undefined) {
+			if (call === undefined) throw new Error(PERMISSION_CHANGED);
+			await checkSwitchIn(tx, { conversationId: by.conversationId, task: String(call.api.taskId), call: call.api.callId }, gate, checked?.permission);
+		}
 	}
 	if (by.kind === "agent" && (agents[by.agentId] === undefined || agents[by.agentId]?.removedAt !== undefined)) throw new Error(`Unknown agent: ${by.agentId}`);
 	return { project: current, agents };
@@ -622,12 +631,12 @@ export async function syncWorkForInput(tx: Tx, id: ConversationId, meta: Meta | 
 
 function backendFor(engine: Engine, project: Project, writing: Write = {}): WorkBackend {
 	if (project.repository === null) return localWorkBackend(engine, writing);
-	const backend = githubWorkBackend(project, { call: writing.call, confirmedSwitch: writing.confirmedSwitch, assign: writing.assign });
+	const backend = githubWorkBackend(project, { call: writing.call, gate: writing.gate, assign: writing.assign });
 	if (backend === undefined) throw new Error("GitHub work is not available yet.");
 	return backend;
 }
 
-function localWorkBackend(engine: Engine, { call, launch, confirmedSwitch }: Write): WorkBackend {
+function localWorkBackend(engine: Engine, { call, launch, gate }: Write): WorkBackend {
 	const stored = async () => (await engine.harness().snapshot(Work, engine.context()))?.projects ?? {};
 	return {
 		list: async (project, { states }) => Object.values((await stored())[project.id]?.items ?? {}).map(readItem).filter((item) => states === undefined || states.includes(item.state)),
@@ -643,7 +652,7 @@ function localWorkBackend(engine: Engine, { call, launch, confirmedSwitch }: Wri
 					if (receipt.refused !== undefined) return { refused: receipt.refused };
 					if (receipt.item !== null) return readItem(retained(receipt.item));
 				}
-				const { project: current, agents } = await checkWriterIn(tx, project.id, by, action, confirmedSwitch, false);
+				const { project: current, agents } = await checkWriterIn(tx, project.id, by, action, { call, gate }, false);
 				const doc = await tx.doc(Work);
 				if (doc.projects[project.id] === undefined) doc.projects[project.id] = { items: {}, next: 1 };
 				const list = doc.projects[project.id]!;
@@ -735,6 +744,9 @@ async function plannedWorktree(project: Project, item: Pick<WorkItem, "id" | "ti
 	return { branch: branchForWork(item), ...(from === undefined ? {} : { from }) };
 }
 
+/** An assignment stopped before handing work over; git's reason may name a path on the Mac. */
+export class AssignmentWorktreeError extends Error {}
+
 type Reader = DocumentReader & { commit<T>(edit: (tx: Tx) => Promise<T>, context: Context): Promise<T> };
 
 const whoPerson: Who = { kind: "person" };
@@ -784,15 +796,17 @@ export const work: Feature = (host, engine) => {
 		const title = action === "assign" ? titleOf(stringOf(args, "title")) : undefined;
 		const confirm = action === "assign" ? stringOf(args, "confirmLimit") : undefined;
 		if (action === "assign") checkWorktreeArgs(args);
-		let confirmedSwitch: SwitchName | undefined;
+		const gate: WorkGate | undefined = by.kind === "agent" && call !== undefined ? {
+			list: legacyList(project),
+			site: await call.api.commit((tx) => switchSiteIn(tx, project.id, by.conversationId, by.agentId, row.agent === "orchestrator", legacyList(project)), call.context),
+		} : undefined;
 		if (by.kind === "agent" && call !== undefined && row.switch !== undefined) {
 			const what = action === "assign" ? `Start ${target!.name} on work #${id} “${before!.title}”?` : action === "file" ? `File work “${workTitle(stringOf(args, "title"))}”?` : `${action === "finish" ? "Finish" : "Close"} work #${id} “${before!.title}”?`;
-			const asks = inProject(by.conversationId)?.settings.withoutAsking[row.switch] === false;
 			const answer = await requireSwitch({ conversationId: by.conversationId, id: String(call.api.taskId), callId: call.api.callId, tool: "work", arguments: { action, ...(id === null ? {} : { id }), ...args }, ...call }, row.switch, what);
 			if (!answer.ok) throw new Error(answer.reason);
-			if (asks) confirmedSwitch = row.switch;
+			gate!.permission = answer;
 		}
-		if (target === undefined) return backendFor(engine, project, { call, confirmedSwitch }).apply(project, action, id, by, args);
+		if (target === undefined) return backendFor(engine, project, { call, gate }).apply(project, action, id, by, args);
 		const parent = project.conversation;
 		if (parent === null) throw new Error(NO_SUBMIT);
 		const context = call?.context ?? engine.context();
@@ -814,6 +828,7 @@ export const work: Feature = (host, engine) => {
 		let admittedEarly: { note?: string } | undefined;
 		if (plan !== undefined) {
 			const outcome = await writer.commit(async (tx: Tx): Promise<{ note?: string } | { limit: LimitReading } | { refused: string }> => {
+				await checkWriterIn(tx, project.id, by, action, { call, gate }, project.repository !== null);
 				const admitted = await admit(startOf(before!), confirm, { tx, model: agent.model, callId: call?.api.callId });
 				if (admitted.ok) return admitted.note === undefined ? {} : { note: admitted.note };
 				if (by.kind === "person") return { limit: admitted.limit };
@@ -825,12 +840,15 @@ export const work: Feature = (host, engine) => {
 			if ("refused" in outcome) throw new Error(outcome.refused);
 			admittedEarly = outcome;
 		}
-		const child = plan === undefined ? undefined : await writer.commit((tx: Tx) => newSubChat(tx, project, target, agent, named, parent), context);
+		const child = plan === undefined ? undefined : await writer.commit(async (tx: Tx) => {
+			await checkWriterIn(tx, project.id, by, action, { call, gate }, project.repository !== null);
+			return newSubChat(tx, project, target, agent, named, parent);
+		}, context);
 		if (plan !== undefined && child !== undefined) {
 			const reason = await giveWorktree(reader as Reader, child, plan.branch, plan.from, context);
 			if (reason !== undefined) {
 				await dropSubChat(reader as Reader, child, context);
-				throw new Error(`No worktree could be made for the sub-chat, so nothing was handed over: ${reason}`);
+				throw new AssignmentWorktreeError(`No worktree could be made for the sub-chat, so nothing was handed over: ${reason}`);
 			}
 		}
 		const launch: Runner = async (tx, current, item) => {
@@ -850,7 +868,7 @@ export const work: Feature = (host, engine) => {
 			},
 		};
 		try {
-			return await backendFor(engine, project, { launch, call, confirmedSwitch, assign }).apply(project, action, id, by, args);
+			return await backendFor(engine, project, { launch, call, gate, assign }).apply(project, action, id, by, args);
 		} catch (error) {
 			// The claim was refused, or the item was taken meanwhile: the sub-chat made for it is put away again (#596).
 			if (child !== undefined) await dropSubChat(reader as Reader, child, context);

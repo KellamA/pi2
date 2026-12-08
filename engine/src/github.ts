@@ -27,6 +27,7 @@
 // comment names, while the issue is in progress, waiting or blocked. Two takes at once cannot be one commit on GitHub:
 // each reads the issue again after its "Taken by", and the later one lets go ("Released") and is refused.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -38,7 +39,7 @@ import type { Engine, Feature } from "./features.ts";
 import { runOffThread } from "./offthread.ts";
 import { wireWorkState } from "./orchestrator.ts";
 import { limitError, limitRefusal } from "./projectlimits.ts";
-import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, type Start, type Who } from "./projects.ts";
+import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
 import {
 	type Call,
@@ -181,10 +182,24 @@ export function classify(code: unknown, killed: boolean, stderr: string, message
 	return new GhError("refused", said);
 }
 
+type WriteAttempt = { started: boolean };
+const writeAttempt = new AsyncLocalStorage<WriteAttempt>();
+
+/** The command runner marks the device request that started a write, even if the command never answers. */
+export function trackGithubWrites<T>(attempt: WriteAttempt, run: () => T): T {
+	return writeAttempt.run(attempt, run);
+}
+
+function githubWriteStarted(): void {
+	const attempt = writeAttempt.getStore();
+	if (attempt !== undefined) attempt.started = true;
+}
+
 /** Run `gh` (or `PI2_GH`) to its end, off the engine's thread, in `cwd`, never asking for input. */
-async function gh(args: string[], cwd: string): Promise<string> {
+async function gh(args: string[], cwd: string, writes = false): Promise<string> {
 	const program = process.env.PI2_GH || "gh";
 	const { GH_REPO: _, ...env } = commandEnvironment({ GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", NO_COLOR: "1", CLICOLOR: "0" });
+	if (writes) githubWriteStarted();
 	const { error, stdout, stderr } = await runOffThread(program, args, { cwd, env, timeout: GH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
 	if (error === null) return stdout;
 	throw classify(error.code, error.killed || error.signal !== null, stderr, error.message);
@@ -269,7 +284,17 @@ const ISSUE_BRIEF = "number,title,state,stateReason,labels,url,createdAt,updated
 const PULL_BRIEF = "number,title,url,headRefName,headRepositoryOwner,isCrossRepository,baseRefName,author,state,isDraft";
 
 const time = (value: string | null | undefined) => (value == null || value === "" ? null : Date.parse(value));
-const json = <T>(text: string): T => JSON.parse(text) as T;
+/** gh printed something other than JSON. Its parse error can quote what it printed. */
+export class GhOutputError extends SyntaxError {}
+
+function json<T>(text: string): T {
+	try {
+		return JSON.parse(text) as T;
+	} catch (error) {
+		if (error instanceof SyntaxError) throw new GhOutputError(error.message, { cause: error });
+		throw error;
+	}
+}
 
 // ---- Comments pi² posts
 
@@ -761,7 +786,8 @@ export function readListing(project: Project, force = false): Promise<void> {
 			listings[project.id] = { ...(listings[project.id] ?? {}), [name]: { readAt: began, fullAt, ...read } };
 			states.delete(project.id);
 			saveListings();
-			void reconcileAll(project);
+			// A listing can reconcile unrelated pending intents; none belongs to the request that triggered the read.
+			writeAttempt.exit(() => void reconcileAll(project));
 		} catch (error) {
 			engine?.log("could not read GitHub for project", project.id, error instanceof Error ? error.message : error);
 			if (error instanceof GhError && error.kind !== "refused") noteFailure(project, error);
@@ -821,41 +847,42 @@ async function perform(project: Project, kind: WriteKind, args: Record<string, u
 	const cwd = folderOf(project);
 	const n = String(args.number);
 	const list = (key: string) => ((args[key] as string[] | undefined) ?? []).join(",");
+	const change = (command: string[]) => gh(command, cwd, true);
 	switch (kind) {
 		case "issue.create": {
 			const labels = ((args.labels as string[] | undefined) ?? []).flatMap((label) => ["--label", label]);
-			const url = (await gh(["issue", "create", ...repo, "--title", String(args.title), "--body", String(args.body), ...labels], cwd)).trim().split("\n").at(-1)!;
+			const url = (await change(["issue", "create", ...repo, "--title", String(args.title), "--body", String(args.body), ...labels])).trim().split("\n").at(-1)!;
 			return { number: numberIn(url), url };
 		}
 		case "issue.comment":
 		case "pr.comment": {
-			const url = (await gh([kind === "pr.comment" ? "pr" : "issue", "comment", n, ...repo, "--body", String(args.body)], cwd)).trim().split("\n").at(-1)!;
+			const url = (await change([kind === "pr.comment" ? "pr" : "issue", "comment", n, ...repo, "--body", String(args.body)])).trim().split("\n").at(-1)!;
 			return { url };
 		}
 		case "issue.labels": {
 			const add = list("add");
 			const remove = list("remove");
-			await gh(["issue", "edit", n, ...repo, ...(add === "" ? [] : ["--add-label", add]), ...(remove === "" ? [] : ["--remove-label", remove])], cwd);
+			await change(["issue", "edit", n, ...repo, ...(add === "" ? [] : ["--add-label", add]), ...(remove === "" ? [] : ["--remove-label", remove])]);
 			return {};
 		}
 		case "issue.edit":
-			await gh(["issue", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)], cwd);
+			await change(["issue", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)]);
 			return {};
 		case "issue.close":
-			await gh(["issue", "close", n, ...repo, "--reason", String(args.reason)], cwd);
+			await change(["issue", "close", n, ...repo, "--reason", String(args.reason)]);
 			return {};
 		case "issue.reopen":
-			await gh(["issue", "reopen", n, ...repo], cwd);
+			await change(["issue", "reopen", n, ...repo]);
 			return {};
 		case "pr.create": {
-			const url = (await gh(["pr", "create", ...repo, "--head", String(args.head), "--base", String(args.base), "--title", String(args.title), "--body", String(args.body)], cwd)).trim().split("\n").at(-1)!;
+			const url = (await change(["pr", "create", ...repo, "--head", String(args.head), "--base", String(args.base), "--title", String(args.title), "--body", String(args.body)])).trim().split("\n").at(-1)!;
 			return { number: numberIn(url), url };
 		}
 		case "pr.edit":
-			await gh(["pr", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)], cwd);
+			await change(["pr", "edit", n, ...repo, "--title", String(args.title), "--body", String(args.body)]);
 			return {};
 		case "pr.merge":
-			await gh(["pr", "merge", n, ...repo, "--merge"], cwd);
+			await change(["pr", "merge", n, ...repo, "--merge"]);
 			return {};
 	}
 }
@@ -943,7 +970,7 @@ async function settlePending(project: Project, intent: Intent, failure?: GhError
 			throw failure ?? error;
 		}
 		await mark(project, intent.id, "unknown");
-		throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
+		throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure ?? error });
 	}
 	if (found !== undefined) {
 		await mark(project, intent.id, "done", found.result);
@@ -958,7 +985,7 @@ async function settlePending(project: Project, intent: Intent, failure?: GhError
 		return run(project, intent);
 	}
 	await mark(project, intent.id, "unknown");
-	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)));
+	throw new UnknownWrite(unknownWords(String(intent.args.summary ?? intent.action)), { cause: failure });
 }
 
 /** Make the intent's write, and mark it by how it went. */
@@ -980,12 +1007,13 @@ async function run(project: Project, intent: Intent): Promise<unknown> {
  * Write to GitHub through intent `id` (3.11): recorded, made, marked. Found done already, it answers what it made; found
  * pending, it is looked for first; found unknown, nothing is written and the call is told so.
  */
-async function write(project: Project, id: string, kind: WriteKind, args: Record<string, unknown>): Promise<unknown> {
+async function write(project: Project, id: string, kind: WriteKind, args: Record<string, unknown>, check?: (tx: Tx, entry: GithubDoc["projects"][string]) => Promise<void>): Promise<unknown> {
 	return locked(id, async () => {
 		const prior = await commit(async (tx) => {
 			const entry = await entryIn(tx, project);
 			const intent = entry.intents[id];
 			if (intent === undefined || intent.state === "failed") {
+				await check?.(tx, entry);
 				entry.intents[id] = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
 				return undefined;
 			}
@@ -1017,7 +1045,7 @@ async function ensureLabels(project: Project): Promise<void> {
 	const cwd = folderOf(project);
 	const have = new Set(json<{ name: string }[]>(await gh(["label", "list", "--repo", name, "--limit", "200", "--json", "name"], cwd)).map((label) => label.name));
 	for (const [label, { color, description }] of Object.entries({ ...AGENT_LABEL, ...STATUS_LABELS, ...TIER_LABELS })) {
-		if (!have.has(label)) await gh(["label", "create", label, "--repo", name, "--color", color, "--description", description, "--force"], cwd);
+		if (!have.has(label)) await gh(["label", "create", label, "--repo", name, "--color", color, "--description", description, "--force"], cwd, true);
 	}
 	labelled.add(name);
 }
@@ -1103,17 +1131,32 @@ function backend(writing: GithubWriting) {
 }
 
 async function applyOnGithub(given: Project, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubWriting): Promise<WorkItem> {
-	const { call, confirmedSwitch, assign } = writing;
+	const { call, assign } = writing;
 	if (call !== undefined) {
 		const receipt = await workReceiptOf(call);
 		if (receipt?.refused !== undefined) throw new Error(receipt.refused);
 		if (receipt?.item != null) return receipt.item;
 	}
-	const { project, agents } = copy(await commit(async (tx) => copy(await checkWriterIn(tx, given.id, by, action, confirmedSwitch, true))));
+	const checkWriter = async (tx: Tx) => {
+		const live = await checkWriterIn(tx, given.id, by, action, writing, true);
+		if (by.kind === "agent" && !sameRepository(repositoryOf(live.project), repositoryOf(given))) throw new Error(PERMISSION_CHANGED);
+		return live;
+	};
+	const { project, agents } = copy(await commit(async (tx) => copy(await checkWriter(tx))));
 	const names = (agentId: string) => agents[agentId]?.name ?? agentId;
 	const keys = keysOf(project, call?.api.callId ?? randomUUID());
 	const step = keys.step;
 	const base = { call: keys.call, by };
+	const checkIntent = async (tx: Tx, entry: GithubDoc["projects"][string]) => {
+		// The durable first intent admits this call, not the next call. Finish its bookkeeping even if the switch turns off.
+		if (!Object.values(entry.intents).some((intent) => intent.args.call === keys.call)) {
+			await checkWriter(tx);
+			return;
+		}
+		const live = (await tx.doc(Projects)).projects[project.id];
+		if (live?.repository == null || live.deletedAt !== undefined || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
+		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+	};
 	await readMirror();
 	const resuming = Object.values(intentsOf(project)).some((intent) => intent.args.call === keys.call);
 	await ensureLabels(project);
@@ -1125,12 +1168,12 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	const after = workTransition(before, number ?? 1, action, by, args, Date.now(), action === "assign" ? { agentId: "", conversationId: 0 } : undefined);
 	const text = typeof args.text === "string" ? args.text : undefined;
 	const comment = async (key: string, role: string, said: string, extra: Record<string, unknown> = {}) =>
-		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra });
+		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra }, role === "release" && (key === "lost" || key === "letgo") ? undefined : checkIntent);
 	const labels = async (state: WorkState | null, tier?: WorkItem["tier"], extra: string[] = []) => {
 		const now = await viewIssue(project, number!);
 		const change = labelChange((now.labels ?? []).map((label) => label.name), state, tier, extra);
 		if (change.add.length === 0 && change.remove.length === 0) return;
-		await write(project, step(`labels:${state}:${tier}`), "issue.labels", { ...base, number, ...change, summary: `labelling #${number}` });
+		await write(project, step(`labels:${state}:${tier}`), "issue.labels", { ...base, number, ...change, summary: `labelling #${number}` }, checkIntent);
 	};
 	/** "Worker, in conversation 146", or "the person": who did it, as the tool's one-line comments say. */
 	const whoDid = by.kind === "agent" ? `${names(by.agentId)}, in conversation ${by.conversationId}` : "the person";
@@ -1141,7 +1184,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		case "file": {
 			// An agent's issue carries the `agent` label, as scripts/issue's do (#604).
 			const labelsOf = ["backlog", ...(by.kind === "agent" ? ["agent"] : []), ...(after.tier === null ? [] : [tierLabel(after.tier)])];
-			const made = (await write(project, step("create"), "issue.create", { ...base, title: publicText(after.title), body: compose(project, by, after.text, step("create")), labels: labelsOf, summary: `filing “${short(after.title)}”` })) as { number: number };
+			const made = (await write(project, step("create"), "issue.create", { ...base, title: publicText(after.title), body: compose(project, by, after.text, step("create")), labels: labelsOf, summary: `filing “${short(after.title)}”` }, checkIntent)) as { number: number };
 			number = made.number;
 			break;
 		}
@@ -1189,6 +1232,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 						const stored = entry.intents[claimKey]!;
 						const now = stored.args.holder as NonNullable<Parsed["holder"]>;
 						if (now.conversationId !== null) return;
+						await checkWriter(tx);
 						const started = await assign!.start(tx, project, before!, { note: (stored.args.admitted as string | undefined) ?? admittedNote });
 						stored.args.holder = started;
 					}, call);
@@ -1230,13 +1274,13 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			// A closed issue has no status label (#604). One a merge closed already is not closed again.
 			await labels(after.state);
 			const now = await viewIssue(project, number!);
-			if (now.state.toUpperCase() !== "CLOSED") await write(project, step("close"), "issue.close", { ...base, number, reason: done ? "completed" : "not planned", summary: `closing #${number}` });
+			if (now.state.toUpperCase() !== "CLOSED") await write(project, step("close"), "issue.close", { ...base, number, reason: done ? "completed" : "not planned", summary: `closing #${number}` }, checkIntent);
 			break;
 		}
 		case "reopen": {
 			await labels("open");
 			const now = await viewIssue(project, number!);
-			if (now.state.toUpperCase() === "CLOSED") await write(project, step("reopen"), "issue.reopen", { ...base, number, summary: `reopening #${number}` });
+			if (now.state.toUpperCase() === "CLOSED") await write(project, step("reopen"), "issue.reopen", { ...base, number, summary: `reopening #${number}` }, checkIntent);
 			break;
 		}
 		case "note":
@@ -1249,7 +1293,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			const tail = MARKER.exec(body)?.[0];
 			const edited = publicText(`${head}${after.text}${tail === undefined ? "" : `\n\n${tail}`}`);
 			const title = publicText(after.title);
-			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` });
+			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` }, checkIntent);
 			break;
 		}
 		case "classify":
@@ -1307,16 +1351,25 @@ async function defaultBranch(project: Project): Promise<string> {
 	return name;
 }
 
+/** A reason not to merge that we know from a structured pull request field, not from gh's diagnostic. */
+export class MergeBlocked extends Error {
+	readonly kind: "closed" | "conflicting";
+	constructor(kind: "closed" | "conflicting", message: string) {
+		super(message);
+		this.kind = kind;
+	}
+}
+
 /** Merge pull request `number` (`gh pr merge --merge`), refusing one that cannot be merged, with GitHub's reason. */
-async function mergePull(project: Project, number: number, key: string, by: Who): Promise<PullRequest> {
+async function mergePull(project: Project, number: number, key: string, by: Who, check?: (tx: Tx) => Promise<void>): Promise<PullRequest> {
 	const pull = await viewPull(project, number);
-	if (pull.state.toUpperCase() === "CLOSED") throw new Error(`Pull request #${number} is closed, so it cannot be merged.`);
+	if (pull.state.toUpperCase() === "CLOSED") throw new MergeBlocked("closed", `Pull request #${number} is closed, so it cannot be merged.`);
 	if (pull.state.toUpperCase() !== "MERGED") {
-		if (pull.mergeable === "CONFLICTING") throw new Error(`Pull request #${number} cannot be merged: it conflicts with ${pull.baseRefName}.`);
+		if (pull.mergeable === "CONFLICTING") throw new MergeBlocked("conflicting", `Pull request #${number} cannot be merged: it conflicts with ${pull.baseRefName}.`);
 		try {
-			await write(project, key, "pr.merge", { by, number, role: "merge", summary: `merging pull request #${number}` });
+			await write(project, key, "pr.merge", { by, number, role: "merge", summary: `merging pull request #${number}` }, check);
 		} catch (error) {
-			if (error instanceof GhError && error.kind === "refused") throw new Error(`GitHub would not merge pull request #${number}: ${error.said}`);
+			if (error instanceof GhError && error.kind === "refused") throw new Error(`GitHub would not merge pull request #${number}: ${error.said}`, { cause: error });
 			throw error;
 		}
 	}
@@ -1500,11 +1553,20 @@ async function pull(project: Project, action: PullAction, by: Who, args: Record<
 	} else if (action === "merge") {
 		const n = number();
 		const pr = await viewPull(project, n);
-		if (pr.state.toUpperCase() === "OPEN" && by.kind === "agent") {
-			const answer = await requireSwitch({ conversationId: by.conversationId, id: String(call.api.taskId), callId: call.api.callId, tool: "work", arguments: { action, id: n }, api: call.api, context: call.context }, "merge", `Merge pull request #${n} “${pr.title}”?`);
-			if (!answer.ok) throw new Error(answer.reason);
+		let check: ((tx: Tx) => Promise<void>) | undefined;
+		if (by.kind === "agent") {
+			const site = await call.api.commit((tx) => switchSiteIn(tx, project.id, by.conversationId, by.agentId, true), call.context);
+			const task = String(call.api.taskId);
+			const answer = pr.state.toUpperCase() === "OPEN" ? await requireSwitch({ conversationId: by.conversationId, id: task, callId: call.api.callId, tool: "work", arguments: { action, id: n }, api: call.api, context: call.context }, "merge", `Merge pull request #${n} “${pr.title}”?`) : undefined;
+			if (answer?.ok === false) throw new Error(answer.reason);
+			check = async (tx) => {
+				if (answer === undefined || site !== await switchSiteIn(tx, project.id, by.conversationId, by.agentId, true)) throw new Error(PERMISSION_CHANGED);
+				const live = (await tx.doc(Projects)).projects[project.id];
+				if (live?.repository == null || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
+				await checkSwitchIn(tx, { conversationId: by.conversationId, task, call: call.api.callId }, "merge", answer);
+			};
 		}
-		await mergePull(project, n, key, by);
+		await mergePull(project, n, key, by, check);
 		text = `Merged pull request #${n} “${pr.title}”.`;
 		summary = `Merged pull request #${n} “${short(pr.title)}” on GitHub`;
 	} else {
@@ -1548,7 +1610,7 @@ export async function checkRepository(repository: Repository, cwd: string): Prom
 		return parseRepository(view.nameWithOwner ?? "") ?? repository;
 	} catch (error) {
 		const said = error instanceof GhError ? error.said : error instanceof Error ? error.message : String(error);
-		throw new Error(`gh cannot reach ${repoName(repository)}: ${said}`);
+		throw new Error(`gh cannot reach ${repoName(repository)}: ${said}`, { cause: error });
 	}
 }
 
