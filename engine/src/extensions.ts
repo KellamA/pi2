@@ -50,7 +50,7 @@ import { unlessMessaged } from "./heed.ts";
 import { handOffWords, reportRun, waitForRun } from "./reports.ts";
 import { watch } from "./wakes.ts";
 import { PERMISSION_CHANGED, PROJECT_DELETED, projectDeleted, projectOf, requireSwitch, type Start, startWithRefusal, type SwitchPermission } from "./projects.ts";
-import { checkDelegateIn, delegateAgentNamed, type DelegateGate, delegatePlacementRefusal, delegateSwitchSite, delegateTeamHint } from "./projectagents.ts";
+import { checkDelegateIn, delegateAgentNamed, type DelegateGate, delegatePlacementRefusal, delegateSwitchSite, delegateTeamHint, durableProjectAgentIds } from "./projectagents.ts";
 import { admit, limitRefusal } from "./projectlimits.ts";
 import { createDelegateChild, holdDelegateIn } from "./projectlimitstarts.ts";
 import { teamsOn } from "./teams.ts";
@@ -870,7 +870,7 @@ export function pi2Extension(host: Host): Extension {
 		if (what === undefined || target === undefined) return undefined;
 		const project = projectOf(conversationId);
 		const chat = typeof args.chat === "number" ? args.chat : undefined;
-		const refused = await delegatePlacementRefusal(project?.id, conversationId, host.meta(api.conversationId)?.agentId, target.id, chat);
+		const refused = await delegatePlacementRefusal(project?.id, conversationId, durableProjectAgentIds(host.meta(api.conversationId)), target.id, chat);
 		if (refused !== undefined) return { block: refused };
 		if (project === undefined) return undefined;
 		const scoped = await teamsOn(project.id);

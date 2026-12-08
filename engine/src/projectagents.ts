@@ -23,7 +23,7 @@ import type { Host } from "./extensions.ts";
 import type { Engine, Feature, FeatureParts } from "./features.ts";
 import { allProjects, checkSwitchIn, inProject, PERMISSION_CHANGED, PROJECT_ARCHIVED, type Project, projectDeleted, projectOf, switchSiteIn, type SwitchPermission } from "./projects.ts";
 import { changedBy, restoredLine, settingsChanged, settingsLine } from "./settingslog.ts";
-import { type AgentProfile, agentOf, Agents, Library } from "./state.ts";
+import { type AgentProfile, agentOf, Agents, Library, type Meta } from "./state.ts";
 import { isWatcher, retainedTeamConversation, retainedTeamConversationIn, teamName, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
 
 /** What `agents.save` refuses for a project agent given a folder that is not its project's (3.3). */
@@ -174,15 +174,21 @@ async function delegatePreviewOff(conversationId: number, tx?: Tx): Promise<bool
 	return retained !== undefined && !retained.preview && (retained.lead || retained.lookOver || retained.marked);
 }
 
+/** Carry-over keeps both identities. A removed profile still has a recorded placement to check. */
+export function durableProjectAgentIds(meta: Meta | undefined): string[] {
+	return [meta?.projectAgentId, meta?.agentId].filter((id): id is string => id !== undefined);
+}
+
 /** The retained fences hold even when there is no live team and no team switch receipt. */
-export async function delegatePlacementRefusal(projectId: string | undefined, parent: number, caller: string | undefined, target: string, chat?: number, tx?: Tx): Promise<string | undefined> {
+export async function delegatePlacementRefusal(projectId: string | undefined, parent: number, callers: readonly string[], target: string, chat?: number, tx?: Tx): Promise<string | undefined> {
 	if (await delegatePreviewOff(parent, tx) || (chat !== undefined && await delegatePreviewOff(chat, tx))) {
 		return "Teams are off. Turn on the teams preview to write to this conversation.";
 	}
-	if (projectId !== undefined && ((caller !== undefined && await unavailableTeamPlacement(projectId, caller, tx)) || await unavailableTeamPlacement(projectId, target, tx))) {
-		return PERMISSION_CHANGED;
+	if (projectId === undefined) return undefined;
+	for (const caller of callers) {
+		if (await unavailableTeamPlacement(projectId, caller, tx)) return PERMISSION_CHANGED;
 	}
-	return undefined;
+	return await unavailableTeamPlacement(projectId, target, tx) ? PERMISSION_CHANGED : undefined;
 }
 
 /** Tool offering, its agents section and the call use the same target resolver. */
@@ -232,7 +238,7 @@ async function delegateSiteIn(tx: Tx, projectId: string, parent: number, target:
 	const agents = (await tx.doc(Agents)).agents;
 	const own = agentOf(meta, agents);
 	const child = chat === undefined ? undefined : library[String(chat)];
-	const refused = await delegatePlacementRefusal(projectId, parent, meta?.agentId, target, chat, tx);
+	const refused = await delegatePlacementRefusal(projectId, parent, durableProjectAgentIds(meta), target, chat, tx);
 	if (refused !== undefined) throw new Error(refused);
 	if (meta === undefined || own === undefined || meta.parent !== undefined || (chat !== undefined && (child?.projectId !== projectId || agentOf(child, agents)?.id !== target))) throw new Error(PERMISSION_CHANGED);
 	const candidate = Object.hasOwn(agents, target) ? { [target]: agents[target]! } : {};
@@ -255,7 +261,7 @@ export async function checkDelegateIn(tx: Tx, parent: number, target: string, ch
 	if (gate === undefined) {
 		if (projectId !== undefined && await teamsOn(projectId, tx)) throw new Error(PERMISSION_CHANGED);
 		const agents = (await tx.doc(Agents)).agents;
-		const refused = await delegatePlacementRefusal(projectId, parent, meta?.agentId, target, chat, tx);
+		const refused = await delegatePlacementRefusal(projectId, parent, durableProjectAgentIds(meta), target, chat, tx);
 		if (refused !== undefined) throw new Error(refused);
 		const child = chat === undefined ? undefined : agentOf(library[String(chat)], agents);
 		if (child?.projectId !== undefined && child.id !== target && await unavailableTeamPlacement(child.projectId, child.id, tx)) throw new Error(PERMISSION_CHANGED);

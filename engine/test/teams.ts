@@ -2391,6 +2391,7 @@ FEATURES.push((host, engine) => {
 		set: async ({ teamId, fields, unset = [] }) => { await commit(async (tx) => { const team = { ...(await storedTeamIn(tx, teamId)), ...fields }; for (const key of unset) delete team[key]; await putTeam(tx, team); }); return null; },
 		member: async ({ projectId, agentId, teamId }) => { await commit((tx) => putMember(tx, projectId, agentId, teamId)); return null; },
 		removeAgent: async ({ agentId }) => { await commit((tx) => removeAgentIn(tx, agentId)); return null; },
+		markCarried: async ({ conversation, template, copy }) => { await commit(async (tx) => { const meta = (await tx.doc(Library)).conversations[String(conversation)]; meta.agentId = template; meta.projectAgentId = copy; }); return null; },
 		subChat: async ({ parent, agentId }) => {
 			const agent = host.agent(agentId);
 			const change = await host.agentChange(agent, { subChat: true });
@@ -2907,7 +2908,9 @@ FEATURES.push((host, engine) => {
 		const dept = flat.id as string;
 		const add = async (name: string, delegates: string[] = []) => (await app.call("projects.addAgent", { projectId: dept, agent: { name, delegates, access: "full" } })).id as string;
 		const deptWorker = await add("Builder", [flatAgent]);
-		const ownWorker = await add("Maker", [deptWorker, flatAgent]);
+		const makerTemplate = (await app.call("agents.save", { agent: { name: "Maker", access: "full" } })).id as string;
+		const ownWorker = (await app.call("projects.addAgent", { projectId: dept, template: makerTemplate })).id as string;
+		await app.call("agents.save", { agent: { id: ownWorker, name: "Maker", delegates: [deptWorker, flatAgent] } });
 		const shopLead = await add("Shop Lead", [ownWorker]);
 		const otherLead = await add("API");
 		const setProject = (settings: object) => app.call("projects.set", { id: dept, settings });
@@ -3039,6 +3042,13 @@ FEATURES.push((host, engine) => {
 		await check("after the last team is removed, its removed caller cannot continue its own top-team child", async () => {
 			await op("removeAgent", { agentId: ownWorker });
 			const [result] = await app.tools(retainedCaller, `/continue ${ownedTopChild}: Continue from removed caller`);
+			assert.match(result.text, /The project's permission changed/);
+		});
+		await check("after the last team is removed, a carried caller cannot continue its own top-team child", async () => {
+			// Seed carry-over's two identity fields without restarting this engine to run the migration.
+			await op("markCarried", { conversation: retainedCaller, template: makerTemplate, copy: ownWorker });
+			await app.call("agents.delete", { id: makerTemplate }); // Keep the caller's old tools even after it loses both profiles.
+			const [result] = await app.tools(retainedCaller, `/continue ${ownedTopChild}: Continue from carried caller`);
 			assert.match(result.text, /The project's permission changed/);
 		});
 		await check("after the last team is removed, a child of its retained agent cannot be continued", async () => {
