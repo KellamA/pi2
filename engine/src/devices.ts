@@ -20,7 +20,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
-import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, ONLY_ON_THE_MAC } from "./answers.ts";
+import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, forgetOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
 import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verifyAttestation } from "./appattest.ts";
 import type { Client } from "./clients.ts";
 import { readFoldersAsStored } from "./reach.ts";
@@ -1285,7 +1285,8 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
  * What a phone's save of an agent adds to or removes from the folders it may read (#1464), against the list stored as
  * the line is made, before the handler: ": folders it may read, added “docs”, removed “old”", each folder by its last
  * name alone, as `projects.create`'s line names one (iphone.md 4.4), never more of its path than `projects.folders`
- * sends a phone. Nothing when the save carries no list, or the same folders.
+ * sends a phone, and only as masked as the phone was sent it: so what groups a device's entries in its own log is only
+ * what that device sent or was sent. Nothing when the save carries no list, or the same folders.
  */
 function foldersChanged(agent: unknown): string {
 	if (typeof agent !== "object" || agent === null || Array.isArray(agent)) return "";
@@ -1294,8 +1295,13 @@ function foldersChanged(agent: unknown): string {
 	const stored = typeof id === "string" ? (names?.readFolders?.(id) ?? []) : [];
 	// A folder the phone was shown masked, sent back so, is the one stored (reach.ts, `readFoldersAsStored`).
 	const given = readFoldersAsStored(stored, wanted.filter((path): path is string => typeof path === "string"), maskKeys);
-	const named = (verb: string, paths: string[]) =>
-		paths.length === 0 ? [] : [`${verb} ${paths.map((path) => `“${clip(path.split("/").filter(Boolean).at(-1) ?? path, 60)}”`).join(", ")}`];
+	// Masked whole first, as the phone was sent it, then its last part taken and cut, so that no part of a key a mask
+	// hides is left by the cut (#1464's security read); the line is cleaned and masked again and cut whole below.
+	const lastPart = (path: string) => {
+		const masked = maskKeys(path);
+		return clip(masked.split("/").filter(Boolean).at(-1) ?? masked, 60);
+	};
+	const named = (verb: string, paths: string[]) => (paths.length === 0 ? [] : [`${verb} ${paths.map((path) => `“${lastPart(path)}”`).join(", ")}`]);
 	const parts = [...named("added", given.filter((path) => !stored.includes(path))), ...named("removed", stored.filter((path) => !given.includes(path)))];
 	return parts.length === 0 ? "" : `: folders it may read, ${parts.join(", ")}`;
 }
@@ -2622,6 +2628,8 @@ function forget(device: Device, now: number): void {
 
 /** Told of each device revoked, once its record says so: what is kept for it elsewhere goes with it (pushes.ts). */
 export const revokedWatchers = new Set<(device: string) => void>();
+// The folders it was last offered go with it (answers.ts, #1464).
+revokedWatchers.add(forgetOfferedTo);
 
 /**
  * Tells every watcher of a device taken away — revoked, taken back or replaced — each in its own `try`: no watcher's fault

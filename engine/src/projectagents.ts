@@ -273,7 +273,7 @@ export const projectAgents: Feature = (host, engine) => {
 				if (params.template !== undefined) ({ id } = await copyTemplate(project, params.template));
 				else {
 					if (params.agent === null || typeof params.agent !== "object" || Array.isArray(params.agent)) throw new Error("agent must be the agent's settings, or give a template to copy");
-					({ id } = await engine.saveAgent({ ...(params.agent as Partial<AgentProfile>), id: undefined }, { project: project.id, fromDevice: (connection as Client | undefined)?.device !== undefined }));
+					({ id } = await engine.saveAgent({ ...(params.agent as Partial<AgentProfile>), id: undefined }, { project: project.id, ...((connection as Client | undefined)?.device === undefined ? {} : { device: (connection as Client).device!.id }) }));
 				}
 				logMade(id, connection as Client | undefined);
 				return { id };

@@ -8,7 +8,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Tx } from "@earendil-works/pi-durable";
-import { folderOffered } from "./answers.ts";
 import type { CommandRule } from "./rules.ts";
 import { sameFolder } from "./rules.ts";
 import type { ProjectSettings } from "./projects.ts";
@@ -138,23 +137,38 @@ export function pinReadFolders(wanted: string[], stored: readonly string[], alre
 export const READ_FOLDER_NOT_OFFERED = "That folder is not one your Mac offers, so only the Mac can let this agent read it.";
 
 /**
- * The folders `projects.folders` offers at this moment (folders.ts wires it): `now` works them out with nothing awaited,
- * so that it can be asked inside the commit that writes; `refresh`, awaited before that commit, reads what `now` needs
- * (each recent conversation's folder). Until it is wired, none.
+ * The folders `projects.folders` offers at this moment, read inside a commit from its own documents (folders.ts wires
+ * it, `offeredIn`). Until it is wired, none.
  */
-let readFolderOffers: { now: () => ReadonlySet<string>; refresh: () => Promise<void> } = { now: () => new Set(), refresh: async () => {} };
+let readFolderOffers: (tx: Tx) => Promise<ReadonlySet<string>> = async () => new Set();
 
 export function wireReadFolderOffers(offers: typeof readFolderOffers): void {
 	readFolderOffers = offers;
 }
 
-/** Reads, before a commit, what the check of a phone's added folders inside it needs. */
-export const refreshReadFolderOffers = () => readFolderOffers.refresh();
+/** The folders offered now, from `tx`'s documents: only `tx` is awaited. */
+export const readFolderOffersIn = (tx: Tx) => readFolderOffers(tx);
+
+/**
+ * The paired device a commit acts for, when the person's answer or Undo it makes came from one (#1464's security read):
+ * `needs.ts` and `changes.ts` mark their commit, and the save of the agent inside it (agentrequests.ts) holds what it
+ * writes to that device's rules at the write itself, with nothing awaited between the check and the write.
+ */
+const deviceCommits = new WeakMap<Tx, string>();
+
+export function actingForDevice(tx: Tx, device: string): void {
+	deviceCommits.set(tx, device);
+}
+
+export function deviceActedForIn(tx: Tx): string | undefined {
+	return deviceCommits.get(tx);
+}
 
 /**
  * A phone's list as the folders stored (#1464): a phone is sent each folder masked as every line to it is (`maskKeys`,
  * given as `mask`), so a folder whose path a mask changes comes back in the masked text it was shown. That text stands
- * for the folder stored that shows so, kept as stored, never as a folder of its own; any other entry is as sent.
+ * for every folder stored that shows so, kept as stored, never as a folder of its own, and is matched before anything
+ * is taken for an addition; those folders are removed together when the text is left out. Any other entry is as sent.
  */
 export function readFoldersAsStored(stored: readonly string[], wanted: readonly string[], mask: (text: string) => string): string[] {
 	const meant: string[] = [];
@@ -165,21 +179,25 @@ export function readFoldersAsStored(stored: readonly string[], wanted: readonly 
 	return [...new Set(meant)];
 }
 
+/** The folders of `wanted` not in `stored`: what a list adds. */
+export function readFoldersAdded(stored: readonly string[], wanted: readonly string[]): string[] {
+	return wanted.filter((path) => !stored.includes(path));
+}
+
 /**
- * A paired phone's change to the folders an agent may read (#1464, docs/iphone.md 4.2): removing any narrows, and is
- * the phone's; each folder it adds must be one the Mac offers now (`projects.folders`), worked out again here, by its
- * exact text, which is its real path; with `picked`, also one `projects.folders` offered when the phone last asked, as a
- * folder it chose from that list is. Anything else is refused in one fixed sentence that does not say whether the
- * folder exists. `atCommit` false is the first check, before the commit, against that last offer alone. A list given
- * back unchanged, or in another order, adds nothing.
+ * The folders a paired phone's list adds to those an agent may read (#1464, docs/iphone.md 4.2): each must be one the
+ * Mac offers now (`offered`, read inside the commit that writes), by its exact text, which is its real path; with
+ * `picked`, also one `projects.folders` last sent that phone, as a folder it chose from that list is; never a text a
+ * mask made (`masked`). Anything else is refused in one fixed sentence that does not say whether the folder exists.
+ * Removing any narrows, and is the phone's. `offered` undefined is the first check, before the commit, against what the
+ * phone was sent alone.
  */
-export function checkDeviceReadFolders(stored: unknown, wanted: unknown, { picked = false, atCommit = true }: { picked?: boolean; atCommit?: boolean } = {}): void {
-	const kept = strings(stored);
-	const adding = strings(wanted).filter((path) => !kept.includes(path));
-	if (adding.length === 0) return;
-	const offered = atCommit ? readFolderOffers.now() : undefined;
+export function checkDeviceReadFolders(
+	adding: readonly string[],
+	{ offered, picked, masked }: { offered?: ReadonlySet<string>; picked?: (path: string) => boolean; masked: (path: string) => boolean },
+): void {
 	for (const path of adding) {
-		if ((picked && !folderOffered(path)) || (offered !== undefined && !offered.has(path))) throw new Error(READ_FOLDER_NOT_OFFERED);
+		if (masked(path) || (picked !== undefined && !picked(path)) || (offered !== undefined && !offered.has(path))) throw new Error(READ_FOLDER_NOT_OFFERED);
 	}
 }
 

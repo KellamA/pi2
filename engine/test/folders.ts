@@ -10,8 +10,8 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { AgentDoc } from "@earendil-works/pi-durable";
-import { folderOffered } from "../src/answers.ts";
+import { AgentDoc, type Tx } from "@earendil-works/pi-durable";
+import { folderOfferedTo } from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import {
 	CHANGED,
@@ -36,14 +36,16 @@ import {
 	OFFERED_MS,
 	OUTSIDE,
 	offeredFolders,
-	offeredNow,
+	offeredIn,
 	PREVIEWS_PER_MINUTE,
 	previewCounted,
 	previewFile,
 	TOO_MANY_PREVIEWS,
 	tooLarge,
 } from "../src/folders.ts";
+import { Projects } from "../src/projects.ts";
 import { scratchRoot } from "../src/scratch.ts";
+import { Agents, Library } from "../src/state.ts";
 import { EngineClient, standInApp, testKeychain } from "./patience.ts";
 
 // Repositories made here use a fixed identity and none of the person's own git settings.
@@ -215,7 +217,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	} as unknown as Engine;
 	const offered = (await offeredFolders(offering)).map((folder) => folder.path);
 	assert.deepEqual(offered, [top, agentFolder], "a top-level conversation's and an agent's, the one used last first");
-	assert.ok(folderOffered(top) && !folderOffered(`${top}/`) && !folderOffered(`${top}/../top`), "told to the device row, by exact text only");
+	assert.ok(!folderOfferedTo("a-device", top), "told to no device by itself: remote.ts tells the device the answer went to (#1464)");
 	step("never offered: a removed agent's, a sub-chat's, a chat's, a deleted conversation's folder, /, a scratch folder, the data folder, or a folder holding it");
 
 	const folder = dirname(standScratch);
@@ -278,11 +280,21 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	const commit = (id: number, change: Record<string, unknown>) =>
 		observer!.advance({ seq: 1, changes: [{ type: "document", record: { kind: "pi.agent" }, conversationId: id, ...change }] }, {});
 
-	assert.deepEqual([...offeredNow(stand)], [], "with nothing awaited, no conversation lends a folder before offeredFolders read it (#1464)");
+	// Inside a commit (#1464): every source from the commit's own documents, each conversation's folder among them.
+	const txCwds: Record<string, string> = { ...cwds };
+	const tx = {
+		doc: async (definition: unknown, id?: number) => {
+			if (definition === Projects) return { projects: {} };
+			if (definition === Agents) return { agents: {} };
+			if (definition === Library) return { conversations };
+			return { cwd: txCwds[String(id)] };
+		},
+	} as unknown as Tx;
+	const inCommit = async () => [...(await offeredIn(tx, standHome))];
+	assert.deepEqual(await inCommit(), [first, second, third], "in a commit, complete before anything was kept (#1464)");
+	assert.equal(snapshots, 0, "and from the commit's documents, not the engine's snapshots");
 	assert.deepEqual(await offered(), [`${first} example/first`, second, third]);
 	assert.equal(snapshots, 3, "each conversation's document read once");
-	assert.deepEqual([...offeredNow(stand)], [first, second, third], "and then as offeredFolders offers them");
-	assert.equal(snapshots, 3, "reading no document");
 	git(first, "remote", "set-url", "origin", "git@github.com:example/renamed.git");
 	assert.deepEqual(await offered(), [`${first} example/first`, second, third], "the same answer: .git/config not read again");
 	assert.equal(snapshots, 3, "and no document read again");
@@ -292,7 +304,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	step("projects.folders: a second call within the cache's life reads no document and no .git/config again; the folders are kept from the documents' commits after that");
 
 	rmSync(third, { recursive: true });
-	assert.deepEqual([...offeredNow(stand)], [first, second], "worked out again at once, never from the answer kept");
+	assert.deepEqual(await inCommit(), [first, second], "in a commit, worked out again at once, never from the answer kept");
 	assert.deepEqual(await offered(), [`${first} example/renamed`, second], "a folder removed a moment ago is not offered");
 	renameSync(second, `${second}-was`);
 	symlinkSync(linkedTo, second);
@@ -301,14 +313,15 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	symlinkSync(retargeted, second);
 	assert.deepEqual(await offered(), [`${first} example/renamed`, retargeted], "nor, once the link points elsewhere, where it pointed, though that is still there");
 	commit(1, { kind: "change", value: { cwd: movedTo } });
-	assert.deepEqual([...offeredNow(stand)], [movedTo, retargeted], "a conversation moved by a commit, with nothing awaited");
+	txCwds["1"] = movedTo;
+	assert.deepEqual(await inCommit(), [movedTo, retargeted], "in a commit, a conversation moved as its document says");
 	assert.deepEqual(await offered(), [movedTo, retargeted], "a conversation moved by a commit lends its new folder, not its old");
 	assert.equal(snapshots, 3, "from the commit itself");
 	commit(2, { kind: "retire" });
 	assert.deepEqual(await offered(), [movedTo, retargeted]);
 	assert.equal(snapshots, 4, "a document retired is read again");
 	conversations["1"]!.deleted = true;
-	assert.deepEqual([...offeredNow(stand)], [retargeted], "nor, with nothing awaited, one deleted");
+	assert.deepEqual(await inCommit(), [retargeted], "nor, in a commit, one deleted");
 	assert.deepEqual(await offered(), [retargeted], "a conversation deleted a moment ago lends none");
 	// A read a commit overtook is not kept: read again next time.
 	commit(2, { kind: "retire" });

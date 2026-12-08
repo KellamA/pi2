@@ -16,8 +16,10 @@ import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
-import { maskKeys } from "./devices.ts";
-import { checkDeviceReadFolders, copy, pinReadFolders, readFoldersAsStored, validateReadFolders } from "./reach.ts";
+import { folderOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
+import { deviceHolds, KEY_HIDDEN, maskKeys } from "./devices.ts";
+import { checkDeviceReadFolders, copy, deviceActedForIn, pinReadFolders, readFolderOffersIn, readFoldersAdded, readFoldersAsStored, same, validateReadFolders } from "./reach.ts";
+import { SECRET_HIDDEN } from "./secrets.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
@@ -84,6 +86,45 @@ async function checkedIn(ask: (feature: FeatureParts) => Promise<string | undefi
 	}
 }
 
+/** A text a mask made, which a phone may send back only for the folder it stands for, never as a folder of its own. */
+const shownMasked = (path: string) => path.includes(KEY_HIDDEN) || path.includes(SECRET_HIDDEN);
+
+/** The same folders, in any order. */
+const sameFolders = (a: readonly string[], b: readonly string[]) => a.length === b.length && same([...a].sort(), [...b].sort());
+
+/**
+ * What a copy takes of its original, as stored in the copy's commit: every setting `agents.save` takes, its reach among
+ * them (access, tools, folders, model, the rest), its folder its project's when it is in one. Not its name, its
+ * allowed commands (taken with it below), its variables and memory switch (their features copy them after), nor Allow
+ * everything or its marks.
+ */
+function copiedSettings(original: AgentProfile, project: string | undefined, id: string): Partial<AgentProfile> {
+	const was: AgentProfile = JSON.parse(JSON.stringify(original));
+	return {
+		description: was.description ?? "",
+		color: was.color ?? "violet",
+		model: was.model ?? null,
+		thinkingLevel: was.thinkingLevel ?? null,
+		instructions: was.instructions ?? "",
+		access: was.access ?? "none",
+		readFolders: was.readFolders ?? [],
+		cwd: project === undefined ? (was.cwd ?? null) : projectAgentFolder(project, undefined),
+		worktree: was.worktree ?? false,
+		setup: was.setup ?? "",
+		delegates: (was.delegates ?? []).filter((other) => other !== id),
+		maxTurns: was.maxTurns ?? null,
+		codeMode: was.codeMode ?? false,
+		mcpServers: was.mcpServers ?? [],
+		files: was.files ?? [],
+		computer: was.computer ?? { enabled: false, apps: [], ask: true, testCopies: false },
+		browser: was.browser ?? { enabled: false, ask: true },
+		schedule: was.schedule ?? { enabled: false },
+		toolsOff: was.toolsOff ?? [],
+		toolsOn: was.toolsOn ?? [],
+		compactionTokens: was.compactionTokens ?? null,
+	};
+}
+
 /**
  * `saveAgent`, also giving the agent as stored before the save (undefined for a new one) and after, for the log (#1155).
  * `within` runs last in the save's own commit, with the agent's id (`agents.duplicate`'s check of the copy).
@@ -130,12 +171,13 @@ async function saveAgentAsWas(
 	const mcpServers = input.mcpServers === undefined ? (previous?.mcpServers ?? []) : validateIdList(input.mcpServers, "MCP servers");
 	const delegates = input.delegates === undefined ? (previous?.delegates ?? []) : validateIdList(input.delegates, "Delegates");
 	const readFolders = input.readFolders === undefined ? undefined : validateReadFolders(input.readFolders);
-	// From a paired phone, a folder added only by the exact text of one projects.folders offered it (#1464): checked first
-	// here, against that offer, and again in the commit against what is offered then. A folder it was shown masked comes
-	// back masked, and stands for the one stored.
-	if (options.fromDevice && readFolders !== undefined) {
+	// From a paired phone, a folder added only by the exact text of one projects.folders sent that phone (#1464): checked
+	// first here, against what it was sent, and again in the commit against what is offered then. A folder it was shown
+	// masked comes back masked, and stands for the one stored.
+	const device = options.device;
+	if (device !== undefined && readFolders !== undefined) {
 		const was = previous?.readFolders ?? [];
-		checkDeviceReadFolders(was, readFoldersAsStored(was, readFolders, maskKeys), { picked: true, atCommit: false });
+		checkDeviceReadFolders(readFoldersAdded(was, readFoldersAsStored(was, readFolders, maskKeys)), { picked: (path) => folderOfferedTo(device, path), masked: shownMasked });
 	}
 	const agent: AgentProfile = {
 		id,
@@ -186,8 +228,9 @@ async function saveAgentAsWas(
 			agent.name = name;
 			agent.delegates = agent.delegates.filter((other) => other !== id);
 		}
-		// Save never accepts rules from the app. Duplication alone supplies rules from the stored source.
-		const rules: CommandRule[] = JSON.parse(JSON.stringify(copiedRules ?? doc.agents[id]?.commandRules ?? []));
+		// Save never accepts rules from the app. Duplication alone supplies rules, from the source as stored in this commit.
+		const copied = options.copyOf === undefined ? undefined : doc.agents[options.copyOf]?.commandRules;
+		const rules: CommandRule[] = JSON.parse(JSON.stringify(copied ?? copiedRules ?? doc.agents[id]?.commandRules ?? []));
 		// Nor variables: they change through their own requests, and a copy gets theirs from variables.ts.
 		const variables = doc.agents[id]?.variables;
 		// Nor Allow everything, which has its own request; a new agent, a duplicate among them, never has it (#294).
@@ -196,18 +239,38 @@ async function saveAgentAsWas(
 		const stored = doc.agents[id];
 		before = copy(stored);
 		const storedFolders = stored?.readFolders ?? [];
-		// A copy's are its original's as stored now, a phone's copy too (#1464): it reaches nothing the original cannot.
-		const original = options.readFoldersOf === undefined ? undefined : doc.agents[options.readFoldersOf];
-		if (options.readFoldersOf !== undefined && original === undefined) throw new Error(`Unknown agent: ${options.readFoldersOf}`);
-		// A phone's list: each folder it adds is one the Mac offers at this moment, by its real path, with nothing awaited
-		// from this check to the write; one it leaves out is removed; one kept stays as stored.
-		const fromThePhone = options.fromDevice && readFolders !== undefined ? readFoldersAsStored(storedFolders, readFolders, maskKeys) : undefined;
-		if (fromThePhone !== undefined) checkDeviceReadFolders(storedFolders, fromThePhone, { picked: true });
-		agent.readFolders =
-			original !== undefined ? [...(original.readFolders ?? [])]
-			: readFolders === undefined ? copy(storedFolders)
-			: fromThePhone !== undefined ? fromThePhone
-			: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders);
+		// A copy takes all of its original's settings as stored in this commit, its folders among them, on the Mac or from a
+		// phone (#1464's security read): it reaches nothing the original cannot. It is in the original's project, and a
+		// team's agent's copy is put in its team by `within` below; an original removed is copied from a phone never.
+		if (options.copyOf !== undefined) {
+			const original = doc.agents[options.copyOf];
+			if (original === undefined || original.projectId !== project) throw new Error(`Unknown agent: ${options.copyOf}`);
+			if (options.device !== undefined && original.removedAt !== undefined) throw new Error(ONLY_ON_THE_MAC);
+			Object.assign(agent, copiedSettings(original, project, id));
+		}
+		// A paired device's list, sent by it or made by its answer or Undo (`actingForDevice`): each folder it adds must be
+		// one the Mac offers now, read from this commit's documents, with the device still in good standing, and nothing
+		// awaited from that check to the write below; a folder it leaves out is removed; one kept stays as stored, and the
+		// same folders in another order change nothing.
+		const acting = options.device ?? deviceActedForIn(tx);
+		const asSent = acting === undefined || readFolders === undefined || options.copyOf !== undefined
+			? undefined
+			: options.device !== undefined ? readFoldersAsStored(storedFolders, readFolders, maskKeys) : readFolders;
+		if (acting !== undefined && asSent !== undefined) {
+			const adding = readFoldersAdded(storedFolders, asSent);
+			if (adding.length > 0) {
+				const offered = await readFolderOffersIn(tx);
+				const standing = deviceHolds(acting);
+				if (standing !== null) throw new Error(standing);
+				checkDeviceReadFolders(adding, { offered, masked: shownMasked, ...(options.device === undefined ? {} : { picked: (path: string) => folderOfferedTo(acting, path) }) });
+			}
+		}
+		if (options.copyOf === undefined) {
+			agent.readFolders =
+				readFolders === undefined ? copy(storedFolders)
+				: asSent !== undefined ? (sameFolders(asSent, storedFolders) ? copy(storedFolders) : asSent)
+				: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders);
+		}
 		const marks = JSON.parse(
 			JSON.stringify({
 				projectId: stored === undefined ? project : stored.projectId,
@@ -292,7 +355,7 @@ async function removeCommandRule(agentId: string, folder: string, words: string[
 
 export const agentRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {
 	"agents.save": async (params, client) => {
-		const { id, before, after } = await saveAgentAsWas(params.agent as Partial<AgentProfile> | undefined, { fromDevice: client?.device !== undefined });
+		const { id, before, after } = await saveAgentAsWas(params.agent as Partial<AgentProfile> | undefined, client?.device === undefined ? {} : { device: client.device.id });
 		logChanged(id, before, after, client);
 		return { id };
 	},
@@ -323,7 +386,12 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 		// A project agent's copy is in the same project (docs/projects.md, 4.2): not its orchestrator, nor made from its template.
 		const { id, before, after } = await saveAgentAsWas(
 			{ ...structuredClone(source), id: undefined, name: `${source.name} copy`, readFolders: undefined },
-			{ copiedRules: structuredClone(source.commandRules ?? []), readFoldersOf: sourceId, ...(source.projectId === undefined ? {} : { project: source.projectId }) },
+			{
+				copiedRules: structuredClone(source.commandRules ?? []),
+				copyOf: sourceId,
+				...(client?.device === undefined ? {} : { device: client.device.id }),
+				...(source.projectId === undefined ? {} : { project: source.projectId }),
+			},
 			// In the copy's own commit: a copy of a team's agent is put in its team there (15.3, T22).
 			(tx, copyId) => checkedIn((feature) => feature.agentDuplicatingIn?.(tx, sourceId, copyId)),
 		);
