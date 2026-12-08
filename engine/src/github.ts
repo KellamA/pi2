@@ -34,6 +34,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AgentDoc, type ConversationId, defineDoc, type EntryRecord, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import { defineOp, record, wireRepository } from "./changes.ts";
+// The words a phone is sent for a write whose outcome pi² cannot tell (#1445), so that the Mac says the same (#1492).
+import { GITHUB_TROUBLE } from "./devices.ts";
 import { commandEnvironment } from "./environment.ts";
 import type { Engine, Feature } from "./features.ts";
 import { runOffThread } from "./offthread.ts";
@@ -839,6 +841,28 @@ const CREATING = new Set<WriteKind>(["issue.create", "issue.comment", "pr.create
 export class UnknownWrite extends Error {}
 const unknownWords = (summary: string) => `pi² could not tell whether GitHub took this (${summary}). Look at the repository before trying again.`;
 
+/**
+ * A change the Mac's own app asked for (#1492): once any write command of it has started, a later failure cannot say
+ * whether GitHub took the change, so it says that instead of gh's line alone, as a phone is told (#1445). gh's own line
+ * follows in brackets, as the Mac shows it today. A failure before any write, or one GitHub itself refused, keeps that
+ * line alone: a refused command is GitHub's own answer that it did nothing (`run` marks such a write failed, not
+ * unknown, for the same reason), and `UnknownWrite` already names the write it could not settle.
+ */
+export async function forTheMac<T>(run: () => Promise<T>): Promise<T> {
+	// A device's request is marked already, and `remote.ts` decides what a phone is told from that same mark: its
+	// failure must keep its own message for the log and for its `kind`, so this leaves it alone.
+	if (writeAttempt.getStore() !== undefined) return run();
+	const attempt: WriteAttempt = { started: false };
+	try {
+		return await trackGithubWrites(attempt, run);
+	} catch (error) {
+		// Only gh's own failure is reworded: a limit's reading or a refused switch did not come from GitHub.
+		if (!attempt.started || !(error instanceof GhError || error instanceof GhOutputError)) throw error;
+		if (error instanceof GhError && error.kind === "refused") throw error;
+		throw new Error(`${GITHUB_TROUBLE.unknownWrite} (${error.message})`, { cause: error });
+	}
+}
+
 const numberIn = (url: string) => Number(/\/(\d+)(?:#.*)?\s*$/.exec(url.trim())?.[1] ?? Number.NaN);
 
 /** Make the write `kind`; what it answers is kept as the intent's result. */
@@ -1126,7 +1150,11 @@ function backend(writing: GithubWriting) {
 				return cached;
 			}
 		},
-		apply: (current: Project, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>) => noting(current, applyOnGithub(current, action, id, by, args, writing)),
+		apply: (current: Project, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>) => {
+			const work = () => noting(current, applyOnGithub(current, action, id, by, args, writing));
+			// The person's own request answers in the Mac's words (#1492); an agent's tool has its own.
+			return by.kind === "person" ? forTheMac(work) : work();
+		},
 	};
 }
 
@@ -1834,22 +1862,24 @@ export const github: Feature = (host, running) => {
 				await readListing(attached(params.projectId));
 				return {};
 			},
-			"github.merge": async (params) => {
-				const project = attached(params.projectId, true);
-				const n = numberOf(params.number);
-				await mergePull(project, n, keysOf(project, randomUUID()).step("merge"), { kind: "person" });
-				await commit((tx) => workNews(tx, project, { kind: "person" }, `The person merged pull request #${n}.`, `pull:${n}`));
-				return {};
-			},
-			"github.sendBack": async (params) => {
-				const project = attached(params.projectId, true);
-				if (typeof params.reason !== "string") throw new Error("reason must be text");
-				const n = numberOf(params.number);
-				await sendBack(project, n, params.reason, { kind: "person" }, keysOf(project, randomUUID()).step("send_back"));
-				// The orchestrator is told in its catch-up when the person sent it (3.11).
-				await commit((tx) => workNews(tx, project, { kind: "person" }, `The person sent back pull request #${n}: ${params.reason}`, `pull:${n}`));
-				return {};
-			},
+			"github.merge": (params) =>
+				forTheMac(async () => {
+					const project = attached(params.projectId, true);
+					const n = numberOf(params.number);
+					await mergePull(project, n, keysOf(project, randomUUID()).step("merge"), { kind: "person" });
+					await commit((tx) => workNews(tx, project, { kind: "person" }, `The person merged pull request #${n}.`, `pull:${n}`));
+					return {};
+				}),
+			"github.sendBack": (params) =>
+				forTheMac(async () => {
+					const project = attached(params.projectId, true);
+					if (typeof params.reason !== "string") throw new Error("reason must be text");
+					const n = numberOf(params.number);
+					await sendBack(project, n, params.reason, { kind: "person" }, keysOf(project, randomUUID()).step("send_back"));
+					// The orchestrator is told in its catch-up when the person sent it (3.11).
+					await commit((tx) => workNews(tx, project, { kind: "person" }, `The person sent back pull request #${n}: ${params.reason}`, `pull:${n}`));
+					return {};
+				}),
 			/**
 			 * `{ projectId, number, pull? }`: one issue, or with `pull: true` one pull request, read now, whole, into the
 			 * listing: what the app asks for as the person opens one, whose text, comments and checks a closed one's row

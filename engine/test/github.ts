@@ -968,6 +968,36 @@ try {
 		assert.deepEqual(finishing(), prior, `${action} writes nothing after access narrowed`);
 	}
 	step("edit and reopen recheck the caller in their first intents, even without a switch");
+
+	// ---- The Mac's own request that fails after a write started (#1492)
+	// A change whose read-back fails cannot say whether GitHub took it, so the Mac is told to look, with gh's line after it.
+	const couldNotTell = "pi² could not tell whether GitHub took this change. Look at the repository before trying again.";
+	const unreachable = "GitHub cannot be reached: error connecting to api.github.com";
+
+	// A `work.create` GitHub takes, whose read-back fails.
+	changeStandIn((whole) => void (whole.fail = { kind: "unreachable", match: "issue view" }));
+	await assert.rejects(client.call("work.create", { projectId, title: "Filed while the read-back fails" }), { message: `${couldNotTell} (${unreachable})` });
+	assert.equal(widgets().issues.filter((one) => one.title === "Filed while the read-back fails").length, 1, "GitHub took the issue, and the Mac says it cannot tell");
+	changeStandIn((whole) => delete whole.fail);
+
+	// A `work.act` whose note posts, and whose read-back after it fails: held after the comment so that the test can set
+	// the failure exactly there.
+	changeStandIn((whole) => void (whole.block = { name: "posted", match: "issue comment", when: "after" }));
+	const posting = client.call("work.act", { projectId, id: 4, action: "note", text: "Posted before the read-back fails" });
+	await until("the note is on the issue", () => existsSync(`${state}.blocked.posted`));
+	changeStandIn((whole) => {
+		delete whole.block;
+		whole.fail = { kind: "unreachable", match: "issue view" };
+	});
+	writeFileSync(`${state}.release.posted`, "");
+	await assert.rejects(posting, { message: `${couldNotTell} (${unreachable})` });
+	assert.match(widgets().issues.find((one) => one.number === 4).comments.at(-1).body, /Posted before the read-back fails/, "the note is posted");
+
+	// A failure before any write keeps the words it had, whole.
+	await assert.rejects(client.call("work.act", { projectId, id: 4, action: "note", text: "Fails before it writes" }), { message: unreachable });
+	changeStandIn((whole) => delete whole.fail);
+	assert.ok(!widgets().issues.find((one) => one.number === 4).comments.some((one: any) => one.body.includes("Fails before it writes")), "nothing was written");
+	step("a Mac request that fails after a write started says pi² could not tell and to look, with gh's line after; before a write it keeps gh's line alone");
 } finally {
 	client.close();
 	await stop(engine);
