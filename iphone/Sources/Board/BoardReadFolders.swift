@@ -74,6 +74,16 @@ enum BoardReadFolders {
     /// Whether another folder may be added: at most `AgentReadFolders.limit`, as the engine keeps.
     static func canAdd(_ folders: [String]) -> Bool { folders.count < AgentReadFolders.limit }
 
+    /// What a folder chosen in Add Folder adds to the list: the exact path the Mac sent, whatever its row shows (its name,
+    /// where it is): the Mac takes a folder from a phone only by that text (docs/iphone.md 4.2).
+    static func chosen(_ folder: NewProjectFolder) -> String { folder.path }
+
+    /// The folders the Mac offers, asked afresh each time Add Folder opens, never kept: after the Mac refused a folder
+    /// it no longer offers, the next Add Folder shows what it offers then, and nothing is sent again by itself.
+    static func offered(_ engine: EngineSession<MessageField>) async -> Result<[NewProjectFolder], ConversationsProblem> {
+        await ConversationsRequests.folders(engine)
+    }
+
     /// The list with `path` added at its end, once, as the Mac's Add Folder… adds the folder its panel chose.
     static func adding(_ path: String, to folders: [String]) -> [String] {
         AgentReadFolders.adding(to: folders) { path }
@@ -151,7 +161,7 @@ struct BoardReadFolderPicker: View {
     private func row(_ folder: NewProjectFolder) -> some View {
         let isAdded = added.contains(folder.path)
         return Button {
-            pick(folder.path)
+            pick(BoardReadFolders.chosen(folder))
             dismiss()
         } label: {
             HStack(spacing: 12) {
@@ -193,7 +203,7 @@ struct BoardReadFolderPicker: View {
         }
         #endif
         folders = .asking
-        switch await ConversationsRequests.folders(session.engine) {
+        switch await BoardReadFolders.offered(session.engine) {
         case .success(let offered): folders = .offered(offered)
         case .failure(let failure): folders = .refused(failure.message)
         }

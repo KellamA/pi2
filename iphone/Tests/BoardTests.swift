@@ -285,6 +285,26 @@ struct BoardTests {
         #expect((try? offered.get())?.map(\.path) == ["/u/site"])
     }
 
+    /// What Add Folder sends is the exact path the Mac offered, not the name or the place its row shows; it asks the Mac
+    /// afresh each time it opens; and a save the Mac refused is not sent again by itself.
+    @Test func addFolderSendsTheOfferedPathAndAsksAfresh() async throws {
+        let offered = NewProjectFolder(path: "/Users/someone/Developer/site", name: "site", where: "~/Developer", repository: "someone/site")
+        #expect(BoardReadFolders.chosen(offered) == "/Users/someone/Developer/site")
+        let (engine, transport) = try await recordingEngine()
+        transport.answers["projects.folders"] = ["folders": [["path": offered.path, "name": "site", "where": "~/Developer"]]]
+        _ = await BoardReadFolders.offered(engine)
+        _ = await BoardReadFolders.offered(engine)
+        let base = try agent(["access": "read", "readFolders": [String]()])
+        var draft = base
+        draft.readFolders = BoardReadFolders.adding(BoardReadFolders.chosen(offered), to: [])
+        let refused = await BoardRequests.save(engine, draft: draft, edited: BoardAgentDraft.edited(draft, from: base))
+        #expect(refused == "Refused in the test.")
+        try await Task.sleep(for: .milliseconds(300))
+        let sent = transport.sent.filter { $0.method != "conversations.shown" }
+        #expect(sent.map(\.method) == ["projects.folders", "projects.folders", "agents.save"], "asked twice, and the refused save sent once")
+        #expect((sent[2].params["agent"] as? [String: Any])?["readFolders"] as? [String] == [offered.path])
+    }
+
     @Test func aFolderRemovedHereStaysRemovedWhenTheMacSavesAnother() throws {
         let base = try agent(["access": "read", "readFolders": ["/u/notes", "/u/docs"]])
         var draft = base
