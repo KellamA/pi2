@@ -26,7 +26,7 @@ import { heed } from "./heed.ts";
 import { knowledge } from "./knowledge.ts";
 import { keepAwake } from "./keepawake.ts";
 import { limits, type ProviderLimits } from "./limits.ts";
-import { type EpisodeChange, limitWait, type Remembered, type Wait } from "./limitwait.ts";
+import { type CarryOnScope, type EpisodeChange, limitWait, type Remembered, type Wait } from "./limitwait.ts";
 import { localRun } from "./localrun.ts";
 import { localModels } from "./localmodels.ts";
 import { look } from "./look.ts";
@@ -177,7 +177,7 @@ export type FeatureParts = {
 	/** The wait for a provider's limit a conversation's run is in, if any: for `sub_chats`' list. Only one feature answers it (limitwait.ts). */
 	limitWaitOf?(id: number): Wait | undefined;
 	/** The person's choice to advance sleeping generation retries with a different model (limitwait.ts). */
-	carryOn?(id: ConversationId, model: ModelRef, scope: { subChats: true } | { since: number }): Promise<number[]>;
+	carryOn?(id: ConversationId, model: ModelRef, scope: CarryOnScope): Promise<number[]>;
 	/**
 	 * A provider's limit was reached (or what is known of it changed), the runs that waited for it carry on, or none waits
 	 * any more. Told to every feature by limitwait.ts; limits.ts keeps the Inbox notice.

@@ -27,6 +27,9 @@ import { type TestSwitch, testSwitch } from "./testswitches.ts";
 /** A display-only transcript entry for a model switch the person asked for. */
 export const CARRY_ON_ENTRY = "pi2.carryOn";
 
+/** A device's choice applies only to a single wait and has a synchronous check at the write. */
+export type CarryOnScope = { subChats: true } | { since: number; check?: () => void };
+
 // ---- Reading a refusal
 
 /** What a refused response said, noted by the fetch each model request is given. */
@@ -355,8 +358,10 @@ export class Waits {
 	readonly #remembered = new Map<string, Remembered>();
 	/** By provider: the conversation whose request was let through at the window's time, which the others wait to see answered. */
 	readonly #let = new Map<string, number>();
-	/** Conversations whose next request is sent at once, because the person asked for it: a message after Stop, or Carry on. */
+	/** Conversations whose next request is sent at once because the person sent a message after Stop. */
 	readonly #asked = new Set<number>();
+	/** Carry On releases just the hold it checked, never another gate of the same conversation. */
+	readonly #carriedOn = new WeakSet<Wait>();
 	/** Conversations the person stopped: a message they send one next asks for a request now, whatever a window says (#556). */
 	readonly #stopped = new Set<number>();
 	/** By provider: the conversations to wake when what is known of its window changes. */
@@ -454,7 +459,7 @@ export class Waits {
 					return;
 				}
 				// Carry on, chosen while this run was already held.
-				if (this.#asked.delete(id)) {
+				if (held !== undefined && this.#waits.get(id) === held && this.#carriedOn.delete(held)) {
 					why = "the person chose to carry on now";
 					return;
 				}
@@ -498,10 +503,9 @@ export class Waits {
 	}
 
 	/** The person chose to carry on now, while a window holds this run: send its request rather than wait for the time. */
-	release(id: number): void {
-		const wait = this.#waits.get(id);
-		if (wait?.held !== true) return;
-		this.#asked.add(id);
+	release(id: number, wait: Wait): void {
+		if (wait.held !== true || this.#waits.get(id) !== wait) return;
+		this.#carriedOn.add(wait);
 		this.#wake(wait.provider);
 	}
 
@@ -852,15 +856,26 @@ export const limitWait: Feature = (host, engine: Engine) => {
 			const root = conversation as unknown as number;
 			const to = modelName(model);
 			const switched = await engine.harness().commit(async (tx) => {
+				const waits = waitsOf();
+				// Pin the individual wait across *all* the reads, including Library and LimitWaits.
+				const selected = "since" in scope ? waits.get(root) : undefined;
 				const { conversations } = await tx.doc(Library);
 				const rootMeta = conversations[String(root)];
 				if (isPutAway(rootMeta) || (rootMeta?.parent !== undefined && isPutAway(conversations[String(rootMeta.parent)]))) return { slept: [], held: [] };
 				const saved = await tx.doc(LimitWaits);
 				const candidates = [];
-				for (const [id, wait] of waitsOf().all()) {
+				const held = [];
+				for (const [id, wait] of waits.all()) {
 					const meta = conversations[String(id)];
-					if ("subChats" in scope ? meta?.parent !== root || meta.version === true : id !== root || wait.since !== scope.since) continue;
-					if (isPutAway(meta) || saved.waits[String(id)]?.since !== wait.since) continue;
+					if ("subChats" in scope ? meta?.parent !== root || meta.version === true : id !== root || wait !== selected || wait.since !== scope.since) continue;
+					if (isPutAway(meta)) continue;
+					if (wait.held === true) {
+						const chat = id as unknown as ConversationId;
+						const agent = await tx.doc(AgentDoc, chat);
+						if (agent.model?.provider !== model.provider || agent.model.modelId !== model.modelId) held.push({ id, chat, wait, agent });
+						continue;
+					}
+					if (saved.waits[String(id)]?.since !== wait.since) continue;
 					const chat = id as unknown as ConversationId;
 					const live = await tx.doc(LiveDoc, chat);
 					if (live.run === undefined || live.generation?.retry === undefined || (wait.attempt !== 0 && live.generation.attempt !== wait.attempt)) continue;
@@ -871,40 +886,33 @@ export const limitWait: Feature = (host, engine: Engine) => {
 					if (from === undefined || (from.provider === model.provider && from.modelId === model.modelId)) continue;
 					candidates.push({ id, chat, wait, live, task, agent, from: modelName(from) });
 				}
-				// Read every task before the first table write. The task state (not the Activity row) is the final check:
-				// Stop or the scheduled retry may have beaten the click, in which case nothing in that run is changed.
+				const thinking = defaultThinking(model);
+				// All reads are finished. A stopped run, a scheduled retry or a different wait may have beaten the click.
+				// Check both paths with nothing awaited before their task and agent writes.
+				if ("since" in scope) {
+					scope.check?.();
+					if (selected?.since !== scope.since || waits.get(root) !== selected) return { slept: [], held: [] };
+				}
 				const changed = [];
 				for (const { id, chat, wait, live, task, agent, from } of candidates) {
-					if (!tx.carryOnGeneration(task, Date.now())) continue;
+					if (("subChats" in scope && waits.get(id) !== wait) || !tx.carryOnGeneration(task, Date.now())) continue;
 					agent.model = model;
-					const thinking = defaultThinking(model);
 					if (agent.thinkingLevel === undefined && thinking !== null) agent.thinkingLevel = thinking;
 					delete live.generation;
 					delete saved.waits[String(id)];
-					await tx.appendEntry(chat, { kind: CARRY_ON_ENTRY, data: { text: `You changed the model from ${from} to ${to} and carried on.` } });
-					changed.push({ id, wait, from });
+					changed.push({ id, chat, wait, from });
 				}
-				// A wait held for a window another conversation learned has no sleep to advance: the choice sends its request
-				// now, and the model chosen is the conversation's from the next request (#556).
-				const held = [];
-				for (const [id, wait] of waitsOf().all()) {
-					if (wait.held !== true) continue;
-					const meta = conversations[String(id)];
-					if ("subChats" in scope ? meta?.parent !== root || meta.version === true : id !== root || wait.since !== scope.since) continue;
-					if (isPutAway(meta)) continue;
-					held.push({ id, chat: id as unknown as ConversationId, wait });
-				}
+				// A hold has no sleep to advance: its request goes after commit, and the model is for the next request.
 				const moved = [];
-				for (const { id, chat, wait } of held) {
-					const agent = await tx.doc(AgentDoc, chat);
-					if (agent.model?.provider === model.provider && agent.model.modelId === model.modelId) continue;
+				for (const { id, chat, wait, agent } of held) {
+					if ("subChats" in scope && waits.get(id) !== wait) continue;
 					agent.model = model;
-					const thinking = defaultThinking(model);
 					if (agent.thinkingLevel === undefined && thinking !== null) agent.thinkingLevel = thinking;
-					await tx.appendEntry(chat, { kind: CARRY_ON_ENTRY, data: { text: `You ended the wait for ${wait.providerName}'s limit and sent its request now; the conversation's model is ${to} from the next request.` } });
-					moved.push(id);
+					moved.push({ id, chat, wait });
 				}
-				const every = [...changed.map((change) => change.id), ...moved];
+				for (const { chat, from } of changed) await tx.appendEntry(chat, { kind: CARRY_ON_ENTRY, data: { text: `You changed the model from ${from} to ${to} and carried on.` } });
+				for (const { chat, wait } of moved) await tx.appendEntry(chat, { kind: CARRY_ON_ENTRY, data: { text: `You ended the wait for ${wait.providerName}'s limit and sent its request now; the conversation's model is ${to} from the next request.` } });
+				const every = [...changed, ...moved];
 				if ("subChats" in scope && every.length > 0) {
 					const from = changed.map((change) => `#${change.id}: ${change.from}`).join(", ");
 					await tx.appendEntry(conversation, { kind: CARRY_ON_ENTRY, data: { text: `You changed the model for ${every.length === 1 ? "1 sub-chat" : `${every.length} sub-chats`} to ${to} and carried on${from === "" ? "" : ` (${from})`}.` } });
@@ -912,8 +920,8 @@ export const limitWait: Feature = (host, engine: Engine) => {
 				return { slept: changed, held: moved };
 			}, engine.context());
 			for (const { id, wait } of switched.slept) waitsOf().switched(id, wait);
-			for (const id of switched.held) waitsOf().release(id);
-			return [...switched.slept.map(({ id }) => id), ...switched.held];
+			for (const { id, wait } of switched.held) waitsOf().release(id, wait);
+			return [...switched.slept, ...switched.held].map(({ id }) => id);
 		},
 		start: async () => {
 			const doc = await engine.harness().snapshot(LimitWaits, engine.context());
