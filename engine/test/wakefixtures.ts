@@ -14,6 +14,8 @@ import { putTeam, type Team, TEAM_SWITCHES, teams } from "../src/teams.ts";
 
 export const projectId = "p-wake-test", team = "t-00000000-0000-0000-0000-000000000001", lead = "test-lead", top = "test-top";
 export const scope = { projectId, team };
+export const otherTeam = "t-00000000-0000-0000-0000-000000000002", otherLead = "test-other";
+export const otherScope = { projectId, team: otherTeam };
 
 export async function withWakeStore(run: (fixture: { commit: <T>(fn: (tx: Tx) => T | Promise<T>) => Promise<T>; read: () => Harness; restart: () => Promise<void>; preview: () => Promise<unknown> }) => Promise<void>): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "pi2-wake-store-"));
@@ -51,11 +53,14 @@ export async function projectIn(tx: Tx) {
 		conversations[conversation] = { title: id, agentId: id, projectId, access: "ask", createdAt: 1, updatedAt: 1 };
 		return conversation;
 	}
-	const root = await make(top), earlier = await make(lead), current = await make(lead);
+	const root = await make(top), earlier = await make(lead), current = await make(lead), other = await make(otherLead);
 	(await tx.doc(Projects)).projects[projectId] = { id: projectId, name: "Test project", folder: null, repository: null, orchestratorId: top, conversation: root, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1 };
-	return { root, earlier, current };
+	return { root, earlier, current, other };
 }
 
-export async function teamIn(tx: Tx, { earlier, current }: Awaited<ReturnType<typeof projectIn>>, extra: Partial<Team> = {}) {
-	await putTeam(tx, { id: team, projectId, above: projectId, lead, conversation: current, earlier: [earlier], list: "own", withoutAsking: Object.fromEntries(TEAM_SWITCHES.map((name) => [name, false])) as Team["withoutAsking"], madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1, ...extra });
+type Ids = Awaited<ReturnType<typeof projectIn>>;
+export function teamFixture({ earlier, current }: Ids, extra: Partial<Team> = {}): Team {
+	return { id: team, projectId, above: projectId, lead, conversation: current, earlier: [earlier], list: "own", withoutAsking: Object.fromEntries(TEAM_SWITCHES.map((name) => [name, false])) as Team["withoutAsking"], madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1, ...extra };
 }
+export const teamIn = (tx: Tx, ids: Ids, extra?: Partial<Team>) => putTeam(tx, teamFixture(ids, extra));
+export const otherTeamFixture = (ids: Ids) => teamFixture(ids, { id: otherTeam, lead: otherLead, conversation: ids.other, earlier: [] });

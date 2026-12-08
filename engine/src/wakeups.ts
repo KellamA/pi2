@@ -86,6 +86,7 @@ export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["created
 	const at = Date.now();
 	if (old === undefined && !(Number.isSafeInteger(doc.next) && doc.next > 0)) throw new Error("Wake-up ids are exhausted.");
 	const revision = (old?.revision ?? 0) + 1;
+	// A personal save allows a non-check; checks and proposal saves always need a card.
 	const allowed = on && !kind.isCheck && by.kind === "person" ? { at, need: null, revision, shown, binding } : null;
 	const wakeup: WakeUp = {
 		...fields, projectId, team, id: old?.id ?? `u${doc.next++}`, on, allowed, asking: null, revision, lastBinding: binding,

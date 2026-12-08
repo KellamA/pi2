@@ -30,8 +30,14 @@ async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean):
 	// teamsOn intentionally treats some damaged records as off. A write must not take that as flat standing.
 	const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
 	if (entry === undefined) return { kind: "legacy" };
-	const standing = await teamOfConversation(conversationId, tx);
 	const rows = entry.teams;
+	if (Object.values(rows).some(({ above }) => above !== projectId && !Object.hasOwn(rows, above))) throw new Error(STANDING_UNREADABLE);
+	const on = await teamsOn(projectId, tx);
+	if (!on && Object.values(rows).some((row) => row.projectId !== projectId)) throw new Error(STANDING_UNREADABLE);
+	const standing = await teamOfConversation(conversationId, tx);
+	const resolved = standing?.team;
+	const path = resolved === undefined || resolved === projectId ? [projectId] : await pathOf(resolved, tx);
+	if (path[0] !== projectId || path.slice(1).some((id) => rows[id]?.projectId !== projectId)) throw new Error(STANDING_UNREADABLE);
 	const retained = standing === undefined && Object.values(rows).some((team) => team.conversation === conversationId || team.earlier.includes(conversationId));
 	const ids = durableProjectAgentIds(meta);
 	let unavailable = false;
@@ -39,7 +45,7 @@ async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean):
 		const placed = await storedTeamOfAgentIn(tx, projectId, id);
 		// The stored membership reader checks the link's shape, not whether it names a record.
 		if (placed !== undefined && !Object.hasOwn(rows, placed)) throw new Error(STANDING_UNREADABLE);
-		if (await unavailableTeamPlacement(projectId, id, tx)) unavailable = true;
+		if ((placed !== undefined && on && resolved !== undefined && placed !== resolved) || await unavailableTeamPlacement(projectId, id, tx)) unavailable = true;
 	}
 	if (unavailable) return noStanding;
 	if (!preview && retained) return { kind: "hold", why: "preview" };
@@ -47,7 +53,7 @@ async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean):
 	const team = standing.team;
 	const row = team === projectId ? undefined : rows[team];
 	if (team !== projectId && (row === undefined || row.projectId !== projectId)) throw new Error(STANDING_UNREADABLE);
-	if (team === projectId && !await teamsOn(projectId, tx)) return { kind: "legacy" };
+	if (team === projectId && !on) return { kind: "legacy" };
 	if (project.archivedAt !== undefined || project.deletedAt !== undefined) return noStanding;
 	const current = row === undefined ? project.conversation : row.conversation;
 	if (current === null) return noStanding;
@@ -61,8 +67,7 @@ async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean):
 	const { agents } = await tx.doc(Agents);
 	if (meta.parent !== undefined || isPutAway(meta) || agents[lead]?.projectId !== projectId || agents[lead]?.removedAt !== undefined ||
 		runsAs(meta, agents) !== lead || await teamOf(conversationId, tx) !== team) return noStanding;
-	const path = await pathOf(team, tx);
-	if (path[0] !== projectId || path.slice(1).some((id) => rows[id]?.removedAt !== undefined)) return noStanding;
+	if (path.slice(1).some((id) => rows[id]?.removedAt !== undefined)) return noStanding;
 	if (path.slice(1).some((id) => rows[id]?.paused !== undefined)) return { kind: "hold", why: "paused" };
 	return { kind: "lead", target: { projectId, team, lead, conversationId } };
 }
