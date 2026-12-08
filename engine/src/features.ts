@@ -84,6 +84,7 @@ export type Engine = {
 	providers(): Providers;
 	/** Whether a conversation (or one of its sub-chats' runs) is working right now. */
 	busy(id: number): boolean;
+	hasSubmitGates?(): boolean;
 	/** The conversations the connected apps show: open in a pane, or chat mode's current chat (`conversations.shown`). */
 	shown(): ReadonlySet<number>;
 	/** How many apps are connected. */

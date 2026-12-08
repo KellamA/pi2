@@ -73,7 +73,7 @@ import { conversationRequests, wireConversationEvents } from "./conversationeven
 import { activityEvent, agentsEvent, announceActivity, announceInbox, inboxEvent, libraryEvent, wireAppEvents } from "./appevents.ts";
 import { compactionSettingsEvent, settingsRequests, wireSettingsRequests } from "./settingsrequests.ts";
 import { agentDefaultEvent, announceProviders, chatEvent, chatModel, defaultModel, defaultModelThinking, defaultNow, providersEvent, rememberModel, sameModel, usable, wireDefaultModel } from "./defaultmodel.ts";
-import { armSchedules, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
+import { armSchedules, runScheduleNow, scheduleRequests, schedulesEvent, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "./scheduleruns.ts";
 import { agents, busyConversations, chatOf, conversationsWithWork, isSubChat, library, refreshBusy, rootOf, setAgents, setLibrary, setVersions, setWorking, versions, working } from "./indexes.ts";
 import { McpServers } from "./mcp.ts";
 import { claim } from "./needs.ts";
@@ -81,7 +81,8 @@ import { presentedStorage } from "./presented.ts";
 import { ComputerHost, hasApps } from "./computer.ts";
 import { plainProviderError } from "./providererror.ts";
 import { DEMO_MODEL, DEMO_PROVIDER, defaultThinking, LOCAL_PROVIDER, Providers } from "./providers.ts";
-import { Schedules } from "./schedules.ts";
+import { scheduleLeadGate, Schedules } from "./schedules.ts";
+import { checkQueuedWakeInput } from "./wakeadmission.ts";
 import { socketPathFor } from "./socket.ts";
 import { timeLines } from "./log.ts";
 import { LagMonitor } from "./lag.ts";
@@ -338,6 +339,7 @@ const engine: Engine = {
 	},
 	saveAgent: (input, options) => saveAgent(input, options),
 	busy: (id) => working.has(id),
+	hasSubmitGates: () => submitGates.length !== 0,
 	// A chat on screen shows its current version (versions.ts).
 	shown: () => new Set([...clients].flatMap((client) => [...client.shown].map((id) => versions.chats[String(id)]?.current ?? id))),
 	apps: () => clients.size,
@@ -543,6 +545,7 @@ async function preflightInput(...args: Parameters<typeof inputGate>): Promise<ty
 }
 
 async function checkQueuedInput(tx: Tx, id: ConversationId, origin: InputOrigin | undefined): Promise<boolean> {
+	if (typeof origin === "object" && origin !== null && "wakes" in origin) return checkQueuedWakeInput(tx, id as unknown as number, origin, submitGates);
 	const from: InputOrigin = origin?.person === true && (origin.device === undefined || typeof origin.device?.mailbox === "boolean")
 		? origin : { person: false };
 	for (const gate of submitGates) if (await gate(tx, id as unknown as number, from, "submit", "queued") !== undefined) return false;
@@ -1618,6 +1621,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 
 	...agentRequests,
 	...scheduleRequests,
+	"schedules.runNow": (params, client) => runScheduleNow(params, scheduleLeadGate === undefined ? undefined
+		: async () => client?.device !== undefined || (client !== undefined && (await mayAnswer(client)).allowed)),
 	"recovery.dismiss": async () => {
 		recovery = null;
 		broadcast(recoveryEvent());

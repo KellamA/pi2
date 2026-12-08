@@ -9,7 +9,7 @@ import { Projects } from "../src/projects.ts";
 import { copy } from "../src/reach.ts";
 import { Agents, Library } from "../src/state.ts";
 import { STANDING_UNREADABLE, Teams } from "../src/teams.ts";
-import { leadSubmitGate, wakeAdmissionIn } from "../src/wakeadmission.ts";
+import { checkQueuedWakeInput, leadSubmitGate, wakeAdmissionIn } from "../src/wakeadmission.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 async function stateIn(tx: Tx) {
@@ -134,6 +134,27 @@ await withWakeStore(async ({ commit, preview, read }) => {
 	assert.equal(newlyHeld.limit.limit, "planShare");
 	assert.deepEqual(await documents(), beforeReceipt, "uncovered receipt writes neither a need nor project news");
 	assert.deepEqual(await admit(earlier, { confirmed: [...confirmed, newlyHeld.limit] }), destination);
+	const both = [...confirmed, newlyHeld.limit];
+	const receipt = (readings: readonly unknown[]) => ({ person: false, confirmed: readings });
+	const queued = (wakes: unknown, person = false) => commit((tx) => checkQueuedWakeInput(tx, current, { person, wakes }, [leadSubmitGate]));
+	assert.equal(await queued([{ person: true }, receipt(both)]), true, "a valid mixed batch passes");
+	const seen: boolean[] = [];
+	const twoGates = (veto: boolean) => commit((tx) => checkQueuedWakeInput(tx, current,
+		{ person: false, wakes: [{ person: true }, receipt(both)] }, [leadSubmitGate, async (_tx, _id, from) => {
+			seen.push(from.person);
+			if (veto && !from.person) return false;
+		}]));
+	assert.equal(await twoGates(true), false, "a second gate can hold the whole batch by vetoing one wake");
+	assert.deepEqual(seen.splice(0), [true, false]);
+	assert.equal(await twoGates(false), true, "without the veto both wakes are given");
+	assert.deepEqual(seen, [true, false]);
+	assert.equal(await queued([receipt(confirmed), receipt([newlyHeld.limit])]), false, "disjoint receipts must never pool their coverage");
+	assert.equal(await queued([{ person: true }, receipt(confirmed)]), false, "a person's wake does not exempt a neighbor");
+	for (const wakes of [null, [], [null], [{ person: "true" }], [{ person: true, confirmed: [] }],
+		[receipt([...both, null])], [receipt(both.map(({ reason: _, ...reading }) => reading))]]) {
+		assert.equal(await queued(wakes), false, "malformed wake provenance is automatic");
+	}
+	assert.equal(await queued([{ person: true }], true), false, "an invalid envelope is automatic too");
 	await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = null; });
 	const planOnly = await admit(earlier);
 	assert.ok(planOnly.kind === "hold" && planOnly.why === "limit", "automatic wake to earlier is held by the current model's plan window");

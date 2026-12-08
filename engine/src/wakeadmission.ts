@@ -17,11 +17,11 @@ export type WakeOrigin = { person: true } | { person?: false; confirmed?: readon
 const noStanding = { kind: "hold", why: "standing" } as const;
 
 /** Resolve the lead's current destination (which may differ after Start fresh), never from a pin. */
-export function wakeTargetIn(tx: Tx, conversationId: number): Promise<Standing> {
-	return targetIn(tx, conversationId, true);
+export function wakeTargetIn(tx: Tx, conversationId: number, reserving = false): Promise<Standing> {
+	return targetIn(tx, conversationId, true, reserving);
 }
 
-async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean): Promise<Standing> {
+async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean, reserving: boolean): Promise<Standing> {
 	const { conversations } = await tx.doc(Library);
 	const meta = conversations[String(conversationId)];
 	const projectId = meta?.projectId;
@@ -60,7 +60,7 @@ async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean):
 	if (current === null) return noStanding;
 	if (!standing.current) {
 		if (!followEarlier) return noStanding;
-		const destination = await targetIn(tx, current, false);
+		const destination = await targetIn(tx, current, false, reserving);
 		return destination.kind === "lead" ? (destination.target.team === team ? destination : noStanding)
 			: destination.kind === "hold" ? destination : noStanding;
 	}
@@ -69,7 +69,8 @@ async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean):
 	if (meta.parent !== undefined || isPutAway(meta) || agents[lead]?.projectId !== projectId || agents[lead]?.removedAt !== undefined ||
 		runsAs(meta, agents) !== lead || await teamOf(conversationId, tx) !== team) return noStanding;
 	if (path.slice(1).some((id) => rows[id]?.removedAt !== undefined)) return noStanding;
-	if (path.slice(1).some((id) => rows[id]?.paused !== undefined)) return { kind: "hold", why: "paused" };
+	// A reservation may address a paused lead, but placement must still wait.
+	if (!reserving && path.slice(1).some((id) => rows[id]?.paused !== undefined)) return { kind: "hold", why: "paused" };
 	return { kind: "lead", target: { projectId, team, lead, conversationId } };
 }
 
@@ -91,6 +92,30 @@ export async function wakeAdmissionIn(tx: Tx, conversationId: number, from: Wake
 	return result.ok ? standing : { kind: "hold", why: "limit", target, limit: result.limit };
 }
 
+type SubmitGate = NonNullable<FeatureParts["submitGate"]>;
+
+function isReading(value: unknown): value is LimitReading {
+	if (typeof value !== "object" || value === null) return false;
+	const { id, limit, reason, provider, window, used, max, resetsAt } = value as Partial<LimitReading>;
+	return typeof id === "string" && typeof reason === "string" && Number.isFinite(used) && Number.isFinite(max) &&
+		(limit === "dailySpend" ? provider === null && window === null && Number.isFinite(resetsAt)
+			: limit === "planShare" && typeof provider === "string" && typeof window === "string" && (resetsAt === null || Number.isFinite(resetsAt)));
+}
+
+/** A single inbox item may carry several wakes. Each must pass with its own provenance or none is given. */
+export async function checkQueuedWakeInput(tx: Tx, id: number, origin: { person?: unknown; wakes: unknown }, gates: readonly SubmitGate[]): Promise<boolean> {
+	const wakes: unknown[] = origin.person === false && Object.keys(origin).length === 2 && Array.isArray(origin.wakes) && origin.wakes.length > 0
+		? origin.wakes : [undefined];
+	for (const item of wakes) {
+		const value = item as Partial<WakeOrigin> | undefined;
+		const from = value?.person === true && Object.keys(value).length === 1 ? { person: true }
+			: value?.person === false && Object.keys(value).length === 2 && "confirmed" in value && Array.isArray(value.confirmed) && value.confirmed.every(isReading)
+				? { person: false, confirmed: value.confirmed } : { person: false };
+		for (const gate of gates) if (await gate(tx, id, from, "submit", "queued") !== undefined) return false;
+	}
+	return true;
+}
+
 /** Registered in 10(k), after the other input fences. Never resumes a paused lead. */
 export const leadSubmitGate: NonNullable<FeatureParts["submitGate"]> = async (tx, id, from, _kind, phase) => {
 	const queued = phase === "queued";
@@ -98,7 +123,8 @@ export const leadSubmitGate: NonNullable<FeatureParts["submitGate"]> = async (tx
 	if (!queued && from.person) return;
 	let admission: WakeAdmission;
 	try {
-		admission = await wakeAdmissionIn(tx, id, from.person ? { person: true } : undefined);
+		const confirmed = queued && "confirmed" in from ? from.confirmed as LimitReading[] : undefined;
+		admission = await wakeAdmissionIn(tx, id, from.person ? { person: true } : { confirmed });
 	} catch (error) {
 		if (queued && error instanceof Error && error.message === STANDING_UNREADABLE) return false;
 		throw error;

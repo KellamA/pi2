@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness, type Tx } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, type HarnessSettings, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -17,7 +17,7 @@ export const scope = { projectId, team };
 export const otherTeam = "t-00000000-0000-0000-0000-000000000002", otherLead = "test-other";
 export const otherScope = { projectId, team: otherTeam };
 
-export async function withWakeStore(run: (fixture: { commit: <T>(fn: (tx: Tx) => T | Promise<T>) => Promise<T>; read: () => Harness; restart: () => Promise<void>; preview: () => Promise<unknown> }) => Promise<void>): Promise<void> {
+export async function withWakeStore(run: (fixture: { commit: <T>(fn: (tx: Tx) => T | Promise<T>) => Promise<T>; read: () => Harness; restart: () => Promise<void>; preview: () => Promise<unknown> }) => Promise<void>, settings?: HarnessSettings): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "pi2-wake-store-"));
 	const before = process.env.PI2_HOME;
 	process.env.PI2_HOME = home;
@@ -27,7 +27,7 @@ export async function withWakeStore(run: (fixture: { commit: <T>(fn: (tx: Tx) =>
 	async function restart() {
 		await harness?.close(context);
 		harness = undefined;
-		harness = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
+		harness = await Harness.open(await openNodeSqliteStorage(join(home, "session.sqlite")), { registry: createRegistry(), models: createModels(), settings }, context);
 		feature = teams({} as Host, { home, harness: read, context: () => context, broadcast() {}, log() {} } as unknown as Engine);
 		await feature.start!();
 	}
