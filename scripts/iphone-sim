@@ -5,7 +5,7 @@
 #
 #   scripts/iphone-sim create <name> [--type <device type>] [--runtime <runtime>] [--derived-data <folder>]
 #   scripts/iphone-sim build <name> [--release] [--derived-data <folder>] [-- <xcodebuild options>]
-#   scripts/iphone-sim test <name> [--derived-data <folder>] [--repeat N [--until-failure]] [-- <xcodebuild options>]
+#   scripts/iphone-sim test <name> [--derived-data <folder>] [--repeat N [--until-failure] | --with-release-build] [-- <xcodebuild options>]
 #   scripts/iphone-sim run <name> [--release] [--fresh] [--derived-data <folder>] [--env NAME=VALUE]... [-- <launch arguments>]
 #   scripts/iphone-sim face-id <name> enrol|match|no-match
 #   scripts/iphone-sim shot <name> <file.png> [--appearance light|dark] [--text-size <size>]
@@ -55,6 +55,8 @@ pi2-681); every command but create works only on a simulator this checkout's cre
                          its first failure. The whole output stays in <derived data>/Logs/iphone-sim-test-repeat.log.
                          To repeat one Swift Testing test, give it with () after its name:
                          -- -only-testing:pi2Tests/PiModelsOnIOSTests/jsonValueKeepsEveryKind()
+                         --with-release-build also makes build --release's build while the tests run, in
+                         <derived data>/Release, shows its output after theirs, and fails if it fails.
                          After --, build and test take -only-testing:<id>, -skip-testing:<id>, -quiet and
                          -resultBundlePath <path>, and nothing else.
   run <name>             Boot it, install what build made and launch it. --release for the Release build,
@@ -266,7 +268,7 @@ stop_boot() {
 	stop_pid "$booting"
 	booting=
 }
-trap stop_boot EXIT
+trap 'status=$?; stop_boot; end_beside "$status"' EXIT
 
 # Check the live domain, including when a caller brings a device that is already booted. Do not try to change a
 # running device: have the caller shut it down so the overrides can take effect before launchd starts again.
@@ -516,6 +518,103 @@ xcodebuild_for() {
 		ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO
 }
 
+# test --with-release-build (#1434): the Release build, as build --release makes it, started once the tests are built
+# and made while they run, which on CI's runners is mostly waiting (the tests took 7.5 to 10.5 minutes on 7 Dec 2026,
+# on the owner's runner as on GitHub's, whose Release builds took 3.5 to 10 minutes after them). Two xcodebuilds cannot
+# share one derived-data folder, so it has one of its own inside the tests' one, <derived data>/Release, which a kept
+# derived-data folder keeps with it. Its output goes to <derived data>/Logs/iphone-sim-release-build.log and is shown
+# after the tests'.
+release_build=
+release_group=
+release_status=
+release_log=
+tests_run=
+# Refused before anything is built: a link at <derived data>/Release, Logs or the log would send the Release build or
+# its log somewhere the checks of derived_data_folder never looked, ~/Library among them, or truncate a file there.
+# derived_data_folder gives the folder's physical path, so with none of the three a link, all three are inside it.
+# Checked before the tests are built and again just before the Release build starts, after the tests' build: it refuses
+# links there at those two moments, and cannot keep another process from changing the folder at the same time.
+check_release_paths() {
+	local path
+	for path in "$derived_data/Release" "$derived_data/Logs" "$derived_data/Logs/iphone-sim-release-build.log"; do
+		[[ ! -L $path ]] || refuse "$path is a symbolic link, and the Release build beside the tests writes nothing through one: remove it"
+	done
+}
+start_release_build() {
+	check_release_paths
+	mkdir -p -- "$derived_data/Release" "$derived_data/Logs" || die "cannot make $derived_data/Release and $derived_data/Logs"
+	release_log=$derived_data/Logs/iphone-sim-release-build.log
+	# A fresh file, never what was at its name: the name removed, then made anew with noclobber, which fails if anything
+	# is there again. A hard link at the name to a file elsewhere would pass the checks above, and > would truncate it.
+	rm -f -- "$release_log" 2>/dev/null && (set -o noclobber && : >"$release_log") 2>/dev/null ||
+		refuse "cannot make $release_log afresh, for the Release build beside the tests: remove what is there"
+	echo "iphone-sim: the Release build starts beside the tests, in $derived_data/Release; its output follows theirs" >&2
+	# A process group of its own (set -m), so that stopping it reaches the xcodebuild under it and what that started,
+	# and nothing else. Its id is the leader's pid, and this script's own while any process of the group lives.
+	set -m
+	(derived_data=$derived_data/Release && xcodebuild_for build Release ${quiet:+-quiet}) </dev/null >>"$release_log" 2>&1 &
+	release_build=$!
+	release_group=$release_build
+	set +m
+}
+# Ends it, waiting for it (wait) or stopping its process group first (stop), shows what it said, and ends the script:
+# with <status>, the tests' or the set-up's, if that failed, else the Release build's. Output that cannot be shown
+# fails it. The ordinary end and every catchable early one (a boot or a discovery check given up, INT, TERM) come here.
+finish_release_build() {
+	local mode=$1 first=$2 built shown=1
+	# The group's lifetime, not the leader's: an Xcode child can outlive the xcodebuild under the wrapper. The group
+	# stays recorded until it is known gone, so that INT or TERM during its stop finds it in end_beside and stops it
+	# still; a pass that finds the leader waited for and the group gone stops nothing.
+	if [[ $mode == stop && -n $release_build ]] && kill -0 -- "-$release_group" 2>/dev/null; then
+		echo "iphone-sim: stopping the Release build beside the tests, which had not ended" >&2
+		stop_group "$release_group"
+	fi
+	if [[ -n $release_build ]]; then
+		wait "$release_build" 2>/dev/null
+		release_status=$?
+		release_build=
+	fi
+	if kill -0 -- "-$release_group" 2>/dev/null; then
+		echo "iphone-sim: stopping what the Release build left running in its process group" >&2
+		stop_group "$release_group"
+	fi
+	release_group=
+	built=$release_status
+	echo "iphone-sim: the Release build, made beside the tests:"
+	if ! cat -- "$release_log"; then
+		echo "iphone-sim: the Release build's output could not be shown from $release_log" >&2
+		shown=
+	fi
+	if ((built != 0)); then
+		echo "iphone-sim: the Release build failed (exit $built)" >&2
+	elif [[ -z $shown ]]; then
+		built=1
+	fi
+	if ((first != 0)); then exit "$first"; fi
+	exit "$built"
+}
+# TERM to every process of a group of this script's own, then KILL to what is left $stop_seconds later on the clock,
+# only if any of it is: once the group is gone, its id is no longer this script's.
+stop_group() {
+	local group=$1 limit
+	kill -TERM -- "-$group" 2>/dev/null || return 0
+	limit=$(($(clock) + stop_seconds))
+	while kill -0 -- "-$group" 2>/dev/null && (($(clock) < limit)); do sleep 0.1; done
+	if kill -0 -- "-$group" 2>/dev/null; then kill -KILL -- "-$group" 2>/dev/null; fi
+}
+# How the script ends otherwise, once the Release build is going: the run of the tests stopped, by its pid, and the
+# Release build ended as above, with the status the script was ending with. The run stays in the script's own group,
+# so that a signal to that group (a terminal's ^C, a runner's) reaches it as before; stop_pid reaches its wrapper and
+# the xcodebuild under it, not what xcodebuild started, which xcodebuild ends itself on TERM.
+end_beside() {
+	local status=$1
+	if [[ -n $tests_run ]]; then
+		stop_pid "$tests_run"
+		tests_run=
+	fi
+	[[ -z $release_group ]] || finish_release_build stop "$status"
+}
+
 check_text_size() {
 	[[ $text_sizes == *" $1 "* && -n $1 ]] ||
 		refuse "'$1' is not a text size: one of$(printf '%s' "$text_sizes" | sed 's/ $//; s/ /, /g; s/^,//')"
@@ -581,11 +680,16 @@ build | test)
 	configuration=Debug
 	repeat=
 	until_failure=
+	with_release=
 	while (($#)); do
 		case $1 in
 		--release)
 			[[ $command == build ]] || refuse "test runs the Debug build's tests: --release is build's and run's"
 			configuration=Release
+			;;
+		--with-release-build)
+			[[ $command == test ]] || refuse "--with-release-build is test's: build --release builds it by itself"
+			with_release=1
 			;;
 		--derived-data) (($# >= 2)) || refuse "--derived-data needs a folder"; derived_data=$2; shift ;;
 		--repeat | --until-failure)
@@ -603,7 +707,7 @@ build | test)
 		--) shift; take_xcode_options "$@"; break ;;
 		*)
 			[[ $command == build ]] ||
-				refuse "test takes --derived-data, --repeat N, --until-failure and, after --, xcodebuild's test options, not $1"
+				refuse "test takes --derived-data, --repeat N, --until-failure, --with-release-build and, after --, xcodebuild's test options, not $1"
 			refuse "build takes --release, --derived-data and, after --, xcodebuild's options, not $1"
 			;;
 		esac
@@ -613,7 +717,17 @@ build | test)
 		refuse "--until-failure needs --repeat N, the most times each test runs"
 	[[ -z $repeat || -z $quiet ]] ||
 		refuse "--repeat counts the runs from each test's lines in xcodebuild's output, which -quiet leaves out: drop -quiet"
+	[[ -z $repeat || -z $with_release ]] ||
+		refuse "--with-release-build goes with one run of the tests, not --repeat"
 	derived_data=$(derived_data_folder "$derived_data") || exit
+	if [[ -n $with_release ]]; then
+		check_release_paths
+		# INT and TERM, from here on: each ends the script with 130 or 143 through the EXIT trap, the one cleanup
+		# (end_beside). Untrapped, bash 3.2 can let an INT pass while it waits on a command that then ends normally,
+		# such as one of boot_and_settle's waits.
+		trap 'exit 130' INT
+		trap 'exit 143' TERM
+	fi
 	if [[ $command == build ]]; then
 		xcodebuild_for build "$configuration" ${xcode_options[@]+"${xcode_options[@]}"}
 		exit
@@ -625,10 +739,21 @@ build | test)
 	# runs the tests that build made. -quiet goes to both; which tests, how often and where the results go, to the run.
 	start_boot
 	xcodebuild_for build-for-testing "$configuration" ${quiet:+-quiet} || exit
+	[[ -z $with_release ]] || start_release_build
 	boot_and_settle
-	if [[ -z $repeat ]]; then
+	if [[ -z $repeat && -z $with_release ]]; then
 		xcodebuild_for test-without-building "$configuration" ${xcode_options[@]+"${xcode_options[@]}"}
 		exit
+	fi
+	if [[ -n $with_release ]]; then
+		# Waited for rather than run in the foreground, so that INT or TERM ends the script at once, which then stops the
+		# run and the Release build alike (end_beside).
+		xcodebuild_for test-without-building "$configuration" ${xcode_options[@]+"${xcode_options[@]}"} &
+		tests_run=$!
+		wait "$tests_run"
+		status=$?
+		tests_run=
+		finish_release_build wait "$status"
 	fi
 	xcode_options+=(-test-iterations "$repeat")
 	[[ -z $until_failure ]] || xcode_options+=(-run-tests-until-failure)

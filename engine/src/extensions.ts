@@ -54,6 +54,7 @@ import { admit, limitRefusal } from "./projectlimits.ts";
 import { createDelegateChild } from "./projectlimitstarts.ts";
 import { ownsSubChat } from "./orchestrator.ts";
 import { foldsPromptChanges } from "./promptchanges.ts";
+import { identifyModelCalls, replayModelCalls } from "./modelcalls.ts";
 
 // A refused call run again after a crash must not start the hand-off a second time, even after its card was answered.
 const RefusedStart = defineDoc<{ reason: string | null }>({ kind: "pi2.refusedStart", version: 1, scope: "task", initial: () => ({ reason: null }), checkpointWhen: () => true });
@@ -995,9 +996,10 @@ export function pi2Extension(host: Host): Extension {
 				},
 			}),
 			...host.features.flatMap((feature) => feature.hooks ?? []),
-			// Screenshots go stale; only the newest are sent to the model, whatever the transcript holds.
 			hook(GenerationTask, {
-				beforeRequest: (request) => ({ messages: pruneScreenshots(request.messages) }),
+				afterResponse: identifyModelCalls,
+				// Screenshots go stale; only the newest are sent to the model, whatever the transcript holds.
+				beforeRequest: (request) => ({ messages: replayModelCalls(pruneScreenshots(request.messages)) }),
 			}),
 			hook(ToolTask, {
 				beforeTool: async (call, api, context) => {

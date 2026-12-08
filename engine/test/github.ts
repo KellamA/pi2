@@ -3,11 +3,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, ToolTask } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { Projects } from "../src/projects.ts";
 import { makeScratch } from "../src/scratch.ts";
@@ -566,10 +568,7 @@ try {
 	step("with GitHub unreachable or its rate limit reached, the listing stays as it was, saying why, and a write fails without being unknown");
 
 	// ---- The engine killed between an intent and its write, and between the write and its record
-	const crash = async (title: string, when: "before" | "after") => {
-		changeStandIn((whole) => void (whole.block = { match: title, when }));
-		void client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "file", title })}` });
-		await client.until(`the stand-in held ${when} its write`, () => existsSync(`${state}.blocked`) || undefined);
+	const restartAtWrite = async () => {
 		const pid = Number(readFileSync(`${state}.blocked`, "utf8"));
 		blockedPids.push(pid);
 		client.close();
@@ -579,8 +578,14 @@ try {
 		changeStandIn((whole) => delete whole.block);
 		engine = start();
 		client = await Client.connect(engine, home);
-		await client.call("conversation.open", { id: worker });
-		return client.until(`the call run again for “${title}”`, () => !client.conversations.get(worker)?.state.busy && client.results(worker, "work").find((item: any) => item.text.includes(title)));
+	};
+	const crash = async (title: string, when: "before" | "after", chat = worker, text = `/tool work ${JSON.stringify({ action: "file", title })}`) => {
+		changeStandIn((whole) => void (whole.block = { match: title, when }));
+		await client.call("submit", { id: chat, text });
+		await client.until(`the stand-in held ${when} its write`, () => existsSync(`${state}.blocked`) || undefined);
+		await restartAtWrite();
+		await client.call("conversation.open", { id: chat });
+		return client.until(`the call run again for “${title}”`, () => !client.conversations.get(chat)?.state.busy && client.results(chat, "work").find((item: any) => item.text.includes(title)));
 	};
 	const lost = await crash("Lost before the write", "before");
 	refusal(lost, /^pi² could not tell whether GitHub took this \(filing “Lost before the write”\)\. Look at the repository before trying again\.$/);
@@ -968,6 +973,146 @@ try {
 		assert.deepEqual(finishing(), prior, `${action} writes nothing after access narrowed`);
 	}
 	step("edit and reopen recheck the caller in their first intents, even without a switch");
+
+	// Chat Completions IDs are not unique; tell two calls apart even when they share an answer.
+	let next: { title: string; id?: string }[] | undefined;
+	let replay: { calls: string[]; results: string[] } | undefined;
+	const endpoint = createServer(async (request, response) => {
+		let body = "";
+		for await (const part of request) body += part;
+		const { messages } = JSON.parse(body);
+		response.setHeader("content-type", "text/event-stream");
+		const chunk = (delta: object, finish_reason: string | null) => response.write(`data: ${JSON.stringify({ id: "completion", choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+		if (next !== undefined) {
+			const calls = next;
+			next = undefined;
+			for (const [index, { title, id }] of calls.entries()) {
+				chunk({ tool_calls: [{ index, id, type: "function", function: { name: "work", arguments: JSON.stringify({ action: "file", title }) } }] }, null);
+			}
+			chunk({}, "tool_calls");
+		} else {
+			replay = {
+				calls: messages.flatMap((message: any) => (message.tool_calls ?? []).map((call: any) => call.id)),
+				results: messages.flatMap((message: any) => typeof message.tool_call_id === "string" ? [message.tool_call_id] : []),
+			};
+			chunk({ content: "Done with this request." }, "stop");
+		}
+		response.end("data: [DONE]\n\n");
+	});
+	await new Promise<void>((ready, reject) => endpoint.once("error", reject).listen(0, "127.0.0.1", ready));
+	try {
+		const address = endpoint.address();
+		assert.ok(address !== null && typeof address !== "string");
+		const { id: provider } = await client.call("endpoints.save", { name: "Work fixture", baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions", models: [{ id: "fixture" }] });
+		const model = { provider, modelId: "fixture" };
+		const { id: chat } = await client.call("conversation.create", { agentId: workerId, model });
+		await client.call("conversation.open", { id: chat });
+		const submit = async (calls: NonNullable<typeof next>, id = chat) => {
+			next = calls;
+			const before = client.conversations.get(id)?.items.at(-1)?.id ?? 0;
+			await client.call("submit", { id, text: "Run the fixture." });
+			await client.until("the fixture answered", () => {
+				const view = client.conversations.get(id);
+				return view?.state.busy === false && view.items.some((item: any) => item.id > before && item.kind === "assistant" && item.text === "Done with this request.");
+			});
+			const tools = client.results(id, "work").filter((item: any) => item.id > before);
+			assert.equal(tools.length, calls.length, `one result per model call: ${calls.map((call) => call.title).join(", ")}`);
+			return tools;
+		};
+		for (const pair of [
+			[{ title: "ID omitted" }, { title: "ID empty", id: "" }],
+			[{ title: "Repeated A", id: "call_reused" }, { title: "Repeated B", id: "call_reused" }],
+			[{ title: "Repeated next turn", id: "call_reused" }],
+		]) {
+			const results = await submit(pair);
+			for (const { title } of pair) {
+				const filed = results.find((one: any) => one.text.includes(`“${title}”`));
+				assert.ok(filed !== undefined, `no result for ${title}: ${results.map((one: any) => one.text).join(" | ")}`);
+				assert.equal(widgets().issues.find((issue) => issue.number === filedId(filed))?.title, title);
+			}
+			assert.ok(replay?.calls.includes("call_reused") || pair[0]!.id === undefined, "keep the provider's usable ID on the wire");
+			assert.equal(new Set(replay?.calls).size, replay?.calls.length, "send distinct call IDs to the model");
+			assert.deepEqual([...replay!.results].sort(), [...replay!.calls].sort(), "results sent with their call's wire ID");
+		}
+		const { id: otherChat } = await client.call("conversation.create", { agentId: workerId, model });
+		await client.call("conversation.open", { id: otherChat });
+		assert.match(said((await submit([{ title: "Repeated in another conversation", id: "call_reused" }], otherChat))[0]), /Filed .*Repeated in another conversation/);
+		step("an endpoint's omitted and repeated IDs file distinct issues in one turn, across turns and across conversations");
+
+		next = [{ title: "No ID at restart" }];
+		const recovered = await crash("No ID at restart", "after", chat, "Run the fixture before restarting.");
+		assert.equal(widgets().issues.filter((issue) => issue.title === "No ID at restart").length, 1);
+		assert.equal(widgets().issues.find((issue) => issue.number === filedId(recovered))?.title, "No ID at restart");
+		step("an omitted ID survives restart and reconciles the same issue without filing twice");
+
+		await client.call("projects.set", { id: projectId, settings: { withoutAsking: { fileWork: false } } });
+		const askFile = (title: string) => client.until(`Allow Once for ${title}`, () => client.events.inbox?.items?.find((item: any) => item.projectSwitch === "fileWork" && item.arguments?.title === title));
+		const first = submit([{ title: "Allowed by the person", id: "call_reused" }]);
+		const allowed = await askFile("Allowed by the person");
+		await client.call("inbox.decide", { id: allowed.id, decision: "once" });
+		assert.match(said((await first)[0]), /Filed .*Allowed by the person/);
+		const second = submit([{ title: "Not allowed by the person", id: "call_reused" }]);
+		const denied = await askFile("Not allowed by the person");
+		assert.notEqual(denied.id, allowed.id, "a different approval task");
+		assert.notEqual(denied.callId, allowed.callId, "a different call with the same provider ID");
+		await client.call("inbox.decide", { id: denied.id, decision: "deny" });
+		refusal((await second)[0], /person declined/);
+		assert.ok(!widgets().issues.some((issue) => issue.title === "Not allowed by the person"));
+			step("Allow Once is tied to one file call even when the server reuses its ID");
+	} finally {
+		await new Promise<void>((done) => endpoint.close(() => done()));
+	}
+	await client.call("projects.set", { id: projectId, settings: { withoutAsking: { fileWork: true, closeWork: true } } });
+	await client.call("conversation.open", { id: worker });
+	const interrupted = filedId(await client.work(worker, "file", { title: "Finish across restart" }));
+	said(await client.work(worker, "take", { id: interrupted }));
+	const lastWork = client.results(worker, "work").at(-1).id;
+	changeStandIn((whole) => { whole.block = { match: "Done.** Across restart", when: "after" }; });
+	await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "finish", id: interrupted, text: "Across restart" })}` });
+	await until("Done posted before restart", () => existsSync(`${state}.blocked`));
+	await closeWork(false);
+	await restartAtWrite();
+	await client.call("conversation.open", { id: worker });
+	const retryResult = await client.until("the resumed finish stopped", () => !client.conversations.get(worker)?.state.busy && client.results(worker, "work").find((item: any) => item.id > lastWork));
+	refusal(retryResult, /it was taken outside the work tool,? /);
+	const stranded = widgets().issues.find((issue) => issue.number === interrupted);
+	assert.equal(stranded.state, "OPEN");
+	assert.equal(stranded.comments.filter((comment: any) => comment.body.includes("Done.** Across restart")).length, 1);
+	step("today a restarted finish can refuse before checking Close work: Done is posted, but the issue remains open with no recognized holder");
+
+	await closeWork(true);
+	const outcomes = [];
+	for (const [name, method] of [["stop", "abort"], ["archive", "conversation.archive"]] as const) {
+		const number = filedId(await client.work(worker, "file", { title: `Finish during ${name}` }));
+		said(await client.work(worker, "take", { id: number }));
+		const currentIssue = () => widgets().issues.find((one) => one.number === number);
+		// Both RPCs wait for the abort to drain. Observe its durable mark before letting the comment's gh return.
+		const database = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+		const abortMark = database.prepare("SELECT 1 FROM tasks WHERE conversation_id = ? AND kind = ? AND abort_requested = 1 AND status <> 'terminal'");
+		let stopped: Promise<unknown> | undefined;
+		try {
+			changeStandIn((whole) => { whole.block = { name, match: `Done.** Before ${name}`, when: "after" }; });
+			await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "finish", id: number, text: `Before ${name}` })}` });
+			await until(`Done posted before ${name}`, () => existsSync(`${state}.blocked.${name}`));
+			assert.equal(currentIssue().state, "OPEN");
+			assert.ok(currentIssue().labels.some((label: any) => label.name === "in progress"));
+			stopped = client.call(method, { id: worker });
+			await until(`${name} has marked the work task for abort`, () => abortMark.get(worker, JSON.stringify(ToolTask.definition.name)) !== undefined);
+		} finally {
+			database.close();
+			writeFileSync(`${state}.release.${name}`, "");
+			changeStandIn((whole) => { delete whole.block; });
+			await stopped;
+		}
+		const issue = currentIssue();
+		assert.ok(issue.comments.at(-1).body.includes(`**Done.** Before ${name}`));
+		outcomes.push({ name, state: issue.state, labels: issue.labels.map((label: any) => label.name) });
+	}
+	assert.deepEqual(outcomes, [
+		{ name: "stop", state: "CLOSED", labels: ["agent"] },
+		{ name: "archive", state: "CLOSED", labels: ["agent"] },
+	], "Stop and Archive leave an admitted finish to remove its status label and close");
+	step("Stop and Archive during a GitHub write let the admitted action finish its remaining steps");
 
 	// ---- The Mac's own request that fails after a write started (#1492)
 	// A change whose read-back fails cannot say whether GitHub took it, so the Mac is told to look, with gh's line after it.

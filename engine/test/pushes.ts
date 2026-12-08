@@ -57,6 +57,7 @@ function world(options: { devices?: string[]; log?: (text: string) => void } = {
 		/** Every item `approvalHidden` was asked about, in order: one ask an alert built. */
 		hidden: [] as string[],
 		conversations: new Map<number, { projectId: string | null; chat: boolean }>(),
+		library: new Map<number, { sideChat?: { projectId: string }; archivedAt?: number; deleted?: true }>(),
 		orchestrators: new Map<number, { projectId: string; agent: string | null }>(),
 	};
 	const projects: Record<string, string> = { p1: "Pi Squared", p2: "Garden", p3: "Three", p4: "Four", p5: "Five", p6: "Six" };
@@ -73,6 +74,7 @@ function world(options: { devices?: string[]; log?: (text: string) => void } = {
 			return state.gated.has(id);
 		},
 		conversation: (id) => state.conversations.get(id),
+		sideChat: (id) => state.library.get(id)?.sideChat !== undefined,
 		orchestrator: (id) => state.orchestrators.get(id),
 		clock: (wrong) => state.clocks.push(wrong),
 		...(options.log === undefined ? {} : { log: options.log }),
@@ -762,18 +764,19 @@ const alerts = (pushes: Push[]) => pushes.filter((push): push is Extract<Push, {
 		projectName: () => "Pi Squared",
 		approvalHidden: () => false,
 		conversation: () => undefined,
+		sideChat: () => false,
 		orchestrator: () => undefined,
 	};
 	const pushes = new Pushes(parts);
 	pushes.needs([]);
 	pushes.needs([need()]);
 	clock += 1;
-	pushes.limits([{ id: "x", name: "X", plan: null, label: "", stage: "reached", reachedAt: clock }]);
+	pushes.limits([{ id: "x", name: "X", plan: null, label: "", stage: "reached", reachedAt: clock, runs: [{ conversationId: 1, rootConversationId: 1 }] }]);
 	assert.equal(sent.length, 0, "nothing chosen with every switch at its default");
 	pushes.load({ dev_a: { needs: true, limits: false, answers: true, quiet: [], follows: [] } });
 	assert.equal(sent.length, 0, "once read: this device turned limits off, and the need came before they were read");
 	const other = new Pushes(parts);
-	other.limits([{ id: "y", name: "Y", plan: null, label: "", stage: "reached", reachedAt: clock }]);
+	other.limits([{ id: "y", name: "Y", plan: null, label: "", stage: "reached", reachedAt: clock, runs: [{ conversationId: 1, rootConversationId: 1 }] }]);
 	other.load({});
 	assert.equal(sent.length, 1, "with limits on, the limit goes once the settings are read");
 	step("nothing is chosen before the stored settings are read");
@@ -786,7 +789,7 @@ const alerts = (pushes: Push[]) => pushes.filter((push): push is Extract<Push, {
 	state.devices[1]!.suspendedAt = state.clock;
 	state.devices.shift();
 	pushes.needs([need()]);
-	pushes.limits([{ id: "x", name: "X", plan: null, label: "", stage: "reached", reachedAt: state.clock + 1 }]);
+	pushes.limits([{ id: "x", name: "X", plan: null, label: "", stage: "reached", reachedAt: state.clock + 1, runs: [{ conversationId: 1, rootConversationId: 1 }] }]);
 	assert.equal(state.sent.length, 0, "dev_a revoked (gone from the list) and dev_b suspended: nothing");
 	state.devices[0]!.suspendedAt = null;
 	pushes.flush();
@@ -966,6 +969,25 @@ const alerts = (pushes: Push[]) => pushes.filter((push): push is Extract<Push, {
 	held[0]!();
 	assert.deepEqual(order, ["written needs", "chosen"], "which comes after the event has gone out");
 	step("a broadcast event is written to the app before what to push is chosen");
+}
+
+{
+	const { pushes, state, sentOf } = world();
+	const side = { sideChat: { projectId: "p1" } };
+	state.library.set(2, side);
+	state.library.set(3, { ...side, deleted: true });
+	const held: (() => void)[] = [];
+	const kept = keepForTheChoice({ needs: () => {}, limits: (notices) => pushes.limits(notices), log: assert.fail }, (run) => void held.push(run));
+	const notice = { id: "side-limit", name: "Provider", plan: null, label: "", stage: "reached", reachedAt: state.clock };
+	const runs = [{ conversationId: 2, rootConversationId: 2 }, { conversationId: 4, rootConversationId: 3 }];
+	kept.keep({ event: "limits", notices: [{ ...notice, runs, waiting: 2 }, {
+		...notice, id: "mixed-limit", runs: [...runs, { conversationId: 1, rootConversationId: 1 }], waiting: 3,
+	}] });
+	state.library.set(2, { ...side, archivedAt: state.clock });
+	held[0]!();
+	assert.equal(sentOf("alert").length, 1, "no alert at all for a limit reached only by side chats");
+	assert.match(JSON.stringify(sentOf("alert")[0]), /1 run waits/, "neither the put-away side chat nor the run with a deleted side chat as root counts");
+	step("limit pushes never count side chat runs, even put away between the notice and the deferred choice");
 }
 
 {

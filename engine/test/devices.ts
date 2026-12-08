@@ -84,11 +84,13 @@ import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
 import { GITHUB_READ_UNDER_WAY, githubElapsedPages, githubExtraPages, githubShowFor } from "../src/remote.ts";
 import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
-import { SIDE_CHAT_REFUSALS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
-import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
+import { LEGACY_SIDE_CHAT, SIDE_CHAT_REFUSALS, TOO_MANY_SIDE_CHATS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
+import { chooseSideChatModel, deviceSideChatRefusal, sideChat as sideChatFeature, wireSideChat } from "../src/sidechat.ts";
+import { defaultProjectSettings, Projects, projects as projectsFeature, reloadProjects } from "../src/projects.ts";
+import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
-import type { Meta } from "../src/state.ts";
+import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -1277,7 +1279,7 @@ class Phone {
 			const params = byId.has(method) ? { id: sideId } : method === "conversations.shown" ? { ids: [sideId] } : method === "reports.wake" ? { chats: [sideId] } :
 				method === "wakes.cancel" || method === "wakes.resume" ? { conversationId: sideId } : method === "work.act" || method === "changes.undo" ? { id: sideId } : {};
 			const names = byId.has(method) || "ids" in params || "chats" in params || "conversationId" in params;
-			assert.equal(await deviceSideChatRefusal(method, params), names ? UNKNOWN_DEVICE_CONVERSATION : undefined, method);
+			assert.equal(await deviceSideChatRefusal(method, params, "relay"), names ? UNKNOWN_DEVICE_CONVERSATION : method === "sideChat.open" ? ONLY_ON_THE_MAC : undefined, method);
 		}
 	});
 	await checkSideChat("the limits event and crash-recovery greeting omit open side chats for a device", () => {
@@ -1320,7 +1322,9 @@ class Phone {
 	live.id = `dev_${b64url(randomBytes(16))}`;
 	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(recordOf(live)), context);
 	await wire();
+	const legacyDoorMethods = ["conversation.image", "conversation.older", "submission.get", "withdraw", "presented.list", "presented.picture", "files.preview", "conversations.shown"];
 	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest") };
+	Object.assign(liveHandlers, Object.fromEntries(legacyDoorMethods.map((method) => [method, ranHandler(method)])));
 	wireRemote({ log: () => {}, bundle: null, handlers: liveHandlers, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
 	const binding = randomBytes(32);
 	const { session: liveSession } = await helperRequests["remote.attach"]!(current, { attach: live.attach({ pairing, challenge: attachChallenge().challenge, binding }), binding: b64url(binding), path: "relay" }) as { session: string };
@@ -1355,7 +1359,7 @@ class Phone {
 	try {
 		const trace = async (submissionId: SubmissionId) => {
 			reads.length = 0;
-			assert.equal(await deviceSideChatRefusal("withdraw", { submissionId }), UNKNOWN_DEVICE_SUBMISSION);
+			assert.equal(await deviceSideChatRefusal("withdraw", { submissionId }, "relay"), UNKNOWN_DEVICE_SUBMISSION);
 			return reads.slice();
 		};
 		const missingReads = await trace(missing);
@@ -1363,6 +1367,56 @@ class Phone {
 		await checkSideChat("a missing submission and a side chat's submission each take one record read", () => {
 			assert.deepEqual({ missing: missingReads, owned: ownedReads }, { missing: [missing], owned: [stored] });
 		});
+		// These handlers are inert: none can hide a missed refusal at the door with a second check of its own.
+		const legacyId = sideId + 1;
+		const neverExisted = Number.MAX_SAFE_INTEGER;
+		const paramsFor = (method: string, id: number, submissionId: number): Record<string, unknown> => {
+			switch (method) {
+				case "conversation.image": return { id, entryId: 1, index: 0 };
+				case "submission.get": return { id, submissionId };
+				case "withdraw": return { submissionId };
+				case "presented.picture": return { id, presentation: "p1", version: 1, item: 0 };
+				case "files.preview": return { id, path: "notes.md" };
+				case "conversations.shown": return { ids: [4, id] };
+				default: return { id };
+			}
+		};
+		owner = legacyId;
+		for (const deleted of [false, true]) {
+			const state = deleted ? "deleted" : "archived";
+			conversations[legacyId] = { ...conversations[sideId]!, archivedAt: 1, ...(deleted ? { deleted: true } : {}) };
+			for (const method of legacyDoorMethods) {
+				await checkSideChat(`the door alone refuses ${method} of a ${state} legacy side chat as absent`, async () => {
+					const absent = paramsFor(method, neverExisted, missing);
+					const legacy = paramsFor(method, legacyId, stored);
+					const words = method === "withdraw" ? UNKNOWN_DEVICE_SUBMISSION : UNKNOWN_DEVICE_CONVERSATION;
+					assert.equal(await deviceSideChatRefusal(method, absent, "relay"), words, "an absent target");
+					assert.equal(await deviceSideChatRefusal(method, legacy, "relay"), words, "the legacy target");
+					const lines = async () => (await entries()).filter((entry) => entry.device === live.id && entry.method === method);
+					const before = await lines();
+					ran.length = 0;
+					await deviceLine(liveSession, { id: 1, method, params: absent });
+					const afterAbsent = await lines();
+					await deviceLine(liveSession, { id: 2, method, params: legacy });
+					const afterLegacy = await lines();
+					assert.deepEqual(ran, [], "neither request reached its handler");
+					if (!deviceLogged(method, legacy)) {
+						assert.deepEqual(afterAbsent, before, "the absent reading leaves no log line");
+						assert.deepEqual(afterLegacy, before, "nor does the legacy reading");
+					} else {
+						const missingLine = afterAbsent.at(-1)!;
+						const legacyLine = afterLegacy.at(-1)!;
+						assert.equal(missingLine.why, words);
+						assert.equal(missingLine.outcome, "refused");
+						assert.equal(afterLegacy.length, afterAbsent.length, "same stored line, not two different refusals");
+						assert.equal(legacyLine.at, missingLine.at);
+						assert.equal(legacyLine.summary, missingLine.summary);
+						assert.equal((legacyLine.count ?? 1), (missingLine.count ?? 1) + 1, "the repeat counts on that line");
+					}
+				});
+			}
+		}
+		delete conversations[legacyId];
 		await checkSideChat("unpairing during the live submission record read stops owner and library lookup as well as the handler", async () => {
 			reads.length = 0;
 			ownerReads = libraryReads = 0;
@@ -3698,6 +3752,60 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.deepEqual([(settings.agentDefault as { model?: unknown })?.model, saves], [demo, 2], "with nothing changed meanwhile, the phone's is written");
 	delete settings.agentDefault;
 	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	await checkSideChat("a model switched off during the side chat's catalog read is refused by the check at the write", async () => {
+		const projectId = "p-side-chat-choice";
+		const meta: Meta = { title: "Side chat", createdAt: 1, updatedAt: 1, access: "read", sideChat: { projectId, root: null } };
+		const library = { conversations: { 1: meta } };
+		await harness.commit(async (tx) => {
+			(await tx.doc(Library)).conversations = library.conversations;
+			(await tx.doc(Projects)).projects[projectId] = {
+				id: projectId, name: "Model choice", folder: null, repository: null, orchestratorId: "orchestrator",
+				conversation: null, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1,
+			};
+		}, context);
+		const runtime = { harness: () => harness, context: () => context, library: () => library, broadcast: () => {}, log: () => {} } as unknown as Engine;
+		projectsFeature({} as never, runtime);
+		await reloadProjects();
+		sideChatFeature({} as never, runtime);
+		const barrier = () => {
+			let resolve!: () => void;
+			const promise = new Promise<void>((done) => { resolve = done; });
+			return { promise, resolve };
+		};
+		const announced = barrier();
+		const checking = barrier();
+		const release = barrier();
+		// Leave the catalog and its generation unchanged. The real Settings handler saves the hidden flag,
+		// but the stand-in announcer cannot invalidate this request's check before its write.
+		const choiceSettings: { hiddenModels?: Record<string, string[]> } = {};
+		wireSettingsRequests({ settings: choiceSettings, saveSettings: () => {}, providers, sweepArchive: async () => {} });
+		wireProviderRequests({ providers, settings: choiceSettings, saveSettings: () => {}, announceProviders: () => announced.promise, log: () => {}, changing: () => assert.fail("the catalog changed") });
+		wireSideChat({
+			home: work, workspace: work, tools: () => [], orchestrator: () => ({ model: demo, thinkingLevel: null }), changed: () => {},
+			offered: async () => {
+				checking.resolve();
+				await release.promise;
+				return [{ provider: demo.provider, models: [{ ...demo, thinkingLevels: ["low"] }] }];
+			},
+		});
+		const selection = { model: demo, thinkingLevel: "low" };
+		const choice = chooseSideChatModel(1, meta, selection, fromPhone);
+		try {
+			await Promise.race([checking.promise, choice.then(() => assert.fail("the choice did not read the catalog"))]);
+			await providerRequests["providers.setHiddenModels"]!({ id: demo.provider, hidden: [demo.modelId] }, mac);
+			assert.deepEqual(choiceSettings.hiddenModels, { [demo.provider]: [demo.modelId] });
+			release.resolve();
+			await assert.rejects(choice, { message: MODEL_NOT_OFFERED });
+			const doc = await harness.snapshot(Projects, context);
+			assert.deepEqual([doc?.sideChatModels, doc?.lastSideChatModel], [undefined, undefined], "neither choice was written");
+			await providerRequests["providers.setHiddenModels"]!({ id: demo.provider, hidden: [] }, mac);
+			assert.equal(await chooseSideChatModel(1, meta, selection, fromPhone), true, "the same model is accepted once shown");
+		} finally {
+			release.resolve();
+			await choice.catch(() => {});
+			announced.resolve();
+		}
+	});
 	await assert.rejects(held(fromPhone, () => deviceRequests["devices.revoke"]!({ device: phone.id }, mac)), /No such device is paired/, "revoked while the list was read");
 	assert.deepEqual([settings.agentDefault, saves], [undefined, 2], "and nothing was written");
 	step("a device's choice of the default model, held at the thinking level's read of the providers' list: refused at its write if the model was switched off or the device revoked meanwhile, written with nothing changed; the Mac's own call as before");
@@ -4031,6 +4139,21 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 			itsServer.close();
 		},
 	};
+}
+
+/** The 448 MB heap can let a refused title's summary through (#1060); keep this one on a fresh, smaller heap. */
+const TITLE_HEAP_MB = 320;
+async function titleUnderHeap(title: string, refusal: string): Promise<void> {
+	const engine = await heapBoundedEngine(TITLE_HEAP_MB);
+	try {
+		const { answered } = await engine.flood("title", "conversation.rename", async () => ({ id: await engine.conversation(), title }), BOUNDED_ROUNDS);
+		assert.deepEqual(answered, Array.from({ length: BOUNDED_ROUNDS }, () => refusal), `with an engine of the test's own held to ${TITLE_HEAP_MB} MB of heap, ${answered.filter((why) => why === refusal).length} of its ${BOUNDED_ROUNDS} rounds of the 66 MiB title were refused, where computing the summary of a refused title runs the engine out of heap`);
+		// The refusal goes out before the summary is made; check the engine still answers after the last refusal too.
+		await engine.conversation();
+		console.log(`    66 MiB title: ${answered.length} of ${BOUNDED_ROUNDS} rounds refused with the engine still up at ${TITLE_HEAP_MB} MB of heap`);
+	} finally {
+		await engine.close();
+	}
 }
 
 // ---- A handler placed in no list stops the engine before it listens
@@ -4598,10 +4721,10 @@ try {
 
 	const ask = (method: string, params: Record<string, unknown> = {}) => remote.inSession(session, method, params);
 	const info = (await ask("engine.info")).result;
-	assert.deepEqual(info, { build: null, pid: engine.pid }, "no path of the Mac's");
+	assert.deepEqual(info, { build: null, pid: engine.pid, sideChat: 1 }, "no path of the Mac's; side chat protocol version 1");
 	assert.ok(!("main" in info) && !("backup" in info), "neither the engine's file nor the last unfinished backup's folder");
 	const appInfo = await app.call("engine.info");
-	assert.ok("main" in appInfo && "backup" in appInfo, "the app is told both");
+	assert.ok("main" in appInfo && "backup" in appInfo && !("sideChat" in appInfo), "the Mac's answer is unchanged");
 	assert.deepEqual((await ask("connection.mayAnswer")).result, { mayAnswer: false, why: "this is a paired device's session, which is never the app" });
 	for (const [method, params] of [
 		["agents.allowEverything", { id: "forge", on: true }],
@@ -4615,15 +4738,17 @@ try {
 		assert.equal((await ask(method, params)).error, ONLY_ON_THE_MAC, method);
 	}
 	assert.deepEqual((await ask("agents.allowEverything", { id: "forge", on: false })).result, {}, "turning it off is the device's too");
-	// An open side chat is the Mac's for now (projects.md 6.7, #1271): every request of a device that names one, by its
-	// number or by a submission in it, is refused with the same words, before its handler; one put away is the Archive's.
+	// An open side chat takes only its own allow-list (projects.md 6.7). Nothing else may discover it by its id.
 	const sideFolder = join(work, "side-chat-project");
 	mkdirSync(sideFolder);
 	const gitSide = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", ...args], { cwd: sideFolder, stdio: "pipe" });
 	gitSide("init", "-b", "main");
 	gitSide("commit", "--allow-empty", "-m", "fixture");
 	const sideProject = await app.call("projects.create", { folder: sideFolder, name: "Side" });
-	const { id: sideChat } = await app.call("sideChat.open", { projectId: sideProject.id });
+	const { id: sideChat, made: sideMade } = (await ask("sideChat.open", { projectId: sideProject.id })).result;
+	assert.equal(sideMade, true);
+	assert.deepEqual((await ask("sideChat.open", { projectId: sideProject.id })).result, { id: sideChat, made: false });
+	assert.equal((await ask("sideChat.open", { projectId: sideProject.id, id: sideChat })).error, ONLY_ON_THE_MAC);
 	const { submissionId: sideSubmission } = await app.call("submit", { id: sideChat, text: "A question asked at the Mac." });
 	const branches = (line: any) => line?.event === "branches" && line.conversations?.[sideProject.conversation]?.branch;
 	await app.call("branches.refresh");
@@ -4656,34 +4781,32 @@ try {
 		assert.ok(entries.every((entry) => entry.why === missing.error && entry.outcome === "refused" && entry.summary === "conversation.export"));
 	});
 	await checkSideChat("mailbox receipts and the phone's new log cannot distinguish an open side chat from an absent conversation", async () => {
-		const mail = async (id: number) => {
-			const item = phone.item(remote.pairing, "submit", { id, text: "A synthetic mailbox request." });
+		const mail = async (method: string, params: Record<string, unknown>) => {
+			const item = phone.item(remote.pairing, method, params);
 			const nonce = JSON.parse(item.signed).nonce;
 			const response = (await remote.call("remote.mailboxIn", { device: phone.id, id: nonce, item })).result;
 			const receipt = await until("the mailbox response", () => remote.events.find((event) => event.kind === "mailboxOut" && event.item?.body?.nonce === nonce));
 			const { nonce: _nonce, ...body } = receipt.item.body;
 			return { response, body };
 		};
-		const missing = await mail(absent);
-		const privateTarget = await mail(sideChat);
-		assert.deepEqual(privateTarget, missing);
-		assert.equal(missing.response.outcome, "refused");
-		const logged = (await phoneLog()).filter((entry) => entry.method === "submit" && entry.path === "mailbox").slice(0, 2);
-		assert.ok(logged.length > 0);
-		for (const entry of logged) assert.deepEqual(targetRefusal(entry), { why: missing.body.why, outcome: "refused", summary: "submit" });
+		for (const [method, params] of [["submit", { text: "A synthetic mailbox request." }], ["abort", {}]] as const) {
+			const missing = await mail(method, { ...params, id: absent });
+			const privateTarget = await mail(method, { ...params, id: sideChat });
+			assert.deepEqual(privateTarget, missing);
+			assert.equal(missing.response.outcome, "refused");
+			const logged = (await phoneLog()).filter((entry) => entry.method === method && entry.path === "mailbox").slice(0, 2);
+			assert.ok(logged.length > 0);
+			for (const entry of logged) assert.deepEqual(targetRefusal(entry), { why: missing.body.why, outcome: "refused", summary: method });
+		}
+		assert.equal((await mail("sideChat.open", { projectId: sideProject.id })).body.why, ONLY_ON_THE_MAC);
 	});
 	const naming: [string, Record<string, unknown>][] = [
-		["conversation.open", { id: sideChat }],
-		["conversation.older", { id: sideChat }],
-		["conversation.close", { id: sideChat }],
-		["conversation.image", { id: sideChat, entryId: 1, index: 0 }],
 		["conversation.export", { id: sideChat }],
-		["conversations.shown", { ids: [sideChat] }],
-		["submission.get", { id: sideChat, submissionId: sideSubmission }],
-		["submit", { id: sideChat, text: "From the phone" }],
-		["continue", { id: sideChat }],
-		["abort", { id: sideChat }],
-		["withdraw", { submissionId: sideSubmission }],
+		["conversations.shown", { ids: [sideProject.conversation, sideChat] }],
+		["submit", { id: sideChat, text: "From the phone", tellWhenAnswered: true }],
+		["conversation.configure", { id: sideChat, thinkingLevel: "low", access: "full" }],
+		["conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1", extra: true } }],
+		["projects.startFresh", { id: sideProject.id, conversation: sideChat, orchestratorId: "fixture" }],
 		["conversation.compact", { id: sideChat }],
 		["conversation.reset", { id: sideChat }],
 		["conversation.edit", { id: sideChat, entryId: 1, text: "x" }],
@@ -4693,8 +4816,6 @@ try {
 		["conversation.pin", { id: sideChat, pinned: true }],
 		["conversation.dismissCompactionError", { id: sideChat, errorId: "x" }],
 		["conversation.carryOn", { id: sideChat, model: { provider: "demo", modelId: "demo-1" }, since: 0 }],
-		["conversation.archive", { id: sideChat }],
-		["conversation.configure", { id: sideChat, thinkingLevel: "low" }],
 		["conversation.fork", { id: sideChat, entryId: 1 }],
 		["conversation.unarchive", { id: sideChat }],
 		["conversation.delete", { id: sideChat }],
@@ -4706,7 +4827,26 @@ try {
 		["projects.restoreConversation", { id: sideChat, dryRun: true }],
 		["chat.continueWithAgent", { id: sideChat, agentId: "forge" }],
 	];
-	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, method === "withdraw" ? UNKNOWN_DEVICE_SUBMISSION : UNKNOWN_DEVICE_CONVERSATION, `${method} of an open side chat`);
+	for (const [method, params] of naming) {
+		const missing = Object.fromEntries(Object.entries(params).map(([key, value]) => [key, value === sideChat ? absent : Array.isArray(value) ? value.map((id) => id === sideChat ? absent : id) : value]));
+		assert.equal((await ask(method, params)).error, UNKNOWN_DEVICE_CONVERSATION, `${method} of an open side chat`);
+		assert.equal((await ask(method, missing)).error, UNKNOWN_DEVICE_CONVERSATION, `${method} of an absent conversation`);
+	}
+	await checkSideChat("the phone's side chat rows reach their handlers, not another conversation's submission", async () => {
+		assert.deepEqual((await ask("conversation.open", { id: sideChat, newestFirst: true, tail: true })).result, {});
+		assert.deepEqual((await ask("conversation.older", { id: sideChat })).result, { more: false });
+		assert.equal((await ask("submission.get", { id: sideChat, submissionId: sideSubmission })).result.submission.id, sideSubmission);
+		assert.equal((await ask("submission.get", { id: sideProject.conversation, submissionId: sideSubmission })).error, UNKNOWN_DEVICE_SUBMISSION);
+		assert.equal((await ask("conversation.image", { id: sideChat, entryId: 1, index: 0 })).error, "That entry has no such picture");
+		assert.deepEqual((await ask("continue", { id: sideChat })).result, {});
+		const question = "A unique side-chat question from the phone";
+		assert.ok((await ask("submit", { id: sideChat, text: question, requestId: "phone-side-chat" })).result.submissionId);
+		assert.deepEqual((await ask("abort", { id: sideChat })).result, {});
+		assert.deepEqual((await ask("withdraw", { submissionId: sideSubmission })).result, {});
+		assert.deepEqual((await ask("conversation.close", { id: sideChat })).result, {});
+		assert.equal((await ask("conversation.older", { id: sideChat })).error, "That conversation is not open");
+		assert.deepEqual((await ask("search", { query: question })).result.results, [], "not in search while open");
+	});
 	await checkSideChat("presented.list refuses an open side chat on a device session", async () => {
 		assert.equal((await ask("presented.list", { id: sideChat })).error, UNKNOWN_DEVICE_CONVERSATION);
 	});
@@ -4734,19 +4874,56 @@ try {
 	const sentBefore = (remote.sessionLines.get(session) ?? []).length;
 	await app.call("projects.rename", { id: sideProject.id, name: "Side, renamed" });
 	await until("the renamed project sent to the phone", () => (remote.sessionLines.get(session) ?? []).slice(sentBefore).some((line: any) => line.event === "projects" && line.projects.some((row: any) => row.name === "Side, renamed")));
-	const phoneSaw = { events: remote.sessionLines.get(session), set: await ask("projects.set", { id: sideProject.id, settings: {} }), list: await ask("projects.list") };
+	const phoneSaw = { events: remote.sessionLines.get(session)?.filter((line) => line.event === "projects"), set: await ask("projects.set", { id: sideProject.id, settings: {} }), list: await ask("projects.list") };
 	assert.ok("result" in phoneSaw.set, JSON.stringify(phoneSaw.set));
 	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("sideChatModel"), `no side chat model in what the phone was sent: ${what}`);
 	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("no model offered"), `nor the side chat's stand-in model: ${what}`);
-	await app.call("conversation.archive", { id: sideChat });
+	await checkSideChat("a phone's side-chat model and thinking level are ordinary; a model the Mac doesn't offer is refused before the handler", async () => {
+		const model = { provider: "demo", modelId: "demo-1" };
+		assert.deepEqual((await ask("conversation.configure", { id: sideChat, model })).result, {});
+		assert.deepEqual((await ask("conversation.configure", { id: sideChat, thinkingLevel: null })).result, {});
+		assert.equal((await ask("conversation.configure", { id: sideChat, model: { ...model, modelId: "no-such-model" } })).error, MODEL_NOT_OFFERED);
+		await app.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-1"] });
+		try {
+			assert.equal((await ask("conversation.configure", { id: sideChat, model })).error, MODEL_NOT_OFFERED);
+		} finally {
+			await app.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+		}
+	});
+	assert.deepEqual((await ask("conversation.archive", { id: sideChat })).result, {});
+	await checkSideChat("the Mac's admitted side-chat lines name the project and do not widen", async () => {
+		const stored = ((await app.call("devices.log", { device: phone.id })).entries as DeviceLogEntry[]);
+		for (const summary of ["Opened the side chat (Side)", "Asked the side chat (Side)", "Continued the side chat (Side)", "Stopped the side chat (Side)",
+			"Put away the side chat (Side, renamed)", "Chose the side chats' model (Side, renamed): demo/demo-1", "Chose the side chats' model (Side, renamed): thinking off"]) {
+			assert.ok(stored.some((entry) => entry.summary === summary && entry.outcome === "done" && !entry.widens), summary);
+		}
+		assert.ok(stored.some((entry) => entry.method === "conversation.configure" && entry.outcome === "refused" && entry.why === MODEL_NOT_OFFERED && entry.summary === "Changed the settings of a conversation"));
+		assert.ok(!JSON.stringify(stored).includes("A unique side-chat question from the phone"));
+	});
 	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
-	const putAwayRead = await until("the side chat put away, as the phone reads it", () => (remote.sessionLines.get(session) ?? []).findLast((line: any) => line.event === "conversation" && line.id === sideChat));
+	const putAwayRead = await until("the side chat put away, as the phone reads it", () => (remote.sessionLines.get(session) ?? []).findLast((line: any) => line.event === "conversation" && line.id === sideChat && line.state.archived === true));
 	assert.ok(!JSON.stringify(putAwayRead).includes("no model offered") && !JSON.stringify(putAwayRead).includes("sideChatModel"), "neither its choice nor the stand-in model in what the phone reads of it");
 	// The project's side chat model is the Mac's (#1347): not through a side chat put away, nor the project's settings.
 	assert.equal((await ask("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } })).error, SIDE_CHAT_REFUSALS.putAway, "a side chat put away takes no model from a device");
 	assert.equal((await ask("projects.set", { id: sideProject.id, settings: { sideChatModel: { model: { provider: "demo", modelId: "demo-1" }, thinkingLevel: null } } })).error, "Unknown setting: sideChatModel");
 	assert.ok(!JSON.stringify(app.events.projects).includes("sideChatModel"), "nor in the projects event the Mac's app is sent");
 	await ask("conversation.close", { id: sideChat });
+	await checkSideChat("fresh side chats count only once, across projects and sessions, and Put Away gives nothing back", async () => {
+		for (let n = 2; n <= 10; n++) {
+			const { id } = await app.call("projects.create", { folder: null, name: `Quota ${n}` });
+			const opened = (await ask("sideChat.open", { projectId: id })).result;
+			assert.equal(opened.made, true, String(n));
+			assert.deepEqual((await ask("sideChat.open", { projectId: id })).result, { id: opened.id, made: false });
+		}
+		const { id } = await app.call("projects.create", { folder: null, name: "Quota past 10" });
+		const otherSession = (await attach()).reply.result.session as string;
+		try {
+			assert.equal((await remote.inSession(otherSession, "sideChat.open", { projectId: id })).error, TOO_MANY_SIDE_CHATS);
+			assert.equal((await app.call("sideChat.open", { projectId: id })).made, true, "nothing was made by the refusal");
+		} finally {
+			await remote.call("remote.sessionEnd", { session: otherSession });
+		}
+	});
 	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
 	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.
 	const forgeInstructions = app.events.agents?.agents?.find((agent: any) => agent.id === "forge")?.instructions;
@@ -5671,16 +5848,12 @@ try {
 			await sampled;
 			return { reply, took, before, peak };
 		};
-		// Measured as in step 1 (#1030): eight rounds of each (sixteen for the title), alternating which comes first, and the
-		// differences held in the result, which each assertion below takes its own figure of. A task is handed to an item of
-		// its own each round, since an item assigned once takes the same task no further. The path takes the least of its
-		// rounds, as #1219 says below. The task and the title stay on the mean, with the rounds shown in their messages:
-		// with the task's guard out the median passed in one run of two (#1030), so the mean, which read 170 and 209 MB
-		// against the 69 MB bound, is kept; with the title's out, its fault's median (70.5 in the guard-out run of #1030) is
-		// not clearly above the one-text bound.
+		// Measured as in step 1 (#1030): eight rounds of the task and path, alternating which comes first. A task is handed
+		// to an item of its own each round, since an item assigned once takes the same task no further. The path takes the
+		// least of its rounds (#1219); the task takes the mean, which read 170 and 209 MB against the 69 MB bound with its
+		// guard out, where the median passed in one run of two. The title only takes one pair for the time check.
 		const grew = (one: { before: number; peak: number }) => one.peak - one.before;
 		const mean = (values: number[]) => values.reduce((sum, one) => sum + one, 0) / values.length;
-		const median = (values: number[]) => { const sorted = [...values].sort((one, another) => one - another); const middle = sorted.length / 2; return sorted.length % 2 ? sorted[Math.floor(middle)]! : (sorted[middle - 1]! + sorted[middle]!) / 2; };
 		const againstTable = async (what: string, method: string, params: () => Record<string, unknown> | Promise<Record<string, unknown>>, rounds = 8) => {
 			const tableRounds: { reply: any; took: number; before: number; peak: number }[] = [];
 			const sizedRounds: { reply: any; took: number; before: number; peak: number }[] = [];
@@ -5691,7 +5864,7 @@ try {
 				if (!tableFirst) tableRounds.push(await cost(`huge-${what}-table-${round}`, "variables.set", { agentId: "forge", name: "HUGE", value: huge }));
 			}
 			const differences = sizedRounds.map((one, index) => grew(one) - grew(tableRounds[index]!));
-			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), median: median(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
+			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
 		};
 		const hugeItem = (await app.call("work.create", { projectId: made.id, title: "Huge" })).id;
 		let items = 0;
@@ -5719,32 +5892,28 @@ try {
 		// The same in fields the devices' log's summary reads (#940's security read): a refused request is summarized by its
 		// method alone, so nothing cleans, masks or splits the title or the path first. Each field keeps its own bound.
 		// The path, two texts: were the summary made from it, previewedPath would split the whole 66 MiB into its names
-		// and join them again before keeping 120 characters (742 MB and 836 MB in two fault runs of #1030). The title,
-		// one text, as origin/main held it: were the summary made from it, the whole title would be unhidden and masked
-		// before the log clips it to 200 characters, then dropped, so the mean reads only what the process kept: 19 MB
-		// when a title's summary alone is made, 70 and 87 MB when the path's was made too in the same run. For a title
-		// alone it is the time assertion below that fails (2078 ms where the table's refusal took 227). The title takes
-		// sixteen rounds because its reading moves by a whole text in a round: the mean of eight landed on 33 to 35 MB,
-		// half of its bound, in four runs of five.
+		// and join them again before keeping 120 characters (742 MB and 836 MB in two fault runs of #1030). For the title,
+		// RSS swings by two texts either way, and even sixteen rounds can leave the mean above its one-text bound (#1499).
+		// A fresh 320 MB heap instead answers four refusals (256 MB was the lowest clean pass measured), but aborts if
+		// the title is unhidden and masked before clipping, even if the result is dropped and never logged. This does not
+		// detect a smaller or shorter-lived copy that fits under the cap; the timing and log checks below stay in place.
 		const { id: renamed } = (await ask("conversation.create", { model: demo })).result;
-		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: string; method: string; rounds: number; texts: number; measure: "mean" | "median" | "least" })[] = [];
-		for (const [what, method, params, rounds, texts, measure] of [
-			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8, 2, "least"],
-			["title", "conversation.rename", { id: renamed, title: huge }, 16, 1, "mean"],
+		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: "path" | "title"; method: string })[] = [];
+		for (const [what, method, params, rounds] of [
+			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8],
+			["title", "conversation.rename", { id: renamed, title: huge }, 1],
 		] as const)
-			reads.push({ what, method, texts, measure, ...(await againstTable(what, method, () => params, rounds)) });
-		// Both figures are printed before either is checked, so that one run shows what the summary does with both fields.
-		const figureOf = (read: (typeof reads)[number]) => (read.measure === "median" ? read.median : read.measure === "least" ? read.least : read.more);
-		for (const read of reads) console.log(`    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms; the ${read.measure} of its ${read.rounds} rounds grew the engine by ${mb(figureOf(read))} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})`);
+			reads.push({ what, method, ...(await againstTable(what, method, () => params, rounds)) });
+		for (const read of reads) {
+			const timing = `    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms`;
+			console.log(read.what === "path" ? `${timing}; the least of its ${read.rounds} rounds grew the engine by ${mb(read.least)} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})` : timing);
+		}
 		// The path's own bound, as the typed text's above (#1030): an engine of the test's own, held to the same heap, is
 		// sent the same 66 MiB path four times over, and every round is refused with it still up. Measured on a quiet Mac at
 		// `nice -n 15`, with the summary made for every refused request in `engine/src/remote.ts`'s `deviceRequest` by hand
 		// (the method-only line still logged): refused in ten runs of ten, and the engine ends in ten runs of ten with the
-		// summary made. The title is not held to the heap: made for a refused title alone, the summary is a copy the engine
-		// makes and drops, 19 MB of resident size under its bound (the mean of its rounds above reads it), and at this limit
-		// the engine lives, ten runs of ten: the title keeps the mean of its rounds, and its time assertion is what fails
-		// for that fault, as #1040 said. The title keeps that mean too, asserted where #1060 asserts it: it catches one copy
-		// the heap lets through, as a single 69 MB text made and dropped would pass at 448 MB.
+		// summary made. The title uses a separate engine and a smaller heap: the 448 MB heap let a title-only summary
+		// through in #1060's runs.
 		//
 		// The path's figure is the least of its rounds, where it was the median (#1219). One reading of the engine's resident
 		// size moves by whole texts — the line's own copy still there, or collected, when the next round's start is taken — so
@@ -5758,9 +5927,12 @@ try {
 		// asserted everywhere, is what holds the path to its own copy.
 		const boundedPath = await (await boundedNow()).flood("path", "files.preview", async () => ({ id: await (await boundedNow()).conversation(), path: "/ŧ".repeat(huge.length / 2) }), BOUNDED_ROUNDS);
 		for (const read of reads) {
-			const figure = figureOf(read);
-			memoryOnlySaid(figure <= read.texts * huge.length, `with the engine grown by ${mb(figure)} MB more than the table's refusal of the same line, in the ${read.measure} of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB ${read.what} would show in every round`);
-			if (read.what === "path") assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
+			if (read.what === "path") {
+				memoryOnlySaid(read.least <= 2 * huge.length, `with the engine grown by ${mb(read.least)} MB more than the table's refusal of the same line, in the least of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB path would show in every round`);
+				assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
+			} else {
+				await titleUnderHeap(huge, overTheRest);
+			}
 			assert.equal(read.sized.reply.error, overTheRest, `a ${read.what} of 66 MiB is past the rest's count`);
 			assert.ok(read.sized.took <= 2 * read.table.took + 1_000, `in ${Math.round(read.sized.took)} ms, where the same line refused by the table took ${Math.round(read.table.took)} ms`);
 			const entry = (await app.call("devices.log", { device: phone.id })).entries.find((one: any) => one.method === read.method && one.why === overTheRest);
@@ -6324,8 +6496,8 @@ try {
 		assert.ok(!engineLog.slice(logFrom).includes("tttttttt"), "by its kind and size, nothing of what it held");
 		assert.ok(!remote.closed && remote.longest <= MAX_LINE_TO_HELPER, `pi² Remote is written no line longer than it takes: ${remote.longest} bytes at most`);
 		assert.equal(echoOf(over, overFrom), undefined, "the phone is sent no echo of it");
-		assert.deepEqual((await ask("engine.info")).result, { build: null, pid: engine.pid }, "and its session goes on");
-		assert.deepEqual((await remote.inSession(otherSession, "engine.info")).result, { build: null, pid: engine.pid }, "so does the other device's");
+		assert.deepEqual((await ask("engine.info")).result, { build: null, pid: engine.pid, sideChat: 1 }, "and its session goes on");
+		assert.deepEqual((await remote.inSession(otherSession, "engine.info")).result, { build: null, pid: engine.pid, sideChat: 1 }, "so does the other device's");
 		const otherLongest = remote.sessionLines.get(otherSession)!.slice(otherFrom).reduce((most: any, line) => (JSON.stringify(line).length > JSON.stringify(most ?? null).length ? line : most), null);
 		assert.ok(JSON.stringify(otherLongest).length < 1024 * 1024, `which was sent nothing of either text: ${JSON.stringify(otherLongest).slice(0, 300)} (${JSON.stringify(otherLongest).length})`);
 		const open = app.devicesEvents.at(-1).sessions.map((one: any) => one.session);
@@ -7376,6 +7548,17 @@ try {
 	assert.ok(!engineLog.includes("deeper than APPROVAL_DEPTH"), "no line a device was sent held an approval deeper than the gate judges (#881)");
 	step("remote access off stops pi² Remote; the devices event goes only to the app's connection that asked");
 
+	// Make genuine conversations, then remove just their root marker in the stopped test store.
+	const legacyRows: { projectId: string; id: number; query: string }[] = [];
+	for (const route of ["Mac Put Away", "project archive", "project deletion", "auto-archive"]) {
+		const { id: projectId } = await app.call("projects.create", { folder: null, name: `Legacy: ${route}` });
+		const { id } = await app.call("sideChat.open", { projectId });
+		await app.call("conversation.configure", { id, model: { provider: "demo", modelId: "demo-1" } });
+		const query = `Legacy transcript for ${route}`;
+		await app.call("submit", { id, text: query });
+		legacyRows.push({ projectId, id, query });
+	}
+
 	// ---- The engine's own bound on a session (4.5, 5.2): a day after its last attach, here shortened
 	app.close();
 	await stop(engine);
@@ -7423,6 +7606,152 @@ try {
 	} finally {
 		macApp.close();
 		await stop(limited);
+	}
+
+	// ---- The phone's side chat at the archive boundary and the model write.
+	const legacyDb = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		const latest = legacyDb.prepare("SELECT r.document_id AS doc, r.seq FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.library"))!;
+		const change = legacyDb.prepare("UPDATE document_revisions SET content = json_remove(content, ?) WHERE document_id = ? AND seq = ?");
+		for (const { id } of legacyRows) assert.equal(change.run(`$.conversations."${id}".sideChat.root`, latest.doc!, latest.seq!).changes, 1);
+		// Only this row is old enough for the auto-archive check. It was made by this test.
+		legacyDb.prepare("UPDATE document_revisions SET content = json_set(content, ?, ?) WHERE document_id = ? AND seq = ?")
+			.run(`$.conversations."${legacyRows[3]!.id}".updatedAt`, Date.now() - 5 * 86_400_000, latest.doc!, latest.seq!);
+	} finally {
+		legacyDb.close();
+	}
+	const offeredGate = join(home, "side-chat-device-offered-gate");
+	const sideRemoteIndex = remotes.length + 1;
+	const sideEngine = spawn(process.execPath, [main], {
+		env: { ...env, PI2_DEMO_COST: "50", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COMPACTION_GATE: join(home, "side-chat-summary"), PI2_SIDE_CHAT_OFFERED_GATE: offeredGate },
+		stdio: ["ignore", "ignore", "inherit"],
+	});
+	engines.push(sideEngine);
+	const sideMac = await App.connect(sideEngine, home);
+	try {
+		await sideMac.call("devices.watch");
+		const sideRemote = await nextRemote(sideRemoteIndex);
+		const challenge = (await sideRemote.call("remote.attachBegin")).result.challenge;
+		const binding = randomBytes(32);
+		const { result: { session } } = await sideRemote.call("remote.attach", {
+			attach: phone2.attach({ pairing: remote.pairing, challenge, binding }), binding: b64url(binding), path: "relay",
+		});
+		const askSide = (method: string, params: Record<string, unknown>) => sideRemote.inSession(session, method, params);
+		const absent = Number.MAX_SAFE_INTEGER;
+		const assertInvisible = async ({ id, query }: typeof legacyRows[number]) => {
+			for (const method of ["conversation.open", "conversation.export"]) {
+				assert.equal((await askSide(method, { id })).error, UNKNOWN_DEVICE_CONVERSATION);
+				assert.equal((await askSide(method, { id: absent })).error, UNKNOWN_DEVICE_CONVERSATION);
+			}
+			assert.deepEqual((await askSide("search", { query })).result.results, []);
+		};
+		await checkSideChat("legacy side chats stay absent while open, put away by every route, and deleted", async () => {
+			for (const row of legacyRows) {
+				await assertInvisible(row);
+				assert.equal((await askSide("sideChat.open", { projectId: row.projectId })).error, LEGACY_SIDE_CHAT);
+				assert.deepEqual(await sideMac.call("sideChat.open", { projectId: row.projectId }), { id: row.id, made: false });
+				assert.match((await sideMac.call("conversation.export", { id: row.id })).text, new RegExp(row.query));
+			}
+			await sideMac.call("conversation.archive", { id: legacyRows[0]!.id });
+			assert.ok((await askSide("projects.archive", { id: legacyRows[1]!.projectId })).result !== undefined);
+			assert.ok((await askSide("projects.delete", { id: legacyRows[2]!.projectId })).result !== undefined);
+			await sideMac.call("settings.setAutoArchive", { days: 1 });
+			await sideMac.until("all four legacy rows in the Mac archive", () => legacyRows.every(({ id }) => sideMac.events.library?.archived?.some((row: { id: number }) => row.id === id)));
+			const rootedProject = await sideMac.call("projects.create", { folder: null, name: "Archive control" });
+			const rooted = await sideMac.call("sideChat.open", { projectId: rootedProject.id });
+			await sideMac.call("conversation.archive", { id: rooted.id });
+			const archive = await until("the phone receives the change to the Archive", () => sideRemote.sessionLines.get(session)?.findLast(
+				(line) => line.event === "library" && line.archived.some((row: { id: number }) => row.id === rooted.id),
+			));
+			for (const row of legacyRows) {
+				assert.ok(!archive.archived.some((other: { id: number }) => other.id === row.id));
+				await assertInvisible(row);
+				await sideMac.call("conversation.delete", { id: row.id });
+				await assertInvisible(row);
+			}
+			const read = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+			try {
+				const revision = read.prepare("SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.library"))!;
+				const rows = JSON.parse(String(revision.content)).conversations;
+				for (const { id, projectId } of legacyRows) assert.deepEqual([rows[id].deleted, rows[id].sideChat], [true, { projectId }]);
+				assert.deepEqual(rows[rooted.id].sideChat, { projectId: rootedProject.id, root: null });
+			} finally {
+				read.close();
+			}
+			await sideMac.call("settings.setAutoArchive", { days: null });
+		});
+		const fresh = await sideMac.call("projects.create", { folder: null, name: "Model race" });
+		const { id } = await sideMac.call("sideChat.open", { projectId: fresh.id });
+		const demo = { provider: "demo", modelId: "demo-1" };
+		await sideMac.call("conversation.open", { id });
+		await sideMac.call("conversation.configure", { id, model: demo, thinkingLevel: "low" });
+		await checkSideChat("a phone continuing a side chat must be within the day's budget", async () => {
+			await sideMac.call("usage.setBudget", { daily: null });
+			await sideMac.call("submit", { id, text: "A priced demo answer." });
+			await sideMac.until("the demo spend", () => sideMac.events.usage?.today?.cost >= 0.01);
+			await sideMac.call("usage.setBudget", { daily: 0.01 });
+			try {
+				assert.equal((await askSide("continue", { id })).error, "Today's budget of $0.01 is used up. Raise it in Usage to carry on.");
+				assert.deepEqual(await sideMac.call("continue", { id }), {}, "Mac behavior unchanged");
+			} finally {
+				await sideMac.call("usage.setBudget", { daily: null });
+			}
+		});
+		await checkSideChat("a local model with no engine stays the Mac's choice alone", async () => {
+			const localModels = join(home, "local-models.json");
+			const pack = { provider: "local", modelId: "pack-side-chat" };
+			writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack with no engine", pack: pack.modelId, path: join(work, "no-such-pack") }] }));
+			try {
+				assert.equal((await askSide("conversation.configure", { id, model: pack })).error, MODEL_NOT_OFFERED);
+			} finally {
+				rmSync(localModels);
+			}
+		});
+		const heldChoice = async (selection: Record<string, unknown>, during: () => Promise<unknown>) => {
+			writeFileSync(offeredGate, "hold");
+			const requestId = "side-chat-held-choice";
+			const after = (sideRemote.sessionLines.get(session) ?? []).length;
+			sideRemote.socket.write(`${JSON.stringify({ session, message: { id: requestId, method: "conversation.configure", params: { id, ...selection } } })}\n`);
+			try {
+				await until("the selection's own catalog check is held", () => existsSync(`${offeredGate}.started`));
+				await during();
+			} finally {
+				rmSync(offeredGate, { force: true });
+				rmSync(`${offeredGate}.started`, { force: true });
+			}
+			return after;
+		};
+		await checkSideChat("a provider change during this phone choice refuses the write without changing the current level", async () => {
+			const textModelHidden = (hidden: boolean) => sideMac.until("the other demo model's setting was announced", () =>
+				sideMac.events.providers?.models.some((model: { provider: string; id: string; hidden: boolean }) => model.provider === "demo" && model.id === "demo-text" && model.hidden === hidden));
+			await textModelHidden(false);
+			try {
+				const after = await heldChoice({ model: demo, thinkingLevel: null }, async () => {
+					// Change another model, so the chosen demo-1 stays eligible. Wait for that specific announcement.
+					await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-text"] });
+					await textModelHidden(true);
+				});
+				const answer = await until("the out-of-date model choice answered", () => sideRemote.sessionLines.get(session)?.slice(after).find((line) => line.id === "side-chat-held-choice"));
+				assert.equal(answer.error, MODEL_NOT_OFFERED);
+				assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+			} finally {
+				await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+				await textModelHidden(false);
+			}
+		});
+		await checkSideChat("a device revoked during its own model check cannot store the choice", async () => {
+			await heldChoice({ thinkingLevel: null }, () => sideMac.call("devices.revoke", { device: phone2.id }));
+			// Revocation closes the session; the handler's failure is still logged.
+			const logged = await until("the revoked choice finishes", () => onDisk((entry) => entry.device === phone2.id &&
+				entry.summary === "Chose the side chats' model (Model race): thinking off" &&
+				(entry.outcome === "done" || entry.outcome === "failed")));
+			assert.ok(logged);
+			assert.ok(onDisk((entry) => entry.device === phone2.id && entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac."));
+			assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+		});
+	} finally {
+		sideMac.close();
+		await stop(sideEngine);
 	}
 
 	// ---- A record that cannot be read refuses devices, and stops nothing else
