@@ -5,7 +5,7 @@ import Testing
 @testable import pi2
 
 /// The relay mailbox's item memory in the phone's store (#1254, item 28): sealed with the cache key, read as the store
-/// opens, written at once, taken by every wipe, and swept 25 hours after it was last written. `MailboxTests` checks how
+/// opens, written at once, taken by every wipe, and swept after the acceptance window. `MailboxTests` checks how
 /// `PhoneMailbox` uses it.
 @MainActor
 struct StoreItemMemoryTests {
@@ -72,6 +72,58 @@ struct StoreItemMemoryTests {
         other.close()
     }
 
+    @Test(arguments: [false, true]) func aBadMemoryLeavesTheRestOfTheStoreReadable(oversized: Bool) async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let pending = try phone.outbox.add("abort", ["id": 1])
+        let receipt = try MailboxTests.item(phone, body: MailboxTests.receipt(pending.id))
+        let body = Data("{\"event\":\"projects\",\"projects\":[{\"id\":\"p-1\",\"name\":\"A project\"}]}\n".utf8)
+        phone.store.take(lines: body)
+        #expect(phone.store.takeState(number: 7))
+        var previous = RelayItemMemory()
+        let remembered = previous.remember(receipt, at: Int64(phone.clock.date.timeIntervalSince1970 * 1_000))
+        #expect(remembered)
+        try phone.store.setItemMemory(previous)
+        phone.store.close()
+        let saved = try #require(StoreManifest.read(phone.folder))
+        let outboxBytes = try #require(phone.folder.read(PhoneStore.outboxFile))
+        let cacheBytes = try #require(phone.folder.read(PhoneStore.cacheFile))
+
+        let bad: Data
+        if oversized {
+            // A seal that opens with this key but holds one more valid id than the memory reader allows.
+            var entries: [String: Int64] = [:]
+            while entries.count <= RelayItemMemory.most { entries["mac \(ItemID.random().text)"] = ms }
+            bad = try StoreSeal.seal(PhoneStore.encoder.encode(entries), part: StorePart.memory.rawValue,
+                                     version: saved.version, key: phone.key)
+        } else {
+            bad = Data("not a seal".utf8)
+        }
+        try phone.folder.write(bad, as: PhoneStore.memoryFile)
+
+        let store = PhoneStore(folder: phone.folder, now: { phone.clock.date })
+        defer { store.close() }
+        #expect(store.open(key: phone.key).unreadable == [.memory])
+        #expect(store.isOpen && store.itemMemory.count == 0)
+        #expect(!phone.folder.has(PhoneStore.memoryFile))
+        var expected = saved
+        expected.itemMemoryAt = nil
+        #expect(store.manifest == expected)
+        #expect(StoreManifest.read(phone.folder)?.itemMemoryAt == nil)
+        #expect(phone.folder.read(PhoneStore.cacheFile) == cacheBytes)
+        #expect(phone.folder.read(PhoneStore.outboxFile) == outboxBytes)
+        #expect(store.cache.events.map(\.kind) == ["projects"])
+        #expect(store.outbox == [pending])
+
+        // Forgetting the old id lets the receipt be taken (not treated as a repeat), and remembered anew.
+        let outbox = Outbox(store: store, now: { phone.clock.date })
+        let mailbox = PhoneMailbox(store: store, outbox: outbox, recordKey: { phone.software.record }, now: { phone.clock.date })
+        let kept = try mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac)
+        #expect(kept.done == [receipt.id] && kept.remember == [receipt] && kept.genuine)
+        #expect(outbox.items.isEmpty && store.itemMemory.count == 1)
+        #expect(phone.folder.has(PhoneStore.memoryFile))
+    }
+
     /// An ended pairing takes the memory with it: every wipe removes the whole folder, the memory's file among them.
     @Test func everyWipeTakesTheMemory() throws {
         defer { cleanUp() }
@@ -90,11 +142,11 @@ struct StoreItemMemoryTests {
         }
     }
 
-    /// The sweep, which needs no key, takes the memory once it was last written 25 hours ago, when every id in it is
-    /// older than any a relay could still hand over; with nothing else left, the whole store goes.
-    @Test func theSweepTakesTheMemory25HoursAfterItWasWritten() throws {
+    /// The sweep, which needs no key, takes the memory after the full acceptance window; with nothing else left,
+    /// the whole store goes.
+    @Test func theSweepTakesTheMemoryAfterTheAcceptanceWindow() throws {
         defer { cleanUp() }
-        let keptFor = TimeInterval(RelayItemMemory.keptFor) / 1_000
+        let keptFor = PhoneMailbox.oldest + PhoneMailbox.ahead
         let store = launch()
         store.open(key: key)
         try Outbox(store: store, now: { [clock] in clock.date }).add("abort", ["id": 1])
@@ -117,6 +169,41 @@ struct StoreItemMemoryTests {
         let alone = launch()
         #expect(alone.sweep() == [.memory])
         #expect(!folder.exists && alone.lastWipe == .expired)
+    }
+
+    @Test func aClockSetBackDoesNotExpireRememberedItemsEarlyOnRelaunch() async throws {
+        let clock = MailboxTests.Clock()
+        clock.date = Date(timeIntervalSince1970: 1_790_000_000)
+        let phone = try await MailboxTests.phone(clock: clock)
+        defer { phone.end() }
+        let receipt = try MailboxTests.item(phone, body: MailboxTests.receipt(ItemID.random().text))
+        let taken = RelayTaken(items: [receipt], state: nil, repeats: 0)
+        #expect(try phone.mailbox().keep(taken, mac: phone.mac).remember == [receipt])
+        let writtenAt = clock.date
+        phone.store.close()
+
+        clock.advance(-10 * 3_600)
+        let later = MailboxTests.relaunched(phone)
+        defer { later.store.close() }
+        #expect(later.store.manifest.itemMemoryAt == writtenAt)
+        clock.advance(25 * 3_600)
+        #expect(later.store.sweep().isEmpty && phone.folder.has(PhoneStore.memoryFile))
+        let repeatAt25Hours = try later.mailbox.keep(taken, mac: phone.mac)
+        #expect(repeatAt25Hours.done == [receipt.id] && repeatAt25Hours.remember.isEmpty)
+        #expect(later.mailbox.counts == PhoneMailbox.Counts(repeats: 1))
+
+        // Past a full retention window from relaunch, a clamped date would now lose the file and accept the receipt.
+        clock.advance(PhoneMailbox.ahead + 1)
+        #expect(later.store.sweep().isEmpty && phone.folder.has(PhoneStore.memoryFile))
+        let repeatAfterTheEarlyDeadline = try later.mailbox.keep(taken, mac: phone.mac)
+        #expect(repeatAfterTheEarlyDeadline.done == [receipt.id] && repeatAfterTheEarlyDeadline.remember.isEmpty)
+        #expect(later.mailbox.counts == PhoneMailbox.Counts(repeats: 2))
+
+        clock.date = writtenAt.addingTimeInterval(PhoneMailbox.oldest + PhoneMailbox.ahead)
+        #expect(later.store.sweep().isEmpty && phone.folder.has(PhoneStore.memoryFile))
+        clock.advance(1)
+        #expect(later.store.sweep() == [.memory])
+        #expect(!phone.folder.has(PhoneStore.memoryFile) && later.store.manifest.itemMemoryAt == nil)
     }
 
     /// A build put back to an older one drops `itemMemoryAt` when it writes the manifest, and leaves the memory's file

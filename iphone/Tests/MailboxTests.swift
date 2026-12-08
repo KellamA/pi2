@@ -300,6 +300,95 @@ struct MailboxTests {
 
     // MARK: - The item memory across launches (#1254, item 28)
 
+    @Test func itemsRefusedForAgeDoNotWriteTheMemory() async throws {
+        let phone = try await Self.phone()
+        defer { phone.end() }
+        let mailbox = phone.mailbox()
+        let pending = try phone.outbox.add("abort", ["id": 1])
+        let receipt = Self.receipt(pending.id, method: "abort")
+        let current = try Self.item(phone, body: Self.receipt(ItemID.random().text))
+
+        // Each take writes this file at most once, atomically, replacing its inode if it does.
+        let path = phone.folder.url.appending(path: PhoneStore.memoryFile).path
+        func fileNumber() throws -> NSNumber? {
+            guard phone.folder.has(PhoneStore.memoryFile) else { return nil }
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            return try #require(attributes[.systemFileNumber] as? NSNumber)
+        }
+        var previous = try fileNumber()
+        var writes = 0
+        func take(_ items: [RelayMailItem]) throws -> MailboxKept {
+            let result = try mailbox.keep(RelayTaken(items: items, state: nil, repeats: 0), mac: phone.mac)
+            let next = try fileNumber()
+            if next != previous { writes += 1 }
+            previous = next
+            return result
+        }
+
+        #expect(try take([current]).remember == [current])
+        #expect(writes == 1)
+        let original = phone.store.itemMemory
+        let date = phone.store.manifest.itemMemoryAt
+        phone.clock.advance(1)
+        for _ in 0..<3 {
+            let old = try Self.item(phone, body: receipt, at: phone.clock.date.addingTimeInterval(-PhoneMailbox.oldest - 1))
+            let ahead = try Self.item(phone, body: receipt, at: phone.clock.date.addingTimeInterval(PhoneMailbox.ahead + 60))
+            let refused = try take([old, ahead])
+            #expect(refused.done == [old.id, ahead.id] && refused.remember.isEmpty && !refused.genuine)
+        }
+        #expect(writes == 1, "only the current item wrote memory")
+        #expect(mailbox.counts.stale == 6)
+        #expect(phone.store.itemMemory == original && phone.store.manifest.itemMemoryAt == date)
+        #expect(phone.outbox.items == [pending])
+    }
+
+    @Test func aNewTakeAfterTheClockGoesBackDoesNotLowerTheMemoryDate() async throws {
+        let clock = Clock()
+        clock.date = Date(timeIntervalSince1970: 1_790_000_000)
+        let phone = try await Self.phone(clock: clock)
+        defer { phone.end() }
+        let mailbox = phone.mailbox()
+        let first = try Self.item(phone, body: Self.receipt(ItemID.random().text))
+        #expect(try mailbox.keep(RelayTaken(items: [first], state: nil, repeats: 0), mac: phone.mac).remember == [first])
+        let writtenAt = clock.date
+
+        clock.advance(-3_600)
+        let next = try Self.item(phone, body: Self.receipt(ItemID.random().text))
+        #expect(try mailbox.keep(RelayTaken(items: [next], state: nil, repeats: 0), mac: phone.mac).remember == [next])
+        #expect(phone.store.itemMemory.count == 2)
+        #expect(phone.store.manifest.itemMemoryAt == writtenAt)
+        #expect(StoreManifest.read(phone.folder)?.itemMemoryAt == writtenAt)
+    }
+
+    @Test func anItemDatedAheadIsRememberedForTheFullAcceptanceWindow() async throws {
+        let clock = Clock()
+        clock.date = Date(timeIntervalSince1970: 1_790_000_000)
+        let phone = try await Self.phone(clock: clock)
+        defer { phone.end() }
+        let ahead = try Self.item(phone, body: Self.receipt(ItemID.random().text), at: clock.date.addingTimeInterval(3_600))
+        let taken = RelayTaken(items: [ahead], state: nil, repeats: 0)
+        let first = phone.mailbox()
+        #expect(try first.keep(taken, mac: phone.mac).remember == [ahead])
+        #expect(first.counts == PhoneMailbox.Counts(receipts: 1))
+        phone.store.close()
+
+        clock.advance(25 * 3_600 + 30 * 60)
+        let later = Self.relaunched(phone)
+        defer { later.store.close() }
+        #expect(phone.folder.has(PhoneStore.memoryFile))
+        let repeated = try later.mailbox.keep(taken, mac: phone.mac)
+        #expect(repeated.done == [ahead.id] && repeated.remember.isEmpty)
+        #expect(later.mailbox.counts == PhoneMailbox.Counts(repeats: 1))
+
+        // Another take must not prune the first entry. The age limit still accepts it at the exact boundary.
+        let next = try Self.item(phone, body: Self.receipt(ItemID.random().text))
+        #expect(try later.mailbox.keep(RelayTaken(items: [next], state: nil, repeats: 0), mac: phone.mac).remember == [next])
+        clock.advance(30 * 60)
+        let atTheBoundary = try later.mailbox.keep(taken, mac: phone.mac)
+        #expect(atTheBoundary.done == [ahead.id] && atTheBoundary.remember.isEmpty)
+        #expect(later.mailbox.counts == PhoneMailbox.Counts(receipts: 1, repeats: 2))
+    }
+
     /// What a take kept is remembered in the store before `keep` returns, so before anything is acknowledged, and a
     /// relaunch remembers it: the relay handing it over again is acknowledged, and nothing is acted on again.
     @Test func whatWasKeptIsRememberedAcrossALaunch() async throws {
@@ -332,8 +421,8 @@ struct MailboxTests {
         #expect(later.mailbox.counts == PhoneMailbox.Counts(repeats: 1), "not opened or kept again")
         #expect(later.outbox.items.map(\.id) == [a.id])
 
-        // Twenty-five hours after it was kept, the memory has let it go, and the age limit refuses it instead.
-        phone.clock.advance(TimeInterval(RelayItemMemory.keptFor) / 1_000 - 3_600 + 1)
+        // Past the full acceptance window, the memory has let it go and the age limit refuses it instead.
+        phone.clock.advance(PhoneMailbox.memoryLifetime - 3_600 + 1)
         let old = try later.mailbox.keep(RelayTaken(items: [receipt], state: nil, repeats: 0), mac: phone.mac)
         #expect(old.done == [receipt.id] && later.mailbox.counts.stale == 1)
     }
