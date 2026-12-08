@@ -7748,7 +7748,7 @@ try {
 				rmSync(summaryGate, { force: true });
 				rmSync(`${summaryGate}.started`, { force: true });
 			}
-			const errorId = await sideMac.until("the failed summary's id", () => state()?.compactionErrorId);
+			const errorId = await sideMac.until("the failed summary's id", () => state()?.compactionErrorId ?? undefined);
 			assert.deepEqual((await askSide("conversation.dismissCompactionError", { id, errorId })).result, {});
 			await sideMac.until("the summary failure dismissed", () => state()?.compactionError === null);
 			assert.deepEqual((await askSide("conversation.compact", { id })).result, {});
