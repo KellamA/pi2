@@ -2605,6 +2605,10 @@ try {
 	outcome = error.message;
 }
 await harness.close(context);
+// A claim taken into the window leaves it open, and the window's expiry timer (devices.ts's WINDOW_MS, five minutes) keeps
+// this process alive that long, which the test waits out: closed here, as the app closes it when the code's sheet goes, so
+// that the engine's answer is all this run waits for. A claim refused has closed the window already (#1486).
+await deviceRequests["devices.pairCancel"]({}, { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() });
 console.log(JSON.stringify(outcome));
 `,
 	);
