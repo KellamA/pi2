@@ -60,7 +60,7 @@ export type PullSummary = {
 export type WorkDoc = { projects: Record<string, { items: Record<string, WorkItem>; next: number }> };
 export interface WorkBackend {
 	list(project: Project, filter: { states?: WorkState[] }): Promise<WorkItem[]>;
-	show(project: Project, id: number): Promise<WorkItem>;
+	show(project: Project, id: number, finishing?: { by: Who; call: Call }): Promise<WorkItem>;
 	/** Applies one row, checking its source state against what this backend holds now. */
 	apply(project: Project, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>): Promise<WorkItem>;
 }
@@ -71,7 +71,7 @@ export const Work = defineDoc<WorkDoc>({ kind: "pi2.work", version: 1, scope: "s
 // as the tool task does; it is committed with the action, not memoized in a second commit after it.
 // `change` is the change an agent's write was recorded as (changes.ts), for the result's `details.change`. `text` is
 // a pull request's action's answer (github.ts), which has no work item.
-type WorkReceipt = { call: string; item: WorkItem | null; refused?: string; note?: string; change?: number; text?: string };
+type WorkReceipt = { call: string; item: WorkItem | null; refused?: string; note?: string; change?: number; text?: string; finishTarget?: { call: string; project: string; list: string } };
 const WorkCall = defineDoc<WorkReceipt>({ kind: "pi2.workCall", version: 1, scope: "task", initial: () => ({ call: "", item: null }), checkpointWhen: () => true });
 
 /** Keep what a `work` call did with its task, in the commit `tx` that finishes it (github.ts): a call run again gives it. */
@@ -787,7 +787,22 @@ export const work: Feature = (host, engine) => {
 		actor(project, by, action, access);
 		const backend = backendFor(engine, project);
 		const row = table[action];
-		const before = id === null || (action !== "assign" && row.switch === undefined) ? null : await backend.show(project, id);
+		const finishing = action === "finish" && call !== undefined ? { by, call } : undefined;
+		if (finishing !== undefined) {
+			// A restart must not send the rest of a finish to a different work list.
+			await finishing.call.api.commit(async (tx) => {
+				const current = liveProject((await tx.doc(Projects)).projects[project.id], project.id, true);
+				if (legacyList(current) !== legacyList(project)) throw new Error(PERMISSION_CHANGED);
+				const receipt = await tx.doc(WorkCall, finishing.call.api.taskId);
+				const target = receipt.finishTarget;
+				if (target?.call === finishing.call.api.callId) {
+					if (target.project !== current.id || target.list !== legacyList(current)) throw new Error(PERMISSION_CHANGED);
+				} else if (current.repository !== null) {
+					receipt.finishTarget = { call: finishing.call.api.callId, project: current.id, list: legacyList(current) };
+				}
+			}, finishing.call.context);
+		}
+		const before = id === null || (action !== "assign" && row.switch === undefined) ? null : await backend.show(project, id, finishing);
 		if (before !== null) checkWorkTransition(project, before, action, by, (id) => host.agent(id)?.name ?? id);
 		const target = action === "assign" ? getAgent(project, (stringOf(args, by.kind === "person" ? "agentId" : "agent") ?? "").trim(), by.kind === "agent") : undefined;
 		if (action === "file") workTransition(null, 1, action, by, args, 0);

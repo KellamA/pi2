@@ -1041,6 +1041,7 @@ async function write(project: Project, id: string, kind: WriteKind, args: Record
 				entry.intents[id] = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
 				return undefined;
 			}
+			if (intent.state === "pending" && args.finish === true && !CREATING.has(kind)) await check?.(tx, entry);
 			return copy(intent);
 		});
 		await readMirror();
@@ -1057,7 +1058,8 @@ async function reconcileAll(project: Project): Promise<void> {
 		if (intent.state !== "pending" || locks.has(intent.id)) continue;
 		await locked(intent.id, async () => {
 			const now = mirror.projects[project.id]?.intents[intent.id];
-			if (now?.state === "pending") await settlePending(project, now);
+			// A finish's remaining state writes need the tool call to check its permission again after restart.
+			if (now?.state === "pending" && (now.args.finish !== true || CREATING.has(now.action))) await settlePending(project, now);
 		}).catch((error) => engine?.log("could not settle a GitHub write:", error instanceof Error ? error.message : error));
 	}
 }
@@ -1080,6 +1082,28 @@ async function ensureLabels(project: Project): Promise<void> {
 function keysOf(project: Project, seed: string) {
 	const call = createHash("sha256").update(`${project.id}\n${seed}`).digest("hex").slice(0, 16);
 	return { call, step: (step: string) => createHash("sha256").update(`${call}\n${step}`).digest("hex").slice(0, 16) };
+}
+
+/** The issue for this finish's admission only: its own Done must not erase the hold it is being checked against. */
+function beforeFinish(project: Project, issue: GhIssue, by: Who, call: Call, intents: Record<string, Intent>): WorkItem {
+	const keys = keysOf(project, call.api.callId);
+	const done = intents[keys.step("done")];
+	const writer = done?.args.by as Who | undefined;
+	const own = (intent: Intent | undefined) => intent !== undefined && (intent.state === "done" || intent.state === "pending") && intent.args.call === keys.call && intent.args.number === issue.number;
+	if (!own(done) || done?.action !== "issue.comment" || done.args.role !== "done" || by.kind !== "agent" || writer?.kind !== "agent" || writer.agentId !== by.agentId || writer.conversationId !== by.conversationId) return issueItem(issue, intents);
+	const comments = issue.comments ?? [];
+	const index = comments.findIndex((comment) => MARKER.exec(comment.body ?? "")?.[1] === done.id && comment.body === done.args.body);
+	if (index < 0 || comments.slice(index + 1).some((comment) => {
+		const { role, text } = parseComment(comment, intents);
+		return role === "take" || role === "release" || role === "done" || role === "dropped" || text.startsWith("**Done.**");
+	})) return issueItem(issue, intents);
+	const withoutDone = { ...issue, comments: comments.filter((_, i) => i !== index) };
+	const labels = issue.labels ?? [];
+	const removed = intents[keys.step("labels:done:undefined")];
+	if (own(removed) && removed?.action === "issue.labels" && !labels.some((label) => Object.hasOwn(STATUS_LABELS, label.name))) {
+		withoutDone.labels = [...labels, ...(removed.args.remove as string[]).map((name) => ({ name }))];
+	}
+	return issueItem(withoutDone, intents);
 }
 
 const WORK_DONE: Record<WorkAction, string> = {
@@ -1137,12 +1161,14 @@ function backend(writing: GithubWriting) {
 			}
 			return (listingOf(current)?.issues ?? []).filter((item) => wanted === undefined || wanted.includes(item.state));
 		},
-		show: async (current: Project, id: number) => {
+		show: async (current: Project, id: number, finishing?: { by: Who; call: Call }) => {
 			try {
 				await readMirror();
-				const item = issueItem(await viewIssue(current, id), intentsOf(current));
+				const issue = await viewIssue(current, id);
+				const intents = intentsOf(current);
+				const item = issueItem(issue, intents);
 				keepInListing(current, item);
-				return item;
+				return finishing === undefined ? item : beforeFinish(current, issue, finishing.by, finishing.call, intents);
 			} catch (error) {
 				noteFailure(current, error);
 				const cached = listingOf(current)?.issues.find((one) => one.id === id);
@@ -1174,24 +1200,27 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	const names = (agentId: string) => agents[agentId]?.name ?? agentId;
 	const keys = keysOf(project, call?.api.callId ?? randomUUID());
 	const step = keys.step;
-	const base = { call: keys.call, by };
+	const base = { call: keys.call, by, ...(action === "finish" && call !== undefined ? { finish: true } : {}) };
+	await readMirror();
+	const resuming = Object.values(intentsOf(project)).some((intent) => intent.args.call === keys.call);
+	let recheckFinish = resuming && action === "finish";
 	const checkIntent = async (tx: Tx, entry: GithubDoc["projects"][string]) => {
-		// The durable first intent admits this call, not the next call. Finish its bookkeeping even if the switch turns off.
-		if (!Object.values(entry.intents).some((intent) => intent.args.call === keys.call)) {
+		// The durable first intent admits the rest of this run, not the next call or a finish replayed after restart.
+		if (recheckFinish || !Object.values(entry.intents).some((intent) => intent.args.call === keys.call)) {
 			await checkWriter(tx);
+			recheckFinish = false;
 			return;
 		}
 		const live = (await tx.doc(Projects)).projects[project.id];
 		if (live?.repository == null || live.deletedAt !== undefined || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
 		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 	};
-	await readMirror();
-	const resuming = Object.values(intentsOf(project)).some((intent) => intent.args.call === keys.call);
 	await ensureLabels(project);
 	let number = id;
 	let issue = number === null ? undefined : await viewIssue(project, number);
-	let before = issue === undefined ? null : issueItem(issue, intentsOf(project));
-	if (before !== null && !resuming) checkWorkTransition(project, before, action, by, names);
+	const beforeIntent = intentsOf(project);
+	let before = issue === undefined ? null : action === "finish" && call !== undefined ? beforeFinish(project, issue, by, call, beforeIntent) : issueItem(issue, beforeIntent);
+	if (before !== null && (!resuming || action === "finish")) checkWorkTransition(project, before, action, by, names);
 	// The shapes and limits of what is given, checked as the list kept by pi² checks them.
 	const after = workTransition(before, number ?? 1, action, by, args, Date.now(), action === "assign" ? { agentId: "", conversationId: 0 } : undefined);
 	const text = typeof args.text === "string" ? args.text : undefined;
