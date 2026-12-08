@@ -544,8 +544,10 @@ start_release_build() {
 	check_release_paths
 	mkdir -p -- "$derived_data/Release" "$derived_data/Logs" || die "cannot make $derived_data/Release and $derived_data/Logs"
 	release_log=$derived_data/Logs/iphone-sim-release-build.log
-	# A fresh file, never what was at its name: the name removed, then made anew with noclobber, which fails if anything
-	# is there again. A hard link at the name to a file elsewhere would pass the checks above, and > would truncate it.
+	# A fresh file, never what was at its name: the name removed, then made anew with noclobber, which refuses to write
+	# over an existing regular file there. A hard link at the name to a file elsewhere would pass the checks above, and >
+	# would truncate it. It is no check on every kind of filesystem object that could be at the name, and the appends of
+	# the build's output below reopen it.
 	rm -f -- "$release_log" 2>/dev/null && (set -o noclobber && : >"$release_log") 2>/dev/null ||
 		refuse "cannot make $release_log afresh, for the Release build beside the tests: remove what is there"
 	echo "iphone-sim: the Release build starts beside the tests, in $derived_data/Release; its output follows theirs" >&2
@@ -594,13 +596,21 @@ finish_release_build() {
 	exit "$built"
 }
 # TERM to every process of a group of this script's own, then KILL to what is left $stop_seconds later on the clock,
-# only if any of it is: once the group is gone, its id is no longer this script's.
+# only if any of it is: once the group is gone, its id is no longer this script's. KILL is taken, not waited out: what
+# it ends goes only once the kernel has, so the group is asked again for $stop_seconds and, if something of it is still
+# there then, said so in one line. The caller goes on either way: it is a group this script started, and its fate is not
+# the run's status (#1484's first).
 stop_group() {
 	local group=$1 limit
 	kill -TERM -- "-$group" 2>/dev/null || return 0
 	limit=$(($(clock) + stop_seconds))
 	while kill -0 -- "-$group" 2>/dev/null && (($(clock) < limit)); do sleep 0.1; done
-	if kill -0 -- "-$group" 2>/dev/null; then kill -KILL -- "-$group" 2>/dev/null; fi
+	kill -0 -- "-$group" 2>/dev/null || return 0
+	kill -KILL -- "-$group" 2>/dev/null
+	limit=$(($(clock) + stop_seconds))
+	while kill -0 -- "-$group" 2>/dev/null && (($(clock) < limit)); do sleep 0.1; done
+	kill -0 -- "-$group" 2>/dev/null || return 0
+	echo "iphone-sim: a process of the group $group is still there $stop_seconds seconds after KILL" >&2
 }
 # How the script ends otherwise, once the Release build is going: the run of the tests stopped, by its pid, and the
 # Release build ended as above, with the status the script was ending with. The run stays in the script's own group,

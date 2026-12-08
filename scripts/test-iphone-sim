@@ -952,13 +952,27 @@ run_bounded() {
 		stop_recorded
 	fi
 }
-expect_gone() { # <file of $T holding a pid>...: and what was left running is then stopped, so that the suite leaves none
-	local file
+# A pid or a process group (given as -<id>, as kill -0 takes it) gone: asked again for five seconds, since a process
+# KILLed goes only once the kernel has ended it, and one the group started can go a moment after the group's leader
+# (#1484's first). No wait at all when it is already gone.
+wait_gone() { # <pid or -pgid>
+	local _
+	for _ in $(seq 50); do
+		kill -0 -- "$1" 2>/dev/null || return 0
+		/bin/sleep 0.1
+	done
+	return 1
+}
+# And what was left running is then stopped, so that the suite leaves none.
+expect_gone() { # <file of $T holding a pid>...
+	local file group
 	for file in "$@"; do
 		[[ -s $T/$file ]] || { fail "no $file was written"; continue; }
-		! kill -0 "$(cat "$T/$file")" 2>/dev/null || { fail "the process in $file was left running"; stop_recorded; }
+		wait_gone "$(cat "$T/$file")" || { fail "the process in $file was left running"; stop_recorded; }
 	done
-	! kill -0 -- "-$(cat "$T/release-group" 2>/dev/null)" 2>/dev/null || { fail "a process of the Release build's group was left running"; stop_recorded; }
+	group=$(cat "$T/release-group" 2>/dev/null)
+	[[ -n $group ]] || return 0
+	wait_gone "-$group" || { fail "a process of the Release build's group was left running"; stop_recorded; }
 }
 run "create for the Release build beside the tests" create pi2-beside
 expect_status 0
@@ -1092,6 +1106,24 @@ expect_status 143
 grep -q TERM "$T/release-child-saw" 2>/dev/null || fail "the process that lives through TERM was sent none"
 expect_out "release build output"
 expect_gone release-child-pid
+rm -f "$T/sleep-seconds" "$T/sleep-real"
+clear_marks
+# And one where the Release build ended with a status of its own: the TERM lands after the tests' wait has ended,
+# while what the Release build left running is stopped, and the Release build's own 65 is still said beside the 143
+# (#1484's second). Each turn of the stop's wait takes half a second of real time here, so that the TERM lands within
+# it; the Release build ends only once the tests have, so that the interruption is one after their wait.
+echo tests-first >"$T/order"
+echo 65 >"$T/release-status"
+touch "$T/release-leaves-stubborn" "$T/sleep-real"
+echo 1 >"$T/sleep-seconds"
+echo 0.5 >"$T/sleep-real"
+SIGNAL=TERM AFTER_ERR="stopping what the Release build left running" run_bounded 60 \
+	"TERM to test, after the tests ended, while what the failed Release build beside left is stopped" test pi2-beside --with-release-build
+expect_status 143
+expect_log "the tests ended while the Release build ran"
+expect_err "the Release build failed (exit 65)"
+expect_out "release build output"
+! grep -qF "which had not ended" "$T/err" || fail "the Release build was stopped, not ended with a status of its own"
 rm -f "$T/sleep-seconds" "$T/sleep-real"
 clear_marks
 # A hard link at the log's name, to a file outside the build folder: the log is made afresh, the file left as it was.
