@@ -70,11 +70,13 @@ step("extra read folders keep their spelling, take at most twenty absolute folde
 // A paired phone's change to the list (#1464): removing, keeping or reordering adds nothing; each folder it adds must
 // be one the Mac offers at the write (and, for one it chose, one it was sent), else one sentence, there or not.
 {
+	const masked = (path: string) => path.includes("[key hidden]");
 	const offered = new Set(["/fixtures/offered", "/fixtures/never-sent"]);
 	const sent = new Set(["/fixtures/offered", "/fixtures/sent-not-offered-now"]);
 	const refused = (stored: string[], wanted: string[], at: { atTheWrite?: boolean; picked?: boolean } = {}) => {
 		try {
 			checkDeviceReadFolders(readFoldersAdded(stored, wanted), {
+				masked,
 				...(at.atTheWrite === false ? {} : { offered }),
 				...(at.picked === true ? { picked: (path: string) => sent.has(path) } : {}),
 			});
@@ -91,6 +93,7 @@ step("extra read folders keep their spelling, take at most twenty absolute folde
 	assert.equal(refused([], ["/fixtures/sent-not-offered-now"], { picked: true }), READ_FOLDER_NOT_OFFERED, "sent the phone, not offered at the write");
 	assert.equal(refused([], ["/fixtures/sent-not-offered-now"], { picked: true, atTheWrite: false }), "allowed", "the first check is against what it was sent alone");
 	assert.equal(refused([], ["/fixtures/never-sent"], { picked: true }), READ_FOLDER_NOT_OFFERED, "a folder chosen from a list must be one the list held");
+	assert.equal(refused([], ["/k/[key hidden]"], { atTheWrite: false }), READ_FOLDER_NOT_OFFERED, "a text a mask made is never added");
 	assert.ok(!READ_FOLDER_NOT_OFFERED.includes("exist") && !READ_FOLDER_NOT_OFFERED.includes("/"), "the sentence says nothing of whether it is there");
 }
 step("a phone removes any folder an agent may read, and adds only one the Mac offers at the write, refused in one sentence otherwise");

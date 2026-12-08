@@ -17,8 +17,9 @@ import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
 import { folderOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
-import { deviceHolds, maskKeys } from "./devices.ts";
+import { deviceHolds, KEY_HIDDEN, maskKeys } from "./devices.ts";
 import { checkDeviceReadFolders, copy, deviceActedForIn, pinReadFolders, readFolderOffersIn, readFoldersAdded, readFoldersAsStored, same, validateReadFolders } from "./reach.ts";
+import { SECRET_HIDDEN } from "./secrets.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
@@ -84,6 +85,9 @@ async function checkedIn(ask: (feature: FeatureParts) => Promise<string | undefi
 		if (refused !== undefined) throw new Error(refused);
 	}
 }
+
+/** A text a mask made, which a phone may send back only for the folder it stands for, never as a folder of its own. */
+const shownMasked = (path: string) => path.includes(KEY_HIDDEN) || path.includes(SECRET_HIDDEN);
 
 /** The same folders, in any order. */
 const sameFolders = (a: readonly string[], b: readonly string[]) => a.length === b.length && same([...a].sort(), [...b].sort());
@@ -173,7 +177,7 @@ async function saveAgentAsWas(
 	const device = options.device;
 	if (device !== undefined && readFolders !== undefined) {
 		const was = previous?.readFolders ?? [];
-		checkDeviceReadFolders(readFoldersAdded(was, readFoldersAsStored(was, readFolders, maskKeys)), { picked: (path) => folderOfferedTo(device, path) });
+		checkDeviceReadFolders(readFoldersAdded(was, readFoldersAsStored(was, readFolders, maskKeys)), { picked: (path) => folderOfferedTo(device, path), masked: shownMasked });
 	}
 	const agent: AgentProfile = {
 		id,
@@ -258,7 +262,7 @@ async function saveAgentAsWas(
 				const offered = await readFolderOffersIn(tx);
 				const standing = deviceHolds(acting);
 				if (standing !== null) throw new Error(standing);
-				checkDeviceReadFolders(adding, { offered, ...(options.device === undefined ? {} : { picked: (path: string) => folderOfferedTo(acting, path) }) });
+				checkDeviceReadFolders(adding, { offered, masked: shownMasked, ...(options.device === undefined ? {} : { picked: (path: string) => folderOfferedTo(acting, path) }) });
 			}
 		}
 		if (options.copyOf === undefined) {

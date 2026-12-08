@@ -187,16 +187,17 @@ export function readFoldersAdded(stored: readonly string[], wanted: readonly str
 /**
  * The folders a paired phone's list adds to those an agent may read (#1464, docs/iphone.md 4.2): each must be one the
  * Mac offers now (`offered`, read inside the commit that writes), by its exact text, which is its real path; with
- * `picked`, also one `projects.folders` last sent that phone, as a folder it chose from that list is. Anything else is refused in one fixed sentence that does not say whether the folder exists.
+ * `picked`, also one `projects.folders` last sent that phone, as a folder it chose from that list is; never a text a
+ * mask made (`masked`). Anything else is refused in one fixed sentence that does not say whether the folder exists.
  * Removing any narrows, and is the phone's. `offered` undefined is the first check, before the commit, against what the
  * phone was sent alone.
  */
 export function checkDeviceReadFolders(
 	adding: readonly string[],
-	{ offered, picked }: { offered?: ReadonlySet<string>; picked?: (path: string) => boolean },
+	{ offered, picked, masked }: { offered?: ReadonlySet<string>; picked?: (path: string) => boolean; masked: (path: string) => boolean },
 ): void {
 	for (const path of adding) {
-		if ((picked !== undefined && !picked(path)) || (offered !== undefined && !offered.has(path))) throw new Error(READ_FOLDER_NOT_OFFERED);
+		if (masked(path) || (picked !== undefined && !picked(path)) || (offered !== undefined && !offered.has(path))) throw new Error(READ_FOLDER_NOT_OFFERED);
 	}
 }
 
