@@ -518,8 +518,8 @@ jobs:
 
   iphone:
     name: iPhone app (tests and Release build)
-    # The iPhone app (iphone/, docs/iphone.md section 10, #681): its unit tests in a simulator, then a Release build.
-    # Signs nothing and needs no secret. Runs when the change needs it, and when Which jobs the change needs fails;
+    # The iPhone app (iphone/, docs/iphone.md section 10, #681): its unit tests in a simulator, and a Release build,
+    # started once the tests are built and made while the simulator boots and they run (#1434). Signs nothing and needs no secret. Runs when the change needs it, and when Which jobs the change needs fails;
     # skipped otherwise, and a skipped job reports its check as passed, so that this check can be a required one
     # without holding up a pull request that does not touch the phone (#871).
     needs: changes
@@ -558,7 +558,9 @@ jobs:
       # first on the PATH: nothing is built, signed or uploaded, and no Apple account, team, key or profile is needed
       # (#1079). Here and not on Linux, which Scripts (tests) runs on: it makes its cases by editing Info.plist and the
       # entitlements with plutil's -extract, -replace and -json, and the script reads the key's mode with stat -f, both
-      # of which only macOS has. Before the simulator so that it fails in seconds rather than after the build.
+      # of which only macOS has. Before the simulator so that it fails in seconds rather than after the build, and not
+      # while the simulator boots: tried so in #1446 on GitHub's runner, it took 416 s (its parts side by side) and 1031 s
+      # (one after another) beside the boot, against 141 to 282 s without it, and the job gained nothing (#1434).
       - name: Check scripts/iphone-release (stand-in xcodebuild)
         run: scripts/test-iphone-release
       - name: Xcode and its iOS simulators
@@ -569,11 +571,12 @@ jobs:
       # unsigned builds, its derived data in iphone/build.
       - name: Make a simulator
         run: scripts/iphone-sim create ci --type "iPhone 18 Pro" --runtime com.apple.CoreSimulator.SimRuntime.iOS-27-2
-      - name: Unit tests
-        run: scripts/iphone-sim test ci
-      # What has none of the #if DEBUG code, as TestFlight's builds will be (unsigned here).
-      - name: Release build
-        run: scripts/iphone-sim build ci --release
+      # The unit tests, and the Release build: what has none of the #if DEBUG code, as TestFlight's builds will be
+      # (unsigned here). The Release build is made while the tests run, which is mostly waiting, in a derived-data folder
+      # of its own, and its output follows theirs; the step fails if either fails (#1434). One after the other, the
+      # tests took 7.5 to 10.5 minutes on 7 Dec 2026, on the owner's runner as here, and the Release build 3.5 to 10 here.
+      - name: Unit tests, and the Release build beside them
+        run: scripts/iphone-sim test ci --with-release-build
       - name: Clean the owner's runner after the job
         if: always() && runner.environment == 'self-hosted'
         continue-on-error: true
