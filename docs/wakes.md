@@ -65,6 +65,14 @@ A report that woke nobody is told to the orchestrator at the start of its next t
 
 In an archived or deleted project, every run wakes as the rest of this page says, and outside a project nothing of this applies.
 
+### Wakes for a lead
+
+Where teams are on, pi² checks admission when it places a wake, including for the orchestrator. An item for an earlier conversation goes to the current one. If the lead has no standing, its team is paused, the preview fences it off, or a project limit is crossed, the affected items stay queued. A person's own answer under Needs you passes a project limit, but not the other holds. An unmarked answer (including one from an older build) is automatic. Items that can go are given without taking the ones still held. Stop, Don't Wake, the daily budget, the turn limit and the hourly cap still apply.
+
+The reason and any limit reset time stay on the queued item, separate from Stop, budget and cap; neither app gets new hold fields in 10(b). Start fresh and restart keep those items. A held queue is checked again when team standing, project settings or usage change, and on a clock retry. An unreadable standing leaves the queue untouched.
+
+**Not yet:** a tracked sub-chat report which the existing report code did not queue because the project was already past a limit remains readable and does not retry its wake. Piece 12 changes that earlier step. A report that reaches placement can already be held there.
+
 ## The bounds
 
 - **The daily budget.** As above: no wake starts while the budget is used up.

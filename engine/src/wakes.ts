@@ -19,15 +19,17 @@
 // is not started again.
 
 import { awaitWithContext, type Context } from "@earendil-works/chord/context";
-import { ConversationBusy, type ConversationId, ConversationIdle, defineDoc, type SettledSubmissionRecord, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
+import { ConversationBusy, type ConversationId, ConversationIdle, type Conversation, defineDoc, type SettledSubmissionRecord, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
 import { type Host, subChatResult } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { answerGoesTo } from "./orchestrator.ts";
-import { addNews, Projects, projectOf } from "./projects.ts";
+import { addNews, type LimitReading, Projects, projectOf } from "./projects.ts";
 import { latestReport, type ReportWake, reportOf, reportWatched, settle, unreadReports, wakeFor } from "./reports.ts";
 import { Library, type Meta } from "./state.ts";
 import { subChatActivity } from "./subchats.ts";
+import { STANDING_UNREADABLE, storedProjectTeamsIn } from "./teams.ts";
 import { testSwitch } from "./testswitches.ts";
+import { type WakeAdmission, wakeAdmissionIn, wakeTargetIn } from "./wakeadmission.ts";
 import { syncWorkForInput } from "./work.ts";
 
 /** The message that wakes an agent: the model reads its content, and the transcript shows a line. */
@@ -50,10 +52,11 @@ export const WAKES_PER_HOUR = (() => {
 const HOUR = 3_600_000;
 /** How often a wake held for the budget looks again, for a budget that is raised or a new day. */
 const BUDGET_RECHECK_MS = 60_000;
+const PLACEMENT_RECHECK_MS = 60_000;
 /** How long a watch's key is remembered once it arrived, so a call run again after a crash cannot watch it twice. */
 const SEEN_MS = 7 * 86_400_000;
 
-export type WakeKind = "subchat" | "background" | "answer";
+export type WakeKind = "subchat" | "background" | "answer" | "team" | "wakeup" | "sentBack";
 
 /** Something a conversation's agent will be woken for when it ends. */
 export type Watch = {
@@ -82,7 +85,15 @@ export type Watch = {
  * Something that ended, waiting to be handed to its conversation's agent. `report`: the run whose report it carries
  * (reports.ts), given only if `settle` says so in the commit that wakes the agent.
  */
-export type Arrived = { key: string; kind: WakeKind; ref: string; label: string; ended: string; text: string; at: number; failure?: SubChatFailure; report?: number; relay?: Relay };
+type PlacementHold = { why: Extract<WakeAdmission, { kind: "hold" }>["why"]; since: number; until: number | null };
+export type Arrived = {
+	key: string; kind: WakeKind; ref: string; label: string; ended: string; text: string; at: number;
+	failure?: SubChatFailure; report?: number; relay?: Relay;
+	person?: true; confirmed?: LimitReading[];
+	/** Store-only: moves with the item at Start fresh and never replaces a Stop, budget or cap. */
+	placementHold?: PlacementHold;
+};
+type Arrival = Pick<Arrived, "key" | "kind" | "ref" | "label" | "ended" | "text" | "relay" | "confirmed">;
 /**
  * An answer to what a worker (a sub-chat) put under Needs you (#507): what goes to the conversation that handed it the
  * work in its place, if the worker's run has ended before it is given; and the line of news for the project's
@@ -155,6 +166,13 @@ export async function commitWakes<T>(edit: (tx: Tx, doc: Doc) => T | Promise<T>)
 export async function reloadWakes(): Promise<void> {
 	if (engine === undefined) return;
 	mirror = copy((await engine.harness().snapshot(Wakes, engine.context())) ?? empty());
+	// Start fresh can move held items without starting a turn. A clock retry must follow them too.
+	for (const [key, items] of Object.entries(mirror.arrived)) {
+		const id = Number(key), now = Date.now();
+		if (timers.has(id)) continue;
+		const next = items.reduce((at, item) => item.placementHold === undefined ? at : Math.min(at, placementRetryAt(item.placementHold, now)), Infinity);
+		if (next !== Infinity) lookAgainAt(id, next);
+	}
 	announce();
 }
 
@@ -165,14 +183,13 @@ export const watchedRuns = (): Watch[] => Object.values(mirror.watching).filter(
 const rootOf = (id: number) => engine?.library().conversations[String(id)]?.parent ?? id;
 
 /** Why a conversation is out of the sidebar, itself or through the one it is a sub-chat of. */
-function putAway(id: number): "archived" | "deleted" | undefined {
-	const all = engine?.library().conversations ?? {};
+function putAway(id: number, all: Record<string, Meta> = engine?.library().conversations ?? {}): "archived" | "deleted" | undefined {
 	const own = (key: number) => {
 		const meta = all[String(key)];
 		if (meta === undefined || meta.deleted === true) return "deleted" as const;
 		return meta.archivedAt !== undefined ? ("archived" as const) : undefined;
 	};
-	const reasons = [own(id), own(rootOf(id))];
+	const reasons = [own(id), own(all[String(id)]?.parent ?? id)];
 	return reasons.includes("deleted") ? "deleted" : reasons.includes("archived") ? "archived" : undefined;
 }
 
@@ -275,11 +292,34 @@ export async function arrive(key: string, ended: string, text: string, failure?:
  * answer, so the answer and its wake are stored together, once; call `arrivedIn` when that commit is made. A key already
  * seen adds nothing.
  */
-export async function arriveIn(tx: Tx, conversationId: number, item: { key: string; kind: WakeKind; ref: string; label: string; ended: string; text: string; relay?: Relay }): Promise<void> {
+export async function arriveIn(tx: Tx, conversationId: number, item: Arrival, from?: { person: true }): Promise<void> {
 	const doc = await tx.doc(Wakes);
 	if (doc.seen[item.key] !== undefined) return;
+	// Provenance is supplied only by the answer's engine caller. Do not add fields to a never-teamed project's wakes.
+	const person = from?.person === true && await hasTeamRecord(tx, conversationId);
+	const { person: _, ...arrival } = item as Arrival & { person?: unknown };
 	doc.seen[item.key] = Date.now();
-	doc.arrived[String(conversationId)] = [...(doc.arrived[String(conversationId)] ?? []), { ...item, at: Date.now() }];
+	doc.arrived[String(conversationId)] = [...(doc.arrived[String(conversationId)] ?? []), { ...arrival, ...(person ? { person: true as const } : {}), at: Date.now() }];
+}
+
+async function hasTeamRecord(tx: Tx, id: number): Promise<boolean> {
+	const projectId = (await tx.doc(Library)).conversations[String(id)]?.projectId;
+	if (projectId === undefined) return false;
+	try {
+		return (await storedProjectTeamsIn(tx, projectId)).entry !== undefined;
+	} catch (error) {
+		// Keep the provenance when there is a damaged entry; placement, not arrival, must reject its standing.
+		if (error instanceof Error && error.message === STANDING_UNREADABLE) return true;
+		throw error;
+	}
+}
+
+/** Piece 7: false leaves Send back on its old path. On true, call arrivedIn(originalId) after the commit. */
+export async function sentBackIn(tx: Tx, originalId: number, given: { key: string; by: string; number: number; reason: string }): Promise<boolean> {
+	if ((await wakeTargetIn(tx, originalId)).kind === "legacy") return false;
+	const label = `pull request #${given.number}`;
+	await arriveIn(tx, originalId, { key: given.key, kind: "sentBack", ref: String(given.number), label, ended: "was sent back", text: `${given.by} sent back ${label}: ${given.reason}` });
+	return true;
 }
 
 /** What `arriveIn` added has been committed: read it, and wake the agent if it is not answering. */
@@ -452,7 +492,11 @@ function deliver(id: number): Promise<void> {
 	}
 	delivering.add(id);
 	return deliverNow(id)
-		.catch((error) => engine?.log("could not wake conversation", id, error instanceof Error ? error.message : error))
+		.catch((error) => {
+			if (error instanceof ConversationBusy) return;
+			if (error instanceof Error && error.message === STANDING_UNREADABLE) lookAgainAt(id, Date.now() + PLACEMENT_RECHECK_MS);
+			engine?.log("could not wake conversation", id, error instanceof Error ? error.message : error);
+		})
 		.finally(() => {
 			delivering.delete(id);
 			if (again.delete(id)) void deliver(id);
@@ -480,87 +524,164 @@ async function deliverNow(id: number): Promise<void> {
 	if (!ready || engine === undefined) return;
 	const waiting = mirror.arrived[String(id)] ?? [];
 	if (waiting.length === 0) return;
-	// A worker is given an answer only while its run goes, steering it; once the run has ended, its parent is (#507).
-	const worker = engine.library().conversations[String(id)]?.parent !== undefined;
-	if (worker && workerDone(id)) return relay(id);
-	const gone = putAway(id);
-	if (gone !== undefined) return letGo(id, gone);
-	// Delivered when the answer ends: the end of a run is a change to what is running, which looks again.
-	if (!worker && engine.busy(id)) return;
-	const held = mirror.held[String(id)];
-	if (held?.why === "stopped") return;
-	const over = engine.overBudget();
-	if (over !== undefined) {
-		await hold(id, "budget", { budget: over });
-		lookAgainAt(id, Date.now() + BUDGET_RECHECK_MS);
-		return;
-	}
-	const recent = (mirror.woken[String(id)] ?? []).filter((at) => at > Date.now() - HOUR);
-	if (recent.length >= WAKES_PER_HOUR) {
-		const until = capEnds(id)!;
-		await hold(id, "cap", { until, perHour: WAKES_PER_HOUR });
-		lookAgainAt(id, until);
-		return;
-	}
-	const harness = engine.harness();
-	const context = engine.context();
-	const conv = await harness.conversation(id as unknown as ConversationId, context);
-	if (conv === undefined) return;
-	const last = recent.length + 1 === WAKES_PER_HOUR;
-	let woke = false;
-	if (worker) {
+	// Worker answers still steer an existing run or relay to its parent; they never start a worker.
+	if (engine.library().conversations[String(id)]?.parent !== undefined) {
+		if (workerDone(id)) return relay(id);
+		if (mirror.held[String(id)]?.why === "stopped") return;
+		const over = engine.overBudget();
+		if (over !== undefined) {
+			await hold(id, "budget", { budget: over });
+			lookAgainAt(id, Date.now() + BUDGET_RECHECK_MS);
+			return;
+		}
+		const until = capEnds(id);
+		if (until !== null) {
+			await hold(id, "cap", { until, perHour: WAKES_PER_HOUR });
+			lookAgainAt(id, until);
+			return;
+		}
+		const context = engine.context();
+		const conv = await engine.harness().conversation(id as unknown as ConversationId, context);
+		if (conv === undefined) return;
 		try {
-			woke = await steer(id, conv, context);
+			const woke = await steer(id, conv, context);
+			await reloadWakes();
+			for (const key of Object.keys(mirror.steered ?? {})) followSteer(key);
+			if (woke) engine.log("gave sub-chat", id, "while it worked:", waiting.map((item) => item.label).join(", "));
 		} catch (error) {
-			// The run ended between looking and steering: the answer goes to the parent after all.
 			if (error instanceof ConversationIdle || error instanceof ConversationBusy) return relay(id);
 			throw error;
 		}
-		mirror = copy((await harness.snapshot(Wakes, context)) ?? empty());
-		announce();
-		for (const key of Object.keys(mirror.steered ?? {})) followSteer(key);
-		if (woke) engine.log("gave sub-chat", id, "while it worked:", waiting.map((item) => item.label).join(", "));
 		return;
 	}
-	try {
-		await harness.commit(async (tx) => {
-			const doc = await tx.doc(Wakes);
-			const arrived = copy(doc.arrived[String(id)] ?? []);
-			// A report goes only if `settle` gives it in this commit (reports.ts): one a wait or a read took, or one past a
-			// project's limit, is left out, and stays as it is for `reports`.
-			const items: Arrived[] = [];
-			for (const item of arrived) if (item.report === undefined || (await settle(tx, item.report, { by: "wake", conversationId: id })).give) items.push(item);
-			if (items.length < arrived.length) {
-				const rest = (doc.arrived[String(id)] ?? []).filter((item) => item.report === undefined || items.some((each) => each.report === item.report));
-				if (rest.length === 0) delete doc.arrived[String(id)];
-				else doc.arrived[String(id)] = rest;
-			}
-			if (items.length === 0) return;
-			const head = items.length === 1 ? "[pi² woke you: this ended while you were not answering.]" : `[pi² woke you: these ${items.length} ended while you were not answering, oldest first.]`;
-			const limit = last
-				? `\n\n[pi² has now woken you ${WAKES_PER_HOUR} times in the last hour, the most it does. Until an hour has passed since the first of them, or the person sends a message, what ends is kept for you rather than waking you.]`
-				: "";
-			const { conversations } = await tx.doc(Library);
-			const content = `${head}\n\n${items.map((item) => resultText(item, conversations)).join("\n\n---\n\n")}${limit}`;
-			const data = { items: items.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })) };
-			await syncWorkForInput(tx, conv.id, conversations[String(id)]);
-			// Refused, writing nothing, if a run started meanwhile: what arrived then goes at that run's end, with the rest.
-			await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${id}:${items[0]!.key}` });
-			delete doc.arrived[String(id)];
-			doc.woken[String(id)] = [...(doc.woken[String(id)] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
-			delete doc.held[String(id)];
-			for (const [key, at] of Object.entries(doc.seen)) if (at < Date.now() - SEEN_MS) delete doc.seen[key];
-			const meta = conversations[String(id)];
-			if (meta !== undefined) meta.updatedAt = Date.now();
-			woke = true;
-		}, context);
-	} catch (error) {
-		if (error instanceof ConversationBusy) return;
-		throw error;
+
+	const running = engine;
+	const harness = running.harness(), context = running.context();
+	const handles = new Map<number, Conversation | undefined>();
+	for (;;) {
+		const result = await harness.commit(async (tx) => placeIn(tx, await tx.doc(Wakes), id, handles, running), context);
+		if ("lookup" in result) {
+			// This read waits outside the commit. The next commit resolves admission from scratch, not from the lookup.
+			handles.set(result.lookup, await running.harness().conversation(result.lookup as unknown as ConversationId, running.context()));
+			continue;
+		}
+		if ("gone" in result) {
+			if (!(await letGo(id))) void deliver(id);
+			return;
+		}
+		if (result.retry !== undefined) lookAgainAt(id, result.retry);
+		else {
+			clearTimeout(timers.get(id));
+			timers.delete(id);
+		}
+		if (!result.quiet) await reloadWakes();
+		if (result.note !== undefined) await note(result.to, result.note);
+		if (result.woke !== undefined) running.log("woke conversation", result.to, "for", result.woke);
+		return;
 	}
-	mirror = copy((await harness.snapshot(Wakes, context)) ?? empty());
-	announce();
-	if (woke) engine.log("woke conversation", id, "for", waiting.map((item) => item.label).join(", "));
+}
+
+const placementRetryAt = ({ until }: PlacementHold, now: number) => Math.min(now + PLACEMENT_RECHECK_MS, until !== null && until > now ? until : Infinity);
+
+type Placement =
+	| { lookup: number }
+	| { gone: true }
+	| { to: number; retry?: number; note?: Record<string, unknown>; woke?: string; quiet?: true };
+
+async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number) {
+	const items: Arrived[] = [], kept: Arrived[] = [];
+	let target: number | undefined, retry: number | undefined;
+	for (const item of arrived) {
+		const admission = await wakeAdmissionIn(tx, id, item.person === true ? { person: true } : { confirmed: item.confirmed });
+		if (admission.kind === "lead") target = admission.target.conversationId;
+		if (admission.kind === "hold") {
+			const until = admission.why === "limit" ? admission.limit.resetsAt : null;
+			if (admission.why === "limit") target = admission.target.conversationId;
+			const since = item.placementHold?.why === admission.why ? item.placementHold.since : now;
+			const placementHold = { why: admission.why, since, until };
+			kept.push({ ...item, placementHold });
+			retry = Math.min(retry ?? Infinity, placementRetryAt(placementHold, now));
+		} else items.push(item);
+	}
+	return { arrived, items, kept, target, retry };
+}
+
+async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conversation | undefined>, running: Engine): Promise<Placement> {
+	const arrived = copy(doc.arrived[String(id)] ?? []);
+	if (arrived.length === 0) return { to: id, quiet: true };
+	const { conversations } = await tx.doc(Library);
+	const now = Date.now();
+	const first = await splitIn(tx, id, arrived, now);
+	if (first.target === undefined && first.items.length > 0 && putAway(id, conversations) !== undefined) return { gone: true };
+	const to = first.target ?? id;
+	const batches = new Map([[String(id), first]]);
+	const items = [...first.items];
+	let retry = first.retry;
+	// Several origins can refer to one lead (e.g. after Start fresh). On Resume give the lead one wake, not one per origin.
+	if (first.target !== undefined && items.length > 0) {
+		for (const [key, list] of Object.entries(doc.arrived)) {
+			if (key === String(id) || conversations[key]?.projectId !== conversations[String(to)]?.projectId) continue;
+			const batch = await splitIn(tx, Number(key), copy(list), now);
+			if (batch.target !== to) continue;
+			batches.set(key, batch);
+			items.push(...batch.items);
+			if (batch.retry !== undefined) retry = Math.min(retry ?? Infinity, batch.retry);
+		}
+		if (batches.size > 1) items.sort((a, b) => a.at - b.at);
+	}
+	const saveQueue = (key: string, list: Arrived[]) => {
+		if (list.length === 0) delete doc.arrived[key];
+		else doc.arrived[key] = list;
+	};
+	const saveHeld = () => {
+		let changed = false;
+		for (const [key, { arrived, kept }] of batches) {
+			if (kept.length === 0 && !arrived.some((item) => item.placementHold !== undefined)) continue;
+			const held = new Map(kept.map((item) => [item.key, item]));
+			saveQueue(key, arrived.map(({ placementHold: _, ...item }) => held.get(item.key) ?? item));
+			changed = true;
+		}
+		return changed ? {} : { quiet: true as const };
+	};
+	if (items.length === 0 || running.busy(to) || doc.held[String(to)]?.why === "stopped") {
+		return { to, retry: to === id ? retry : Math.min(retry ?? Infinity, now + PLACEMENT_RECHECK_MS), ...saveHeld() };
+	}
+	const target = String(to);
+	const recent = (doc.woken[target] ?? []).filter((at) => at > now - HOUR);
+	const over = running.overBudget();
+	if (over !== undefined || recent.length >= WAKES_PER_HOUR) {
+		const saved = saveHeld();
+		const why = over !== undefined ? "budget" : "cap";
+		const until = over !== undefined ? now + BUDGET_RECHECK_MS : recent[recent.length - WAKES_PER_HOUR]! + HOUR;
+		retry = Math.min(retry ?? Infinity, until);
+		if (doc.held[target]?.why === why) return { to, retry, ...saved };
+		doc.held[target] = { why, since: now };
+		return { to, retry, note: over !== undefined ? { held: why, budget: over } : { held: why, until, perHour: WAKES_PER_HOUR } };
+	}
+	if (!handles.has(to)) return { lookup: to };
+	const conv = handles.get(to);
+	if (conv === undefined) return { to, retry };
+	// A report given by a read or wait is never given again. For legacy, settle still applies its old limit behaviour.
+	const given: Arrived[] = [];
+	for (const item of items) if (item.report === undefined || (await settle(tx, item.report, { by: "wake", conversationId: to })).give) given.push(item);
+	for (const [key, { kept }] of batches) saveQueue(key, kept);
+	if (given.length === 0) return { to, retry };
+	const head = given.length === 1 ? "[pi² woke you: this ended while you were not answering.]" : `[pi² woke you: these ${given.length} ended while you were not answering, oldest first.]`;
+	const limit = recent.length + 1 === WAKES_PER_HOUR
+		? `\n\n[pi² has now woken you ${WAKES_PER_HOUR} times in the last hour, the most it does. Until an hour has passed since the first of them, or the person sends a message, what ends is kept for you rather than waking you.]`
+		: "";
+	const content = `${head}\n\n${given.map((item) => resultText(item, conversations)).join("\n\n---\n\n")}${limit}`;
+	const data = { items: given.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })) };
+	await syncWorkForInput(tx, conv.id, conversations[target]);
+	// Refused, writing nothing, if a run started meanwhile. Its end looks again.
+	await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}` });
+	doc.woken[target] = [...(doc.woken[target] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
+	delete doc.held[target];
+	const pending = new Set(Object.values(doc.arrived).flatMap((list) => list.filter((item) => item.placementHold !== undefined).map((item) => item.key)));
+	for (const [seen, at] of Object.entries(doc.seen)) if (at < Date.now() - SEEN_MS && !pending.has(seen)) delete doc.seen[seen];
+	const meta = conversations[target];
+	if (meta !== undefined) meta.updatedAt = Date.now();
+	return { to, retry, woke: given.map((item) => item.label).join(", ") };
 }
 
 /**
@@ -621,8 +742,10 @@ function followSteer(key: string): void {
 }
 
 /** A conversation put away is never woken: what it waited for, and what arrived for it, is let go. */
-async function letGo(id: number, why: "archived" | "deleted"): Promise<void> {
-	const dropped = await change((doc) => {
+async function letGo(id: number): Promise<boolean> {
+	const result = await commitWakes(async (tx, doc) => {
+		const why = putAway(id, (await tx.doc(Library)).conversations);
+		if (why === undefined || (await wakeTargetIn(tx, id)).kind !== "legacy") return undefined;
 		const watches = Object.values(doc.watching).filter((each) => each.conversationId === id);
 		for (const each of watches) {
 			delete doc.watching[each.key];
@@ -631,11 +754,15 @@ async function letGo(id: number, why: "archived" | "deleted"): Promise<void> {
 		const arrived = doc.arrived[String(id)] ?? [];
 		delete doc.arrived[String(id)];
 		delete doc.held[String(id)];
-		return [...arrived.map((item) => ({ label: item.label, ended: item.ended })), ...watches.map((each) => ({ label: each.label, ended: null }))];
+		return { why, dropped: [...arrived.map((item) => ({ label: item.label, ended: item.ended })), ...watches.map((each) => ({ label: each.label, ended: null }))] };
 	});
-	if (dropped.length === 0) return;
-	engine?.log("conversation", id, "was", why, "so it will not be woken for", dropped.map((item) => item.label).join(", "));
-	if (why === "archived") await note(id, { dropped: why, items: dropped });
+	if (result === undefined) return false;
+	const { why, dropped } = result;
+	if (dropped.length > 0) {
+		engine?.log("conversation", id, "was", why, "so it will not be woken for", dropped.map((item) => item.label).join(", "));
+		if (why === "archived") await note(id, { dropped: why, items: dropped });
+	}
+	return true;
 }
 
 /** The person stopped a conversation's agent, or turned waking off for one thing: `cancel` names what. */
@@ -707,10 +834,25 @@ export function wakeNoteMarker(data: unknown): string {
 export const wakes: Feature = (given, running) => {
 	host = given;
 	engine = running;
+	ready = false;
+	for (const timer of timers.values()) clearTimeout(timer);
+	timers.clear();
+	const retryHeld = () => {
+		if (!ready || engine !== running) return;
+		for (const [id, items] of Object.entries(mirror.arrived)) if (items.some((item) => item.placementHold !== undefined)) queueMicrotask(() => void deliver(Number(id)));
+	};
 	return {
 		start: async () => {
 			await running.harness().commit(async (tx) => void (await tx.doc(Wakes)), running.context());
 			mirror = copy((await running.harness().snapshot(Wakes, running.context())) ?? empty());
+			// A Resume or a project limit edit can release a hold without any run changing. Poll too, e.g. for clock expiry.
+			running.harness().observeCommits({
+				advance: ({ changes }) => {
+					if (changes.some((change) => (change.type === "document" || change.type === "document.copy") &&
+						["pi2.teams", "pi2.projects", "pi2.agents"].includes(change.record.kind))) retryHeld();
+				},
+				end() {},
+			});
 			// Once the engine has its usage and is about to listen: sub-chats followed again, and anything that arrived
 			// while it was down (or as it stopped) handed over.
 			void given.ready.then(() => {
@@ -725,6 +867,7 @@ export const wakes: Feature = (given, running) => {
 			for (const id of Object.keys(mirror.arrived)) if (!working.has(Number(id))) void deliver(Number(id));
 		},
 		usageChanged: () => {
+			retryHeld();
 			for (const [id, held] of Object.entries(mirror.held)) if (held.why === "budget") void deliver(Number(id));
 		},
 		messageSent: (id) => {
@@ -754,12 +897,13 @@ export const wakes: Feature = (given, running) => {
 				}
 				// Its sub-chats that work without being waited for stop with it, as its background commands do.
 				const children = Object.values(mirror.watching).filter((each) => each.conversationId === id && each.kind === "subchat");
-				void letGo(id, gone).then(async () => {
+				void letGo(id).then(async (dropped) => {
+					if (!dropped) void deliver(id);
 					for (const each of children) {
 						const conv = await running.harness().conversation(Number(each.ref) as unknown as ConversationId, running.context());
 						await conv?.abort(running.context()).catch(() => {});
 					}
-				});
+				}).catch((error) => running.log("could not let go of wakes", id, error instanceof Error ? error.message : error));
 			}
 		},
 		handlers: {
