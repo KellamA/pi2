@@ -51,6 +51,9 @@ enum Route: Hashable, Sendable {
     /// What the person wrote while the Mac was out of reach, each saying whether it went (#692, `Outbox/`): from the line
     /// under the projects list that counts what waits.
     case outbox
+    /// A project's leads in tree order, from its hub's More tab while the teams preview is on and the project has a live
+    /// team (#1405, `Teams/`; docs/iphone-app.md, "Teams").
+    case teams(project: String)
 }
 
 extension Route {
@@ -136,6 +139,7 @@ struct RouteView: View {
         case .newProject: NewProjectView()
         case .filePreview(let conversation, let path): FilePreviewView(conversationID: conversation, path: path)
         case .outbox: OutboxView()
+        case .teams(let project): TeamsView(projectID: project)
         }
     }
 }
