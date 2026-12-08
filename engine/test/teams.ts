@@ -2384,7 +2384,8 @@ FEATURES.push((host, engine) => {
 			} }, engine.context());
 			return Number(made.id);
 		},
-		wakes: async ({ conversation, woken }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); const at = Date.now(); wakes.arrived[String(conversation)] = [{ key: "test:arrived", kind: "answer", ref: "x", label: "an answer", ended: "answered", text: "It arrived.", at }]; wakes.woken[String(conversation)] = woken.map((ago) => at - ago); wakes.held[String(conversation)] = { why: "cap", since: at }; }); return null; },
+		wakes: async ({ conversation, woken, why = "cap" }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); const at = Date.now(); wakes.arrived[String(conversation)] = [{ key: "test:arrived", kind: "answer", ref: "x", label: "an answer", ended: "answered", text: "It arrived.", at }]; wakes.woken[String(conversation)] = woken.map((ago) => at - ago); wakes.held[String(conversation)] = { why, since: at }; }); return null; },
+		clearWakes: async ({ conversation }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); delete wakes.arrived[String(conversation)]; delete wakes.held[String(conversation)]; delete wakes.woken[String(conversation)]; }); return null; },
 		wakesOf: async ({ conversations }) => { const doc = await engine.harness().snapshot(Wakes, engine.context()); return Object.fromEntries(conversations.map((id) => [id, { arrived: doc?.arrived[String(id)] ?? null, woken: doc?.woken[String(id)]?.length ?? 0, held: doc?.held[String(id)]?.why ?? null, watching: Object.values(doc?.watching ?? {}).filter((one) => one.conversationId === id).map((one) => ({ kind: one.kind, label: one.label })) }])); },
 		record: async ({ teamId }) => (await teamRecord(teamId)) ?? null,
 		// A pin taken away, as a damaged or older store may have it: a lead is still found by its team's record.
@@ -2667,11 +2668,18 @@ FEATURES.push((host, engine) => {
 		};
 		await app.until("its lead idle", () => app.state(nc)?.busy === false && !app.events.inbox?.items?.some((item: any) => item.conversationId === nc));
 		assert.deepEqual(await op("tick", { now: day(1, 3) }), [], "nothing before 04:00");
+		// The person's Stop on it, and something arrived for it, held by the Stop.
+		await op("wakes", { conversation: nc, woken: [], why: "stopped" });
 		const [first] = (await op("tick", { now: day(1, 4) })) as { teamId: string; conversation: number }[];
 		assert.equal(first!.teamId, team);
 		const bySelf = first!.conversation;
 		await app.open(bySelf);
 		await app.until("its first line", () => app.items(bySelf, "marker").some((item: any) => item.text === "pi² started this conversation afresh, as the person set Web to each day."), SOON);
+		const kept = (await op("wakesOf", { conversations: [bySelf, nc] })) as Record<string, any>;
+		assert.deepEqual([kept[bySelf].held, kept[bySelf].arrived?.map((one: any) => one.key), kept[nc].held], ["stopped", ["test:arrived"], null], "the Stop moved with what it held");
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.deepEqual([app.items(bySelf, "assistant").length, app.state(bySelf).busy, (await op("wakesOf", { conversations: [bySelf] }))[bySelf].arrived?.length], [0, false, 1], "no turn started: what moved waits");
+		await op("clearWakes", { conversation: bySelf });
 		assert.deepEqual((await op("record", { teamId: team })).earlier, [lc, nc]);
 		const carried = (await op("wakesOf", { conversations: [bySelf] }))[bySelf].watching.find((one: any) => one.kind === "background").label as string;
 		assert.equal(carried.split(", started in your earlier conversation").length, 2, `said once, however many times it moved: ${carried}`);

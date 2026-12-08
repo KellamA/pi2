@@ -1078,7 +1078,7 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 				(await tx.doc(Fresh, conversation)).pending = true;
 				// Begun by pi² at the hour the person set (decision 11): a line saying so, for the person, first in it.
 				if (of.team !== undefined && of.bySelf !== undefined) await tx.appendEntry(conversation, { kind: FRESH_BY_SELF_ENTRY, data: { text: freshBySelfLine(agent.name, of.bySelf) } });
-				if (before !== null) await moveWhatWaits(tx, before, fresh, now);
+				if (before !== null) await moveWhatWaits(tx, before, fresh, now, of.team !== undefined && of.bySelf !== undefined);
 				// Hand-offs, messages and wake-ups are the team's, not the conversation's, and stay as they are; what a moved find
 				// marks in the new one is piece 11's, through this seam (15.9).
 				if (team !== undefined) await freshMoved(tx, team.id, fresh);
@@ -1099,8 +1099,9 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 			engine.log("a fresh conversation was made for project", id, "but a feature could not set it up:", error instanceof Error ? error.message : error);
 		}
 	}
-	// Wakes that had arrived and not been handed over are handed over by its first wake.
-	wakeUp(conversation);
+	// Wakes that had arrived and not been handed over are handed over by its first wake. Started afresh by itself, pi²
+	// starts no turn: what moved waits for the next wake admitted for it, or the person (15.11).
+	if (of.team === undefined || of.bySelf === undefined) wakeUp(conversation);
 	if (lead !== undefined) {
 		engine.log(`team ${lead.id} of project ${id} started fresh in conversation ${conversation}${before === null ? "" : `, after ${before}`}${of.team !== undefined && of.bySelf !== undefined ? ", by itself" : ""}`);
 		return conversation;
@@ -1112,8 +1113,14 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 const EARLIER_COMMAND = ", started in your earlier conversation";
 
 /** What the old conversation was waiting for moves to the new one (6.5's table), in the commit that holds `wakes`. */
-async function moveWhatWaits(tx: Tx, before: number, fresh: number, now: number): Promise<void> {
+async function moveWhatWaits(tx: Tx, before: number, fresh: number, now: number, keepStop = false): Promise<void> {
 	const wakes = await tx.doc(Wakes);
+	// The person's Stop does not move with the person's Start fresh, which is the message that lifts it (6.5); started
+	// afresh by itself, nobody lifted it, so it holds the new conversation as it held the old one (15.11).
+	if (keepStop && wakes.held[String(before)]?.why === "stopped") {
+		wakes.held[String(fresh)] = wakes.held[String(before)]!;
+		delete wakes.held[String(before)];
+	}
 	for (const watch of Object.values(wakes.watching)) {
 		if (watch.conversationId !== before) continue;
 		watch.conversationId = fresh;
