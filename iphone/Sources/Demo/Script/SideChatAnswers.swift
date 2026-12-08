@@ -21,6 +21,11 @@ enum DemoSideChats {
     private static let choicesKey = "DemoSideChats.choices"
     private static let lastKey = "DemoSideChats.last"
 
+    static func replyEnding(for id: Int, in world: DemoWorld) -> String? {
+        guard project(of: id, world: world) != nil else { return nil }
+        return "In the demo nothing reaches a Mac. A side chat can read about the project but changes nothing. The orchestrator is not told what you ask here."
+    }
+
     /// These answers are only for side chats. An ordinary conversation still uses its own demo script.
     static func answer(for request: DemoRequest, in world: DemoWorld) -> DemoAnswer? {
         guard let id = request.int("id"), let project = project(of: id, world: world) else { return nil }
