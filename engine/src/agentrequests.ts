@@ -18,7 +18,7 @@ import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
 import { folderOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
 import { deviceHolds, maskKeys } from "./devices.ts";
-import { checkDeviceReadFolders, copy, deviceActedForIn, pinReadFolders, readFolderOffersIn, readFoldersAdded, readFoldersAsStored, validateReadFolders } from "./reach.ts";
+import { checkDeviceReadFolders, copy, deviceActedForIn, pinReadFolders, readFolderOffersIn, readFoldersAdded, readFoldersAsStored, same, validateReadFolders } from "./reach.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
@@ -84,6 +84,9 @@ async function checkedIn(ask: (feature: FeatureParts) => Promise<string | undefi
 		if (refused !== undefined) throw new Error(refused);
 	}
 }
+
+/** The same folders, in any order. */
+const sameFolders = (a: readonly string[], b: readonly string[]) => a.length === b.length && same([...a].sort(), [...b].sort());
 
 /**
  * What a copy takes of its original, as stored in the copy's commit: every setting `agents.save` takes, its reach among
@@ -243,7 +246,8 @@ async function saveAgentAsWas(
 		}
 		// A paired device's list, sent by it or made by its answer or Undo (`actingForDevice`): each folder it adds must be
 		// one the Mac offers now, read from this commit's documents, with the device still in good standing, and nothing
-		// awaited from that check to the write below; a folder it leaves out is removed; one kept stays as stored.
+		// awaited from that check to the write below; a folder it leaves out is removed; one kept stays as stored, and the
+		// same folders in another order change nothing.
 		const acting = options.device ?? deviceActedForIn(tx);
 		const asSent = acting === undefined || readFolders === undefined || options.copyOf !== undefined
 			? undefined
@@ -260,7 +264,7 @@ async function saveAgentAsWas(
 		if (options.copyOf === undefined) {
 			agent.readFolders =
 				readFolders === undefined ? copy(storedFolders)
-				: asSent !== undefined ? asSent
+				: asSent !== undefined ? (sameFolders(asSent, storedFolders) ? copy(storedFolders) : asSent)
 				: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders);
 		}
 		const marks = JSON.parse(

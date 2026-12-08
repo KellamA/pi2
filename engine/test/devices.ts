@@ -5010,6 +5010,9 @@ try {
 		?.agents?.find((agent: any) => agent.id === "forge" && agent.readFolders?.length === 2)?.readFolders as string[] | undefined);
 	assert.deepEqual(phoneSees, [maskKeys(keyFolder), originalFolder], "masked on its way to the phone");
 	const maskedKept = await phoneSave(phoneSees.filter((path) => path !== originalFolder), "Masked kept");
+	// The same folders in another order change nothing: the stored order is kept.
+	await setFolders([originalFolder, anotherFolder]);
+	const reordered = await phoneSave([anotherFolder, originalFolder], "Reordered");
 	await setFolders([originalFolder]);
 	// Only a folder offered this phone, by its exact text: not one in another spelling of it (a case-insensitive volume, a
 	// Unicode-normalising one), and not one the Mac's own read was offered since this phone last asked.
@@ -5060,7 +5063,7 @@ try {
 	const summaries = savesLogged.map((entry: any) => [entry.outcome, entry.summary, entry.why ?? null]);
 	const folderName = (path: string) => path.split("/").at(-1);
 	assert.deepEqual({
-		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept,
+		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept, reordered,
 		otherSpelling, notSentThisPhone, sentThisPhone, folderSetters, setByPhoneOffered: [offeredAfter.includes(setByPhone), offeredOnceTheMacSetIt],
 		copy: copiedByPhone.readFolders,
 		make: [madeAgent.readFolders, madeUnoffered.error, app.events.agents?.agents?.some((a: any) => a.name === "Phone unoffered folder fixture")],
@@ -5074,6 +5077,7 @@ try {
 		sameList: ["saved", [originalFolder], "Same list"],
 		noList: ["saved", [originalFolder]],
 		maskedKept: ["saved", [keyFolder], "Masked kept"],
+		reordered: ["saved", [originalFolder, anotherFolder], "Reordered"],
 		otherSpelling: [[READ_FOLDER_NOT_OFFERED, [originalFolder], ""], [READ_FOLDER_NOT_OFFERED, [originalFolder], ""]],
 		notSentThisPhone: [READ_FOLDER_NOT_OFFERED, [originalFolder], ""],
 		sentThisPhone: ["saved", [originalFolder, perDevice], "Sent this phone"],
@@ -5087,6 +5091,7 @@ try {
 	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "a save that keeps the list says nothing of it");
 	assert.equal(summaries.filter(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`).length, 2, "the masked folder sent back is neither added nor removed");
 	assert.ok(!JSON.stringify(summaries).includes(work), "never a folder's path, only its last name");
+	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "the same folders reordered say nothing of them");
 	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
 
 	const folderTarget = madeWithoutFolder.result.id;
