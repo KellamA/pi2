@@ -650,7 +650,8 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	},
 	// Changes that narrow, or are the person's ordinary acts.
 	"agents.allowEverything": { why: "turning Allow everything off narrows; on is the Mac's alone (question 5)", may: (params) => (params.on === true ? "no" : "yes") },
-	"conversation.carryOn": { why: "the person's ordinary act; for an open side chat, only its own wait and one model (iphone.md 4.2)" },
+	// For an open side chat, only its own wait and one model (sidechat.ts, iphone.md 4.2).
+	"conversation.carryOn": { why: "the person's ordinary act" },
 	"conversation.archive": { why: "putting away narrows" },
 	"rules.remove": { why: "removing an allowed command narrows" },
 	"schedules.delete": { why: "deleting a schedule narrows" },
