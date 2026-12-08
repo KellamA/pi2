@@ -609,7 +609,7 @@ export function previewCounted(device: string, now = performance.now()): void {
 
 export const folders: Feature = (_host, engine) => {
 	wired = engine;
-	wireOfferedFolder(offeredFolder);
+	wireOfferedFolder(offeredFolder, NOT_OFFERED);
 	wireReadFolderOffers((tx) => offeredIn(tx, engine.home));
 	return {
 		start: async () => keepFolders(engine),
