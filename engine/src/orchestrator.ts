@@ -986,7 +986,8 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 	const before = old !== null && oldMeta !== undefined && oldMeta.deleted !== true ? old : null;
 	const waitingForAnswer = () => before !== null && host.inbox.list().some((item) => item.conversationId === before);
 	if (of.confirmed === undefined && waitingForAnswer()) throw new Error(`Answer what ${who} is waiting for first.`);
-	const now = Date.now();
+	// A lead's conversation is begun at the time of starting afresh by itself's clock (the Mac's, but under test).
+	const now = lead === undefined ? Date.now() : freshClock();
 	const chosen = lead === undefined ? { ...agent, role: "orchestrator" as const, updatedAt: now } : agent;
 	const configured = await host.agentChange(chosen, { subChat: false });
 	const created = await engine.harness().createConversation(
@@ -1033,6 +1034,11 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 					// By itself only while the person's setting still says so, and the team is not paused (pieces 16, 21).
 					if (of.team !== undefined && of.bySelf !== undefined && (team.startsFresh?.every !== of.bySelf || team.paused !== undefined)) {
 						throw new Error("This team no longer starts afresh by itself.");
+					}
+					// Still due as this commit holds it, at the time of this write: its current conversation begun before the day's
+					// 04:00 (one the person began afresh since, or pi², is not begun again).
+					if (of.team !== undefined && of.bySelf !== undefined && !freshDue(freshClock(), of.bySelf, (await tx.doc(Library)).conversations[String(team.conversation)]?.createdAt ?? 0)) {
+						throw new Error("This team's conversation was begun afresh since its hour.");
 					}
 					// A lead's conversation starts in its team's folder now (decision 9′), as `makeLeadConversation` makes it: read in
 					// this commit, so that a folder changed meanwhile is the one it gets.
@@ -1198,30 +1204,52 @@ export function nextFreshLook(now: number, every: "day" | "week", since: number)
 
 let freshTimer: ReturnType<typeof setTimeout> | undefined;
 let freshAt: number | null = null;
+/** The hour last looked at (its start): each hour's look is made once, however often the timer is set again. */
+let lookedAt = Number.NEGATIVE_INFINITY;
+
+/** The Mac's clock, for starting afresh by itself: a test drives it (`wireFreshClock`). */
+let freshClock: () => number = () => Date.now();
+
+/** A test's own clock for starting afresh by itself, in place of the Mac's. */
+export function wireFreshClock(clock: () => number): void {
+	freshClock = clock;
+}
 
 /** When pi² next looks for a lead to start afresh by itself; null while it looks for none, and no timer is set at all. */
 export const nextFreshAt = (): number | null => freshAt;
 
 const sinceOf = (conversation: number) => host?.conversations()[String(conversation)]?.createdAt ?? 0;
+const hourStart = (at: number) => {
+	const d = new Date(at);
+	return new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime();
+};
 
-/** Set the one timer for the next look, as the leads that start afresh by themselves stand; none for none. */
+/**
+ * Set the one timer for the next look, as the leads that start afresh by themselves stand; none for none. An hour already
+ * due and not looked at yet (the engine started, or this reading came, at or after its time) is looked at now, once:
+ * setting the timer again never skips it.
+ */
 function armFresh(): void {
 	clearTimeout(freshTimer);
 	freshTimer = undefined;
 	freshAt = null;
 	if (byItself.length === 0) return;
-	const now = Date.now();
-	freshAt = Math.min(...byItself.map((team) => nextFreshLook(now, team.every, sinceOf(team.conversation))));
+	const now = freshClock();
+	const dueNow = hourStart(now) > lookedAt && byItself.some((team) => freshDue(now, team.every, sinceOf(team.conversation)));
+	freshAt = dueNow ? now : Math.min(...byItself.map((team) => nextFreshLook(now, team.every, sinceOf(team.conversation))));
 	// setTimeout cannot wait longer than about 24 days; waking early and setting it again is harmless.
 	freshTimer = setTimeout(() => void tickFresh(), Math.min(Math.max(freshAt - now, 0), 2_000_000_000));
 }
 
 /**
- * At `now` (the Mac's clock; a test gives its own), start afresh each lead due then, as `teams.startFresh` does, with
- * what was read of it as its confirmation: refused as it is (answering, a message queued, waiting on the person, or what
- * changed meanwhile), and then tried again at the next hour. Then the timer is set for the next look. What became of each.
+ * Look now (the Mac's clock, or a test's), once for this hour: start afresh each lead due, as `teams.startFresh` does,
+ * with what was read of it as its confirmation, refused as it is (answering, a message queued, waiting on the person, or
+ * what changed meanwhile, its being begun afresh since this hour's day's 04:00 among them, read in its own commit), and
+ * then tried again at the next hour. Then the timer is set for the next look. What became of each.
  */
-export async function tickFresh(now = Date.now()): Promise<{ teamId: string; conversation?: number; refused?: string }[]> {
+export async function tickFresh(): Promise<{ teamId: string; conversation?: number; refused?: string }[]> {
+	const now = freshClock();
+	lookedAt = Math.max(lookedAt, hourStart(now));
 	const done: { teamId: string; conversation?: number; refused?: string }[] = [];
 	for (const team of [...byItself]) {
 		if (host === undefined || engineOf === undefined || !freshDue(now, team.every, sinceOf(team.conversation))) continue;

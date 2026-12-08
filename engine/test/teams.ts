@@ -2362,10 +2362,14 @@ FEATURES.push((host) => {
 import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams } from ${source("teams.ts")};
-import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh } from ${source("orchestrator.ts")};
+import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
 import { Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
 const folder = process.env.LEAD_OPS;
+// The clock of starting afresh by itself: the test's (set by a step, or in a file before the engine starts), else the Mac's.
+let driven = null;
+const fileClock = () => { try { return JSON.parse(readFileSync(join(folder, "clock.json"), "utf8")).at; } catch { return null; } };
+wireFreshClock(() => driven ?? fileClock() ?? Date.now());
 FEATURES.push((host, engine) => {
 	const commit = (edit) => engine.harness().commit(edit, engine.context());
 	const ops = {
@@ -2397,7 +2401,9 @@ FEATURES.push((host, engine) => {
 			const handler = host.features.find((feature) => feature.handlers?.["teams.startFresh"] !== undefined).handlers["teams.startFresh"];
 			return (await handler({ teamId })).conversation;
 		},
-		tick: async ({ now }) => tickFresh(now),
+		clock: async ({ at }) => { driven = at; return null; },
+		// The clock set and the hour looked at in one step, so that no timer of the engine's looks at it first.
+		tickAt: async ({ at }) => { driven = at; return tickFresh(); },
 		armed: async () => nextFreshAt(),
 	};
 	return { start: async () => {
@@ -2673,10 +2679,10 @@ FEATURES.push((host, engine) => {
 			return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, hour).getTime();
 		};
 		await app.until("its lead idle", () => app.state(nc)?.busy === false && !app.events.inbox?.items?.some((item: any) => item.conversationId === nc));
-		assert.deepEqual(await op("tick", { now: day(1, 3) }), [], "nothing before 04:00");
+		assert.deepEqual(await op("tickAt", { at: day(1, 3) }), [], "nothing before 04:00");
 		// The person's Stop on it, and something arrived for it, held by the Stop.
 		await op("wakes", { conversation: nc, woken: [], why: "stopped" });
-		const [first] = (await op("tick", { now: day(1, 4) })) as { teamId: string; conversation: number }[];
+		const [first] = (await op("tickAt", { at: day(1, 4) })) as { teamId: string; conversation: number }[];
 		assert.equal(first!.teamId, team);
 		const bySelf = first!.conversation;
 		await app.open(bySelf);
@@ -2691,22 +2697,56 @@ FEATURES.push((host, engine) => {
 		assert.equal(carried.split(", started in your earlier conversation").length, 2, `said once, however many times it moved: ${carried}`);
 		await app.call("submit", { id: bySelf, text: "/ask Shall I?" });
 		await app.until("its question", () => app.events.inbox?.items?.some((item: any) => item.conversationId === bySelf));
-		assert.deepEqual(await op("tick", { now: day(2, 4) }), [{ teamId: team, refused: "Answer what Web is waiting for first." }], "refused at 04:00");
-		assert.deepEqual(await op("tick", { now: day(2, 5) }), [{ teamId: team, refused: "Answer what Web is waiting for first." }], "tried again at 05:00");
+		assert.deepEqual(await op("tickAt", { at: day(2, 4) }), [{ teamId: team, refused: "Answer what Web is waiting for first." }], "refused at 04:00");
+		assert.deepEqual(await op("tickAt", { at: day(2, 5) }), [{ teamId: team, refused: "Answer what Web is waiting for first." }], "tried again at 05:00");
 		const question = app.events.inbox.items.find((item: any) => item.conversationId === bySelf);
 		await app.call("inbox.answer", { id: question.id, text: "Yes." });
 		await app.until("idle", () => app.state(bySelf)?.busy === false && !app.events.inbox?.items?.some((item: any) => item.conversationId === bySelf));
-		const [retried] = (await op("tick", { now: day(2, 6) })) as { teamId: string; conversation: number }[];
+		const [retried] = (await op("tickAt", { at: day(2, 6) })) as { teamId: string; conversation: number }[];
 		assert.equal(typeof retried!.conversation, "number", "and started at 06:00, once nothing holds it");
 		assert.deepEqual((await op("record", { teamId: team })).earlier, [lc, nc, bySelf]);
+		// ---- 5: the person's Start fresh crossing 04:00: begun at 03:59, it is due at 04:00; begun at 04:30, not that day.
+		const minutes = 60_000;
+		await op("clock", { at: day(3, 3) + 59 * minutes });
+		await app.call("teams.startFresh", { teamId: team });
+		const [crossed] = (await op("tickAt", { at: day(3, 4) })) as { conversation?: number }[];
+		assert.equal(typeof crossed?.conversation, "number", "begun by the person at 03:59: started afresh at 04:00");
+		await op("clock", { at: day(3, 4) + 30 * minutes });
+		await app.call("teams.startFresh", { teamId: team });
+		assert.deepEqual(await op("tickAt", { at: day(3, 5) }), [], "begun by the person at 04:30: not again that day");
+		// ---- 5: an engine started at 04:00 looks at that hour once, at once, not first at 05:00.
+		const beforeStart = (await op("record", { teamId: team })).conversation as number;
+		// What it still waits for (the gated sub-chat and background command) let end first, so that nothing wakes it as the
+		// engine starts: an engine started finds a command its last one left and wakes the lead for it.
+		g.open();
+		b.open();
+		await app.open(beforeStart);
+		for (let tries = 0; tries < 6_000; tries++) {
+			const waits = (await op("wakesOf", { conversations: [beforeStart] }))[beforeStart];
+			if (waits.watching.length === 0 && (waits.arrived === null || waits.held !== null) && app.state(beforeStart)?.busy === false) break;
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		app.close();
+		await stop(engine!);
+		writeFileSync(join(lead3, "clock.json"), JSON.stringify({ at: day(4, 4) }));
+		app = await start(true);
+		const atStart = await (async () => {
+			for (let tries = 0; tries < 3_000; tries++) {
+				const now = (await op("record", { teamId: team })).conversation as number;
+				if (now !== beforeStart) return now;
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			return beforeStart;
+		})();
+		assert.notEqual(atStart, beforeStart, "started afresh by itself as the engine started at 04:00");
+		rmSync(join(lead3, "clock.json"));
+		await op("clock", { at: null });
 		await op("set", { teamId: team, fields: {}, unset: ["startsFresh"] });
 		await (async () => {
 			for (let tries = 0; tries < 500 && (await op("armed")) !== null; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
 		})();
 		assert.equal(await op("armed"), null, "the setting cleared: no timer");
-		g.open();
-		b.open();
-		step("4: a lead set to start afresh each day is started at 04:00 by pi², with its line; refused while it waits on the person, tried again each hour, started once it can; no timer without the setting");
+		step("4, 5: a lead set to start afresh each day is started at 04:00 by pi², with its line; refused while it waits on the person, tried again each hour, started once it can; the person's Start fresh just before 04:00 is started afresh at 04:00, one just after is not; an engine started at 04:00 looks at that hour at once; no timer without the setting");
 
 		// ---- 4: the folder read in the commit that makes the new conversation
 		const movedFolder = join(shop, "web-moved");
