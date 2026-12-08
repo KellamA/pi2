@@ -2322,7 +2322,7 @@ FEATURES.push((host) => {
 		`import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
-import { pinTeamIn, putMember, putTeam, teamRecord, Teams } from ${source("teams.ts")};
+import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams } from ${source("teams.ts")};
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh } from ${source("orchestrator.ts")};
 import { Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
@@ -2332,7 +2332,7 @@ FEATURES.push((host, engine) => {
 	const ops = {
 		make: async ({ team }) => { const id = await commit(async (tx) => { await putTeam(tx, team); return makeLeadConversation(tx, team.id); }); await leadConversationMade(id); return id; },
 		makeAgain: async ({ teamId }) => commit((tx) => makeLeadConversation(tx, teamId)),
-		set: async ({ teamId, fields, unset = [] }) => { await commit(async (tx) => { const team = { ...(await teamRecord(teamId, tx)), ...fields }; for (const key of unset) delete team[key]; await putTeam(tx, team); }); return null; },
+		set: async ({ teamId, fields, unset = [] }) => { await commit(async (tx) => { const team = { ...(await storedTeamIn(tx, teamId)), ...fields }; for (const key of unset) delete team[key]; await putTeam(tx, team); }); return null; },
 		member: async ({ projectId, agentId, teamId }) => { await commit((tx) => putMember(tx, projectId, agentId, teamId)); return null; },
 		subChat: async ({ parent, agentId }) => {
 			const agent = host.agent(agentId);

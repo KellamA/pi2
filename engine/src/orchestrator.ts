@@ -533,7 +533,7 @@ export async function answerGoesTo(tx: Tx, conversation: number): Promise<{ to: 
 	if (projectId === undefined || !(await teamsOn(projectId))) return { to: conversation, earlier: false };
 	const of = await teamOfConversation(conversation, tx);
 	if (of === undefined || of.current || of.team === projectId || !(await activeIn(tx, projectId, of.team))) return { to: conversation, earlier: false };
-	const team = await teamRecord(of.team, tx);
+	const team = await storedTeamIn(tx, of.team);
 	return team?.conversation === null || team === undefined ? { to: conversation, earlier: false } : { to: team.conversation, earlier: true };
 }
 
@@ -600,15 +600,19 @@ async function readLeads(engine: Engine): Promise<{ roles: Map<number, LeadRole>
 	const context = engine.context();
 	const found = { roles: new Map<number, LeadRole>(), pins: new Map<number, string>(), earlier: new Map<number, number[]>(), fresh: [] as ByItself[] };
 	const projects = (await read.snapshot(Projects, context))?.projects ?? {};
+	const on = new Set<string>();
+	for (const [projectId, project] of Object.entries(projects)) if (project.deletedAt === undefined && (await teamsOnFrom(read, context, projectId))) on.add(projectId);
+	if (on.size === 0) return found;
 	const byProject = new Map<string, number[]>();
 	for (const [id, meta] of Object.entries(engine.library().conversations)) {
-		if (meta.projectId === undefined || meta.deleted === true) continue;
-		byProject.set(meta.projectId, [...(byProject.get(meta.projectId) ?? []), Number(id)]);
+		if (meta.projectId === undefined || meta.deleted === true || !on.has(meta.projectId)) continue;
+		const ids = byProject.get(meta.projectId);
+		if (ids === undefined) byProject.set(meta.projectId, [Number(id)]);
+		else ids.push(Number(id));
 	}
 	const records = new Map<string, Team | undefined>();
 	for (const [projectId, ids] of byProject) {
-		const project = Object.hasOwn(projects, projectId) ? projects[projectId] : undefined;
-		if (project === undefined || project.deletedAt !== undefined || !(await teamsOnFrom(read, context, projectId))) continue;
+		const project = projects[projectId]!;
 		for (const id of ids.sort((a, b) => a - b)) {
 			const pin = await pinnedTeamOf(projectId, id, read);
 			if (pin === undefined || !(await activeFrom(read, projectId, pin, records))) continue;
@@ -639,7 +643,7 @@ async function readLeads(engine: Engine): Promise<{ roles: Map<number, LeadRole>
  */
 export async function makeLeadConversation(tx: Tx, teamId: string, change?: AgentChange): Promise<number> {
 	if (host === undefined) throw new Error("The engine is still starting. Try again in a moment.");
-	const team = await teamRecord(teamId, tx);
+	const team = await storedTeamIn(tx, teamId);
 	if (team === undefined || !(await activeIn(tx, team.projectId, teamId))) throw new Error(`Unknown team: ${teamId}`);
 	if (team.conversation !== null) throw new Error("This team has a conversation with its lead already: start afresh from it instead.");
 	const lead = (await tx.doc(Agents)).agents[team.lead];
@@ -988,7 +992,7 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 				let team: Team | undefined;
 				if (of.team !== undefined) {
 					if ((of.device === true && !(await deviceSeesIn(tx, { team: of.team }))) || !(await activeIn(tx, id, of.team))) throw new Error(unknownTeam(of.team));
-					team = await teamRecord(of.team, tx);
+					team = await storedTeamIn(tx, of.team);
 					if (team === undefined) throw new Error(unknownTeam(of.team));
 				}
 				// The confirmation names what the person saw, not what was current when this request arrived.

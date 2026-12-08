@@ -554,14 +554,8 @@ export async function putTeam(tx: Tx, team: Team): Promise<void> {
 
 /** A copy of the team as stored in this commit, regardless of preview or removal. This is not a standing check. */
 export async function storedTeamIn(tx: Tx, teamId: string): Promise<Team | undefined> {
-	const doc = await storedIn(tx);
-	for (const entry of Object.values(recordOf(recordOf(doc)?.projects) ?? {})) {
-		const teams = recordOf(recordOf(entry)?.teams);
-		if (teams === undefined || !Object.hasOwn(teams, teamId)) continue;
-		const team = recordOf(teams[teamId]);
-		if (team?.id === teamId) return team as unknown as Team;
-	}
-	return undefined;
+	// Kept under its own key and of the project it is kept under (piece 3, #1373): the one read of a record in a commit.
+	return recordIn(await storedIn(tx), teamId);
 }
 
 /** A project's stored tree (a copy), including retained teams and depth; the preview alone also applies to a first Join. */
@@ -1564,24 +1558,22 @@ export async function teamsOnFrom(read: DocumentReader, context: Context, projec
 }
 
 /**
- * Team `teamId`'s record as stored, a plain copy, removed or not (piece 3, #1373: the lead's conversation and Start fresh
- * read and write it through `putTeam`): from the documents as committed, in commit `tx`, or as `read` holds them. Kept
- * under its own key, of its own project; undefined for no such team or a record that cannot be read. Never throws, and
- * never makes `pi2.teams`. A stored read, whatever the preview: knowing a record is no permission to act (`activeIn` is
- * the gate).
+ * Team `teamId`'s record as stored, a plain copy, removed or not (piece 3, #1373), outside a commit: from the documents
+ * as committed, or as `read` holds them. In a commit, `storedTeamIn` is the one read. Kept under its own key, of its own
+ * project; undefined for no such team or a record that cannot be read. Never throws, and never makes `pi2.teams`. A
+ * stored read, whatever the preview: knowing a record is no permission to act (`activeIn` is the gate).
  */
-export async function teamRecord(teamId: string, from?: Tx | DocumentReader): Promise<Team | undefined> {
+export async function teamRecord(teamId: string, read?: DocumentReader): Promise<Team | undefined> {
 	try {
-		if (from === undefined) return recordIn(current, teamId);
-		if ("doc" in from) return stored ? recordIn(await from.doc(Teams), teamId) : undefined;
-		return recordIn(await from.snapshot(Teams, wired?.engine.context() ?? BACKGROUND_CONTEXT), teamId);
+		if (read === undefined) return recordIn(current, teamId);
+		return recordIn(await read.snapshot(Teams, wired?.engine.context() ?? BACKGROUND_CONTEXT), teamId);
 	} catch {
 		return undefined;
 	}
 }
 
-/** `teamRecord` as committed, at once: for what cannot wait, a line of the devices' log (`summarize`). */
-export function teamRecordNow(teamId: string): Team | undefined {
+/** A team's record as committed, at once, for a line of the devices' log alone (`summarize`), which cannot wait. */
+export function teamForLogLine(teamId: string): Team | undefined {
 	return recordIn(current, teamId);
 }
 
