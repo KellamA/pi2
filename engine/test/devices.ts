@@ -4546,6 +4546,9 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		Object.assign(withChats.projects[shop]!.teams[web] as Record<string, unknown>, { conversation: leadChat });
 		Object.assign(withChats.projects[shop]!.teams[gone] as Record<string, unknown>, { conversation: goneChat });
 		Object.assign(withChats.projects[shop]!, { conversationTeams: { [String(leadChat)]: web, [String(goneChat)]: gone } });
+		// A team the phone is not sent the row of (who made it garbled), its way up all there: not a target, not named.
+		const garbled = `t-${randomUUID()}`;
+		(withChats.projects[shop]!.teams as Record<string, unknown>)[garbled] = teamOf(garbled, forge, { madeBy: { kind: "garbled" } });
 		await storeTeams(withChats);
 		itsMac = await startIt();
 		const fifth = await until("the teams engine's fifth pi² Remote", () => (itsRemotes[4] !== undefined && itsRemotes[4].standIn !== null ? itsRemotes[4] : undefined), { over: ended });
@@ -4570,6 +4573,7 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		assert.equal((await phone.ask("teams.startFresh", { teamId: gone, conversation: goneChat, lead: hidden })).error, `Unknown team: ${gone}`, "a removed team: as one not there");
 		assert.equal((await phone.ask("teams.startFresh", { teamId: nowhere, conversation: goneChat, lead: hidden })).error, `Unknown team: ${nowhere}`);
 		assert.equal((await mailbox(fifth, "teams.startFresh", { teamId: web, conversation: leadChat, lead: scout })).outcome, "refused", "never by the mailbox");
+		assert.equal((await phone.ask("teams.startFresh", { teamId: garbled, conversation: leadChat, lead: forge })).error, `Unknown team: ${garbled}`, "a team whose row it is not sent: as one not there");
 		const fresh = (await phone.ask("teams.startFresh", { teamId: web, conversation: leadChat, lead: scout })).result;
 		assert.equal(typeof fresh?.conversation, "number", JSON.stringify(fresh));
 		const teamRow = await itsMac.until("the team's new conversation", () => itsMac.events.teams?.projects?.[shop]?.teams.find((one: any) => one.id === web && one.conversation === fresh.conversation));
@@ -4583,6 +4587,7 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		// A removed team's and a made-up one's read alike: the id as sent, no project, the same refusal.
 		assert.equal(entryOf(`Unknown team: ${gone}`, "failed")?.summary, `Started a fresh conversation with team “${gone}”`, said);
 		assert.equal(entryOf(`Unknown team: ${nowhere}`, "failed")?.summary, `Started a fresh conversation with team “${nowhere}”`, said);
+		assert.equal(entryOf(`Unknown team: ${garbled}`, "failed")?.summary, `Started a fresh conversation with team “${garbled}”`, `the log names it as the request was decided: ${said}`);
 		assert.deepEqual([started.at(-1)!.summary, started.at(-1)!.outcome, started.at(-1)!.widens], [seenLine, "done", undefined], `last, taken, and it does not widen: ${said}`);
 		step("teams from a phone: a lead's Start fresh with both of what its confirmation showed, refused when either changed; a removed team's answered and logged as one not there; lead and team on the rows and state it sees");
 	} finally {

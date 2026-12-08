@@ -74,9 +74,11 @@ import {
 	teamOfAgent,
 	teamOfConversation,
 	teamRecord,
+	teamShown,
 	teamsOn,
 	teamsOnFrom,
 	topRefusalIn,
+	wireTeamsShown,
 } from "./teams.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { reloadWakes, wakeUp, Wakes } from "./wakes.ts";
@@ -549,7 +551,8 @@ type LeadRole = { teamId: string; current: boolean; lead: string };
  * project: then nothing here adds a field, refuses anything or arms a timer.
  */
 let leadRoles = new Map<number, LeadRole>();
-let pinnedTeams = new Map<number, string>();
+/** By conversation: the team it is pinned to, and that team's project. */
+let pinnedTeams = new Map<number, { team: string; projectId: string }>();
 /** By a lead's current conversation: its team's earlier ones (`earlierOf`). */
 let leadEarlier = new Map<number, number[]>();
 /** The teams that start afresh by themselves (decision 11), with their current conversation as last read. */
@@ -557,11 +560,17 @@ type ByItself = { teamId: string; projectId: string; every: "day" | "week"; conv
 let byItself: ByItself[] = [];
 let engineOf: Engine | undefined;
 
-/** `library`'s and the conversation state's `lead` and `team` (15.4, 15.11), only where there is one of each. */
-export function leadFields(conversation: number): { lead?: { teamId: string; current: boolean }; team?: string } {
+/**
+ * `library`'s and the conversation state's `lead` and `team` (15.4, 15.11) of conversation `conversation` of project
+ * `projectId`, as the row or the state being sent says it: only where its pinned team is of that same project and the
+ * `teams` event shows it now (`teamShown`), else neither, so a ref that cannot be shown or is another project's is never
+ * sent. Absent where teams are on for no project.
+ */
+export function leadFields(conversation: number, projectId: string | undefined): { lead?: { teamId: string; current: boolean }; team?: string } {
+	const pinned = pinnedTeams.get(conversation);
+	if (pinned === undefined || projectId === undefined || pinned.projectId !== projectId || !teamShown(pinned.team, projectId, "mac")) return {};
 	const role = leadRoles.get(conversation);
-	const team = pinnedTeams.get(conversation);
-	return { ...(role === undefined ? {} : { lead: { teamId: role.teamId, current: role.current } }), ...(team === undefined ? {} : { team }) };
+	return { ...(role === undefined || role.teamId !== pinned.team ? {} : { lead: { teamId: role.teamId, current: role.current } }), team: pinned.team };
 }
 
 /** A reader that reads each session document once, for a reading of many conversations against one state. */
@@ -594,11 +603,16 @@ async function activeFrom(read: DocumentReader, projectId: string, teamId: strin
 	return true;
 }
 
-/** The readings of `leadRoles`, `pinnedTeams`, `leadEarlier` and `byItself`, from the store as committed. */
-async function readLeads(engine: Engine): Promise<{ roles: Map<number, LeadRole>; pins: Map<number, string>; earlier: Map<number, number[]>; fresh: ByItself[] }> {
+/**
+ * The readings of `leadRoles`, `pinnedTeams`, `leadEarlier` and `byItself`, from the store as committed: the projects
+ * where teams are on first, and the library only for those, so a flat project, or the preview off, costs a read of two
+ * documents. A pin counts only for a team of the conversation's own project that is active and that the Mac's `teams`
+ * event shows.
+ */
+async function readLeads(engine: Engine): Promise<{ roles: Map<number, LeadRole>; pins: Map<number, { team: string; projectId: string }>; earlier: Map<number, number[]>; fresh: ByItself[] }> {
 	const read = once(engine.harness());
 	const context = engine.context();
-	const found = { roles: new Map<number, LeadRole>(), pins: new Map<number, string>(), earlier: new Map<number, number[]>(), fresh: [] as ByItself[] };
+	const found = { roles: new Map<number, LeadRole>(), pins: new Map<number, { team: string; projectId: string }>(), earlier: new Map<number, number[]>(), fresh: [] as ByItself[] };
 	const projects = (await read.snapshot(Projects, context))?.projects ?? {};
 	const on = new Set<string>();
 	for (const [projectId, project] of Object.entries(projects)) if (project.deletedAt === undefined && (await teamsOnFrom(read, context, projectId))) on.add(projectId);
@@ -615,8 +629,8 @@ async function readLeads(engine: Engine): Promise<{ roles: Map<number, LeadRole>
 		const project = projects[projectId]!;
 		for (const id of ids.sort((a, b) => a - b)) {
 			const pin = await pinnedTeamOf(projectId, id, read);
-			if (pin === undefined || !(await activeFrom(read, projectId, pin, records))) continue;
-			found.pins.set(id, pin);
+			if (pin === undefined || !teamShown(pin, projectId, "mac") || !(await activeFrom(read, projectId, pin, records))) continue;
+			found.pins.set(id, { team: pin, projectId });
 			const team = records.get(pin)!;
 			if (team.conversation === id) {
 				found.roles.set(id, { teamId: pin, current: true, lead: team.lead });
@@ -947,9 +961,13 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 	const id = of.team === undefined ? of.id : (lead?.projectId ?? "");
 	const agentId = of.team === undefined ? of.agentId : undefined;
 	const project = allProjects()[id];
-	// A team not active as committed (the preview off, its project deleted, it or a team above it removed) is answered as
+	// A team not active as committed (the preview off, its project deleted, it or a team above it removed), or, for a paired
+	// device, one whose row the `teams` event does not show it (`teamShown`, the one rule of what it is shown), is answered as
 	// one not there, before anything of it is read further, so no other refusal can tell the two apart (15.13).
-	if (of.team !== undefined && (lead === undefined || project === undefined || project.deletedAt !== undefined || !(await teamsOn(id)) || !deviceSees({ team: of.team }))) {
+	if (
+		of.team !== undefined &&
+		(lead === undefined || project === undefined || project.deletedAt !== undefined || !(await teamsOn(id)) || !deviceSees({ team: of.team }) || (of.device === true && !teamShown(of.team, id, "device")))
+	) {
 		throw new Error(unknownTeam(of.team));
 	}
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${id}`);
@@ -1345,6 +1363,8 @@ export const orchestrator: Feature = (given, engine) => {
 			// Once every feature has started, the projects among them.
 			void given.ready.then(loadLastWords).catch((error) => engine.log("could not read the orchestrators' last words:", error instanceof Error ? error.message : error));
 			void given.ready.then(readLeadsAgain);
+			// What the `teams` event shows of the teams decides what `library` and the state say of them: read again with it.
+			wireTeamsShown(() => void readLeadsAgain());
 		},
 		stopping: async () => {
 			clearTimeout(freshTimer);
@@ -1363,7 +1383,7 @@ export const orchestrator: Feature = (given, engine) => {
 			if (meta?.projectId === undefined || projectDeleted(meta.projectId)) return {};
 			const id = view.conversation.id as unknown as number;
 			// `lead` and `team` (15.11) only where teams are on for its project, from the same reading as `library`'s.
-			return { project: { id: meta.projectId, orchestrator: orchestratorRole(id) }, ...leadFields(id) };
+			return { project: { id: meta.projectId, orchestrator: orchestratorRole(id) }, ...leadFields(id, meta.projectId) };
 		},
 		// Activity's `lastLine` (4.3), only for a conversation of a project.
 		activity: (id) => {

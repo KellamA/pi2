@@ -1071,11 +1071,70 @@ function dropUnless(fields: Record<string, unknown>, key: string, keep: (value: 
  */
 const seenWithTeams = (target: DeviceTarget): boolean => current.preview?.on === true && deviceSees(target);
 
-/** A `lead: { teamId, current }` (library rows, a conversation's state) a device sees, rebuilt with those two alone. */
-function leadForDevice(fields: Record<string, unknown>): void {
+// ---- What is shown of a team, one rule (piece 3, #1373): a team's ref in another event, and a device's request
+
+/** By team id, its project: each team row of the `teams` event as last made, on the Mac and as a device was sent it. */
+let shownOnMac = new Map<string, string>();
+let shownToDevice = new Map<string, string>();
+const shownListeners: (() => void)[] = [];
+
+/** The team rows of a `teams` event's content, by id, with their project. */
+function rowsOf(content: unknown): Map<string, string> {
+	const rows = new Map<string, string>();
+	for (const [projectId, row] of Object.entries(recordOf(recordOf(content)?.projects) ?? {})) {
+		const teams = recordOf(row)?.teams;
+		if (!Array.isArray(teams)) continue;
+		for (const team of teams) {
+			const id = recordOf(team)?.id;
+			if (isText(id)) rows.set(id, projectId);
+		}
+	}
+	return rows;
+}
+
+/** The event made now: what it shows of each team, on the Mac and to a device; told to who asked when it changes. */
+function updateShown(next: TeamsEvent): void {
+	const mac = rowsOf(next);
+	let device: Map<string, string>;
+	try {
+		device = rowsOf(teamsForDevice(JSON.parse(JSON.stringify(next))));
+	} catch {
+		device = new Map();
+	}
+	const same = (a: Map<string, string>, b: Map<string, string>) => JSON.stringify([...a]) === JSON.stringify([...b]);
+	const changed = !same(mac, shownOnMac) || !same(device, shownToDevice);
+	shownOnMac = mac;
+	shownToDevice = device;
+	if (changed) for (const listener of shownListeners) listener();
+}
+
+/** Be told each time what the `teams` event shows of the teams changes (piece 3: a lead's conversations read again). */
+export function wireTeamsShown(listener: () => void): void {
+	if (shownListeners.includes(listener)) throw wiredAlready("This listener of the teams shown");
+	shownListeners.push(listener);
+}
+
+/**
+ * Whether team `teamId`, named as of project `projectId`, is shown now: a team under the top only where the `teams` event
+ * as last made holds its row, of that same project (on the Mac's event, or as a device was sent it); the top team (the
+ * project's own id) where teams are shown at all and the project is seen. A team whose row is left out, an event that
+ * fell back to the preview off, another project's team, or anything that is not text is not shown: the one rule for a
+ * team's ref in `library` and a conversation's state, and for a device's request naming a team and its log line.
+ */
+export function teamShown(teamId: unknown, projectId: unknown, to: "mac" | "device"): boolean {
+	if (!isText(teamId) || !isText(projectId) || current.preview?.on !== true) return false;
+	if (teamId === projectId) return deviceSees({ team: projectId });
+	return (to === "mac" ? shownOnMac : shownToDevice).get(teamId) === projectId;
+}
+
+/**
+ * A `lead: { teamId, current }` (library rows, a conversation's state) a device is shown, of the conversation's own project
+ * `projectId`, rebuilt with those two alone.
+ */
+function leadForDevice(fields: Record<string, unknown>, projectId: unknown): void {
 	dropUnless(fields, "lead", (value) => {
 		const lead = recordOf(value);
-		return lead !== undefined && isText(lead.teamId) && typeof lead.current === "boolean" && seenWithTeams({ team: lead.teamId });
+		return lead !== undefined && isText(lead.teamId) && typeof lead.current === "boolean" && teamShown(lead.teamId, projectId, "device");
 	});
 	const lead = recordOf(fields.lead);
 	if (lead !== undefined) fields.lead = { teamId: lead.teamId, current: lead.current };
@@ -1141,17 +1200,19 @@ export function teamsFieldsForDevice(message: Record<string, unknown>): void {
 				for (const row of rows) {
 					const fields = recordOf(row);
 					if (fields === undefined) continue;
-					leadForDevice(fields);
-					// The pinned team a row carries too (piece 3, 15.11), as a conversation's state's.
-					dropUnless(fields, "team", (team) => isText(team) && seenWithTeams({ team }));
+					// Each ref checked against the row it is sent on: a team shown to the device, of the row's own project.
+					leadForDevice(fields, fields.projectId);
+					dropUnless(fields, "team", (team) => teamShown(team, fields.projectId, "device"));
 				}
 			}
 			return;
 		case "conversation": {
 			const state = recordOf(message.state);
 			if (state === undefined) return;
-			leadForDevice(state);
-			dropUnless(state, "team", (team) => isText(team) && seenWithTeams({ team }));
+			// The conversation's own project, as its state says it (`project.id`).
+			const projectId = recordOf(state.project)?.id;
+			leadForDevice(state, projectId);
+			dropUnless(state, "team", (team) => teamShown(team, projectId, "device"));
 			return;
 		}
 		case "work":
@@ -1699,6 +1760,7 @@ export const teams: Feature = (host, engine) => {
 		const { event: next } = await build();
 		if (read !== reads) return;
 		event = next;
+		updateShown(next);
 		const line = JSON.stringify(next);
 		if (line === sent) return;
 		sent = line;

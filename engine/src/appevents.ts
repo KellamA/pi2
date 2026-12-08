@@ -58,7 +58,7 @@ export function libraryEvent() {
 			freshFrom: meta.freshFrom ?? null,
 			// Where teams are on for its project: a team's current or earlier conversation with its lead, and the team it was
 			// made in (orchestrator.ts; docs/projects.md 15.11). Absent otherwise.
-			...leadFields(Number(id)),
+			...leadFields(Number(id), meta.projectId),
 		}))
 		.sort((a, b) => b.updatedAt - a.updatedAt);
 	// The Archive: archived conversations, and sub-chats an agent archived on their own while their conversation stays in
@@ -81,7 +81,7 @@ export function libraryEvent() {
 			// A side chat put away: the project it was beside (6.7). Its projectId, agentId and parent are null.
 			...(meta.sideChat === undefined ? {} : { sideChat: { projectId: meta.sideChat.projectId } }),
 			// As in the sidebar's rows (15.11).
-			...leadFields(Number(id)),
+			...leadFields(Number(id), meta.projectId),
 		}))
 		.sort((a, b) => b.archivedAt - a.archivedAt);
 	return { event: "library", conversations, archived, autoArchiveDays: settings.autoArchiveDays ?? null };

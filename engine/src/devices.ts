@@ -25,7 +25,7 @@ import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verify
 import type { Client } from "./clients.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
-import { deviceSees, teamForLogLine } from "./teams.ts";
+import { deviceSees, teamForLogLine, teamShown } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // ---- The records (3.2, 4.3, 4.4)
@@ -1242,8 +1242,11 @@ function summaryLine(given: string, params: Params): string {
 		"teams.setPreview": () => `Turned the teams preview ${params.on === true ? "on" : params.on === false ? "off" : "?"}`,
 		// A lead's Start fresh (piece 3, #1373): the team by id and its project, the project only from a team the device sees.
 		"teams.startFresh": () => {
-			const team = typeof params.teamId === "string" && deviceSees({ team: params.teamId }) ? teamForLogLine(params.teamId) : undefined;
-			return `Started a fresh conversation with ${teamNamed(params.teamId)}${team === undefined ? "" : ` (${projectNamed(team.projectId)})`}`;
+			// The one rule of what a device is shown of a team (`teamShown`), as its request is decided by: a team named only
+			// where its row is the device's, with its project; else by the id as sent, as an unknown one.
+			const team = typeof params.teamId === "string" ? teamForLogLine(params.teamId) : undefined;
+			const shown = team !== undefined && teamShown(team.id, team.projectId, "device");
+			return `Started a fresh conversation with team ${shown ? `${shortId(team.id)} (project ${shortId(team.projectId)})` : sentId(params.teamId)}`;
 		},
 		// #698: the folders offered for a new project, a project made from one, and a file shown on the phone, by its name.
 		"projects.folders": () => "Asked for the folders offered for a new project",

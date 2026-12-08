@@ -95,6 +95,7 @@ import {
 	Teams,
 	type TeamsDoc,
 	teams,
+	teamShown,
 	teamsOn,
 	teamsUnder,
 	type TeamSwitch,
@@ -1219,23 +1220,38 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 {
 	const library: any = {
 		event: "library",
-		conversations: [{ id: 21, lead: { teamId: T1, current: true, extra: 1 } }, { id: 22, lead: { teamId: GONE, current: false } }, { id: 23, lead: "garbled" }, { id: 24 }],
-		archived: [{ id: 25, lead: { teamId: "t-nowhere", current: false } }, { id: 26, lead: { teamId: "p1", current: false } }],
+		conversations: [{ id: 21, projectId: "p1", lead: { teamId: T1, current: true, extra: 1 } }, { id: 22, projectId: "p1", lead: { teamId: GONE, current: false } }, { id: 23, projectId: "p1", lead: "garbled" }, { id: 24 }],
+		archived: [{ id: 25, projectId: "p1", lead: { teamId: "t-nowhere", current: false } }, { id: 26, projectId: "p1", lead: { teamId: "p1", current: false } }],
 	};
 	teamsFieldsForDevice(library);
-	assert.deepEqual(library.conversations, [{ id: 21, lead: { teamId: T1, current: true } }, { id: 22 }, { id: 23 }, { id: 24 }]);
-	assert.deepEqual(library.archived, [{ id: 25 }, { id: 26, lead: { teamId: "p1", current: false } }]);
+	assert.deepEqual(library.conversations, [{ id: 21, projectId: "p1", lead: { teamId: T1, current: true } }, { id: 22, projectId: "p1" }, { id: 23, projectId: "p1" }, { id: 24 }]);
+	assert.deepEqual(library.archived, [{ id: 25, projectId: "p1" }, { id: 26, projectId: "p1", lead: { teamId: "p1", current: false } }]);
 	// A row's pinned team (piece 3, #1373), as a conversation's state's: left out where it names what the device may not see.
-	const pinnedRows: any = { event: "library", conversations: [{ id: 31, team: T1 }, { id: 32, team: GONE }, { id: 33, team: "t-nowhere" }, { id: 34, team: 7 }], archived: [{ id: 35, team: GONE }, { id: 36, team: T3 }] };
+	const pinnedRows: any = {
+		event: "library",
+		conversations: [{ id: 31, projectId: "p1", team: T1 }, { id: 32, projectId: "p1", team: GONE }, { id: 33, projectId: "p1", team: "t-nowhere" }, { id: 34, projectId: "p1", team: 7 }],
+		archived: [{ id: 35, projectId: "p1", team: GONE }, { id: 36, projectId: "p1", team: T3 }],
+	};
 	teamsFieldsForDevice(pinnedRows);
-	assert.deepEqual([pinnedRows.conversations, pinnedRows.archived], [[{ id: 31, team: T1 }, { id: 32 }, { id: 33 }, { id: 34 }], [{ id: 35 }, { id: 36, team: T3 }]], "library rows' team");
-	const state = (team: unknown, lead: unknown) => ({ event: "conversation", id: 1, items: [], state: { busy: false, team, lead } });
+	assert.deepEqual(
+		[pinnedRows.conversations, pinnedRows.archived],
+		[[{ id: 31, projectId: "p1", team: T1 }, { id: 32, projectId: "p1" }, { id: 33, projectId: "p1" }, { id: 34, projectId: "p1" }], [{ id: 35, projectId: "p1" }, { id: 36, projectId: "p1", team: T3 }]],
+		"library rows' team",
+	);
+	// Checked against the row it is sent on (piece 3's correction): another project's team, or a row with no project, names none.
+	const unrelated: any = { event: "library", conversations: [{ id: 41, projectId: "p2", team: T1, lead: { teamId: T1, current: true } }, { id: 42, team: T1, lead: { teamId: T1, current: true } }], archived: [] };
+	teamsFieldsForDevice(unrelated);
+	assert.deepEqual(unrelated.conversations, [{ id: 41, projectId: "p2" }, { id: 42 }], "a team of another project, or of no project the row says, is left out");
+	const otherState: any = { event: "conversation", id: 1, items: [], state: { busy: false, project: { id: "p2" }, team: T1, lead: { teamId: T1, current: false } } };
+	teamsFieldsForDevice(otherState);
+	assert.deepEqual(otherState.state, { busy: false, project: { id: "p2" } }, "and on a conversation's state");
+	const state = (team: unknown, lead: unknown) => ({ event: "conversation", id: 1, items: [], state: { busy: false, project: { id: "p1" }, team, lead } });
 	const seen: any = state(T3, { teamId: T3, current: true });
 	teamsFieldsForDevice(seen);
 	assert.deepEqual([seen.state.team, seen.state.lead], [T3, { teamId: T3, current: true }]);
 	const hidden: any = state(GONE, { teamId: GONE, current: true });
 	teamsFieldsForDevice(hidden);
-	assert.deepEqual(hidden.state, { busy: false }, "a removed team's, left out");
+	assert.deepEqual(hidden.state, { busy: false, project: { id: "p1" } }, "a removed team's, left out");
 	const asked = (team: unknown) => ({ id: "n1", kind: "question", askedIn: { team, line: "Web › Worker", watcher: false, more: 1 } });
 	const needsEvent: any = { event: "needs", items: [asked(T1), asked(GONE), asked("t-nowhere"), { id: "n4", kind: "question" }, { id: "n5", askedIn: "x" }] };
 	teamsFieldsForDevice(needsEvent);
@@ -1278,6 +1294,20 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	const before = JSON.stringify(plain);
 	teamsFieldsForDevice(plain);
 	assert.equal(JSON.stringify(plain), before, "an event with no teams field is as it was");
+	// A team whose row the device is not sent (one it cannot read: who made it garbled) is not named to it, though nothing
+	// above it is removed: the one rule of what is shown (`teamShown`), the same as its own event's.
+	const madeBy = docs.get(Teams).projects.p1.teams[T4].madeBy;
+	docs.get(Teams).projects.p1.teams[T4].madeBy = { kind: "garbled" };
+	await committed();
+	assert.equal(deviceSees({ team: T4 }), true, "its way up is there");
+	assert.deepEqual([teamShown(T4, "p1", "device"), teamShown(T4, "p1", "mac"), teamShown(T1, "p1", "device")], [false, true, true]);
+	const dropped: any = { event: "library", conversations: [{ id: 51, projectId: "p1", team: T4, lead: { teamId: T4, current: true } }], archived: [] };
+	teamsFieldsForDevice(dropped);
+	assert.deepEqual(dropped.conversations, [{ id: 51, projectId: "p1" }], "a team whose row the device is not sent: neither field");
+	assert.equal(summarize("teams.startFresh", { teamId: T4, conversation: 1, lead: "api" }), `Started a fresh conversation with team “${T4}”`, "named by the id sent, as an unknown one");
+	assert.equal(summarize("teams.startFresh", { teamId: T1, conversation: 1, lead: "web" }), `Started a fresh conversation with team ${T1.slice(0, 8)} (project p1)`);
+	docs.get(Teams).projects.p1.teams[T4].madeBy = madeBy;
+	await committed();
 	step("the teams fields of other events and answers to a device: library's and a conversation's lead and team, needs' askedIn, work's and github's lists, each kept only where it names what the device sees, and rebuilt of its own fields");
 }
 
