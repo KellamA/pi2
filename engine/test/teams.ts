@@ -1954,6 +1954,15 @@ FEATURES.push((host) => {
 		const { id: ofRemoved } = await app.call("conversation.create", { agentId: forge });
 		assert.equal(Object.hasOwn(pinsHere(), String(ofRemoved)), false, "a removed team's member: none");
 		step("a conversation of a paused team's member, made or forked, is pinned to it; one of a removed team's member is not");
+
+		// Membership that cannot be read beside rows that can (#1485's read): the conversation is made, pinned to nothing.
+		for (const members of [null, undefined]) {
+			await restartWith({ teams: { [web]: webTeam({}) }, ...(members === undefined ? {} : { members }), news: {} });
+			const { id: unread } = await app.call("conversation.create", { agentId: forge });
+			assert.equal(typeof unread, "number", `members ${String(members)}: made`);
+			assert.equal(Object.hasOwn(pinsHere(), String(unread)), false, `members ${String(members)}: pinned to nothing`);
+		}
+		step("a conversation made where the team's membership cannot be read is made, pinned to nothing");
 	} finally {
 		app.close();
 		if (engine !== undefined) await stop(engine);
