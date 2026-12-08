@@ -272,9 +272,9 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/order.ts` | Which calls of one answer run one at a time, in order, and what the model is told about it |
 | `src/reading.ts` | `read` of several files, or several ranges of one, in one call. See [Reading files](#reading-files) |
 | `src/verifiedfile.ts` | Opens the regular file a path check approved, verifies its device and inode, and returns its open descriptor |
-| `src/wakeadmission.ts` | Transaction-scoped lead standing and project-limit admission for wakes, including the scope of an already-confirmed limit. Not wired in 10(a). |
+| `src/wakeadmission.ts` | Transaction-scoped lead standing and project-limit admission for wakes, including the scope of an already-confirmed limit. Used at wake placement in 10(b). |
 | `src/wakeups.ts` | The `pi2.wakeups` store, kind definitions and revision-bound approval primitives. No runner or requests in 10(a). |
-| `src/wakes.ts` | Waking an agent that is not answering when a sub-chat it did not wait for answers, or a background command it asked to be woken for ends, within the budget, the turn limit and an hourly cap. See [wakes.md](wakes.md) |
+| `src/wakes.ts` | Waking an agent that is not answering when a sub-chat it did not wait for answers, or a background command it asked to be woken for ends, within the budget, the turn limit and an hourly cap. For a lead, splits held items from admitted ones at placement. See [wakes.md](wakes.md) |
 | `src/background.ts` | Commands an agent leaves running in the background: starting, reading their output, stopping, and what happens to them when a conversation is put away or the engine stops. See [background.md](background.md) |
 | `src/processes.ts` | The processes of set-up and background commands: reading `ps`, the run's marker, and stopping only what is provably left over from an engine that died |
 | `src/localrun.ts` | Running a model on this Mac: starting it when a conversation starts using it, sharing it, stopping it when none does, and its process. See [local-models-running.md](local-models-running.md) |

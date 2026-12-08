@@ -742,7 +742,7 @@ const named = (what: string, summary: string) => {
 async function tell(tx: Tx, need: StoredNeed, label: string, ended: string, text: string): Promise<AnswerOutcome> {
 	const { to, earlier } = await answerGoesTo(tx, need.conversationId);
 	const said = earlier ? `${text}\n\n(You asked this in your earlier conversation, ${need.conversationId}.)` : text;
-	await arriveIn(tx, to, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label, ended, text: said });
+	await arriveIn(tx, to, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label, ended, text: said }, { person: true });
 	return { after: () => arrivedIn(to) };
 }
 
@@ -814,7 +814,7 @@ async function allowOrchestrator(tx: Tx, need: Extract<StoredNeed, { kind: "reac
 			const fresh = made.conversation;
 			await engine.harness().commit(async (later) => {
 				const change = await record(later, need.projectId, { by: { kind: "allowed", need: need.id, agentId, conversationId: need.conversationId }, op, inverse: null, summary });
-				await arriveIn(later, fresh, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named("the request", summary), ended: "was allowed", text: `The person allowed: ${summary}. This is the fresh conversation. (change ${change.id})` });
+				await arriveIn(later, fresh, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named("the request", summary), ended: "was allowed", text: `The person allowed: ${summary}. This is the fresh conversation. (change ${change.id})` }, { person: true });
 			}, engine.context());
 			await arrivedIn(fresh);
 		},

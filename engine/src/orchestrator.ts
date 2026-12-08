@@ -1153,7 +1153,7 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 	const created = lead !== undefined && before !== null ? await oneAtATime(before, make) : await make();
 	const conversation = created.id as unknown as number;
 	await reloadProjects();
-	await reloadWakes();
+	await reloadWakes(of.team !== undefined && of.bySelf !== undefined && before !== null ? { from: before, to: conversation } : undefined);
 	if (lead !== undefined) await leadsRead?.();
 	// What features do for a conversation the person starts with an agent; the conversation is made by now. Not for a
 	// lead's, made in its team's folder with no checkout or set-up of its own (`leadConversationMade`).
@@ -1164,8 +1164,7 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 			engine.log("a fresh conversation was made for project", id, "but a feature could not set it up:", error instanceof Error ? error.message : error);
 		}
 	}
-	// Wakes that had arrived and not been handed over are handed over by its first wake. Started afresh by itself, pi²
-	// starts no turn: what moved waits for the next wake admitted for it, or the person (15.11).
+	// A person's Start fresh looks again here. Automatic Start fresh only retries arrivals it moved, via reloadWakes.
 	if (of.team === undefined || of.bySelf === undefined) wakeUp(conversation);
 	if (lead !== undefined) {
 		engine.log(`team ${lead.id} of project ${id} started fresh in conversation ${conversation}${before === null ? "" : `, after ${before}`}${of.team !== undefined && of.bySelf !== undefined ? ", by itself" : ""}`);

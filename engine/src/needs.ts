@@ -466,13 +466,13 @@ async function wakeWith(tx: Tx, need: StoredNeed & { question: string; work?: nu
 		const words = relayWords(need, agent, meta.title, said);
 		const text = answerText(need.question, said);
 		const relay = { label: words.label, text: words.text, news: { projectId: need.projectId, text: words.news } };
-		await arriveIn(tx, need.conversationId, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named(need.question), ended: "was answered", text, relay });
+		await arriveIn(tx, need.conversationId, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named(need.question), ended: "was answered", text, relay }, { person: true });
 		return { after: () => arrivedIn(need.conversationId) };
 	}
 	// Asked in an earlier conversation with the orchestrator: the answer goes to its current one (orchestrator.ts, 6.5).
 	const { to, earlier } = await answerGoesTo(tx, need.conversationId);
 	const text = answerText(need.question, said) + (earlier ? `\n\n(You asked this in your earlier conversation, ${need.conversationId}.)` : "");
-	await arriveIn(tx, to, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named(need.question), ended: "was answered", text });
+	await arriveIn(tx, to, { key: `answer:${need.id}`, kind: "answer", ref: need.id, label: named(need.question), ended: "was answered", text }, { person: true });
 	return { after: () => arrivedIn(to) };
 }
 
