@@ -77,8 +77,10 @@ missed_dependency() {
 	esac
 	jq -e '[.steps[] | select(.conclusion == "failure") | .name] == ["Report the selected CI result"]' <<<"$1" >/dev/null || return 1
 	notes=$(annotations "$1") || return 1
+	# The runner adds its own annotation for the reporter's exit 1. Other failures still make the result ambiguous.
 	id=$(jq -ser --arg check "CI result source: $key (cancelled)" '
-		add | [.[] | select(.annotation_level == "failure") | .message] |
+		add | [.[] | select(.annotation_level == "failure") | .message |
+		select(. != "Process completed with exit code 1.")] |
 		if . == [$check] then "standalone"
 		elif . == ["CI result source: app-relay (cancelled)"] then "paired"
 		else empty end' <<<"$notes") || return 1

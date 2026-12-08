@@ -155,7 +155,9 @@ const resultStep = { name: 'Report the selected CI result', status: 'completed',
 const appResult = { ...app, id: 5, labels: ['ubuntu-latest'], runner_name: 'GitHub Actions', steps: [resultStep] };
 const relayResult = { ...appResult, id: 6, name: 'Relay (protocol test)' };
 const sourceNote = (source, result = 'cancelled') => annotation(`CI result source: ${source} (${result})`);
-const pairedNotes = { 4: [annotation(missedHosted)], 5: [sourceNote('app-relay')], 6: [sourceNote('app-relay')] };
+// GitHub's runner annotates the reporter's exit 1 in addition to the reporter's own error.
+const reporterNotes = source => [sourceNote(source), annotation('Process completed with exit code 1.')];
+const pairedNotes = { 4: [annotation(missedHosted)], 5: reporterNotes('app-relay'), 6: reporterNotes('app-relay') };
 const pairedMiss = { jobs: [appResult, relayResult, pair], annotations: pairedNotes };
 const refused = { output: /^Not every failed job ended for want of a hosted runner/m };
 fixture('an unacquired hosted pair retries even though both required reporters failed', pairedMiss, { post: true });
@@ -167,7 +169,7 @@ for (const [work, key, reporter] of [
 ]) {
 	fixture(`unacquired ${work} retries with its failed reporter`, {
 		jobs: [{ ...hosted, name: work }, reporter],
-		annotations: { 4: [annotation(missedHosted)], [reporter.id]: [sourceNote(key)] },
+		annotations: { 4: [annotation(missedHosted)], [reporter.id]: reporterNotes(key) },
 	}, { post: true });
 }
 fixture('the paired controller leaves ordinary build/test failures alone', {
@@ -189,7 +191,7 @@ fixture('a reporter with another failed step is not excused', {
 	...pairedMiss, jobs: [pair, { ...appResult, steps: [resultStep, { ...resultStep, name: 'Complete job' }] }],
 }, refused);
 fixture('a reporter with another failure annotation is not excused', {
-	...pairedMiss, annotations: { ...pairedNotes, 5: [sourceNote('app-relay'), annotation('The runner lost communication.')] },
+	...pairedMiss, annotations: { ...pairedNotes, 5: [...pairedNotes[5], annotation('The runner lost communication.')] },
 }, refused);
 fixture('an earlier attempt’s unacquired producer cannot explain the latest result failure', {
 	...pairedMiss, run: { ...run, run_attempt: 2 }, jobs: [appResult], history: [[pair], [appResult]],

@@ -3385,7 +3385,15 @@ test('ci.yml: hosted copies match step for step; Relay still runs after an App f
 	const all = ciJobs();
 	const pair = all.get('app-relay');
 	assert.ok(pair, 'no hosted App/Relay job');
-	const standalone = id => hostedCISteps(all.get(id)).filter(s => !/^ {8}if: .*runner\.environment == 'self-hosted'$/m.test(s));
+	// This comparison assumes the jobs inherit the same workflow context. Allow only the job keys that control
+	// scheduling, display and result handoff; execution settings (env, defaults, services, etc.) must not drift.
+	const allowed = new Set(['name', 'needs', 'if', 'runs-on', 'timeout-minutes', 'concurrency', 'outputs', 'steps']);
+	for (const id of ['app', 'relay-protocol', 'app-relay']) {
+		const keys = structuralLines(all.get(id).text).flatMap(({ line }) => /^ {4}([\w-]+):/.exec(line)?.[1] ?? []);
+		const executionKeys = keys.filter(key => !allowed.has(key));
+		assert.deepEqual(executionKeys, [], `${id}: job-level settings break hosted step parity: ${executionKeys.join(', ')}`);
+	}
+	const standalone = id => hostedCISteps(all.get(id)).filter(s => !/^ {8}if: (?:always\(\) && )?runner\.environment == 'self-hosted'$/m.test(s));
 	const paired = hostedCISteps(pair);
 	const app = standalone('app');
 	const relay = standalone('relay-protocol');
@@ -3429,6 +3437,8 @@ test('ci.yml: hosted copies match step for step; Relay still runs after an App f
 for (const { part, work, check, notNeeded } of CI_PARTS) test(`ci.yml: ${check} fails closed on the selected source in every attempt (#1486)`, () => {
 	const job = ciJobs().get(`${part}-result`);
 	assert.ok(job, `no reporter for ${check}`);
+	// Evaluating the expression alone misses GitHub's implicit success() when the status function is gone.
+	assert.match(ciScalar(job.text, 4, 'if'), /^(?:\$\{\{\s*)?always\(\)\s*&&/, `${check}: missing always() in the job condition; GitHub could skip this required check`);
 	assert.deepEqual(job.needs, ['changes', work, 'app-relay']);
 	assert.equal(ciScalar(job.text, 4, 'runs-on'), 'ubuntu-latest');
 	assert.doesNotMatch(job.code, /^ {4}continue-on-error:/m);
