@@ -14,7 +14,8 @@ export const INPUT_PATCHES = [
 		`        afterFailedRun: settings?.afterFailedRun ?? "keep",`,
 		`        afterFailedRun: settings?.afterFailedRun ?? "keep",
         // Patched by pi2 (engine/scripts/patch-inputs.ts): the host's hook as an input is placed.
-        ...(settings?.placeInput === undefined ? {} : { placeInput: settings.placeInput }),`,
+        ...(settings?.placeInput === undefined ? {} : { placeInput: settings.placeInput }),
+        ...(settings?.checkQueuedInput === undefined ? {} : { checkQueuedInput: settings.checkQueuedInput }),`,
 	),
 	patch(
 		"inbox.js",
@@ -26,13 +27,43 @@ export const INPUT_PATCHES = [
         head,
         // Patched by pi2 (engine/scripts/patch-inputs.ts).
         placeInput: modes.placeInput,
+        ...(modes.checkQueuedInput === undefined ? {} : { checkQueuedInput: modes.checkQueuedInput }),
     };`,
 	),
 	patch(
 		"inbox.js",
-		"call the input hook for an input placed at a boundary",
-		`        const entry = await appendInput(tx, conversationId, item.content, item.entry, now);`,
-		`        const entry = await appendInput(tx, conversationId, item.content, item.entry, now, boundary.placeInput);`,
+		"check queued inputs before placing them, leaving held items in the inbox",
+		`    for (const index of users) {
+        const item = items[index];
+        const entry = await appendInput(tx, conversationId, item.content, item.entry, now);
+        tx.placeSubmission(item.id, entry.id);
+        placed.push(item.id);
+        first ??= entry.id;
+    }`,
+		`    if (boundary.checkQueuedInput === undefined) {
+        for (const index of users) {
+            const item = items[index];
+            const entry = await appendInput(tx, conversationId, item.content, item.entry, now, boundary.placeInput);
+            tx.placeSubmission(item.id, entry.id);
+            placed.push(item.id);
+            first ??= entry.id;
+        }
+    } else {
+        users.length = 0;
+        const taken = new Set();
+        for (let index = 0; index < items.length; index++) {
+            const item = items[index];
+            if (item.mode === "write" || (item.mode === "followUp" && !final) || taken.has(item.mode)) continue;
+            // A hold takes no slot, even in one-at-a-time mode.
+            if (!(await boundary.checkQueuedInput(tx, conversationId, item.inputOrigin))) continue;
+            if ((item.mode === "steer" ? boundary.steeringMode : boundary.followUpMode) !== "all") taken.add(item.mode);
+            users.push(index);
+            const entry = await appendInput(tx, conversationId, item.content, item.entry, now, boundary.placeInput);
+            tx.placeSubmission(item.id, entry.id);
+            placed.push(item.id);
+            first ??= entry.id;
+        }
+    }`,
 	),
 	patch(
 		"inbox.js",
@@ -51,8 +82,35 @@ export const INPUT_PATCHES = [
 		`    const entry = await appendInput(tx, conversationId, draft.content, draft.entry, now, queueModes.placeInput);`,
 	),
 	patch(
+		"submissions.js",
+		"store the host's origin only on the queued input",
+		`            items.push({ id, mode, content, ...entry });`,
+		`            if (draft.inputOrigin === undefined) items.push({ id, mode, content, ...entry });
+            else items.push({ id, mode, content, ...entry, inputOrigin: copyJson(draft.inputOrigin) });`,
+	),
+	patch(
 		"types.d.ts",
-		"type the input hook",
+		"type the host's input origin on an input draft",
+		`    readonly entry?: InputEntry;`,
+		`    readonly entry?: InputEntry;
+    readonly inputOrigin?: { person: boolean; device?: { mailbox: boolean } };`,
+	),
+	patch(
+		"inbox.d.ts",
+		"type the stored input origin",
+		`    entry?: JsonRepresentation<InputEntry>;`,
+		`    entry?: JsonRepresentation<InputEntry>;
+    inputOrigin?: InputSubmissionDraft["inputOrigin"];`,
+	),
+	patch(
+		"inbox.d.ts",
+		"import the input draft type for the stored origin",
+		`import type { InputEntry,`,
+		`import type { InputEntry, InputSubmissionDraft,`,
+	),
+	patch(
+		"types.d.ts",
+		"type the input hooks",
 		`    readonly restartLimit?: number;
 };
 /**
@@ -63,6 +121,8 @@ export const INPUT_PATCHES = [
      * appended, so the host may append entries in front of it. It must not read tables.
      */
     readonly placeInput?: (tx: Tx, conversationId: ConversationId, now: number) => Promise<void>;
+    /** Read-only check in the boundary commit. False leaves the input queued. */
+    readonly checkQueuedInput?: (tx: Tx, conversationId: ConversationId, origin: InputSubmissionDraft["inputOrigin"]) => Promise<boolean>;
 };
 /**
  * What a failed run does`,

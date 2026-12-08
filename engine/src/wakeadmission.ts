@@ -1,8 +1,9 @@
 // The transaction-scoped part of wake admission (15.8). Nothing here places input or changes a hold.
 import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { isPutAway } from "./archive.ts";
+import type { FeatureParts } from "./features.ts";
 import { durableProjectAgentIds } from "./projectagents.ts";
-import { admit, wakePastLimit } from "./projectlimits.ts";
+import { admit, limitError, wakePastLimit } from "./projectlimits.ts";
 import { type LimitReading, Projects } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
 import { pathOf, STANDING_UNREADABLE, storedProjectTeamsIn, storedTeamOfAgentIn, teamOf, teamOfConversation, teamsOn, unavailableTeamPlacement } from "./teams.ts";
@@ -89,3 +90,14 @@ export async function wakeAdmissionIn(tx: Tx, conversationId: number, from: Wake
 		agentName: lead, chat: current, parent: null, work: null, title: null, task: "", options: {} }, undefined, { tx, projectId, model, card: confirmed });
 	return result.ok ? standing : { kind: "hold", why: "limit", target, limit: result.limit };
 }
+
+/** Registered in 10(k), after the other input fences. Never resumes a paused lead. */
+export const leadSubmitGate: NonNullable<FeatureParts["submitGate"]> = async (tx, id, from, _kind, phase) => {
+	const queued = phase === "queued";
+	// At acceptance only the project's limit belongs to this rule. Pieces 16, 20 and 21 own the fences before it.
+	if (!queued && from.person) return;
+	const admission = await wakeAdmissionIn(tx, id, from.person ? { person: true } : undefined);
+	if (queued) {
+		if (admission.kind === "hold" || (admission.kind === "lead" && admission.target.conversationId !== id)) return false;
+	} else if (admission.kind === "hold" && admission.why === "limit") throw limitError(admission.limit);
+};

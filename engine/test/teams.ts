@@ -1808,12 +1808,12 @@ class Client extends EngineClient {
 }
 
 /** A document's value as last stored (each write of these is the whole of it, `checkpointWhen`), as text. */
-function storedText(kind: string, folder = home): string | undefined {
+function storedText(kind: string, folder = home, owner?: number): string | undefined {
 	const db = new DatabaseSync(join(folder, "session.sqlite"), { readOnly: true });
 	try {
 		const row = db
-			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
-			.get(JSON.stringify(kind)) as { text: string } | undefined;
+			.prepare("SELECT r.content AS text FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL AND (? IS NULL OR d.owner_id = ?) ORDER BY r.document_id DESC, r.seq DESC LIMIT 1")
+			.get(JSON.stringify(kind), owner ?? null, owner ?? null) as { text: string } | undefined;
 		return row?.text;
 	} finally {
 		db.close();
@@ -2096,11 +2096,14 @@ FEATURES.push((host) => {
 			const work = host.features.flatMap((feature) => feature.tools ?? []).find((tool) => tool.name === "work");
 			if (work !== undefined) parts.teamTools = [{ ...work, description: work.description + " (the test's team variant)" }];
 		},
-		submitGate: async (tx, conversationId, from, kind) => {
-			said({ gate: conversationId, from, kind });
-			said({ retainedIn: conversationId, value: await retainedTeamConversationIn(tx, conversationId) });
-			await mark(tx, conversationId, "gated");
-			return control().gate === conversationId ? "The test's gate refuses this input." : undefined;
+		submitGate: async (tx, conversationId, from, kind, phase) => {
+			if (phase === "accept") {
+				said({ gate: conversationId, from, kind });
+				said({ retainedIn: conversationId, value: await retainedTeamConversationIn(tx, conversationId) });
+			}
+			// Deliberately mark in preflight, too: that commit must never keep a write, even on success.
+			if (phase !== "queued") await mark(tx, conversationId, "gated");
+			return control().gate === conversationId && phase === "accept" ? "The test's gate refuses this input." : undefined;
 		},
 		forkRefusalIn: async (tx, sourceId) => {
 			said({ fork: sourceId });
@@ -2425,10 +2428,13 @@ FEATURES.push((host) => {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { defineTool } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
+import { InboxDoc } from ${JSON.stringify(new URL("./harness/inbox.js", import.meta.resolve("@earendil-works/pi-durable")).href)};
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams, wireWatcher } from ${source("teams.ts")};
 import { wireProjectSpend } from ${source("projectlimits.ts")};
+import { Projects } from ${source("projects.ts")};
+import { leadSubmitGate } from ${source("wakeadmission.ts")};
 import { removeAgentIn } from ${source("projectagents.ts")};
 import { agentRequests } from ${source("agentrequests.ts")};
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
@@ -2447,8 +2453,20 @@ wireWatcher((teamId) => {
 });
 FEATURES.push((host, engine) => {
 	const commit = (edit) => engine.harness().commit(edit, engine.context());
-	let observed, batches;
+	let observed, batches, queuedChecks = 0;
+	const queueGate = Number(process.env.QUEUE_GATE);
+	const queueFile = (name) => join(folder, "queue-" + name);
 	const ops = {
+		inbox: async ({ conversation }) => JSON.stringify(await engine.harness().snapshot(InboxDoc, conversation, engine.context())),
+		queueDirect: async ({ conversation, content, inputOrigin }) => {
+			const chat = await engine.harness().conversation(conversation, engine.context());
+			return (await chat.submit({ type: "input", content, inputOrigin }, engine.context())).id;
+		},
+		queueClock: ({ projectId, at }) => wireProjectSpend(async (_tx, id) => id === projectId && fileClock() >= at ? 2 : 0),
+		queueLimit: ({ projectId, conversation, dailySpend }) => commit(async (tx) => {
+			(await tx.doc(Projects)).projects[projectId].settings.limits.dailySpend = dailySpend;
+			if (dailySpend !== null) (await tx.doc(Library)).conversations[conversation].allowEverything = true;
+		}),
 		observeAgentWrites: () => {
 			batches = [];
 			observed = engine.harness().observeCommits({ advance: ({ changes }) => {
@@ -2563,8 +2581,17 @@ FEATURES.push((host, engine) => {
 		armed: async () => nextFreshAt(),
 	};
 	return {
+		...(queueGate ? { submitGate: async (tx, id, from, kind, phase) => {
+			if (id !== queueGate) return;
+			if (phase === "queued" && existsSync(queueFile("throw")) && ++queuedChecks === 2) throw new Error("The test's queued gate threw.");
+			return leadSubmitGate(tx, id, from, kind, phase);
+		} } : {}),
 		tools: [defineTool({ name: "resolved_test_tools", description: "Read the test conversation's resolved tools.", parameters: obj({}),
-			execute: async (_args, api, context) => ({ output: [{ type: "text", text: JSON.stringify((await api.agent(context)).tools.map((tool) => tool.name)) }] }) })],
+			execute: async (_args, api, context) => {
+				if (existsSync(queueFile("hold"))) writeFileSync(queueFile("waiting"), "");
+				while (existsSync(queueFile("hold"))) await new Promise((resolve) => setTimeout(resolve, 20));
+				return { output: [{ type: "text", text: JSON.stringify((await api.agent(context)).tools.map((tool) => tool.name)) }] };
+			} })],
 		toolNames: () => ["resolved_test_tools"],
 		start: async () => {
 		setInterval(async () => {
@@ -2637,10 +2664,13 @@ FEATURES.push((host, engine) => {
 	mkdirSync(gates);
 	const gate = (name: string) => ({ open: () => writeFileSync(join(gates, name), ""), wait: `until [ -e '${join(gates, name)}' ]; do sleep 0.05; done` });
 	let engine: ChildProcess | undefined;
-	const start = async (preview?: boolean) => {
+	const notApp = join(lead3, "not-app");
+	const queuePeer = standInApp(`#!/bin/sh\nif [ -f ${JSON.stringify(notApp)} ]; then echo '{"app":false,"why":"the test says not the app"}'; else echo '{"app":true,"why":"the stand-in"}'; fi\n`);
+	const start = async (preview?: boolean, queueGate?: number) => {
 		engine = spawn(process.execPath, ["--import", pathToFileURL(preload).href, main], {
 			// The summary gate, closed but for the steps that hold a summary (the demo model then one that thinks).
-			env: { ...env, PI2_HOME: leadHome, LEAD_OPS: lead3, PI2_WAKES_PER_HOUR: "3", PI2_DEMO_COMPACTION_GATE: join(lead3, "summary") },
+			env: { ...env, PI2_HOME: leadHome, LEAD_OPS: lead3, PI2_WAKES_PER_HOUR: "3", PI2_DEMO_COMPACTION_GATE: join(lead3, "summary"),
+				...(queueGate === undefined ? {} : { QUEUE_GATE: String(queueGate), PI2_APP_BUNDLE: queuePeer }) },
 			stdio: ["ignore", "ignore", "inherit"],
 		});
 		const connected = await Lead.connect(engine, leadHome);
@@ -2750,7 +2780,8 @@ FEATURES.push((host, engine) => {
 		await app.call("submit", { id: lc, text: "/slow Take your time." });
 		await app.until("answering", () => app.state(lc)?.busy === true);
 		await refused("Web is answering. Let it finish, or stop it, first.");
-		await app.call("submit", { id: lc, text: "Queued for later.", mode: "followUp" });
+		const ungated = await app.call("submit", { id: lc, text: "Queued for later.", mode: "followUp" });
+		assert.equal(storedText("pi.inbox", leadHome, lc), JSON.stringify([["p", ["items"], 0, 0, [{ id: ungated.submissionId, mode: "followUp", content: "Queued for later." }]]]), "ungated pi.inbox delta bytes are main's");
 		await refused("Send or take back your queued message first.");
 		await app.call("abort", { id: lc });
 		await app.until("idle again", () => app.state(lc)?.busy === false && app.state(lc)?.queued?.length === 0);
@@ -2763,6 +2794,90 @@ FEATURES.push((host, engine) => {
 		await op("set", { teamId: team, fields: {}, unset: ["paused"] });
 		assert.equal((await op("record", { teamId: team })).conversation, lc, "nothing started");
 		step("3: teams.startFresh refused, in this order, while its lead waits on the person, answers, or has a message queued; and for a lead or a conversation not the one confirmed");
+
+		// ---- 10(c): real busy queue, boundary, and restart, with the rule registered only by this fixture.
+		const cutoff = Date.now();
+		const restartQueue = async (gated: boolean) => {
+			app.close();
+			await stop(engine!);
+			app = await start(true, gated ? lc : undefined);
+			if (gated) await op("queueClock", { projectId, at: cutoff });
+			await app.open(lc);
+		};
+		const queueFile = (name: string) => join(lead3, `queue-${name}`);
+		const inbox = () => op("inbox", { conversation: lc });
+		const setTime = (at: number) => writeFileSync(join(lead3, "clock.json"), JSON.stringify({ at }));
+		const status = async (submissionId: number) => (await app.call("submission.get", { id: lc, submissionId })).submission.status;
+		const seenInput = (text: string) => app.items(lc, "user").filter((item) => item.text === text).length;
+		const setFlag = (file: string) => writeFileSync(file, "");
+		const useScript = async (call: (script: Client) => Promise<void>) => {
+			setFlag(notApp);
+			const script = await Client.connect(engine!, leadHome);
+			try { await call(script); } finally { script.close(); rmSync(notApp); }
+		};
+		await restartQueue(true);
+		setTime(cutoff - 1);
+		await op("queueLimit", { projectId, conversation: lc, dailySpend: 1 });
+		setTime(cutoff);
+		await useScript(async (script) => {
+			for (const method of ["submit", "continue"]) await assert.rejects(script.call(method, { id: lc, text: "Not accepted" }), /Past the project's limit:/);
+		});
+		assert.equal(JSON.parse(storedText("pi2.library", leadHome)!).conversations[lc].allowEverything, true, "preflight refused before takeSwitch committed");
+		setTime(cutoff - 1);
+		const held: { id: number; mode: string; content: string; inputOrigin?: unknown }[] = [];
+		setFlag(queueFile("hold"));
+		try {
+			await app.call("submit", { id: lc, text: "/tool resolved_test_tools {}" });
+			await app.until("the boundary is waiting on the tool", () => existsSync(queueFile("waiting")), SOON);
+			await assert.rejects(app.call("continue", { id: lc }), /busy/i);
+			await useScript(async (script) => {
+				for (const mode of ["steer", "followUp"]) {
+					const text = `Held ${mode}`;
+					const { submissionId: id } = await script.call("submit", { id: lc, text, mode, inputOrigin: { person: true }, person: true });
+					assert.equal(await status(id), "queued");
+					held.push({ id, mode, content: text, inputOrigin: { person: false } });
+				}
+			});
+			for (const [content, inputOrigin] of [["Old input", undefined], ["Unreadable origin", { person: true, device: { mailbox: "bad" } }]] as const) {
+				const id = await op("queueDirect", { conversation: lc, content, inputOrigin });
+				held.push({ id, mode: "followUp", content, inputOrigin });
+			}
+			const { submissionId } = await app.call("submit", { id: lc, text: "From the person" });
+			assert.equal(await inbox(), JSON.stringify({ items: [...held, { id: submissionId, mode: "followUp", content: "From the person", inputOrigin: { person: true } }] }), "the inbox stores trusted origin, not request fields");
+			setTime(cutoff);
+			rmSync(queueFile("hold"));
+			await app.until("the admitted sibling answered", () => app.state(lc)?.busy === false && seenInput("From the person") === 1, SOON);
+			for (const { id, content } of held) {
+				assert.equal(await status(id), "queued", `the limit at placement holds: ${content}`);
+				assert.equal(seenInput(content), 0);
+			}
+			assert.equal(await inbox(), JSON.stringify({ items: held }), "held items keep their bytes and order");
+			assert.equal(Object.hasOwn(app.items(lc, "user").find((item) => item.text === "From the person"), "inputOrigin"), false);
+		} finally { rmSync(queueFile("hold"), { force: true }); }
+		await refused("Send or take back your queued message first.");
+		await op("set", { teamId: team, fields: { paused: { at: cutoff, by: "person" } } });
+		const paused = await app.call("submit", { id: lc, text: "Person held by Pause" });
+		assert.equal(await status(paused.submissionId), "queued", "queued person input does not clear Pause");
+		await restartQueue(true);
+		await op("set", { teamId: team, fields: {}, unset: ["paused"] });
+		await app.call("continue", { id: lc });
+		await app.until("stored person origin passed the limit after restart", () => app.state(lc)?.busy === false && seenInput("Person held by Pause") === 1, SOON);
+		assert.equal(await status(paused.submissionId), "done");
+		const stillQueued = JSON.stringify({ items: held });
+		assert.equal(await inbox(), stillQueued, "live Continue after restart cannot lend its origin to queued scripts");
+		setTime(cutoff - 1);
+		setFlag(queueFile("throw"));
+		await assert.rejects(app.call("continue", { id: lc }), { message: "The test's queued gate threw." });
+		assert.equal(await inbox(), stillQueued, "an unexpected throw rolls back placement of the first item too");
+		for (const { id, content } of held) { assert.equal(await status(id), "queued"); assert.equal(seenInput(content), 0); }
+		rmSync(queueFile("throw"));
+		await app.call("continue", { id: lc });
+		await app.until("the previously held queue is answered", () => app.state(lc)?.busy === false && held.every(({ content }) => seenInput(content) === 1), SOON);
+		for (const { id } of held) assert.equal(await status(id), "done");
+		await op("queueLimit", { projectId, dailySpend: null });
+		rmSync(join(lead3, "clock.json"));
+		await restartQueue(false);
+		step("10(c): stored origin, held at a boundary past the limit, and checked again after restart");
 
 		// ---- Pending state survives Start fresh: what the old conversation waits for moves, for a lead
 		const g = gate("sub");

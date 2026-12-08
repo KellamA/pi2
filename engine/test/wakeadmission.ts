@@ -9,7 +9,7 @@ import { Projects } from "../src/projects.ts";
 import { copy } from "../src/reach.ts";
 import { Agents, Library } from "../src/state.ts";
 import { STANDING_UNREADABLE, Teams } from "../src/teams.ts";
-import { wakeAdmissionIn } from "../src/wakeadmission.ts";
+import { leadSubmitGate, wakeAdmissionIn } from "../src/wakeadmission.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamIn, top, withWakeStore } from "./wakefixtures.ts";
 
 async function stateIn(tx: Tx) {
@@ -140,4 +140,32 @@ await withWakeStore(async ({ commit, preview, read }) => {
 	assert.equal(planOnly.limit.limit, "planShare");
 	assert.equal(planOnly.target.conversationId, current);
 	console.log("ok  only the person bypasses project limits; a Run Now receipt covers only its readings");
+
+	const script = { person: false };
+	const mac = { person: true };
+	const gate = (id: number, from: Parameters<typeof leadSubmitGate>[2], phase: Parameters<typeof leadSubmitGate>[4], kind: "submit" | "continue" = "submit") =>
+		commit((tx) => leadSubmitGate(tx, id, from, kind, phase));
+	for (const phase of ["preflight", "accept"] as const) {
+		for (const kind of ["submit", "continue"] as const) await assert.rejects(gate(current, script, phase, kind), (error: Error & { data: { limit: typeof planOnly.limit } }) => {
+			assert.equal(error.message, `Past the project's limit: ${planOnly.limit.reason}. Work already running carries on.`);
+			assert.match(error.data.limit.id, /^[\da-f-]+$/);
+			assert.deepEqual({ ...error.data.limit, id: planOnly.limit.id }, planOnly.limit);
+			return true;
+		});
+	}
+	assert.equal(await gate(current, script, "queued"), false, "placement holds instead of throwing the limit error");
+	for (const from of [mac, { person: true, device: { mailbox: false } }, { person: true, device: { mailbox: true } }]) {
+		assert.equal(await gate(current, from, "accept"), undefined);
+		assert.equal(await gate(current, from, "queued"), undefined, "paired mailbox is the person's for limits, too");
+		assert.equal(await gate(earlier, from, "queued"), false, "even person input cannot be placed at a moved destination");
+	}
+	for (const [reason, change] of [["paused", { paused: { at: 2, by: "person" } }], ["standing", { removedAt: 3 }]] as const) {
+		await commit((tx) => teamIn(tx, ids, change));
+		assert.equal(await gate(current, script, "accept"), undefined, `10(c) does not own the acceptance ${reason} fence`);
+		assert.equal(await gate(current, mac, "queued"), false, `queued live origin does not bypass ${reason}`);
+	}
+	await commit(async (tx) => { await teamIn(tx, ids); (await tx.doc(Teams)).preview = { on: false, at: 4 }; });
+	assert.equal(await gate(current, script, "accept"), undefined, "21 owns the preview refusal");
+	assert.equal(await gate(current, mac, "queued"), false, "queued input cannot cross the preview fence");
+	console.log("ok  lead submit gate limits acceptance, and holds placement without resuming or rerouting");
 });
