@@ -434,6 +434,36 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	step("the worktree pi² made for a conversation is its folder and its sub-chats', and no other conversation's");
 }
 
+{
+	// A conversation's folder in one of pi²'s managed worktrees, as given, that is a link to a folder outside them (a
+	// checkout's subfolder that is a link on its branch, #1464): never offered, to the picker nor in a commit. A link
+	// elsewhere is followed, and its folder offered.
+	const lent = join(work, "lent");
+	const [outsideFolder, elsewhere] = [join(lent, "outside"), join(lent, "elsewhere")];
+	mkdirSync(outsideFolder, { recursive: true });
+	mkdirSync(elsewhere);
+	const checkout = join(standHome, "worktrees", "repo-2", "branch");
+	mkdirSync(checkout, { recursive: true });
+	symlinkSync(outsideFolder, join(checkout, "linked"));
+	symlinkSync(elsewhere, join(lent, "to-elsewhere"));
+	const cwds: Record<string, string> = { "1": join(checkout, "linked"), "2": join(lent, "to-elsewhere") };
+	const conversations = { "1": { title: "", createdAt: 0, updatedAt: 20, access: "read" }, "2": { title: "", createdAt: 0, updatedAt: 10, access: "read" } };
+	const stand = {
+		home: standHome,
+		agents: () => ({}),
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({ snapshot: async (_doc: unknown, id: number) => ({ cwd: cwds[String(id)] }) }),
+	} as unknown as Engine;
+	const tx = {
+		doc: async (definition: unknown, id?: number) =>
+			definition === Projects ? { projects: {} } : definition === Agents ? { agents: {} } : definition === Library ? { conversations } : { cwd: cwds[String(id)] },
+	} as unknown as Tx;
+	assert.deepEqual((await offeredFolders(stand)).map((folder) => folder.path), [elsewhere], "what a phone is sent");
+	assert.deepEqual([...(await offeredIn(tx, standHome))], [elsewhere], "what is offered in a commit");
+	step("a folder in one of pi²'s managed worktrees that is a link out is not offered, to the picker nor in a commit");
+}
+
 // ---- A real engine
 
 const repo = join(work, "repo");
