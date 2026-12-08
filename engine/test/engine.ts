@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { identifyModelCalls, replayModelCalls } from "../src/modelcalls.ts";
 import { scratchFolder } from "../src/scratch.ts";
 import { dayKey } from "../src/projectspend.ts";
 import { newestOnly } from "../src/providers.ts";
@@ -230,6 +232,21 @@ try {
 	await assert.rejects(client.call("test-copy.fill", { entries: 600 }), /Unknown method: test-copy\.fill/);
 	await assert.rejects(client.call("test-copy.answerer", { key: "" }), /Unknown method: test-copy\.answerer/, "only a test copy's engine has a key");
 	await assert.rejects(client.call("test-copy.fillProject", {}), /Unknown method: test-copy\.fillProject/);
+
+	// A Responses function call's wire ID also carries its item ID; that association must survive replay.
+	{
+		const wire = "call_for_output|fc_for_reasoning";
+		const call = fauxToolCall("read", {}, { id: wire });
+		const answer = fauxAssistantMessage(call, { stopReason: "toolUse" });
+		identifyModelCalls(answer);
+		const stored = answer.content[0]!;
+		assert.ok(stored.type === "toolCall" && stored.id !== wire);
+		const outgoing = replayModelCalls([answer, { role: "toolResult", toolName: "read", toolCallId: stored.id, content: [], timestamp: 1, isError: false }]);
+		assert.deepEqual((outgoing[0] as typeof answer).content, [fauxToolCall("read", {}, { id: wire })]);
+		assert.equal(outgoing[1]?.role === "toolResult" && outgoing[1].toolCallId, wire);
+		assert.notEqual(stored.id, wire, "only the outbound copy uses the provider ID");
+		step("model call identity is independent of the provider's ID, which stays paired on the wire");
+	}
 
 	// ---- Conversations and the demo model
 	const { id: a } = await client.call("conversation.create");

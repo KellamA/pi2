@@ -39,6 +39,7 @@ import { runOffThread } from "./offthread.ts";
 import { wireWorkState } from "./orchestrator.ts";
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
+import { isPutAway } from "./archive.ts";
 import { Library } from "./state.ts";
 import {
 	type Call,
@@ -1129,6 +1130,13 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		const live = (await tx.doc(Projects)).projects[project.id];
 		if (live?.repository == null || live.deletedAt !== undefined || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
 		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+		if (by.kind === "agent") {
+			const meta = (await tx.doc(Library)).conversations[String(by.conversationId)];
+			// Archive and Delete abort the conversation before marking it put away.
+			if (isPutAway(meta) || (call !== undefined && (await tx.task(call.api.taskId))?.abortRequested === true)) {
+				throw new Error("Use work from a current conversation in this project.");
+			}
+		}
 	};
 	await readMirror();
 	const resuming = Object.values(intentsOf(project)).some((intent) => intent.args.call === keys.call);
