@@ -4116,7 +4116,11 @@ FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piec
 	);
 	// A connection the engine does not take for the app's while this file is there: an ordinary local connection (#1485).
 	const notTheApp = join(teamsHome, "not-the-app");
-	const itsPeer = standInApp(`#!/bin/sh\nif [ -f ${JSON.stringify(notTheApp)} ]; then echo '{"app":false,"why":"the test says not the app"}'; else echo '{"app":true,"why":"the stand-in"}'; fi\n`);
+	// Each time it is asked it says so in `peerAsked`, and it answers only once `peerHeld` is gone (#1485).
+	const peerAsked = join(teamsHome, "peer-asked");
+	const peerHeld = join(teamsHome, "peer-held");
+	const itsPeer = standInApp(`#!/bin/sh\necho asked >> ${JSON.stringify(peerAsked)}\nwhile [ -f ${JSON.stringify(peerHeld)} ]; do sleep 0.05; done\nif [ -f ${JSON.stringify(notTheApp)} ]; then echo '{"app":false,"why":"the test says not the app"}'; else echo '{"app":true,"why":"the stand-in"}'; fi\n`);
+	const timesAsked = () => (existsSync(peerAsked) ? readFileSync(peerAsked, "utf8").split("\n").filter(Boolean).length : 0);
 	const lastGate = () => (existsSync(gates) ? JSON.parse(readFileSync(gates, "utf8").trim().split("\n").at(-1)!) : undefined);
 	const itsRemotes: Remote[] = [];
 	const itsServer = createServer((socket) => itsRemotes.push(new Remote(socket)));
@@ -4363,7 +4367,11 @@ FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piec
 			await ordinary.call("conversation.open", { id: teamChat });
 			await itsMac.call("submit", { id: teamChat, text: "/tool team {}" });
 			const teamResult = (items: any[] | undefined) => items?.find((item) => item.kind === "tool" && item.name === "team");
-			const onMac = await itsMac.until("the team result on the Mac", () => teamResult(itsMac.conversations.get(teamChat)?.items));
+			// Sent first without the slot, while the engine asks whether this connection is the app's, then the list again whole.
+			const onMac = await itsMac.until("the team result on the Mac, whole", () => {
+				const one = teamResult(itsMac.conversations.get(teamChat)?.items);
+				return one?.details !== null && one?.details !== undefined ? one : undefined;
+			});
 			assert.deepEqual(onMac.details, { handoff: "h1", message: "m1" }, "the Mac's app: the slot as it is");
 			const onOrdinary = await ordinary.until("the team result on an ordinary connection", () => teamResult(ordinary.conversations.get(teamChat)?.items));
 			const onPhone = await until("the team result on the phone", () => teamResult((third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.event === "conversation" && line.id === teamChat).flatMap((line: any) => line.items)), { over: ended });
@@ -4377,6 +4385,43 @@ FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piec
 			rmSync(notTheApp, { force: true });
 		}
 		step("teams from a phone: a slot teams add to a transcript entry reaches the Mac's app as it is, and neither the phone, with no piece's registration, nor an ordinary local connection");
+
+		// No open waits on the app check where there is nothing to leave out (#1485): with pi2-peer held, a new ordinary
+		// connection opens a conversation of a project with no teams and one of a project whose teams the preview leaves off,
+		// and is sent their entries, the check never started for it; an entry with a slot is then sent it without the slot
+		// while its check is held.
+		const { id: flatProject } = await itsMac.call("projects.create", { folder: null });
+		const flatAgent = (await itsMac.call("projects.addAgent", { projectId: flatProject, template: "forge" })).id as string;
+		const { id: flatChat } = await itsMac.call("conversation.create", { agentId: flatAgent });
+		const { id: offChat } = await itsMac.call("conversation.create", { agentId: forge });
+		assert.equal((await itsMac.call("teams.list")).preview, false, "the preview off");
+		for (const chat of [flatChat, offChat]) {
+			await itsMac.call("conversation.open", { id: chat });
+			await itsMac.call("submit", { id: chat, text: "Hello" });
+			await itsMac.until("its answer", () => itsMac.conversations.get(chat)?.items.some((item: any) => item.kind === "assistant") && !itsMac.conversations.get(chat).state.busy);
+		}
+		writeFileSync(notTheApp, "");
+		writeFileSync(peerHeld, "");
+		const cold = await EngineClient.connect(child!, teamsHome);
+		try {
+			const askedBefore = timesAsked();
+			for (const chat of [flatChat, offChat]) {
+				assert.deepEqual(await cold.call("conversation.open", { id: chat }), {});
+				const items = await cold.until("its entries", () => cold.conversations.get(chat)?.items.length > 0 && cold.conversations.get(chat).items);
+				assert.deepEqual(items.map((item: any) => item.kind), ["user", "assistant"]);
+			}
+			assert.equal(timesAsked(), askedBefore, "pi2-peer never asked for an open with nothing to leave out");
+			await cold.call("conversation.open", { id: teamChat });
+			const held = await cold.until("the team result, the check held", () => cold.conversations.get(teamChat)?.items.find((item: any) => item.kind === "tool" && item.name === "team"));
+			assert.equal(held.details, null, "while the check is held, the entry goes without its slot");
+			await until("the check asked", () => timesAsked() > askedBefore || undefined, { over: ended });
+			assert.equal(timesAsked(), askedBefore + 1, "the check asked once, for the entry with a slot");
+		} finally {
+			cold.close();
+			rmSync(peerHeld, { force: true });
+			rmSync(notTheApp, { force: true });
+		}
+		step("teams from a phone: an ordinary connection's open of a conversation with nothing to leave out never waits on the app check; an entry with a slot goes without it while the check is held");
 	} finally {
 		await stopIt();
 		itsServer.close();
