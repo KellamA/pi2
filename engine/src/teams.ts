@@ -34,7 +34,7 @@ import { defineDoc } from "@earendil-works/pi-durable";
 import type { Engine, Feature } from "./features.ts";
 import type { Host } from "./extensions.ts";
 import { addNews, allProjects, type News, type Project, Projects, type ProjectsDoc, SWITCH_NAMES, type SwitchName } from "./projects.ts";
-import { type AgentProfile, Agents, Library, type Meta, runsAs } from "./state.ts";
+import { type AgentProfile, Agents, Library, type Meta, runsAs, scheduleRunsAs } from "./state.ts";
 
 // ---- The document (15.3)
 
@@ -349,6 +349,26 @@ export async function leadOf(agentId: string, tx?: Tx): Promise<string | undefin
 		if (team !== undefined) return team.id;
 	}
 	return undefined;
+}
+
+/** Part 10(k)'s schedule gate. Before the ask it routes only; the save reads standing again in its own commit. */
+export async function scheduleLead(schedule: Parameters<typeof scheduleRunsAs>[0], tx?: Tx): Promise<string | undefined> {
+	const view = await viewOf(tx, { agents: true });
+	const id = scheduleRunsAs(schedule, view.agents, (project) => project !== undefined && view.projects[project]?.deletedAt !== undefined);
+	const agent = view.agents[id];
+	const project = agent?.projectId;
+	if (project === undefined || agent?.removedAt !== undefined || !Object.hasOwn(view.projects, project) || view.projects[project]!.deletedAt !== undefined) return;
+	if (standingUnreadable(view.teams, project, id)) throw new Error(STANDING_UNREADABLE);
+	if (view.teams.preview?.on !== true) return;
+	const entry = view.teams.projects[project];
+	const team = live(entry).find((one) => one.lead === id);
+	if (team === undefined) return;
+	let lineage: string[];
+	try { lineage = path(view, team.id); }
+	catch { throw new Error(STANDING_UNREADABLE); }
+	const [root, ...under] = lineage;
+	if (root !== project || under.some((member) => entry?.teams[member]?.projectId !== project)) throw new Error(STANDING_UNREADABLE);
+	return under.slice(0, -1).every((member) => entry?.teams[member]?.removedAt === undefined) ? team.id : undefined;
 }
 
 /**

@@ -6,14 +6,26 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock as testMock } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
+import { BACKGROUND_CONTEXT as scheduleContext, withAbortSignal } from "@earendil-works/chord/context";
+import type { Tx } from "@earendil-works/pi-durable";
 import type { Message, Model, SimpleStreamOptions, ToolResultMessage } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
 import { identifyModelCalls, replayModelCalls } from "../src/modelcalls.ts";
+import { claim, needs } from "../src/needs.ts";
+import { projects } from "../src/projects.ts";
+import { Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
+import { selfSchedule } from "../src/selfschedule.ts";
+import { Agents, ALLOWED_BY_EVERYTHING, Inbox } from "../src/state.ts";
+import { scheduleLead, Teams, teams } from "../src/teams.ts";
+import { lead, otherTeam, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 import { scratchFolder } from "../src/scratch.ts";
 import { dayKey } from "../src/projectspend.ts";
 import { newestOnly } from "../src/providers.ts";
@@ -175,6 +187,140 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
+
+// The real schedule_task and claim, with the part (k) gate wired only inside this fixture.
+await withWakeStore(async ({ read, commit, restart, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	const profiles = (await read().snapshot(Agents, scheduleContext))!.agents;
+	const agent = { ...profiles[lead]!, schedule: { enabled: true } };
+	let unasked = false;
+	let unaskedReads = 0;
+	let inbox = new Inbox(async () => { unaskedReads++; return unasked; });
+	const host = { get inbox() { return inbox; }, agentOf: () => agent } as unknown as Host;
+	const engine = { harness: read, context: () => scheduleContext, agents: () => profiles, broadcast() {}, log() {} } as unknown as Engine;
+	async function load() {
+		await projects(host, engine).start!();
+		await teams(host, engine).start!();
+		needs(host, engine);
+	}
+	await load();
+	const execute = selfSchedule(host, engine).tools!.find((tool) => tool.name === "schedule_task")!.execute!;
+	const args = { title: "Check", prompt: "Work", repeat: "interval", minutes: 15 };
+	const inspect = async () => (await read().snapshot(Schedules, scheduleContext))!;
+	const memo = new Map<string, unknown>();
+	let beforeSave: (() => Promise<void>) | undefined;
+	const api = {
+		taskId: "ask", callId: "call", conversationId: 3,
+		memo: async (name: string, ...values: unknown[]) => {
+			if (values.length === 2) memo.set(name, values[0]);
+			return memo.get(name);
+		},
+		snapshot: read().snapshot.bind(read()),
+		commit: async <T>(fn: (tx: Tx) => Promise<T>) => { await beforeSave?.(); return commit(fn); },
+	} as unknown as Parameters<typeof execute>[1];
+	const answer = (decision: "once" | "deny") => claim("ask", { kind: "approval", decision });
+	let now = 1000;
+	const tz = process.env.TZ;
+	process.env.TZ = "UTC";
+	testMock.method(Date, "now", () => now);
+	testMock.method(Math, "random", () => 0);
+	let unwire: (() => void) | undefined;
+	const ask = async (ctx = scheduleContext) => {
+		let show!: () => void;
+		const shown = new Promise<void>((resolve) => { show = resolve; });
+		inbox.onChange = () => { if (inbox.get("ask") !== undefined) show(); };
+		const result = Promise.resolve(execute(args, api, ctx));
+		await Promise.race([shown, result.then(() => assert.fail("a person-only schedule must wait, even with Allow everything on"))]);
+		return { result, item: inbox.get("ask")! };
+	};
+	try {
+		const bytes = '{"id":"ask","kind":"approval","conversationId":3,"callId":"call","tool":"schedule_task","arguments":{"title":"Check","prompt":"Work","repeat":"interval","minutes":15},"question":"test-lead wants to schedule “Check”: every 15 minutes, first run Thursday 1 January at 00:15 — Work","when":"Every 15 minutes, first run Thursday 1 January at 00:15","createdAt":1000}';
+		const ordinary = await ask();
+		assert.equal(JSON.stringify(ordinary.item), bytes, "ungated waiting item's bytes are main's");
+		await answer("once");
+		await ordinary.result;
+		assert.equal(JSON.stringify(await inspect()), '{"schedules":{"srs0":{"id":"srs0","title":"Check","agentId":"test-lead","prompt":"Work","repeat":{"kind":"interval","minutes":15},"enabled":true,"nextRunAt":901000,"lastRunAt":null,"lastConversationId":null,"pending":null,"createdAt":1000,"createdBy":{"agentId":"test-lead","conversationId":3}}}}', "ungated schedule_task keeps main's stored bytes");
+		unasked = true;
+		now++;
+		memo.clear();
+		await execute(args, api, scheduleContext);
+		assert.equal(memo.get(ALLOWED_BY_EVERYTHING), true, "Allow everything still answers an ordinary schedule_task");
+		assert.equal(Object.hasOwn((await inspect()).schedules.srt0!, "lead"), false);
+
+		await commit(async (tx) => { delete (await tx.doc(Schedules)).schedules.srs0; });
+		memo.clear();
+		now = 1000;
+		unwire = wireScheduleLeadGate(scheduleLead);
+		const before = unaskedReads;
+		const first = await ask();
+		assert.equal(unaskedReads, before, "a lead's ask never consults Allow everything");
+		assert.equal(JSON.stringify(first.item), bytes, "a lead's approval item has exactly the same wire bytes");
+		await answer("deny");
+		assert.equal((await first.result)?.isError, true);
+		assert.equal(inbox.personApproved(first.item), false, "deny leaves no receipt");
+		assert.equal((await inspect()).schedules.srs0, undefined);
+
+		const bare = testMock.method(inbox, "ask", async () => "once");
+		const refused = await execute(args, api, scheduleContext);
+		bare.mock.restore();
+		assert.deepEqual(refused?.output, [{ type: "text", text: "Only the person can approve a lead's schedule. Nothing was scheduled." }], "a positive answer without an exact receipt does not save");
+		assert.equal((await inspect()).schedules.srs0, undefined);
+
+		const drift = await ask();
+		const move = (from: string, to: string) => commit(async (tx) => {
+			const entry = (await tx.doc(Teams)).projects[projectId]!;
+			entry.teams[to] = { ...entry.teams[from]!, id: to };
+			delete entry.teams[from];
+			entry.members![lead] = to;
+		});
+		beforeSave = () => move(team, otherTeam);
+		await answer("once");
+		assert.deepEqual((await drift.result)?.output, [{ type: "text", text: "The team changed while you were waiting for approval. Nothing was scheduled. Ask again." }], "standing that changes after approval but before the commit refuses the save");
+		assert.equal((await inspect()).schedules.srs0, undefined);
+		beforeSave = undefined;
+		await move(otherTeam, team);
+		await load();
+
+		const controller = new AbortController();
+		const cut = await ask(withAbortSignal(controller.signal, scheduleContext));
+		controller.abort();
+		await assert.rejects(cut.result);
+		inbox = new Inbox(async () => true);
+		await restart();
+		await load();
+		api.snapshot = read().snapshot.bind(read());
+		const reasked = await ask();
+		assert.notEqual(reasked.item, cut.item, "an interrupted ask is asked again after restart");
+		await answer("once");
+		await reasked.result;
+		assert.equal(inbox.personApproved(drift.item), false, "a receipt cannot be read from another Inbox");
+		assert.equal(inbox.personApproved({ ...reasked.item }), false, "a copy with the same task id has no receipt");
+		assert.equal((await inspect()).schedules.srs0!.lead, team, "the exact person's approval stamps the schedule");
+		const saved = JSON.stringify(await inspect());
+		await execute(args, api, scheduleContext);
+		assert.equal(JSON.stringify(await inspect()), saved, "replay of a saved call does not ask or create another row");
+
+		const previewIn = (on: boolean) => commit(async (tx) => { (await tx.doc(Teams)).preview!.on = on; });
+		await previewIn(false);
+		await load();
+		memo.clear();
+		now = 1002;
+		inbox = new Inbox();
+		const worker = await ask();
+		beforeSave = () => previewIn(true);
+		await answer("once");
+		assert.equal((await worker.result)?.isError, undefined);
+		assert.equal(Object.hasOwn((await inspect()).schedules.sru0!, "lead"), false, "a schedule routed as ordinary stays unstamped if standing changes before save");
+	} finally {
+		unwire?.();
+		testMock.restoreAll();
+		if (tz === undefined) delete process.env.TZ;
+		else process.env.TZ = tz;
+	}
+});
+step("lead schedule_task: legacy bytes, person-only ask and exact receipt, commit-time standing, re-ask and replay");
 
 // A minimal OpenAI-compatible server: lists one model and streams a fixed answer.
 let seenAuthorization: string | undefined;

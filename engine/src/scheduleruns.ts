@@ -11,7 +11,7 @@ import { agents } from "./indexes.ts";
 import { PROJECT_ARCHIVED, PROJECT_DELETED, Projects, refuseStartWith, startWithRefusal } from "./projects.ts";
 import { checkPersonStart, type Params, startConfirmation, text } from "./requests.ts";
 import { RequestError } from "./requesterror.ts";
-import { nextRun, type Schedule, Schedules, validateRepeat } from "./schedules.ts";
+import { nextRun, type Schedule, scheduleLeadGate, Schedules, validateRepeat } from "./schedules.ts";
 import { type AgentProfile, Agents, Library, type ModelRef, projectFrom, scheduleRunsAs } from "./state.ts";
 import { overBudget } from "./usage.ts";
 
@@ -221,6 +221,10 @@ export const scheduleRequests: Record<string, (params: Params) => Promise<unknow
 			const agent = (await tx.doc(Agents)).agents[schedule.agentId];
 			if (agent === undefined) throw new Error("Choose an agent");
 			if (agent.projectId !== undefined && startWithRefusal(agent, (await tx.doc(Projects)).projects) === PROJECT_DELETED) throw new Error(PROJECT_DELETED);
+			if (scheduleLeadGate !== undefined) {
+				const lead = await scheduleLeadGate(schedule, tx);
+				if (lead !== undefined) schedule.lead = lead;
+			}
 			(await tx.doc(Schedules)).schedules[id] = schedule;
 		}, context);
 		return { id };

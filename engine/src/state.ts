@@ -181,9 +181,9 @@ export type Meta = {
  * deleted; else its `agentId`. A deleted project's own conversations keep their own
  * agent; only carried conversations fall back to a template (3.6). Every lookup goes through this or `agentOf`.
  */
-export function runsAs(meta: Meta | undefined, agents: Record<string, AgentProfile>): string | undefined {
+export function runsAs(meta: Meta | undefined, agents: Record<string, AgentProfile>, deleted = projectDeleted): string | undefined {
 	const copy = meta?.projectAgentId === undefined ? undefined : agents[meta.projectAgentId];
-	if (copy !== undefined && copy.removedAt === undefined && !projectDeleted(meta!.projectId) && !projectDeleted(copy.projectId)) return meta!.projectAgentId;
+	if (copy !== undefined && copy.removedAt === undefined && !deleted(meta!.projectId) && !deleted(copy.projectId)) return meta!.projectAgentId;
 	return meta?.agentId;
 }
 
@@ -191,9 +191,9 @@ export function runsAs(meta: Meta | undefined, agents: Record<string, AgentProfi
  * The agent a schedule runs as (docs/projects.md, 3.13): by `runsAs`'s rule, the project's copy it was carried to while
  * that copy can still be used; else its own agent.
  */
-export function scheduleRunsAs(schedule: { agentId: string; projectAgentId?: string }, agents: Record<string, AgentProfile>): string {
+export function scheduleRunsAs(schedule: { agentId: string; projectAgentId?: string }, agents: Record<string, AgentProfile>, deleted = projectDeleted): string {
 	const copy = schedule.projectAgentId === undefined ? undefined : agents[schedule.projectAgentId];
-	return runsAs({ agentId: schedule.agentId, projectAgentId: schedule.projectAgentId, projectId: copy?.projectId } as Meta, agents) ?? schedule.agentId;
+	return runsAs({ agentId: schedule.agentId, projectAgentId: schedule.projectAgentId, projectId: copy?.projectId } as Meta, agents, deleted) ?? schedule.agentId;
 }
 
 /**
@@ -326,7 +326,8 @@ export const ALLOWED_BY_EVERYTHING = "pi2.allowedByEverything";
  * Harness runs that code again, so the item reappears; nothing here needs to be stored.
  */
 export class Inbox {
-	readonly #waiting = new Map<string, { item: InboxItem; resolve: (answer: string) => void }>();
+	readonly #waiting = new Map<string, { item: InboxItem; resolve: (answer: string) => void; personOnly?: true }>();
+	readonly #personApprovals = new WeakSet<InboxItem>();
 	readonly #unasked: (conversationId: number) => Promise<boolean>;
 	onChange: () => void = () => {};
 
@@ -342,16 +343,16 @@ export class Inbox {
 	 * Show `item` and wait for the person. Rejects when the run is stopped. An approval in a conversation that allows
 	 * everything is answered "once" at once, without being shown: allowed this time, with nothing remembered (no rule,
 	 * no "always"), so turning the switch off later leaves nothing behind. A question is always asked, and so is an
-	 * approval a project's switch asks for (`projectSwitch`): the switch is the person's newer, narrower choice.
+	 * approval a project's switch asks for (`projectSwitch`), or one the caller marks `personOnly`.
 	 */
-	async ask(item: InboxItem, api: Pick<HookApi, "memo">, context: Context): Promise<string> {
-		if (item.kind === "approval" && item.projectSwitch === undefined && (await this.#unasked(item.conversationId))) {
+	async ask(item: InboxItem, api: Pick<HookApi, "memo">, context: Context, options?: { personOnly: true }): Promise<string> {
+		if (item.kind === "approval" && item.projectSwitch === undefined && options?.personOnly !== true && (await this.#unasked(item.conversationId))) {
 			await api.memo(ALLOWED_BY_EVERYTHING, true, context);
 			return "once";
 		}
 		let resolve!: (answer: string) => void;
 		const answer = new Promise<string>((given) => (resolve = given));
-		this.#waiting.set(item.id, { item, resolve });
+		this.#waiting.set(item.id, options?.personOnly === true ? { item, resolve, personOnly: true } : { item, resolve });
 		this.onChange();
 		try {
 			return await awaitWithContext(answer, context);
@@ -371,8 +372,15 @@ export class Inbox {
 		if (waiting === undefined) return undefined;
 		const value = answerOf(waiting.item);
 		this.#waiting.delete(id);
+		// Who may reach take is mayAnswer's and the device table's to decide.
+		if (waiting.personOnly === true && waiting.item.kind === "approval" && (value === "once" || value === "always")) this.#personApprovals.add(waiting.item);
 		waiting.resolve(value);
 		return waiting.item;
+	}
+
+	/** Proof of a positive answer to this exact person-only ask, not just a decision string or matching id. */
+	personApproved(item: InboxItem): boolean {
+		return this.#personApprovals.has(item);
 	}
 
 	answer(id: string, value: string): boolean {
