@@ -46,8 +46,22 @@ function drift(wake: WakeUp): RunRefusal {
 	return refuse("changed");
 }
 
-async function launchIn(tx: Tx, req: RunRequest, hasSlots: boolean, ticket?: RunTicket) {
-	try {
+type Commit = <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
+type Active = { ticket: RunTicket; req: RunRequest; bound: BoundWake; abort: AbortController; claimed: boolean };
+const kindUnavailable = Symbol("wake-up kind unavailable");
+
+/** One runner for the engine's exclusively owned store. Change, launch, and completion share its gate. */
+export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapshot(token: typeof Slots): Promise<Readonly<SlotsDoc> | undefined> }, log: (line: string) => void,
+	completeIn?: (tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin) => Promise<void>) {
+	const active = new Map<string, Active>();
+	async function checked<T>(id: string, work: () => Promise<T>): Promise<T | RunRefusal> {
+		try { return await work(); }
+		catch (error) {
+			if (error !== kindUnavailable) log(`Wake-up ${id} could not be checked.`);
+			return refuse("unavailable");
+		}
+	}
+	async function launchIn(tx: Tx, req: RunRequest, hasSlots: boolean, ticket?: RunTicket) {
 		const wake = (await tx.doc(Wakeups)).items[req.id];
 		if (wake === undefined || wake.projectId !== req.projectId || wake.team !== req.team) return refuse("standing");
 		const { preview, entry } = await storedProjectTeamsIn(tx, wake.projectId);
@@ -65,31 +79,27 @@ async function launchIn(tx: Tx, req: RunRequest, hasSlots: boolean, ticket?: Run
 		if (admission.kind === "hold") return { ok: false, why: "limit", limit: admission.limit } as const;
 		const slots = hasSlots ? (await tx.doc(Slots)).items : undefined;
 		const slot = slots?.[wake.id];
-		if (ticket ? slot?.owner !== incarnation || slot.phase !== "reserved" || !matches(slot.ticket, ticket) : slot !== undefined) {
-			return refuse(ticket ? "changed" : "running");
+		if (ticket) {
+			if (slot?.owner !== incarnation || slot.phase !== "reserved" || !matches(slot.ticket, ticket)) return refuse("changed");
+		} else if (slot) {
+			if (slot.owner !== incarnation || active.has(slot.ticket.runId)) return refuse("running");
+			delete slots![wake.id]; // A failed release from this engine, not another live reservation.
 		}
 		const kind = wakeKind(wake.kind);
 		if (kind === undefined) return refuse("unavailable");
 		const { allowed } = wake;
-		if (allowed.revision !== wake.revision || allowed.shown !== shownOf(wake)) return ticket ? refuse("changed") : drift(wake);
-		await kind.check(tx, copy(wake.spec), admission.target);
-		const bound = await kind.binding(tx, copy(wake.spec), admission.target);
-		if (bound.digest !== allowed.binding) return ticket ? refuse("changed") : drift(wake);
+		if (allowed.revision !== wake.revision) return ticket ? refuse("changed") : drift(wake);
+		if (allowed.shown !== shownOf(wake)) return drift(wake);
+		const spec = copy(wake.spec);
+		try { await kind.check(tx, spec, admission.target); } catch { throw kindUnavailable; }
+		const bindingSpec = copy(wake.spec);
+		let bound: BoundWake;
+		try { bound = await kind.binding(tx, bindingSpec, admission.target); } catch { throw kindUnavailable; }
+		if (bound.digest !== allowed.binding) return drift(wake);
 		if (ticket && bound.digest !== ticket.binding) return refuse("changed");
 		if (overBudget()) return refuse("budget");
 		return { ok: true, wake, kind, bound, slots } as const;
-	} catch {
-		return refuse("unavailable");
 	}
-}
-
-type Commit = <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
-type Active = { ticket: RunTicket; req: RunRequest; bound: BoundWake; abort: AbortController; claimed: boolean };
-
-/** One runner for the engine's exclusively owned store. Change, launch, and completion share its gate. */
-export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapshot(token: typeof Slots): Promise<Readonly<SlotsDoc> | undefined> }, log: (line: string) => void,
-	completeIn?: (tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin) => Promise<void>) {
-	const active = new Map<string, Active>();
 	let tail = Promise.resolve(), stopped = false;
 	function serial<T>(fn: () => Promise<T>): Promise<T> {
 		const next = tail.then(fn);
@@ -97,21 +107,26 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		return next;
 	}
 	async function finish(run: Active, outcome?: RunOutcome) {
-		await commit(async (tx) => {
+		const release = (result?: RunOutcome) => commit(async (tx) => {
 			const { items } = await tx.doc(Slots);
 			const slot = items[run.ticket.id];
 			if (slot?.owner !== incarnation || !matches(slot.ticket, run.ticket)) return;
-			if (outcome) await completeIn?.(tx, run.ticket, outcome, run.req.now?.from);
+			if (result) await completeIn?.(tx, run.ticket, result, run.req.now?.from);
 			delete items[run.ticket.id];
 		});
-		active.delete(run.ticket.runId);
+		const failed = () => log(`Wake-up ${run.ticket.id} could not record its run.`);
+		try { await release(outcome); }
+		catch {
+			failed();
+			if (outcome) { try { await release(); } catch { failed(); } }
+		} finally { active.delete(run.ticket.runId); }
 	}
 	async function cancel(runs: Active[]) {
 		for (const run of runs) run.abort.abort();
-		for (const run of runs) if (!run.claimed) await finish(run, { kind: "aborted" });
+		for (const run of runs) if (!run.claimed) await finish(run);
 	}
 	return {
-		reserve: (request: RunRequest) => serial(async () => {
+		reserve: (request: RunRequest) => serial(() => checked(request.id, async () => {
 			if (stopped) return refuse("unavailable");
 			const req = { ...request, now: request.now && { ...request.now, from: copy(request.now.from) } };
 			// tx.doc materializes an absent document, even on a read. Only a reservation may create this one.
@@ -130,23 +145,23 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			const { ticket, bound } = prepared;
 			active.set(ticket.runId, { ticket, bound, req, abort: new AbortController(), claimed: false });
 			return { ok: true, ticket } as const;
-		}),
+		})),
 		async dispatch(ticket: RunTicket): Promise<{ ok: true } | RunRefusal> {
 			const start = await serial(async () => {
 				const run = active.get(ticket.runId);
 				if (!run || !matches(run.ticket, ticket)) return refuse("changed");
 				if (run.claimed) return refuse("running");
-				if (stopped) { await finish(run, { kind: "aborted" }); return refuse("unavailable"); }
-				const claim = await commit(async (tx) => {
+				if (stopped) { await finish(run); return refuse("unavailable"); }
+				const claim = await checked(run.ticket.id, () => commit(async (tx) => {
 					const ready = await launchIn(tx, run.req, true, run.ticket);
 					if (!ready.ok) return ready;
 					ready.slots![ticket.id]!.phase = "claimed";
 					return { ok: true, kind: ready.kind, generation: ready.wake.generation } as const;
-				});
+				}));
 				if (!claim.ok) { await finish(run); return claim; }
 				// No yield between this gate and invocation. Claim's generation stays current under serial().
 				if (stopped || run.abort.signal.aborted || claim.generation !== run.ticket.generation) {
-					await finish(run, { kind: "aborted" });
+					await finish(run);
 					return refuse("changed");
 				}
 				run.claimed = true;
