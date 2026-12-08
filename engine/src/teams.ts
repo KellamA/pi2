@@ -363,12 +363,13 @@ export async function scheduleLead(schedule: Parameters<typeof scheduleRunsAs>[0
 	const entry = view.teams.projects[project];
 	const team = live(entry).find((one) => one.lead === id);
 	if (team === undefined) return;
+	if (team.id === project) throw new Error(STANDING_UNREADABLE);
 	let lineage: string[];
 	try { lineage = path(view, team.id); }
 	catch { throw new Error(STANDING_UNREADABLE); }
 	const [root, ...under] = lineage;
 	if (root !== project || under.some((member) => entry?.teams[member]?.projectId !== project)) throw new Error(STANDING_UNREADABLE);
-	return under.slice(0, -1).every((member) => entry?.teams[member]?.removedAt === undefined) ? team.id : undefined;
+	return teamSeen(view, team.id) ? team.id : undefined;
 }
 
 /**

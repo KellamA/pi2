@@ -223,7 +223,8 @@ export const scheduleRequests: Record<string, (params: Params) => Promise<unknow
 			if (agent.projectId !== undefined && startWithRefusal(agent, (await tx.doc(Projects)).projects) === PROJECT_DELETED) throw new Error(PROJECT_DELETED);
 			if (scheduleLeadGate !== undefined) {
 				const lead = await scheduleLeadGate(schedule, tx);
-				if (lead !== undefined) schedule.lead = lead;
+				(await tx.doc(Schedules)).schedules[id] = lead === undefined ? schedule : { ...schedule, lead };
+				return;
 			}
 			(await tx.doc(Schedules)).schedules[id] = schedule;
 		}, context);

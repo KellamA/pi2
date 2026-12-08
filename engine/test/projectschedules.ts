@@ -168,6 +168,11 @@ await withWakeStore(async ({ read, commit, restart, preview }) => {
 		assert.equal((await doc()).schedules[id]!.projectAgentId, undefined);
 		await save(lead, id);
 		assert.equal((await doc()).schedules[id]!.lead, team, "editing to a lead stamps its own team");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.removedAt = now; });
+		await save(lead, id);
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "a removed lead agent's live team row does not keep the old stamp");
+		await commit(async (tx) => { delete (await tx.doc(Agents)).agents[lead]!.removedAt; });
+		await save(lead, id);
 		await commit(async (tx) => { const row = (await tx.doc(Teams)).projects[projectId]!.teams[team]!; row.above = "missing"; });
 		await assert.rejects(save(lead, id), { message: STANDING_UNREADABLE }, "unreadable standing refuses the save");
 		await commit(async (tx) => { const rows = (await tx.doc(Teams)).projects[projectId]!.teams; rows[team]!.above = otherTeam; rows[otherTeam]!.removedAt = now; });
@@ -179,6 +184,36 @@ await withWakeStore(async ({ read, commit, restart, preview }) => {
 		await commit(async (tx) => { const doc = await tx.doc(Teams); delete doc.projects[projectId]!.teams[team]!.removedAt; doc.preview!.on = false; });
 		await save(lead, id);
 		assert.equal((await doc()).schedules[id]!.lead, undefined, "preview off clears the stamp on save");
+		await preview();
+		wire({ commit: <T>(fn: (tx: Tx) => Promise<T>) => commit(async (tx) => {
+			const { teams, members } = (await tx.doc(Teams)).projects[projectId]!;
+			const original = teams[team]!;
+			delete teams[team];
+			teams[projectId] = { ...original, id: projectId };
+			members[lead] = projectId;
+			try { return await fn(tx); }
+			finally {
+				delete teams[projectId];
+				teams[team] = original;
+				members[lead] = team;
+			}
+		}) } as unknown as Harness);
+		await assert.rejects(save(lead, id), { message: STANDING_UNREADABLE }, "a team using its project's id refuses the save");
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "the refused save stores no stamp");
+
+		const retry = new Error("Discard the first attempt");
+		wire({ commit: async <T>(fn: (tx: Tx) => Promise<T>) => {
+			await assert.rejects(commit(async (tx) => {
+				await fn(tx);
+				assert.equal((await tx.doc(Schedules)).schedules[id]!.lead, team, "the first attempt found standing and stamped the row");
+				throw retry;
+			}), (error) => error === retry);
+			await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+			return commit(fn);
+		} } as unknown as Harness);
+		await save(lead, id);
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "a retried callback does not reuse a stamp from the discarded attempt");
+		wire(read());
 		await preview();
 		await save(lead, id);
 		unwire();
