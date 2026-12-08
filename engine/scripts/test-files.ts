@@ -6,7 +6,7 @@
 
 import { readdirSync } from "node:fs";
 
-const NOT_TESTS = new Set(["patience.ts", "browser.ts", "localserver.ts", "heldconversation.ts"]);
+const NOT_TESTS = new Set(["patience.ts", "browser.ts", "localserver.ts", "heldconversation.ts", "wakefixtures.ts"]);
 
 export function testFiles(folder: string): string[] {
 	return readdirSync(folder)
