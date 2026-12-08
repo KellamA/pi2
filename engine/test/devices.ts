@@ -4380,6 +4380,18 @@ FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piec
 			assert.deepEqual(onPhone, { ...rest, details: null }, "the phone, no piece's registration: the entry without the slot");
 			const everything = JSON.stringify([(third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === teamChat), ordinary.conversations.get(teamChat)]);
 			assert.ok(!everything.includes('"h1"') && !everything.includes('"m1"'), "no part of the slot in anything either was sent of the conversation");
+			// The export (#1485): its JSON has the slot for the Mac's app alone, as the feeds; its Markdown shows none, to anyone.
+			const exportedBy = {
+				mac: (format: string) => itsMac.call("conversation.export", { id: teamChat, format }),
+				ordinary: (format: string) => ordinary.call("conversation.export", { id: teamChat, format }),
+				phone: async (format: string) => (await phone.ask("conversation.export", { id: teamChat, format })).result,
+			};
+			for (const [who, exported] of Object.entries(exportedBy)) {
+				const inJson = teamResult(JSON.parse((await exported("json")).text).items);
+				assert.deepEqual(inJson.details, who === "mac" ? { handoff: "h1", message: "m1" } : null, `the JSON export to ${who}`);
+				const inMarkdown = (await exported("markdown")).text as string;
+				assert.ok(inMarkdown.includes("Tool: team") && !inMarkdown.includes("h1") && !inMarkdown.includes("m1"), `the Markdown export to ${who} shows no slot`);
+			}
 		} finally {
 			ordinary.close();
 			rmSync(notTheApp, { force: true });

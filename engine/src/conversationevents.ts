@@ -345,6 +345,18 @@ function slotsFor<T extends object>(client: Client, item: T, asking?: (asked: Pr
 	return without;
 }
 
+/**
+ * The items of an export as `client` is given them, in place (#1485): the slots teams add only to the app's own
+ * connection, as the feeds have them (`slotsFor`), its check waited for here only where an item holds one; never to a
+ * device's session, whose answer no projection reads, nor to a request with no connection.
+ */
+async function exportedItems(client: Client | undefined, items: Item[]): Promise<void> {
+	if (!items.some((item) => withoutEntryParts(item) !== item)) return;
+	const whole = client !== undefined && client.device === undefined && (await slotVerdict(client).asked);
+	if (whole) return;
+	for (let at = 0; at < items.length; at++) items[at] = withoutEntryParts(items[at]!);
+}
+
 /** The most characters of entries one search from a paired device looks at, masked or not: masked all, some 0.3 s. */
 export const SEARCH_MASKED_CHARS = 64 * 1024 * 1024;
 
@@ -443,7 +455,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 		if (image === undefined) throw new Error("That entry has no such picture");
 		return image;
 	},
-	"conversation.export": async (params) => {
+	"conversation.export": async (params, client) => {
 		const conv = await conversation(params.id);
 		const meta = library.conversations[String(chatOf(conv.id))];
 		const items: Item[] = [];
@@ -465,6 +477,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 			cursor = (batch as { next?: unknown }).next;
 			if (cursor === undefined || batch.items.length === 0) break;
 		}
+		await exportedItems(client, items);
 		if (params.format === "json") return { text: JSON.stringify({ title: meta?.title ?? "", agent: agentOf(meta, agents)?.name ?? null, chat: isChat(meta), exportedAt: new Date().toISOString(), items }, null, 2) };
 		const agentName = agentOf(meta, agents)?.name ?? "Assistant";
 		const fence = "```";
