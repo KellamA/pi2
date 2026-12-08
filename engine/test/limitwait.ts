@@ -19,7 +19,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { unfinished } from "../src/extensions.ts";
-import { DEFAULTS, duration, type EpisodeChange, limitOf, namedTime, noticingRefusals, type Wait, Waits, wordedTime } from "../src/limitwait.ts";
+import type { Engine } from "../src/features.ts";
+import { DEFAULTS, duration, type EpisodeChange, limitOf, limitWait, namedTime, noticingRefusals, type Wait, Waits, wordedTime } from "../src/limitwait.ts";
 import { usedUpUntil } from "../src/limits.ts";
 import { closedStream, failureOf, isNetworkError, retryNetwork, transportFailureOf } from "../src/networkwait.ts";
 import { CARRY_ON, plainProviderError } from "../src/providererror.ts";
@@ -430,6 +431,121 @@ function message(errorMessage: string, provider = "anthropic"): AssistantMessage
 	);
 	clearInterval(awake);
 	step("a window one conversation was told of: the others wait for that time without asking, one request goes at the time, and an answer ends it for all");
+}
+
+// ---- A device's Carry On, with changes at the last read on either transaction path (#1457)
+
+{
+	const id = 10;
+	const old = { provider: "anthropic", modelId: "original" };
+	const replacement = { provider: "demo", modelId: "demo-1" };
+	for (const held of [false, true]) {
+		for (const race of ["revoked", "provider changed", "ineligible model", "wait moved", "wrong since", "none", ...(held ? ["changed after commit", "mixed sub-chats"] : [])]) {
+			const mixed = race === "mixed sub-chats";
+			const parent = 8;
+			const sleeping = 11;
+			const saved: { waits: Record<string, Wait> } = { waits: {} };
+			const live = { run: { taskId: 12 }, generation: { retry: {}, attempt: 1 } };
+			const agent = { model: old };
+			const writes: string[] = [];
+			let reading = false;
+			let refusal: string | undefined;
+			const abort = new AbortController();
+			const gates: Promise<void>[] = [];
+			const tx = {
+				async doc({ definition: { kind } }: { definition: { kind: string } }) {
+					assert.deepEqual(writes, [], "all reads precede writes");
+					if (kind === "pi2.library") return { conversations: mixed ? { [id]: { parent }, [sleeping]: { parent }, [parent]: {} } : { [id]: { sideChat: { root: null } } } };
+					if (kind === "pi2.limitWaits") return saved;
+					if (kind === "pi.live") return live;
+					assert.equal(kind, "pi.agent");
+					await Promise.resolve();
+					if (race === "wait moved") await moveWait();
+					else if (["revoked", "provider changed", "ineligible model"].includes(race)) refusal = race;
+					reading = true;
+					return agent;
+				},
+				async task() { return {}; },
+				carryOnGeneration() { writes.push("task"); return true; },
+				async appendEntry() { writes.push("entry"); },
+			};
+			const harness = {
+				async commit(run: (tx: unknown) => unknown) {
+					// Saving a wait is separate from switching it. Keep the fake saved document but do not re-enter the race.
+					if (!inCarryOn) return run({ doc: async () => saved });
+					inCarryOn = false;
+					const result = await run(tx);
+					if (race === "changed after commit") await moveWait();
+					return result;
+				},
+			};
+			let inCarryOn = false;
+			const feature = limitWait({ features: [] } as never, {
+				harness: () => harness, context: () => ({}), providers: () => ({ models: { getModel: () => undefined, getProvider: () => undefined } }),
+				stateChanged: () => {}, activityChanged: () => {}, log: () => {},
+			} as unknown as Engine);
+			const { beforeProviderRequest: gate } = feature.hooks![1]!.handlers as {
+				beforeProviderRequest(request: { model: typeof old }, api: { conversationId: number }, ctx: { abortSignal: AbortSignal }): Promise<void>;
+			};
+			function startWait() {
+				if (held) {
+					gates.push(gate({ model: old }, { conversationId: id }, { abortSignal: abort.signal }));
+				} else feature.retry!(message("429 rate limit"), 1, id);
+			}
+			async function moveWait() {
+				if (held) {
+					// A later named reset replaces the hold object, but keeps the same since.
+					feature.retry!(message("429 rate limit, resets in 2 hours"), 2, 99);
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					return;
+				}
+				feature.retry!(message("429 rate limit"), 2, id);
+			}
+			if (held) feature.retry!(message("429 rate limit, resets in 1 hour"), 1, 99);
+			startWait();
+			if (mixed) feature.retry!(message("429 rate limit"), 1, sleeping);
+			const first = feature.limitWaitOf!(id)!;
+			assert.ok(first && (first.held === true) === held);
+			// Let the callbacks' asynchronous saves finish before holding the transaction read.
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			const call = () => {
+				inCarryOn = true;
+				if (mixed) return feature.carryOn!(parent as never, replacement, { subChats: true });
+				return feature.carryOn!(id as never, replacement, {
+					since: first.since + (race === "wrong since" ? 1 : 0),
+					check: () => {
+						if (race !== "wrong since") assert.ok(reading, "check comes after the last awaited agent read");
+						assert.deepEqual(writes, [], "check comes before the first write");
+						if (refusal !== undefined) throw new Error(refusal);
+					},
+				});
+			};
+			try {
+				if (["revoked", "provider changed", "ineligible model"].includes(race)) await assert.rejects(call(), { message: race });
+				else if (race === "wait moved" || race === "wrong since") assert.deepEqual(await call(), []);
+				else {
+					assert.deepEqual(await call(), mixed ? [sleeping, id] : [id]);
+					assert.deepEqual(agent.model, replacement);
+					assert.deepEqual(writes, mixed ? ["task", "entry", "entry", "entry"] : held ? ["entry"] : ["task", "entry"]);
+				}
+				if (!mixed && race !== "none" && race !== "changed after commit") {
+					assert.deepEqual(agent.model, old, "a refusal changes no agent");
+					assert.deepEqual(writes, [], "a refusal advances no task and writes no entry");
+					assert.ok(feature.limitWaitOf!(id), "a refusal leaves the run waiting");
+				}
+				if (race === "changed after commit") {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					const next = feature.limitWaitOf!(id);
+					assert.ok(next?.held && next !== first, "after commit, Carry On must not release the replacement hold");
+					assert.equal(next.since, first.since, "time alone is not the hold's identity");
+				}
+				step(`Carry On: ${held ? "held" : "sleeping"} wait, ${race}`);
+			} finally {
+				abort.abort();
+				await Promise.all(gates);
+			}
+		}
+	}
 }
 
 // ---- What an agent and engine.log are told of a provider's error

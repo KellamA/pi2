@@ -1075,6 +1075,31 @@ export const NO_SIDE_CHAT_MODEL_THEN = "No model was available for the side chat
 const NAME_CHARS = 300;
 const LEVEL_CHARS = 20;
 
+/** The entry in this request's own catalog, not a cached answer from an earlier check. */
+function checkedOffered(check: Check, model: ModelRef, device?: string): OfferedModel {
+	const notAvailable = () => new Error(device === undefined ? `Model is not available: ${model.provider}/${model.modelId}` : MODEL_NOT_OFFERED);
+	const notChecked = () => new Error(device === undefined ? `pi² could not check what ${model.provider} offers just now. Try again in a moment.` : MODEL_NOT_OFFERED);
+	if (check.at !== providerChanges) throw notChecked();
+	if (!check.answers.has(model.provider)) throw notAvailable();
+	const models = check.answers.get(model.provider);
+	if (models === undefined) throw notChecked();
+	const found = models.find((one) => one.modelId === model.modelId);
+	if (found === undefined) throw notAvailable();
+	return found;
+}
+
+/** Read the catalog outside the commit; give Carry On a synchronous check to make at its write. */
+export async function checkSideChatCarryOn(device: string, model: ModelRef): Promise<() => void> {
+	const check = await askOffered();
+	return () => {
+		const standing = deviceHolds(device);
+		if (standing !== null) throw new Error(standing);
+		const entry = checkedOffered(check, model, device);
+		const why = deviceDefaultRefusal(device, model, [{ provider: entry.provider, id: entry.modelId }]);
+		if (why !== null) throw new Error(why);
+	};
+}
+
 /**
  * `conversation.configure` of side chat `id` (main.ts): its model, its thinking level, or both, chosen for its project's
  * side chats from their next question. The providers are asked first, outside the commit, and the model a choice is for
@@ -1105,23 +1130,7 @@ export async function chooseSideChatModel(id: number, meta: Meta, params: Record
 	}
 	const check = await askOffered();
 	const device = client?.device?.id;
-	const couldNotCheck = (provider: string) => new Error(`pi² could not check what ${provider} offers just now. Try again in a moment.`);
-	/**
-	 * The catalog's entry for `model` in this request's own check, which must have succeeded for its provider (a failed
-	 * check is not an empty list) and still be current: no provider changed since it began. Compared again in the commit.
-	 */
-	const checked = (model: ModelRef): OfferedModel => {
-		const notAvailable = () => new Error(device === undefined ? `Model is not available: ${model.provider}/${model.modelId}` : MODEL_NOT_OFFERED);
-		const notChecked = () => device === undefined ? couldNotCheck(model.provider) : new Error(MODEL_NOT_OFFERED);
-		if (check.at !== providerChanges) throw notChecked();
-		if (!check.answers.has(model.provider)) throw notAvailable();
-		const models = check.answers.get(model.provider);
-		if (models === undefined) throw notChecked();
-		const found = models.find((one) => one.modelId === model.modelId);
-		if (found === undefined) throw notAvailable();
-		return found;
-	};
-	const found = device !== undefined || wanted === undefined ? undefined : checked(wanted);
+	const found = device !== undefined || wanted === undefined ? undefined : checkedOffered(check, wanted);
 	const picked = found === undefined ? wanted : { provider: found.provider, modelId: found.modelId };
 	const said = await engine.harness().commit(async (tx) => {
 		// Still open as the choice is stored: archived or deleted since it was asked, nothing is stored.
@@ -1146,7 +1155,7 @@ export async function chooseSideChatModel(id: number, meta: Meta, params: Record
 		}
 		if (picked === undefined && coming.from === "none") throw new Error(device === undefined ? NO_SIDE_CHAT_MODEL : MODEL_NOT_OFFERED);
 		const intended = picked ?? coming.next.model;
-		const entry = checked(intended);
+		const entry = checkedOffered(check, intended, device);
 		if (typeof level === "string" && !entry.thinkingLevels.includes(level)) throw new Error(`${intended.modelId} has no thinking level “${level}”.`);
 		const last = picked === undefined ? undefined : { model: picked, thinkingLevel: chosen.thinkingLevel !== undefined ? chosen.thinkingLevel : defaultThinking(picked) };
 		if (device !== undefined) {
@@ -1207,7 +1216,7 @@ export function refuseSideChatMessage(meta: Meta | undefined): void {
 	liveProjectOf({ projects: allProjects() }, meta.sideChat.projectId);
 }
 
-/** The channel-only rows (iphone.md 4.2); the Mac's four menu and banner actions are piece (i-c). */
+/** The channel-only rows (iphone.md 4.2); these parameters narrow the general device rows in answers.ts. */
 const SIDE_CHAT_PARAMS: Readonly<Record<string, readonly string[]>> = {
 	"sideChat.open": ["projectId"],
 	"conversation.open": ["id", "newestFirst", "tail"],
@@ -1221,6 +1230,10 @@ const SIDE_CHAT_PARAMS: Readonly<Record<string, readonly string[]>> = {
 	withdraw: ["submissionId"],
 	"conversation.configure": ["id", "model", "thinkingLevel"],
 	"conversation.archive": ["id"],
+	"conversation.compact": ["id", "instructions"],
+	"conversation.reset": ["id", "note"],
+	"conversation.dismissCompactionError": ["id", "errorId"],
+	"conversation.carryOn": ["id", "model", "since"],
 };
 
 export function deviceSideChatAllowed(method: string, params: Record<string, unknown>, path: DevicePath): boolean {
@@ -1231,6 +1244,7 @@ export function deviceSideChatAllowed(method: string, params: Record<string, unk
 		return (params.model === undefined || modelRef(params.model)) &&
 			(params.thinkingLevel === undefined || params.thinkingLevel === null || typeof params.thinkingLevel === "string");
 	}
+	if (method === "conversation.carryOn") return modelRef(params.model) && Number.isSafeInteger(params.since);
 	return true;
 }
 
