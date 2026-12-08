@@ -39,7 +39,7 @@ import { GITHUB_TROUBLE } from "./devices.ts";
 import { commandEnvironment } from "./environment.ts";
 import type { Engine, Feature } from "./features.ts";
 import { runOffThread } from "./offthread.ts";
-import { wireWorkState } from "./orchestrator.ts";
+import { earlierLeadIn, earlierLeadNow, SENT_BACK_TO_EARLIER, wireWorkState } from "./orchestrator.ts";
 import { limitError, limitRefusal } from "./projectlimits.ts";
 import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
@@ -1425,6 +1425,10 @@ export function githubItem(entry: EntryRecord): { id: number; kind: "marker"; te
  */
 async function sendBack(project: Project, number: number, reason: string, by: Who, key: string): Promise<string> {
 	if (reason.trim() === "") throw new Error("Say why it goes back, in text.");
+	// An earlier conversation with a lead takes no input (15.11): refused before anything is written on GitHub, until pieces
+	// 7 and 10 route it to the team's current conversation.
+	const opener = mirror.projects[project.id]?.openedBy[String(number)];
+	if (opener !== undefined && (await earlierLeadNow(opener.conversationId)) !== undefined) throw new Error(SENT_BACK_TO_EARLIER(number));
 	const pull = await viewPull(project, number);
 	await write(project, key, "pr.comment", { by, number, role: "send_back", body: compose(project, by, `**Sent back.** ${reason}`, key), summary: `sending back pull request #${number}` });
 	await readMirror();
@@ -1439,15 +1443,20 @@ async function sendBack(project: Project, number: number, reason: string, by: Wh
 		if (conversation === undefined || meta === undefined || meta.deleted === true || meta.archivedAt !== undefined) told += ` Conversation ${opened.conversationId}, which opened it, is put away, so it was not told.`;
 		else {
 			const requestId = `${SENT_BACK_ENTRY}:${key}`;
-			await harness.commit(async (tx) => {
-				if ((await tx.submissionByRequest(conversation.id, requestId)) !== undefined) return;
+			const earlier = await harness.commit(async (tx) => {
+				if ((await tx.submissionByRequest(conversation.id, requestId)) !== undefined) return false;
+				// Become an earlier conversation with a lead since the check above: not given it (15.11).
+				if ((await earlierLeadIn(tx, opened.conversationId)) !== undefined) return true;
 				const conversations = (await tx.doc(Library)).conversations;
 				await syncWorkForInput(tx, conversation.id, conversations[String(opened.conversationId)]);
 				await conversation.submit(tx, { type: "input", content: sentBackText(data), entry: { kind: SENT_BACK_ENTRY, data: copy(data) as never }, whenBusy: "followUp", requestId });
 				const now = conversations[String(opened.conversationId)];
 				if (now !== undefined) now.updatedAt = Date.now();
+				return false;
 			}, engine!.context());
-			told += ` Conversation ${opened.conversationId}, which opened it, was given it.`;
+			told += earlier
+				? ` Conversation ${opened.conversationId}, which opened it, is now an earlier conversation with a lead, so it was not told.`
+				: ` Conversation ${opened.conversationId}, which opened it, was given it.`;
 		}
 	}
 	readSoon(project);

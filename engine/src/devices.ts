@@ -26,7 +26,7 @@ import type { Client } from "./clients.ts";
 import { readFoldersAsStored } from "./reach.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
-import { deviceSees } from "./teams.ts";
+import { deviceSees, teamForLogLine, teamShown } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // ---- The records (3.2, 4.3, 4.4)
@@ -1274,6 +1274,14 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
 		"pushes.follow": () => `${params.on === true ? "Followed" : "Stopped following"}${inProject || " a project"} in a Live Activity`,
 		// Teams (iphone.md 4.6; #1462).
 		"teams.setPreview": () => `Turned the teams preview ${params.on === true ? "on" : params.on === false ? "off" : "?"}`,
+		// A lead's Start fresh (piece 3, #1373): the team by id and its project, the project only from a team the device sees.
+		"teams.startFresh": () => {
+			// The one rule of what a device is shown of a team (`teamShown`), as its request is decided by: a team named only
+			// where its row is the device's, with its project; else by the id as sent, as an unknown one.
+			const team = typeof params.teamId === "string" ? teamForLogLine(params.teamId) : undefined;
+			const shown = team !== undefined && teamShown(team.id, team.projectId, "device");
+			return `Started a fresh conversation with team ${shown ? `${shortId(team.id)} (project ${shortId(team.projectId)})` : sentId(params.teamId)}`;
+		},
 		// #698: the folders offered for a new project, a project made from one, and a file shown on the phone, by its name.
 		"projects.folders": () => "Asked for the folders offered for a new project",
 		"projects.create": () => `Made a project ${typeof params.folder === "string" ? `from the folder “${clip(params.folder.split("/").filter(Boolean).at(-1) ?? params.folder, 60)}”` : "with no folder"}${params.template != null ? " and a copy of a template" : ""}`,
@@ -1352,6 +1360,11 @@ export function listNamed(list: unknown): string {
  */
 export function unknownListWords(list: unknown): string {
 	return `Unknown list: ${clip(logLine(said(list)), 60)}`;
+}
+
+/** The refusal of a team a device may not see, or that is not there: "Unknown team: <id>", the id as sent, cleaned and cut as a list's is (piece 3). */
+export function unknownTeamWords(id: unknown): string {
+	return `Unknown team: ${clip(logLine(said(id)), 60)}`;
 }
 
 /** A wake-up in a line: "wake-up u12", or the id as sent for one the device may not see. */

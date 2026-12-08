@@ -92,7 +92,7 @@ import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from 
 import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
-import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
+import { earlierLeadIn, leadFenced, oneAtATime, orchestratorConversation, placeInput, refuseEarlier, refuseEarlierLead, tellOrchestrator } from "./orchestrator.ts";
 import {
 	checkSideChatCarryOn,
 	chooseSideChatModel,
@@ -1252,7 +1252,12 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
 		if (client.device !== undefined && isSideChat(library.conversations[String(conv.id)]) && overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
-		await conv.compact(instructions, context);
+		// A lead's earlier conversation is read-only: no summary made in it (orchestrator.ts, 15.11). Checked and admitted
+		// with no lead's Start fresh from it committing between the two (`oneAtATime`).
+		await oneAtATime(params.id as number, async () => {
+			await refuseEarlierLead(params.id as number);
+			await conv.compact(instructions, context);
+		});
 		return {};
 	},
 	"conversation.dismissCompactionError": async (params) => {
@@ -1486,11 +1491,17 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		// who it is from (`submitGate`), where one is given, is asked in the same commit, before it is taken.
 		const tell = tellOrchestrator(params.id as number);
 		const gate = await inputGate(client, conv.id as unknown as number, "submit");
+		// A lead's earlier conversation takes no message, decided in the commit that takes it (orchestrator.ts, 15.11).
+		const fenced = leadFenced(params.id as number);
 		const submission =
-			tell === undefined && gate === undefined
+			tell === undefined && gate === undefined && !fenced
 				? await conv.submit(draft, context)
 				: {
 						id: await harness.commit(async (tx) => {
+							if (fenced) {
+								const earlier = await earlierLeadIn(tx, conv.id as unknown as number);
+								if (earlier !== undefined) throw new Error(earlier);
+							}
 							await gate?.(tx);
 							if (tell === undefined) return conv.submit(tx, draft);
 							// The same request sent again is the same message, told once.
@@ -1534,8 +1545,14 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		// A feature's gate on who it is from (`submitGate`), where one is given, in the commit that takes it.
 		const gate = await inputGate(client, conv.id as unknown as number, "continue");
 		const inProject = library.conversations[String(conv.id)]?.projectId !== undefined;
+		const fenced = leadFenced(params.id as number);
 		if (!inProject && gate === undefined) await conv.submit({ type: "continue" }, context);
 		else await harness.commit(async (tx) => {
+			// A lead's earlier conversation is not continued, decided in this commit (orchestrator.ts, 15.11).
+			if (fenced) {
+				const earlier = await earlierLeadIn(tx, conv.id as unknown as number);
+				if (earlier !== undefined) throw new Error(earlier);
+			}
 			await gate?.(tx);
 			if (inProject) await syncWorkForInput(tx, conv.id, (await tx.doc(Library)).conversations[String(conv.id)]);
 			await conv.submit(tx, { type: "continue" });
