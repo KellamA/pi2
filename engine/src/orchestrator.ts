@@ -944,9 +944,9 @@ export const projectPrompt: Feature = (given, engine) => {
 		narrowTools: async (names, id) => {
 			if (!names.includes(TEAM_AGENT_TOOL)) return undefined;
 			const project = inProject(id);
-			if (project === undefined) return undefined;
+			if (project === undefined || project.conversation === id) return undefined;
 			try {
-				if (await agentsTeam(project, id, given.agentOf(id as unknown as ConversationId)?.id ?? "") !== undefined || project.conversation === id) return undefined;
+				if (await agentsTeam(project, id, given.agentOf(id as unknown as ConversationId)?.id ?? "") !== undefined) return undefined;
 			} catch { /* No standing. */ }
 			return new Set(names.filter((name) => name !== TEAM_AGENT_TOOL));
 		},

@@ -16,6 +16,7 @@ import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder, projectAgentTeamFolder } from "./projectagents.ts";
+import { Projects } from "./projects.ts";
 import { folderOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
 import { deviceHolds, KEY_HIDDEN, maskKeys } from "./devices.ts";
 import { checkDeviceReadFolders, copy, deviceActedForIn, pinReadFolders, readFolderOffersIn, readFoldersAdded, readFoldersAsStored, same, validateReadFolders } from "./reach.ts";
@@ -141,14 +142,24 @@ async function saveAgentAsWas(
 	if (input.id !== undefined && agents[input.id] === undefined) throw new Error(`Unknown agent: ${input.id}`);
 	// The project it is in: a new one's as the engine makes it, never as the app sends it (docs/projects.md, 3.3).
 	const project = input.id === undefined ? options.project : agents[input.id]?.projectId;
-	// The engine chooses a project agent's folder. A duplicate takes the folder of the source's team.
+	const member = options.copyOf ?? input.id;
+	// A new team agent's folder was already read in the caller's commit. A duplicate follows its source's team.
+	const teamFolderAt = (tx?: Tx) => options.projectTeamFolder !== undefined || member === undefined || project === undefined
+		? options.projectTeamFolder : projectAgentTeamFolder(project, member, tx);
 	if (project !== undefined) {
-		const member = options.copyOf ?? input.id;
-		const teamFolder = options.projectTeamFolder !== undefined ? options.projectTeamFolder : member === undefined ? undefined : await projectAgentTeamFolder(project, member, options.tx);
-		// Keep the paired device's input contract: its explicit cwd (not a copy's internal value) is checked as before.
-		if (options.device !== undefined && options.copyOf === undefined) projectAgentFolder(project, input.cwd);
-		const givenFolder = teamFolder !== undefined && (options.copyOf !== undefined || options.device !== undefined) ? undefined : input.cwd;
-		input = { ...input, cwd: projectAgentFolder(project, givenFolder, teamFolder) };
+		const teamFolder = await teamFolderAt(options.tx);
+		if (teamFolder === undefined) input = { ...input, cwd: projectAgentFolder(project, input.cwd) };
+		else {
+			if (options.copyOf === undefined) {
+				// An older Mac settings form can still carry the project's folder for a team agent. The phone's own cwd is refused before this handler.
+				try { projectAgentFolder(project, input.cwd); }
+				catch (error) {
+					if (options.device !== undefined) throw error;
+					projectAgentFolder(project, input.cwd, teamFolder);
+				}
+			}
+			input = { ...input, cwd: teamFolder };
+		}
 	}
 	if (input.access !== undefined && !ACCESS_LEVELS.includes(input.access)) throw new Error(`Unknown access level: ${String(input.access)}`);
 	if (project === undefined && typeof input.cwd === "string" && !(existsSync(input.cwd) && statSync(input.cwd).isDirectory())) throw new Error(`Not a folder: ${input.cwd}`);
@@ -246,6 +257,11 @@ async function saveAgentAsWas(
 		const stored = doc.agents[id];
 		before = copy(stored);
 		const storedFolders = stored?.readFolders ?? [];
+		if (project !== undefined) {
+			// Worktree validation uses the earlier reading. If the folder changed, store the commit's choice without revalidating.
+			const teamFolder = await teamFolderAt(tx);
+			agent.cwd = teamFolder === undefined ? (await tx.doc(Projects)).projects[project]?.folder ?? null : teamFolder;
+		}
 		// A copy takes all of its original's settings as stored in this commit, its folders among them, on the Mac or from a
 		// phone (#1464's security read): it reaches nothing the original cannot. It is in the original's project, and a
 		// team's agent's copy is put in its team by `within` below; an original removed is copied from a phone never.
@@ -253,8 +269,7 @@ async function saveAgentAsWas(
 			const original = doc.agents[options.copyOf];
 			if (original === undefined || original.projectId !== project) throw new Error(`Unknown agent: ${options.copyOf}`);
 			if (options.device !== undefined && original.removedAt !== undefined) throw new Error(ONLY_ON_THE_MAC);
-			const folder = project === undefined ? (original.cwd ?? null) : projectAgentFolder(project, undefined, await projectAgentTeamFolder(project, original.id, tx));
-			Object.assign(agent, copiedSettings(original, folder, id));
+			Object.assign(agent, copiedSettings(original, project === undefined ? (original.cwd ?? null) : agent.cwd, id));
 		}
 		// A paired device's list, sent by it or made by its answer or Undo (`actingForDevice`): each folder it adds must be
 		// one the Mac offers now, read from this commit's documents, with the device still in good standing, and nothing

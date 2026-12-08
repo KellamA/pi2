@@ -118,7 +118,11 @@ function agentOrRefuse(agents: Record<string, AgentProfile>, projectId: string, 
 	if (name === undefined || name.trim() === "") throw new Error("Give the agent's name in agent.");
 	const agent = agentNamed(agents, projectId, name, removed);
 	if (agent !== undefined) return agent;
-	if (agentNamed(agents, projectId, name, !removed) !== undefined) throw new Error(removed ? `${name} is not removed.` : `${name} is removed; restore it first.`);
+	return missingAgent(name, removed, agentNamed(agents, projectId, name, !removed) !== undefined);
+}
+
+function missingAgent(name: string, removed: boolean, foundOpposite: boolean): never {
+	if (foundOpposite) throw new Error(removed ? `${name} is not removed.` : `${name} is removed; restore it first.`);
 	throw new Error(`${name} is not an agent of this project. list shows them.`);
 }
 
@@ -307,14 +311,17 @@ const AGENTS_DESCRIPTION =
 const wrongTeam = (name: string) => `${name} is not an agent of your team.`;
 
 async function checkAgentTarget(tx: Tx, project: Project, agents: Record<string, AgentProfile>, team: string | undefined, name: string | undefined, restore: boolean): Promise<AgentProfile> {
-	const named = name === undefined ? undefined : agentNamed(agents, project.id, name) ?? agentNamed(agents, project.id, name, true);
+	if (name === undefined || name.trim() === "") throw new Error("Give the agent's name in agent.");
+	const target = agentNamed(agents, project.id, name, restore);
+	// The opposite status can explain a refusal, but never authorize a different record.
+	const named = target ?? agentNamed(agents, project.id, name, !restore);
 	if (named !== undefined) {
 		const refused = await projectAgentLeadRefusal(named, tx, team !== undefined && project.orchestratorId === named.id);
 		if (refused !== undefined) throw new Error(refused);
 	}
-	if (name !== undefined && name.trim() !== "" && team !== undefined && (named === undefined || !await onProjectAgentsTeam(project.id, named.id, team, tx))) throw new Error(wrongTeam(named?.name ?? name));
+	if (team !== undefined && (named === undefined || !await onProjectAgentsTeam(project.id, named.id, team, tx))) throw new Error(wrongTeam(named?.name ?? name));
 	if (team === undefined && named !== undefined && !await onProjectAgentsTeam(project.id, named.id, team, tx)) throw new Error(PERMISSION_CHANGED);
-	return agentOrRefuse(agents, project.id, name, restore);
+	return target ?? missingAgent(name, restore, named !== undefined);
 }
 
 async function checkAgentDelegates(tx: Tx, agents: Record<string, AgentProfile>, projectId: string, team: string | undefined, names: readonly string[] | undefined): Promise<string[]> {
@@ -436,6 +443,7 @@ export function agentsTool(host: Host, engine: Engine, scoped = false) {
 				return { site, target: target === undefined ? undefined : { id: target.id, name: target.name }, ids };
 			};
 			let what: string;
+			let targetId: string | undefined;
 			let checked: Awaited<ReturnType<typeof preflight>> | undefined;
 			try {
 				// Keep the flat tool's validation before its switch check.
@@ -447,6 +455,7 @@ export function agentsTool(host: Host, engine: Engine, scoped = false) {
 					what = `Make the agent ${name.trim()}${args.template === undefined ? "" : `, a copy of the template ${templateNamed(agents, args.template)!.name}`}.`;
 				} else {
 					const agent = checked?.target ?? agentOrRefuse(agents, project.id, args.agent, action === "restore");
+					targetId = agent.id;
 					if (action === "change") what = `Change ${agent.name}'s settings: ${Object.keys(args.settings ?? {}).join(", ") || "none"}.`;
 					else if (action === "remove") what = `Remove the agent ${agent.name}.`;
 					else if (action === "restore") what = `Restore the agent ${agent.name}.`;
@@ -475,7 +484,7 @@ export function agentsTool(host: Host, engine: Engine, scoped = false) {
 				let current: Awaited<ReturnType<typeof preflight>>;
 				try { current = await preflight(tx); }
 				catch (error) { throw team !== undefined && checked !== undefined ? new Error(PERMISSION_CHANGED) : error; }
-				if (checked !== undefined && (current.site.key !== checked.site.key || current.target?.id !== checked.target?.id || (team !== undefined && !same(current.ids, checked.ids)))) throw new Error(PERMISSION_CHANGED);
+				if (checked !== undefined && (current.site.key !== checked.site.key || current.target?.id !== targetId || (team !== undefined && !same(current.ids, checked.ids)))) throw new Error(PERMISSION_CHANGED);
 				if (!dryRun) await checkSwitchIn(tx, { conversationId, task, call: api.callId }, "makeAgents", permission);
 				const all = copy((await tx.doc(Agents)).agents);
 				const { folder } = current.site;

@@ -33,6 +33,7 @@ import { applyOp, ASKED_CHANGED, Changes, CHANGED_SINCE, checkOp, inverseOf, opW
 import { copy, lowerForMove, movePlan, MOVE_REVIEW, teamFieldWidens } from "../src/reach.ts";
 import { admit, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { projectTools } from "../src/projecttools.ts";
+import { AGENT_IN_FOLDER } from "../src/projectagents.ts";
 import { type AgentProfile, Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
 import { Memory } from "../src/knowledge.ts";
@@ -264,6 +265,8 @@ async function committed() {
 	await feature.start!();
 	return feature;
 }
+
+const correctionFailures: string[] = [];
 
 // ---- Each part and row field later pieces wire, wired once (a second registration throws), driven by what each step sets
 
@@ -541,6 +544,48 @@ step("a part or a row's field is wired once: a second registration throws, so th
 			restore();
 		}
 		step("project_agents rechecks its caller and target team even if Make agents stays on");
+
+		// The card must stay bound to its first read, even when preflight sees a different record. The draft's
+		// replacement is read-only: the stand-in cannot restore it, even if the tool gets as far as trying.
+		const profiles = docs.get(Agents).agents;
+		const original = profiles.gone;
+		const ask = host.inbox.ask;
+		let question: string | undefined;
+		let commits = 0;
+		try {
+			active.preview.on = false;
+			settings.withoutAsking.makeAgents = false;
+			await committed();
+			Object.assign(host.inbox, { ask: async (item: { question: string }) => { question = item.question; return "once"; } });
+			const replacement = Object.freeze({ ...original, id: "replacement" });
+			const api = {
+				conversationId: 10, taskId: "flat target", callId: "flat target",
+				snapshot: async () => undefined,
+				commit: async (edit: (tx: never) => Promise<unknown>) => {
+					if (++commits === 1) {
+						profiles.gone = { ...original, name: "Put away" };
+						profiles.replacement = replacement;
+					}
+					return edit({ doc: async (token: unknown) => docs.get(token) ?? { results: {} } } as never);
+				},
+			} as never;
+			const result = await agentsTool.execute({ action: "restore", agent: "Gone" } as never, api, BACKGROUND_CONTEXT);
+			assert.equal(question, "Restore the agent Gone.");
+			assert.deepEqual(result, { output: [{ type: "text", text: PERMISSION_CHANGED }], isError: true });
+			assert.equal(profiles.replacement.removedAt, original.removedAt);
+			step("flat project_agents binds Restore to the record that supplied the approval question");
+		} catch (error) {
+			const failure = `flat approval binding: ${(error as Error).message}`;
+			correctionFailures.push(failure);
+			console.log(`FAIL ${failure}`);
+		} finally {
+			profiles.gone = original;
+			delete profiles.replacement;
+			Object.assign(host.inbox, { ask });
+			active.preview.on = true;
+			settings.withoutAsking.makeAgents = true;
+			await committed();
+		}
 	}
 
 	const moved = copy(tree.teams[T2]) as Team;
@@ -2368,11 +2413,15 @@ FEATURES.push((host) => {
 	writeFileSync(
 		preload,
 		`import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
+import { defineTool } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
+import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams, wireWatcher } from ${source("teams.ts")};
 import { wireProjectSpend } from ${source("projectlimits.ts")};
 import { removeAgentIn } from ${source("projectagents.ts")};
+import { agentRequests } from ${source("agentrequests.ts")};
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
 import { Agents, Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
@@ -2381,8 +2430,11 @@ const folder = process.env.LEAD_OPS;
 let driven = null;
 const fileClock = () => { try { return JSON.parse(readFileSync(join(folder, "clock.json"), "utf8")).at; } catch { return null; } };
 wireFreshClock(() => driven ?? fileClock() ?? Date.now());
-let watcher;
-wireWatcher((teamId) => teamId === watcher);
+let watcher, unreadableStanding;
+wireWatcher((teamId) => {
+	if (teamId === unreadableStanding) throw new Error("The test's standing read failed.");
+	return teamId === watcher;
+});
 FEATURES.push((host, engine) => {
 	const commit = (edit) => engine.harness().commit(edit, engine.context());
 	let observed, batches;
@@ -2396,6 +2448,22 @@ FEATURES.push((host, engine) => {
 		},
 		agentWrites: () => { observed?.detach(); return batches; },
 		projectAgentOffer: async ({ conversation, tool = "project_agents" }) => (await host.toolRefusal(conversation, tool)) === undefined,
+		unreadableStanding: ({ teamId }) => { unreadableStanding = teamId; },
+		saveAsFolderMoves: async ({ agent, teamId, folder }) => {
+			const gate = new AsyncLocalStorage();
+			const harness = engine.harness();
+			const original = harness.commit;
+			const handler = agentRequests["agents.save"];
+			harness.commit = function (...args) {
+				if (!gate.getStore()) return original.apply(this, args);
+				return gate.exit(async () => {
+					await commit(async (tx) => putTeam(tx, { ...(await storedTeamIn(tx, teamId)), folder }));
+					return original.apply(this, args);
+				});
+			};
+			try { return await gate.run(true, () => handler({ agent })); }
+			finally { harness.commit = original; }
+		},
 		staleProjectAgentList: async ({ conversation }) => {
 			const registration = host.features.flatMap((feature) => feature.tools ?? []).find((tool) => tool.name === "project_agents");
 			return (await registration.execute({ action: "list" }, { conversationId: conversation }, engine.context())).output[0].text;
@@ -2455,7 +2523,11 @@ FEATURES.push((host, engine) => {
 		tickAt: async ({ at }) => { driven = at; return tickFresh(); },
 		armed: async () => nextFreshAt(),
 	};
-	return { start: async () => {
+	return {
+		tools: [defineTool({ name: "resolved_test_tools", description: "Read the test conversation's resolved tools.", parameters: obj({}),
+			execute: async (_args, api, context) => ({ output: [{ type: "text", text: JSON.stringify((await api.agent(context)).tools.map((tool) => tool.name)) }] }) })],
+		toolNames: () => ["resolved_test_tools"],
+		start: async () => {
 		setInterval(async () => {
 			const file = join(folder, "op.json");
 			const taken = join(folder, "op.taken.json");
@@ -2956,7 +3028,7 @@ FEATURES.push((host, engine) => {
 		const approvals = () => app.events.inbox?.items?.find((item: any) => item.conversationId === local && item.projectSwitch === "startAgents");
 		const approve = (item: any) => app.call("inbox.decide", { id: item.id, decision: "once" });
 		const switchAsk = (pending: Promise<any>) => Promise.race([app.until("the team's startAgents approval", approvals), pending.then((result) => { throw new Error(`No team switch ask: ${result.text}`); })]);
-		const failures: string[] = [];
+		const failures: string[] = [...correctionFailures];
 		const check = async (name: string, test: () => Promise<void>) => {
 			try { await test(); step(`5(a): ${name}`); }
 			catch (error) { const line = `${name}: ${(error as Error).message}`; failures.push(line); console.log(`FAIL 5(a): ${line}`); }
@@ -3088,6 +3160,22 @@ FEATURES.push((host, engine) => {
 		const setLocal = (fields: object, unset?: string[]) => op("set", { teamId: shopTeam, fields, unset });
 		const localFolder = join(flatFolder, "department");
 		mkdirSync(localFolder);
+		const flatty = { id: flatAgent, name: "Flatty" };
+		const checkTopFolder = async () => {
+			await app.call("agents.save", { agent: { ...flatty, cwd: flatFolder } });
+			const { id } = await app.call("agents.duplicate", { id: flatAgent });
+			try {
+				assert.equal(agentsDoc()[flatAgent].cwd, flatFolder);
+				assert.equal(agentsDoc()[id].cwd, flatFolder);
+				await assert.rejects(app.call("agents.save", { agent: { ...flatty, cwd: localFolder } }), { message: AGENT_IN_FOLDER });
+			} finally { await app.call("agents.delete", { id }); }
+		};
+		await checkB("flat save and duplication keep the project folder and wrong folders are refused", checkTopFolder);
+		await checkB("Restore refuses an unavailable placement after the last live team is gone", async () => {
+			const before = storedText("pi2.agents", leadHome);
+			assert.equal(await manage(root, { action: "restore", agent: "Maker" }), PERMISSION_CHANGED);
+			assert.equal(storedText("pi2.agents", leadHome), before);
+		});
 		await checkB("retained targets are not top agents, even after the last team is removed", async () => {
 			const list = await manage(root, { action: "list" });
 			assert.doesNotMatch(list, /- (Builder|Maker|Shop Lead|API)[: ]/);
@@ -3110,9 +3198,32 @@ FEATURES.push((host, engine) => {
 		});
 		await op("set", { teamId: apiTeam, fields: {}, unset: ["removedAt"] });
 		await setProject({ withoutAsking: { makeAgents: true } });
-		await checkB("offering: current lead gets just project_agents; orchestrator keeps its three tools", async () => {
-			assert.deepEqual(await projectToolsOf(local), ["project_agents"]);
-			for (const tool of ["project_agents", "project_settings", "project_rules"]) assert.equal(await op("projectAgentOffer", { conversation: root, tool }), true, tool);
+		await checkB("top-team save and duplication keep the project folder and wrong folders are refused", checkTopFolder);
+		await checkB("team save accepts the older project folder and stores the team's folder", async () => {
+			await app.call("agents.save", { agent: { id: deptWorker, name: "Builder", cwd: flatFolder } });
+			assert.equal(agentsDoc()[deptWorker].cwd, localFolder);
+		});
+		await checkB("team save accepts the team folder and refuses any other folder", async () => {
+			await app.call("agents.save", { agent: { id: deptWorker, name: "Builder", cwd: localFolder } });
+			assert.equal(agentsDoc()[deptWorker].cwd, localFolder);
+			await assert.rejects(app.call("agents.save", { agent: { id: deptWorker, name: "Builder", cwd: shop } }), { message: AGENT_IN_FOLDER });
+		});
+		await checkB("team save stores the folder from the writing commit", async () => {
+			try {
+				await op("saveAsFolderMoves", { agent: { id: deptWorker, name: "Builder" }, teamId: shopTeam, folder: shop });
+				assert.equal(tree().teams[shopTeam].folder, shop);
+				assert.equal(agentsDoc()[deptWorker].cwd, shop);
+			} finally { await setLocal({ folder: localFolder }); }
+		});
+		await checkB("resolved offering: the top keeps its three tools in order even when standing cannot be read", async () => {
+			const resolved = async (id: number) => (JSON.parse((await app.tools(id, '/tool resolved_test_tools {}'))[0].text) as string[])
+				.filter((name) => ["project_agents", "project_settings", "project_rules"].includes(name));
+			assert.deepEqual(await resolved(local), ["project_agents"]);
+			const expected = ["project_agents", "project_settings", "project_rules"];
+			assert.deepEqual(await resolved(root), expected);
+			await op("unreadableStanding", { teamId: dept });
+			try { assert.deepEqual(await resolved(root), expected); }
+			finally { await op("unreadableStanding"); }
 		});
 		await checkB("offering: not an agent's own conversation or a sub-chat", async () => {
 			const { id } = await app.call("conversation.create", { agentId: shopLead });
@@ -3221,6 +3332,35 @@ FEATURES.push((host, engine) => {
 			pending.then((result) => { throw new Error(`No Make agents approval: ${result}`); }),
 		]);
 		await setLocal({ withoutAsking: allOn({ makeAgents: false }) });
+		await checkB("Restore checks the removed record even when a live teammate matches the same text", async () => {
+			const retired = await add("Outside restore");
+			await op("removeAgent", { agentId: retired });
+			const teammate = await add(retired);
+			await place(teammate, shopTeam);
+			const before = [storedText("pi2.agents", leadHome), storedText("pi2.changes", leadHome)];
+			try {
+				const pending = manage(local, { action: "restore", agent: retired });
+				const outcome = await Promise.race([pending, app.until("restore result or an unexpected approval", () => app.events.inbox?.items?.find((item: any) => item.conversationId === local && item.projectSwitch === "makeAgents"))]);
+				if (typeof outcome !== "string") {
+					// Never allow a wrong-team restoration, even when testing older code.
+					await app.call("inbox.decide", { id: outcome.id, decision: "deny" });
+					await pending;
+				}
+				assert.deepEqual([storedText("pi2.agents", leadHome), storedText("pi2.changes", leadHome)], before);
+				assert.equal(typeof outcome === "string" ? outcome : `Unexpected approval: ${outcome.question}`, "Outside restore is not an agent of your team.");
+			} finally { await app.call("agents.delete", { id: teammate }); await app.call("agents.delete", { id: retired }); }
+		});
+		await checkB("a named delegate moved while approval waits is refused without writes", async () => {
+			const pending = manage(local, { action: "make", settings: { name: "New worker", delegates: ["Builder"] } });
+			const card = await approving(local, pending);
+			await place(deptWorker, dept);
+			const before = [storedText("pi2.agents", leadHome), storedText("pi2.changes", leadHome)];
+			try {
+				await approve(card);
+				assert.equal(await pending, PERMISSION_CHANGED);
+				assert.deepEqual([storedText("pi2.agents", leadHome), storedText("pi2.changes", leadHome)], before);
+			} finally { await place(deptWorker, shopTeam); }
+		});
 		await checkB("a target moved after the switch ask is refused in the writing commit", async () => {
 			const pending = manage(local, { action: "change", agent: "Builder", settings: { description: "Not after a move" } });
 			const card = await approving(local, pending);
