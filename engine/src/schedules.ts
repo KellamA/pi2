@@ -3,7 +3,7 @@
 // A schedule is a row in a committed document. The engine keeps one timer for the earliest due time and, on every
 // start, runs whatever came due while it was not running (once per schedule, however many times were missed).
 
-import { defineDoc } from "@earendil-works/pi-durable";
+import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 
 export type Repeat =
 	| { kind: "once"; at: number }
@@ -33,7 +33,19 @@ export type Schedule = {
 	 * (`scheduleRunsAs`). `agentId` stays the template, which the last version with the switch reads.
 	 */
 	projectAgentId?: string;
+	/** The team this schedule was allowed for, from its saving commit (docs/projects.md, 15.8). */
+	lead?: string;
 };
+
+type LeadGate = (schedule: Pick<Schedule, "agentId" | "projectAgentId">, tx?: Tx) => Promise<string | undefined>;
+export let scheduleLeadGate: LeadGate | undefined;
+
+/** Part 10(k) registers this at cutover. The preview alone does not change today's saves or approvals. */
+export function wireScheduleLeadGate(gate: LeadGate): () => void {
+	if (scheduleLeadGate !== undefined) throw new Error("The schedule lead gate is already wired");
+	scheduleLeadGate = gate;
+	return () => { if (scheduleLeadGate === gate) scheduleLeadGate = undefined; };
+}
 
 export const Schedules = defineDoc<{ schedules: Record<string, Schedule> }>({
 	kind: "pi2.schedules",

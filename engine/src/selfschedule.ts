@@ -9,8 +9,8 @@
 import { type ConversationId, defineTool, section } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Feature } from "./features.ts";
-import { nextRun, type Repeat, type Schedule, Schedules, validateRepeat } from "./schedules.ts";
-import { type AgentProfile, scheduleRunsAs } from "./state.ts";
+import { nextRun, type Repeat, type Schedule, scheduleLeadGate, Schedules, validateRepeat } from "./schedules.ts";
+import { type AgentProfile, type InboxItem, scheduleRunsAs } from "./state.ts";
 
 export type ScheduleSettings = { enabled: boolean };
 
@@ -203,6 +203,8 @@ const fail = (message: string) => ({ output: text(message), isError: true });
 
 const OFF = `Scheduling is turned off for this agent. The person can turn it on in the agent's settings, or set a schedule themselves ${PLACE}.`;
 const DECLINED = "The person declined this schedule, so nothing was scheduled. Do not ask for it again unless they bring it up.";
+const PERSON_ONLY = "Only the person can approve a lead's schedule. Nothing was scheduled.";
+const TEAM_CHANGED = "The team changed while you were waiting for approval. Nothing was scheduled. Ask again.";
 const FULL = `You already have ${MAX_AGENT_SCHEDULES} schedules that you set, the most there can be. Cancel one that is no longer needed (list_schedules shows them), then try again.`;
 
 export const selfSchedule: Feature = (host, engine) => {
@@ -270,22 +272,23 @@ export const selfSchedule: Feature = (host, engine) => {
 			const first = nextRun(repeat, Date.now());
 			if (first === null) return fail(`${repeat.kind === "once" ? localStamp(repeat.at) : "That time"} has already passed: it is now ${localStamp(Date.now())}. Give a later time.`);
 
+			const gate = scheduleLeadGate;
+			const lead = gate === undefined ? undefined : await gate({ agentId: agent.id });
 			const when = describeWhen(repeat, first);
-			const decision = await host.inbox.ask(
-				{
-					id: String(api.taskId),
-					kind: "approval",
-					conversationId: api.conversationId as unknown as number,
-					callId: api.callId,
-					tool: "schedule_task",
-					arguments: args,
-					question: `${agent.name} wants to schedule “${words.title}”: ${when} — ${words.prompt}`,
-					when: capital(when),
-					createdAt: Date.now(),
-				},
-				api,
-				context,
-			);
+			const item: InboxItem = {
+				id: String(api.taskId),
+				kind: "approval",
+				conversationId: api.conversationId as unknown as number,
+				callId: api.callId,
+				tool: "schedule_task",
+				arguments: args,
+				question: `${agent.name} wants to schedule “${words.title}”: ${when} — ${words.prompt}`,
+				when: capital(when),
+				createdAt: Date.now(),
+			};
+			const decision = await (lead === undefined
+				? host.inbox.ask(item, api, context)
+				: host.inbox.ask(item, api, context, { personOnly: true }));
 			// Only once or deny is offered. "always" from another app counts as once: nothing is remembered either way.
 			if (decision !== "once" && decision !== "always") return fail(DECLINED);
 			// The switch may have been turned off while the question waited.
@@ -314,6 +317,11 @@ export const selfSchedule: Feature = (host, engine) => {
 					createdAt: at,
 					createdBy: { agentId: agent.id, conversationId: api.conversationId as unknown as number },
 				};
+				if (lead !== undefined && gate !== undefined) {
+					if (!host.inbox.personApproved(item)) return { refused: PERSON_ONLY };
+					if (await gate(schedule, tx) !== lead) return { refused: TEAM_CHANGED };
+					schedule.lead = lead;
+				}
 				doc.schedules[id] = schedule;
 				return { schedule };
 			}, context);

@@ -13,8 +13,19 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import type { Harness, Tx } from "@earendil-works/pi-durable";
 import { Grouping, scheduleCopies } from "../src/carryplan.ts";
+import { setAgents } from "../src/indexes.ts";
+import { Projects } from "../src/projects.ts";
+import { scheduleRequests, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
+import { Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
+import { Agents } from "../src/state.ts";
+import { putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
+import { wireUsage } from "../src/usage.ts";
 import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
+import { lead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -99,6 +110,135 @@ mkdirSync(lonelyFolder);
 	assert.deepEqual(scheduleCopies({ b: schedules.b }, agents, { ...doc, projects: { p2: project("p2", null) }, carry: { ...doc.carry, folders: {} } }, grouping), []);
 	step("the rule alone: a template's copy in the project of its folder, recorded or adopted, never made; held, carried and removed left alone");
 }
+
+// ---- Part 10(e): the actual save handler, on SQLite, before the schedule gate is registered and with it wired
+
+await withWakeStore(async ({ read, commit, restart, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit(async (tx) => {
+		await putTeam(tx, otherTeamFixture(ids));
+		await teamIn(tx, ids, { above: otherTeam });
+		const { agents } = await tx.doc(Agents);
+		agents.worker = { ...agents[lead]!, id: "worker" };
+		await putMember(tx, projectId, "worker", team);
+		const { projectId: _, ...template } = agents[lead]!;
+		agents.template = { ...template, id: "template" };
+	});
+	setAgents((await read().snapshot(Agents, context))!.agents);
+	let now = 1000;
+	mock.method(Date, "now", () => now);
+	mock.method(Math, "random", () => 0);
+	let unwire: (() => void) | undefined;
+	const doc = async () => (await read().snapshot(Schedules, context))!;
+	const sync = async () => setSchedules((await doc())?.schedules ?? {});
+	const save = async (agentId: string, id?: string) => {
+		const result = await scheduleRequests["schedules.save"]!({ schedule: { id, title: "Check", agentId, prompt: "Work", repeat: { kind: "once", at: 2000 }, lead: "forged" } }) as { id: string };
+		await sync();
+		return result.id;
+	};
+	const reads: string[] = [];
+	let saves = 0;
+	const traced = { commit: <T>(fn: (tx: Tx) => Promise<T>) => commit((tx) => {
+		saves++;
+		const check = (token: { definition: { kind: string } }, ...args: unknown[]) => {
+			reads.push(token.definition.kind);
+			return Reflect.apply(tx.doc, tx, [token, ...args]);
+		};
+		return fn(new Proxy(tx, { get: (target, key) => key === "doc" ? check : Reflect.get(target, key) }));
+	}) } as unknown as Harness;
+	const wire = (harness: Harness) => wireSchedules({ harness, context, host: { features: [] } as never, log() {}, takeSwitch: async () => {}, syncTools: async () => {}, agentChange: async () => ({}) });
+	try {
+		wire(traced);
+		const id = await save("template");
+		assert.equal(JSON.stringify(await doc()), '{"schedules":{"srs0":{"id":"srs0","title":"Check","agentId":"template","prompt":"Work","repeat":{"kind":"once","at":2000},"enabled":true,"nextRunAt":2000,"lastRunAt":null,"lastConversationId":null,"pending":null,"createdAt":1000}}}', "ungated save keeps main's stored bytes");
+		assert.deepEqual([saves, reads], [1, ["pi2.agents", "pi2.schedules"]], "preview and live teams alone add no save reads or commits");
+		wire(read());
+		unwire = wireScheduleLeadGate(scheduleLead);
+		await commit(async (tx) => { (await tx.doc(Schedules)).schedules[id]!.projectAgentId = lead; });
+		await sync();
+		await save("template", id);
+		assert.equal((await doc()).schedules[id]!.lead, team, "save stamps the carried project copy, not its template or the input stamp");
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.deletedAt = 1; });
+		await save("template", id);
+		assert.equal((await doc()).schedules[id]!.lead, undefined, "the carried copy falls back when its project is deleted in the store");
+		await commit(async (tx) => { delete (await tx.doc(Projects)).projects[projectId]!.deletedAt; });
+		await save("worker", id);
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "editing to a member drops the stamp; membership is not leadership");
+		assert.equal((await doc()).schedules[id]!.projectAgentId, undefined);
+		await save(lead, id);
+		assert.equal((await doc()).schedules[id]!.lead, team, "editing to a lead stamps its own team");
+		await commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.removedAt = now; });
+		await save(lead, id);
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "a removed lead agent's live team row does not keep the old stamp");
+		await commit(async (tx) => { delete (await tx.doc(Agents)).agents[lead]!.removedAt; });
+		await save(lead, id);
+		await commit(async (tx) => { const row = (await tx.doc(Teams)).projects[projectId]!.teams[team]!; row.above = "missing"; });
+		await assert.rejects(save(lead, id), { message: STANDING_UNREADABLE }, "unreadable standing refuses the save");
+		await commit(async (tx) => { const rows = (await tx.doc(Teams)).projects[projectId]!.teams; rows[team]!.above = otherTeam; rows[otherTeam]!.removedAt = now; });
+		await save(lead, id);
+		assert.equal((await doc()).schedules[id]!.lead, undefined, "a removed ancestor clears the stamp on save");
+		await commit(async (tx) => { const rows = (await tx.doc(Teams)).projects[projectId]!.teams; delete rows[otherTeam]!.removedAt; rows[team]!.removedAt = now; });
+		await save(lead, id);
+		assert.equal((await doc()).schedules[id]!.lead, undefined, "a removed team clears the stamp on save");
+		await commit(async (tx) => { const doc = await tx.doc(Teams); delete doc.projects[projectId]!.teams[team]!.removedAt; doc.preview!.on = false; });
+		await save(lead, id);
+		assert.equal((await doc()).schedules[id]!.lead, undefined, "preview off clears the stamp on save");
+		await preview();
+		wire({ commit: <T>(fn: (tx: Tx) => Promise<T>) => commit(async (tx) => {
+			const { teams, members } = (await tx.doc(Teams)).projects[projectId]!;
+			const original = teams[team]!;
+			delete teams[team];
+			teams[projectId] = { ...original, id: projectId };
+			members[lead] = projectId;
+			try { return await fn(tx); }
+			finally {
+				delete teams[projectId];
+				teams[team] = original;
+				members[lead] = team;
+			}
+		}) } as unknown as Harness);
+		await assert.rejects(save(lead, id), { message: STANDING_UNREADABLE }, "a team using its project's id refuses the save");
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "the refused save stores no stamp");
+
+		const retry = new Error("Discard the first attempt");
+		wire({ commit: async <T>(fn: (tx: Tx) => Promise<T>) => {
+			await assert.rejects(commit(async (tx) => {
+				await fn(tx);
+				assert.equal((await tx.doc(Schedules)).schedules[id]!.lead, team, "the first attempt found standing and stamped the row");
+				throw retry;
+			}), (error) => error === retry);
+			await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+			return commit(fn);
+		} } as unknown as Harness);
+		await save(lead, id);
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "a retried callback does not reuse a stamp from the discarded attempt");
+		wire(read());
+		await preview();
+		await save(lead, id);
+		unwire();
+		await save(lead, id);
+		assert.equal(Object.hasOwn((await doc()).schedules[id]!, "lead"), false, "even the ungated edit builds a new row, never copying an old stamp");
+		unwire = wireScheduleLeadGate(scheduleLead);
+		await save(lead, id);
+		now = 2001;
+		await restart();
+		wire(read());
+		await sync();
+		assert.equal((await doc()).schedules[id]!.lead, team, "the stamp survives restart with the clock past due");
+		wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+		await tickSchedules();
+		const ran = (await doc()).schedules[id]!;
+		assert.equal(ran.lastRunAt, now, "the due schedule still runs in the existing runner until (f)");
+		assert.ok(ran.lastConversationId !== null && ran.lastConversationId !== ids.current, "it starts a new conversation, not a wake");
+	} finally {
+		unwire?.();
+		mock.restoreAll();
+		setAgents({});
+		setSchedules({});
+	}
+});
+step("lead schedule saves: exact legacy bytes, commit-time stamp and clearing, durable stamp and ordinary run across restart");
 
 // ---- A real engine
 
