@@ -1081,29 +1081,38 @@ try {
 	step("today a restarted finish can refuse before checking Close work: Done is posted, but the issue remains open with no recognized holder");
 
 	await closeWork(true);
-	const putAway = filedId(await client.work(worker, "file", { title: "Finish interrupted by Archive" }));
-	said(await client.work(worker, "take", { id: putAway }));
-	const archivedIssue = () => widgets().issues.find((one) => one.number === putAway);
-	// Archive waits for the abort to drain before its RPC answers. Observe its durable mark without taking a write lock.
-	const database = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
-	const abortMark = database.prepare("SELECT 1 FROM tasks WHERE conversation_id = ? AND kind = ? AND abort_requested = 1 AND status <> 'terminal'");
-	let archived: Promise<unknown> | undefined;
-	try {
-		changeStandIn((whole) => { whole.block = { name: "archiving", match: "Done.** Before archive", when: "after" }; });
-		await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "finish", id: putAway, text: "Before archive" })}` });
-		await until("Done posted before archive", () => existsSync(`${state}.blocked.archiving`));
-		archived = client.call("conversation.archive", { id: worker });
-		await until("Archive has marked the work task for abort", () => abortMark.get(worker, JSON.stringify(ToolTask.definition.name)) !== undefined);
-	} finally {
-		database.close();
-		writeFileSync(`${state}.release.archiving`, "");
-		changeStandIn((whole) => { delete whole.block; });
-		await archived;
+	const outcomes = [];
+	for (const [name, method] of [["stop", "abort"], ["archive", "conversation.archive"]] as const) {
+		const number = filedId(await client.work(worker, "file", { title: `Finish during ${name}` }));
+		said(await client.work(worker, "take", { id: number }));
+		const currentIssue = () => widgets().issues.find((one) => one.number === number);
+		// Both RPCs wait for the abort to drain. Observe its durable mark before letting the comment's gh return.
+		const database = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+		const abortMark = database.prepare("SELECT 1 FROM tasks WHERE conversation_id = ? AND kind = ? AND abort_requested = 1 AND status <> 'terminal'");
+		let stopped: Promise<unknown> | undefined;
+		try {
+			changeStandIn((whole) => { whole.block = { name, match: `Done.** Before ${name}`, when: "after" }; });
+			await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "finish", id: number, text: `Before ${name}` })}` });
+			await until(`Done posted before ${name}`, () => existsSync(`${state}.blocked.${name}`));
+			assert.equal(currentIssue().state, "OPEN");
+			assert.ok(currentIssue().labels.some((label: any) => label.name === "in progress"));
+			stopped = client.call(method, { id: worker });
+			await until(`${name} has marked the work task for abort`, () => abortMark.get(worker, JSON.stringify(ToolTask.definition.name)) !== undefined);
+		} finally {
+			database.close();
+			writeFileSync(`${state}.release.${name}`, "");
+			changeStandIn((whole) => { delete whole.block; });
+			await stopped;
+		}
+		const issue = currentIssue();
+		assert.ok(issue.comments.at(-1).body.includes(`**Done.** Before ${name}`));
+		outcomes.push({ name, state: issue.state, labels: issue.labels.map((label: any) => label.name) });
 	}
-	assert.match(archivedIssue().comments.at(-1).body, /Done\.\*\* Before archive/);
-	assert.equal(archivedIssue().state, "OPEN", "Archive stops the finish before another intent closes this issue");
-	assert.ok(archivedIssue().labels.some((label: any) => label.name === "in progress"), "Archive stops the finish before another intent changes labels");
-	step("Archive during a GitHub write stops new intents once the in-flight write returns");
+	assert.deepEqual(outcomes, [
+		{ name: "stop", state: "CLOSED", labels: ["agent"] },
+		{ name: "archive", state: "CLOSED", labels: ["agent"] },
+	], "Stop and Archive leave an admitted finish to remove its status label and close");
+	step("Stop and Archive during a GitHub write let the admitted action finish its remaining steps");
 } finally {
 	client.close();
 	await stop(engine);
