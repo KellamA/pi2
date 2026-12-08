@@ -48,6 +48,16 @@ jobs:
       # Which one macOS job goes to the owner's runner: "iphone", "app", "engine" or "relay", or empty for GitHub's
       # runners for all of them (#1041, #1235).
       runner: ${{ steps.runner.outputs.runner }}
+      # A missing plan is not a skip decision. Empty runner is valid (all hosted) once the runner step has finished.
+      # A retry that reuses this job reuses the plan, even though its macOS jobs now run on hosted runners.
+      app_relay_plan: >-
+        ${{ steps.files.outcome == 'success' && steps.runner.outcome == 'success' &&
+        (steps.files.outputs.app == 'true' || steps.files.outputs.app == 'false') &&
+        (steps.files.outputs.relay == 'true' || steps.files.outputs.relay == 'false') &&
+        (steps.files.outputs.app == 'false' && (steps.files.outputs.relay == 'false' && 'neither' || 'relay-only') ||
+        steps.files.outputs.relay == 'false' && 'app-only' ||
+        github.event_name == 'pull_request' && steps.runner.outputs.runner != 'app' &&
+        steps.runner.outputs.runner != 'relay' && 'pair' || 'separate') || '' }}
     steps:
       # Asked before anything of the change is checked out, and the token is in this step's environment alone: no other
       # step is given it, and none runs before it (docs/ci-runner.md, "The token"). That is not a wall between steps. On
@@ -301,7 +311,7 @@ jobs:
       - run: npm run test-deploy
 
   relay-protocol:
-    name: Relay (protocol test)
+    name: ${{ github.event_name == 'pull_request' && 'Relay protocol (standalone)' || 'Relay (protocol test)' }}
     # The protocol test (docs/iphone.md 10, #678): RemoteKit's relay client, through the system's WebSocket, against the
     # relay itself, run on the runner under Wrangler's local runtime on 127.0.0.1 (scripts/relay-protocol-test, through
     # relay/scripts/isolated.mjs: a throwaway home, no usage events, no Cloudflare credential). On macOS, since the client
@@ -309,7 +319,10 @@ jobs:
     # with it (RemoteKit, pi² Remote and its check, pi2-relay-check, the package's manifest and pins) and to the engine
     # it runs, and for any doubt (#1034). Deploys nothing.
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.relay != 'false' }}
+    if: >-
+      ${{ !cancelled() && (needs.changes.result != 'success' ||
+      (needs.changes.outputs.app_relay_plan != 'pair' && needs.changes.outputs.app_relay_plan != 'app-only' &&
+      needs.changes.outputs.app_relay_plan != 'neither')) }}
     concurrency:
       group: ci-relay-protocol-${{ github.ref }}
       cancel-in-progress: true
@@ -365,9 +378,12 @@ jobs:
         run: scripts/ci-runner-clean end
 
   app:
-    name: App (build)
+    name: ${{ github.event_name == 'pull_request' && 'App (standalone)' || 'App (build)' }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
+    if: >-
+      ${{ !cancelled() && (needs.changes.result != 'success' ||
+      (needs.changes.outputs.app_relay_plan != 'pair' && needs.changes.outputs.app_relay_plan != 'relay-only' &&
+      needs.changes.outputs.app_relay_plan != 'neither')) }}
     concurrency:
       group: ci-app-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
       cancel-in-progress: true
@@ -515,6 +531,234 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         continue-on-error: true
         run: scripts/ci-runner-clean end
+
+  # First App, then Relay on one hosted allocation. Keep the hosted steps in sync with the standalone jobs above.
+  # test-workflows.mjs checks parity, including the individual step timeouts (not supported in a composite action).
+  app-relay:
+    name: App + Relay (hosted)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.app_relay_plan == 'pair' }}
+    runs-on: macos-26
+    timeout-minutes: 75
+    outputs:
+      app: ${{ steps.app-ios.outcome }}
+      relay: ${{ steps.relay-verdict.outcome }}
+      verdict: ${{ steps.pair-verdict.outcome }}
+    steps:
+      # App: default step conditions stop at the first failure. Only the last step can certify success.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          clean: ${{ runner.environment != 'self-hosted' }}
+      - name: Check what scripts/test-copy refuses
+        run: scripts/test-test-copy
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26
+      - name: Check the owner's targets in Package.swift
+        run: scripts/check-protected-targets
+      - name: Build the app, ComputerKit and the probe
+        working-directory: app
+        run: swift build
+      - name: Browser probe
+        working-directory: app
+        timeout-minutes: 5
+        run: .build/debug/pi2-browser-probe
+      - name: Check the pane layout (optimised build)
+        working-directory: app
+        run: swift build -c release --product pi2-layout-check && .build/release/pi2-layout-check
+      - name: Build and start the packaged release engine
+        run: |
+          ./app/build.sh release
+          node app/check-release-build.mts "app/build/pi².app" --commit "$(git rev-parse HEAD)" --build-number "$(git rev-list --count HEAD)" --open-app
+          node app/test-release-build.mts "app/build/pi².app"
+      - name: Check Return in the message field
+        working-directory: app
+        run: .build/debug/pi2-compose-check
+      - name: Check window sizes
+        working-directory: app
+        run: .build/debug/pi2-window-check
+      - name: Check engine login item decisions
+        working-directory: app
+        run: .build/debug/pi2-login-item-check
+      - name: Check how the engine tells the app's connection
+        working-directory: app
+        run: .build/debug/pi2-peer-check
+      - name: Check file links
+        working-directory: app
+        run: .build/debug/pi2-file-link-check
+      - name: Check how computer use reaches controls
+        working-directory: app
+        run: .build/debug/pi2-computer-check
+      - name: Check the conversation page loaded ahead
+        working-directory: app
+        run: .build/debug/pi2-transcript-check
+      - name: Check the presented page's view against hostile pages
+        working-directory: app
+        run: .build/debug/pi2-presented-check
+      - name: Check what the client reads of the engine
+        working-directory: app
+        run: .build/debug/pi2-client-check
+      - name: Check RemoteKit's channel and sealing
+        working-directory: app
+        run: .build/debug/pi2-remote-check
+      - name: Fuzz RemoteKit's and pi² Remote's parsers
+        working-directory: app
+        env:
+          FUZZ_SEED: ${{ github.run_id }}
+        run: .build/debug/pi2-remote-fuzz --seed "$FUZZ_SEED" --seconds 120
+      - name: Check pi² Remote
+        working-directory: app
+        run: |
+          npm --prefix ../engine ci --no-audit --no-fund
+          .build/debug/pi2-remote-helper-check --engine ../engine/src/main.ts
+      - name: Check the engine and the browser agree
+        working-directory: engine
+        timeout-minutes: 5
+        run: npm run test:browser
+      - name: Check RemoteKit's relay client
+        working-directory: app
+        run: .build/debug/pi2-relay-check
+      - name: Build RemoteKit for iOS
+        id: app-ios
+        working-directory: app
+        run: swift build --target RemoteKit --triple arm64-apple-ios18.0 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)" --scratch-path .build/ios
+      # Relay: start even if App failed. A fresh checkout cleans what App left in the workspace.
+      # Through the first protocol test, gate each step on the preceding Relay step, not App's status.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: relay-checkout
+        if: ${{ !cancelled() }}
+        with:
+          persist-credentials: false
+          clean: ${{ runner.environment != 'self-hosted' }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        id: relay-node
+        if: ${{ !cancelled() && steps.relay-checkout.outcome == 'success' }}
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      - name: Install the relay's packages
+        id: relay-install
+        if: ${{ !cancelled() && steps.relay-node.outcome == 'success' }}
+        working-directory: relay
+        run: npm ci
+      - name: Build the protocol test's program
+        id: relay-build
+        if: ${{ !cancelled() && steps.relay-install.outcome == 'success' }}
+        working-directory: app
+        run: swift build --product pi2-relay-check
+      - name: Run the client against the relay
+        id: relay-client
+        if: ${{ !cancelled() && steps.relay-build.outcome == 'success' }}
+        run: scripts/relay-protocol-test
+      - name: Check that the relay sees only sealed bytes
+        id: relay-sealed
+        if: ${{ !cancelled() }}
+        run: scripts/relay-protocol-test --sealed
+      - name: Install the engine's packages
+        id: relay-engine
+        if: ${{ !cancelled() }}
+        working-directory: engine
+        run: npm ci
+      - name: Build pi² Remote and its check
+        id: relay-helper-build
+        if: ${{ !cancelled() }}
+        working-directory: app
+        run: swift build --product pi2-remote-helper && swift build --product pi2-remote-helper-check
+      - name: Run pi² Remote's relay end against the relay
+        id: relay-remote
+        if: ${{ !cancelled() }}
+        run: scripts/relay-protocol-test --remote --engine engine/src/main.ts
+      - id: relay-verdict
+        if: ${{ !cancelled() }}
+        env:
+          PASSED: >-
+            ${{ steps.relay-client.outcome == 'success' && steps.relay-sealed.outcome == 'success' &&
+            steps.relay-engine.outcome == 'success' && steps.relay-helper-build.outcome == 'success' &&
+            steps.relay-remote.outcome == 'success' }}
+        run: |
+          [[ "$PASSED" == true ]]
+      # An ordinary failure leaves this verdict as well as both part outcomes. A cancellation or early exit does not
+      # count as a verdict. The job itself fails if a part fails, so re-running failed jobs re-runs the work.
+      - id: pair-verdict
+        if: ${{ !cancelled() }}
+        env:
+          APP: ${{ steps.app-ios.outcome }}
+          RELAY: ${{ steps.relay-verdict.outcome }}
+        run: |
+          [[ "$APP" == success && "$RELAY" == success ]]
+
+  # On PRs only, the existing check names report the job selected by the plan, never the other shape's result.
+  # Keep these jobs and their only steps unconditional for PRs, even after a failed/skipped/cancelled dependency.
+  # The capacity retry controller checks the failure annotation against the selected job; it is not a skip signal.
+  app-result:
+    name: ${{ github.event_name == 'pull_request' && 'App (build)' || 'App result (PR only)' }}
+    needs: [changes, app, app-relay]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report the selected CI result
+        if: always()
+        env:
+          PAIRED: ${{ needs.changes.result == 'success' && needs.changes.outputs.app_relay_plan == 'pair' }}
+          NOT_NEEDED: >-
+            ${{ needs.changes.result == 'success' && (needs.changes.outputs.app_relay_plan == 'relay-only' ||
+            needs.changes.outputs.app_relay_plan == 'neither') }}
+          STANDALONE_RESULT: ${{ needs.app.result }}
+          PAIRED_RESULT: ${{ needs.app-relay.result }}
+          PAIRED_VERDICT: ${{ needs.app-relay.outputs.verdict }}
+          PART_RESULT: ${{ needs.app-relay.outputs.app }}
+        run: |
+          if [[ "$PAIRED" == true ]]; then
+            source=app-relay
+            result=$PAIRED_RESULT
+            if [[ "$PART_RESULT" == success && "$PAIRED_VERDICT" == "$result" &&
+              ( "$result" == success || "$result" == failure ) ]]; then exit 0; fi
+          elif [[ "$NOT_NEEDED" == true || "$STANDALONE_RESULT" == success ]]; then
+            exit 0
+          else
+            source=app
+            result=$STANDALONE_RESULT
+          fi
+          echo "::error::CI result source: $source (${result:-missing})"
+          exit 1
+
+  relay-result:
+    name: ${{ github.event_name == 'pull_request' && 'Relay (protocol test)' || 'Relay result (PR only)' }}
+    needs: [changes, relay-protocol, app-relay]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report the selected CI result
+        if: always()
+        env:
+          PAIRED: ${{ needs.changes.result == 'success' && needs.changes.outputs.app_relay_plan == 'pair' }}
+          NOT_NEEDED: >-
+            ${{ needs.changes.result == 'success' && (needs.changes.outputs.app_relay_plan == 'app-only' ||
+            needs.changes.outputs.app_relay_plan == 'neither') }}
+          STANDALONE_RESULT: ${{ needs.relay-protocol.result }}
+          PAIRED_RESULT: ${{ needs.app-relay.result }}
+          PAIRED_VERDICT: ${{ needs.app-relay.outputs.verdict }}
+          PART_RESULT: ${{ needs.app-relay.outputs.relay }}
+        run: |
+          if [[ "$PAIRED" == true ]]; then
+            source=app-relay
+            result=$PAIRED_RESULT
+            if [[ "$PART_RESULT" == success && "$PAIRED_VERDICT" == "$result" &&
+              ( "$result" == success || "$result" == failure ) ]]; then exit 0; fi
+          elif [[ "$NOT_NEEDED" == true || "$STANDALONE_RESULT" == success ]]; then
+            exit 0
+          else
+            source=relay-protocol
+            result=$STANDALONE_RESULT
+          fi
+          echo "::error::CI result source: $source (${result:-missing})"
+          exit 1
 
   iphone:
     name: iPhone app (tests and Release build)
