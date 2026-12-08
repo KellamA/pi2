@@ -2363,7 +2363,7 @@ import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams } from ${source("teams.ts")};
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
-import { Library } from ${source("state.ts")};
+import { Agents, Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
 const folder = process.env.LEAD_OPS;
 // The clock of starting afresh by itself: the test's (set by a step, or in a file before the engine starts), else the Mac's.
@@ -2417,6 +2417,8 @@ FEATURES.push((host, engine) => {
 			writeFileSync(join(folder, "compact-hold"), "");
 			return null;
 		},
+		// An agent's settings naming a folder its project does not have, as they were read before a commit that holds none.
+		agentFolder: async ({ agentId, folder: cwd }) => { await commit(async (tx) => { (await tx.doc(Agents)).agents[agentId].cwd = cwd; }); return null; },
 		clock: async ({ at }) => { driven = at; return null; },
 		// The clock set and the hour looked at in one step, so that no timer of the engine's looks at it first.
 		tickAt: async ({ at }) => { driven = at; return tickFresh(); },
@@ -2827,6 +2829,23 @@ FEATURES.push((host, engine) => {
 		await app.open(inMoved);
 		assert.equal(app.state(inMoved).agent.cwd, movedFolder, "the team's folder as the commit held it");
 		step("4: Start fresh puts the new conversation in the team's folder as its own commit reads it, changed just before");
+
+		// ---- 4: no folder as the commit holds it is no folder, as for the orchestrator of a project in none; never one read before
+		const loose = await app.call("projects.create", { folder: null });
+		const rover = (await app.call("projects.addAgent", { projectId: loose.id, agent: { name: "Rover", access: "full" } })).id as string;
+		await op("agentFolder", { agentId: rover, folder: flatFolder });
+		await app.until("its settings read", () => app.events.agents.agents.find((one: any) => one.id === rover)?.cwd === flatFolder, SOON);
+		await app.open(loose.conversation);
+		const noFolder = app.state(loose.conversation).agent.cwd;
+		assert.notEqual(noFolder, flatFolder);
+		const roverTeam = `t-${randomUUID()}`;
+		const rc = (await op("make", { team: { ...record(), id: roverTeam, projectId: loose.id, lead: rover, above: loose.id, folder: undefined } })) as number;
+		await app.open(rc);
+		assert.equal(app.state(rc).agent.cwd, noFolder, "made in no folder, as the orchestrator's");
+		const { conversation: rf } = await app.call("teams.startFresh", { teamId: roverTeam });
+		await app.open(rf);
+		assert.equal(app.state(rf).agent.cwd, noFolder, "started afresh in no folder, as the orchestrator's");
+		step("4: a lead's conversation made, and started afresh, where the commit holds no folder is in none, as a project's orchestrator in no folder is; not in the folder its agent's settings named");
 
 		// ---- With the preview off, what was made stays, and nothing of it is sent, refused or timed here
 		await op("set", { teamId: team, fields: { startsFresh: { every: "day" } } });

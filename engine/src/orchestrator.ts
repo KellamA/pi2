@@ -691,7 +691,7 @@ export async function makeLeadConversation(tx: Tx, teamId: string, change?: Agen
 	const folder = await folderNow(teamId, tx);
 	const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
 	const id = created.id as unknown as number;
-	await configure(tx, created.id, { ...configured, cwd: folder ?? configured.cwd });
+	await configure(tx, created.id, { ...configured, cwd: folder });
 	const now = Date.now();
 	(await tx.doc(Library)).conversations[String(id)] = { title: "", createdAt: now, updatedAt: now, access: lead.access, agentId: lead.id, projectId: team.projectId };
 	(await tx.doc(Fresh, created.id)).pending = true;
@@ -1068,9 +1068,9 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 						throw new Error("This team's conversation was begun afresh since its hour.");
 					}
 					// A lead's conversation starts in its team's folder now (decision 9′), as `makeLeadConversation` makes it: read in
-					// this commit, so that a folder changed meanwhile is the one it gets.
-					const folder = await folderNow(team.id, tx);
-					if (folder !== null) await configure(tx, conversation, { ...configured, cwd: folder });
+					// this commit, so that a folder changed meanwhile is the one it gets, and none (null) is none, as an orchestrator's
+					// in a project with no folder: never the agent's settings' folder, read before the commit.
+					await configure(tx, conversation, { ...configured, cwd: await folderNow(team.id, tx) });
 					// The old conversation goes to the end of the team's `earlier`, the new one is its current one, pinned to it.
 					await putTeam(tx, { ...team, earlier: before === null ? team.earlier : [...team.earlier, before], conversation: fresh, updatedAt: now });
 					await pinTeamIn(tx, id, fresh, { teamId: team.id });
