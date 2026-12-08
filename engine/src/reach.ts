@@ -152,6 +152,20 @@ export function wireReadFolderOffers(offers: typeof readFolderOffers): void {
 export const refreshReadFolderOffers = () => readFolderOffers.refresh();
 
 /**
+ * A phone's list as the folders stored (#1464): a phone is sent each folder masked as every line to it is (`maskKeys`,
+ * given as `mask`), so a folder whose path a mask changes comes back in the masked text it was shown. That text stands
+ * for the folder stored that shows so, kept as stored, never as a folder of its own; any other entry is as sent.
+ */
+export function readFoldersAsStored(stored: readonly string[], wanted: readonly string[], mask: (text: string) => string): string[] {
+	const meant: string[] = [];
+	for (const path of wanted) {
+		const shownSo = stored.includes(path) ? [] : stored.filter((one) => mask(one) === path);
+		meant.push(...(shownSo.length > 0 ? shownSo : [path]));
+	}
+	return [...new Set(meant)];
+}
+
+/**
  * A paired phone's change to the folders an agent may read (#1464, docs/iphone.md 4.2): removing any narrows, and is
  * the phone's; each folder it adds must be one the Mac offers now (`projects.folders`), worked out again here, by its
  * exact text, which is its real path; with `picked`, also one `projects.folders` offered when the phone last asked, as a

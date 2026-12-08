@@ -4142,6 +4142,21 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	};
 }
 
+/** The 448 MB heap can let a refused title's summary through (#1060); keep this one on a fresh, smaller heap. */
+const TITLE_HEAP_MB = 320;
+async function titleUnderHeap(title: string, refusal: string): Promise<void> {
+	const engine = await heapBoundedEngine(TITLE_HEAP_MB);
+	try {
+		const { answered } = await engine.flood("title", "conversation.rename", async () => ({ id: await engine.conversation(), title }), BOUNDED_ROUNDS);
+		assert.deepEqual(answered, Array.from({ length: BOUNDED_ROUNDS }, () => refusal), `with an engine of the test's own held to ${TITLE_HEAP_MB} MB of heap, ${answered.filter((why) => why === refusal).length} of its ${BOUNDED_ROUNDS} rounds of the 66 MiB title were refused, where computing the summary of a refused title runs the engine out of heap`);
+		// The refusal goes out before the summary is made; check the engine still answers after the last refusal too.
+		await engine.conversation();
+		console.log(`    66 MiB title: ${answered.length} of ${BOUNDED_ROUNDS} rounds refused with the engine still up at ${TITLE_HEAP_MB} MB of heap`);
+	} finally {
+		await engine.close();
+	}
+}
+
 // ---- A handler placed in no list stops the engine before it listens
 
 {
@@ -4970,6 +4985,17 @@ try {
 		await app.until("the phone's save with no list", () => forge()?.description === "No list");
 		return [answer.error ?? "saved", forge().readFolders];
 	})();
+	// A folder whose path a mask changes reaches the phone masked, as every line to it is (5.7), and comes back so with the
+	// list: it stands for the folder stored, which is kept as it is while another is removed.
+	const keyFolder = join(work, "sk-ant-api03-aKeyShapedFolderName0123456789abcdefgh");
+	mkdirSync(keyFolder);
+	assert.notEqual(maskKeys(keyFolder), keyFolder, "the fixture's folder is one a mask changes");
+	await setFolders([keyFolder, originalFolder]);
+	const phoneSees = await until("the phone shown Forge's folders", () => remote.sessionLines.get(session)?.findLast((line: any) => line.event === "agents")
+		?.agents?.find((agent: any) => agent.id === "forge" && agent.readFolders?.length === 2)?.readFolders as string[] | undefined);
+	assert.deepEqual(phoneSees, [maskKeys(keyFolder), originalFolder], "masked on its way to the phone");
+	const maskedKept = await phoneSave(phoneSees.filter((path) => path !== originalFolder), "Masked kept");
+	await setFolders([originalFolder]);
 	const savesLogged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.method === "agents.save");
 	const phoneCopy = (await ask("agents.duplicate", { id: "forge" })).result?.id;
 	assert.ok(phoneCopy);
@@ -4987,7 +5013,7 @@ try {
 	const summaries = savesLogged.map((entry: any) => [entry.outcome, entry.summary, entry.why ?? null]);
 	const folderName = (path: string) => path.split("/").at(-1);
 	assert.deepEqual({
-		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList,
+		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept,
 		copy: copiedByPhone.readFolders,
 		make: [madeAgent.readFolders, madeUnoffered.error, app.events.agents?.agents?.some((a: any) => a.name === "Phone unoffered folder fixture")],
 	}, {
@@ -4999,12 +5025,14 @@ try {
 		goneAtTheCommit: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
 		sameList: ["saved", [originalFolder], "Same list"],
 		noList: ["saved", [originalFolder]],
+		maskedKept: ["saved", [keyFolder], "Masked kept"],
 		copy: [originalFolder],
 		make: [[originalFolder], READ_FOLDER_NOT_OFFERED, false],
 	});
 	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`), JSON.stringify(summaries));
 	assert.ok(summaries.some(([outcome, summary, why]: string[]) => outcome === "failed" && summary === `Changed an agent's settings: folders it may read, added “${folderName(missingFolder)}”` && why === READ_FOLDER_NOT_OFFERED), JSON.stringify(summaries));
 	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "a save that keeps the list says nothing of it");
+	assert.equal(summaries.filter(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`).length, 2, "the masked folder sent back is neither added nor removed");
 	assert.ok(!JSON.stringify(summaries).includes(work), "never a folder's path, only its last name");
 	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
 
@@ -5903,16 +5931,12 @@ try {
 			await sampled;
 			return { reply, took, before, peak };
 		};
-		// Measured as in step 1 (#1030): eight rounds of each (sixteen for the title), alternating which comes first, and the
-		// differences held in the result, which each assertion below takes its own figure of. A task is handed to an item of
-		// its own each round, since an item assigned once takes the same task no further. The path takes the least of its
-		// rounds, as #1219 says below. The task and the title stay on the mean, with the rounds shown in their messages:
-		// with the task's guard out the median passed in one run of two (#1030), so the mean, which read 170 and 209 MB
-		// against the 69 MB bound, is kept; with the title's out, its fault's median (70.5 in the guard-out run of #1030) is
-		// not clearly above the one-text bound.
+		// Measured as in step 1 (#1030): eight rounds of the task and path, alternating which comes first. A task is handed
+		// to an item of its own each round, since an item assigned once takes the same task no further. The path takes the
+		// least of its rounds (#1219); the task takes the mean, which read 170 and 209 MB against the 69 MB bound with its
+		// guard out, where the median passed in one run of two. The title only takes one pair for the time check.
 		const grew = (one: { before: number; peak: number }) => one.peak - one.before;
 		const mean = (values: number[]) => values.reduce((sum, one) => sum + one, 0) / values.length;
-		const median = (values: number[]) => { const sorted = [...values].sort((one, another) => one - another); const middle = sorted.length / 2; return sorted.length % 2 ? sorted[Math.floor(middle)]! : (sorted[middle - 1]! + sorted[middle]!) / 2; };
 		const againstTable = async (what: string, method: string, params: () => Record<string, unknown> | Promise<Record<string, unknown>>, rounds = 8) => {
 			const tableRounds: { reply: any; took: number; before: number; peak: number }[] = [];
 			const sizedRounds: { reply: any; took: number; before: number; peak: number }[] = [];
@@ -5923,7 +5947,7 @@ try {
 				if (!tableFirst) tableRounds.push(await cost(`huge-${what}-table-${round}`, "variables.set", { agentId: "forge", name: "HUGE", value: huge }));
 			}
 			const differences = sizedRounds.map((one, index) => grew(one) - grew(tableRounds[index]!));
-			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), median: median(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
+			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
 		};
 		const hugeItem = (await app.call("work.create", { projectId: made.id, title: "Huge" })).id;
 		let items = 0;
@@ -5951,32 +5975,28 @@ try {
 		// The same in fields the devices' log's summary reads (#940's security read): a refused request is summarized by its
 		// method alone, so nothing cleans, masks or splits the title or the path first. Each field keeps its own bound.
 		// The path, two texts: were the summary made from it, previewedPath would split the whole 66 MiB into its names
-		// and join them again before keeping 120 characters (742 MB and 836 MB in two fault runs of #1030). The title,
-		// one text, as origin/main held it: were the summary made from it, the whole title would be unhidden and masked
-		// before the log clips it to 200 characters, then dropped, so the mean reads only what the process kept: 19 MB
-		// when a title's summary alone is made, 70 and 87 MB when the path's was made too in the same run. For a title
-		// alone it is the time assertion below that fails (2078 ms where the table's refusal took 227). The title takes
-		// sixteen rounds because its reading moves by a whole text in a round: the mean of eight landed on 33 to 35 MB,
-		// half of its bound, in four runs of five.
+		// and join them again before keeping 120 characters (742 MB and 836 MB in two fault runs of #1030). For the title,
+		// RSS swings by two texts either way, and even sixteen rounds can leave the mean above its one-text bound (#1499).
+		// A fresh 320 MB heap instead answers four refusals (256 MB was the lowest clean pass measured), but aborts if
+		// the title is unhidden and masked before clipping, even if the result is dropped and never logged. This does not
+		// detect a smaller or shorter-lived copy that fits under the cap; the timing and log checks below stay in place.
 		const { id: renamed } = (await ask("conversation.create", { model: demo })).result;
-		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: string; method: string; rounds: number; texts: number; measure: "mean" | "median" | "least" })[] = [];
-		for (const [what, method, params, rounds, texts, measure] of [
-			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8, 2, "least"],
-			["title", "conversation.rename", { id: renamed, title: huge }, 16, 1, "mean"],
+		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: "path" | "title"; method: string })[] = [];
+		for (const [what, method, params, rounds] of [
+			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8],
+			["title", "conversation.rename", { id: renamed, title: huge }, 1],
 		] as const)
-			reads.push({ what, method, texts, measure, ...(await againstTable(what, method, () => params, rounds)) });
-		// Both figures are printed before either is checked, so that one run shows what the summary does with both fields.
-		const figureOf = (read: (typeof reads)[number]) => (read.measure === "median" ? read.median : read.measure === "least" ? read.least : read.more);
-		for (const read of reads) console.log(`    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms; the ${read.measure} of its ${read.rounds} rounds grew the engine by ${mb(figureOf(read))} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})`);
+			reads.push({ what, method, ...(await againstTable(what, method, () => params, rounds)) });
+		for (const read of reads) {
+			const timing = `    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms`;
+			console.log(read.what === "path" ? `${timing}; the least of its ${read.rounds} rounds grew the engine by ${mb(read.least)} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})` : timing);
+		}
 		// The path's own bound, as the typed text's above (#1030): an engine of the test's own, held to the same heap, is
 		// sent the same 66 MiB path four times over, and every round is refused with it still up. Measured on a quiet Mac at
 		// `nice -n 15`, with the summary made for every refused request in `engine/src/remote.ts`'s `deviceRequest` by hand
 		// (the method-only line still logged): refused in ten runs of ten, and the engine ends in ten runs of ten with the
-		// summary made. The title is not held to the heap: made for a refused title alone, the summary is a copy the engine
-		// makes and drops, 19 MB of resident size under its bound (the mean of its rounds above reads it), and at this limit
-		// the engine lives, ten runs of ten: the title keeps the mean of its rounds, and its time assertion is what fails
-		// for that fault, as #1040 said. The title keeps that mean too, asserted where #1060 asserts it: it catches one copy
-		// the heap lets through, as a single 69 MB text made and dropped would pass at 448 MB.
+		// summary made. The title uses a separate engine and a smaller heap: the 448 MB heap let a title-only summary
+		// through in #1060's runs.
 		//
 		// The path's figure is the least of its rounds, where it was the median (#1219). One reading of the engine's resident
 		// size moves by whole texts — the line's own copy still there, or collected, when the next round's start is taken — so
@@ -5990,9 +6010,12 @@ try {
 		// asserted everywhere, is what holds the path to its own copy.
 		const boundedPath = await (await boundedNow()).flood("path", "files.preview", async () => ({ id: await (await boundedNow()).conversation(), path: "/ŧ".repeat(huge.length / 2) }), BOUNDED_ROUNDS);
 		for (const read of reads) {
-			const figure = figureOf(read);
-			memoryOnlySaid(figure <= read.texts * huge.length, `with the engine grown by ${mb(figure)} MB more than the table's refusal of the same line, in the ${read.measure} of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB ${read.what} would show in every round`);
-			if (read.what === "path") assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
+			if (read.what === "path") {
+				memoryOnlySaid(read.least <= 2 * huge.length, `with the engine grown by ${mb(read.least)} MB more than the table's refusal of the same line, in the least of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB path would show in every round`);
+				assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
+			} else {
+				await titleUnderHeap(huge, overTheRest);
+			}
 			assert.equal(read.sized.reply.error, overTheRest, `a ${read.what} of 66 MiB is past the rest's count`);
 			assert.ok(read.sized.took <= 2 * read.table.took + 1_000, `in ${Math.round(read.sized.took)} ms, where the same line refused by the table took ${Math.round(read.table.took)} ms`);
 			const entry = (await app.call("devices.log", { device: phone.id })).entries.find((one: any) => one.method === read.method && one.why === overTheRest);

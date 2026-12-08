@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { inverseOf, type Op, opWidens } from "../src/changes.ts";
 import { offerFolders } from "../src/answers.ts";
-import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, checkDeviceReadFolders, projectFieldWidens, READ_FOLDER_NOT_OFFERED, splitNew, validateReadFolders, wireReadFolderOffers } from "../src/reach.ts";
+import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, checkDeviceReadFolders, projectFieldWidens, READ_FOLDER_NOT_OFFERED, readFoldersAsStored, splitNew, validateReadFolders, wireReadFolderOffers } from "../src/reach.ts";
 import type { AgentProfile } from "../src/state.ts";
 
 function step(name: string): void {
@@ -96,6 +96,16 @@ step("extra read folders keep their spelling, take at most twenty absolute folde
 	offerFolders([]);
 }
 step("a phone removes any folder an agent may read, and adds only one the Mac offers at the check, refused in one sentence otherwise");
+
+// A folder a phone was shown masked comes back masked: it stands for the one stored, kept as stored (#1464).
+{
+	const mask = (text: string) => text.replace(/sk-[a-z0-9]+/g, "[hidden]");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/a"], ["/k/[hidden]"], mask), ["/k/sk-abc"], "another folder removed, the masked one kept");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/sk-def"], ["/k/[hidden]"], mask), ["/k/sk-abc", "/k/sk-def"], "two stored that show alike are both kept");
+	assert.deepEqual(readFoldersAsStored(["/a"], ["/a", "/b", "/k/[hidden]"], mask), ["/a", "/b", "/k/[hidden]"], "anything else is as sent, to be checked as an addition");
+	assert.deepEqual(readFoldersAsStored([], [], mask), []);
+}
+step("a folder the phone was shown masked, sent back so, stands for the folder stored");
 
 // ---- A project's settings (7.1)
 

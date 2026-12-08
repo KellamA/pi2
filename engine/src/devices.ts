@@ -23,6 +23,7 @@ import { defineDoc, type Harness } from "@earendil-works/pi-durable";
 import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, ONLY_ON_THE_MAC } from "./answers.ts";
 import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verifyAttestation } from "./appattest.ts";
 import type { Client } from "./clients.ts";
+import { readFoldersAsStored } from "./reach.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
 import { deviceSees } from "./teams.ts";
@@ -1291,7 +1292,8 @@ function foldersChanged(agent: unknown): string {
 	const { id, readFolders: wanted } = agent as Params;
 	if (!Array.isArray(wanted)) return "";
 	const stored = typeof id === "string" ? (names?.readFolders?.(id) ?? []) : [];
-	const given = wanted.filter((path): path is string => typeof path === "string");
+	// A folder the phone was shown masked, sent back so, is the one stored (reach.ts, `readFoldersAsStored`).
+	const given = readFoldersAsStored(stored, wanted.filter((path): path is string => typeof path === "string"), maskKeys);
 	const named = (verb: string, paths: string[]) =>
 		paths.length === 0 ? [] : [`${verb} ${paths.map((path) => `“${clip(path.split("/").filter(Boolean).at(-1) ?? path, 60)}”`).join(", ")}`];
 	const parts = [...named("added", given.filter((path) => !stored.includes(path))), ...named("removed", stored.filter((path) => !given.includes(path)))];
