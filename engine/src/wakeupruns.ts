@@ -1,0 +1,190 @@
+// Wake-up check launch and reservation only (15.8). Placement, timers, and request authority are elsewhere.
+import { randomUUID } from "node:crypto";
+import { defineDoc, type Tx } from "@earendil-works/pi-durable";
+import type { LimitReading } from "./projects.ts";
+import { copy } from "./reach.ts";
+import { storedProjectTeamsIn } from "./teams.ts";
+import { overBudget } from "./usage.ts";
+import { wakeAdmissionIn, type WakeOrigin, type WakeTarget } from "./wakeadmission.ts";
+import { shownOf, wakeKind, Wakeups, type WakeScope, type WakeUp } from "./wakeups.ts";
+
+export type RunTicket = { id: string; revision: number; binding: string; generation: number; runId: string };
+export type BoundWake = { digest: string; handle: unknown };
+export type FindResult = { found: string[]; partial?: true } | { failed: string };
+export type RunOutcome = { kind: "finished"; result: FindResult } | { kind: "threw" | "aborted" | "uncertain" };
+export type RunRefusal = { ok: false; why: "off" | "asking" | "running" | "changed" | "standing" | "paused" | "preview" | "budget" | "unavailable" }
+	| { ok: false; why: "limit"; limit: LimitReading };
+export type RunRequest = WakeScope & { id: string; revision: number; now?: {
+	from: WakeOrigin;
+	/** Engine-owned, read-only: the person's act, and for a device its live standing and visibility. */
+	authorize(tx: Tx, wake: Readonly<WakeUp>, target: WakeTarget): boolean | Promise<boolean>;
+} };
+
+type Slot = { ticket: RunTicket; owner: string; phase: "reserved" | "claimed" };
+type SlotsDoc = { items: Record<string, Slot> };
+const Slots = defineDoc<SlotsDoc>({
+	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
+});
+const incarnation = randomUUID();
+const refuse = (why: Exclude<RunRefusal["why"], "limit">): RunRefusal => ({ ok: false, why });
+const matches = (a: RunTicket, b: RunTicket) => a.id === b.id && a.runId === b.runId && a.generation === b.generation && a.revision === b.revision && a.binding === b.binding;
+
+/** Pair these lifecycle writes with changeAndCancel; use no scope for a preview change. */
+export async function invalidateWakeRunsIn(tx: Tx, scope?: WakeScope): Promise<void> {
+	for (const wake of Object.values((await tx.doc(Wakeups)).items)) {
+		if (scope === undefined || (wake.projectId === scope.projectId && wake.team === scope.team)) wake.generation++;
+	}
+}
+
+function drift(wake: WakeUp): RunRefusal {
+	wake.on = false;
+	wake.allowed = null;
+	wake.nextRunAt = null;
+	wake.generation++;
+	wake.updatedAt = Date.now();
+	wake.offBecause = "This wake-up has changed since it was allowed: allow it again.";
+	return refuse("changed");
+}
+
+async function launchIn(tx: Tx, req: RunRequest, hasSlots: boolean, ticket?: RunTicket) {
+	try {
+		const wake = (await tx.doc(Wakeups)).items[req.id];
+		if (wake === undefined || wake.projectId !== req.projectId || wake.team !== req.team) return refuse("standing");
+		const { preview, entry } = await storedProjectTeamsIn(tx, wake.projectId);
+		const conversation = entry?.teams[wake.team]?.conversation;
+		if (!preview) return refuse("preview");
+		if (conversation == null) return refuse("standing");
+		const admission = await wakeAdmissionIn(tx, conversation, req.now?.from);
+		if (!("target" in admission) || admission.target.projectId !== wake.projectId || admission.target.team !== wake.team) {
+			return refuse(admission.kind === "hold" && admission.why !== "limit" ? admission.why : "standing");
+		}
+		if (req.now && !await req.now.authorize(tx, wake, admission.target)) return refuse("standing");
+		if (wake.revision !== req.revision || (ticket && wake.generation !== ticket.generation)) return refuse("changed");
+		if (!wake.on) return refuse("off");
+		if (wake.allowed === null) return refuse(wake.asking === null ? "off" : "asking");
+		if (admission.kind === "hold") return { ok: false, why: "limit", limit: admission.limit } as const;
+		const slots = hasSlots ? (await tx.doc(Slots)).items : undefined;
+		const slot = slots?.[wake.id];
+		if (ticket ? slot?.owner !== incarnation || slot.phase !== "reserved" || !matches(slot.ticket, ticket) : slot !== undefined) {
+			return refuse(ticket ? "changed" : "running");
+		}
+		const kind = wakeKind(wake.kind);
+		if (kind === undefined) return refuse("unavailable");
+		const { allowed } = wake;
+		if (allowed.revision !== wake.revision || allowed.shown !== shownOf(wake)) return ticket ? refuse("changed") : drift(wake);
+		await kind.check(tx, copy(wake.spec), admission.target);
+		const bound = await kind.binding(tx, copy(wake.spec), admission.target);
+		if (bound.digest !== allowed.binding) return ticket ? refuse("changed") : drift(wake);
+		if (ticket && bound.digest !== ticket.binding) return refuse("changed");
+		if (overBudget()) return refuse("budget");
+		return { ok: true, wake, kind, bound, slots } as const;
+	} catch {
+		return refuse("unavailable");
+	}
+}
+
+type Commit = <T>(fn: (tx: Tx) => Promise<T>) => Promise<T>;
+type Active = { ticket: RunTicket; req: RunRequest; bound: BoundWake; abort: AbortController; claimed: boolean };
+
+/** One runner for the engine's exclusively owned store. Change, launch, and completion share its gate. */
+export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapshot(token: typeof Slots): Promise<Readonly<SlotsDoc> | undefined> }, log: (line: string) => void,
+	completeIn?: (tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin) => Promise<void>) {
+	const active = new Map<string, Active>();
+	let tail = Promise.resolve(), stopped = false;
+	function serial<T>(fn: () => Promise<T>): Promise<T> {
+		const next = tail.then(fn);
+		tail = next.then(() => {}, () => {});
+		return next;
+	}
+	async function finish(run: Active, outcome?: RunOutcome) {
+		await commit(async (tx) => {
+			const { items } = await tx.doc(Slots);
+			const slot = items[run.ticket.id];
+			if (slot?.owner !== incarnation || !matches(slot.ticket, run.ticket)) return;
+			if (outcome) await completeIn?.(tx, run.ticket, outcome, run.req.now?.from);
+			delete items[run.ticket.id];
+		});
+		active.delete(run.ticket.runId);
+	}
+	async function cancel(runs: Active[]) {
+		for (const run of runs) run.abort.abort();
+		for (const run of runs) if (!run.claimed) await finish(run, { kind: "aborted" });
+	}
+	return {
+		reserve: (request: RunRequest) => serial(async () => {
+			if (stopped) return refuse("unavailable");
+			const req = { ...request, now: request.now && { ...request.now, from: copy(request.now.from) } };
+			// tx.doc materializes an absent document, even on a read. Only a reservation may create this one.
+			const hasSlots = (await snapshot(Slots)) !== undefined;
+			const prepared = await commit(async (tx) => {
+				const ready = await launchIn(tx, req, hasSlots);
+				if (!ready.ok) return ready;
+				const { id, revision, generation } = ready.wake;
+				const slots = ready.slots ?? (await tx.doc(Slots)).items;
+				if (stopped || slots[id] !== undefined) return refuse(stopped ? "unavailable" : "running");
+				const ticket = Object.freeze({ id, revision, generation, binding: ready.bound.digest, runId: randomUUID() });
+				slots[id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved" };
+				return { ok: true, ticket, bound: ready.bound } as const;
+			});
+			if (!prepared.ok) return prepared;
+			const { ticket, bound } = prepared;
+			active.set(ticket.runId, { ticket, bound, req, abort: new AbortController(), claimed: false });
+			return { ok: true, ticket } as const;
+		}),
+		async dispatch(ticket: RunTicket): Promise<{ ok: true } | RunRefusal> {
+			const start = await serial(async () => {
+				const run = active.get(ticket.runId);
+				if (!run || !matches(run.ticket, ticket)) return refuse("changed");
+				if (run.claimed) return refuse("running");
+				if (stopped) { await finish(run, { kind: "aborted" }); return refuse("unavailable"); }
+				const claim = await commit(async (tx) => {
+					const ready = await launchIn(tx, run.req, true, run.ticket);
+					if (!ready.ok) return ready;
+					ready.slots![ticket.id]!.phase = "claimed";
+					return { ok: true, kind: ready.kind, generation: ready.wake.generation } as const;
+				});
+				if (!claim.ok) { await finish(run); return claim; }
+				// No yield between this gate and invocation. Claim's generation stays current under serial().
+				if (stopped || run.abort.signal.aborted || claim.generation !== run.ticket.generation) {
+					await finish(run, { kind: "aborted" });
+					return refuse("changed");
+				}
+				run.claimed = true;
+				const result = (async (): Promise<RunOutcome> => {
+					try { return { kind: "finished", result: await claim.kind.run(run.ticket, run.bound, run.abort.signal) }; }
+					catch { if (!run.abort.signal.aborted) log(`Wake-up ${run.ticket.id} threw during its run.`); return { kind: "threw" }; }
+				})();
+				return { ok: true, run, result } as const;
+			});
+			if (!start.ok) return start;
+			const outcome = await start.result;
+			await serial(() => finish(start.run, start.run.abort.signal.aborted ? { kind: "aborted" } : outcome));
+			return { ok: true };
+		},
+		changeAndCancel: <T>(changeIn: (tx: Tx) => Promise<T>) => serial(async () => {
+			const { value, cancelled } = await commit(async (tx) => {
+				const value = await changeIn(tx);
+				const { items } = await tx.doc(Wakeups);
+				return { value, cancelled: [...active.values()].filter(({ ticket }) => items[ticket.id]?.generation !== ticket.generation) };
+			});
+			await cancel(cancelled);
+			return value;
+		}),
+		stop() {
+			stopped = true;
+			return serial(() => cancel([...active.values()]));
+		},
+		/** Run at startup, with exclusive ownership; do not resurrect a ticket even if it was only reserved. */
+		recover: () => serial(async () => {
+			if (await snapshot(Slots) === undefined) return;
+			await commit(async (tx) => {
+				const { items } = await tx.doc(Slots);
+				for (const [id, slot] of Object.entries(items)) {
+					if (slot.owner === incarnation) continue;
+					if (slot.phase === "claimed") await completeIn?.(tx, copy(slot.ticket), { kind: "uncertain" });
+					delete items[id];
+				}
+			});
+		}),
+	};
+}
