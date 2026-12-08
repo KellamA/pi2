@@ -8,7 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { crc32, deflateSync } from "node:zlib";
+import type { Message, Model, SimpleStreamOptions, ToolResultMessage } from "@earendil-works/pi-ai";
+import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { identifyModelCalls, replayModelCalls } from "../src/modelcalls.ts";
 import { scratchFolder } from "../src/scratch.ts";
 import { dayKey } from "../src/projectspend.ts";
@@ -233,19 +237,49 @@ try {
 	await assert.rejects(client.call("test-copy.answerer", { key: "" }), /Unknown method: test-copy\.answerer/, "only a test copy's engine has a key");
 	await assert.rejects(client.call("test-copy.fillProject", {}), /Unknown method: test-copy\.fillProject/);
 
-	// A Responses function call's wire ID also carries its item ID; that association must survive replay.
-	{
-		const wire = "call_for_output|fc_for_reasoning";
-		const call = fauxToolCall("read", {}, { id: wire });
-		const answer = fauxAssistantMessage(call, { stopReason: "toolUse" });
-		identifyModelCalls(answer);
-		const stored = answer.content[0]!;
-		assert.ok(stored.type === "toolCall" && stored.id !== wire);
-		const outgoing = replayModelCalls([answer, { role: "toolResult", toolName: "read", toolCallId: stored.id, content: [], timestamp: 1, isError: false }]);
-		assert.deepEqual((outgoing[0] as typeof answer).content, [fauxToolCall("read", {}, { id: wire })]);
-		assert.equal(outgoing[1]?.role === "toolResult" && outgoing[1].toolCallId, wire);
-		assert.notEqual(stored.id, wire, "only the outbound copy uses the provider ID");
-		step("model call identity is independent of the provider's ID, which stays paired on the wire");
+	// Build each whole provider payload through pi-ai, including the IDs that pair results and signed reasoning.
+	for (const anthropic of [true, false]) {
+		const model = {
+			api: anthropic ? "anthropic-messages" : "openai-responses",
+			provider: anthropic ? "anthropic" : "openai",
+			id: "fixture", name: "Fixture", baseUrl: "https://fixture.invalid/v1",
+			input: ["text"], reasoning: true, contextWindow: 32_000, maxTokens: 4_096,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} satisfies Model<"anthropic-messages" | "openai-responses">;
+		const wire = anthropic ? "toolu_for_output" : "call_for_output|fc_for_reasoning";
+		const signed = anthropic ? "fixture-signature" : "fixture-encrypted-reasoning";
+		const answer = {
+			...fauxAssistantMessage([
+				{ type: "thinking", thinking: "Read first.", thinkingSignature: anthropic ? signed : JSON.stringify({ type: "reasoning", id: "rs_fixture", summary: [], encrypted_content: signed }) },
+				fauxToolCall("read", { path: "fixture.txt" }, { id: wire }),
+			], { stopReason: "toolUse" }),
+			api: model.api, provider: model.provider, model: model.id,
+		};
+		const input: Message = { role: "user", content: "Read the fixture.", timestamp: 1 };
+		const result: ToolResultMessage = { role: "toolResult", toolName: "read", toolCallId: wire, content: [{ type: "text", text: "Fixture result." }], timestamp: 2, isError: false };
+		const api = anthropic ? anthropicMessagesApi() : openAIResponsesApi();
+		const capture = async (messages: readonly Message[]) => {
+			let payload: string | undefined;
+			let refused = false;
+			const options: SimpleStreamOptions = {
+				apiKey: "fixture-not-a-key", maxRetries: 0,
+				onPayload: (body) => { payload = JSON.stringify(body); },
+				fetch: async () => { refused = true; throw new Error("No network in this test"); },
+			};
+			const { errorMessage } = await api.streamSimple(model, normalizeContext({ messages: [...messages] }), options).result();
+			assert.ok(payload !== undefined && refused, errorMessage ?? "Expected a payload and a refused fetch");
+			return payload;
+		};
+		const before = await capture([input, answer, result]);
+		assert.ok(before.includes(signed), "the signed block is in the request");
+		for (const id of wire.split("|")) assert.ok(before.includes(id), `the request includes ${id}`);
+		const stored = structuredClone(answer);
+		identifyModelCalls(stored);
+		const call = stored.content[1]!;
+		assert.ok(call.type === "toolCall" && call.id !== wire);
+		const reloaded: Message[] = JSON.parse(JSON.stringify([input, stored, { ...result, toolCallId: call.id }]));
+		assert.equal(await capture(replayModelCalls(reloaded)), before, `${model.api} request is unchanged by storage and replay`);
+		step(`${model.api}: storage and replay leave the whole signed request payload unchanged`);
 	}
 
 	// ---- Conversations and the demo model
