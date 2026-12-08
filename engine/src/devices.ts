@@ -1213,6 +1213,13 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
 			continue: () => `Continued the side chat${inSideProject}`,
 			abort: () => `Stopped the side chat${inSideProject}`,
 			"conversation.archive": () => `Put away the side chat${inSideProject}`,
+			"conversation.compact": () => `Summarised the side chat${inSideProject}`,
+			"conversation.reset": () => `Started the side chat afresh${inSideProject}`,
+			"conversation.dismissCompactionError": () => `Dismissed a failed summary in the side chat${inSideProject}`,
+			"conversation.carryOn": () => {
+				const model = params.model as Params;
+				return `Carried on in the side chat${inSideProject} with ${clip(logLine(`${said(model.provider)}/${said(model.modelId)}`), 60)}`;
+			},
 			"conversation.configure": () => {
 				const model = params.model as Params | undefined;
 				const choices = [];

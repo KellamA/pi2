@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, randomUUID, sign } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, type Socket } from "node:net";
 import { tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
@@ -4721,7 +4722,7 @@ try {
 
 	const ask = (method: string, params: Record<string, unknown> = {}) => remote.inSession(session, method, params);
 	const info = (await ask("engine.info")).result;
-	assert.deepEqual(info, { build: null, pid: engine.pid, sideChat: 1 }, "no path of the Mac's; side chat protocol version 1");
+	assert.deepEqual(info, { build: null, pid: engine.pid, sideChat: 2 }, "no path of the Mac's; side chat protocol version 2");
 	assert.ok(!("main" in info) && !("backup" in info), "neither the engine's file nor the last unfinished backup's folder");
 	const appInfo = await app.call("engine.info");
 	assert.ok("main" in appInfo && "backup" in appInfo && !("sideChat" in appInfo), "the Mac's answer is unchanged");
@@ -4807,15 +4808,15 @@ try {
 		["conversation.configure", { id: sideChat, thinkingLevel: "low", access: "full" }],
 		["conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1", extra: true } }],
 		["projects.startFresh", { id: sideProject.id, conversation: sideChat, orchestratorId: "fixture" }],
-		["conversation.compact", { id: sideChat }],
-		["conversation.reset", { id: sideChat }],
+		["conversation.compact", { id: sideChat, note: "not instructions" }],
+		["conversation.reset", { id: sideChat, instructions: "not a note" }],
 		["conversation.edit", { id: sideChat, entryId: 1, text: "x" }],
 		["conversation.version", { id: sideChat, entryId: 1, version: 0 }],
 		["conversation.retry", { id: sideChat }],
 		["conversation.rename", { id: sideChat, title: "Renamed from the phone" }],
 		["conversation.pin", { id: sideChat, pinned: true }],
-		["conversation.dismissCompactionError", { id: sideChat, errorId: "x" }],
-		["conversation.carryOn", { id: sideChat, model: { provider: "demo", modelId: "demo-1" }, since: 0 }],
+		["conversation.dismissCompactionError", { id: sideChat, errorId: 1, note: "extra" }],
+		["conversation.carryOn", { id: sideChat, model: { provider: "demo", modelId: "demo-1" }, since: 0, subChats: true }],
 		["conversation.fork", { id: sideChat, entryId: 1 }],
 		["conversation.unarchive", { id: sideChat }],
 		["conversation.delete", { id: sideChat }],
@@ -6496,8 +6497,8 @@ try {
 		assert.ok(!engineLog.slice(logFrom).includes("tttttttt"), "by its kind and size, nothing of what it held");
 		assert.ok(!remote.closed && remote.longest <= MAX_LINE_TO_HELPER, `pi² Remote is written no line longer than it takes: ${remote.longest} bytes at most`);
 		assert.equal(echoOf(over, overFrom), undefined, "the phone is sent no echo of it");
-		assert.deepEqual((await ask("engine.info")).result, { build: null, pid: engine.pid, sideChat: 1 }, "and its session goes on");
-		assert.deepEqual((await remote.inSession(otherSession, "engine.info")).result, { build: null, pid: engine.pid, sideChat: 1 }, "so does the other device's");
+		assert.deepEqual((await ask("engine.info")).result, { build: null, pid: engine.pid, sideChat: 2 }, "and its session goes on");
+		assert.deepEqual((await remote.inSession(otherSession, "engine.info")).result, { build: null, pid: engine.pid, sideChat: 2 }, "so does the other device's");
 		const otherLongest = remote.sessionLines.get(otherSession)!.slice(otherFrom).reduce((most: any, line) => (JSON.stringify(line).length > JSON.stringify(most ?? null).length ? line : most), null);
 		assert.ok(JSON.stringify(otherLongest).length < 1024 * 1024, `which was sent nothing of either text: ${JSON.stringify(otherLongest).slice(0, 300)} (${JSON.stringify(otherLongest).length})`);
 		const open = app.devicesEvents.at(-1).sessions.map((one: any) => one.session);
@@ -7621,9 +7622,10 @@ try {
 		legacyDb.close();
 	}
 	const offeredGate = join(home, "side-chat-device-offered-gate");
+	const summaryGate = join(home, "side-chat-summary");
 	const sideRemoteIndex = remotes.length + 1;
 	const sideEngine = spawn(process.execPath, [main], {
-		env: { ...env, PI2_DEMO_COST: "50", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COMPACTION_GATE: join(home, "side-chat-summary"), PI2_SIDE_CHAT_OFFERED_GATE: offeredGate },
+		env: { ...env, PI2_DEMO_COST: "50", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COMPACTION_GATE: summaryGate, PI2_SIDE_CHAT_OFFERED_GATE: offeredGate },
 		stdio: ["ignore", "ignore", "inherit"],
 	});
 	engines.push(sideEngine);
@@ -7645,6 +7647,21 @@ try {
 			}
 			assert.deepEqual((await askSide("search", { query })).result.results, []);
 		};
+		await checkSideChat("the four menu rows treat a legacy side chat and an absent target alike on a channel", async () => {
+			const forbidden = legacyRows[0]!.id;
+			for (const [method, params] of [
+				["conversation.compact", { instructions: "Not in the log" }],
+				["conversation.reset", { note: "Not in the log" }],
+				["conversation.dismissCompactionError", { errorId: 1 }],
+				["conversation.carryOn", { model: { provider: "demo", modelId: "demo-1" }, since: 1 }],
+			] as const) {
+				for (const id of [forbidden, absent]) assert.equal((await askSide(method, { id, ...params })).error, UNKNOWN_DEVICE_CONVERSATION, method);
+				const row = await until(`both channel refusals logged for ${method}`, () => onDisk((entry) => entry.device === phone2.id &&
+					entry.method === method && entry.path === "relay" && entry.summary === method && entry.outcome === "refused" &&
+					entry.why === UNKNOWN_DEVICE_CONVERSATION && entry.count === 2), { over: () => sideMac.closed ? "engine closed" : undefined });
+				assert.ok(row);
+			}
+		});
 		await checkSideChat("legacy side chats stay absent while open, put away by every route, and deleted", async () => {
 			for (const row of legacyRows) {
 				await assertInvisible(row);
@@ -7685,17 +7702,115 @@ try {
 		const demo = { provider: "demo", modelId: "demo-1" };
 		await sideMac.call("conversation.open", { id });
 		await sideMac.call("conversation.configure", { id, model: demo, thinkingLevel: "low" });
-		await checkSideChat("a phone continuing a side chat must be within the day's budget", async () => {
+		await checkSideChat("all four side-chat menu requests match absent targets in mailbox receipts and logs", async () => {
+			for (const [method, params] of [
+				["conversation.compact", { instructions: "Do not log my instructions" }],
+				["conversation.reset", { note: "Do not log my note" }],
+				["conversation.dismissCompactionError", { errorId: 1 }],
+				["conversation.carryOn", { model: demo, since: 1 }],
+			] as const) {
+				for (const target of [id, absent]) {
+					const item = phone2.item(remote.pairing, method, { id: target, ...params });
+					const nonce = JSON.parse(item.signed).nonce;
+					assert.deepEqual((await sideRemote.call("remote.mailboxIn", { device: phone2.id, id: nonce, item })).result, { taken: true, outcome: "refused" });
+					const receipt = await until("the mailbox receipt", () => sideRemote.events.find((event) => event.kind === "mailboxOut" && event.item?.body?.nonce === nonce));
+					assert.deepEqual(receipt.item.body, { nonce, method, outcome: "refused", why: ONLY_ON_THE_MAC });
+				}
+				const stored = ((await sideMac.call("devices.log", { device: phone2.id })).entries as DeviceLogEntry[]).find((entry) => entry.path === "mailbox" && entry.method === method);
+				assert.deepEqual(stored && [stored.summary, stored.outcome, stored.why, stored.count], [method, "refused", ONLY_ON_THE_MAC, 2]);
+			}
+		});
+		await checkSideChat("a phone continuing, summarising or carrying on in a side chat must be within the day's budget", async () => {
 			await sideMac.call("usage.setBudget", { daily: null });
 			await sideMac.call("submit", { id, text: "A priced demo answer." });
 			await sideMac.until("the demo spend", () => sideMac.events.usage?.today?.cost >= 0.01);
 			await sideMac.call("usage.setBudget", { daily: 0.01 });
 			try {
-				assert.equal((await askSide("continue", { id })).error, "Today's budget of $0.01 is used up. Raise it in Usage to carry on.");
+				const words = "Today's budget of $0.01 is used up. Raise it in Usage to carry on.";
+				assert.equal((await askSide("continue", { id })).error, words);
+				assert.equal((await askSide("conversation.compact", { id })).error, words);
+				assert.equal((await askSide("conversation.carryOn", { id, model: demo, since: 1 })).error, words);
 				assert.deepEqual(await sideMac.call("continue", { id }), {}, "Mac behavior unchanged");
 			} finally {
 				await sideMac.call("usage.setBudget", { daily: null });
 			}
+		});
+		await checkSideChat("Summarise with a note, dismiss the matching failure, and Try Again on the channel", async () => {
+			const state = () => sideMac.conversations.get(id)?.state;
+			await sideMac.call("submit", { id, text: `/compaction-history ${"keep context long enough for a cut ".repeat(2_800)}` });
+			await sideMac.until("long enough history to summarise", () => state()?.busy === false && sideMac.conversations.get(id)?.items.some((item: any) => item.text === "History recorded."));
+			writeFileSync(summaryGate, "fail");
+			try {
+				assert.deepEqual((await askSide("conversation.compact", { id, instructions: "Keep the synthetic summary instruction" })).result, {});
+				await until("the side chat requests its summary", () => existsSync(`${summaryGate}.started`));
+				assert.match(readFileSync(`${summaryGate}.started`, "utf8"), /Keep the synthetic summary instruction/);
+			} finally {
+				rmSync(summaryGate, { force: true });
+				rmSync(`${summaryGate}.started`, { force: true });
+			}
+			const errorId = await sideMac.until("the failed summary's id", () => state()?.compactionErrorId ?? undefined);
+			assert.deepEqual((await askSide("conversation.dismissCompactionError", { id, errorId })).result, {});
+			await sideMac.until("the summary failure dismissed", () => state()?.compactionError === null);
+			assert.deepEqual((await askSide("conversation.compact", { id })).result, {});
+			await sideMac.until("the summary placed", () => sideMac.conversations.get(id)?.items.some((item: any) => item.details?.compaction?.trigger === "person"));
+		});
+		await checkSideChat("a waiting side chat carries on by its own since; a queued reset uses the fresh-chat quota", async () => {
+			const endpoint = createHttpServer((request, response) => {
+				request.resume();
+				request.on("end", () => {
+					if (request.method === "GET") response.writeHead(200, { "content-type": "application/json" }).end('{"object":"list","data":[{"id":"waiting","object":"model"}]}');
+					else response.writeHead(429, { "content-type": "application/json", "retry-after": "3600" }).end('{"error":{"type":"rate_limit_error","message":"Rate limit."}}');
+				});
+			});
+			await new Promise<void>((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
+			const { port } = endpoint.address() as { port: number };
+			let provider: string | undefined;
+			try {
+				provider = (await sideMac.call("endpoints.save", { name: "Side-chat wait", baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", models: [{ id: "waiting" }] })).id;
+				const model = { provider, modelId: "waiting" };
+				const waiting = await sideMac.call("projects.create", { folder: null, name: "Menu wait" });
+				const target = (await sideMac.call("sideChat.open", { projectId: waiting.id })).id;
+				await sideMac.call("conversation.open", { id: target });
+				const untilWait = () => sideMac.until("a provider wait in the side chat", () => sideMac.conversations.get(target)?.state.limitWait?.since);
+				await sideMac.call("conversation.configure", { id: target, model });
+				const { submissionId } = await sideMac.call("submit", { id: target, text: "Switch this waiting run." });
+				const since = await untilWait();
+				const fit = { id: target, model: demo, since };
+				assert.equal((await askSide("conversation.carryOn", { ...fit, subChats: true })).error, UNKNOWN_DEVICE_CONVERSATION);
+				assert.match((await askSide("conversation.carryOn", { ...fit, since: since + 1 })).error, /No run is still waiting/);
+				assert.deepEqual((await askSide("conversation.carryOn", fit)).result, { switched: [target] });
+				await sideMac.until("the sleeping run carried on", () => sideMac.conversations.get(target)?.state.busy === false &&
+					sideMac.conversations.get(target)?.items.some((item: any) => item.kind === "assistant" && item.text?.includes("Switch this waiting run.")));
+				assert.equal((await sideMac.call("submission.get", { id: target, submissionId })).submission.status, "done");
+
+				assert.deepEqual((await askSide("conversation.reset", { id, note: "An idle reset note" })).result, {});
+				await sideMac.until("the idle reset placed", () => sideMac.conversations.get(id)?.items.some((item: any) => item.kind === "marker" && item.text === "Context reset"));
+				await sideMac.call("submit", { id: target, text: "Hold this run so its reset queues." });
+				await untilWait();
+				const resetMarkers = () => sideMac.conversations.get(target)?.items.filter((item: any) => item.kind === "marker" && item.text === "Context reset").length;
+				const before = resetMarkers();
+				assert.deepEqual((await askSide("conversation.reset", { id: target, note: "A queued reset note" })).result, {});
+				assert.equal(resetMarkers(), before, "the reset is queued behind the run");
+				for (let n = 1; n <= 8; n++) {
+					const made = await sideMac.call("projects.create", { folder: null, name: `Menu quota ${n}` });
+					assert.equal((await askSide("sideChat.open", { projectId: made.id })).result?.made, true, `open ${n}`);
+				}
+				assert.equal((await askSide("conversation.reset", { id })).error, TOO_MANY_SIDE_CHATS, "a queued reset already used one place");
+				const past = await sideMac.call("projects.create", { folder: null, name: "Menu quota past 10" });
+				assert.equal((await askSide("sideChat.open", { projectId: past.id })).error, TOO_MANY_SIDE_CHATS);
+				await sideMac.call("abort", { id: target });
+			} finally {
+				endpoint.close();
+				if (provider !== undefined) await sideMac.call("endpoints.remove", { id: provider });
+			}
+		});
+		await checkSideChat("the Mac's log names the four menu actions without instructions, notes or widening", async () => {
+			const entries = (await sideMac.call("devices.log", { device: phone2.id })).entries as DeviceLogEntry[];
+			for (const summary of ["Summarised the side chat (Model race)", "Dismissed a failed summary in the side chat (Model race)",
+				"Carried on in the side chat (Menu wait) with demo/demo-1", "Started the side chat afresh (Menu wait)"]) {
+				assert.ok(entries.some((entry) => entry.summary === summary && entry.outcome === "done" && !entry.widens), summary);
+			}
+			assert.doesNotMatch(JSON.stringify(entries), /synthetic summary instruction|An idle reset note|A queued reset note/);
 		});
 		await checkSideChat("a local model with no engine stays the Mac's choice alone", async () => {
 			const localModels = join(home, "local-models.json");
@@ -7722,10 +7837,11 @@ try {
 			return after;
 		};
 		await checkSideChat("a provider change during this phone choice refuses the write without changing the current level", async () => {
-			const textModelHidden = (hidden: boolean) => sideMac.until("the other demo model's setting was announced", () =>
-				sideMac.events.providers?.models.some((model: { provider: string; id: string; hidden: boolean }) => model.provider === "demo" && model.id === "demo-text" && model.hidden === hidden));
-			await textModelHidden(false);
+			await sideMac.call("settings.setAgentDefault", { model: { provider: "demo", modelId: "demo-text" } });
+			const textModelHidden = (hidden: boolean) => sideMac.until("the other demo model's setting reached agentDefault", () =>
+				sideMac.events.agentDefault?.model?.modelId === "demo-text" && sideMac.events.agentDefault?.fellBack === hidden);
 			try {
+				await textModelHidden(false);
 				const after = await heldChoice({ model: demo, thinkingLevel: null }, async () => {
 					// Change another model, so the chosen demo-1 stays eligible. Wait for that specific announcement.
 					await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-text"] });
@@ -7737,6 +7853,7 @@ try {
 			} finally {
 				await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: [] });
 				await textModelHidden(false);
+				await sideMac.call("settings.setAgentDefault", { model: null });
 			}
 		});
 		await checkSideChat("a device revoked during its own model check cannot store the choice", async () => {

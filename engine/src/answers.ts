@@ -579,6 +579,7 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 		may: (params) => (params.cwd != null ? "no" : pastALimit(params)),
 		typed: typedMessage,
 	},
+	// Also available for an open side chat on a channel, with its own narrower parameter list (sidechat.ts, iphone.md 4.2).
 	"conversation.compact": { why: "the person's ordinary act", texts: { instructions: { what: "Instructions for compacting", max: FREE_TEXT } } },
 	"conversation.reset": { why: "the person's ordinary act", texts: { note: { what: "A note for starting afresh", max: FREE_TEXT } } },
 	"conversation.edit": { why: "the person's ordinary act", typed: typedMessage },
@@ -649,6 +650,7 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	},
 	// Changes that narrow, or are the person's ordinary acts.
 	"agents.allowEverything": { why: "turning Allow everything off narrows; on is the Mac's alone (question 5)", may: (params) => (params.on === true ? "no" : "yes") },
+	// For an open side chat, only its own wait and one model (sidechat.ts, iphone.md 4.2).
 	"conversation.carryOn": { why: "the person's ordinary act" },
 	"conversation.archive": { why: "putting away narrows" },
 	"rules.remove": { why: "removing an allowed command narrows" },
