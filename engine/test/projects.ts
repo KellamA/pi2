@@ -185,6 +185,7 @@ try {
 	const second2 = await client.call("projects.create", { folder: otherAlpha });
 	const none = await client.call("projects.create", { folder: null });
 	const none2 = await client.call("projects.create", { folder: null, name: "  Loose ends  " });
+	await client.call("agents.save", { agent: { id: "forge", name: "Forge", readFolders: [alpha] } });
 	const copied = await client.call("projects.create", { folder: beta, template: "forge" });
 	// Beside the one carrying over made, deleted.
 	await client.until("four more projects", () => client.projects.length === 6);
@@ -206,7 +207,16 @@ try {
 	assert.equal(copy.projectId, copied.id);
 	assert.equal(copy.template.id, "forge");
 	assert.deepEqual(copy.delegates, []);
-	step("create's default names, a folderless project, a copied template, and what it refuses");
+	assert.deepEqual(forge.readFolders, [alpha]);
+	assert.deepEqual(copy.readFolders ?? [], [], "a project's template doesn't carry extra folders");
+	const { id: fromTemplate } = await client.call("projects.addAgent", { projectId: made.id, template: "forge" });
+	assert.deepEqual((await client.until("agent made from a template", () => client.agent(fromTemplate))).readFolders, []);
+	await client.call("agents.save", { agent: { id: fromTemplate, name: "Forge", readFolders: [beta] } });
+	await client.call("agents.updateFromTemplate", { id: fromTemplate, apply: true });
+	assert.deepEqual((await client.until("agent updated from its template", () => client.agent(fromTemplate))).readFolders, [beta]);
+	await client.call("agents.delete", { id: fromTemplate });
+	await client.call("agents.save", { agent: { id: "forge", name: "Forge", readFolders: [] } });
+	step("create's default names, a folderless project, a copied template, and what it refuses; templates don't carry extra folders");
 
 	// A template may still be called Orchestrator, and agents.save keeps what marks a project agent.
 	const template = await client.call("agents.save", { agent: { name: "Orchestrator", access: "read" } });

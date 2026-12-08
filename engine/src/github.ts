@@ -38,7 +38,7 @@ import type { Engine, Feature } from "./features.ts";
 import { runOffThread } from "./offthread.ts";
 import { wireWorkState } from "./orchestrator.ts";
 import { limitError, limitRefusal } from "./projectlimits.ts";
-import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, type Start, type Who } from "./projects.ts";
+import { addNews, allProjects, type Project, PROJECT_ARCHIVED, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchSiteIn, type Start, type Who } from "./projects.ts";
 import { Library } from "./state.ts";
 import {
 	type Call,
@@ -980,12 +980,13 @@ async function run(project: Project, intent: Intent): Promise<unknown> {
  * Write to GitHub through intent `id` (3.11): recorded, made, marked. Found done already, it answers what it made; found
  * pending, it is looked for first; found unknown, nothing is written and the call is told so.
  */
-async function write(project: Project, id: string, kind: WriteKind, args: Record<string, unknown>): Promise<unknown> {
+async function write(project: Project, id: string, kind: WriteKind, args: Record<string, unknown>, check?: (tx: Tx, entry: GithubDoc["projects"][string]) => Promise<void>): Promise<unknown> {
 	return locked(id, async () => {
 		const prior = await commit(async (tx) => {
 			const entry = await entryIn(tx, project);
 			const intent = entry.intents[id];
 			if (intent === undefined || intent.state === "failed") {
+				await check?.(tx, entry);
 				entry.intents[id] = { id, action: kind, args: copy(args), at: Date.now(), state: "pending" };
 				return undefined;
 			}
@@ -1103,17 +1104,32 @@ function backend(writing: GithubWriting) {
 }
 
 async function applyOnGithub(given: Project, action: WorkAction, id: number | null, by: Who, args: Record<string, unknown>, writing: GithubWriting): Promise<WorkItem> {
-	const { call, confirmedSwitch, assign } = writing;
+	const { call, assign } = writing;
 	if (call !== undefined) {
 		const receipt = await workReceiptOf(call);
 		if (receipt?.refused !== undefined) throw new Error(receipt.refused);
 		if (receipt?.item != null) return receipt.item;
 	}
-	const { project, agents } = copy(await commit(async (tx) => copy(await checkWriterIn(tx, given.id, by, action, confirmedSwitch, true))));
+	const checkWriter = async (tx: Tx) => {
+		const live = await checkWriterIn(tx, given.id, by, action, writing, true);
+		if (by.kind === "agent" && !sameRepository(repositoryOf(live.project), repositoryOf(given))) throw new Error(PERMISSION_CHANGED);
+		return live;
+	};
+	const { project, agents } = copy(await commit(async (tx) => copy(await checkWriter(tx))));
 	const names = (agentId: string) => agents[agentId]?.name ?? agentId;
 	const keys = keysOf(project, call?.api.callId ?? randomUUID());
 	const step = keys.step;
 	const base = { call: keys.call, by };
+	const checkIntent = async (tx: Tx, entry: GithubDoc["projects"][string]) => {
+		// The durable first intent admits this call, not the next call. Finish its bookkeeping even if the switch turns off.
+		if (!Object.values(entry.intents).some((intent) => intent.args.call === keys.call)) {
+			await checkWriter(tx);
+			return;
+		}
+		const live = (await tx.doc(Projects)).projects[project.id];
+		if (live?.repository == null || live.deletedAt !== undefined || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
+		if (live.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+	};
 	await readMirror();
 	const resuming = Object.values(intentsOf(project)).some((intent) => intent.args.call === keys.call);
 	await ensureLabels(project);
@@ -1125,12 +1141,12 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 	const after = workTransition(before, number ?? 1, action, by, args, Date.now(), action === "assign" ? { agentId: "", conversationId: 0 } : undefined);
 	const text = typeof args.text === "string" ? args.text : undefined;
 	const comment = async (key: string, role: string, said: string, extra: Record<string, unknown> = {}) =>
-		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra });
+		write(project, step(key), "issue.comment", { ...base, number, role, body: compose(project, by, said, step(key)), summary: `commenting on #${number}`, ...extra }, role === "release" && (key === "lost" || key === "letgo") ? undefined : checkIntent);
 	const labels = async (state: WorkState | null, tier?: WorkItem["tier"], extra: string[] = []) => {
 		const now = await viewIssue(project, number!);
 		const change = labelChange((now.labels ?? []).map((label) => label.name), state, tier, extra);
 		if (change.add.length === 0 && change.remove.length === 0) return;
-		await write(project, step(`labels:${state}:${tier}`), "issue.labels", { ...base, number, ...change, summary: `labelling #${number}` });
+		await write(project, step(`labels:${state}:${tier}`), "issue.labels", { ...base, number, ...change, summary: `labelling #${number}` }, checkIntent);
 	};
 	/** "Worker, in conversation 146", or "the person": who did it, as the tool's one-line comments say. */
 	const whoDid = by.kind === "agent" ? `${names(by.agentId)}, in conversation ${by.conversationId}` : "the person";
@@ -1141,7 +1157,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 		case "file": {
 			// An agent's issue carries the `agent` label, as scripts/issue's do (#604).
 			const labelsOf = ["backlog", ...(by.kind === "agent" ? ["agent"] : []), ...(after.tier === null ? [] : [tierLabel(after.tier)])];
-			const made = (await write(project, step("create"), "issue.create", { ...base, title: publicText(after.title), body: compose(project, by, after.text, step("create")), labels: labelsOf, summary: `filing “${short(after.title)}”` })) as { number: number };
+			const made = (await write(project, step("create"), "issue.create", { ...base, title: publicText(after.title), body: compose(project, by, after.text, step("create")), labels: labelsOf, summary: `filing “${short(after.title)}”` }, checkIntent)) as { number: number };
 			number = made.number;
 			break;
 		}
@@ -1189,6 +1205,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 						const stored = entry.intents[claimKey]!;
 						const now = stored.args.holder as NonNullable<Parsed["holder"]>;
 						if (now.conversationId !== null) return;
+						await checkWriter(tx);
 						const started = await assign!.start(tx, project, before!, { note: (stored.args.admitted as string | undefined) ?? admittedNote });
 						stored.args.holder = started;
 					}, call);
@@ -1230,13 +1247,13 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			// A closed issue has no status label (#604). One a merge closed already is not closed again.
 			await labels(after.state);
 			const now = await viewIssue(project, number!);
-			if (now.state.toUpperCase() !== "CLOSED") await write(project, step("close"), "issue.close", { ...base, number, reason: done ? "completed" : "not planned", summary: `closing #${number}` });
+			if (now.state.toUpperCase() !== "CLOSED") await write(project, step("close"), "issue.close", { ...base, number, reason: done ? "completed" : "not planned", summary: `closing #${number}` }, checkIntent);
 			break;
 		}
 		case "reopen": {
 			await labels("open");
 			const now = await viewIssue(project, number!);
-			if (now.state.toUpperCase() === "CLOSED") await write(project, step("reopen"), "issue.reopen", { ...base, number, summary: `reopening #${number}` });
+			if (now.state.toUpperCase() === "CLOSED") await write(project, step("reopen"), "issue.reopen", { ...base, number, summary: `reopening #${number}` }, checkIntent);
 			break;
 		}
 		case "note":
@@ -1249,7 +1266,7 @@ async function applyOnGithub(given: Project, action: WorkAction, id: number | nu
 			const tail = MARKER.exec(body)?.[0];
 			const edited = publicText(`${head}${after.text}${tail === undefined ? "" : `\n\n${tail}`}`);
 			const title = publicText(after.title);
-			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` });
+			if (title !== before!.title || edited !== body) await write(project, step("edit"), "issue.edit", { ...base, number, title, body: edited, summary: `editing #${number}` }, checkIntent);
 			break;
 		}
 		case "classify":
@@ -1308,13 +1325,13 @@ async function defaultBranch(project: Project): Promise<string> {
 }
 
 /** Merge pull request `number` (`gh pr merge --merge`), refusing one that cannot be merged, with GitHub's reason. */
-async function mergePull(project: Project, number: number, key: string, by: Who): Promise<PullRequest> {
+async function mergePull(project: Project, number: number, key: string, by: Who, check?: (tx: Tx) => Promise<void>): Promise<PullRequest> {
 	const pull = await viewPull(project, number);
 	if (pull.state.toUpperCase() === "CLOSED") throw new Error(`Pull request #${number} is closed, so it cannot be merged.`);
 	if (pull.state.toUpperCase() !== "MERGED") {
 		if (pull.mergeable === "CONFLICTING") throw new Error(`Pull request #${number} cannot be merged: it conflicts with ${pull.baseRefName}.`);
 		try {
-			await write(project, key, "pr.merge", { by, number, role: "merge", summary: `merging pull request #${number}` });
+			await write(project, key, "pr.merge", { by, number, role: "merge", summary: `merging pull request #${number}` }, check);
 		} catch (error) {
 			if (error instanceof GhError && error.kind === "refused") throw new Error(`GitHub would not merge pull request #${number}: ${error.said}`);
 			throw error;
@@ -1500,11 +1517,20 @@ async function pull(project: Project, action: PullAction, by: Who, args: Record<
 	} else if (action === "merge") {
 		const n = number();
 		const pr = await viewPull(project, n);
-		if (pr.state.toUpperCase() === "OPEN" && by.kind === "agent") {
-			const answer = await requireSwitch({ conversationId: by.conversationId, id: String(call.api.taskId), callId: call.api.callId, tool: "work", arguments: { action, id: n }, api: call.api, context: call.context }, "merge", `Merge pull request #${n} “${pr.title}”?`);
-			if (!answer.ok) throw new Error(answer.reason);
+		let check: ((tx: Tx) => Promise<void>) | undefined;
+		if (by.kind === "agent") {
+			const site = await call.api.commit((tx) => switchSiteIn(tx, project.id, by.conversationId, by.agentId, true), call.context);
+			const task = String(call.api.taskId);
+			const answer = pr.state.toUpperCase() === "OPEN" ? await requireSwitch({ conversationId: by.conversationId, id: task, callId: call.api.callId, tool: "work", arguments: { action, id: n }, api: call.api, context: call.context }, "merge", `Merge pull request #${n} “${pr.title}”?`) : undefined;
+			if (answer?.ok === false) throw new Error(answer.reason);
+			check = async (tx) => {
+				if (answer === undefined || site !== await switchSiteIn(tx, project.id, by.conversationId, by.agentId, true)) throw new Error(PERMISSION_CHANGED);
+				const live = (await tx.doc(Projects)).projects[project.id];
+				if (live?.repository == null || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
+				await checkSwitchIn(tx, { conversationId: by.conversationId, task, call: call.api.callId }, "merge", answer);
+			};
 		}
-		await mergePull(project, n, key, by);
+		await mergePull(project, n, key, by, check);
 		text = `Merged pull request #${n} “${pr.title}”.`;
 		summary = `Merged pull request #${n} “${short(pr.title)}” on GitHub`;
 	} else {

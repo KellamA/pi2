@@ -4743,6 +4743,70 @@ try {
 	assert.ok(savedLine.endsWith(`agent forge: settings changed by the person from the paired device ${phone.id}: instructions: changed`), savedLine);
 	assert.ok(!engineLog.includes(phoneInstructions) && !engineLog.slice(savedFrom).includes("Alex's iPhone"), "neither the text nor the device's name");
 	await app.call("agents.save", { agent: { id: "forge", name: "Forge", instructions: forgeInstructions } });
+
+	const originalFolder = join(work, "readable-fixture");
+	const anotherFolder = join(work, "another-readable-fixture");
+	mkdirSync(originalFolder);
+	mkdirSync(anotherFolder);
+	const forge = () => app.events.agents?.agents?.find((agent: any) => agent.id === "forge");
+	const setFolders = async (folders: string[]) => {
+		await app.call("agents.save", { agent: { id: "forge", name: "Forge", readFolders: folders, description: "" } });
+		await app.until("the Mac's folder list", () => forge()?.description === "" && JSON.stringify(forge()?.readFolders) === JSON.stringify(folders));
+	};
+	const folderPhoneRefusals: unknown[] = [];
+	for (const candidate of [[originalFolder, anotherFolder], [], [anotherFolder]]) {
+		await setFolders([originalFolder]);
+		const before = structuredClone(forge());
+		const answer = await ask("agents.save", { agent: { id: "forge", name: "Forge", description: "Must not be written", readFolders: candidate } });
+		folderPhoneRefusals.push([answer.error, before.readFolders, forge().readFolders, forge().description]);
+	}
+	await setFolders([originalFolder]);
+	for (const [description, settings] of [["No list", {}], ["Same list", { readFolders: [originalFolder] }]] as const) {
+		assert.deepEqual((await ask("agents.save", { agent: { id: "forge", name: "Forge", description, ...settings } })).result, { id: "forge" });
+		await app.until("the phone saved another setting", () => forge()?.description === description);
+		assert.deepEqual(forge().readFolders, [originalFolder]);
+	}
+	const phoneCopy = (await ask("agents.duplicate", { id: "forge" })).result?.id;
+	assert.ok(phoneCopy);
+	const copiedByPhone = await app.until("the phone's duplicate", () => app.events.agents?.agents?.find((a: any) => a.id === phoneCopy));
+	await setFolders([]);
+	const projectAgent = { name: "Phone folder fixture", access: "read" };
+	const added = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, readFolders: [originalFolder] } });
+	const madeWithoutFolder = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, name: "Phone no folder fixture" } });
+	assert.ok(madeWithoutFolder.result?.id);
+	await app.until("the project agent without folders", () => app.events.agents?.agents?.some((a: any) => a.id === madeWithoutFolder.result.id));
+	assert.deepEqual({ saves: folderPhoneRefusals, make: added.error, wroteNewAgent: app.events.agents?.agents?.some((a: any) => a.name === projectAgent.name) }, {
+		saves: Array.from({ length: 3 }, () => [ONLY_ON_THE_MAC, [originalFolder], [originalFolder], ""]),
+		make: ONLY_ON_THE_MAC,
+		wroteNewAgent: false,
+	});
+	step("only the Mac adds, removes or replaces allowed folders; a phone may save other settings or make a project agent without them");
+
+	const folderTarget = madeWithoutFolder.result.id;
+	const targetName = "Phone no folder fixture";
+	const readFolderList = () => app.events.agents?.agents?.find((a: any) => a.id === folderTarget)?.readFolders;
+	await app.call("projects.set", { id: sideProject.id, settings: { withoutAsking: { makeAgents: true } } });
+	const askFolders = (read_folders: string[]) => app.call("submit", { id: sideProject.conversation, text: `/tool project_agents ${JSON.stringify({ action: "change", agent: targetName, settings: { read_folders }, why: "Device folders fixture" })}` });
+	await askFolders([originalFolder]);
+	const folderNeed = await app.until("the folder reach request", () => app.events.needs?.items?.find((item: any) => item.kind === "reach" && item.why === "Device folders fixture"));
+	const reachAnswer = { id: folderNeed.id, answer: { kind: "reach", allow: true } };
+	const phoneReach = await ask("needs.answer", reachAnswer);
+	if (phoneReach.error === undefined) await app.until("the unguarded phone approved the addition", () => readFolderList()?.length === 1);
+	const afterPhoneReach = structuredClone(readFolderList());
+	if (phoneReach.error !== undefined) await app.call("needs.answer", reachAnswer);
+	await app.until("the Mac approved the addition", () => readFolderList()?.length === 1);
+	await askFolders([]);
+	await app.until("the tool removed the folder", () => readFolderList()?.length === 0);
+	const folderChanges = await app.call("changes.list", { projectId: sideProject.id });
+	const removal = folderChanges.changes.find((change: any) => change.op?.id === folderTarget && change.op.fields?.some((field: any) => field.name === "readFolders" && field.after.length === 0));
+	assert.ok(removal, "the folder removal was recorded");
+	const phoneUndo = await ask("changes.undo", { id: removal.id });
+	if (phoneUndo.error === undefined) await app.until("the unguarded phone undid the removal", () => readFolderList()?.length === 1);
+	assert.deepEqual({ copy: copiedByPhone.readFolders, approval: [phoneReach.error, afterPhoneReach], undo: [phoneUndo.error, readFolderList()] }, {
+		copy: [], approval: [ONLY_ON_THE_MAC, []], undo: [ONLY_ON_THE_MAC, []],
+	});
+	step("a paired session cannot copy allowed folders, approve a folder addition or undo a folder removal");
+
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);
 	assert.match((await app.notice("widening", widened)).text, /^Alex's iPhone: usage\.setBudget/, "the Mac is told of a request that widens");

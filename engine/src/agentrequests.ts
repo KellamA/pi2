@@ -16,7 +16,7 @@ import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
-import { copy } from "./reach.ts";
+import { checkDeviceReadFolders, copy, pinReadFolders, validateReadFolders } from "./reach.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
@@ -128,6 +128,7 @@ async function saveAgentAsWas(
 	const model = input.model === undefined ? (previous?.model ?? null) : validateModelRef(input.model);
 	const mcpServers = input.mcpServers === undefined ? (previous?.mcpServers ?? []) : validateIdList(input.mcpServers, "MCP servers");
 	const delegates = input.delegates === undefined ? (previous?.delegates ?? []) : validateIdList(input.delegates, "Delegates");
+	const readFolders = input.readFolders === undefined ? undefined : validateReadFolders(input.readFolders);
 	const agent: AgentProfile = {
 		id,
 		name,
@@ -186,6 +187,11 @@ async function saveAgentAsWas(
 		// Nor what marks a project agent (docs/projects.md, 3.3): kept as stored, whatever is sent, or as the engine sets it.
 		const stored = doc.agents[id];
 		before = copy(stored);
+		const storedFolders = stored?.readFolders ?? [];
+		if (options.fromDevice && readFolders !== undefined) checkDeviceReadFolders(storedFolders, readFolders);
+		agent.readFolders = options.copiedReadFolders ?? (readFolders === undefined || options.fromDevice
+			? copy(storedFolders)
+			: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders));
 		const marks = JSON.parse(
 			JSON.stringify({
 				projectId: stored === undefined ? project : stored.projectId,
@@ -270,7 +276,7 @@ async function removeCommandRule(agentId: string, folder: string, words: string[
 
 export const agentRequests: Record<string, (params: Params, client?: Client) => Promise<unknown>> = {
 	"agents.save": async (params, client) => {
-		const { id, before, after } = await saveAgentAsWas(params.agent as Partial<AgentProfile> | undefined);
+		const { id, before, after } = await saveAgentAsWas(params.agent as Partial<AgentProfile> | undefined, { fromDevice: client?.device !== undefined });
 		logChanged(id, before, after, client);
 		return { id };
 	},
@@ -300,8 +306,8 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 		if (source === undefined) throw new Error(`Unknown agent: ${sourceId}`);
 		// A project agent's copy is in the same project (docs/projects.md, 4.2): not its orchestrator, nor made from its template.
 		const { id, before, after } = await saveAgentAsWas(
-			{ ...structuredClone(source), id: undefined, name: `${source.name} copy` },
-			{ copiedRules: structuredClone(source.commandRules ?? []), ...(source.projectId === undefined ? {} : { project: source.projectId }) },
+			{ ...structuredClone(source), id: undefined, name: `${source.name} copy`, readFolders: undefined },
+			{ copiedRules: structuredClone(source.commandRules ?? []), copiedReadFolders: client?.device === undefined ? [...(source.readFolders ?? [])] : [], ...(source.projectId === undefined ? {} : { project: source.projectId }) },
 			// In the copy's own commit: a copy of a team's agent is put in its team there (15.3, T22).
 			(tx, copyId) => checkedIn((feature) => feature.agentDuplicatingIn?.(tx, sourceId, copyId)),
 		);

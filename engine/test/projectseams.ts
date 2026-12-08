@@ -136,9 +136,9 @@ step("admit has nothing to count without a plan reading, and leaves starts outsi
 const api = { memo: async () => undefined } as never;
 const ask = (conversationId: number, id: string, name: Parameters<typeof requireSwitch>[1]) =>
 	requireSwitch({ conversationId, id, callId: `call-${id}`, tool: "delegate", arguments: { agent: "B" }, api, context: BACKGROUND_CONTEXT }, name, `Start B on “${id}”.`);
-assert.deepEqual(await ask(4, "t1", "startAgents"), { ok: true }, "in no project, nothing is asked");
-assert.deepEqual(await ask(3, "t0", "startAgents"), { ok: true }, "nor in a template conversation carried into a project since deleted");
-assert.deepEqual(await ask(1, "t2", "fileWork"), { ok: true }, "a switch that is on asks nothing");
+assert.deepEqual(await ask(4, "t1", "startAgents"), { ok: true, by: "switch" }, "in no project, nothing is asked");
+assert.deepEqual(await ask(3, "t0", "startAgents"), { ok: true, by: "switch" }, "nor in a template conversation carried into a project since deleted");
+assert.deepEqual(await ask(1, "t2", "fileWork"), { ok: true, by: "switch" }, "a switch that is on asks nothing");
 assert.equal(inbox.list().length, 0);
 const answered = async (conversationId: number, id: string, answer: string) => {
 	const result = ask(conversationId, id, "startAgents");
@@ -150,11 +150,11 @@ const answered = async (conversationId: number, id: string, answer: string) => {
 	inbox.answer(id, answer);
 	return result;
 };
-assert.deepEqual(await answered(1, "t3", "once"), { ok: true }, "asked although Allow everything is on, and allowed once");
+assert.deepEqual(await answered(1, "t3", "once"), { ok: true, by: "approval", receipt: { task: "t3", call: "call-t3", conversation: 1, name: "startAgents" } }, "asked although Allow everything is on, and allowed once");
 const denied = await answered(5, "t4", "deny");
 assert.equal(denied.ok, false);
 assert.match((denied as { reason: string }).reason, /declined/);
-assert.deepEqual(await answered(1, "t5", "once"), { ok: true });
+assert.deepEqual(await answered(1, "t5", "once"), { ok: true, by: "approval", receipt: { task: "t5", call: "call-t5", conversation: 1, name: "startAgents" } });
 // An ordinary approval in the same conversation is still answered by Allow everything, as before.
 assert.equal(await inbox.ask({ id: "t7", kind: "approval", conversationId: 1, callId: "c7", tool: "bash", arguments: {}, question: null, createdAt: 1 }, api, BACKGROUND_CONTEXT), "once");
 step("requireSwitch asks only for a switch that is off, in a project, whatever Allow everything says");

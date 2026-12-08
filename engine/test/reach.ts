@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { inverseOf, type Op, opWidens } from "../src/changes.ts";
-import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, projectFieldWidens, splitNew } from "../src/reach.ts";
+import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, projectFieldWidens, splitNew, validateReadFolders } from "../src/reach.ts";
 import type { AgentProfile } from "../src/state.ts";
 
 function step(name: string): void {
@@ -58,6 +58,14 @@ assert.equal(widens("someSettingAddedLater", true, false), true);
 assert.equal(widens("variables", [], []), false);
 assert.equal(widens("variables", [], [{ name: "TOKEN", set: true }]), true);
 step("every setting of an agent is classed as 7.1 says, and one it does not name widens on any change");
+
+assert.equal(widens("readFolders", ["/a"], ["/a", "/b"]), true);
+assert.equal(widens("readFolders", ["/a"], ["/b"]), true);
+assert.equal(widens("readFolders", ["/a", "/b"], ["/a"]), false);
+assert.deepEqual(validateReadFolders(["/fixtures/spelling ", "/fixtures/path/../as-given"]), ["/fixtures/spelling ", "/fixtures/path/../as-given"]);
+assert.throws(() => validateReadFolders(["relative"]), /absolute folder paths/);
+assert.throws(() => validateReadFolders(Array.from({ length: 21 }, (_, i) => `/fixtures/${i}`)), /at most 20/);
+step("extra read folders keep their spelling, take at most twenty absolute folder paths, and adding but not removing widens");
 
 // ---- A project's settings (7.1)
 

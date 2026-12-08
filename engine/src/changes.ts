@@ -18,6 +18,7 @@
 //   commit of its own: allowing it is checked in the commit that takes the answer, and made once that is stored.
 
 import { defineDoc, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { Memory } from "./knowledge.ts";
@@ -28,12 +29,13 @@ import { type ProjectNote, putBackProjectNote, removeProjectNote } from "./proje
 import { addRule, editRule, moveRule, type ProjectRule, putBackRule, removeRule, rulesIn } from "./projectrules.ts";
 import { addNews, allProjects, applyProjectChange, inProject, PROJECT_ARCHIVED, Projects, type Who } from "./projects.ts";
 import { projectTools, TOOL_NAMES } from "./projecttools.ts";
-import { agentFieldWidens, agentValues, copy, type Field, projectFieldWidens, projectValues, same } from "./reach.ts";
+import { agentFieldWidens, agentValues, checkDeviceReadFolders, copy, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
 import { type ReportWake, setWakeChoicesIn, wakeChoicesIn } from "./reports.ts";
 import type { CommandRule } from "./rules.ts";
 import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
 import { type AgentProfile, Agents, Library, runsAs } from "./state.ts";
 import { arrivedIn, arriveIn, reloadWakes } from "./wakes.ts";
+import { leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
 
 export type { Field } from "./reach.ts";
 
@@ -41,11 +43,12 @@ export type { Field } from "./reach.ts";
 
 /** Each kind of operation: what it touches, all of it. None holds a secret: variables' values never appear here. */
 export type Op =
-	| { kind: "agent.make"; agent: AgentProfile }
+	| { kind: "agent.make"; agent: AgentProfile; team?: string }
 	| { kind: "agent.change"; id: string; fields: Field[] }
-	| { kind: "agent.remove"; id: string }
-	| { kind: "agent.restore"; id: string }
+	| { kind: "agent.remove"; id: string; team?: string }
+	| { kind: "agent.restore"; id: string; team?: string }
 	| { kind: "project.change"; fields: Field[] }
+	| { kind: "team.change"; teamId: string; fields: Field[] }
 	| { kind: "rule.add"; rule: ProjectRule; at?: number }
 	| { kind: "rule.remove"; rule: ProjectRule; at: number }
 	| { kind: "rule.edit"; id: string; before: { text: string; binds: string }; after: { text: string; binds: string } }
@@ -151,6 +154,25 @@ export async function checkOp(tx: Tx, projectId: string, op: Op): Promise<string
 	const project = (await tx.doc(Projects)).projects[projectId];
 	if (project === undefined || project.deletedAt !== undefined) return `Unknown project: ${projectId}`;
 	if (project.archivedAt !== undefined) return PROJECT_ARCHIVED;
+	switch (op.kind) {
+		case "agent.make":
+		case "agent.change":
+		case "agent.remove":
+		case "agent.restore": {
+			const id = op.kind === "agent.make" ? op.agent.id : op.id;
+			const refusal = await leadRefusal(tx, id);
+			if (refusal !== undefined) {
+				if (!refusal.endsWith("leads a team: remove its team first.")) return refusal;
+				const name = (await tx.doc(Agents)).agents[id]?.name ?? id;
+				return `${name} leads a team now, so this was not undone. Change it by hand.`;
+			}
+			if (op.kind !== "agent.change" && op.team !== undefined) {
+				if (!(await teamsOn(projectId, tx)) || (await storedTeamOfAgentIn(tx, projectId, id) ?? projectId) !== op.team) return MOVE_REVIEW;
+				if (op.team !== projectId && !await activeChangeTeam(tx, projectId, op.team)) return MOVE_REVIEW;
+			}
+			break;
+		}
+	}
 	const rules = rulesOf(op);
 	if (rules === undefined) return "pi² cannot make this change yet.";
 	return rules.check(tx, projectId, op);
@@ -167,7 +189,7 @@ export async function applyOp(tx: Tx, projectId: string, op: Op): Promise<void> 
 let running: Engine | undefined;
 let hosted: Host | undefined;
 
-const PROFILE_FIELDS = new Set(["name", "description", "color", "instructions", "model", "thinkingLevel", "maxTurns", "compactionTokens", "codeMode", "access", "toolsOff", "toolsOn", "computer", "browser", "mcpServers", "files", "schedule", "worktree", "setup", "delegates"]);
+const PROFILE_FIELDS = new Set(["name", "description", "color", "instructions", "model", "thinkingLevel", "maxTurns", "compactionTokens", "codeMode", "access", "readFolders", "toolsOff", "toolsOn", "computer", "browser", "mcpServers", "files", "schedule", "worktree", "setup", "delegates"]);
 
 /** An agent's memory switch, as stored in the commit `tx` (knowledge.ts keeps it outside the profile). */
 export async function memoryOf(tx: Tx, agentId: string): Promise<boolean> {
@@ -189,7 +211,7 @@ export async function applyAgentFields(tx: Tx, id: string, fields: Field[], mark
 		else if (field.name !== "commandRules" && field.name !== "allowEverything" && field.name !== "memory") throw new Error(`pi² cannot change ${field.name} for an agent`);
 	}
 	if (Object.keys(profile).length > 0 || marks !== undefined) {
-		await running.saveAgent({ ...(profile as Partial<AgentProfile>), id, name: (profile.name as string | undefined) ?? stored.name }, { tx, ...(marks === undefined ? {} : { marks }) });
+		await running.saveAgent({ ...(profile as Partial<AgentProfile>), id, name: (profile.name as string | undefined) ?? stored.name }, { tx, pinnedReadFolders: true, ...(marks === undefined ? {} : { marks }) });
 	}
 	const agent = (await tx.doc(Agents)).agents[id]!;
 	for (const field of fields) {
@@ -221,7 +243,7 @@ defineOp("agent.make", {
 	apply: async () => {
 		throw new Error("An agent is made only by making it.");
 	},
-	inverse: (op) => ({ kind: "agent.remove", id: op.agent.id }),
+	inverse: (op) => ({ kind: "agent.remove", id: op.agent.id, ...(op.team === undefined ? {} : { team: op.team }) }),
 	widens: () => true,
 });
 defineOp("agent.change", {
@@ -236,7 +258,7 @@ defineOp("agent.remove", {
 		return agent?.projectId === projectId && agent.removedAt === undefined ? undefined : CHANGED_SINCE;
 	},
 	apply: (tx, _projectId, op) => removeAgentIn(tx, op.id),
-	inverse: (op) => ({ kind: "agent.restore", id: op.id }),
+	inverse: (op) => ({ kind: "agent.restore", id: op.id, ...(op.team === undefined ? {} : { team: op.team }) }),
 	widens: () => false,
 });
 defineOp("agent.restore", {
@@ -249,7 +271,7 @@ defineOp("agent.restore", {
 		const agent = (await tx.doc(Agents)).agents[op.id];
 		if (agent !== undefined) delete agent.removedAt;
 	},
-	inverse: (op) => ({ kind: "agent.remove", id: op.id }),
+	inverse: (op) => ({ kind: "agent.remove", id: op.id, ...(op.team === undefined ? {} : { team: op.team }) }),
 	// Restoring puts back only what the agent had (7.1).
 	widens: () => false,
 });
@@ -269,6 +291,116 @@ function projectChangeOf(fields: Field[]): { name?: string; folder?: string | nu
 	}
 	return given;
 }
+
+/** A stored record is never enough to Undo: every link to the top must be live in this commit. */
+async function activeChangeTeam(tx: Tx, projectId: string, teamId: string): Promise<Team | undefined> {
+	let first: Team | undefined;
+	const seen = new Set<string>();
+	for (let id = teamId; id !== projectId;) {
+		if (seen.has(id)) return undefined;
+		seen.add(id);
+		const row = await storedTeamIn(tx, id);
+		if (row?.projectId !== projectId || row.removedAt !== undefined || typeof row.above !== "string" || TEAM_SWITCHES.some((key) => typeof row.withoutAsking?.[key] !== "boolean")) return undefined;
+		first ??= row;
+		id = row.above;
+	}
+	return first;
+}
+
+/** Work from the exact stored values; no field may overwrite identity, placement evidence, or an approval receipt. */
+async function teamChangeOf(tx: Tx, projectId: string, { teamId, fields }: Extract<Op, { kind: "team.change" }>): Promise<Team> {
+	if (!(await teamsOn(projectId, tx))) throw new Error(CHANGED_SINCE);
+	const team = await activeChangeTeam(tx, projectId, teamId);
+	if (team === undefined) throw new Error(CHANGED_SINCE);
+	const next = copy(team);
+	const seen = new Set<string>();
+	for (const { name, before, after } of fields) {
+		if (seen.has(name)) throw new Error(CHANGED_SINCE);
+		seen.add(name);
+		const key = name.slice(14) as TeamSwitch;
+		if (name.startsWith("withoutAsking.") && TEAM_SWITCHES.includes(key)) {
+			if (!same(team.withoutAsking[key], before) || typeof after !== "boolean") throw new Error(CHANGED_SINCE);
+			next.withoutAsking[key] = after;
+			continue;
+		}
+		switch (name) {
+			case "wakeAbove":
+				if (!same(team.wakeAbove ?? true, before ?? true) || (after != null && typeof after !== "boolean")) throw new Error(CHANGED_SINCE);
+				if (after == null) delete next.wakeAbove; else next.wakeAbove = after;
+				break;
+			case "lookOver":
+				if (!same(team.lookOver ?? "turn", before ?? "turn") || (after != null && after !== "person" && after !== "turn")) throw new Error(CHANGED_SINCE);
+				if (after == null) delete next.lookOver; else next.lookOver = after;
+				// A generic Undo cannot reconstruct the receipt for a look-over turn.
+				delete (next as Team & { lookOverAllowed?: unknown }).lookOverAllowed;
+				break;
+			case "name": {
+				const named = next as Team & { confirmedName?: string };
+				if (!same(named.confirmedName, before) || (after != null && (typeof after !== "string" || after.length > 200 || after.trim() === "" || /[\r\n]/.test(after)))) throw new Error(CHANGED_SINCE);
+				if (after == null) delete named.confirmedName; else named.confirmedName = after;
+				break;
+			}
+			case "startsFresh":
+				if (!same(team.startsFresh, before) || (after != null && !same(after, { every: "day" }) && !same(after, { every: "week" }))) throw new Error(CHANGED_SINCE);
+				if (after == null) delete next.startsFresh; else next.startsFresh = copy(after) as Team["startsFresh"];
+				break;
+			case "watcherTools":
+				if (!same(team.watcherTools ?? [], before ?? []) || (after != null && (!Array.isArray(after) || !after.every((tool) => typeof tool === "string")))) throw new Error(CHANGED_SINCE);
+				if (after == null) delete next.watcherTools; else next.watcherTools = copy(after);
+				break;
+			case "folder":
+				if (!same(team.folder, before) || (after != null && typeof after !== "string")) throw new Error(CHANGED_SINCE);
+				if (after == null) delete next.folder; else next.folder = after;
+				break;
+			case "list":
+				if (!same(team.list, before)) throw new Error(CHANGED_SINCE);
+				if (!same(before, after)) throw new Error(MOVE_REVIEW);
+				break;
+			case "above":
+				if (team.above !== before || typeof after !== "string") throw new Error(CHANGED_SINCE);
+				next.above = after;
+				break;
+			default:
+				throw new Error(MOVE_REVIEW);
+		}
+	}
+	if (next.above !== team.above) {
+		const lowered = await lowerForMove(tx, teamId, next.above);
+		for (const key of TEAM_SWITCHES) if (!lowered[key]) next.withoutAsking[key] = false;
+	}
+	if (next.above !== team.above || next.folder !== team.folder) {
+		if ((await movePlan(tx, { projectId, teams: [next] })).some((change) => change.widens)) throw new Error(MOVE_REVIEW);
+	}
+	return { ...next, updatedAt: Date.now() };
+}
+
+/** Include the switches lowered as a consequence of a move in the recorded inverse, not just the requested fields. */
+async function applyRecordedOp(tx: Tx, projectId: string, op: Op): Promise<Op> {
+	if (op.kind !== "team.change" || !op.fields.some((field) => field.name === "above")) {
+		await applyOp(tx, projectId, op);
+		return op;
+	}
+	const before = await storedTeamIn(tx, op.teamId);
+	const after = await teamChangeOf(tx, projectId, op);
+	const fields = op.fields.filter((field) => !field.name.startsWith("withoutAsking."));
+	for (const key of TEAM_SWITCHES) {
+		const was = before!.withoutAsking[key];
+		const now = after.withoutAsking[key];
+		if (was !== now) fields.push({ name: `withoutAsking.${key}`, before: was, after: now });
+	}
+	await putTeam(tx, after);
+	return { ...op, fields };
+}
+
+defineOp("team.change", {
+	check: async (tx, projectId, op) => {
+		try { await teamChangeOf(tx, projectId, op); return undefined; }
+		catch (error) { return (error as Error).message; }
+	},
+	apply: async (tx, projectId, op) => putTeam(tx, await teamChangeOf(tx, projectId, op)),
+	inverse: (op) => ({ ...op, fields: swap(op.fields) }),
+	widens: (op) => op.fields.some(({ name, before, after }) => teamFieldWidens(name, before, after)),
+});
 
 /** Attaching a repository, or detaching it (github.ts, #468): what `github.attach` and `github.detach` do, in the commit `tx`. */
 let setRepository: ((tx: Tx, projectId: string, repository: unknown) => Promise<void>) | undefined;
@@ -508,16 +640,20 @@ export function undoRefusal(found: { change: Change } | undefined, id: number): 
  * inverse, record that as a change of its own, and mark it undone. Answers the change the Undo made. Throws, changing
  * nothing, when any check fails.
  */
-export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who): Promise<Change> {
+export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, fromDevice = false): Promise<Change> {
 	const found = await changeIn(tx, id);
 	const refused = undoRefusal(found, id);
 	if (refused !== undefined) throw new Error(refused);
 	const { projectId, change } = found!;
 	const inverse = change.inverse!;
+	if (who.kind === "agent" && inverse.kind === "team.change" && opWidens(inverse)) throw new Error("The person must allow this Undo first.");
+	if (fromDevice && inverse.kind === "agent.change") {
+		for (const field of inverse.fields) if (field.name === "readFolders") checkDeviceReadFolders(field.before, field.after);
+	}
 	const why = await checkOp(tx, projectId, inverse);
 	if (why !== undefined) throw new Error(why);
-	await applyOp(tx, projectId, inverse);
-	const undo = await record(tx, projectId, { by, op: inverse, inverse: inverseOf(inverse), summary: `Undid: ${change.summary}` });
+	const applied = await applyRecordedOp(tx, projectId, inverse);
+	const undo = await record(tx, projectId, { by, op: applied, inverse: inverseOf(applied), summary: `Undid: ${change.summary}` });
 	const stored = (await changeIn(tx, id))!.change;
 	stored.undone = { at: Date.now(), by: who, change: undo.id };
 	return undo;
@@ -538,6 +674,7 @@ export function reachOf(op: Op, summary: string, undoes?: number): Reach {
 		case "agent.restore":
 			return { ...base, target: { kind: "agent", id: op.id }, fields: [{ name: "removed", before: op.kind === "agent.remove" ? false : true, after: op.kind === "agent.remove" }] };
 		case "project.change":
+		case "team.change":
 			return { ...base, target: { kind: "project" }, fields: copy(op.fields) };
 		case "rule.remove":
 			return { ...base, target: { kind: "rule", id: op.rule.id }, fields: [{ name: "rule", before: { text: op.rule.text, binds: op.rule.binds }, after: null }] };
@@ -605,7 +742,9 @@ async function answerReach(tx: Tx, need: Extract<StoredNeed, { kind: "reach" }>,
 	if (!allow) return tell(tx, need, label, "was refused", `The person refused: ${change.summary}. Do not ask for it again unless they bring it up.`);
 	const meta = (await tx.doc(Library)).conversations[String(need.conversationId)];
 	const inProjectStill = meta !== undefined && meta.deleted !== true && meta.projectId === need.projectId;
-	const why = inProjectStill ? await checkOp(tx, need.projectId, change.op) : ASKED_CHANGED;
+	const original = change.op.kind === "team.change" && change.undoes !== undefined ? await changeIn(tx, change.undoes) : undefined;
+	const undoStill = change.op.kind !== "team.change" || (original?.projectId === need.projectId && original.change.undone === undefined && same(original.change.inverse, change.op));
+	const why = inProjectStill && undoStill ? await checkOp(tx, need.projectId, change.op) : ASKED_CHANGED;
 	if (why !== undefined) {
 		const told = await tell(tx, need, label, "could not be made", `The person allowed “${change.summary}”, but it had changed since you asked, so nothing was changed.`);
 		return {
@@ -617,8 +756,8 @@ async function answerReach(tx: Tx, need: Extract<StoredNeed, { kind: "reach" }>,
 	}
 	const agentId = await agentIdOf(tx, need.conversationId);
 	if (change.op.kind === "orchestrator.set") return allowOrchestrator(tx, need, change.op, agentId);
-	await applyOp(tx, need.projectId, change.op);
-	const made = await record(tx, need.projectId, { by: { kind: "allowed", need: need.id, agentId, conversationId: need.conversationId }, op: change.op, inverse: inverseOf(change.op), summary: change.summary });
+	const applied = await applyRecordedOp(tx, need.projectId, change.op);
+	const made = await record(tx, need.projectId, { by: { kind: "allowed", need: need.id, agentId, conversationId: need.conversationId }, op: applied, inverse: inverseOf(applied), summary: change.summary });
 	if (change.undoes !== undefined) {
 		const undone = await changeIn(tx, change.undoes);
 		if (undone !== undefined && undone.change.undone === undefined) undone.change.undone = { at: Date.now(), by: { kind: "person" }, change: made.id };
@@ -768,9 +907,9 @@ export const changes: Feature = (host, engine) => {
 				return { changes: changesOf(params.projectId).filter((change) => change.id < before).reverse().slice(0, limit) };
 			},
 			/** `{ id }`: the person's Undo of a change (3.12). Never checked against reach: the person's own. */
-			"changes.undo": async (params) => {
+			"changes.undo": async (params, connection) => {
 				if (!Number.isInteger(params.id)) throw new Error("id must be a change's id");
-				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }), engine.context());
+				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }, (connection as Client | undefined)?.device !== undefined), engine.context());
 				await afterChanges();
 				await reload();
 				return {};

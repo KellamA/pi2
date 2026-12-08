@@ -61,7 +61,7 @@ import { retryThinking } from "./thinkingretry.ts";
 import { subChatUsage } from "./subchatusage.ts";
 import { messageSent } from "./heed.ts";
 import { preparedTool } from "./stringargs.ts";
-import { readForSideChat } from "./reading.ts";
+import { readForAgent, readForSideChat } from "./reading.ts";
 import { sideChatFileRoot } from "./look.ts";
 import { textOf } from "./transcript.ts";
 import { broadcast, type Client, clients, send } from "./clients.ts";
@@ -551,10 +551,15 @@ const harness = await Harness.open(
 				const allowed = (tool: (typeof agent.tools)[number]) => tool.name === "project_read";
 				return teamed({ ...withStringsRead, tools: withStringsRead.tools.filter(allowed), callable: withStringsRead.callable.filter(allowed) });
 			}
-			if (!isSubChat(meta)) return teamed(withStringsRead);
-			const forSubChat = (tool: (typeof agent.tools)[number]) =>
-				tool.name === "bash" ? bashForSubChat(tool) : tool.name === "background" ? backgroundForSubChat(tool) : tool;
-			return teamed({ ...withStringsRead, tools: withStringsRead.tools.map(forSubChat), callable: withStringsRead.callable.map(forSubChat) });
+			const subChat = isSubChat(meta);
+			if (!subChat && meta?.access !== "read") return teamed(withStringsRead);
+			const resolved = (tool: (typeof agent.tools)[number]) => {
+				if (tool.name === "read" && meta?.access === "read") return readForAgent(tool, workspace);
+				if (subChat && tool.name === "bash") return bashForSubChat(tool);
+				if (subChat && tool.name === "background") return backgroundForSubChat(tool);
+				return tool;
+			};
+			return teamed({ ...withStringsRead, tools: withStringsRead.tools.map(resolved), callable: withStringsRead.callable.map(resolved) });
 		},
 		// Local engine stops, network outages and provider limits use pi-durable's stored retry sleep (see patch-dependencies.ts).
 		// The features are read at every use, so they are made by then.
