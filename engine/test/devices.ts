@@ -5176,6 +5176,47 @@ try {
 		phoneCopyOfRemoved: ONLY_ON_THE_MAC,
 		macCopy: [undefined, [originalFolder], sideProject.id],
 	});
+	// A project's folder set by an approval or an Undo from a phone (the orchestrator's ruling (c)): only a folder the Mac
+	// offers now, at the write; else the Mac's alone, nothing written, and the card waits for the Mac.
+	const { id: folderProject, conversation: folderProjectChat } = await app.call("projects.create", { folder: null, name: "Folder approvals" });
+	const projectFolder = () => app.events.projects?.projects?.find((project: any) => project.id === folderProject)?.folder;
+	const folderReach = async (folder: string, why: string) => {
+		await app.call("submit", { id: folderProjectChat, text: `/tool project_settings ${JSON.stringify({ action: "change", changes: { folder }, why })}` });
+		const need = await app.until(`the folder request: ${why}`, () => app.events.needs?.items?.find((item: any) => item.kind === "reach" && item.why === why));
+		return { id: need.id, answer: { kind: "reach", allow: true } };
+	};
+	const lastFolderChange = async (to: string) => {
+		const { changes: listed } = await app.call("changes.list", { projectId: folderProject });
+		return listed.findLast((change: any) => change.op?.fields?.some((field: any) => field.name === "folder" && field.after === to))?.id;
+	};
+	const [notOfferedProjectFolder, freshFolder, goneFolderLater, nextFolder] = ["not-offered-project-folder", "fresh-project-folder", "gone-project-folder", "next-project-folder"].map((name) => join(work, name));
+	for (const folder of [notOfferedProjectFolder, freshFolder, goneFolderLater, nextFolder]) mkdirSync(folder);
+	const notOfferedReach = await folderReach(notOfferedProjectFolder, "Device project folder: not offered");
+	const projectApprovalRefused = [(await ask("needs.answer", notOfferedReach)).error, projectFolder() ?? null,
+		app.events.needs?.items?.some((item: any) => item.id === notOfferedReach.id) === true,
+		(await ask("projects.folders")).result.folders.some((folder: any) => folder.path === notOfferedProjectFolder)];
+	if (projectApprovalRefused[1] === null) await app.call("needs.answer", { id: notOfferedReach.id, answer: { kind: "reach", allow: false } });
+	const offeredProjectReach = await folderReach(originalFolder, "Device project folder: offered");
+	const projectApprovalAllowed = (await ask("needs.answer", offeredProjectReach)).error ?? "allowed";
+	if (projectApprovalAllowed !== "allowed") await app.call("needs.answer", offeredProjectReach);
+	await app.until("the project in the offered folder", () => projectFolder() === originalFolder);
+	await app.call("needs.answer", await folderReach(freshFolder, "Device project folder: fresh"));
+	await app.until("the project in the fresh folder", () => projectFolder() === freshFolder);
+	const projectUndoAllowed = (await ask("changes.undo", { id: await lastFolderChange(freshFolder) })).error ?? "undone";
+	if (projectUndoAllowed === "undone") await app.until("the project back in the offered folder", () => projectFolder() === originalFolder);
+	await app.call("needs.answer", await folderReach(goneFolderLater, "Device project folder: to be gone"));
+	await app.until("the project in the folder to be gone", () => projectFolder() === goneFolderLater);
+	await app.call("needs.answer", await folderReach(nextFolder, "Device project folder: next"));
+	await app.until("the project in the next folder", () => projectFolder() === nextFolder);
+	rmSync(goneFolderLater, { recursive: true });
+	const projectUndoRefused = [(await ask("changes.undo", { id: await lastFolderChange(nextFolder) })).error, projectFolder()];
+	assert.deepEqual({ projectApprovalRefused, projectApprovalAllowed, projectUndoAllowed, projectUndoRefused }, {
+		projectApprovalRefused: [ONLY_ON_THE_MAC, null, true, false],
+		projectApprovalAllowed: "allowed",
+		projectUndoAllowed: "undone",
+		projectUndoRefused: [ONLY_ON_THE_MAC, nextFolder],
+	});
+	step("from a phone: a project's folder set by an approval or an Undo only to one the Mac offers at the write; else the Mac's alone, and the card waits");
 	for (const name of ["Folder lender", "Gone folder lender", "Composed folder lender", "Per-device lender", "Disk folder lender", "Undo folder lender"]) {
 		await app.call("agents.delete", { id: agentNamed(name).id });
 	}

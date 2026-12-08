@@ -18,7 +18,9 @@
 //   commit of its own: allowing it is checked in the commit that takes the answer, and made once that is stored.
 
 import { defineDoc, type JsonObject, type Tx } from "@earendil-works/pi-durable";
+import { ONLY_ON_THE_MAC } from "./answers.ts";
 import type { Client } from "./clients.ts";
+import { deviceHolds } from "./devices.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { Memory } from "./knowledge.ts";
@@ -29,7 +31,7 @@ import { type ProjectNote, putBackProjectNote, removeProjectNote } from "./proje
 import { addRule, editRule, moveRule, type ProjectRule, putBackRule, removeRule, rulesIn } from "./projectrules.ts";
 import { addNews, allProjects, applyProjectChange, inProject, PROJECT_ARCHIVED, Projects, type Who } from "./projects.ts";
 import { projectTools, TOOL_NAMES } from "./projecttools.ts";
-import { agentFieldWidens, agentValues, actingForDevice, copy, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
+import { agentFieldWidens, agentValues, actingForDevice, copy, deviceActedForIn, readFolderOffersIn, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
 import { type ReportWake, setWakeChoicesIn, wakeChoicesIn } from "./reports.ts";
 import type { CommandRule } from "./rules.ts";
 import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
@@ -392,12 +394,29 @@ async function applyRecordedOp(tx: Tx, projectId: string, op: Op): Promise<Op> {
 	return { ...op, fields };
 }
 
+/**
+ * From a paired device (its answer or Undo marks the commit, `actingForDevice`): a project's or a team's folder set to
+ * one only if the Mac offers it now, read from this commit's documents, with the device in good standing; else the
+ * Mac's alone, nothing written, and a card waits for the Mac (#1464, the orchestrator's ruling (c)). A folder cleared,
+ * or left as it is, adds nothing.
+ */
+async function checkDeviceFolder(tx: Tx, fields: Field[]): Promise<void> {
+	const device = deviceActedForIn(tx);
+	const folder = fields.find((field) => field.name === "folder");
+	if (device === undefined || folder === undefined || typeof folder.after !== "string" || same(folder.before, folder.after)) return;
+	const offered = await readFolderOffersIn(tx);
+	if (deviceHolds(device) !== null || !offered.has(folder.after)) throw new Error(ONLY_ON_THE_MAC);
+}
+
 defineOp("team.change", {
 	check: async (tx, projectId, op) => {
 		try { await teamChangeOf(tx, projectId, op); return undefined; }
 		catch (error) { return (error as Error).message; }
 	},
-	apply: async (tx, projectId, op) => putTeam(tx, await teamChangeOf(tx, projectId, op)),
+	apply: async (tx, projectId, op) => {
+		await checkDeviceFolder(tx, op.fields);
+		await putTeam(tx, await teamChangeOf(tx, projectId, op));
+	},
 	inverse: (op) => ({ ...op, fields: swap(op.fields) }),
 	widens: (op) => op.fields.some(({ name, before, after }) => teamFieldWidens(name, before, after)),
 });
@@ -415,6 +434,7 @@ defineOp("project.change", {
 		return op.fields.every((field) => same(values[field.name], field.before)) ? undefined : CHANGED_SINCE;
 	},
 	apply: async (tx, projectId, op) => {
+		await checkDeviceFolder(tx, op.fields);
 		// The repository first: detaching it is what lets the folder go.
 		const repository = op.fields.find((field) => field.name === "repository");
 		if (repository !== undefined) {
