@@ -138,6 +138,16 @@ await withWakeStore(async ({ commit, preview, read }) => {
 	const receipt = (readings: readonly unknown[]) => ({ person: false, confirmed: readings });
 	const queued = (wakes: unknown, person = false) => commit((tx) => checkQueuedWakeInput(tx, current, { person, wakes }, [leadSubmitGate]));
 	assert.equal(await queued([{ person: true }, receipt(both)]), true, "a valid mixed batch passes");
+	const seen: boolean[] = [];
+	const twoGates = (veto: boolean) => commit((tx) => checkQueuedWakeInput(tx, current,
+		{ person: false, wakes: [{ person: true }, receipt(both)] }, [leadSubmitGate, async (_tx, _id, from) => {
+			seen.push(from.person);
+			if (veto && !from.person) return false;
+		}]));
+	assert.equal(await twoGates(true), false, "a second gate can hold the whole batch by vetoing one wake");
+	assert.deepEqual(seen.splice(0), [true, false]);
+	assert.equal(await twoGates(false), true, "without the veto both wakes are given");
+	assert.deepEqual(seen, [true, false]);
 	assert.equal(await queued([receipt(confirmed), receipt([newlyHeld.limit])]), false, "disjoint receipts must never pool their coverage");
 	assert.equal(await queued([{ person: true }, receipt(confirmed)]), false, "a person's wake does not exempt a neighbor");
 	for (const wakes of [null, [], [null], [{ person: "true" }], [{ person: true, confirmed: [] }],

@@ -109,7 +109,8 @@ async function scheduled(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	const doc = async () => (await read().snapshot(Schedules, context))!;
 	const reservations = () => read().snapshot(ScheduleWakeRuns, context);
 	const wire = (agentChange = async () => ({})) => {
-		wireSchedules({ harness: read(), context, host: { features: [] } as never, log() {}, takeSwitch: async () => {}, syncTools: async () => {}, agentChange });
+		wireSchedules({ harness: read(), context, host: { features: [] } as never, log: (...args) => f.logs.push(args.join(" ")),
+			takeSwitch: async () => {}, syncTools: async () => {}, agentChange });
 		wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
 	};
 	const sync = async () => setSchedules((await doc())?.schedules ?? {});
@@ -335,7 +336,9 @@ await fixture(async (store) => {
 		const waiting = (await f.reservations())!.runs["s-test"]!;
 		assert.equal(waiting.anchored, false);
 		await store.commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[team]!.conversation = fresh; });
-		await store.preview();
+		await store.preview(); await f.sync();
+		await assert.rejects(runScheduleNow({ id: "s-test" }, async () => true), { message: "This schedule already has a run waiting for its team." });
+		assert.deepEqual((await f.reservations())!.runs["s-test"], waiting, "Run Now leaves the unanchored reservation for recovery");
 		await f.tick();
 		await f.given(fresh, waiting.key, "recovery hands off the disabled one-shot when it has an address");
 	} finally { f.unwire(); setAgents({}); setSchedules({}); }
@@ -449,8 +452,10 @@ await fixture(async (store) => {
 	try {
 		const before = await state();
 		await f.sync();
-		await assert.rejects(runScheduleNow({ id: row.id, person: true, device: {}, confirmLimit: {} }, async () => false),
-			{ message: "Only the person can run a lead's schedule now. Nothing was run." });
+		const notPerson = { message: "Only the person can run a lead's schedule now. Nothing was run." };
+		await assert.rejects(scheduleRequests["schedules.runNow"]!({ id: row.id }), notPerson);
+		assert.deepEqual(await state(), before, "the exported handler with no proof changes nothing stored");
+		await assert.rejects(runScheduleNow({ id: row.id, person: true, device: {}, confirmLimit: {} }, async () => false), notPerson);
 		assert.deepEqual(await state(), before, "an untrusted connection reserves nothing, even with forged caller fields");
 		await f.put({ holdReason: lostStamp, pending: { conversationId: f.earlier, runAt: Date.now() } });
 		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
@@ -472,6 +477,53 @@ await fixture(async (store) => {
 		assert.deepEqual((await f.reservations())!.runs, {}, "all refusals reserve nothing");
 	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
 }, "manual schedule guards");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const { commit } = store;
+	const run = () => runScheduleNow({ id: "s-test" }, person);
+	try {
+		await f.put({ enabled: false, nextRunAt: null }); await f.sync();
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = null; });
+		const before = [await f.row(), await f.reservations()];
+		for (const archiveProject of [true, false]) {
+			const archive = (on: boolean) => commit(async (tx) => {
+				const target = archiveProject ? (await tx.doc(Projects)).projects[projectId]! : (await tx.doc(Library)).conversations[f.current]!;
+				if (on) target.archivedAt = Date.now(); else delete target.archivedAt;
+			});
+			await archive(true);
+			await assert.rejects(run(), { message: "This schedule's team cannot be woken now. Nothing was run." });
+			assert.deepEqual([await f.row(), await f.reservations()], before, "an unavailable destination with a matching stamp writes nothing");
+			await archive(false);
+		}
+		assert.deepEqual(await run(), { conversationId: f.current }, "restoring a destination allows Run Now without a save");
+		await eventually(f.row, (row) => row.lastConversationId === f.current, "the restored destination receives the wake");
+	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
+}, "manual schedule destination recovery");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const { commit, read } = store;
+	try {
+		await f.put({ enabled: false, nextRunAt: null });
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = null; });
+		await f.tick();
+		const before = scheduleTimer;
+		const snapshot = read().snapshot.bind(read());
+		const failure = mock.method(read(), "snapshot", async (...args: Parameters<typeof snapshot>) => {
+			if (Object.is(args[0], Wakes)) throw new Error("notification failed after commit");
+			return snapshot(...args);
+		});
+		assert.deepEqual(await runScheduleNow({ id: "s-test" }, person), { conversationId: f.current }, "a failed notification does not fail Run Now");
+		failure.mock.restore();
+		assert.ok(scheduleTimer !== undefined && scheduleTimer !== before, "the disabled schedule rearms after the failed notification");
+		assert.ok(f.logs.some((line) => line.includes("arrival notification failed: Error: notification failed after commit")));
+		const key = (await f.reservations())!.runs["s-test"]!.key;
+		assert.deepEqual((await f.queue(f.current)).map((item) => item.key), [key], "reservation and arrival are already durable");
+		await f.tick();
+		await f.given(f.current, key, "the scheduler retries the failed notification");
+	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
+}, "manual schedule notification failure");
 
 await fixture(async (store) => {
 	const f = await scheduled(store);

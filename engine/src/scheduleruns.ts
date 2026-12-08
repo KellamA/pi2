@@ -104,8 +104,7 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 			if (anchor === undefined) throw new Error("This schedule's team has no conversation to wake yet. Nothing was run.");
 			const standing = await wakeTargetIn(tx, anchor, true);
 			if (standing.kind !== "lead" || standing.target.team !== current.lead || standing.target.conversationId !== anchor) {
-				current.holdReason = lostLead;
-				return { refused: lostLead };
+				throw new Error("This schedule's team cannot be woken now. Nothing was run.");
 			}
 			const { projectId, lead, team } = standing.target;
 			const model = (await tx.doc(AgentDoc, anchor as unknown as ConversationId)).model;
@@ -132,7 +131,9 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 	if (result?.refused !== undefined) throw new Error(result.refused);
 	// Start fresh can move an arrival before its first attempt, without itself scheduling a turn.
 	if (result !== undefined) retryWakeRuns = true;
-	if (result?.anchor !== undefined) await arrivedIn(result.anchor);
+	if (result?.anchor !== undefined) {
+		await arrivedIn(result.anchor).catch((error) => log("schedule", schedule.id, "arrival notification failed:", error));
+	}
 	return result?.anchor;
 }
 
