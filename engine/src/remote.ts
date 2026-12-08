@@ -1046,13 +1046,19 @@ export function entryPartsForDevice(fields: Record<string, unknown>, parts: Read
 
 /**
  * Item `item` as a local connection the engine does not take for the app's is sent it (the client-only envelope,
- * projects.md 15.14): without any reserved slot. The item itself where it holds none, else a copy, so that what another
- * connection is sent never changes.
+ * projects.md 15.14): without any reserved slot. The item itself where it holds none; else a copy of the item and of
+ * each object on the way to a slot, the rest shared, so that what another connection is sent never changes and a long
+ * entry is not copied whole for each connection.
  */
 export function withoutEntryParts<T extends object>(item: T): T {
 	const fields = recordOf(item);
 	if (fields === undefined || !holdsEntrySlot(fields)) return item;
-	const copy = structuredClone(fields);
+	const copy: Record<string, unknown> = { ...fields };
+	const data = recordOf(fields.data);
+	if (data !== undefined) {
+		const items = Array.isArray(data.items) ? data.items.map((one: unknown) => (recordOf(one) !== undefined && Object.hasOwn(recordOf(one)!, "team") ? { ...recordOf(one)! } : one)) : data.items;
+		copy.data = { ...data, ...(Array.isArray(data.items) ? { items } : {}) };
+	}
 	eachEntrySlot(copy, () => undefined);
 	return copy as T;
 }

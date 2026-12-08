@@ -661,6 +661,12 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.deepEqual(given.map((item) => withoutEntryParts(item)), without);
 	assert.deepEqual(given, withSlots(), "the entries themselves untouched");
 	assert.equal(withoutEntryParts(given[3]!), given[3], "an entry with none: itself");
+	// Only what holds a slot is copied, the rest shared, so that a long entry is not copied whole for each connection.
+	const woken = given[2] as any;
+	const wokenSent = withoutEntryParts(woken);
+	assert.ok(wokenSent.data.items[1] === woken.data.items[1] && wokenSent.data.items[0] !== woken.data.items[0], "an item of data.items with no slot shared, the one with a slot copied");
+	const fromOutside = given[1] as any;
+	assert.equal(withoutEntryParts(fromOutside).attachments, fromOutside.attachments, "what is beside a slot shared");
 	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
 	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
 	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
