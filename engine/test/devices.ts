@@ -4970,6 +4970,17 @@ try {
 		await app.until("the phone's save with no list", () => forge()?.description === "No list");
 		return [answer.error ?? "saved", forge().readFolders];
 	})();
+	// A folder whose path a mask changes reaches the phone masked, as every line to it is (5.7), and comes back so with the
+	// list: it stands for the folder stored, which is kept as it is while another is removed.
+	const keyFolder = join(work, "sk-ant-api03-aKeyShapedFolderName0123456789abcdefgh");
+	mkdirSync(keyFolder);
+	assert.notEqual(maskKeys(keyFolder), keyFolder, "the fixture's folder is one a mask changes");
+	await setFolders([keyFolder, originalFolder]);
+	const phoneSees = await until("the phone shown Forge's folders", () => remote.sessionLines.get(session)?.findLast((line: any) => line.event === "agents")
+		?.agents?.find((agent: any) => agent.id === "forge" && agent.readFolders?.length === 2)?.readFolders as string[] | undefined);
+	assert.deepEqual(phoneSees, [maskKeys(keyFolder), originalFolder], "masked on its way to the phone");
+	const maskedKept = await phoneSave(phoneSees.filter((path) => path !== originalFolder), "Masked kept");
+	await setFolders([originalFolder]);
 	const savesLogged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.method === "agents.save");
 	const phoneCopy = (await ask("agents.duplicate", { id: "forge" })).result?.id;
 	assert.ok(phoneCopy);
@@ -4987,7 +4998,7 @@ try {
 	const summaries = savesLogged.map((entry: any) => [entry.outcome, entry.summary, entry.why ?? null]);
 	const folderName = (path: string) => path.split("/").at(-1);
 	assert.deepEqual({
-		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList,
+		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept,
 		copy: copiedByPhone.readFolders,
 		make: [madeAgent.readFolders, madeUnoffered.error, app.events.agents?.agents?.some((a: any) => a.name === "Phone unoffered folder fixture")],
 	}, {
@@ -4999,12 +5010,14 @@ try {
 		goneAtTheCommit: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
 		sameList: ["saved", [originalFolder], "Same list"],
 		noList: ["saved", [originalFolder]],
+		maskedKept: ["saved", [keyFolder], "Masked kept"],
 		copy: [originalFolder],
 		make: [[originalFolder], READ_FOLDER_NOT_OFFERED, false],
 	});
 	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`), JSON.stringify(summaries));
 	assert.ok(summaries.some(([outcome, summary, why]: string[]) => outcome === "failed" && summary === `Changed an agent's settings: folders it may read, added “${folderName(missingFolder)}”` && why === READ_FOLDER_NOT_OFFERED), JSON.stringify(summaries));
 	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "a save that keeps the list says nothing of it");
+	assert.equal(summaries.filter(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`).length, 2, "the masked folder sent back is neither added nor removed");
 	assert.ok(!JSON.stringify(summaries).includes(work), "never a folder's path, only its last name");
 	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
 

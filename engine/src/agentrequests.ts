@@ -16,7 +16,8 @@ import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
-import { checkDeviceReadFolders, copy, pinReadFolders, validateReadFolders } from "./reach.ts";
+import { maskKeys } from "./devices.ts";
+import { checkDeviceReadFolders, copy, pinReadFolders, readFoldersAsStored, validateReadFolders } from "./reach.ts";
 import { validateReferenceFiles } from "./reference.ts";
 import { type Params, text } from "./requests.ts";
 import { type CommandRule, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
@@ -130,8 +131,12 @@ async function saveAgentAsWas(
 	const delegates = input.delegates === undefined ? (previous?.delegates ?? []) : validateIdList(input.delegates, "Delegates");
 	const readFolders = input.readFolders === undefined ? undefined : validateReadFolders(input.readFolders);
 	// From a paired phone, a folder added only by the exact text of one projects.folders offered it (#1464): checked first
-	// here, against that offer, and again in the commit against what is offered then.
-	if (options.fromDevice && readFolders !== undefined) checkDeviceReadFolders(previous?.readFolders ?? [], readFolders, { picked: true, atCommit: false });
+	// here, against that offer, and again in the commit against what is offered then. A folder it was shown masked comes
+	// back masked, and stands for the one stored.
+	if (options.fromDevice && readFolders !== undefined) {
+		const was = previous?.readFolders ?? [];
+		checkDeviceReadFolders(was, readFoldersAsStored(was, readFolders, maskKeys), { picked: true, atCommit: false });
+	}
 	const agent: AgentProfile = {
 		id,
 		name,
@@ -196,11 +201,12 @@ async function saveAgentAsWas(
 		if (options.readFoldersOf !== undefined && original === undefined) throw new Error(`Unknown agent: ${options.readFoldersOf}`);
 		// A phone's list: each folder it adds is one the Mac offers at this moment, by its real path, with nothing awaited
 		// from this check to the write; one it leaves out is removed; one kept stays as stored.
-		if (options.fromDevice && readFolders !== undefined) checkDeviceReadFolders(storedFolders, readFolders, { picked: true });
+		const fromThePhone = options.fromDevice && readFolders !== undefined ? readFoldersAsStored(storedFolders, readFolders, maskKeys) : undefined;
+		if (fromThePhone !== undefined) checkDeviceReadFolders(storedFolders, fromThePhone, { picked: true });
 		agent.readFolders =
 			original !== undefined ? [...(original.readFolders ?? [])]
 			: readFolders === undefined ? copy(storedFolders)
-			: options.fromDevice ? [...readFolders]
+			: fromThePhone !== undefined ? fromThePhone
 			: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders);
 		const marks = JSON.parse(
 			JSON.stringify({
