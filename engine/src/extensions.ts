@@ -359,11 +359,11 @@ export function pi2Extension(host: Host): Extension {
 			const withLimit = <T extends { output: { type: "text"; text: string }[] }>(result: T): T => limitNote === undefined ? result : { ...result, output: [...result.output, ...text(limitNote)] };
 			/** For `wait: false`: watch the sub-chat's answer, to wake this agent with it, and answer at once. */
 			const handOff = async (child: number, submissionId: number, name: string, title: string, agentId: string) => {
-				// A run of a project's orchestrator has a report, kept before the watch (reports.ts).
+				// A run handed off by a project's orchestrator or a lead has a report, kept before the watch (reports.ts).
 				await reportRun(parent, { submissionId, conversationId: child, agentId, title });
 				const refused = await watch({ key: `delegate:${String(api.taskId)}`, conversationId: parent, kind: "subchat", ref: String(child), label: `sub-chat ${child} “${title}”`, startedAt: Date.now(), submissionId, agent: name });
 				if (refused !== undefined) return { output: text(refused), isError: true };
-				return { output: text(startedWords(child, name, title, handOffWords(parent))) };
+				return { output: text(startedWords(child, name, title, handOffWords(parent, submissionId))) };
 			};
 			/**
 			 * Wait for a sub-chat's answer to `submission` and give it, unless the person sends a message first (heed.ts): then
@@ -378,12 +378,13 @@ export function pi2Extension(host: Host): Extension {
 					return {
 						output: text(
 							`The person sent you a message, so you stopped waiting for sub-chat ${chat} (“${title}”, with ${agent.name}); their message follows. ` +
-								`The sub-chat is still working on the task: nothing was stopped. ${handOffWords(parent) ?? COMES_AS_MESSAGE} To continue it later, call delegate again with chat: ${chat}.` +
+								`The sub-chat is still working on the task: nothing was stopped. ${handOffWords(parent, submission) ?? COMES_AS_MESSAGE} To continue it later, call delegate again with chat: ${chat}.` +
 								note,
 						),
 						details: { conversationId: chat, agentId: agent.id, agentName: agent.name, waitEnded: true },
 					};
 				}
+				if (outcome.refused === true) return { output: text(PERMISSION_CHANGED), isError: true };
 				if (!outcome.taken) return { output: text(`The report of sub-chat ${chat}'s run was already given to you, so it is not given again here. To continue it, call delegate again with chat: ${chat}.`) };
 				const settled = outcome.settled;
 				if (settled.status !== "done" || settled.type !== "input") {
@@ -436,7 +437,7 @@ export function pi2Extension(host: Host): Extension {
 					await api.details({ conversationId: chat, agentId: agent.id, agentName: agent.name }, context);
 					if (args.wait !== false) return withLimit(await answer(chat, agent, named, sent, note));
 					const handed = await handOff(chat, sent, agent.name, named, agent.id);
-					return withLimit(note === "" || handed.isError === true ? handed : { output: text(`${startedWords(chat, agent.name, named, handOffWords(parent))}${note}`) });
+					return withLimit(note === "" || handed.isError === true ? handed : { output: text(`${startedWords(chat, agent.name, named, handOffWords(parent, sent))}${note}`) });
 				}
 				// One this conversation archived (sub_chats) comes back to be continued; the line says so.
 				if (isArchived(meta)) {

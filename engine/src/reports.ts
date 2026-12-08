@@ -1,16 +1,13 @@
-// Reports, and when one wakes the orchestrator (#463; docs/projects.md 3.10, 5.6 and 8.2).
+// Reports, and when one wakes an orchestrator or a lead (docs/projects.md 3.10, 5.6, 8.2 and 15.5).
 //
-// A report is how one run of a sub-chat of a project's orchestrator ended: its answer, or that it failed or was stopped.
-// Each run `delegate` starts from the orchestrator's conversation has one, by its submission, in `pi2.reports`, from
-// the moment it starts. `settle` is the one function that decides what becomes of a report, and nothing else sets
-// `delivered`: when its run ends, when a wait (`delegate` waiting for it, `sub_chats` with `wait`) or `reports` `read`
-// asks for it, and when a wake that carries it is submitted (wakes.ts). So a report is given to the orchestrator once,
-// whichever of those comes first.
+// A report is how one run of a sub-chat of a project's orchestrator or a lead ended: its answer, or that it failed or
+// was stopped. `settle` alone decides what becomes of it: when the run ends, when a wait or `reports` `read` asks for
+// it, and when a wake carrying it is submitted. So the report is given to its owner once, whichever comes first.
 //
 // When a run ends and no wait asks for it, its watch's `wake` decides (wakes.ts keeps the watch), or else the project's
 // `wakeOnReports`, the person's switch (8.2): `each` wakes as today, `never` wakes nobody, `all` wakes once when its
 // batch's last run has ended, `failure` only at the batch's first run that failed or was stopped. A report that woke
-// nobody stays undelivered, with a line of news for the catch-up (#466), and its text comes with `reports` `read`.
+// nobody stays undelivered, for `reports` `read`. The top team also gets a line of news for the catch-up (#466).
 //
 // Outside a project, and in an archived or deleted project, nothing here changes anything: a run
 // there has no report, or its report wakes as wakes.md says.
@@ -29,7 +26,10 @@ import { reportPastLimit } from "./projectlimits.ts";
 import type { Engine, Feature } from "./features.ts";
 import { waitForChat } from "./heed.ts";
 import { ownsSubChat } from "./orchestrator.ts";
-import { allProjects, inProject, type Project, PROJECT_ARCHIVED, Projects } from "./projects.ts";
+import { projectAgentsTeam } from "./projectagents.ts";
+import { allProjects, inProject, PERMISSION_CHANGED, type Project, PROJECT_ARCHIVED, Projects } from "./projects.ts";
+import { Agents, Library, type Meta, runsAs } from "./state.ts";
+import { retainedTeamConversation, storedProjectTeamsIn, storedTeamIn, teamOfConversation, teamRecord, teamsOn } from "./teams.ts";
 import { type Arrived, commitWakes, heard, reloadWakes, reportArrival, resultText, wakeUp, type Watch, watchedRuns, Wakes } from "./wakes.ts";
 import { type ChangeBy, inverseOf, type Op, record } from "./changes.ts";
 
@@ -38,13 +38,15 @@ import { type ChangeBy, inverseOf, type Op, record } from "./changes.ts";
 export type ReportWake = "each" | "all" | "failure" | "never";
 export const REPORT_WAKES: readonly ReportWake[] = ["each", "all", "failure", "never"];
 
-/** How one run of a sub-chat of an orchestrator's conversation ended. Kept seven days after it was delivered. */
+/** How one run of a sub-chat of an orchestrator's or lead's conversation ended. Kept seven days after delivery. */
 export type Report = {
 	/** The run: the sub-chat's submission that `delegate` (or `work assign`) made. Unique. */
 	submissionId: number;
 	conversationId: number;
 	agentId: string;
 	title: string;
+	/** The owning team under the top, if any. Kept even after removal, so its report never falls into the top's list or event. */
+	team?: string;
 	/** The batch it was put in with `reports` (`wake`), if any. */
 	batch: string | null;
 	/** The work item the sub-chat was handed with `work assign`, if any. */
@@ -73,7 +75,7 @@ export const Reports = defineDoc<ReportsDoc>({
 });
 
 /** What a `reports` read gave, kept with its call, so that the call run again after a crash gives the same (5.1). */
-const Given = defineDoc<{ text: string | null }>({
+const Given = defineDoc<{ text: string | null; team?: string }>({
 	kind: "pi2.reportsGiven",
 	version: 1,
 	scope: "task",
@@ -101,11 +103,63 @@ const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 
 /**
  * The project whose orchestrator's conversation `conversation` is, now or earlier, with the project neither archived
- * nor deleted. Only a run started from such a conversation has a report.
+ * nor deleted.
  */
 export function orchestratorOf(conversation: number): Project | undefined {
 	const project = inProject(conversation);
 	return project !== undefined && (project.conversation === conversation || project.earlier.includes(conversation)) ? project : undefined;
+}
+
+const LEAD_ONLY = "reports is for a lead, in its current conversation.";
+const ORCHESTRATOR_ONLY = "reports is for the project's orchestrator, in its current conversation.";
+
+type ReportSite = { project: Project; conversation: number; team?: string; earlier: readonly number[]; scoped: boolean; agentId: string };
+
+/** Offering and writing use the same current-standing check as project_agents, never the lead's pin. */
+async function reportSite(project: Project, conversation: number, tx?: Tx, offeredAs?: string): Promise<ReportSite | undefined> {
+	const top = project.conversation === conversation;
+	try {
+		const scoped = await teamsOn(project.id, tx);
+		if (!scoped && !top) return undefined;
+		const meta = (tx === undefined ? host?.conversations() : (await tx.doc(Library)).conversations)?.[String(conversation)];
+		const agents = tx === undefined ? engine?.agents() : (await tx.doc(Agents)).agents;
+		const agentId = offeredAs ?? (agents === undefined ? undefined : runsAs(meta, agents)) ?? "";
+		if (scoped && (agents?.[agentId] === undefined || agents[agentId]?.removedAt !== undefined)) return undefined;
+		const team = await projectAgentsTeam(project, conversation, meta, agentId, tx);
+		if (!top && team === undefined) return undefined;
+		const row = team === undefined || team === project.id ? undefined : tx === undefined ? await teamRecord(team) : await storedTeamIn(tx, team);
+		if (!top && row?.conversation !== conversation) return undefined;
+		return { project, conversation, team: row?.id, earlier: row?.earlier ?? project.earlier, scoped, agentId };
+	} catch {
+		return undefined;
+	}
+}
+
+async function currentSite(tx: Tx, projectId: string, conversation: number): Promise<ReportSite | undefined> {
+	const project = (await tx.doc(Projects)).projects[projectId];
+	return project === undefined || project.archivedAt !== undefined || project.deletedAt !== undefined ? undefined : reportSite(project, conversation, tx);
+}
+
+function ownsReport(site: ReportSite, report: Report, conversations: Record<string, Meta> = host?.conversations() ?? {}): boolean {
+	if (site.team !== report.team) return false;
+	if (!site.scoped) return true;
+	const parent = conversations[String(report.conversationId)]?.parent;
+	return parent !== undefined && (parent === site.conversation || site.earlier.includes(parent));
+}
+
+/** An earlier parent still in the team's lineage routes to its current lead; a retained owner alone cannot receive. */
+async function leadRecipient(projectId: string, report: Report, tx: Tx): Promise<ReportSite | undefined> {
+	const team = await storedTeamIn(tx, report.team!);
+	if (team?.projectId !== projectId || team.conversation === null) return undefined;
+	const library = (await tx.doc(Library)).conversations;
+	const parent = library[String(report.conversationId)]?.parent;
+	if (parent === undefined || (await teamOfConversation(parent, tx))?.team !== team.id) return undefined;
+	const site = await currentSite(tx, projectId, team.conversation);
+	return site !== undefined && ownsReport(site, report, library) ? site : undefined;
+}
+
+function sameSite(before: ReportSite, now: ReportSite | undefined): now is ReportSite {
+	return now !== undefined && before.team === now.team && before.scoped === now.scoped && before.agentId === now.agentId;
 }
 
 function locate(doc: ReportsDoc, submissionId: number): { projectId: string; report: Report } | undefined {
@@ -154,6 +208,8 @@ export type Ask =
 export type Settled = {
 	/** For a wait, a read or a wake: whether the report is given now. */
 	give: boolean;
+	/** A delegate waiting for its run can distinguish loss of standing from an already delivered report. */
+	refused?: true;
 	/** At a run's end: the conversation to wake, and the reports the wake carries, oldest first. */
 	to?: number;
 	wake: number[];
@@ -181,6 +237,14 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 	const found = locate(doc as ReportsDoc, submissionId);
 	if (found === undefined) return { give: true, wake: [] };
 	const { projectId, report } = found;
+	const lead = report.team === undefined ? undefined : await leadRecipient(projectId, report, tx);
+	if (ask.by !== "end") {
+		if (report.team !== undefined && lead?.conversation !== ask.conversationId) return { give: false, wake: [], refused: true };
+		if (report.team === undefined && await teamsOn(projectId, tx)) {
+			const site = await currentSite(tx, projectId, ask.conversationId);
+			if (site === undefined || !ownsReport(site, report, (await tx.doc(Library)).conversations)) return { give: false, wake: [], refused: true };
+		}
+	}
 	const wakes = await tx.doc(Wakes);
 	const now = Date.now();
 
@@ -193,13 +257,15 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 			if (rest.length === 0) delete wakes.arrived[key];
 			else wakes.arrived[key] = rest;
 		}
-		const projects = await tx.doc(Projects);
-		const news = projects.news[projectId];
-		if (news !== undefined && news.some(isNewsOf(report))) projects.news[projectId] = news.filter((each) => !isNewsOf(report)(each));
+		if (report.team === undefined) {
+			const projects = await tx.doc(Projects);
+			const news = projects.news[projectId];
+			if (news !== undefined && news.some(isNewsOf(report))) projects.news[projectId] = news.filter((each) => !isNewsOf(report)(each));
+		}
 	};
 
 	if (ask.by === "wait") {
-		if (report.delivered !== null) return { give: ask.again === true && report.delivered.by === "wait", wake: [] };
+		if (report.delivered !== null) return { give: ask.again === true && report.delivered.by === "wait" && (lead === undefined || report.delivered.conversationId === ask.conversationId), wake: [] };
 		await deliver("wait", ask.conversationId);
 		return { give: true, wake: [] };
 	}
@@ -228,10 +294,11 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 	if (report.delivered !== null || waited.has(submissionId)) return { give: false, wake: [] };
 	const list = doc.projects[projectId] as Report[];
 	let give: Report[] = [];
-	if (watch !== undefined && !(await reportPastLimit(tx, projectId, watch.conversationId))) {
-		const project = inProject(watch.conversationId);
+	const to = report.team === undefined ? watch?.conversationId : lead?.conversation;
+	if (watch !== undefined && to !== undefined && !(await reportPastLimit(tx, projectId, to))) {
+		const project = lead?.project ?? inProject(watch.conversationId);
 		const mode: ReportWake = project === undefined ? "each" : (watch.wake ?? (project.settings.wakeOnReports ? "each" : "never"));
-		const batch = report.batch === null ? [report] : list.filter((each) => each.batch === report.batch);
+		const batch = report.batch === null ? [report] : list.filter((each) => each.team === report.team && each.batch === report.batch);
 		if (mode === "each") give = [report];
 		else if (mode === "all") give = batch.every((each) => each.ended !== null) ? batch.filter((each) => each.delivered === null) : [];
 		else if (mode === "failure" && report.ended.outcome !== "answered") {
@@ -240,14 +307,16 @@ export async function settle(tx: Tx, submissionId: number, ask: Ask): Promise<Se
 			give = first ? batch.filter((each) => each.ended !== null && each.delivered === null) : [];
 		}
 	}
-	// Each report not delivered when its run ended is news, once (6.4); delivering it takes the news away.
-	const projects = await tx.doc(Projects);
-	if (projects.projects[projectId] !== undefined && !(projects.news[projectId] ?? []).some(isNewsOf(report))) {
-		projects.news[projectId] = [...(projects.news[projectId] ?? []), { id: `w${projects.nextNews}`, at: report.ended.at, kind: "report", text: newsLine(report), ref: String(report.conversationId) }];
-		projects.nextNews += 1;
+	// Top-team catch-up remains unchanged. A lead's unread report is not news for the orchestrator.
+	if (report.team === undefined) {
+		const projects = await tx.doc(Projects);
+		if (projects.projects[projectId] !== undefined && !(projects.news[projectId] ?? []).some(isNewsOf(report))) {
+			projects.news[projectId] = [...(projects.news[projectId] ?? []), { id: `w${projects.nextNews}`, at: report.ended.at, kind: "report", text: newsLine(report), ref: String(report.conversationId) }];
+			projects.nextNews += 1;
+		}
 	}
 	give.sort((a, b) => a.ended!.at - b.ended!.at || a.submissionId - b.submissionId);
-	return { give: false, ...(give.length > 0 && watch !== undefined ? { to: watch.conversationId } : {}), wake: give.map((each) => each.submissionId) };
+	return { give: false, ...(give.length > 0 && to !== undefined ? { to } : {}), wake: give.map((each) => each.submissionId) };
 }
 
 // ---- Starting, following and ending runs
@@ -269,7 +338,7 @@ function event() {
 	const since = Date.now() - KEEP_MS;
 	const projects: Record<string, Report[]> = {};
 	for (const [projectId, list] of Object.entries(mirror.projects)) {
-		const kept = list.filter((each) => each.delivered === null || each.delivered.at > since);
+		const kept = list.filter((each) => each.team === undefined && (each.delivered === null || each.delivered.at > since));
 		if (kept.length > 0) projects[projectId] = copy(kept);
 	}
 	return { event: "reports" as const, projects };
@@ -285,26 +354,40 @@ function announce(): void {
 export type Run = { submissionId: number; conversationId: number; agentId: string; title: string; work?: number };
 
 /** Assignment can store the report with its first input, so even a crash before the reply cannot lose it. */
-export async function stageReportRun(tx: Tx, projectId: string, run: Run): Promise<void> {
+export async function stageReportRun(tx: Tx, projectId: string, run: Run, team?: string): Promise<void> {
 	const doc = await tx.doc(Reports);
 	if (locate(doc as ReportsDoc, run.submissionId) !== undefined) return;
 	const since = Date.now() - KEEP_MS;
 	const list = (doc.projects[projectId] ?? []).filter((each) => each.delivered === null || each.delivered.at > since);
-	list.push({ submissionId: run.submissionId, conversationId: run.conversationId, agentId: run.agentId, title: run.title, batch: null, work: run.work ?? null, ended: null, delivered: null });
+	list.push({ submissionId: run.submissionId, conversationId: run.conversationId, agentId: run.agentId, title: run.title, ...(team === undefined ? {} : { team }), batch: null, work: run.work ?? null, ended: null, delivered: null });
 	doc.projects[projectId] = list;
 }
 
 /**
- * Run `run`, started from conversation `parent`, has a report if `parent` is a project's orchestrator's conversation:
- * keep it, and follow the run. Once only for a run, so a call run again after a crash may call it again. Before its
+ * Keep and follow the report for `run` if `parent` is a project's orchestrator's or lead's conversation. Once only for
+ * a run, so a call run again after a crash may call it again. Before its
  * watch is made (wakes.ts), so that the watch is known to be the report's.
  */
 export async function reportRun(parent: number, run: Run): Promise<void> {
-	const project = orchestratorOf(parent);
+	const project = inProject(parent);
 	if (project === undefined || engine === undefined) return;
 	if (reportOf(run.submissionId) === undefined) {
-		await engine.harness().commit((tx) => stageReportRun(tx, project.id, run), engine.context());
-		await reload();
+		const staged = await engine.harness().commit(async (tx) => {
+			const current = (await tx.doc(Projects)).projects[project.id];
+			if (current === undefined || current.archivedAt !== undefined || current.deletedAt !== undefined) return false;
+			if (current.conversation === parent || current.earlier.includes(parent)) {
+				await stageReportRun(tx, current.id, run);
+				return true;
+			}
+			// The run already started. Retained lineage can keep a report, but cannot give it to anyone.
+			const { preview, entry } = await storedProjectTeamsIn(tx, current.id).catch(() => ({ preview: false, entry: undefined }));
+			if (!preview || entry === undefined) return false;
+			const team = (await teamOfConversation(parent, tx))?.team ?? Object.values(entry.teams).find((row) => row?.conversation === parent || row?.earlier?.includes(parent))?.id;
+			if (team === undefined || team === current.id) return false;
+			await stageReportRun(tx, current.id, run, team);
+			return true;
+		}, engine.context());
+		if (staged) await reload();
 	}
 	const report = reportOf(run.submissionId);
 	if (report !== undefined) follow(report);
@@ -314,7 +397,7 @@ export async function reportRun(parent: number, run: Run): Promise<void> {
  * `delegate` waiting for its run `run`, started from `parent`: `waitForChat` (heed.ts), and the run's report, if it has
  * one, taken by the wait (3.10, step 2). `taken` is false only when the report was already given another way.
  */
-export async function waitForRun(api: ToolExecutionApi, parent: number, run: Run, context: Context): Promise<{ settled: SettledSubmissionRecord; taken: boolean } | { messaged: true }> {
+export async function waitForRun(api: ToolExecutionApi, parent: number, run: Run, context: Context): Promise<{ settled: SettledSubmissionRecord; taken: boolean; refused?: true } | { messaged: true }> {
 	await reportRun(parent, run);
 	if (reportOf(run.submissionId) === undefined) {
 		const outcome = await waitForChat(api, run.conversationId, run.submissionId as unknown as SubmissionId, context);
@@ -324,8 +407,8 @@ export async function waitForRun(api: ToolExecutionApi, parent: number, run: Run
 	try {
 		const outcome = await waitForChat(api, run.conversationId, run.submissionId as unknown as SubmissionId, context);
 		if ("messaged" in outcome) return outcome;
-		const taken = await api.commit(async (tx) => (await settle(tx, run.submissionId, { by: "wait", conversationId: parent, again: true })).give, context);
-		return { ...outcome, taken };
+		const taken = await api.commit((tx) => settle(tx, run.submissionId, { by: "wait", conversationId: parent, again: true }), context);
+		return { ...outcome, taken: taken.give, ...(taken.refused === true ? { refused: true } : {}) };
 	} finally {
 		waited.delete(run.submissionId);
 		await afterCommit();
@@ -336,8 +419,9 @@ export async function waitForRun(api: ToolExecutionApi, parent: number, run: Run
  * What `delegate` says of a run it hands over without waiting, in place of "Its answer will come to you as a message…",
  * when that is not so (5.6): in an orchestrator's conversation whose project's reports do not wake it. Undefined: as today.
  */
-export function handOffWords(parent: number): string | undefined {
-	const project = orchestratorOf(parent);
+export function handOffWords(parent: number, submissionId?: number): string | undefined {
+	const team = reportOf(submissionId)?.team;
+	const project = team === undefined ? orchestratorOf(parent) : inProject(parent);
 	if (project === undefined || project.settings.wakeOnReports) return undefined;
 	return "Its report waits for you unread; you are not woken for it (the project's setting). To be woken, use reports with action wake.";
 }
@@ -422,14 +506,20 @@ async function ended(submissionId: number, settled?: SettledSubmissionRecord | "
 		}
 		await commitWakes(async (tx, wakes) => {
 			const doc = (await tx.doc(Reports)) as ReportsDoc;
-			const still = late.filter((item) => locate(doc, item.report!)?.report.delivered === null);
+			const still: Arrived[] = [];
+			for (const item of late) {
+				const found = locate(doc, item.report!);
+				if (found?.report.delivered !== null) continue;
+				if (found.report.team !== undefined && (await leadRecipient(found.projectId, found.report, tx))?.conversation !== decided.to) continue;
+				still.push(item);
+			}
 			if (still.length > 0) wakes.arrived[String(decided.to)] = [...(wakes.arrived[String(decided.to)] ?? []), ...still];
 		});
 	}
 	const parent = host?.conversations()[String(report.conversationId)]?.parent;
 	if (parent !== undefined) heard(parent);
 	// A sub-chat of an earlier conversation with the orchestrator: a `sub_chats` wait in the current one looks again too.
-	const current = parent === undefined ? null : (orchestratorOf(parent)?.conversation ?? null);
+	const current = parent === undefined ? null : report.team === undefined ? (orchestratorOf(parent)?.conversation ?? null) : ((await teamRecord(report.team))?.conversation ?? null);
 	if (current !== null && current !== parent) heard(current);
 	if (decided.to !== undefined) wakeUp(decided.to);
 }
@@ -466,7 +556,7 @@ export async function unreadReports(conversationId: number, chats: number[] | un
  * its news with it. `going` for a run not ended; undefined for a sub-chat with no report kept.
  */
 export async function reportAsRead(projectId: string, chat: number): Promise<{ going: true } | { text: string; delivered: boolean } | undefined> {
-	const report = (mirror.projects[projectId] ?? []).filter((each) => each.conversationId === chat).sort((a, b) => b.submissionId - a.submissionId)[0];
+	const report = (mirror.projects[projectId] ?? []).filter((each) => each.team === undefined && each.conversationId === chat).sort((a, b) => b.submissionId - a.submissionId)[0];
 	if (report === undefined) return undefined;
 	if (report.ended === null) return { going: true };
 	return { text: textOf(await arrival(report)), delivered: report.delivered !== null };
@@ -482,9 +572,10 @@ const chatsWord = (ids: number[]) => `${ids.length === 1 ? "Sub-chat" : "Sub-cha
  * Set when the reports of the runs going now of `chats`, sub-chats of project `projectId`'s orchestrator, wake it.
  * Several with `all` or `failure` become one batch. Answers what was set, in words, and whether nothing could be.
  */
-async function chooseWake(projectId: string, chats: number[], when: ReportWake, by?: Extract<ChangeBy, { kind: "agent" }>): Promise<{ text: string; isError?: true; change?: number }> {
+async function chooseWake(projectId: string, chats: number[], when: ReportWake, caller?: { site: ReportSite; by: Extract<ChangeBy, { kind: "agent" }> }): Promise<{ text: string; isError?: true; change?: number }> {
+	const allowed = (report: Report) => caller === undefined ? report.team === undefined : ownsReport(caller.site, report);
 	const going = (chat: number) =>
-		(mirror.projects[projectId] ?? []).filter((each) => each.conversationId === chat && each.ended === null).sort((a, b) => b.submissionId - a.submissionId)[0];
+		(mirror.projects[projectId] ?? []).filter((each) => each.conversationId === chat && each.ended === null && allowed(each)).sort((a, b) => b.submissionId - a.submissionId)[0];
 	const watches = watchedRuns();
 	const chosen: { chat: number; report: Report; watch: Watch }[] = [];
 	const notGoing: number[] = [];
@@ -507,13 +598,24 @@ async function chooseWake(projectId: string, chats: number[], when: ReportWake, 
 	const submissions = chosen.map(({ report }) => report.submissionId);
 	const change = await commitWakes(async (tx) => {
 		const before = await wakeChoicesIn(tx, submissions);
+		if (caller !== undefined) {
+			const site = await currentSite(tx, projectId, caller.site.conversation);
+			if (!sameSite(caller.site, site)) return false;
+			if (site.scoped) {
+				const list = (await tx.doc(Reports)).projects[projectId] ?? [];
+				const library = (await tx.doc(Library)).conversations;
+				if (!chosen.every(({ report }, index) => before[index] !== undefined && list.some((one) =>
+					one.submissionId === report.submissionId && one.conversationId === report.conversationId && one.ended === null && ownsReport(site, one, library)))) return false;
+			}
+		}
 		await setWakeChoicesIn(tx, submissions.map((submissionId) => ({ submissionId, wake: when, batch })));
 		// An agent's choice is a change, with a line and its Undo, which puts the choice back (5.9). One that changes
 		// nothing, as the same call run again after a crash, is none.
-		if (by === undefined || before.every((one) => one?.wake === when && one.batch === batch)) return undefined;
+		if (caller === undefined || before.every((one) => one?.wake === when && one.batch === batch)) return undefined;
 		const op: Op = { kind: "wake.choice", submissions, before: before.map((one) => one?.wake ?? null), after: when, batches: { before: before.map((one) => one?.batch ?? null), after: submissions.map(() => batch) } };
-		return (await record(tx, projectId, { by, op, inverse: inverseOf(op), summary: `Chose waking for ${chatsWord(chosen.map((each) => each.chat)).toLowerCase()}: ${when}` })).id;
+		return (await record(tx, projectId, { by: caller.by, op, inverse: inverseOf(op), summary: `Chose waking for ${chatsWord(chosen.map((each) => each.chat)).toLowerCase()}: ${when}` })).id;
 	});
+	if (change === false) return { text: PERMISSION_CHANGED, isError: true };
 	await reload();
 	const ids = chosen.map((each) => each.chat);
 	const one = ids.length === 1;
@@ -588,12 +690,15 @@ function reportsTool() {
 		replay: "safe",
 		execute: async (args, api, context): Promise<ToolExecutionResult> => {
 			const caller = api.conversationId as unknown as number;
-			const project = orchestratorOf(caller);
-			if (project === undefined || project.conversation !== caller) {
-				return { output: text("reports is for the project's orchestrator, in its current conversation."), isError: true };
+			const project = inProject(caller);
+			const site = project === undefined ? undefined : await reportSite(project, caller);
+			if (site === undefined) {
+				return { output: text(project !== undefined && await teamsOn(project.id) ? LEAD_ONLY : ORCHESTRATOR_ONLY), isError: true };
 			}
 			const action = args.action.trim().toLowerCase();
-			const mine = () => copy(mirror.projects[project.id] ?? []);
+			const mine = () => copy((mirror.projects[site.project.id] ?? []).filter((report) => ownsReport(site, report)));
+			const stillHere = async (tx: Tx) => sameSite(site, await currentSite(tx, site.project.id, caller));
+			const changed = () => ({ output: text(PERMISSION_CHANGED), isError: true as const });
 			const describe = (report: Report) => `sub-chat ${report.conversationId} “${report.title}” (${agentName(report)})`;
 
 			if (action === "list") {
@@ -630,26 +735,35 @@ function reportsTool() {
 						lines.push(`- ${capital(describe(report))}: ${how}.`);
 					}
 				}
-				if (await api.commit((tx) => reportPastLimit(tx, project.id, caller), context)) lines.push("", "The project is past one of its limits, so no report wakes you now: they wait for you unread.");
+				const past = await api.commit(async (tx) => await stillHere(tx) ? reportPastLimit(tx, site.project.id, caller) : undefined, context);
+				if (past === undefined) return changed();
+				if (past) lines.push("", "The project is past one of its limits, so no report wakes you now: they wait for you unread.");
 				return { output: text(lines.join("\n")), details: { action, unread: unread.length, working: runs.length } };
 			}
 
 			if (action === "read") {
 				const before = await api.snapshot(Given, api.taskId, context);
-				if (typeof before?.text === "string") return { output: text(before.text), details: { action } };
+				if (typeof before?.text === "string") {
+					if (before.team !== site.team || !await api.commit(stillHere, context)) return changed();
+					return { output: text(before.text), details: { action } };
+				}
 				const wanted = args.chats ?? [];
 				const candidates = mine()
 					.filter((each) => each.ended !== null && each.delivered === null && !waited.has(each.submissionId) && (wanted.length === 0 || wanted.includes(each.conversationId)))
 					.sort((a, b) => a.ended!.at - b.ended!.at || a.submissionId - b.submissionId);
 				const items = await Promise.all(candidates.map((report) => arrival(report)));
 				const given = await api.commit(async (tx) => {
+					if (!await stillHere(tx)) return undefined;
 					const out: string[] = [];
 					for (const item of items) if ((await settle(tx, item.report!, { by: "read", conversationId: caller })).give) out.push(textOf(item));
 					const none = wanted.length === 0 ? "No report is waiting to be read." : `No report of ${wanted.length === 1 ? "sub-chat" : "sub-chats"} ${listed(wanted)} is waiting to be read.`;
 					const said = out.length === 0 ? none : out.join("\n\n---\n\n");
-					(await tx.doc(Given, api.taskId)).text = said;
+					const receipt = await tx.doc(Given, api.taskId);
+					receipt.text = said;
+					if (site.team !== undefined) receipt.team = site.team;
 					return { said, count: out.length };
 				}, context);
+				if (given === undefined) return changed();
 				await afterCommit();
 				return { output: text(given.said), details: { action, count: given.count } };
 			}
@@ -659,7 +773,7 @@ function reportsTool() {
 				if (!REPORT_WAKES.includes(when)) return { output: text("wake needs `when`: each, all, failure or never."), isError: true };
 				if ((args.chats ?? []).length === 0) return { output: text("wake needs `chats`: the sub-chats working now to choose for, from list."), isError: true };
 				const agentId = host?.agentOf(api.conversationId)?.id ?? "";
-				const chosen = await chooseWake(project.id, args.chats!, when, { kind: "agent", agentId, conversationId: caller, callId: api.callId });
+				const chosen = await chooseWake(site.project.id, args.chats!, when, { site, by: { kind: "agent", agentId, conversationId: caller, callId: api.callId } });
 				return { output: text(chosen.text), details: { action, when, ...(chosen.change === undefined ? {} : { change: chosen.change }) }, ...(chosen.isError ? { isError: true } : {}) };
 			}
 			return { output: text(`Unknown action "${args.action}". Use list, read or wake.`), isError: true };
@@ -679,10 +793,22 @@ export const reports: Feature = (given, running) => {
 		// The orchestrator's alone (5.1), with its project neither archived nor deleted: in its current
 		// conversation, once that is known, and not in another conversation of the orchestrator agent, such as a schedule's
 		// run (3.13). A conversation not made yet is known by its agent; the tool checks the conversation itself too.
-		toolNames: (_access, agent, where) => {
-			if (where.subChat || agent?.role !== "orchestrator" || agent.projectId === undefined || !liveProject(agent.projectId)) return [];
-			if (where.conversationId !== undefined && allProjects()[agent.projectId]?.conversation !== where.conversationId) return [];
-			return ["reports"];
+		toolNames: async (_access, agent, where) => {
+			if (where.subChat || agent === undefined) return [];
+			const id = where.conversationId;
+			if (agent.role === "orchestrator" && agent.projectId !== undefined && liveProject(agent.projectId) &&
+				(id === undefined || allProjects()[agent.projectId]?.conversation === id)) return ["reports"];
+			const project = id === undefined ? undefined : inProject(id);
+			return id !== undefined && project !== undefined && (await reportSite(project, id, undefined, agent.id))?.team !== undefined ? ["reports"] : [];
+		},
+		// A saved offer can outlive the preview or the lead's standing.
+		narrowTools: async (names, id, read) => {
+			if (!names.includes("reports")) return undefined;
+			const project = inProject(id);
+			if (project !== undefined && await teamsOn(project.id)) {
+				if (await reportSite(project, id) !== undefined) return undefined;
+			} else if (!(await retainedTeamConversation(id, read)).lead) return undefined;
+			return new Set(names.filter((name) => name !== "reports"));
 		},
 		start: async () => {
 			await reload();

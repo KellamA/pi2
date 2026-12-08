@@ -313,7 +313,7 @@ async function snapshotOf(tx: Tx, project: Project, news: readonly News[], now: 
 		.filter((item) => item.projectId === project.id)
 		.map((item) => ({ id: item.id, kind: item.kind, line: needLine(item, conversations, mask), conversation: item.conversationId }));
 	const reports = ((await tx.doc(Reports)).projects[project.id] ?? [])
-		.filter((report) => report.ended !== null && report.delivered === null)
+		.filter((report) => report.team === undefined && report.ended !== null && report.delivered === null)
 		.sort((a, b) => a.ended!.at - b.ended!.at || a.submissionId - b.submissionId)
 		.map((report) => ({ chat: report.conversationId, agent: agentName(report.agentId), title: report.title, outcome: outcomeWords(report.ended!.outcome), at: report.ended!.at }));
 	return { at: now, working, needs, reports, work: await workState(tx, project), messages: news.filter((each) => each.keep === true).map((each) => each.text) };
@@ -809,7 +809,7 @@ export function projectSection(project: Project, conversation: number, offered: 
 				...(asks.includes("release") ? ["“Release” is the person's policy: pi² cannot check it, so keep to it yourself."] : []),
 			].join(" "),
 			limits.length === 0 ? "Limits: none." : `Limits: ${limits.join(", ")}. Past a limit a start is refused with the reason, and reports do not wake you.`,
-			`A report from an agent ${settings.wakeOnReports ? "wakes you" : "does not wake you; it waits until you read it with reports"}.${offered.has("reports") ? " Choose otherwise for particular hand-offs with reports." : ""}`,
+			...(offered.has("reports") ? [reportLine(project)] : []),
 			"When something happens in the project while you are not answering, pi² tells you at the start of your next turn.",
 			...(offered.has("needs_you") ? ["Put a decision that is the person's to them with needs_you and carry on; do not stop to wait for it."] : []),
 		].join("\n");
@@ -832,6 +832,8 @@ export function projectSection(project: Project, conversation: number, offered: 
 			: []),
 	].join("\n");
 }
+
+const reportLine = (project: Project) => `A report from an agent ${project.settings.wakeOnReports ? "wakes you" : "does not wake you; it waits until you read it with reports"}. Choose otherwise for particular hand-offs with reports.`;
 
 /** What a lead is told of each of its switches (15.11): the project's, and answering its team's questions for the person. */
 const TEAM_SWITCH_WORDS: Record<TeamSwitch, string> = { ...SWITCH_WORDS, answerQuestions: "answer your team's questions for the person" };
@@ -899,6 +901,7 @@ async function teamSection(project: Project, conversation: number, offered: Read
 				...(asks.length === 0 ? [] : [`You ask first to: ${asks.map((one) => TEAM_SWITCH_WORDS[one]).join(", ")}.`]),
 				"What holds for you is your own switch and every one above it, except that answering for the person does not depend on the orchestrator's switch.",
 			].join(" "),
+			...(offered.has("reports") ? [reportLine(project)] : []),
 			"When something happens in your team while you are not answering, pi² tells you at the start of your next turn.",
 			...(offered.has("needs_you") ? ["Put a decision that is the person's to them with needs_you and carry on; do not stop to wait for it."] : []),
 		].join("\n");

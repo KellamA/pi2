@@ -13,6 +13,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -455,6 +456,14 @@ try {
 		"none lost: each delivered once",
 	);
 	step("an engine stopped in the middle of a batch: the batch wakes once after the restart, and no report is lost");
+
+	const last = c().reports(projectId).at(-1)!;
+	assert.equal(JSON.stringify(last), JSON.stringify({ submissionId: last.submissionId, conversationId: last.conversationId, agentId: last.agentId, title: last.title, batch: last.batch, work: last.work, ended: last.ended, delivered: last.delivered }));
+	assert.deepEqual(Object.keys(c().events.reports), ["event", "projects"]);
+	const sqlite = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try { assert.equal(sqlite.prepare("SELECT 1 FROM documents WHERE kind = ?").get(JSON.stringify("pi2.teams")), undefined); }
+	finally { sqlite.close(); }
+	step("a project that never had a team keeps the original reports wire shape and writes no Teams document");
 
 	console.log("PASS");
 	passed = true;
