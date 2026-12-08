@@ -264,6 +264,7 @@ The requests leads and teams add ([projects.md 15](projects.md#15-teams)), none 
 
 **What the requests the reading named do**, as checked in the engine, and whether a phone may send them in an open session:
 
+- `conversation.open` reserves the session's subscription before looking up the conversation, so `conversation.close` also cancels an open that is still loading.
 - `projects.watch` (`github.ts`) sets which of a project's tabs (Now, Work) a connection is watching, so that its GitHub listing is read again; it attaches nothing. It is a reading request, and P5 corrects its comment in `answers.ts` ("a repository attached to a project"), which says otherwise. A phone may send it.
 - `github.settle` (`github.ts`) marks a write whose outcome was unknown as done or failed. Marked failed, the next call with the same intent makes the write again, so a merge or a release could happen twice. A phone may send it; the card says plainly that *Not done* lets pi² try the write again, and the Mac notifies the person of `happened: false`.
 - `chat.set` (`settingsrequests.ts`, `chat.ts`) sets the chat's instructions, its default model, where a new chat's web switch starts, and the memory switch for every chat. Turning the web or memory on, or changing the instructions, widens what chats do. A phone may send it, as the person changes these at the Mac.
