@@ -23,12 +23,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type DeviceSession, deviceMay, devicePlacement } from "../src/answers.ts";
+import { Devices, KEY_HIDDEN, summarize, wireDevices } from "../src/devices.ts";
 import { createModels, createProvider, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import { Providers } from "../src/providers.ts";
-import { deviceSideChatAllowed, entryLines, reserveSideChat, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
+import { MODEL_NOT_OFFERED, wireSettingsRequests } from "../src/settingsrequests.ts";
+import { checkSideChatCarryOn, deviceSideChatAllowed, entryLines, reserveSideChat, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
 import { makeScratch, scratchRoot } from "../src/scratch.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -59,6 +61,10 @@ function step(name: string): void {
 		["continue", { id: 1 }], ["abort", { id: 1 }], ["withdraw", { submissionId: 2 }],
 		["conversation.configure", { id: 1, model: { provider: "demo", modelId: "demo-1" }, thinkingLevel: "low" }],
 		["conversation.archive", { id: 1 }],
+		["conversation.compact", { id: 1, instructions: "Keep the decision." }],
+		["conversation.reset", { id: 1, note: "Start here." }],
+		["conversation.dismissCompactionError", { id: 1, errorId: 42 }],
+		["conversation.carryOn", { id: 1, model: { provider: "demo", modelId: "demo-1" }, since: 42 }],
 	] as const;
 	for (const [method, params] of rows) {
 		for (const path of ["relay", "home", "direct"] as const) {
@@ -67,10 +73,75 @@ function step(name: string): void {
 		}
 		assert.equal(deviceSideChatAllowed(method, params, "mailbox"), false, method);
 	}
-	for (const method of ["conversation.compact", "conversation.reset", "conversation.carryOn", "conversation.dismissCompactionError", "conversations.shown", "constructor"]) {
+	for (const method of ["conversations.shown", "constructor"]) {
 		assert.equal(deviceSideChatAllowed(method, { id: 1 }, "relay"), false, method);
 	}
-	step("each side chat row has only its listed parameters and only on a channel");
+	const model = { provider: "demo", modelId: "demo-1" };
+	for (const params of [{ since: 42, model, subChats: false }, { since: 42, model: { ...model, thinkingLevel: "low" } }, { since: "42", model }, { model }]) {
+		assert.equal(deviceSideChatAllowed("conversation.carryOn", { id: 1, ...params }, "relay"), false, JSON.stringify(params));
+	}
+	step("each side chat row has only its listed parameters and only on a channel; Carry on takes one exact model and a wait's since");
+}
+
+{
+	await wireDevices({
+		harness: { snapshot: async () => undefined } as never, context: {} as never, log: () => {}, release: false,
+		names: { conversation: () => undefined, project: () => undefined, sideChat: () => "Demo project" },
+	});
+	const model = { provider: "demo", modelId: "demo-1" };
+	for (const [method, params, line] of [
+		["conversation.compact", { instructions: "secret instructions" }, "Summarised the side chat (Demo project)"],
+		["conversation.reset", { note: "secret note" }, "Started the side chat afresh (Demo project)"],
+		["conversation.dismissCompactionError", { errorId: 42 }, "Dismissed a failed summary in the side chat (Demo project)"],
+		["conversation.carryOn", { model, since: 42 }, "Carried on in the side chat (Demo project) with demo/demo-1"],
+	] as const) {
+		assert.equal(summarize(method, { id: 1, ...params }, true), line);
+		assert.equal(summarize(method, { id: 1, ...params }), method, "no project name when the request is refused at the door");
+		assert.equal(deviceMay(method, { id: 1, ...params }, { path: "relay", approvalSwitch: () => null, approvalHidden: () => false }), "yes");
+		assert.equal(deviceMay(method, { id: 1, ...params }, { path: "mailbox", approvalSwitch: () => null, approvalHidden: () => false }), "no");
+	}
+	const withKey = summarize("conversation.carryOn", { id: 1, model: { provider: "demo", modelId: `sk-ant-api03-${"k".repeat(90)}` }, since: 1 }, true);
+	assert.equal(withKey, `Carried on in the side chat (Demo project) with demo/${KEY_HIDDEN}`, "mask before clipping");
+	step("the four side chat menu requests keep the ordinary path gate and log only the project and the chosen model");
+}
+
+{
+	const devices = Devices.definition.initial();
+	devices.remote = { ...devices.remote, preview: true, on: true };
+	const phone = {
+		id: "phone-fixture", name: "Phone", model: "fixture", system: "", build: "", attestKeyId: "",
+		deviceKey: "", channelKey: "", recordKey: "", presenceKey: null, pendingPresenceKey: null,
+		pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null as number | null, suspendedAt: null,
+	};
+	devices.devices.push(phone);
+	await wireDevices({
+		harness: { snapshot: async (doc: unknown) => doc === Devices ? devices : undefined } as never,
+		context: {} as never, log: () => {}, release: false, names: { project: () => undefined, conversation: () => undefined },
+	});
+	const model = { provider: "demo", modelId: "demo-1" };
+	const settings: { hiddenModels?: Record<string, string[]> } = {};
+	wireSettingsRequests({ settings, providers: {} as Providers, saveSettings: () => {}, sweepArchive: async () => {} });
+	let offered = true;
+	wireSideChat({
+		home: tmpdir(), workspace: tmpdir(), tools: () => [], changed: () => {},
+		orchestrator: () => ({ model, thinkingLevel: null }),
+		offered: async () => [{ provider: model.provider, models: offered ? [{ ...model, thinkingLevels: [] }] : undefined }],
+	});
+	const check = () => checkSideChatCarryOn(phone.id, model);
+	const fresh = await check();
+	assert.doesNotThrow(fresh);
+	settings.hiddenModels = { demo: [model.modelId] };
+	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "a model hidden after the catalog check");
+	delete settings.hiddenModels;
+	sideChatProvidersMoved();
+	assert.throws(fresh, { message: MODEL_NOT_OFFERED }, "the provider changed after the catalog check");
+	offered = false;
+	assert.throws(await check(), { message: MODEL_NOT_OFFERED }, "this check failed even though the earlier catalog is kept");
+	offered = true;
+	const standing = await check();
+	phone.revokedAt = Date.now();
+	assert.throws(standing, /No such device is paired/, "the device was revoked after the catalog check");
+	step("the Carry On write check requires the device, the model's present eligibility and a current catalog from its own request");
 }
 
 {

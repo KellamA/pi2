@@ -52,7 +52,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
-import { deviceSideChatAllowed, deviceSideChatRefusal, isLegacySideChatId, isOpenSideChatId } from "./sidechat.ts";
+import { deviceSideChatAllowed, deviceSideChatRefusal, isLegacySideChatId, isOpenSideChatId, reserveSideChat } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
 import { GhError, GhOutputError, MergeBlocked, trackGithubWrites, UnknownWrite } from "./github.ts";
 import { AssignmentWorktreeError } from "./work.ts";
@@ -1016,8 +1016,9 @@ function holdsEntrySlot(item: Record<string, unknown>): boolean {
 	let holds = false;
 	eachEntrySlot(
 		item,
-		() => {
-			holds = true;
+		// A `team` result whose details are null already holds nothing to leave out (#1485).
+		(slot, value) => {
+			if (!(slot === "details" && value === null)) holds = true;
 			return undefined;
 		},
 		false,
@@ -1796,7 +1797,18 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		loggedSpent(deviceId);
 	}
 	const sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
-	if (sideChat && method === "conversation.configure" && params.model !== undefined) {
+	let refundReset: (() => void) | undefined;
+	if (sideChat && method === "conversation.reset") {
+		try {
+			refundReset = reserveSideChat(deviceId);
+		} catch (error) {
+			const denied = refusal(error);
+			answerOnce(denied);
+			record("refused", denied.error);
+			return "refused";
+		}
+	}
+	if (sideChat && (method === "conversation.configure" || method === "conversation.carryOn") && params.model !== undefined) {
 		const unoffered = await modelRefusal(deviceId, params);
 		if (refuseGone()) return "refused";
 		if (unoffered !== undefined) {
@@ -1827,6 +1839,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		// A device's read of an issue or pull request: one at a time, and charged for what it cost (#1363's security read).
 		const run = () => handler(params as Params, client);
 		const handled = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
+		refundReset = undefined; // A reset placed or queued counts, even if the answer fails to reach the phone.
 		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
 		const result = Object.hasOwn(ANSWERS_FOR_A_DEVICE, method) ? ANSWERS_FOR_A_DEVICE[method]!(handled) : handled;
 		if (logged) await writeLog("done");
@@ -1841,6 +1854,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		if (DEVICE_FAULT_AFTER !== undefined && method === DEVICE_FAULT_AFTER && (params as Params).id === "after-answer") throw new Error("PI2_DEVICE_FAULT_AFTER: after the answer");
 		return "done";
 	} catch (error) {
+		refundReset?.();
 		// The answer for this id has gone out, so a fault in a step after it sends nothing more, and the request is not
 		// logged as failed: it ran. The fault is said as what it is, after the answer (#905).
 		if (answered) {

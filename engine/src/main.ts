@@ -94,6 +94,7 @@ import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, 
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
 import { earlierLeadIn, leadFenced, oneAtATime, orchestratorConversation, placeInput, refuseEarlier, refuseEarlierLead, tellOrchestrator } from "./orchestrator.ts";
 import {
+	checkSideChatCarryOn,
 	chooseSideChatModel,
 	isLegacySideChat,
 	isOpenSideChat,
@@ -1126,7 +1127,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	// `backup`: whether the last backup did not finish, for Settings › Storage (backup.ts, #792). A device is told no path of
 	// the Mac's, and nothing of its upkeep (docs/iphone.md 5.7).
 	"engine.info": async (_params, client) =>
-		client.device !== undefined ? { build, pid: process.pid, sideChat: 1 } : { build, main: engineMain, pid: process.pid, backup: backupStatus(home), presented: presentedStorage(home) },
+		client.device !== undefined ? { build, pid: process.pid, sideChat: 2 } : { build, main: engineMain, pid: process.pid, backup: backupStatus(home), presented: presentedStorage(home) },
 	// Whether this connection may act for the person (#504): the app asks once it has connected.
 	...mayAnswerRequests,
 	/** How late the engine's thread ran since the last time this was asked (lag.ts): for the load script. */
@@ -1246,10 +1247,11 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		for (const feature of host.features) await feature.made?.(fork.id as unknown as number);
 		return { id: fork.id };
 	},
-	"conversation.compact": async (params) => {
+	"conversation.compact": async (params, client) => {
 		const instructions = typeof params.instructions === "string" && params.instructions.trim() !== "" ? params.instructions.trim() : undefined;
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
+		if (client.device !== undefined && isSideChat(library.conversations[String(conv.id)]) && overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
 		// A lead's earlier conversation is read-only: no summary made in it (orchestrator.ts, 15.11). Checked and admitted
 		// with no lead's Start fresh from it committing between the two (`oneAtATime`).
 		await oneAtATime(params.id as number, async () => {
@@ -1425,17 +1427,26 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		void client;
 		return {};
 	},
-	"conversation.carryOn": async (params) => {
+	"conversation.carryOn": async (params, client) => {
 		const conv = await conversation(params.id);
 		const id = chatOf(conv.id);
 		refuseIfPutAway(id);
 		const { provider, modelId } = (params.model ?? {}) as Partial<ModelRef>;
 		if (typeof provider !== "string" || typeof modelId !== "string") throw new Error("Choose a model to carry on with");
 		const model = { provider, modelId };
-		if (!(await usable(model))) throw new Error(`Model is not available: ${provider}/${modelId}`);
+		const device = isSideChat(library.conversations[String(id)]) ? client.device?.id : undefined;
 		const since = params.since;
-		const scope = params.subChats === true ? { subChats: true as const } : typeof since === "number" ? { since } : undefined;
-		if (scope === undefined) throw new Error("This run is no longer waiting for that limit");
+		const noWait = () => new Error("This run is no longer waiting for that limit");
+		let scope;
+		if (device !== undefined) {
+			if (overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
+			if (typeof since !== "number" || params.subChats !== undefined) throw noWait();
+			scope = { since, check: await checkSideChatCarryOn(device, model) };
+		} else {
+			if (!(await usable(model))) throw new Error(`Model is not available: ${provider}/${modelId}`);
+			scope = params.subChats === true ? { subChats: true as const } : typeof since === "number" ? { since } : undefined;
+			if (scope === undefined) throw noWait();
+		}
 		const carryOn = host.features.find((feature) => feature.carryOn !== undefined)?.carryOn;
 		const switched = await carryOn?.(conv.id, model, scope);
 		if (!switched?.length) throw new Error("No run is still waiting for a limit that can carry on with that model");

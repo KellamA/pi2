@@ -170,8 +170,8 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	if (client.subscriptions.has(id)) return;
 	// What teams add to an entry is the person's apps' alone (remote.ts, `ENTRY_SLOTS`; #1485): a local connection is sent
 	// it only once the engine takes it for the app's (`slotsFor`), and a device's session through its own projection
-	// (remote.ts's `forDevice`). Where the app check is asked for an entry of this list, and answers that it is the app's,
-	// the list is sent again from the start, whole, once.
+	// (remote.ts's `forDevice`). Where the app check is asked for an entry this connection is sent, and answers that it is
+	// the app's, everything it was sent of the conversation is sent again, whole, once (`sendAgain`).
 	let sentAgain = false;
 	const itemOf = (entry: EntryRecord) => {
 		const item = toItem(entry);
@@ -179,12 +179,30 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		return slotsFor(client, item, (asked) => {
 			if (sentAgain) return;
 			sentAgain = true;
-			void asked.then((app) => {
-				if (!app || client.subscriptions.get(id) !== subscription || client.socket.destroyed) return;
-				lastSent = undefined;
-				push();
-			});
+			asked
+				.then((app) => (app && client.subscriptions.get(id) === subscription && !client.socket.destroyed ? sendAgain() : undefined))
+				.catch((error) => log("could not send conversation", id, "again whole:", error instanceof Error ? error.message : error));
 		});
+	};
+	/** The oldest entry a read of older entries sent of this list (`readOlder`), which `sendAgain` sends again down to. */
+	let oldestRead: number | undefined;
+	/**
+	 * The list sent again from the start, then what reads of older entries had sent of it, down to the oldest of them, once
+	 * the list's own parts have gone: so the app, which starts over on a reset, keeps every page it had (#1485).
+	 */
+	const sendAgain = async () => {
+		const down = oldestRead;
+		lastSent = undefined;
+		push();
+		const list = lists;
+		while (down !== undefined && list === lists && client.subscriptions.get(id) === subscription && !client.socket.destroyed) {
+			if (older.length > 0 || sending !== undefined || reading !== undefined) {
+				await new Promise((resolve) => setImmediate(resolve));
+				continue;
+			}
+			if (below === undefined || Number(below) < down) break;
+			await readOlder();
+		}
 	};
 	let watch: Awaited<ReturnType<Conversation["watch"]>> | undefined;
 	let view: ConversationView | undefined;
@@ -273,6 +291,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 			if (list !== lists || client.subscriptions.get(id) !== subscription) return { more: below !== undefined };
 			below = part.next;
 			const more = below !== undefined;
+			for (const item of part.items) oldestRead = Math.min(oldestRead ?? item.id, item.id);
 			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation.older", id, earlier: 0, more }, part.items)}\n`);
 			return { more };
 		} finally {
@@ -302,6 +321,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		view = next.value;
 		source = conv;
 		lastSent = undefined;
+		oldestRead = undefined;
 		push();
 		next.start(async (call) => {
 			if (call.kind !== "value" || watch !== next) return;
