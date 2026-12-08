@@ -2388,7 +2388,7 @@ FEATURES.push((host, engine) => {
 			} }, engine.context());
 			return Number(made.id);
 		},
-		wakes: async ({ conversation, woken, why = "cap" }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); const at = Date.now(); wakes.arrived[String(conversation)] = [{ key: "test:arrived", kind: "answer", ref: "x", label: "an answer", ended: "answered", text: "It arrived.", at }]; wakes.woken[String(conversation)] = woken.map((ago) => at - ago); wakes.held[String(conversation)] = { why, since: at }; }); return null; },
+		wakes: async ({ conversation, woken, why = "cap" }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); const at = Date.now(); wakes.arrived[String(conversation)] = [{ key: "test:arrived", kind: "answer", ref: "x", label: "an answer", ended: "answered", text: "It arrived.", at }]; wakes.woken[String(conversation)] = woken.map((ago) => at - ago); if (why !== null) wakes.held[String(conversation)] = { why, since: at }; }); return null; },
 		clearWakes: async ({ conversation }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); delete wakes.arrived[String(conversation)]; delete wakes.held[String(conversation)]; delete wakes.woken[String(conversation)]; }); return null; },
 		wakesOf: async ({ conversations }) => { const doc = await engine.harness().snapshot(Wakes, engine.context()); return Object.fromEntries(conversations.map((id) => [id, { arrived: doc?.arrived[String(id)] ?? null, woken: doc?.woken[String(id)]?.length ?? 0, held: doc?.held[String(id)]?.why ?? null, watching: Object.values(doc?.watching ?? {}).filter((one) => one.conversationId === id).map((one) => ({ kind: one.kind, label: one.label })) }])); },
 		record: async ({ teamId }) => (await teamRecord(teamId)) ?? null,
@@ -2708,9 +2708,19 @@ FEATURES.push((host, engine) => {
 		// ---- 5: the person's Start fresh crossing 04:00: begun at 03:59, it is due at 04:00; begun at 04:30, not that day.
 		const minutes = 60_000;
 		await op("clock", { at: day(3, 3) + 59 * minutes });
-		await app.call("teams.startFresh", { teamId: team });
+		const { conversation: crossing } = await app.call("teams.startFresh", { teamId: team });
+		// Something arrived for it, held by nothing: started afresh by itself, pi² does not hand it over (4a).
+		await op("wakes", { conversation: crossing, woken: [], why: null });
 		const [crossed] = (await op("tickAt", { at: day(3, 4) })) as { conversation?: number }[];
 		assert.equal(typeof crossed?.conversation, "number", "begun by the person at 03:59: started afresh at 04:00");
+		await app.open(crossed!.conversation!);
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.deepEqual(
+			[app.items(crossed!.conversation!, "assistant").length, (await op("wakesOf", { conversations: [crossed!.conversation!] }))[crossed!.conversation!].arrived?.length],
+			[0, 1],
+			"nothing handed over by pi²: it waits, held by nothing",
+		);
+		await op("clearWakes", { conversation: crossed!.conversation! });
 		await op("clock", { at: day(3, 4) + 30 * minutes });
 		await app.call("teams.startFresh", { teamId: team });
 		assert.deepEqual(await op("tickAt", { at: day(3, 5) }), [], "begun by the person at 04:30: not again that day");
