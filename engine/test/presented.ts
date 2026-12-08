@@ -1187,6 +1187,40 @@ try {
 	assert.equal(existsSync(join(home, "presented", String(chat1))), false, "nothing refused was copied");
 	step("the tool refuses, before anything is copied: a path that is not there, a link, a folder, a file of another kind, another variable, an unknown update, wait outside a project, a call over 100 MB");
 
+	// ---- Read files uses the same fence for pictures, pages, and the files a page keeps.
+	const readChat = (await client.call("conversation.create", { agentId: project.agents.forge })).id as number;
+	await client.call("conversation.open", { id: readChat });
+	await client.call("conversation.configure", { id: readChat, access: "read" });
+	const pageFolder = join(work, "present-scope-fixture");
+	mkdirSync(pageFolder);
+	const scopedPage = join(pageFolder, "index.html"), scopedPicture = join(pageFolder, "image.png");
+	writeFileSync(scopedPage, "<p>Scope fixture</p><link rel=stylesheet href=style.css>");
+	writeFileSync(join(pageFolder, "style.css"), "p { color: blue; }");
+	writeFileSync(scopedPicture, png(319, 247, false));
+	const escape = join(folder, "present-scope-link.png");
+	symlinkSync(scopedPicture, escape);
+	const pathCases = [scopedPage, scopedPicture, "present-scope-link.png", join(pageFolder, "missing.png")];
+	const blocked = [];
+	for (const path of pathCases) {
+		const result = await client.present(readChat, { title: "Scoped", items: [{ path }] });
+		blocked.push([result.isError, result.text]);
+	}
+	assert.deepEqual(blocked, pathCases.map((path) => [true, `"${path}" is outside the folders this agent may read, or could not be found. This agent reads files only in its folder and the folders you allowed it. Add the folder under Folders it may read on the agent's page.`]));
+	assert.equal(existsSync(join(home, "presented", String(readChat))), false);
+	const profile = client.events.agents.agents.find((agent: Event) => agent.id === project.agents.forge);
+	await client.call("agents.save", { agent: { id: profile.id, name: profile.name, files: [{ path: scopedPage }] } });
+	await refusedWith(readChat, { title: "One reference", items: [{ path: scopedPage }] }, /outside the folders this agent may read/);
+	await client.call("agents.save", { agent: { id: profile.id, name: profile.name, files: [], readFolders: [pageFolder] } });
+	const scoped = await client.present(readChat, { title: "Approved", items: [{ path: scopedPage }, { path: scopedPicture }] });
+	assert.equal(scoped.isError, false, scoped.text);
+	assert.match(scoped.text, /319×247/);
+	assert.match(scoped.text, /3 files/);
+	await client.call("agents.save", { agent: { id: profile.id, name: profile.name, readFolders: [] } });
+	await client.call("conversation.delete", { id: readChat });
+	await client.until("the scoped fixture's presentation files are gone", () => !existsSync(join(home, "presented", String(readChat))));
+	rmSync(escape);
+	step("Read files present refuses outside HTML, pictures and links without metadata; a page and its resources in an approved extra folder work");
+
 	// ---- Presented with no app to draw: copied, stored, the page pending
 
 	const first = await client.present(chat1, {

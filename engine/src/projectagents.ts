@@ -249,7 +249,7 @@ export const projectAgents: Feature = (host, engine) => {
 		const delegates = template.delegates.map(copyOf).filter((id): id is string => id !== undefined);
 		const now = Date.now();
 		const { id } = await engine.saveAgent(
-			{ ...structuredClone(template), id: undefined, cwd: project.folder, delegates },
+			{ ...structuredClone(template), id: undefined, cwd: project.folder, delegates, readFolders: undefined },
 			{
 				copiedRules: structuredClone(template.commandRules ?? []),
 				project: project.id,
@@ -273,7 +273,7 @@ export const projectAgents: Feature = (host, engine) => {
 				if (params.template !== undefined) ({ id } = await copyTemplate(project, params.template));
 				else {
 					if (params.agent === null || typeof params.agent !== "object" || Array.isArray(params.agent)) throw new Error("agent must be the agent's settings, or give a template to copy");
-					({ id } = await engine.saveAgent({ ...(params.agent as Partial<AgentProfile>), id: undefined }, { project: project.id }));
+					({ id } = await engine.saveAgent({ ...(params.agent as Partial<AgentProfile>), id: undefined }, { project: project.id, fromDevice: (connection as Client | undefined)?.device !== undefined }));
 				}
 				logMade(id, connection as Client | undefined);
 				return { id };
