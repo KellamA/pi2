@@ -55,6 +55,18 @@ export const Schedules = defineDoc<{ schedules: Record<string, Schedule> }>({
 	checkpointWhen: () => true,
 });
 
+// Not part of Schedule or its projection. Edit keys also fence a save that writes identical schedule bytes.
+export const ScheduleWakeRuns = defineDoc<{
+	edits: Record<string, string>;
+	runs: Record<string, { key: string; at: number; anchored: boolean }>;
+}>({
+	kind: "pi2.schedule-wake-runs",
+	version: 1,
+	scope: "session",
+	initial: () => ({ edits: {}, runs: {} }),
+	checkpointWhen: () => true,
+});
+
 export function validateRepeat(repeat: unknown): Repeat {
 	const r = repeat as Partial<Record<string, unknown>> | undefined;
 	const int = (value: unknown, min: number, max: number, what: string): number => {

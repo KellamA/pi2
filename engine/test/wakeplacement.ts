@@ -7,13 +7,17 @@ import { type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { changes } from "../src/changes.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
+import { setAgents } from "../src/indexes.ts";
 import { claim, needs, putNeed } from "../src/needs.ts";
 import { orchestrator } from "../src/orchestrator.ts";
 import { projectLimits, wireProjectSpend } from "../src/projectlimits.ts";
 import { Projects, projects } from "../src/projects.ts";
 import { settle, stageReportRun } from "../src/reports.ts";
+import { scheduleRequests, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
+import { ScheduleWakeRuns, type Schedule, Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
 import { Agents, Library } from "../src/state.ts";
-import { putTeam, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
+import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
+import { wireUsage } from "../src/usage.ts";
 import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
 import { lead, otherLead, otherTeamFixture, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
@@ -36,12 +40,12 @@ async function eventually<T>(read: () => Promise<T>, when: (value: T) => boolean
 	}
 }
 
-async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], teamed = true) {
+async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], teamed = true, start = Date.now()) {
 	const { commit, preview, read } = store;
 	const ids = await commit(projectIn);
 	if (teamed) { await commit((tx) => teamIn(tx, ids)); await preview(); }
-	const start = Date.now(), tomorrow = start + 86_400_000;
-	let now = start, busy = false;
+	const tomorrow = start + 86_400_000;
+	let now = start, busy = false, budget: number | undefined;
 	mock.method(Date, "now", () => now);
 	const logs: string[] = [];
 	let people: Awaited<ReturnType<typeof loadPeople>>;
@@ -51,7 +55,7 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	const host = { features: [], ready: Promise.resolve(), inbox: { list: () => [], get: () => undefined }, conversations: () => people.library.conversations,
 		agentChange: async () => ({}), working: () => busy } as unknown as Host;
 	const engine = { harness: read, context: () => context, library: () => people.library, agents: () => people.agents, busy: () => busy,
-		log: (...args: unknown[]) => logs.push(args.join(" ")), overBudget: () => undefined, broadcast() {}, libraryChanged() {}, stateChanged() {} } as unknown as Engine;
+		log: (...args: unknown[]) => logs.push(args.join(" ")), overBudget: () => budget, broadcast() {}, libraryChanged() {}, stateChanged() {} } as unknown as Engine;
 	projectLimits(host, engine);
 	wireProjectSpend(async () => Date.now() < tomorrow ? 10 : 0);
 	await commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = 5; });
@@ -91,8 +95,208 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 		await claim(need.id, rule ? { kind: "rule", accept: false } : { kind: "question", text: "Proceed" });
 		return `answer:${need.id}`;
 	};
-	return { ...feature, ...ids, boot, doc, queue, held, entry, given, background, answer, logs, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, busy: (value: boolean) => { busy = value; }, refresh: async () => { people = await loadPeople(); } };
+	return { ...feature, ...ids, boot, doc, queue, held, entry, given, background, answer, logs, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, setClock: (at: number) => { now = at; }, busy: (value: boolean) => { busy = value; }, budget: (value: number | undefined) => { budget = value; }, refresh: async () => { people = await loadPeople(); } };
 }
+
+let scheduleClock = Date.now();
+async function scheduled(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], gated = true) {
+	const f = await placement(store, true, scheduleClock += 2 * 86_400_000);
+	const { read, commit } = store;
+	const unwire = gated ? wireScheduleLeadGate(scheduleLead) : () => {};
+	const doc = async () => (await read().snapshot(Schedules, context))!;
+	const reservations = () => read().snapshot(ScheduleWakeRuns, context);
+	const wire = (agentChange = async () => ({})) => {
+		wireSchedules({ harness: read(), context, host: { features: [] } as never, log() {}, takeSwitch: async () => {}, syncTools: async () => {}, agentChange });
+		wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	};
+	const sync = async () => setSchedules((await doc())?.schedules ?? {});
+	const tick = async () => { await sync(); try { await tickSchedules(); } finally { clearTimeout(scheduleTimer); } };
+	const put = async (schedule: Partial<Schedule> = {}) => commit(async (tx) => {
+		const at = Date.now();
+		const row: Schedule = { id: "s-test", title: "Check", prompt: "Do the check", agentId: lead, lead: team, repeat: { kind: "interval", minutes: 1 },
+			enabled: true, nextRunAt: at, lastRunAt: null, lastConversationId: null, pending: null, createdAt: at, ...schedule };
+		if (row.lead === undefined) delete row.lead;
+		(await tx.doc(Schedules)).schedules[row.id] = row;
+		return row;
+	});
+	setAgents((await read().snapshot(Agents, context))!.agents);
+	wire();
+	return { ...f, wakesDoc: f.doc, doc, reservations, wire, sync, tick, put, unwire, row: async () => (await doc()).schedules["s-test"]! };
+}
+
+await fixture(async (store) => {
+	const f = await scheduled(store, false);
+	try {
+		await store.commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = null; });
+		const row = await f.put();
+		await f.tick();
+		const ran = await f.row();
+		assert.equal(JSON.stringify(await f.doc()), JSON.stringify({ schedules: { [row.id]: { ...row, nextRunAt: Date.now() + 60_000,
+			lastRunAt: Date.now(), lastConversationId: ran.lastConversationId } } }), "gate off preserves the stored schedule bytes");
+		assert.ok(ran.lastConversationId !== null && ran.lastConversationId !== f.current, "gate off still starts an ordinary conversation");
+		assert.equal(await f.reservations(), undefined, "gate off creates no reservation document");
+	} finally { f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule ungated");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const start = Date.now();
+	const library = () => store.read().snapshot(Library, context);
+	try {
+		const before = Object.keys((await library())!.conversations);
+		await f.put();
+		await f.sync();
+		await assert.rejects(scheduleRequests["schedules.runNow"]!({ id: "s-test" }), /Run Now is not available/);
+		await store.commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		await f.tick();
+		const run = (await f.reservations())!.runs["s-test"]!;
+		await f.held(f.current, "preview", [run.key], "a stamped schedule waits without a holdReason while preview is off");
+		assert.deepEqual(Object.keys((await library())!.conversations), before, "a stamped run creates no conversation");
+		assert.equal((await f.row()).holdReason, undefined);
+		assert.equal((await f.row()).nextRunAt, start + 60_000);
+		assert.equal((await f.queue(f.current))[0]!.label, "schedule “Check”");
+		await store.restart();
+		const boot = await f.boot();
+		f.wire();
+		await store.preview();
+		await f.held(f.current, "limit", [run.key], "the same reservation after reopen checks the project limit");
+		const { conversation: fresh } = await boot.fresh.handlers!["teams.startFresh"]!({ teamId: team }, undefined as never) as { conversation: number };
+		await f.held(fresh, "limit", [run.key], "Start fresh carries the scheduled wake to its current lineage");
+		await f.refresh();
+		await store.commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[team]!.paused = { at: start, by: "person" }; });
+		await f.held(fresh, "paused", [run.key], "a pause keeps the schedule's wake reserved");
+		f.moveClock();
+		await f.tick();
+		assert.equal((await f.reservations())!.runs["s-test"]!.key, run.key, "while held no second occurrence is queued");
+		assert.equal((await f.row()).nextRunAt, start + 60_000, "while held nextRunAt does not advance again");
+		f.budget(1);
+		await store.commit(async (tx) => {
+			(await tx.doc(Wakes)).woken[fresh] = Array(30).fill(Date.now() - 100);
+			delete (await tx.doc(Teams)).projects[projectId]!.teams[team]!.paused;
+		});
+		await eventually(f.wakesDoc, (doc) => doc.held[fresh]?.why === "budget", "today's budget holds the reserved wake");
+		f.budget(undefined);
+		await arrivedIn(fresh);
+		await eventually(f.wakesDoc, (doc) => doc.held[fresh]?.why === "cap", "the hourly cap delays the wake after Resume");
+		assert.equal(await f.entry(fresh, run.key), undefined);
+		await store.commit(async (tx) => { delete (await tx.doc(Wakes)).woken[fresh]; });
+		await arrivedIn(fresh);
+		await f.given(fresh, run.key, "when the cap lifts only the current lead receives the schedule");
+		assert.equal(await f.entry(f.current, run.key), undefined);
+		assert.equal((await f.row()).lastConversationId, fresh);
+		assert.equal((await f.row()).lastRunAt, start);
+		assert.equal((await f.row()).nextRunAt, Date.now() + 60_000, "times missed while held skip to the next occurrence");
+		assert.equal((await f.reservations())!.runs["s-test"], undefined, "placement consumes the reservation");
+		await store.restart();
+		await f.boot(); f.wire(); await f.tick();
+		assert.equal((await store.read().snapshot(Wakes, context))!.woken[fresh]?.length, 1, "no second submission after reopen");
+		const at = Date.now() + 60_001;
+		f.setClock(at);
+		await f.put({ repeat: { kind: "once", at } });
+		await store.commit(async (tx) => {
+			const teams = await tx.doc(Teams);
+			teams.preview!.on = false;
+			const row = teams.projects[projectId]!.teams[team]!;
+			row.conversation = null; row.earlier = [];
+		});
+		await f.tick();
+		assert.equal((await f.row()).nextRunAt, null, "reservation exhausts a one-shot even without an address");
+		const waiting = (await f.reservations())!.runs["s-test"]!;
+		assert.equal(waiting.anchored, false);
+		await store.commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[team]!.conversation = fresh; });
+		await store.preview();
+		await f.tick();
+		await f.given(fresh, waiting.key, "recovery hands off the disabled one-shot when it has an address");
+	} finally { f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule timed");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const promotion = "This schedule's agent now leads a team: allow this schedule again on its page.";
+	const lost = "This schedule's agent no longer leads the team it was allowed for: allow this schedule again on its page.";
+	const remove = (removed: boolean) => store.commit(async (tx) => {
+		const row = (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
+		if (removed) row.removedAt = Date.now(); else delete row.removedAt;
+	});
+	const save = async () => { await f.sync(); await scheduleRequests["schedules.save"]!({ schedule: { ...(await f.row()), enabled: true } }); };
+	try {
+		await remove(true);
+		f.wire(async () => { await remove(false); return {}; });
+		await f.put({ lead: undefined });
+		await f.tick();
+		f.wire();
+		assert.equal((await f.row()).holdReason, promotion, "init holds a stampless schedule after promotion");
+		assert.equal((await f.row()).pending, null, "a refused init queues no ordinary run");
+		await remove(true);
+		await f.tick();
+		assert.equal((await f.row()).holdReason, promotion, "returning to the old standing does not clear the hold");
+		await save();
+		assert.equal((await f.row()).holdReason, undefined, "a person's save clears the hold");
+		await f.put({ id: "stamped" });
+		await f.tick();
+		assert.equal((await f.doc()).schedules.stamped!.holdReason, lost, "queue commit holds a stamped schedule after loss of standing");
+		assert.equal((await f.doc()).schedules.stamped!.nextRunAt, Date.now(), "a queue-time mismatch never advances the schedule");
+		await remove(false);
+		await f.put({ lead: undefined, pending: { conversationId: f.earlier, runAt: Date.now() } });
+		await store.restart(); f.wire(); await f.tick();
+		assert.equal((await f.row()).holdReason, promotion, "delivery after restart holds a promoted ordinary pending run");
+		await f.put({ pending: { conversationId: f.earlier, runAt: Date.now() } });
+		await remove(true); await f.tick();
+		assert.equal((await f.row()).holdReason, lost, "delivery after restart also fences a stamped legacy pending run");
+		await remove(false);
+		const boot = await f.boot();
+		await f.put(); await f.tick();
+		const key = (await f.reservations())!.runs["s-test"]!.key;
+		await f.held(f.current, "limit", [key], "a matching stamped run was queued before its standing changed");
+		await remove(true);
+		await eventually(f.row, (row) => row.holdReason === lost, "placement holds a run when its lead loses standing after arrival");
+		assert.equal((await f.reservations())!.runs["s-test"], undefined);
+		assert.equal(await f.entry(f.current, key), undefined);
+		await remove(false);
+		const at = Date.now() + 60_001;
+		f.setClock(at);
+		const candidate = await f.put({ lead: undefined, repeat: { kind: "once", at } });
+		await f.sync();
+		const original = store.read().createConversation.bind(store.read());
+		const interpose = mock.method(store.read(), "createConversation", async (...args: Parameters<typeof original>) => {
+			try { return await original(...args); }
+			catch (error) {
+				await store.commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+				f.setClock(at - 1);
+				await save();
+				f.setClock(at);
+				await store.preview();
+				throw error;
+			}
+		});
+		await f.tick();
+		interpose.mock.restore();
+		assert.equal(interpose.mock.callCount(), 1, "the old creation reached its guarded init before the save");
+		assert.deepEqual(await f.row(), candidate, "a byte-identical concurrent save wins before the hold-only commit");
+		await f.tick();
+		assert.equal((await f.row()).holdReason, promotion, "the saved row is judged only by a fresh due attempt");
+		for (const method of ["save", "delete"]) {
+			await f.put({ id: `s-${method}` }); await f.tick();
+			const key = (await f.reservations())!.runs[`s-${method}`]!.key;
+			await f.held(f.current, "limit", [key], `a run waits before ${method}`);
+			await f.sync();
+			if (method === "save") await scheduleRequests["schedules.save"]!({ schedule: (await f.doc()).schedules[`s-${method}`] });
+			else await scheduleRequests["schedules.delete"]!({ id: `s-${method}` });
+			assert.equal((await f.reservations())!.runs[`s-${method}`], undefined, `${method} retires the reservation in its own commit`);
+			boot.waking.usageChanged!();
+			await eventually(() => f.queue(f.current), (items) => items.length === 0, `${method} retires the wake without submitting stale text`);
+			assert.equal(await f.entry(f.current, key), undefined);
+		}
+		await store.commit(async (tx) => {
+			await putMember(tx, projectId, otherLead, team);
+			(await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = null;
+		});
+		await f.put({ id: "member", lead: undefined, agentId: otherLead });
+		await f.tick();
+		const member = (await f.doc()).schedules.member!;
+		assert.equal(await pinnedTeamOf(projectId, member.lastConversationId!, store.read()), team, "gated ordinary member run pins its checked team");
+	} finally { f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule fences");
 
 await fixture(async (store) => {
 	const f = await placement(store);

@@ -3,17 +3,21 @@
 // and the `schedules.*` requests. The rules of a schedule and its times are schedules.ts's. main.ts hands over what it
 // uses of the engine (`wireSchedules`), watches the schedules document and sets what it says (`setSchedules`).
 
+import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
-import type { AgentChange, Conversation, ConversationId, Harness } from "@earendil-works/pi-durable";
+import type { AgentChange, Conversation, ConversationId, Harness, Tx } from "@earendil-works/pi-durable";
 import { carriedProjectFor } from "./carryover.ts";
 import type { Host } from "./extensions.ts";
 import { agents } from "./indexes.ts";
 import { PROJECT_ARCHIVED, PROJECT_DELETED, Projects, refuseStartWith, startWithRefusal } from "./projects.ts";
 import { checkPersonStart, type Params, startConfirmation, text } from "./requests.ts";
 import { RequestError } from "./requesterror.ts";
-import { nextRun, type Schedule, scheduleLeadGate, Schedules, validateRepeat } from "./schedules.ts";
+import { nextRun, type Schedule, scheduleLeadGate, Schedules, ScheduleWakeRuns, validateRepeat } from "./schedules.ts";
 import { type AgentProfile, Agents, Library, type ModelRef, projectFrom, scheduleRunsAs } from "./state.ts";
+import { pinTeamIn, storedProjectTeamsIn, storedTeamIn, storedTeamOfAgentIn } from "./teams.ts";
 import { overBudget } from "./usage.ts";
+import { wakeAdmissionIn } from "./wakeadmission.ts";
+import { arriveIn, arrivedIn, Wakes, wireWakePlacement } from "./wakes.ts";
 
 // What this file uses of the running engine, handed over by main.ts once it has them (`wireSchedules`).
 let harness: Harness;
@@ -38,6 +42,88 @@ export const schedulesEvent = () => ({ event: "schedules", schedules: Object.val
 export let scheduleTimer: ReturnType<typeof setTimeout> | undefined;
 const firing = new Set<string>();
 const scheduleRecheck = new Map<string, number>();
+const recheckMs = 60_000;
+let unanchored = false;
+const wakePrefix = "schedule-wake:";
+const promoted = "This schedule's agent now leads a team: allow this schedule again on its page.";
+const lostLead = "This schedule's agent no longer leads the team it was allowed for: allow this schedule again on its page.";
+class StampMismatch extends Error {}
+
+const previewOn = async (tx: Tx) => (await storedProjectTeamsIn(tx, "")).preview;
+async function mismatch(tx: Tx, schedule: Schedule): Promise<string | undefined> {
+	return await scheduleLeadGate!(schedule, tx) === schedule.lead ? undefined : schedule.lead === undefined ? promoted : lostLead;
+}
+
+async function sameEdit(tx: Tx, current: Schedule, schedule: Schedule, edit: string | undefined) {
+	return JSON.stringify(current) === JSON.stringify(schedule) && (await tx.doc(ScheduleWakeRuns)).edits[schedule.id] === edit;
+}
+
+function advance(schedule: Schedule, now: number) {
+	schedule.nextRunAt = nextRun(schedule.repeat, now);
+	if (schedule.nextRunAt === null) schedule.enabled = false;
+}
+
+/** Normally reservation and arrival are one commit. When an off-preview team has no retained conversation,
+ * keep its reservation unanchored until there is an address or standing can be checked with preview on. */
+async function reserveWake(schedule: Schedule, now: number, edit: string | undefined, recover = false) {
+	const result = await harness.commit(async (tx) => {
+		const current = (await tx.doc(Schedules)).schedules[schedule.id];
+		if (current?.lead === undefined || current.holdReason !== undefined || !await sameEdit(tx, current, schedule, edit)) return;
+		const { runs } = await tx.doc(ScheduleWakeRuns);
+		let run: typeof runs[string] | undefined = runs[current.id];
+		if (run?.anchored) {
+			// Wakes' own Cancel can remove an arrival; it must not block every later occurrence of a repeating schedule.
+			if (Object.values((await tx.doc(Wakes)).arrived).some((items) => items.some((item) => item.key === run!.key))) return;
+			delete runs[current.id];
+			run = undefined;
+		}
+		if (run === undefined && recover) return;
+		if (await previewOn(tx) && await mismatch(tx, current) !== undefined) {
+			current.holdReason = lostLead;
+			delete runs[current.id];
+			return;
+		}
+		const row = await storedTeamIn(tx, current.lead);
+		const anchor = row?.conversation ?? row?.earlier.at(-1);
+		if (run === undefined) {
+			run = { key: `${wakePrefix}${current.id}:${randomUUID()}`, at: now, anchored: anchor !== undefined };
+			runs[current.id] = run;
+			if (current.pending === null) advance(current, now);
+			else current.pending = null; // A run already queued by the ordinary runner advanced its own time.
+		}
+		if (anchor === undefined) return { unanchored: true };
+		await arriveIn(tx, anchor, { key: run.key, kind: "wakeup", ref: current.id, label: `schedule “${current.title}”`, ended: "was due", text: current.prompt });
+		runs[current.id]!.anchored = true;
+		return { anchor };
+	}, context);
+	if (result?.unanchored) unanchored = true;
+	if (result?.anchor !== undefined) await arrivedIn(result.anchor);
+}
+
+wireWakePlacement(wakePrefix, () => scheduleLeadGate !== undefined, async (tx, id, item) => {
+	const current = (await tx.doc(Schedules)).schedules[item.ref];
+	const { runs } = await tx.doc(ScheduleWakeRuns);
+	const run = runs[item.ref];
+	if (run?.key !== item.key || current?.lead === undefined || current.holdReason !== undefined) return "drop";
+	if (!await previewOn(tx)) return { admission: { kind: "hold", why: "preview" } };
+	if (await mismatch(tx, current) !== undefined) {
+		current.holdReason = lostLead;
+		delete runs[item.ref];
+		return "drop";
+	}
+	const admission = await wakeAdmissionIn(tx, id);
+	if (admission.kind === "legacy" || ("target" in admission && admission.target.team !== current.lead)) {
+		return { admission: { kind: "hold", why: "standing" } };
+	}
+	return { admission, placed: (to) => {
+		delete runs[item.ref];
+		current.lastRunAt = run.at;
+		current.lastConversationId = to;
+		// Skip times that fell due while this occurrence waited; never queue a catch-up run behind it.
+		const now = Date.now();
+		if (current.enabled && current.nextRunAt !== null && current.nextRunAt <= now) advance(current, now);
+	} };
+});
 
 /** Hold a schedule left by an earlier engine, unless the person has reassigned it since this attempt. */
 async function holdDeletedSchedule(schedule: Schedule): Promise<void> {
@@ -55,6 +141,11 @@ async function deliver(id: string): Promise<void> {
 	const schedule = schedules[id];
 	const pending = schedule?.pending;
 	if (schedule === undefined || schedule.holdReason !== undefined || pending == null) return;
+	const edit = scheduleLeadGate === undefined ? undefined : (await harness.snapshot(ScheduleWakeRuns, context))?.edits[id];
+	if (scheduleLeadGate !== undefined && schedule.lead !== undefined) {
+		await reserveWake(schedule, pending.runAt, edit);
+		return;
+	}
 	const conv = await harness.conversation(pending.conversationId as unknown as ConversationId, context);
 	if (conv !== undefined) {
 		await takeSwitch(conv.id);
@@ -65,6 +156,11 @@ async function deliver(id: string): Promise<void> {
 	const held = await harness.commit(async (tx) => {
 		const current = (await tx.doc(Schedules)).schedules[id];
 		if (current?.pending?.runAt !== pending.runAt || current.holdReason !== undefined) return false;
+		if (scheduleLeadGate !== undefined) {
+			if (!await sameEdit(tx, current, schedule, edit)) return false;
+			const reason = await mismatch(tx, current);
+			if (reason !== undefined) { current.holdReason = reason; return false; }
+		}
 		const meta = (await tx.doc(Library)).conversations[String(pending.conversationId)];
 		const { agents } = await tx.doc(Agents);
 		const projects = (await tx.doc(Projects)).projects;
@@ -100,8 +196,18 @@ async function fire(id: string, manual: boolean, confirm?: string): Promise<stri
 		if (manual) throw new Error(schedule.holdReason);
 		return;
 	}
+	if (scheduleLeadGate !== undefined && manual && schedule.lead !== undefined) throw new Error("Run Now is not available for a lead's schedule yet.");
 	firing.add(id);
+	let edit: string | undefined;
 	try {
+		if (scheduleLeadGate !== undefined) {
+			edit = (await harness.snapshot(ScheduleWakeRuns, context))?.edits[id];
+			if (schedule.lead !== undefined) {
+				await reserveWake(schedule, Date.now(), edit);
+				scheduleRecheck.set(id, Date.now() + recheckMs);
+				return;
+			}
+		}
 		const agent = agents[firesAs(schedule)] ?? Object.values(agents).sort((x, y) => x.createdAt - y.createdAt)[0];
 		if (agent === undefined) return;
 		if (agent.projectId !== undefined) refuseStartWith(agent);
@@ -119,6 +225,15 @@ async function fire(id: string, manual: boolean, confirm?: string): Promise<stri
 					const current = (await tx.doc(Schedules)).schedules[id];
 					if (current?.holdReason !== undefined) throw new Error(current.holdReason);
 					if (current === undefined || current.agentId !== schedule.agentId || (!manual && current.nextRunAt !== due)) throw new Error("The schedule changed while it was starting");
+					if (scheduleLeadGate !== undefined) {
+						if (!await sameEdit(tx, current, schedule, edit)) throw new Error("The schedule changed while it was starting");
+						const reason = await mismatch(tx, current);
+						if (reason !== undefined) throw new StampMismatch(reason);
+						if (agent.projectId !== undefined) {
+							const teamId = await storedTeamOfAgentIn(tx, agent.projectId, agent.id);
+							if (teamId !== undefined) await pinTeamIn(tx, agent.projectId, Number(conversationId), { teamId });
+						}
+					}
 					if (agent.projectId !== undefined || carriedInto !== undefined) note = await checkPersonStart(tx, agent, change.model, confirm, { schedule: id }, current.prompt, carriedInto);
 					(await tx.doc(Library)).conversations[String(conversationId)] = { title: current.title, createdAt: now, updatedAt: now, access: agent.access, agentId: agent.id, ...projectFrom(agent) };
 					current.pending = { conversationId: conversationId as unknown as number, runAt: now };
@@ -139,6 +254,21 @@ async function fire(id: string, manual: boolean, confirm?: string): Promise<stri
 		scheduleRecheck.delete(id);
 		return note;
 	} catch (error) {
+		if (scheduleLeadGate !== undefined && error instanceof StampMismatch) {
+			const held = await harness.commit(async (tx) => {
+				const current = (await tx.doc(Schedules)).schedules[id];
+				if (current === undefined || !await sameEdit(tx, current, schedule, edit)) return;
+				const reason = await mismatch(tx, current);
+				if (reason !== undefined) current.holdReason = reason;
+				return reason;
+			}, context).catch((error) => {
+				scheduleRecheck.set(id, Date.now() + recheckMs);
+				log("schedule", id, "could not hold changed standing:", error);
+			});
+			if (manual && held !== undefined) throw new Error(held);
+			return;
+		}
+		if (scheduleLeadGate !== undefined && schedule.lead !== undefined) scheduleRecheck.set(id, Date.now() + recheckMs);
 		if (error instanceof Error && error.message === PROJECT_DELETED) {
 			await holdDeletedSchedule(schedule);
 			if (manual) throw error;
@@ -157,6 +287,11 @@ async function fire(id: string, manual: boolean, confirm?: string): Promise<stri
 export function armSchedules(): void {
 	clearTimeout(scheduleTimer);
 	const due = Object.values(schedules).filter((x) => x.holdReason === undefined && x.enabled && x.nextRunAt !== null);
+	if (scheduleLeadGate !== undefined && unanchored) {
+		const next = Math.min(Date.now() + recheckMs, ...due.map((x) => Math.max(x.nextRunAt!, scheduleRecheck.get(x.id) ?? 0)));
+		scheduleTimer = setTimeout(() => void tickSchedules(), Math.max(next - Date.now(), overBudget() ? recheckMs : 0));
+		return;
+	}
 	if (due.length === 0) return;
 	const next = Math.min(...due.map((x) => Math.max(x.nextRunAt!, scheduleRecheck.get(x.id) ?? 0)));
 	// setTimeout cannot wait longer than about 24 days; waking early and re-arming is harmless.
@@ -167,8 +302,24 @@ export function armSchedules(): void {
 
 export async function tickSchedules(): Promise<void> {
 	const now = Date.now();
+	if (scheduleLeadGate !== undefined) {
+		unanchored = false;
+		const store = await harness.snapshot(ScheduleWakeRuns, context);
+		for (const [id, run] of Object.entries(store?.runs ?? {})) if (!run.anchored && schedules[id] !== undefined) {
+			unanchored = true;
+			await reserveWake(schedules[id]!, now, store?.edits[id], true).catch((error) => {
+				unanchored = true;
+				log("schedule", id, "arrival failed:", error);
+			});
+		}
+	}
 	for (const schedule of Object.values(schedules)) {
 		if (schedule.holdReason !== undefined) continue;
+		if (scheduleLeadGate !== undefined && schedule.lead !== undefined) {
+			if (schedule.pending !== null) await deliver(schedule.id).catch((error) => log("schedule", schedule.id, "delivery failed:", error));
+			else if (schedule.enabled && schedule.nextRunAt !== null && schedule.nextRunAt <= now && (scheduleRecheck.get(schedule.id) ?? 0) <= now) await fire(schedule.id, false);
+			continue;
+		}
 		const agent = agents[schedule.agentId];
 		if (agent !== undefined && startWithRefusal(agent) === PROJECT_DELETED) {
 			await holdDeletedSchedule(schedule).catch((error) => log("schedule", schedule.id, "could not be held:", error));
@@ -223,7 +374,13 @@ export const scheduleRequests: Record<string, (params: Params) => Promise<unknow
 			if (agent.projectId !== undefined && startWithRefusal(agent, (await tx.doc(Projects)).projects) === PROJECT_DELETED) throw new Error(PROJECT_DELETED);
 			if (scheduleLeadGate !== undefined) {
 				const lead = await scheduleLeadGate(schedule, tx);
-				(await tx.doc(Schedules)).schedules[id] = lead === undefined ? schedule : { ...schedule, lead };
+				const { schedules } = await tx.doc(Schedules);
+				const { edits, runs } = await tx.doc(ScheduleWakeRuns);
+				edits[id] = randomUUID();
+				delete runs[id];
+				const old = schedules[id];
+				const fresh = { ...schedule, pending: lead === undefined && old?.holdReason === undefined ? old?.pending ?? null : null };
+				schedules[id] = lead === undefined ? fresh : { ...fresh, lead };
 				return;
 			}
 			(await tx.doc(Schedules)).schedules[id] = schedule;
@@ -232,6 +389,15 @@ export const scheduleRequests: Record<string, (params: Params) => Promise<unknow
 	},
 	"schedules.delete": async (params) => {
 		const id = text(params, "id");
+		if (scheduleLeadGate !== undefined) {
+			await harness.commit(async (tx) => {
+				delete (await tx.doc(Schedules)).schedules[id];
+				const { edits, runs } = await tx.doc(ScheduleWakeRuns);
+				delete edits[id];
+				delete runs[id];
+			}, context);
+			return {};
+		}
 		await harness.commit(async (tx) => void delete (await tx.doc(Schedules)).schedules[id], context);
 		return {};
 	},

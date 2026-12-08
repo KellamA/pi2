@@ -521,8 +521,24 @@ async function hold(id: number, why: Hold["why"], data: Record<string, unknown>)
 
 const teamed = Symbol("teamed wake");
 
+type ReservedWake = "drop" | { admission: WakeAdmission; placed?: (id: number) => void };
+type PlacementCheck = (tx: Tx, id: number, item: Arrived) => Promise<ReservedWake>;
+let reservedPlacement: { prefix: string; enabled: () => boolean; check: PlacementCheck } | undefined;
+
+/** A producer can fence an arrival against its own reservation, and consume it only in the submit commit. */
+export function wireWakePlacement(prefix: string, enabled: () => boolean, check: PlacementCheck): void {
+	if (reservedPlacement !== undefined) throw new Error("Wake placement already wired");
+	reservedPlacement = { prefix, enabled, check };
+}
+
+function placementHook({ key }: Arrived) {
+	const hook = reservedPlacement;
+	return hook?.enabled() && key.startsWith(hook.prefix) ? hook.check : undefined;
+}
+
 /** The mirror chooses a path, not authority: a legacy project commit confirms it is still flat. */
 async function wakePath(id: number, legacy: (projectId?: string) => Promise<void>): Promise<void> {
+	if (reservedPlacement?.enabled() && mirror.arrived[String(id)]?.some(placementHook)) return deliverTeamed(id);
 	const meta = engine?.library().conversations[String(id)];
 	if (meta?.parent !== undefined) return legacy();
 	const projectId = meta?.projectId;
@@ -675,9 +691,15 @@ type Placement =
 
 async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, lost = false) {
 	const items: Arrived[] = [], kept: Arrived[] = [];
+	const discarded = new Set<string>();
+	const placed = new Map<string, (id: number) => void>();
 	let target: number | undefined, retry: number | undefined;
 	for (const item of arrived) {
-		let admission = await wakeAdmissionIn(tx, id, item.person === true ? { person: true } : { confirmed: item.confirmed });
+		const check = placementHook(item);
+		const result = check === undefined ? undefined : await check(tx, id, item);
+		if (result === "drop") { discarded.add(item.key); continue; }
+		let admission = result?.admission ?? await wakeAdmissionIn(tx, id, item.person === true ? { person: true } : { confirmed: item.confirmed });
+		if (result?.placed !== undefined) placed.set(item.key, result.placed);
 		if (admission.kind === "legacy" && lost) admission = { kind: "hold", why: "standing" };
 		if (admission.kind === "lead") target = admission.target.conversationId;
 		if (admission.kind === "hold") {
@@ -689,7 +711,7 @@ async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, lost
 			retry = Math.min(retry ?? Infinity, placementRetryAt(placementHold, now));
 		} else items.push(item);
 	}
-	return { arrived, items, kept, target, retry };
+	return { arrived, items, kept, discarded, placed, target, retry };
 }
 
 async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conversation | undefined>, running: Engine, movedRetry?: boolean): Promise<Placement> {
@@ -727,10 +749,10 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	};
 	const saveHeld = () => {
 		let changed = false;
-		for (const [key, { arrived, kept }] of batches) {
-			if (kept.length === 0 && !arrived.some((item) => item.placementHold !== undefined)) continue;
+		for (const [key, { arrived, kept, discarded }] of batches) {
+			if (discarded.size === 0 && kept.length === 0 && !arrived.some((item) => item.placementHold !== undefined)) continue;
 			const held = new Map(kept.map((item) => [item.key, item]));
-			saveQueue(key, arrived.map(({ placementHold: _, ...item }) => held.get(item.key) ?? item));
+			saveQueue(key, arrived.filter((item) => !discarded.has(item.key)).map(({ placementHold: _, ...item }) => held.get(item.key) ?? item));
 			changed = true;
 		}
 		return changed ? {} : { quiet: true as const };
@@ -768,6 +790,7 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	await syncWorkForInput(tx, conv.id, conversations[target]);
 	// Refused, writing nothing, if a run started meanwhile. Its end looks again.
 	await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}` });
+	for (const batch of batches.values()) for (const item of given) batch.placed.get(item.key)?.(to);
 	doc.woken[target] = [...(doc.woken[target] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
 	delete doc.held[target];
 	const pending = new Set(Object.values(doc.arrived).flatMap((list) => list.map((item) => item.key)));
