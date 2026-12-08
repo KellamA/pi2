@@ -50,7 +50,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
-import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, offeredToDevice, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
+import { allowsHiddenApproval, DEVICE_BANNER_PARAMS, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, offeredToDevice, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatAllowed, deviceSideChatRefusal, isLegacySideChatId, isOpenSideChatId, reserveSideChat } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
@@ -1576,11 +1576,9 @@ function githubTroubleInWords(fields: Record<string, unknown>): void {
 export { MODEL_NOT_OFFERED };
 
 /**
- * Why a device's `settings.setAgentDefault` is refused for its model, or undefined (#1363): a model is taken from a
- * device only while the Mac offers it, as Settings › General's menu offers models on the Mac, a model of a connected
- * provider that is not switched off (`deviceDefaultRefusal`, which the handler asks again right before its write);
- * null, the model used last, is not asked about. The Mac's own app is not held to it: its handler takes any model the
- * Mac knows.
+ * Why a device's model choice is refused, or undefined (#1363): a device may choose only a model the Mac offers now,
+ * of a connected provider and not switched off (`deviceDefaultRefusal`, which the handler asks again at the write).
+ * null, the default model used last, is not asked about. The Mac's own app is not held to this device check.
  */
 async function modelRefusal(device: string, params: Params): Promise<string | undefined> {
 	const { provider, modelId } = (params.model ?? {}) as Params;
@@ -1760,7 +1758,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		return "refused";
 	}
 	if (DEVICE_FAULT !== undefined && method === DEVICE_FAULT) throw new Error("PI2_DEVICE_FAULT: the device's line");
-	if (answer === "no" || !Object.hasOwn(handlers, method)) {
+	// A malformed banner request on a channel still treats an inaccessible target just like an absent one.
+	const bannerTarget = path !== "mailbox" && Object.hasOwn(DEVICE_BANNER_PARAMS, method);
+	if ((answer === "no" && !bannerTarget) || !Object.hasOwn(handlers, method)) {
 		const why = answer !== "no" ? `Unknown method: ${method}` : allowsHiddenApproval(method, params as Params, gate) ? hiddenFromThePhone(method, params as Params) : ONLY_ON_THE_MAC;
 		answerOnce({ error: why });
 		record("refused", why);
@@ -1779,9 +1779,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	// A side chat the device cannot reach looks absent on both paths and in the device's log.
 	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null);
 	if (refuseGone()) return "refused";
-	if (unavailable !== undefined) {
-		answerOnce({ error: unavailable });
-		if (deviceLogged(method, params as Params)) record("refused", unavailable);
+	if (unavailable !== undefined || answer === "no") {
+		const why = unavailable ?? ONLY_ON_THE_MAC;
+		answerOnce({ error: why });
+		if (deviceLogged(method, params as Params)) record("refused", why);
 		return "refused";
 	}
 	// A `list` a `work.*` or `github.*` request names, until pieces 6 and 7 route by it: only the project's own (#1462).
@@ -1826,7 +1827,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			return "refused";
 		}
 	}
-	if (sideChat && (method === "conversation.configure" || method === "conversation.carryOn") && params.model !== undefined) {
+	if (method === "conversation.carryOn" || (sideChat && method === "conversation.configure" && params.model !== undefined)) {
 		const unoffered = await modelRefusal(deviceId, params);
 		if (refuseGone()) return "refused";
 		if (unoffered !== undefined) {

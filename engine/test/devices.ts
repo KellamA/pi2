@@ -8448,9 +8448,61 @@ try {
 			});
 			await new Promise<void>((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
 			const { port } = endpoint.address() as { port: number };
+			const waitProvider = async (name: string) => (await sideMac.call("endpoints.save", {
+				name, baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", models: [{ id: "waiting" }],
+			})).id as string;
 			let provider: string | undefined;
+			let ordinaryProvider: string | undefined;
 			try {
-				provider = (await sideMac.call("endpoints.save", { name: "Side-chat wait", baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", models: [{ id: "waiting" }] })).id;
+				// Distinct providers so a rate limit in one conversation doesn't preempt the other's first request.
+				await checkSideChat("ordinary conversation banners take exact parameters, check the model at the wall and write, and check today's budget before spending", async () => {
+					ordinaryProvider = await waitProvider("Ordinary conversation wait");
+					const ordinary = (await sideMac.call("conversation.create", { model: { provider: ordinaryProvider, modelId: "waiting" } })).id;
+					await sideMac.call("conversation.open", { id: ordinary });
+					const ordinaryRun = await sideMac.call("submit", { id: ordinary, text: "Switch the ordinary run." });
+					const ordinarySince = await sideMac.until("an ordinary conversation waiting for its provider", () => sideMac.conversations.get(ordinary)?.state.limitWait?.since);
+					const carry = { id: ordinary, model: demo, since: ordinarySince };
+					for (const [method, params] of [
+						["conversation.compact", { id: ordinary, note: "unexpected" }],
+						["conversation.dismissCompactionError", { id: ordinary, errorId: 1, note: "unexpected" }],
+						["conversation.carryOn", { ...carry, subChats: true }],
+						["conversation.carryOn", { ...carry, model: { ...demo, extra: true } }],
+						["conversation.carryOn", { ...carry, since: 0.5 }],
+					] as const) {
+						assert.equal((await askSide(method, params)).error, ONLY_ON_THE_MAC, `ordinary banner exact row: ${method} ${Object.keys(params).join(",")}`);
+					}
+					assert.deepEqual((await askSide("conversation.dismissCompactionError", { id: ordinary, errorId: 1 })).result, {});
+					await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: [demo.modelId] });
+					try {
+						assert.equal((await askSide("conversation.carryOn", carry)).error, MODEL_NOT_OFFERED);
+						const entries = (await sideMac.call("devices.log", { device: phone2.id })).entries as DeviceLogEntry[];
+						const last = entries.find((entry) => entry.method === "conversation.carryOn" && entry.why === MODEL_NOT_OFFERED);
+						assert.equal(last?.outcome, "refused", "ordinary Carry on checks the model at the wall, before the handler");
+					} finally {
+						await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+					}
+					// The wall's catalog still offers the demo model; only the write's own catalog check fails.
+					writeFileSync(offeredGate, `fail ${demo.provider}`);
+					try {
+						assert.equal((await askSide("conversation.carryOn", carry)).error, MODEL_NOT_OFFERED, "ordinary Carry on checks the model again at its write");
+					} finally {
+						rmSync(offeredGate, { force: true });
+					}
+					await sideMac.call("usage.setBudget", { daily: 0.01 });
+					try {
+						const budget = "Today's budget of $0.01 is used up. Raise it in Usage to carry on.";
+						assert.equal((await askSide("conversation.carryOn", carry)).error, budget, "ordinary Carry on checks the budget before spending");
+						assert.equal((await askSide("conversation.compact", { id: ordinary })).error, budget, "ordinary Summarise checks the budget before spending");
+					} finally {
+						await sideMac.call("usage.setBudget", { daily: null });
+					}
+					assert.deepEqual((await askSide("conversation.carryOn", carry)).result, { switched: [ordinary] });
+					await sideMac.until("the ordinary sleeping run carried on", () => sideMac.conversations.get(ordinary)?.state.busy === false &&
+						sideMac.conversations.get(ordinary)?.items.some((item: any) => item.kind === "assistant" && item.text?.includes("Switch the ordinary run.")));
+					assert.equal((await sideMac.call("submission.get", { id: ordinary, submissionId: ordinaryRun.submissionId })).submission.status, "done");
+				});
+
+				provider = await waitProvider("Side-chat wait");
 				const model = { provider, modelId: "waiting" };
 				const waiting = await sideMac.call("projects.create", { folder: null, name: "Menu wait" });
 				const target = (await sideMac.call("sideChat.open", { projectId: waiting.id })).id;
@@ -8485,6 +8537,7 @@ try {
 				await sideMac.call("abort", { id: target });
 			} finally {
 				endpoint.close();
+				if (ordinaryProvider !== undefined) await sideMac.call("endpoints.remove", { id: ordinaryProvider });
 				if (provider !== undefined) await sideMac.call("endpoints.remove", { id: provider });
 			}
 		});
