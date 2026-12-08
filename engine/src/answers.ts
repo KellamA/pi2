@@ -728,6 +728,17 @@ export function folderOffered(folder: unknown): boolean {
 	return typeof folder === "string" && foldersOffered.has(folder);
 }
 
+/**
+ * The requests that set a folder by its path, which a device may not send with one (#1464's security read, the
+ * orchestrator's ruling): a folder set there would count as used with pi², and so be offered to a phone for a new
+ * project and for an agent to read. Its key present, null included, is enough. The phone's app sends none of them.
+ */
+const FOLDER_KEPT_TO_THE_MAC: Record<string, (params: Params) => boolean> = {
+	"conversation.configure": (params) => Object.hasOwn(params, "cwd"),
+	"agents.save": (params) => typeof params.agent === "object" && params.agent !== null && Object.hasOwn(params.agent, "cwd"),
+	"projects.set": (params) => Object.hasOwn(params, "folder"),
+};
+
 /** What a phone may send that always widens reach: the Mac notifies the person of each (4.4). */
 const WITH_FACE_ID: Record<string, string> = {
 	"agents.save": "an agent's settings, as the person changes them at the Mac",
@@ -988,7 +999,7 @@ export function forTheHelper(method: string): boolean {
 export function deviceMay(method: string, params: Params, session: DeviceSession): DeviceAnswer {
 	if (deviceConversationParams(method) === undefined || FOR_THE_HELPER.has(method) || allowsHiddenApproval(method, params, session)) return "no";
 	if (Object.hasOwn(WITH_FACE_ID, method)) {
-		if (session.path === "mailbox") return "no";
+		if (session.path === "mailbox" || FOLDER_KEPT_TO_THE_MAC[method]?.(params) === true) return "no";
 		return method === "conversation.configure" && session.sideChatModel?.(params) === true ? "yes" : "face";
 	}
 	if (!Object.hasOwn(FROM_A_DEVICE, method)) return "no";

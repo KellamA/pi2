@@ -271,6 +271,18 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	assert.equal(deviceMay("projects.create", { folder: "/x/offered/" }, relay), "no", "and by no other text for it");
 	assert.equal(deviceMay("projects.create", { folder: "/x/offered", template: "forge" }, relay), "face");
 	offerFolders([]);
+	// A request that sets a folder by its path is the Mac's (#1464's security read): a folder it set would be offered.
+	for (const [method, params] of [
+		["conversation.configure", { id: 1, cwd: "/tmp" }],
+		["conversation.configure", { id: 1, cwd: null }],
+		["agents.save", { agent: { id: "forge", name: "Forge", cwd: "/tmp" } }],
+		["agents.save", { agent: { id: "forge", name: "Forge", cwd: null } }],
+		["projects.set", { id: "p", folder: "/tmp" }],
+		["projects.set", { id: "p", folder: null }],
+	] as const) assert.equal(deviceMay(method, params, relay), "no", `${method} ${JSON.stringify(params)}`);
+	assert.equal(deviceMay("conversation.configure", { id: 1, access: "read" }, relay), "face", "without a folder, as before");
+	assert.equal(deviceMay("agents.save", { agent: { id: "forge", name: "Forge" } }, relay), "face");
+	assert.equal(deviceMay("projects.set", { id: "p", settings: {} }, relay), "face");
 	assert.equal(deviceMay("projects.create", { folder: null }, relay), "yes");
 	assert.equal(deviceMay("projects.create", { folder: null, template: "forge" }, relay), "face", "a template copies an agent with its reach, as agents.duplicate does");
 	for (const method of ["providers.setKey", "variables.set", "mcp.save", "devices.pairStart", "devices.pairConfirm", "devices.set", "devices.log", "remote.attach", "test-copy.answerer", "pictures.setModel", "no.such"]) {
@@ -4996,6 +5008,20 @@ try {
 	assert.deepEqual(phoneSees, [maskKeys(keyFolder), originalFolder], "masked on its way to the phone");
 	const maskedKept = await phoneSave(phoneSees.filter((path) => path !== originalFolder), "Masked kept");
 	await setFolders([originalFolder]);
+	// A folder set by a request a phone may not send with one is never offered (the orchestrator's ruling on the
+	// security read): a conversation's, an agent's, a project's.
+	const setByPhone = join(work, "set-by-a-phone-fixture");
+	mkdirSync(setByPhone);
+	const { id: phoneConfigured } = await app.call("conversation.create", { agentId: "forge" });
+	const folderSetters = [
+		await ask("conversation.configure", { id: phoneConfigured, cwd: setByPhone }),
+		await ask("conversation.configure", { id: phoneConfigured, cwd: null }),
+		await ask("agents.save", { agent: { id: "forge", name: "Forge", cwd: setByPhone } }),
+		await ask("projects.set", { id: sideProject.id, folder: setByPhone }),
+	].map((answer) => answer.error);
+	const offeredAfter = (await ask("projects.folders")).result.folders.map((folder: any) => folder.path);
+	await app.call("conversation.configure", { id: phoneConfigured, cwd: setByPhone });
+	const offeredOnceTheMacSetIt = (await ask("projects.folders")).result.folders.some((folder: any) => folder.path === setByPhone);
 	const savesLogged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.method === "agents.save");
 	const phoneCopy = (await ask("agents.duplicate", { id: "forge" })).result?.id;
 	assert.ok(phoneCopy);
@@ -5013,7 +5039,7 @@ try {
 	const summaries = savesLogged.map((entry: any) => [entry.outcome, entry.summary, entry.why ?? null]);
 	const folderName = (path: string) => path.split("/").at(-1);
 	assert.deepEqual({
-		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept,
+		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept, folderSetters, setByPhoneOffered: [offeredAfter.includes(setByPhone), offeredOnceTheMacSetIt],
 		copy: copiedByPhone.readFolders,
 		make: [madeAgent.readFolders, madeUnoffered.error, app.events.agents?.agents?.some((a: any) => a.name === "Phone unoffered folder fixture")],
 	}, {
@@ -5026,6 +5052,8 @@ try {
 		sameList: ["saved", [originalFolder], "Same list"],
 		noList: ["saved", [originalFolder]],
 		maskedKept: ["saved", [keyFolder], "Masked kept"],
+		folderSetters: [ONLY_ON_THE_MAC, ONLY_ON_THE_MAC, ONLY_ON_THE_MAC, ONLY_ON_THE_MAC],
+		setByPhoneOffered: [false, true],
 		copy: [originalFolder],
 		make: [[originalFolder], READ_FOLDER_NOT_OFFERED, false],
 	});
