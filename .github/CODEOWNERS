@@ -19,6 +19,7 @@
 /scripts/auto-merge @KellamA
 /scripts/test-auto-merge @KellamA
 /scripts/ci-changes @KellamA
+/scripts/ci-workflow-diff.rb @KellamA
 /scripts/test-ci-changes @KellamA
 # Which of a run's open macOS jobs goes to the owner's runner, and its test (#1041): it decides where a job that runs a
 # pull request's code runs, and one job there is all the owner's machine takes at once.

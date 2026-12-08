@@ -49,7 +49,7 @@ phone_reads() {
 	# The upload to TestFlight and its test: the test runs in the phone's job (#1079), and the script reads the phone's
 	# project, Info.plist and entitlements, which are on the lists around it.
 	scripts/iphone-release | scripts/test-iphone-release) hit=0 ;;
-	scripts/iphone-sim | scripts/ci-changes | .github/workflows/ci.yml) hit=0 ;;
+	scripts/iphone-sim | scripts/ci-changes | scripts/ci-workflow-diff.rb | .github/workflows/ci.yml) hit=0 ;;
 	esac
 	shopt -u nocasematch
 	return $hit
@@ -68,7 +68,29 @@ before=${2:-}
 : "${GITHUB_OUTPUT:?names the file the outputs go in}"
 
 names=$(mktemp)
-trap 'rm -f "$names"' EXIT
+base_workflow=
+head_workflow=
+workflow_answer=
+workflow_errors=
+trap 'rm -f "$names" "$base_workflow" "$head_workflow" "$workflow_answer" "$workflow_errors"' EXIT
+
+# Only a PR can call this. Parse the exact workflows in the merge and its first parent, not a working copy.
+# A change to either deciding script cannot claim the exception. Ruby's only accepted answer is the whole line,
+# with no stderr and a successful exit. Compare bytes: command substitution loses trailing newlines and NULs.
+iphone_workflow_only() {
+	git diff --quiet 'HEAD^1' HEAD -- scripts/ci-changes scripts/ci-workflow-diff.rb || return 1
+	[[ $(git ls-tree 'HEAD^1' -- .github/workflows/ci.yml) == '100644 blob '* &&
+		$(git ls-tree HEAD -- .github/workflows/ci.yml) == '100644 blob '* ]] || return 1
+	base_workflow=$(mktemp) || return 1
+	head_workflow=$(mktemp) || return 1
+	git cat-file blob 'HEAD^1:.github/workflows/ci.yml' >"$base_workflow" || return 1
+	git cat-file blob 'HEAD:.github/workflows/ci.yml' >"$head_workflow" || return 1
+	workflow_answer=$(mktemp) || return 1
+	workflow_errors=$(mktemp) || return 1
+	# Load the standard library only, not options, libraries or gems named by the inherited environment.
+	env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME -u XDG_DATA_HOME -u RUBYGEMS_GEMDEPS timeout -s KILL 3 ruby --disable=gems,rubyopt -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow" >"$workflow_answer" 2>"$workflow_errors" || return 1
+	[[ ! -s $workflow_errors ]] && cmp -s "$workflow_answer" <(printf 'iphone-only\n')
+}
 if [[ $event == pull_request ]] ||
 	[[ -n $before && $(git rev-parse -q --verify 'HEAD^1' || true) == "$before" ]]; then
 	git diff -z --no-renames --name-only 'HEAD^1' HEAD >"$names"
@@ -123,6 +145,13 @@ else
 			continue
 		fi
 		case $file in
+		.github/workflows/ci.yml)
+			if iphone_workflow_only; then
+				echo 'Workflow change only affects the iPhone job: leaving the other file rules in place.'
+			else
+				echo 'Could not prove a change confined to the iPhone job: running every macOS job.'
+				need engine app relay
+			fi ;;
 		# The App job's step "Check what scripts/test-copy refuses" runs scripts/test-test-copy, which reads this page
 		# (lines 513 and 526) and fails when a section of the app's settings or agent enums is not named there (#768).
 		# No other macOS job reads a doc. Its name in any letter case, as the phone's list is matched: a runner's disk
