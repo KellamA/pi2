@@ -64,6 +64,9 @@ import {
 	pinnedTeamOf,
 	pinTeamIn,
 	putTeam,
+	retainedTeamConversation,
+	retainedTeamConversationIn,
+	storedTeamIn,
 	type Team,
 	type TeamSwitch,
 	teamName,
@@ -461,9 +464,61 @@ export function orchestratorRole(conversation: number): Role | null {
  */
 export function refuseEarlier(conversation: number): void {
 	if (inProject(conversation)?.earlier.includes(conversation) === true) throw new Error("This is an earlier conversation with the orchestrator. Write in the current one.");
-	const role = leadRoles.get(conversation);
-	if (role !== undefined && !role.current) throw new Error(`This is an earlier conversation with ${leadNameOf(role.lead)}. Write in the current one.`);
 }
+
+/**
+ * Whether an input to conversation `conversation` asks the commit that takes it whether it is a lead's earlier one
+ * (`earlierLeadIn`): any conversation of a project but the orchestrator's current one, whose path is as it was. A flat
+ * conversation, or the orchestrator's, is taken exactly as before.
+ */
+export function leadFenced(conversation: number): boolean {
+	const project = inProject(conversation);
+	return project !== undefined && project.conversation !== conversation;
+}
+
+/**
+ * Why an input to conversation `conversation` is refused in commit `tx` as an earlier conversation with a lead (15.11), or
+ * undefined: decided from the team's record as this commit holds it (its `conversation` and `earlier`), never from a pin
+ * or a reading of the apps', so a Start fresh that commits between the request's first checks and its commit is seen.
+ * Only a team that is active in this commit (the preview on, it and every team above it there and not removed); what a
+ * retained or removed team's history may take is piece 21's. Reads pi2.teams only where a team's record names the
+ * conversation at all.
+ */
+export async function earlierLeadIn(tx: Tx, conversation: number): Promise<string | undefined> {
+	if (!(await retainedTeamConversationIn(tx, conversation)).lead) return undefined;
+	const projectId = (await tx.doc(Library)).conversations[String(conversation)]?.projectId;
+	if (projectId === undefined) return undefined;
+	const of = await teamOfConversation(conversation, tx);
+	if (of === undefined || of.current || of.team === projectId || !(await activeIn(tx, projectId, of.team))) return undefined;
+	const team = await storedTeamIn(tx, of.team);
+	if (team === undefined || !team.earlier.includes(conversation)) return undefined;
+	return `This is an earlier conversation with ${(await tx.doc(Agents)).agents[team.lead]?.name ?? "its lead"}. Write in the current one.`;
+}
+
+/**
+ * `earlierLeadIn` outside an input's commit, for what makes a model answer in a conversation without an input of the
+ * person's (`conversation.compact`) and what is sent to one (Send back): refused with its words. A conversation no team's
+ * record names, as the store holds it, is not read further, and nothing is committed for it.
+ */
+export async function refuseEarlierLead(conversation: number): Promise<void> {
+	const refused = await earlierLeadNow(conversation);
+	if (refused !== undefined) throw new Error(refused);
+}
+
+/** `earlierLeadIn`'s words for conversation `conversation`, read in a commit of its own, or undefined. */
+export async function earlierLeadNow(conversation: number): Promise<string | undefined> {
+	if (engineOf === undefined || !leadFenced(conversation)) return undefined;
+	const harness = engineOf.harness();
+	if (!(await retainedTeamConversation(conversation, harness)).lead) return undefined;
+	return harness.commit((tx) => earlierLeadIn(tx, conversation), engineOf.context());
+}
+
+/**
+ * Send back to the conversation that opened a pull request (github.ts), where that is an earlier conversation with a lead:
+ * refused, in these words, until pieces 7 and 10 route it to the team's current conversation through admission.
+ */
+export const SENT_BACK_TO_EARLIER = (number: number) =>
+	`Pull request #${number} was opened by an earlier conversation with a lead, which takes no messages, so it was not sent back. Tell the lead in its current conversation instead.`;
 
 /**
  * Where the person's answer to what conversation `conversation` put under Needs you goes (6.5): the current
@@ -501,8 +556,6 @@ let leadEarlier = new Map<number, number[]>();
 type ByItself = { teamId: string; projectId: string; every: "day" | "week"; conversation: number; lead: string };
 let byItself: ByItself[] = [];
 let engineOf: Engine | undefined;
-
-const leadNameOf = (agentId: string) => host?.agent(agentId)?.name ?? engineOf?.agents()[agentId]?.name ?? "its lead";
 
 /** `library`'s and the conversation state's `lead` and `team` (15.4, 15.11), only where there is one of each. */
 export function leadFields(conversation: number): { lead?: { teamId: string; current: boolean }; team?: string } {

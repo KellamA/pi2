@@ -2322,8 +2322,8 @@ FEATURES.push((host) => {
 		`import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
-import { pinTeamIn, putMember, putTeam, teamRecord } from ${source("teams.ts")};
-import { leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh } from ${source("orchestrator.ts")};
+import { pinTeamIn, putMember, putTeam, teamRecord, Teams } from ${source("teams.ts")};
+import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh } from ${source("orchestrator.ts")};
 import { Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
 const folder = process.env.LEAD_OPS;
@@ -2348,6 +2348,9 @@ FEATURES.push((host, engine) => {
 		wakes: async ({ conversation, woken }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); const at = Date.now(); wakes.arrived[String(conversation)] = [{ key: "test:arrived", kind: "answer", ref: "x", label: "an answer", ended: "answered", text: "It arrived.", at }]; wakes.woken[String(conversation)] = woken.map((ago) => at - ago); wakes.held[String(conversation)] = { why: "cap", since: at }; }); return null; },
 		wakesOf: async ({ conversations }) => { const doc = await engine.harness().snapshot(Wakes, engine.context()); return Object.fromEntries(conversations.map((id) => [id, { arrived: doc?.arrived[String(id)] ?? null, woken: doc?.woken[String(id)]?.length ?? 0, held: doc?.held[String(id)]?.why ?? null, watching: Object.values(doc?.watching ?? {}).filter((one) => one.conversationId === id).map((one) => ({ kind: one.kind, label: one.label })) }])); },
 		record: async ({ teamId }) => (await teamRecord(teamId)) ?? null,
+		// A pin taken away, as a damaged or older store may have it: a lead is still found by its team's record.
+		unpin: async ({ projectId, conversation }) => { await commit(async (tx) => { delete (await tx.doc(Teams)).projects[projectId].conversationTeams[String(conversation)]; }); return null; },
+		earlierNow: async ({ conversation }) => (await earlierLeadNow(conversation)) ?? null,
 		tick: async ({ now }) => tickFresh(now),
 		armed: async () => nextFreshAt(),
 	};
@@ -2583,6 +2586,22 @@ FEATURES.push((host, engine) => {
 		await app.until("the answer wakes the current conversation", () => wokenFor(nc).length > 0 && app.state(nc)?.busy === false, SOON);
 		assert.equal(wokenFor(lc).length, 0, "not the earlier one");
 		step("pending state survives Start fresh, for a lead: its sub-chats' and background commands' watches, what arrived, the hour's wakes and the cap's hold move, an answer goes to the current one; the old one stays readable and refuses submit and continue");
+
+		// ---- 1: "earlier" is the team's record's, decided in the commit that takes the input. Input before Start fresh was taken
+		// by the current conversation (step 3, refused there while it answered); input after it reaches the commit with the
+		// door's checks passed, and is refused there. With its pin taken away, nothing but the team's record says what it is.
+		const earlierWords = "This is an earlier conversation with Web. Write in the current one.";
+		await op("unpin", { projectId, conversation: lc });
+		await app.until("no reading of it left", () => app.row(lc) !== undefined && !("lead" in app.row(lc)) && !("team" in app.row(lc)), SOON);
+		const inputsBefore = app.items(lc).length;
+		await assert.rejects(app.call("submit", { id: lc, text: "Still there?" }), { message: earlierWords });
+		await assert.rejects(app.call("submit", { id: lc, text: "Steer it.", mode: "steer" }), { message: earlierWords });
+		await assert.rejects(app.call("continue", { id: lc }), { message: earlierWords });
+		await assert.rejects(app.call("conversation.compact", { id: lc }), { message: earlierWords }, "no summary made in it");
+		assert.equal(await op("earlierNow", { conversation: lc }), earlierWords, "what Send back asks before it writes");
+		assert.equal(await op("earlierNow", { conversation: nc }), null, "the current one takes input");
+		assert.equal(app.items(lc).length, inputsBefore, "nothing placed in it");
+		step("1: a lead's earlier conversation refuses submit, steer, continue and a summary in the commit, from its team's record, its pin taken away; Send back's check says so");
 
 		// ---- 4: starting afresh by itself, with a driven clock
 		assert.equal(await op("armed"), null, "no team set to: no timer");
