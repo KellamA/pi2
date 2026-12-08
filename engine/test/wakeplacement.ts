@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
-import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { type ConversationId } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
+import { type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import { changes } from "../src/changes.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -13,9 +13,9 @@ import { projectLimits, wireProjectSpend } from "../src/projectlimits.ts";
 import { Projects, projects } from "../src/projects.ts";
 import { settle, stageReportRun } from "../src/reports.ts";
 import { Agents, Library } from "../src/state.ts";
-import { STANDING_UNREADABLE, Teams } from "../src/teams.ts";
-import { arrive, arrivedIn, arriveIn, reportArrival, sentBackIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
-import { lead, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
+import { putTeam, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
+import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
+import { lead, otherLead, otherTeamFixture, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const chat = (id: number) => id as unknown as ConversationId;
 const item = (key: string, kind: "team" | "wakeup" | "answer" = "team") => ({ key, kind, ref: key, label: key, ended: "arrived", text: key });
@@ -91,7 +91,7 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 		await claim(need.id, rule ? { kind: "rule", accept: false } : { kind: "question", text: "Proceed" });
 		return `answer:${need.id}`;
 	};
-	return { ...feature, ...ids, boot, doc, queue, held, entry, given, background, answer, logs, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, busy: (value: boolean) => { busy = value; } };
+	return { ...feature, ...ids, boot, doc, queue, held, entry, given, background, answer, logs, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, busy: (value: boolean) => { busy = value; }, refresh: async () => { people = await loadPeople(); } };
 }
 
 await fixture(async (store) => {
@@ -203,10 +203,131 @@ await fixture(async (store) => {
 	const queued = await f.doc();
 	const at = queued.seen[person];
 	assert.equal(JSON.stringify(queued), JSON.stringify({ watching: {}, arrived: { [f.root]: [{ key: person, kind: "answer", ref: person.slice(7), label: "the question “Continue?”", ended: "was answered", text: "The person answered your question “Continue?”: Proceed.", at: queued.arrived[f.root]![0]!.at }] }, woken: {}, held: {}, seen: { [person]: at } }), "legacy wake document bytes");
+	const commits = mock.method(store.read(), "commit");
 	f.busy(false);
 	wakeUp(f.root);
+	await eventually(async () => f.logs, (lines) => lines.some((line) => line.startsWith("woke conversation")), "legacy wake succeeds");
+	assert.equal(commits.mock.callCount(), 1, "legacy placement takes one commit, as on main");
 	const given = await f.given(f.root, person, "legacy answer wakes the orchestrator as before");
 	assert.deepEqual(given.model?.[0]?.content, "[pi² woke you: this ended while you were not answering.]\n\nThe person answered your question “Continue?”: Proceed.");
 }, "legacy");
+
+await fixture(async (store) => {
+	const f = await placement(store, false);
+	const conversation = store.read().conversation.bind(store.read());
+	let added = false;
+	mock.method(store.read(), "conversation", async (id: ConversationId, ctx: Context) => {
+		if (id === chat(f.root) && !added) {
+			added = true;
+			await store.commit((tx) => teamIn(tx, f));
+			await store.preview();
+		}
+		return conversation(id, ctx);
+	});
+	await f.background(f.root, "gate-race");
+	await f.held(f.root, "limit", ["gate-race"], "the legacy commit diverts when a teams entry appears after the gate");
+	assert.equal(await f.entry(f.root, "gate-race"), undefined);
+	assert.equal((await f.doc()).woken[f.root], undefined);
+}, "gate-race");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	await store.commit(async (tx) => { delete (await tx.doc(Library)).conversations[f.other]!.projectId; });
+	await f.refresh();
+	const harness = store.read(), commit = harness.commit.bind(harness);
+	let reads = 0;
+	mock.method(harness, "commit", (fn: (tx: Tx) => unknown, ctx: Context) => commit(async (tx) => {
+		const doc = tx.doc.bind(tx);
+		const reader = mock.method(tx, "doc", (...args: unknown[]) => {
+			if (args[0] === Teams) { reads++; throw new Error("unexpected teams read"); }
+			return Reflect.apply(doc, tx, args);
+		});
+		try { return await fn(tx); } finally { reader.mock.restore(); }
+	}, ctx));
+	await f.background(f.other, "no-project");
+	await f.given(f.other, "no-project", "a conversation with no project wakes without a teams read");
+	assert.equal(reads, 0);
+}, "no-project");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	await store.commit((tx) => teamIn(tx, f, { paused: { at: 2, by: "person" } }));
+	await f.background(f.current, "held");
+	const [paused] = await f.held(f.current, "paused", ["held"], "paused queue");
+	f.tick();
+	await store.commit((tx) => teamIn(tx, f));
+	const limited = await f.held(f.current, "limit", ["held"], "Resume changes the hold to limit");
+	assert.equal(limited.length, 1);
+	assert.ok(limited[0]!.placementHold!.since > paused!.placementHold!.since, "changing hold kind resets since");
+	await store.commit(async (tx) => { delete (await tx.doc(Library)).conversations[f.current]; });
+	await f.refresh();
+	f.waking.putAwayChanged!();
+	await f.held(f.current, "standing", ["held"], "cleanup keeps a held item whose holder disappeared");
+	assert.equal(await f.entry(f.current, "held"), undefined);
+}, "missing-holder");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	const timeout = globalThis.setTimeout;
+	mock.method(globalThis, "setTimeout", (fn: () => void, ms?: number) => timeout(fn, ms === 60_000 ? 20 : ms));
+	let failing = true;
+	wireProjectSpend(async () => { if (failing) throw new Error("spend read failed"); return 0; });
+	await f.background(f.current, "clock-retry");
+	await eventually(async () => f.logs, (lines) => lines.some((line) => line.includes("spend read failed")), "failed admission throws");
+	assert.equal((await f.queue(f.current))[0]?.placementHold, undefined);
+	assert.equal(await f.entry(f.current, "clock-retry"), undefined);
+	failing = false;
+	await f.given(f.current, "clock-retry", "the clock alone retries a throwing admission");
+}, "clock-only");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	wireProjectSpend(async () => { throw new Error("moved reading failed"); });
+	await store.commit((tx) => arriveIn(tx, f.current, item("unmarked")));
+	await store.commit(async (tx) => {
+		const doc = await tx.doc(Wakes);
+		doc.arrived[f.earlier] = doc.arrived[f.current]!;
+		delete doc.arrived[f.current];
+		await teamIn(tx, f, { conversation: f.earlier, earlier: [f.current] });
+	});
+	await reloadWakes({ from: f.current, to: f.earlier });
+	await eventually(async () => f.logs, (lines) => lines.includes(`could not wake conversation ${f.earlier} moved reading failed`), "Start fresh's reload checks the unmarked item at its new holder");
+	assert.equal((await f.queue(f.earlier))[0]?.key, "unmarked");
+}, "moved-unmarked");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	f.moveClock();
+	await store.commit(async (tx) => {
+		await putTeam(tx, otherTeamFixture(f));
+		(await tx.doc(Teams)).projects[projectId]!.members[otherLead] = "missing";
+		await arriveIn(tx, f.other, item("bad-sibling"));
+		await arriveIn(tx, f.current, item("good-origin"));
+	});
+	const sibling = await f.queue(f.other);
+	await arrivedIn(f.current);
+	await f.given(f.current, "good-origin", "unreadable sibling does not block a valid wake");
+	assert.deepEqual(await f.queue(f.other), sibling);
+}, "sibling");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	await f.background(f.current, "ageing");
+	await f.held(f.current, "limit", ["ageing"], "lead is held first");
+	f.moveClock();
+	const at = Date.now() - 8 * 86_400_000;
+	await store.commit(async (tx) => {
+		const doc = await tx.doc(Wakes);
+		doc.seen.ageing = at;
+		doc.held[f.current] = { why: "stopped", since: Date.now() };
+	});
+	f.waking.usageChanged!();
+	await eventually(() => f.queue(f.current), (list) => list.length === 1 && list[0]!.placementHold === undefined, "Stop leaves a queued item without its old limit marker");
+	await f.background(f.root, "prunes");
+	await f.given(f.root, "prunes", "another teamed wake prunes seen");
+	assert.equal((await f.doc()).seen.ageing, at, "pruning keeps an old unmarked queued key without renewing it");
+	await store.commit((tx) => arriveIn(tx, f.current, item("ageing")));
+	assert.equal((await f.queue(f.current)).length, 1);
+}, "seen");
 
 console.log("Wake placement checks passed.");

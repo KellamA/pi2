@@ -23,11 +23,11 @@ import { ConversationBusy, type ConversationId, ConversationIdle, type Conversat
 import { type Host, subChatResult } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { answerGoesTo } from "./orchestrator.ts";
-import { addNews, type LimitReading, Projects, projectOf } from "./projects.ts";
+import { addNews, allProjects, type LimitReading, Projects, projectOf } from "./projects.ts";
 import { latestReport, type ReportWake, reportOf, reportWatched, settle, unreadReports, wakeFor } from "./reports.ts";
 import { Library, type Meta } from "./state.ts";
 import { subChatActivity } from "./subchats.ts";
-import { STANDING_UNREADABLE, storedProjectTeamsIn } from "./teams.ts";
+import { storedProjectTeamsIn, Teams } from "./teams.ts";
 import { testSwitch } from "./testswitches.ts";
 import { type WakeAdmission, wakeAdmissionIn, wakeTargetIn } from "./wakeadmission.ts";
 import { syncWorkForInput } from "./work.ts";
@@ -134,6 +134,12 @@ let engine: Engine | undefined;
 let host: Host | undefined;
 /** The document as last committed, for reading outside a commit. */
 let mirror: Doc = empty();
+/** Only a routing hint; undefined means the teams map could not be read. */
+let teamEntries: Set<string> | undefined;
+const entryKeys = (value: unknown) => {
+	const rows = (value as { projects?: unknown } | null)?.projects;
+	return value === undefined ? new Set<string>() : rows !== null && typeof rows === "object" && !Array.isArray(rows) ? new Set(Object.keys(rows)) : undefined;
+};
 /** Set once the engine has loaded what it needs to decide (its usage, for the budget): nothing is delivered before. */
 let ready = false;
 /** Sub-chat watches whose submission this engine is waiting on. */
@@ -163,17 +169,14 @@ export async function commitWakes<T>(edit: (tx: Tx, doc: Doc) => T | Promise<T>)
 }
 
 /** Read the document back after a commit made elsewhere (a tool's) that changed it. */
-export async function reloadWakes(): Promise<void> {
+export async function reloadWakes(moved?: { from: number; to: number }): Promise<void> {
 	if (engine === undefined) return;
 	mirror = copy((await engine.harness().snapshot(Wakes, engine.context())) ?? empty());
-	// Start fresh can move held items without starting a turn. A clock retry must follow them too.
-	for (const [key, items] of Object.entries(mirror.arrived)) {
-		const id = Number(key), now = Date.now();
-		if (timers.has(id)) continue;
-		const next = items.reduce((at, item) => item.placementHold === undefined ? at : Math.min(at, placementRetryAt(item.placementHold, now)), Infinity);
-		if (next !== Infinity) lookAgainAt(id, next);
-	}
 	announce();
+	// Automatic Start fresh checks every moved arrival, but does not itself start a turn.
+	if (moved !== undefined && mirror.arrived[String(moved.to)]?.length) {
+		void deliverTeamed(moved.to, timers.has(moved.from)).catch((error) => engine?.log("could not wake conversation", moved.to, error instanceof Error ? error.message : error));
+	}
 }
 
 /** The sub-chats' runs watched now, of every conversation. */
@@ -183,13 +186,14 @@ export const watchedRuns = (): Watch[] => Object.values(mirror.watching).filter(
 const rootOf = (id: number) => engine?.library().conversations[String(id)]?.parent ?? id;
 
 /** Why a conversation is out of the sidebar, itself or through the one it is a sub-chat of. */
-function putAway(id: number, all: Record<string, Meta> = engine?.library().conversations ?? {}): "archived" | "deleted" | undefined {
+function putAway(id: number): "archived" | "deleted" | undefined {
+	const all = engine?.library().conversations ?? {};
 	const own = (key: number) => {
 		const meta = all[String(key)];
 		if (meta === undefined || meta.deleted === true) return "deleted" as const;
 		return meta.archivedAt !== undefined ? ("archived" as const) : undefined;
 	};
-	const reasons = [own(id), own(all[String(id)]?.parent ?? id)];
+	const reasons = [own(id), own(rootOf(id))];
 	return reasons.includes("deleted") ? "deleted" : reasons.includes("archived") ? "archived" : undefined;
 }
 
@@ -307,10 +311,9 @@ async function hasTeamRecord(tx: Tx, id: number): Promise<boolean> {
 	if (projectId === undefined) return false;
 	try {
 		return (await storedProjectTeamsIn(tx, projectId)).entry !== undefined;
-	} catch (error) {
-		// Keep the provenance when there is a damaged entry; placement, not arrival, must reject its standing.
-		if (error instanceof Error && error.message === STANDING_UNREADABLE) return true;
-		throw error;
+	} catch {
+		// A failed teams read must not erase provenance or reject the person's answer. Placement rechecks.
+		return true;
 	}
 }
 
@@ -492,11 +495,7 @@ function deliver(id: number): Promise<void> {
 	}
 	delivering.add(id);
 	return deliverNow(id)
-		.catch((error) => {
-			if (error instanceof ConversationBusy) return;
-			if (error instanceof Error && error.message === STANDING_UNREADABLE) lookAgainAt(id, Date.now() + PLACEMENT_RECHECK_MS);
-			engine?.log("could not wake conversation", id, error instanceof Error ? error.message : error);
-		})
+		.catch((error) => engine?.log("could not wake conversation", id, error instanceof Error ? error.message : error))
 		.finally(() => {
 			delivering.delete(id);
 			if (again.delete(id)) void deliver(id);
@@ -520,54 +519,141 @@ async function hold(id: number, why: Hold["why"], data: Record<string, unknown>)
 	await note(id, { held: why, ...data });
 }
 
-async function deliverNow(id: number): Promise<void> {
+const teamed = Symbol("teamed wake");
+
+/** The mirror chooses a path, not authority: a legacy project commit confirms it is still flat. */
+async function wakePath(id: number, legacy: (projectId?: string) => Promise<void>): Promise<void> {
+	const meta = engine?.library().conversations[String(id)];
+	if (meta?.parent !== undefined) return legacy();
+	const projectId = meta?.projectId;
+	const project = projectId !== undefined && Object.hasOwn(allProjects(), projectId) ? projectId : undefined;
+	if (mirror.arrived[String(id)]?.some((item) => item.placementHold !== undefined) ||
+		(project !== undefined && (teamEntries === undefined || teamEntries.has(project)))) return deliverTeamed(id);
+	try {
+		await legacy(project);
+	} catch (error) {
+		if (error !== teamed) throw error;
+		await deliverTeamed(id);
+	}
+}
+
+async function requireLegacyIn(tx: Tx, id: number): Promise<void> {
+	if (await hasTeamRecord(tx, id)) throw teamed;
+}
+
+function deliverNow(id: number): Promise<void> {
+	if (!ready || engine === undefined) return Promise.resolve();
+	return wakePath(id, (project) => deliverLegacy(id, project));
+}
+
+async function deliverTeamed(id: number, movedRetry?: boolean): Promise<void> {
+	try {
+		await placeTeamed(id, movedRetry);
+	} catch (error) {
+		lookAgainAt(id, Date.now() + PLACEMENT_RECHECK_MS);
+		if (!(error instanceof ConversationBusy)) throw error;
+	}
+}
+
+async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	if (!ready || engine === undefined) return;
 	const waiting = mirror.arrived[String(id)] ?? [];
 	if (waiting.length === 0) return;
-	// Worker answers still steer an existing run or relay to its parent; they never start a worker.
-	if (engine.library().conversations[String(id)]?.parent !== undefined) {
-		if (workerDone(id)) return relay(id);
-		if (mirror.held[String(id)]?.why === "stopped") return;
-		const over = engine.overBudget();
-		if (over !== undefined) {
-			await hold(id, "budget", { budget: over });
-			lookAgainAt(id, Date.now() + BUDGET_RECHECK_MS);
-			return;
-		}
-		const until = capEnds(id);
-		if (until !== null) {
-			await hold(id, "cap", { until, perHour: WAKES_PER_HOUR });
-			lookAgainAt(id, until);
-			return;
-		}
-		const context = engine.context();
-		const conv = await engine.harness().conversation(id as unknown as ConversationId, context);
-		if (conv === undefined) return;
+	// A worker is given an answer only while its run goes, steering it; once the run has ended, its parent is (#507).
+	const worker = engine.library().conversations[String(id)]?.parent !== undefined;
+	if (worker && workerDone(id)) return relay(id);
+	const gone = putAway(id);
+	if (gone !== undefined) return letGo(id, gone);
+	// Delivered when the answer ends: the end of a run is a change to what is running, which looks again.
+	if (!worker && engine.busy(id)) return;
+	const held = mirror.held[String(id)];
+	if (held?.why === "stopped") return;
+	const over = engine.overBudget();
+	if (over !== undefined) {
+		await hold(id, "budget", { budget: over });
+		lookAgainAt(id, Date.now() + BUDGET_RECHECK_MS);
+		return;
+	}
+	const recent = (mirror.woken[String(id)] ?? []).filter((at) => at > Date.now() - HOUR);
+	if (recent.length >= WAKES_PER_HOUR) {
+		const until = capEnds(id)!;
+		await hold(id, "cap", { until, perHour: WAKES_PER_HOUR });
+		lookAgainAt(id, until);
+		return;
+	}
+	const harness = engine.harness();
+	const context = engine.context();
+	const conv = await harness.conversation(id as unknown as ConversationId, context);
+	if (conv === undefined) return;
+	const last = recent.length + 1 === WAKES_PER_HOUR;
+	let woke = false;
+	if (worker) {
 		try {
-			const woke = await steer(id, conv, context);
-			await reloadWakes();
-			for (const key of Object.keys(mirror.steered ?? {})) followSteer(key);
-			if (woke) engine.log("gave sub-chat", id, "while it worked:", waiting.map((item) => item.label).join(", "));
+			woke = await steer(id, conv, context);
 		} catch (error) {
+			// The run ended between looking and steering: the answer goes to the parent after all.
 			if (error instanceof ConversationIdle || error instanceof ConversationBusy) return relay(id);
 			throw error;
 		}
+		mirror = copy((await harness.snapshot(Wakes, context)) ?? empty());
+		announce();
+		for (const key of Object.keys(mirror.steered ?? {})) followSteer(key);
+		if (woke) engine.log("gave sub-chat", id, "while it worked:", waiting.map((item) => item.label).join(", "));
 		return;
 	}
+	try {
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Wakes);
+			if (projectId !== undefined) await requireLegacyIn(tx, id);
+			const arrived = copy(doc.arrived[String(id)] ?? []);
+			// A report goes only if `settle` gives it in this commit (reports.ts): one a wait or a read took, or one past a
+			// project's limit, is left out, and stays as it is for `reports`.
+			const items: Arrived[] = [];
+			for (const item of arrived) if (item.report === undefined || (await settle(tx, item.report, { by: "wake", conversationId: id })).give) items.push(item);
+			if (items.length < arrived.length) {
+				const rest = (doc.arrived[String(id)] ?? []).filter((item) => item.report === undefined || items.some((each) => each.report === item.report));
+				if (rest.length === 0) delete doc.arrived[String(id)];
+				else doc.arrived[String(id)] = rest;
+			}
+			if (items.length === 0) return;
+			const head = items.length === 1 ? "[pi² woke you: this ended while you were not answering.]" : `[pi² woke you: these ${items.length} ended while you were not answering, oldest first.]`;
+			const limit = last
+				? `\n\n[pi² has now woken you ${WAKES_PER_HOUR} times in the last hour, the most it does. Until an hour has passed since the first of them, or the person sends a message, what ends is kept for you rather than waking you.]`
+				: "";
+			const { conversations } = await tx.doc(Library);
+			const content = `${head}\n\n${items.map((item) => resultText(item, conversations)).join("\n\n---\n\n")}${limit}`;
+			const data = { items: items.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })) };
+			await syncWorkForInput(tx, conv.id, conversations[String(id)]);
+			// Refused, writing nothing, if a run started meanwhile: what arrived then goes at that run's end, with the rest.
+			await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${id}:${items[0]!.key}` });
+			delete doc.arrived[String(id)];
+			doc.woken[String(id)] = [...(doc.woken[String(id)] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
+			delete doc.held[String(id)];
+			for (const [key, at] of Object.entries(doc.seen)) if (at < Date.now() - SEEN_MS) delete doc.seen[key];
+			const meta = conversations[String(id)];
+			if (meta !== undefined) meta.updatedAt = Date.now();
+			woke = true;
+		}, context);
+	} catch (error) {
+		if (error instanceof ConversationBusy) return;
+		throw error;
+	}
+	mirror = copy((await harness.snapshot(Wakes, context)) ?? empty());
+	announce();
+	if (woke) engine.log("woke conversation", id, "for", waiting.map((item) => item.label).join(", "));
+}
 
+async function placeTeamed(id: number, movedRetry?: boolean): Promise<void> {
+	if (!ready || engine === undefined || (mirror.arrived[String(id)] ?? []).length === 0) return;
 	const running = engine;
 	const harness = running.harness(), context = running.context();
 	const handles = new Map<number, Conversation | undefined>();
 	for (;;) {
-		const result = await harness.commit(async (tx) => placeIn(tx, await tx.doc(Wakes), id, handles, running), context);
+		const result = await harness.commit(async (tx) => placeIn(tx, await tx.doc(Wakes), id, handles, running, movedRetry), context);
 		if ("lookup" in result) {
 			// This read waits outside the commit. The next commit resolves admission from scratch, not from the lookup.
 			handles.set(result.lookup, await running.harness().conversation(result.lookup as unknown as ConversationId, running.context()));
 			continue;
-		}
-		if ("gone" in result) {
-			if (!(await letGo(id))) void deliver(id);
-			return;
 		}
 		if (result.retry !== undefined) lookAgainAt(id, result.retry);
 		else {
@@ -585,14 +671,14 @@ const placementRetryAt = ({ until }: PlacementHold, now: number) => Math.min(now
 
 type Placement =
 	| { lookup: number }
-	| { gone: true }
 	| { to: number; retry?: number; note?: Record<string, unknown>; woke?: string; quiet?: true };
 
-async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number) {
+async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number, lost = false) {
 	const items: Arrived[] = [], kept: Arrived[] = [];
 	let target: number | undefined, retry: number | undefined;
 	for (const item of arrived) {
-		const admission = await wakeAdmissionIn(tx, id, item.person === true ? { person: true } : { confirmed: item.confirmed });
+		let admission = await wakeAdmissionIn(tx, id, item.person === true ? { person: true } : { confirmed: item.confirmed });
+		if (admission.kind === "legacy" && lost) admission = { kind: "hold", why: "standing" };
 		if (admission.kind === "lead") target = admission.target.conversationId;
 		if (admission.kind === "hold") {
 			const until = admission.why === "limit" ? admission.limit.resetsAt : null;
@@ -606,13 +692,13 @@ async function splitIn(tx: Tx, id: number, arrived: Arrived[], now: number) {
 	return { arrived, items, kept, target, retry };
 }
 
-async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conversation | undefined>, running: Engine): Promise<Placement> {
+async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conversation | undefined>, running: Engine, movedRetry?: boolean): Promise<Placement> {
 	const arrived = copy(doc.arrived[String(id)] ?? []);
 	if (arrived.length === 0) return { to: id, quiet: true };
 	const { conversations } = await tx.doc(Library);
 	const now = Date.now();
-	const first = await splitIn(tx, id, arrived, now);
-	if (first.target === undefined && first.items.length > 0 && putAway(id, conversations) !== undefined) return { gone: true };
+	const origin = conversations[String(id)];
+	const first = await splitIn(tx, id, arrived, now, origin?.projectId === undefined || origin.deleted === true || origin.archivedAt !== undefined);
 	const to = first.target ?? id;
 	const batches = new Map([[String(id), first]]);
 	const items = [...first.items];
@@ -621,7 +707,13 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	if (first.target !== undefined && items.length > 0) {
 		for (const [key, list] of Object.entries(doc.arrived)) {
 			if (key === String(id) || conversations[key]?.projectId !== conversations[String(to)]?.projectId) continue;
-			const batch = await splitIn(tx, Number(key), copy(list), now);
+			const batch = await (async () => {
+				try {
+					const site = await wakeTargetIn(tx, Number(key));
+					if (site.kind === "lead" && site.target.conversationId === to) return await splitIn(tx, Number(key), copy(list), now);
+				} catch { /* A sibling's unreadable admission belongs to its own attempt. */ }
+			})();
+			if (batch === undefined) continue;
 			if (batch.target !== to) continue;
 			batches.set(key, batch);
 			items.push(...batch.items);
@@ -643,6 +735,7 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 		}
 		return changed ? {} : { quiet: true as const };
 	};
+	if (movedRetry !== undefined) return { to, retry: retry ?? (movedRetry ? now + PLACEMENT_RECHECK_MS : undefined), ...saveHeld() };
 	if (items.length === 0 || running.busy(to) || doc.held[String(to)]?.why === "stopped") {
 		return { to, retry: to === id ? retry : Math.min(retry ?? Infinity, now + PLACEMENT_RECHECK_MS), ...saveHeld() };
 	}
@@ -677,7 +770,7 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}` });
 	doc.woken[target] = [...(doc.woken[target] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
 	delete doc.held[target];
-	const pending = new Set(Object.values(doc.arrived).flatMap((list) => list.filter((item) => item.placementHold !== undefined).map((item) => item.key)));
+	const pending = new Set(Object.values(doc.arrived).flatMap((list) => list.map((item) => item.key)));
 	for (const [seen, at] of Object.entries(doc.seen)) if (at < Date.now() - SEEN_MS && !pending.has(seen)) delete doc.seen[seen];
 	const meta = conversations[target];
 	if (meta !== undefined) meta.updatedAt = Date.now();
@@ -742,10 +835,16 @@ function followSteer(key: string): void {
 }
 
 /** A conversation put away is never woken: what it waited for, and what arrived for it, is let go. */
-async function letGo(id: number): Promise<boolean> {
-	const result = await commitWakes(async (tx, doc) => {
-		const why = putAway(id, (await tx.doc(Library)).conversations);
-		if (why === undefined || (await wakeTargetIn(tx, id)).kind !== "legacy") return undefined;
+function letGo(id: number, why: "archived" | "deleted"): Promise<void> {
+	return wakePath(id, (project) => letGoLegacy(id, why, (edit) => commitWakes(async (tx, doc) => {
+		if (doc.arrived[String(id)]?.some((item) => item.placementHold !== undefined)) throw teamed;
+		if (project !== undefined) await requireLegacyIn(tx, id);
+		return edit(doc);
+	})));
+}
+
+async function letGoLegacy(id: number, why: "archived" | "deleted", change: <T>(edit: (doc: Doc) => T) => Promise<T>): Promise<void> {
+	const dropped = await change((doc) => {
 		const watches = Object.values(doc.watching).filter((each) => each.conversationId === id);
 		for (const each of watches) {
 			delete doc.watching[each.key];
@@ -754,15 +853,11 @@ async function letGo(id: number): Promise<boolean> {
 		const arrived = doc.arrived[String(id)] ?? [];
 		delete doc.arrived[String(id)];
 		delete doc.held[String(id)];
-		return { why, dropped: [...arrived.map((item) => ({ label: item.label, ended: item.ended })), ...watches.map((each) => ({ label: each.label, ended: null }))] };
+		return [...arrived.map((item) => ({ label: item.label, ended: item.ended })), ...watches.map((each) => ({ label: each.label, ended: null }))];
 	});
-	if (result === undefined) return false;
-	const { why, dropped } = result;
-	if (dropped.length > 0) {
-		engine?.log("conversation", id, "was", why, "so it will not be woken for", dropped.map((item) => item.label).join(", "));
-		if (why === "archived") await note(id, { dropped: why, items: dropped });
-	}
-	return true;
+	if (dropped.length === 0) return;
+	engine?.log("conversation", id, "was", why, "so it will not be woken for", dropped.map((item) => item.label).join(", "));
+	if (why === "archived") await note(id, { dropped: why, items: dropped });
 }
 
 /** The person stopped a conversation's agent, or turned waking off for one thing: `cancel` names what. */
@@ -846,13 +941,20 @@ export const wakes: Feature = (given, running) => {
 			await running.harness().commit(async (tx) => void (await tx.doc(Wakes)), running.context());
 			mirror = copy((await running.harness().snapshot(Wakes, running.context())) ?? empty());
 			// A Resume or a project limit edit can release a hold without any run changing. Poll too, e.g. for clock expiry.
+			let sawTeams = false;
 			running.harness().observeCommits({
 				advance: ({ changes }) => {
+					for (const change of changes) if (change.type === "document" && change.record.kind === "pi2.teams") {
+						sawTeams = true;
+						teamEntries = entryKeys(change.kind === "change" ? change.value : undefined);
+					}
 					if (changes.some((change) => (change.type === "document" || change.type === "document.copy") &&
 						["pi2.teams", "pi2.projects", "pi2.agents"].includes(change.record.kind))) retryHeld();
 				},
 				end() {},
 			});
+			const entries = await running.harness().snapshot(Teams, running.context()).then(entryKeys, () => undefined);
+			if (!sawTeams) teamEntries = entries;
 			// Once the engine has its usage and is about to listen: sub-chats followed again, and anything that arrived
 			// while it was down (or as it stopped) handed over.
 			void given.ready.then(() => {
@@ -897,13 +999,12 @@ export const wakes: Feature = (given, running) => {
 				}
 				// Its sub-chats that work without being waited for stop with it, as its background commands do.
 				const children = Object.values(mirror.watching).filter((each) => each.conversationId === id && each.kind === "subchat");
-				void letGo(id).then(async (dropped) => {
-					if (!dropped) void deliver(id);
+				void letGo(id, gone).then(async () => {
 					for (const each of children) {
 						const conv = await running.harness().conversation(Number(each.ref) as unknown as ConversationId, running.context());
 						await conv?.abort(running.context()).catch(() => {});
 					}
-				}).catch((error) => running.log("could not let go of wakes", id, error instanceof Error ? error.message : error));
+				});
 			}
 		},
 		handlers: {
