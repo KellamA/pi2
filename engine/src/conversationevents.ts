@@ -19,10 +19,10 @@ import { storedNeeds } from "./needs.ts";
 import { FIRST_BYTES, FIRST_COUNT, ItemJSON, OLDER_BYTES, olderPart, partStart } from "./opening.ts";
 import { preparePlan } from "./plan.ts";
 import type { Providers } from "./providers.ts";
-import { type Params, text } from "./requests.ts";
+import { type Params, repeated, text } from "./requests.ts";
 import { runningCommands } from "./running.ts";
 import { SECRET_HIDDEN } from "./secrets.ts";
-import { isLegacySideChat, isOpenSideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION } from "./sidechat.ts";
+import { isLegacySideChat, modelShown, noModelWords, UNKNOWN_DEVICE_CONVERSATION } from "./sidechat.ts";
 import { agentOf, type Meta, type ModelRef } from "./state.ts";
 import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item, textOf, toItem, wakeLabel } from "./transcript.ts";
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
@@ -167,7 +167,11 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
  * should not each take in the engine's whole window.
  */
 async function subscribe(client: Client, id: number, newestFirst = false, tail = false): Promise<void> {
-	if (client.subscriptions.has(id)) return;
+	if (client.subscriptions.has(id)) {
+		// A reservation can still be waiting for its lookup; it does not prove that the conversation exists.
+		await conversation(id);
+		return;
+	}
 	// What teams add to an entry is the person's apps' alone (remote.ts, `ENTRY_SLOTS`; #1485): a local connection is sent
 	// it only once the engine takes it for the app's (`slotsFor`), and a device's session through its own projection
 	// (remote.ts's `forDevice`). Where the app check is asked for an entry this connection is sent, and answers that it is
@@ -298,7 +302,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 			reading = undefined;
 		}
 	};
-	let following = Promise.resolve();
+	let following: Promise<void>;
 	const attach = async () => {
 		const conv = await conversation(id);
 		if (client.subscriptions.get(id) !== subscription || client.socket.destroyed) return;
@@ -333,9 +337,11 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	// One at a time, so two quick changes of version never leave two watches.
 	const follow = () => (following = following.then(attach).catch((error) => log("could not follow conversation", id, error instanceof Error ? error.message : "")));
 	const subscription: Subscription = { push, stop: async () => watch?.stop(), follow, older: readOlder };
+	// Reserve before the first lookup so Close can cancel even an Open that has not found its conversation yet.
 	client.subscriptions.set(id, subscription);
 	try {
-		await attach();
+		following = attach();
+		await following;
 	} catch (error) {
 		if (client.subscriptions.get(id) === subscription) client.subscriptions.delete(id);
 		throw error;
@@ -398,12 +404,11 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 	 * `tail`, only the newest part comes, and the rest when asked (#618).
 	 */
 	"conversation.open": async (params, client) => {
-		// For a side chat, reserve its subscription before the lookup, so Close can cancel this Open.
-		const side = client.device !== undefined && typeof params.id === "number" && isOpenSideChat(library.conversations[String(params.id)]);
-		if (!side) await conversation(params.id);
-		if (params.newestFirst !== undefined && typeof params.newestFirst !== "boolean") throw new Error("newestFirst must be true or false");
-		if (params.tail !== undefined && typeof params.tail !== "boolean") throw new Error("tail must be true or false");
-		await subscribe(client, params.id as number, params.newestFirst === true || params.tail === true, params.tail === true);
+		const { id, newestFirst, tail } = params;
+		if (typeof id !== "number") throw new Error(`Unknown conversation: ${repeated(id)}`);
+		if (newestFirst !== undefined && typeof newestFirst !== "boolean") throw new Error("newestFirst must be true or false");
+		if (tail !== undefined && typeof tail !== "boolean") throw new Error("tail must be true or false");
+		await subscribe(client, id, newestFirst === true || tail === true, tail === true);
 		return {};
 	},
 	/**
