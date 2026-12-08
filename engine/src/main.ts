@@ -1621,8 +1621,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 
 	...agentRequests,
 	...scheduleRequests,
-	"schedules.runNow": (params, client) => scheduleLeadGate === undefined ? scheduleRequests["schedules.runNow"]!(params)
-		: runScheduleNow(params, async () => client?.device !== undefined || (client !== undefined && (await mayAnswer(client)).allowed)),
+	"schedules.runNow": (params, client) => runScheduleNow(params, scheduleLeadGate === undefined ? undefined
+		: async () => client?.device !== undefined || (client !== undefined && (await mayAnswer(client)).allowed)),
 	"recovery.dismiss": async () => {
 		recovery = null;
 		broadcast(recoveryEvent());
