@@ -35,6 +35,8 @@ import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY
 import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
 import { NOT_LINKED, NOT_OFFERED, TOO_MANY_PREVIEWS } from "../src/folders.ts";
+import { checkEntryParts, ENTRY_SLOTS, entryPartsForDevice, wireEntryPart, withoutEntryParts } from "../src/remote.ts";
+import { FIRST_COUNT } from "../src/opening.ts";
 import { forgetEverySecret, forgetSecrets, knowSecrets, LEAST_SECRET, RETIRED_KEPT, SECRET_HIDDEN, secretCount, secretSpans } from "../src/secrets.ts";
 
 /** A run of base64 a picture's bytes can hold that is shaped as a key (#956): `AIza` and 35 letters and digits. */
@@ -634,6 +636,62 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.deepEqual(providers.providers[0].ask, { can: true, url: null });
 	assert.equal(forDevice('{"id":3,"result":{"key":"sk-ant-api03-abcdefghijklmnopqrstuvwxyz"}}'), `{"id":3,"result":{"key":"${KEY_HIDDEN}"}}`);
 	step("what a device is sent: only the events named for it, endpoints by name only, and no key-shaped string wherever it stands; a line that cannot be masked is dropped");
+}
+
+// ---- What teams add to a transcript's entries (#1485; projects.md 15.14, iphone.md 4.6): four slots, each one piece's,
+// reach a device only through that piece's registration in remote.ts's list, which is empty, and never an ordinary local
+// connection. The real engine's feeds are checked in the teams block below.
+
+{
+	const withSlots = () => [
+		{ id: 1, kind: "tool", callId: "c1", name: "team", text: "Handed to Web.", isError: false, details: { handoff: "h1", message: "m1" }, images: 0 },
+		{ id: 2, kind: "user", text: "From outside", attachments: [], images: 0, outsideText: true },
+		{ id: 3, kind: "marker", text: "Woken", data: { items: [{ kind: "team", ref: "h1", team: { message: "m1", kind: "report", from: "t-1", handoff: null, text: "a body" } }, { kind: "answer", ref: "n1" }, 7], loop: { kind: "exchange", notice: "l1" } } },
+		{ id: 4, kind: "tool", callId: "c2", name: "bash", text: "ok", isError: false, details: { change: 7 }, images: 0 },
+	];
+	const without = [
+		{ id: 1, kind: "tool", callId: "c1", name: "team", text: "Handed to Web.", isError: false, details: null, images: 0 },
+		{ id: 2, kind: "user", text: "From outside", attachments: [], images: 0 },
+		{ id: 3, kind: "marker", text: "Woken", data: { items: [{ kind: "team", ref: "h1" }, { kind: "answer", ref: "n1" }, 7] } },
+		{ id: 4, kind: "tool", callId: "c2", name: "bash", text: "ok", isError: false, details: { change: 7 }, images: 0 },
+	];
+	assert.deepEqual(ENTRY_SLOTS, ["details", "outsideText", "data.items[].team", "data.loop"], "the four reserved slots");
+	for (const event of ["conversation", "conversation.older"]) {
+		const sent = JSON.parse(forDevice(JSON.stringify({ event, id: 9, items: withSlots() }))!);
+		assert.deepEqual(sent.items, without, `${event}: no slot registered, none sent; the rest of each entry as it was`);
+	}
+	// The client-only envelope: an ordinary local connection is sent each entry without them, and no other is changed.
+	const given = withSlots();
+	assert.deepEqual(given.map((item) => withoutEntryParts(item)), without);
+	assert.deepEqual(given, withSlots(), "the entries themselves untouched");
+	assert.equal(withoutEntryParts(given[3]!), given[3], "an entry with none: itself");
+	// Only what holds a slot is copied, the rest shared, so that a long entry is not copied whole for each connection.
+	const woken = given[2] as any;
+	const wokenSent = withoutEntryParts(woken);
+	assert.ok(wokenSent.data.items[1] === woken.data.items[1] && wokenSent.data.items[0] !== woken.data.items[0], "an item of data.items with no slot shared, the one with a slot copied");
+	const fromOutside = given[1] as any;
+	assert.equal(withoutEntryParts(fromOutside).attachments, fromOutside.attachments, "what is beside a slot shared");
+	const bare = { ...without[0]! };
+	assert.equal(withoutEntryParts(bare), bare, "a team result whose details are null already holds nothing to leave out");
+	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
+	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
+	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
+	assert.match(readFileSync(new URL("../src/remote.ts", import.meta.url), "utf8"), /\nconst ENTRY_PARTS = checkEntryParts\(\[\n(\t\/\/ [^\n]*\n)*\]\);\n/, "remote.ts's list is checked as it loads, and registers nothing yet");
+	// What a registration does, through a list of this test's own: its own slot's value alone, with the lookup, before the
+	// masks; a projection that says nothing, or throws, leaves its slot out.
+	const handed: unknown[] = [];
+	const parts = checkEntryParts([
+		wireEntryPart("outsideText", (value, sees) => (handed.push([value, typeof sees]), value === true ? true : undefined)),
+		wireEntryPart("data.items[].team", (value) => (handed.push(value), { message: (value as { message: string }).message })),
+		wireEntryPart("data.loop", () => {
+			throw new Error("cannot be resolved");
+		}),
+	]);
+	const fields = { event: "conversation", items: withSlots() };
+	entryPartsForDevice(fields, parts);
+	assert.deepEqual(handed, [[true, "function"], (withSlots()[2] as any).data.items[0].team]);
+	assert.deepEqual(fields.items, [without[0], { ...without[1], outsideText: true }, { ...without[2], data: { items: [{ kind: "team", ref: "h1", team: { message: "m1" } }, { kind: "answer", ref: "n1" }, 7] } }, without[3]]);
+	step("transcript slots teams add: none registered, so none reaches a device on conversation or conversation.older, nor an ordinary local connection; a slot registered twice, or not reserved, stops the engine at its start");
 }
 
 // ---- The values of the secrets the engine knows (#894): masked wherever they stand, as a key's shape is
@@ -4200,8 +4258,18 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 		`import { appendFileSync } from "node:fs";
 import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
 FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => void appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n") }));
+import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
+FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piece 9's tool (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] }));
+FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
 `,
 	);
+	// A connection the engine does not take for the app's while this file is there: an ordinary local connection (#1485).
+	const notTheApp = join(teamsHome, "not-the-app");
+	// Each time it is asked it says so in `peerAsked`, and it answers only once `peerHeld` is gone (#1485).
+	const peerAsked = join(teamsHome, "peer-asked");
+	const peerHeld = join(teamsHome, "peer-held");
+	const itsPeer = standInApp(`#!/bin/sh\necho asked >> ${JSON.stringify(peerAsked)}\nwhile [ -f ${JSON.stringify(peerHeld)} ]; do sleep 0.05; done\nif [ -f ${JSON.stringify(notTheApp)} ]; then echo '{"app":false,"why":"the test says not the app"}'; else echo '{"app":true,"why":"the stand-in"}'; fi\n`);
+	const timesAsked = () => (existsSync(peerAsked) ? readFileSync(peerAsked, "utf8").split("\n").filter(Boolean).length : 0);
 	const lastGate = () => (existsSync(gates) ? JSON.parse(readFileSync(gates, "utf8").trim().split("\n").at(-1)!) : undefined);
 	const itsRemotes: Remote[] = [];
 	const itsServer = createServer((socket) => itsRemotes.push(new Remote(socket)));
@@ -4210,7 +4278,7 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 	let mac: App | undefined;
 	const ended = () => (child !== undefined && (child.exitCode !== null || child.signalCode !== null) ? "the engine ended" : undefined);
 	const startIt = async () => {
-		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn }, stdio: ["ignore", "ignore", "pipe"] });
+		child = spawn(process.execPath, ["--import", pathToFileURL(gate).href, main], { env: { ...env, PI2_HOME: teamsHome, PI2_REMOTE_STAND_IN: itsStandIn, PI2_APP_BUNDLE: itsPeer }, stdio: ["ignore", "ignore", "pipe"] });
 		engines.push(child);
 		child.stderr!.resume();
 		mac = await App.connect(child, teamsHome);
@@ -4434,6 +4502,172 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => vo
 		const failed = (await logOf("teams.setPreview"))[0]!;
 		assert.deepEqual([failed.summary, failed.outcome, failed.why], ["Turned the teams preview on", "failed", unreadable], "the log keeps the fixed sentence, not the cause");
 		step("teams from a phone: a stored team that cannot be read is told in fixed sentences, never its cause: the list refused, off taken, on refused");
+
+		// A slot teams add to a transcript entry (#1485), made by a stand-in of piece 9's `team` tool: the Mac's app is sent it
+		// as it is; the phone, with no piece's registration, and an ordinary local connection are sent the entry without it.
+		assert.equal((await itsMac.call("connection.mayAnswer")).mayAnswer, true, "the Mac's own connection is the app's");
+		const { id: teamChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+		await itsMac.call("conversation.open", { id: teamChat });
+		assert.ok("result" in (await phone.ask("conversation.open", { id: teamChat })));
+		writeFileSync(notTheApp, "");
+		const ordinary = await EngineClient.connect(child!, teamsHome);
+		try {
+			assert.equal((await ordinary.call("connection.mayAnswer")).mayAnswer, false, "an ordinary local connection");
+			await ordinary.call("conversation.open", { id: teamChat });
+			await itsMac.call("submit", { id: teamChat, text: "/tool team {}" });
+			const teamResult = (items: any[] | undefined) => items?.find((item) => item.kind === "tool" && item.name === "team");
+			// Sent first without the slot, while the engine asks whether this connection is the app's, then the list again whole.
+			const onMac = await itsMac.until("the team result on the Mac, whole", () => {
+				const one = teamResult(itsMac.conversations.get(teamChat)?.items);
+				return one?.details !== null && one?.details !== undefined ? one : undefined;
+			});
+			assert.deepEqual(onMac.details, { handoff: "h1", message: "m1" }, "the Mac's app: the slot as it is");
+			const onOrdinary = await ordinary.until("the team result on an ordinary connection", () => teamResult(ordinary.conversations.get(teamChat)?.items));
+			const onPhone = await until("the team result on the phone", () => teamResult((third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.event === "conversation" && line.id === teamChat).flatMap((line: any) => line.items)), { over: ended });
+			const { details: _, ...rest } = onMac;
+			assert.deepEqual(onOrdinary, { ...rest, details: null }, "an ordinary local connection: the entry without the slot");
+			assert.deepEqual(onPhone, { ...rest, details: null }, "the phone, no piece's registration: the entry without the slot");
+			const everything = JSON.stringify([(third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === teamChat), ordinary.conversations.get(teamChat)]);
+			assert.ok(!everything.includes('"h1"') && !everything.includes('"m1"'), "no part of the slot in anything either was sent of the conversation");
+			// The export (#1485): its JSON has the slot for the Mac's app alone, as the feeds; its Markdown shows none, to anyone.
+			const exportedBy = {
+				mac: (format: string) => itsMac.call("conversation.export", { id: teamChat, format }),
+				ordinary: (format: string) => ordinary.call("conversation.export", { id: teamChat, format }),
+				phone: async (format: string) => (await phone.ask("conversation.export", { id: teamChat, format })).result,
+			};
+			for (const [who, exported] of Object.entries(exportedBy)) {
+				const inJson = teamResult(JSON.parse((await exported("json")).text).items);
+				assert.deepEqual(inJson.details, who === "mac" ? { handoff: "h1", message: "m1" } : null, `the JSON export to ${who}`);
+				const inMarkdown = (await exported("markdown")).text as string;
+				assert.ok(inMarkdown.includes("Tool: team") && !inMarkdown.includes("h1") && !inMarkdown.includes("m1"), `the Markdown export to ${who} shows no slot`);
+			}
+		} finally {
+			ordinary.close();
+			rmSync(notTheApp, { force: true });
+		}
+		step("teams from a phone: a slot teams add to a transcript entry reaches the Mac's app as it is, and neither the phone, with no piece's registration, nor an ordinary local connection");
+
+		// No open waits on the app check where there is nothing to leave out (#1485): with pi2-peer held, a new ordinary
+		// connection opens a conversation of a project with no teams and one of a project whose teams the preview leaves off,
+		// and is sent their entries, the check never started for it; an entry with a slot is then sent it without the slot
+		// while its check is held.
+		const { id: flatProject } = await itsMac.call("projects.create", { folder: null });
+		const flatAgent = (await itsMac.call("projects.addAgent", { projectId: flatProject, template: "forge" })).id as string;
+		const { id: flatChat } = await itsMac.call("conversation.create", { agentId: flatAgent });
+		const { id: offChat } = await itsMac.call("conversation.create", { agentId: forge });
+		assert.equal((await itsMac.call("teams.list")).preview, false, "the preview off");
+		for (const chat of [flatChat, offChat]) {
+			await itsMac.call("conversation.open", { id: chat });
+			await itsMac.call("submit", { id: chat, text: "Hello" });
+			await itsMac.until("its answer", () => itsMac.conversations.get(chat)?.items.some((item: any) => item.kind === "assistant") && !itsMac.conversations.get(chat).state.busy);
+		}
+		writeFileSync(notTheApp, "");
+		writeFileSync(peerHeld, "");
+		const cold = await EngineClient.connect(child!, teamsHome);
+		try {
+			const askedBefore = timesAsked();
+			for (const chat of [flatChat, offChat]) {
+				assert.deepEqual(await cold.call("conversation.open", { id: chat }), {});
+				const items = await cold.until("its entries", () => cold.conversations.get(chat)?.items.length > 0 && cold.conversations.get(chat).items);
+				const kinds = items.map((item: any) => item.kind);
+				assert.ok(kinds.includes("user") && kinds.includes("assistant"), kinds.join(", "));
+			}
+			assert.equal(timesAsked(), askedBefore, "pi2-peer never asked for an open with nothing to leave out");
+			await cold.call("conversation.open", { id: teamChat });
+			const held = await cold.until("the team result, the check held", () => cold.conversations.get(teamChat)?.items.find((item: any) => item.kind === "tool" && item.name === "team"));
+			assert.equal(held.details, null, "while the check is held, the entry goes without its slot");
+			await until("the check asked", () => timesAsked() > askedBefore || undefined, { over: ended });
+			assert.equal(timesAsked(), askedBefore + 1, "the check asked once, for the entry with a slot");
+		} finally {
+			cold.close();
+			rmSync(peerHeld, { force: true });
+			rmSync(notTheApp, { force: true });
+		}
+		step("teams from a phone: an ordinary connection's open of a conversation with nothing to leave out never waits on the app check; an entry with a slot goes without it while the check is held");
+
+		// An older part (#1485): a team result, then more results than the first part holds, so that the team result is sent in
+		// a `conversation.older` part: to the phone when it asks for it (`tail`), and to an ordinary connection after the first
+		// part, each without the slot; the first list of each a reset.
+		const { id: pagedChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+		await itsMac.call("conversation.open", { id: pagedChat });
+		// Two answers: a part never begins with a tool result, so the team result is in an answer before the many results.
+		await itsMac.call("submit", { id: pagedChat, text: "/tool team {}" });
+		await itsMac.until("the team result", () => itsMac.conversations.get(pagedChat)?.items.some((item: any) => item.name === "team") && !itsMac.conversations.get(pagedChat).state.busy);
+		const calls = Array.from({ length: FIRST_COUNT + 5 }, () => ({ name: "bulk", arguments: {} }));
+		await itsMac.call("submit", { id: pagedChat, text: `/tools ${JSON.stringify(calls)}` });
+		await itsMac.until("the results", () => itsMac.conversations.get(pagedChat)?.items.filter((item: any) => item.name === "bulk").length === FIRST_COUNT + 5 && !itsMac.conversations.get(pagedChat).state.busy);
+		const isTeam = (item: any) => item.kind === "tool" && item.name === "team";
+		const phoneLines = () => (third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === pagedChat && (line.event === "conversation" || line.event === "conversation.older"));
+		assert.ok("result" in (await phone.ask("conversation.open", { id: pagedChat, newestFirst: true, tail: true })));
+		const phoneFirst = await until("the phone's first part", () => phoneLines().find((line: any) => line.event === "conversation"), { over: ended });
+		assert.ok(phoneFirst.reset === true && !phoneFirst.items.some(isTeam), `the team result is not in the phone's first part: ${JSON.stringify({ items: phoneFirst.items.length, kinds: phoneFirst.items.map((item: any) => item.name ?? item.kind).join(" "), earlier: phoneFirst.earlier, more: phoneFirst.more, lines: phoneLines().length })}`);
+		assert.equal((await phone.ask("conversation.older", { id: pagedChat })).result?.more !== undefined, true);
+		const phoneOlder = await until("the phone's older part", () => phoneLines().find((line: any) => line.event === "conversation.older" && line.items.some(isTeam)), { over: ended });
+		assert.equal(phoneOlder.items.find(isTeam).details, null, "the phone's older part: the entry without the slot");
+		class Collecting extends EngineClient {
+			readonly all: any[] = [];
+			override receive(message: any): void {
+				this.all.push(message);
+				super.receive(message);
+			}
+		}
+		writeFileSync(notTheApp, "");
+		const paging = await Collecting.connect(child!, teamsHome);
+		try {
+			// Sent after the first part, and read from the store when asked for (`tail`), each its own way to older entries.
+			for (const tail of [false, true]) {
+				paging.all.length = 0;
+				await paging.call("conversation.close", { id: pagedChat });
+				await paging.call("conversation.open", { id: pagedChat, newestFirst: true, tail });
+				if (tail) await paging.call("conversation.older", { id: pagedChat });
+				const older = await paging.until("the ordinary connection's older part", () => paging.all.find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some(isTeam)));
+				const first = paging.all.find((line) => line.event === "conversation" && line.id === pagedChat);
+				assert.ok(first.reset === true && !first.items.some(isTeam), `the team result is not in its first part (tail ${tail})`);
+				assert.equal(older.items.find(isTeam).details, null, `an ordinary connection's older part: the entry without the slot (tail ${tail})`);
+			}
+			assert.ok(!JSON.stringify(paging.all.filter((line) => line.id === pagedChat)).includes('"h1"'));
+		} finally {
+			paging.close();
+			rmSync(notTheApp, { force: true });
+		}
+		// An older part read while the app check is held goes without its slot (#1485's second read). If the check then answers
+		// that the connection is the app's, everything it was sent is sent again: from the start, then that part, with its slot,
+		// nothing it had lost. If it answers no, nothing is sent again.
+		for (const isApp of [true, false]) {
+			if (!isApp) writeFileSync(notTheApp, "");
+			writeFileSync(peerHeld, "");
+			const upgrading = await Collecting.connect(child!, teamsHome);
+			try {
+				await upgrading.call("conversation.open", { id: pagedChat, newestFirst: true, tail: true });
+				const askedNow = timesAsked();
+				await upgrading.call("conversation.older", { id: pagedChat });
+				const stripped = await upgrading.until("the older part, its check held", () => upgrading.all.find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some(isTeam)));
+				assert.equal(stripped.items.find(isTeam).details, null, `the check held (the app's: ${isApp}): the older part without the slot`);
+				await until("the check asked", () => timesAsked() > askedNow || undefined, { over: ended });
+				const sentOfIt = (lines: any[]) => lines.filter((line) => line.id === pagedChat && Array.isArray(line.items));
+				const had = new Set(sentOfIt(upgrading.all).flatMap((line) => line.items.map((item: any) => item.id)));
+				const before = upgrading.all.length;
+				rmSync(peerHeld);
+				assert.equal((await upgrading.call("connection.mayAnswer")).mayAnswer, isApp);
+				await upgrading.call("engine.info");
+				if (isApp) {
+					const whole = await upgrading.until("the older part again, whole", () => upgrading.all.slice(before).find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some((item: any) => isTeam(item) && item.details !== null)));
+					assert.deepEqual(whole.items.find(isTeam).details, { handoff: "h1", message: "m1" }, "the app's: the older part again, with its slot");
+					const again = sentOfIt(upgrading.all.slice(before));
+					assert.ok(again[0]?.event === "conversation" && again[0].reset === true, "sent again from the start");
+					const kept = new Set(again.flatMap((line) => line.items.map((item: any) => item.id)));
+					assert.deepEqual([...had].filter((entry) => !kept.has(entry)), [], "nothing it had is lost");
+				} else {
+					assert.deepEqual(sentOfIt(upgrading.all.slice(before)), [], "not the app's: nothing sent again");
+					assert.ok(!JSON.stringify(sentOfIt(upgrading.all)).includes('"h1"'));
+				}
+			} finally {
+				upgrading.close();
+				rmSync(peerHeld, { force: true });
+				rmSync(notTheApp, { force: true });
+			}
+		}
+		step("teams from a phone: a team result in an older part goes without its slot to the phone, asked for, and to an ordinary connection, sent after the first part");
 	} finally {
 		await stopIt();
 		itsServer.close();

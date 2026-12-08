@@ -115,6 +115,7 @@ import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
 import { testSwitch } from "./testswitches.ts";
 import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
+import { type DeviceTarget, deviceSees } from "./teams.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -931,6 +932,142 @@ export const TO_A_DEVICE: ReadonlySet<string> = new Set([
 	"teams",
 ]);
 
+// ---- What teams add to a transcript's entries (projects.md 15.14, iphone.md 4.6, "Transcript entries"; #1485)
+
+/**
+ * The four slots of a transcript entry that teams reserve, each its piece's, where each sits on an item of the
+ * `conversation` and `conversation.older` events (transcript.ts's `Item`): `details` on the result of the tool `team` (9),
+ * `outsideText` (11), `team` on each of `data.items` (12, a wake's) and `data.loop` (22, a wake note's). They are the
+ * person's apps' alone: the Mac's app has them as they are; a local connection the engine does not take for the app's
+ * never has them (`withoutEntryParts`, the client-only envelope conversationevents.ts puts on its feed); and a paired
+ * device has each only through its owner's projection in the list below, applied by `forDevice` before the masks, and
+ * nothing of a slot no piece has registered.
+ */
+export const ENTRY_SLOTS = ["details", "outsideText", "data.items[].team", "data.loop"] as const;
+export type EntrySlot = (typeof ENTRY_SLOTS)[number];
+/**
+ * What a device is sent of one slot's value: built from it field by field, never a spread of it, with every reference it
+ * carries looked up through `sees` (teams.ts's `deviceSees`, projects.md 15.13); undefined leaves the slot out. It is
+ * given its own slot's value alone.
+ */
+export type EntryPartForDevice = (value: unknown, sees: (target: DeviceTarget) => boolean) => unknown;
+export type EntryPart = { slot: EntrySlot; forDevice: EntryPartForDevice };
+
+/** One registration of the list below: slot `slot`, as `forDevice` projects it for a device. */
+export function wireEntryPart(slot: EntrySlot, forDevice: EntryPartForDevice): EntryPart {
+	return { slot, forDevice };
+}
+
+/**
+ * The registrations of `list`, checked: each of a reserved slot, and none twice, since one piece owns each. Anything else
+ * throws, so that the engine stops at its start, as this file loads, rather than one projection silently replacing another.
+ */
+export function checkEntryParts(list: readonly EntryPart[]): ReadonlyMap<EntrySlot, EntryPartForDevice> {
+	const parts = new Map<EntrySlot, EntryPartForDevice>();
+	for (const { slot, forDevice } of list) {
+		if (!(ENTRY_SLOTS as readonly string[]).includes(slot)) throw new Error(`A transcript entry has no slot ${String(slot)} for teams to fill.`);
+		if (parts.has(slot)) throw new Error(`The transcript's slot ${slot} is registered already: one piece owns it.`);
+		if (typeof forDevice !== "function") throw new Error(`The transcript's slot ${slot} is registered with no projection.`);
+		parts.set(slot, forDevice);
+	}
+	return parts;
+}
+
+/**
+ * The protected registration list (projects.md 15.14): one line for each slot, added by the piece that owns it, with its
+ * case in engine/test/devices.ts and a second agent's read. None is registered yet, so a device is sent none of them.
+ */
+const ENTRY_PARTS = checkEntryParts([
+	// Piece 9 (#1379): wireEntryPart("details", …), a `team` result's `details.{handoff,message}`.
+	// Piece 11 (#1381): wireEntryPart("outsideText", …).
+	// Piece 12 (#1382): wireEntryPart("data.items[].team", …).
+	// Piece 22 (#1392): wireEntryPart("data.loop", …).
+]);
+
+/**
+ * Visit each reserved slot item `item` holds, in place: `visit` gives the slot's new value, or undefined to leave it out.
+ * A `team` result left without its `details` has them as null, as a result with none has (transcript.ts). With `write`
+ * false, nothing is changed.
+ */
+function eachEntrySlot(item: Record<string, unknown>, visit: (slot: EntrySlot, value: unknown) => unknown, write = true): void {
+	const put = (on: Record<string, unknown>, key: string, slot: EntrySlot, empty?: null) => {
+		if (!Object.hasOwn(on, key)) return;
+		const value = visit(slot, on[key]);
+		if (!write) return;
+		if (value !== undefined) on[key] = value;
+		else if (empty === null) on[key] = null;
+		else delete on[key];
+	};
+	if (item.kind === "tool" && item.name === "team") put(item, "details", "details", null);
+	put(item, "outsideText", "outsideText");
+	const data = recordOf(item.data);
+	if (data === undefined) return;
+	if (Array.isArray(data.items)) {
+		for (const one of data.items) {
+			const element = recordOf(one);
+			if (element !== undefined) put(element, "team", "data.items[].team");
+		}
+	}
+	put(data, "loop", "data.loop");
+}
+
+/** Whether `item` holds any reserved slot. */
+function holdsEntrySlot(item: Record<string, unknown>): boolean {
+	let holds = false;
+	eachEntrySlot(
+		item,
+		// A `team` result whose details are null already holds nothing to leave out (#1485).
+		(slot, value) => {
+			if (!(slot === "details" && value === null)) holds = true;
+			return undefined;
+		},
+		false,
+	);
+	return holds;
+}
+
+/**
+ * The items of a `conversation` or `conversation.older` event as a device is sent them, in place on a copy of the line,
+ * before the masks: each slot of each entry already there through its registration in `parts`, with `deviceSees`, and left
+ * out where none is registered, its projection says nothing, or it throws. Nothing else of an entry changes.
+ */
+export function entryPartsForDevice(fields: Record<string, unknown>, parts: ReadonlyMap<EntrySlot, EntryPartForDevice> = ENTRY_PARTS): void {
+	if (!Array.isArray(fields.items)) return;
+	for (const one of fields.items) {
+		const item = recordOf(one);
+		if (item === undefined) continue;
+		eachEntrySlot(item, (slot, value) => {
+			const forDevice = parts.get(slot);
+			if (forDevice === undefined) return undefined;
+			try {
+				return forDevice(value, deviceSees);
+			} catch {
+				// Unresolved is unseen: the slot is left out.
+				return undefined;
+			}
+		});
+	}
+}
+
+/**
+ * Item `item` as a local connection the engine does not take for the app's is sent it (the client-only envelope,
+ * projects.md 15.14): without any reserved slot. The item itself where it holds none; else a copy of the item and of
+ * each object on the way to a slot, the rest shared, so that what another connection is sent never changes and a long
+ * entry is not copied whole for each connection.
+ */
+export function withoutEntryParts<T extends object>(item: T): T {
+	const fields = recordOf(item);
+	if (fields === undefined || !holdsEntrySlot(fields)) return item;
+	const copy: Record<string, unknown> = { ...fields };
+	const data = recordOf(fields.data);
+	if (data !== undefined) {
+		const items = Array.isArray(data.items) ? data.items.map((one: unknown) => (recordOf(one) !== undefined && Object.hasOwn(recordOf(one)!, "team") ? { ...recordOf(one)! } : one)) : data.items;
+		copy.data = { ...data, ...(Array.isArray(data.items) ? { items } : {}) };
+	}
+	eachEntrySlot(copy, () => undefined);
+	return copy as T;
+}
+
 /**
  * The answers a device is sent through a projection of their own, by the request that makes them, before the masks:
  * `teams.list`'s through the `teams` event's (projects.md 15.13), and `needs.list`'s items' teams field as the `needs`
@@ -1005,6 +1142,8 @@ export function forDevice(line: string): string | null {
 			if (fields.event === "teams") return JSON.stringify(maskValue({ event: "teams", ...teamsForDevice(fields) }));
 			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
 			teamsFieldsForDevice(fields);
+			// What teams add to a transcript's entries, each slot only through its piece's registration (#1485).
+			if (fields.event === "conversation" || fields.event === "conversation.older") entryPartsForDevice(fields);
 			if (fields.event === "providers") endpointsByName(fields);
 			else if (fields.event === "library") hideLegacySideChatArchive(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
