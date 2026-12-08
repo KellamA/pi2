@@ -2188,8 +2188,17 @@ FEATURES.push((host) => {
 		);
 		app = await start();
 		await app.until("the team", () => app.events.teams.projects[made.id]);
-		// A conversation begun now: the demo model reads its first tools whole (one changed later comes as a removal and an
-		// addition of the same name, which it does not replay in that order).
+		// The conversation told the tool before teams were on, and told again now (#1479): the changed declaration comes as
+		// one system message that removes the name and adds it again, and the demo model replays it in that order, so the
+		// tool is there, once, in its latest form.
+		await app.call("conversation.open", { id: conv });
+		const changed = await app.answer(conv, "/system full");
+		assert.ok(changed.startsWith("FULL\n"), changed.slice(0, 200));
+		const declarations = (JSON.parse(changed.slice(5)).tools ?? []) as any[];
+		assert.match(JSON.stringify(declarations.find((tool) => tool.name === "work") ?? null), /the test's team variant/, `a tool changed since the conversation was told it is told in its latest form: ${declarations.map((tool) => tool.name).join(", ")}`);
+		assert.equal(declarations.filter((tool) => tool.name === "work").length, 1, "and once");
+		step("/system full: a tool removed and added again under the same name in one system message is there, in its latest form (#1479)");
+		// A conversation begun now: the demo model reads its first tools whole.
 		const { id: fresh } = await app.call("conversation.create", { agentId: forge });
 		await app.call("conversation.open", { id: fresh });
 		const teamed = await app.told(fresh);

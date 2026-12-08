@@ -487,8 +487,10 @@ function demoProvider(): Provider {
 					].join(" "),
 				);
 				for (const [key, value] of Object.entries(message.sections ?? {})) value === null ? sections.delete(key) : sections.set(key, value);
-				for (const added of message.toolsAdded ?? []) offered.set(added.name, added);
+				// Removals first: a changed declaration comes as one message that removes a name and adds it again, so the
+				// order they are replayed in decides whether the tool is there at all (#1479).
 				for (const removed of message.toolsRemoved ?? []) offered.delete(removed.name);
+				for (const added of message.toolsAdded ?? []) offered.set(added.name, added);
 			}
 			const asked = prompt.slice(8).trim();
 			if (asked === "history") {
