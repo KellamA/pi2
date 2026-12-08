@@ -2320,6 +2320,8 @@ FEATURES.push((host, engine) => {
 		const ac = (await op("make", { team: { ...record(), id: under, lead: api, above: team, folder: undefined } })) as number;
 		await app.open(ac);
 		await app.until("its lead row", () => app.row(ac)?.lead?.current === true, SOON);
+		// A team beside them that stays, so that teams stay on for the project.
+		await op("make", { team: { ...record(), id: `t-${randomUUID()}`, lead: pixel, folder: undefined } });
 		await op("set", { teamId: team, fields: { removedAt: Date.now() } });
 		await app.until("no lead any more", () => app.row(ac) !== undefined && !("lead" in app.row(ac)) && !("team" in app.row(ac)) && !("lead" in app.state(ac)), SOON);
 		// Its lead deleted for good, which a removed team's may be: still a team not there, never its lead's words.
