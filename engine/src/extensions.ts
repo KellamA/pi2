@@ -50,7 +50,7 @@ import { unlessMessaged } from "./heed.ts";
 import { handOffWords, reportRun, waitForRun } from "./reports.ts";
 import { watch } from "./wakes.ts";
 import { PERMISSION_CHANGED, PROJECT_DELETED, projectDeleted, projectOf, requireSwitch, type Start, startWithRefusal, type SwitchPermission } from "./projects.ts";
-import { checkDelegateIn, delegateAgentNamed, type DelegateGate, delegateSwitchSite, delegateTeamHint } from "./projectagents.ts";
+import { checkDelegateIn, delegateAgentNamed, type DelegateGate, delegatePlacementRefusal, delegateSwitchSite, delegateTeamHint } from "./projectagents.ts";
 import { admit, limitRefusal } from "./projectlimits.ts";
 import { createDelegateChild, holdDelegateIn } from "./projectlimitstarts.ts";
 import { teamsOn } from "./teams.ts";
@@ -60,6 +60,7 @@ import { identifyModelCalls, replayModelCalls } from "./modelcalls.ts";
 
 // A refused call run again after a crash must not start the hand-off a second time, even after its card was answered.
 const RefusedStart = defineDoc<{ reason: string | null }>({ kind: "pi2.refusedStart", version: 1, scope: "task", initial: () => ({ reason: null }), checkpointWhen: () => true });
+const DELEGATE_TARGET = "pi2.delegateTarget";
 const DELEGATE_SITE = "pi2.delegateSite";
 const DELEGATE_PERMISSION = "pi2.delegatePermission";
 
@@ -458,11 +459,14 @@ export function pi2Extension(host: Host): Extension {
 				}
 				return answer(args.chat, agent, named, sent, note);
 			}
-			const allowed = await host.delegatesOf(api.conversationId);
-			const target = gate === undefined ? delegateAgentNamed(allowed, args.agent) : host.agent(gate.target);
+			const bound = await api.memo<{ id: string | null }>(DELEGATE_TARGET, context);
+			// Only a call from before target binding can lack this memo. Do not start an explicit worktree on that path.
+			if (bound === undefined && args.worktree !== undefined) return { output: text(PERMISSION_CHANGED), isError: true };
+			const id = bound === undefined ? gate?.target : bound.id;
+			const target = typeof id === "string" ? host.agent(id) : id === null ? undefined : delegateAgentNamed(await host.delegatesOf(api.conversationId), args.agent);
 			if (target === undefined) {
-				if (gate !== undefined) return { output: text(PERMISSION_CHANGED), isError: true };
-				const names = allowed.map((a) => a.name).join(", ");
+				if (typeof id === "string") return { output: text(PERMISSION_CHANGED), isError: true };
+				const names = (await host.delegatesOf(api.conversationId)).map((a) => a.name).join(", ");
 				const reason = names === "" ? "This conversation has no agents to delegate to." : `Unknown agent "${args.agent}". Available: ${names}.`;
 				return { output: text(reason + await delegateTeamHint(parent, args.agent)), isError: true };
 			}
@@ -840,13 +844,12 @@ export function pi2Extension(host: Host): Extension {
 	 * switch `startAgents` is off (docs/projects.md, 8.1 and 8.3), whatever the agent's access or Allow everything (`requireSwitch`). Outside a project, or with the switch on, nothing is asked. A
 	 * call that cannot start anything is not worth a question; the tool explains why itself.
 	 */
-	const approveStart = async (call: ToolHookCall, api: HookApi, context: Context): Promise<{ block: string } | undefined> => {
+	const approveStart = async (call: ToolHookCall, api: HookApi, context: Context, target: AgentProfile | undefined): Promise<{ block: string } | undefined> => {
 		const conversationId = api.conversationId as unknown as number;
 		if (projectDeleted(host.agent(host.meta(api.conversationId)?.agentId)?.projectId)) return { block: PROJECT_DELETED };
 		const args = call.arguments as { agent?: unknown; chat?: unknown; title?: unknown };
 		const title = typeof args.title === "string" ? titleOf(args.title) : undefined;
 		let what: string | undefined;
-		let target: AgentProfile | undefined;
 		if (typeof args.chat === "number") {
 			const meta = host.meta(args.chat as unknown as ConversationId);
 			const agent = host.agentOf(args.chat as unknown as ConversationId);
@@ -856,16 +859,19 @@ export function pi2Extension(host: Host): Extension {
 				target = agent;
 				what = `Continue sub-chat ${args.chat}, “${meta.title}”, with ${agent.name}.`;
 			}
-		} else if (typeof args.agent === "string") {
-			target = delegateAgentNamed(await host.delegatesOf(api.conversationId), args.agent);
-			if (target !== undefined) what = `Start a new sub-chat with ${target.name}${title === undefined ? "" : `, “${title}”`}.`;
+		} else if (target !== undefined) {
+			what = `Start a new sub-chat with ${target.name}${title === undefined ? "" : `, “${title}”`}.`;
 		}
+		if (what === undefined || target === undefined) return undefined;
 		const project = projectOf(conversationId);
-		if (what === undefined || target === undefined || project === undefined) return undefined;
+		const chat = typeof args.chat === "number" ? args.chat : undefined;
+		const refused = await delegatePlacementRefusal(project?.id, conversationId, host.agentOf(api.conversationId)?.id, target.id, chat);
+		if (refused !== undefined) return { block: refused };
+		if (project === undefined) return undefined;
 		const scoped = await teamsOn(project.id);
 		if (scoped) {
 			try {
-				const site = await delegateSwitchSite(project.id, conversationId, target.id, typeof args.chat === "number" ? args.chat : undefined, context);
+				const site = await delegateSwitchSite(project.id, conversationId, target.id, chat, context);
 				// Retain the original site if the task is replayed, never bind its answer to a new placement.
 				const kept = await api.memo(DELEGATE_SITE, site, context);
 				if (JSON.stringify(kept) !== JSON.stringify(site)) return { block: PERMISSION_CHANGED };
@@ -886,14 +892,14 @@ export function pi2Extension(host: Host): Extension {
 	 * a sub-chat of it then really gets, whichever tool starts it (`subChatBranch`, #604).
 	 * Otherwise the person is asked, whatever the file access, since an agent without full access could not do it at all.
 	 */
-	const approveWorktree = async (call: ToolHookCall, api: HookApi, context: Context): Promise<{ block: string } | undefined> => {
+	const approveWorktree = async (call: ToolHookCall, api: HookApi, context: Context, delegateTarget?: AgentProfile): Promise<{ block: string } | undefined> => {
 		const args = call.arguments as { agent?: unknown; worktree?: unknown; from?: unknown; chat?: unknown };
 		// A call that cannot run anyway is not worth a question; the tool explains why itself.
 		if (typeof args.worktree !== "string" || args.worktree.trim() === "" || args.chat !== undefined || typeof args.agent !== "string") return undefined;
 		const meta = host.meta(api.conversationId);
 		if (meta?.access === "full" || meta?.autoApprove?.includes(call.name)) return undefined;
-		const name = args.agent.trim().toLowerCase();
-		const target = (await host.delegatesOf(api.conversationId)).find((a) => a.name.toLowerCase() === name || a.id === args.agent);
+		const agent = args.agent;
+		const target = call.name === "delegate" ? delegateTarget : (await host.delegatesOf(api.conversationId)).find((a) => a.name.toLowerCase() === agent.trim().toLowerCase() || a.id === agent);
 		if (target === undefined || target.worktree === true) return undefined;
 		const from = typeof args.from === "string" && args.from.trim() !== "" ? args.from.trim() : undefined;
 		const decision = await host.inbox.ask(
@@ -1022,7 +1028,17 @@ export function pi2Extension(host: Host): Extension {
 				beforeTool: async (call, api, context) => {
 					await awaitWithContext(host.ready, context);
 					if (call.name === "browser") return approveBrowser(call, api, context);
-					if (call.name === "delegate") return (await approveStart(call, api, context)) ?? approveWorktree(call, api, context);
+					if (call.name === "delegate") {
+						const args = call.arguments as { agent?: unknown; chat?: unknown };
+						let target: AgentProfile | undefined;
+						if (args.chat === undefined && typeof args.agent === "string") {
+							const bound = (await api.memo<{ id: string | null }>(DELEGATE_TARGET, context)) ?? await api.memo(DELEGATE_TARGET, {
+								id: delegateAgentNamed(await host.delegatesOf(api.conversationId), args.agent)?.id ?? null,
+							}, context);
+							if (bound.id !== null) target = host.agent(bound.id);
+						}
+						return (await approveStart(call, api, context, target)) ?? approveWorktree(call, api, context, target);
+					}
 					// `work` `assign` gives its sub-chat a worktree the same way, so the person is asked the same way (#596).
 					if (call.name === "work") return approveWorktree(call, api, context);
 					const meta = host.meta(api.conversationId);

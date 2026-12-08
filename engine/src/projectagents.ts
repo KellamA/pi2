@@ -24,7 +24,7 @@ import type { Engine, Feature, FeatureParts } from "./features.ts";
 import { allProjects, checkSwitchIn, inProject, PERMISSION_CHANGED, PROJECT_ARCHIVED, type Project, projectDeleted, projectOf, switchSiteIn, type SwitchPermission } from "./projects.ts";
 import { changedBy, restoredLine, settingsChanged, settingsLine } from "./settingslog.ts";
 import { type AgentProfile, agentOf, Agents, Library } from "./state.ts";
-import { isWatcher, storedTeamOfAgentIn, teamName, teamOf, teamOfAgent, teamOfConversation, teamsOn } from "./teams.ts";
+import { isWatcher, retainedTeamConversation, retainedTeamConversationIn, teamName, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
 
 /** What `agents.save` refuses for a project agent given a folder that is not its project's (3.3). */
 export const AGENT_IN_FOLDER = "An agent of a project works in the project's folder";
@@ -162,19 +162,40 @@ async function delegateScope(projectId: string, own: AgentProfile | undefined, a
 		await Promise.all(candidates.map(async (id) => {
 			if (agents[id]?.projectId !== projectId || agents[id]?.removedAt !== undefined) return;
 			const placed = await teamOfAgent(id, tx);
-			// A recorded team that no longer stands must not give authority as top in the writing commit.
-			if (placed !== undefined && (tx === undefined || placed === (await storedTeamOfAgentIn(tx, projectId, id) ?? projectId))) members.set(id, placed);
+			if (placed !== undefined) members.set(id, placed);
 		}));
 	}
 	return { projectId, team, lead, blocked, members };
 }
 
+async function delegatePreviewOff(conversationId: number, tx?: Tx): Promise<boolean> {
+	const retained = tx !== undefined ? await retainedTeamConversationIn(tx, conversationId)
+		: wired === undefined ? undefined : await retainedTeamConversation(conversationId, wired.engine.harness());
+	return retained !== undefined && !retained.preview && (retained.lead || retained.lookOver || retained.marked);
+}
+
+/** The retained fences hold even when there is no live team and no team switch receipt. */
+export async function delegatePlacementRefusal(projectId: string | undefined, parent: number, caller: string | undefined, target: string, chat?: number, tx?: Tx): Promise<string | undefined> {
+	if (await delegatePreviewOff(parent, tx) || (chat !== undefined && await delegatePreviewOff(chat, tx))) {
+		return "Teams are off. Turn on the teams preview to write to this conversation.";
+	}
+	if (projectId !== undefined && ((caller !== undefined && await unavailableTeamPlacement(projectId, caller, tx)) || await unavailableTeamPlacement(projectId, target, tx))) {
+		return PERMISSION_CHANGED;
+	}
+	return undefined;
+}
+
 /** Tool offering, its agents section and the call use the same target resolver. */
 export async function delegateTargetsNow(own: AgentProfile | undefined, agents: Record<string, AgentProfile>, conversationId?: number): Promise<AgentProfile[]> {
 	const projectId = conversationId === undefined ? own?.projectId : projectOf(conversationId)?.id;
-	if (projectId === undefined || !await teamsOn(projectId)) return delegateTargets(own, agents, conversationId);
 	try {
-		return delegateTargets(own, agents, conversationId, await delegateScope(projectId, own, agents, conversationId));
+		if (conversationId !== undefined && await delegatePreviewOff(conversationId)) return [];
+		if (projectId === undefined) return delegateTargets(own, agents, conversationId);
+		if (own !== undefined && await unavailableTeamPlacement(projectId, own.id)) return [];
+		const scope = await teamsOn(projectId) ? await delegateScope(projectId, own, agents, conversationId) : undefined;
+		const targets = delegateTargets(own, agents, conversationId, scope);
+		const kept = await Promise.all(targets.map(async (agent) => !await unavailableTeamPlacement(projectId, agent.id)));
+		return targets.filter((_, i) => kept[i]);
 	} catch {
 		// An unreadable membership narrows the offer, not whether a conversation can be made or used.
 		return [];
@@ -192,9 +213,14 @@ export async function delegateTeamHint(conversationId: number, name: string): Pr
 	const projectId = projectOf(conversationId)?.id;
 	if (projectId === undefined || !await teamsOn(projectId)) return "";
 	const target = delegateAgentNamed(Object.values(wired?.engine.agents() ?? {}).filter((agent) => agent.projectId === projectId && agent.removedAt === undefined), name);
-	const team = target === undefined ? undefined : await teamOfAgent(target.id);
-	return target === undefined || team === undefined || team === await teamOf(conversationId)
-		? "" : ` ${target.name} belongs to the ${await teamName(team)} team: message its lead with team.`;
+	if (target === undefined || await unavailableTeamPlacement(projectId, target.id)) return "";
+	const team = await teamOfAgent(target.id);
+	if (team === undefined || team === await teamOf(conversationId)) return "";
+	const record = await teamRecord(team);
+	// Piece 16 writes confirmedName; older records have only the lead's profile name.
+	const nameOfTeam = record !== undefined && "confirmedName" in record && typeof record.confirmedName === "string"
+		? record.confirmedName : await teamName(team);
+	return ` ${target.name} belongs to the ${nameOfTeam} team: message its lead with team.`;
 }
 
 export type DelegateGate = { projectId: string; caller: string; target: string; site: string; team: string; access: string; permission?: SwitchPermission };
@@ -207,6 +233,8 @@ async function delegateSiteIn(tx: Tx, projectId: string, parent: number, target:
 	const own = agentOf(meta, agents);
 	const child = chat === undefined ? undefined : library[String(chat)];
 	if (meta === undefined || own === undefined || meta.parent !== undefined || (chat !== undefined && (child?.projectId !== projectId || agentOf(child, agents)?.id !== target))) throw new Error(PERMISSION_CHANGED);
+	const refused = await delegatePlacementRefusal(projectId, parent, own.id, target, chat, tx);
+	if (refused !== undefined) throw new Error(refused);
 	const candidate = Object.hasOwn(agents, target) ? { [target]: agents[target]! } : {};
 	const scope = await delegateScope(projectId, own, candidate, parent, tx);
 	if (delegateTargets(own, candidate, parent, scope).length === 0) throw new Error(PERMISSION_CHANGED);
@@ -221,9 +249,17 @@ export async function delegateSwitchSite(projectId: string, parent: number, targ
 
 /** Recheck the same standing and the exact switch approval, including a start held by a limit. */
 export async function checkDelegateIn(tx: Tx, parent: number, target: string, chat: number | undefined, call: { task: string; call: string }, gate: DelegateGate | undefined): Promise<void> {
-	const projectId = (await tx.doc(Library)).conversations[String(parent)]?.projectId;
+	const library = (await tx.doc(Library)).conversations;
+	const meta = library[String(parent)];
+	const projectId = meta?.projectId;
 	if (gate === undefined) {
 		if (projectId !== undefined && await teamsOn(projectId, tx)) throw new Error(PERMISSION_CHANGED);
+		const agents = (await tx.doc(Agents)).agents;
+		const caller = agentOf(meta, agents)?.id;
+		const refused = await delegatePlacementRefusal(projectId, parent, caller, target, chat, tx);
+		if (refused !== undefined) throw new Error(refused);
+		const child = chat === undefined ? undefined : agentOf(library[String(chat)], agents);
+		if (child?.projectId !== undefined && child.id !== target && await unavailableTeamPlacement(child.projectId, child.id, tx)) throw new Error(PERMISSION_CHANGED);
 		return;
 	}
 	if (projectId !== gate.projectId || !await teamsOn(projectId, tx)) throw new Error(PERMISSION_CHANGED);

@@ -567,7 +567,10 @@ export async function storedProjectTeamsIn(tx: Tx, projectId: string): Promise<{
 
 /** Recorded membership, even with preview off or the team removed. No entry means top; this read grants no standing. */
 export async function storedTeamOfAgentIn(tx: Tx, projectId: string, agentId: string): Promise<string | undefined> {
-	const doc = await storedIn(tx);
+	return storedTeamOfAgent(await storedIn(tx), projectId, agentId);
+}
+
+function storedTeamOfAgent(doc: TeamsDoc | undefined, projectId: string, agentId: string): string | undefined {
 	const projects = recordOf(recordOf(doc)?.projects);
 	const entry = projects !== undefined && Object.hasOwn(projects, projectId) ? recordOf(projects[projectId]) : undefined;
 	const members = recordOf(entry?.members);
@@ -577,6 +580,13 @@ export async function storedTeamOfAgentIn(tx: Tx, projectId: string, agentId: st
 	const link = members[agentId];
 	if (!isText(link)) throw new Error(STANDING_UNREADABLE);
 	return link;
+}
+
+/** A retained placement whose team is no longer reached from the top never grants top-team standing, even with the preview off. */
+export async function unavailableTeamPlacement(projectId: string, agentId: string, tx?: Tx): Promise<boolean> {
+	const view = await viewOf(tx);
+	const placed = storedTeamOfAgent(view.teams, projectId, agentId);
+	return placed !== undefined && !reached(view, projectId).some((team) => team.id === placed);
 }
 
 /**

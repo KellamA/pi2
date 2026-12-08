@@ -2915,8 +2915,10 @@ FEATURES.push((host, engine) => {
 		await setProject({ withoutAsking: { startAgents: true } });
 		assert.match((await delegateTo(root, "Builder", "Flat as before")).text, /You said: "Flat as before"/);
 		const flatChild = Number(storedKids(root).find(([, meta]) => meta.title === "Flat as before")![0]);
+		const [flatContinued] = await app.tools(root, `/continue ${flatChild}: Flat continue as before`);
+		assert.match(flatContinued.text, /You said: "Flat continue as before"/);
 		assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[dept], undefined, "a flat delegate stores no Teams data");
-		step("5(a): flat delegate works as before, without writing Teams data");
+		step("5(a): a project that never had a team starts and continues sub-chats as before, without writing Teams data");
 		const shopTeam = `t-${randomUUID()}`;
 		const apiTeam = `t-${randomUUID()}`;
 		const local = (await op("make", { team: record({ id: shopTeam, projectId: dept, lead: shopLead, above: dept, folder: undefined }) })) as number;
@@ -3014,9 +3016,24 @@ FEATURES.push((host, engine) => {
 		});
 		await check("Start Anyway refuses a removed team even if no teams remain active", async () => {
 			const held = await limitCard("Team removed while held");
+			await op("set", { teamId: apiTeam, fields: { removedAt: Date.now() } });
 			await op("set", { teamId: shopTeam, fields: { removedAt: Date.now() } });
 			await assert.rejects(startAnyway(held), { message: PERMISSION_CHANGED });
 			assert.ok(!storedKids(local).some(([, meta]) => meta.title === "Team removed while held"));
+		});
+		await setProject({ limits: { dailySpend: null, planShare: null } });
+		await check("after the last team is removed, a fresh start with its retained agent is refused", async () => {
+			const result = await delegateTo(root, "Builder", "Fresh after removal");
+			assert.equal(result.text, 'Unknown agent "Builder". Available: Flatty.');
+			assert.ok(!storedKids(root).some(([, meta]) => meta.title === "Fresh after removal"));
+		});
+		await check("after the last team is removed, its retained caller is offered no targets", async () => {
+			const section = await app.answer(own, "/system agents");
+			assert.doesNotMatch(section, /- (Builder|Flatty):/);
+		});
+		await check("after the last team is removed, a child of its retained agent cannot be continued", async () => {
+			const [result] = await app.tools(root, `/continue ${flatChild}: Continue after removal`);
+			assert.match(result.text, /The project's permission changed/);
 		});
 		assert.deepEqual(failures, []);
 	} finally {
