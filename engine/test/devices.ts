@@ -4443,7 +4443,7 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 		gate,
 		`import { appendFileSync } from "node:fs";
 import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href)};
-FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => void appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n") }));
+FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind, phase) => { if (phase === "accept") appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n"); } }));
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piece 9's tool (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] }));
 FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));

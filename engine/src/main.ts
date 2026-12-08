@@ -51,7 +51,7 @@ import { holdingPlaces } from "./sections.ts";
 import { credentialStore } from "./credentials.ts";
 import { knowStoredSecrets, watchingSecrets } from "./secrets.ts";
 import { type Host, pi2Extension } from "./extensions.ts";
-import { type Engine, FEATURES } from "./features.ts";
+import { type Engine, FEATURES, type FeatureParts } from "./features.ts";
 import { carriedProjectFor } from "./carryover.ts";
 import { duration, noticingRefusals } from "./limitwait.ts";
 import { retryLocalEngine } from "./localrun.ts";
@@ -350,6 +350,7 @@ const engine: Engine = {
 	providersChanged: () => void providersMoved(),
 };
 host.features = FEATURES.map((feature) => feature(host, engine));
+const submitGates = host.features.flatMap((feature) => feature.submitGate === undefined ? [] : [feature.submitGate.bind(feature)]);
 // `read` shrinks a picture larger than the model takes (a Retina screenshot, say) and converts BMP, rather than refusing
 // it. Photon is WebAssembly, so it needs no native module or install script, and runs in a worker that exits when idle.
 const CodingTools = createCodingTools({ images: await createNodePhotonImages() });
@@ -507,21 +508,45 @@ async function forTeams<Agent extends { tools: readonly ToolRegistration[]; call
 
 /**
  * The gates features give on who a `submit` or `continue` to conversation `id` is from (`submitGate`, 15.14; piece 2b
- * makes the seam, piece 10 the rule), as one check to run in the commit that takes the input, or undefined when no
- * feature gives one, so that the input is taken exactly as before. `person`: the app's own connection (`mayAnswer`) or a
- * paired device's session, which says whether its request came through the mailbox.
+ * makes the seam, piece 10 the rule). With a gate, capture the origin once for preflight, acceptance and any queued
+ * input. `person`: the app's own connection (`mayAnswer`) or a paired device's session, which says whether its request
+ * came through the mailbox.
  */
-async function inputGate(client: Client | undefined, id: number, kind: "submit" | "continue"): Promise<((tx: Tx) => Promise<void>) | undefined> {
-	const gates = host.features.filter((feature) => feature.submitGate !== undefined);
-	if (gates.length === 0) return undefined;
-	const from =
+async function inputGate(client: Client | undefined, id: number, kind: "submit" | "continue") {
+	if (submitGates.length === 0) return undefined;
+	const from: InputOrigin =
 		client?.device !== undefined ? { person: true, device: { mailbox: client.device.session === "mailbox" } } : { person: client !== undefined && (await mayAnswer(client)).allowed };
-	return async (tx) => {
-		for (const feature of gates) {
-			const refused = await feature.submitGate!(tx, id, from, kind);
-			if (refused !== undefined) throw new Error(refused);
+	const check = async (tx: Tx, phase: "preflight" | "accept" = "accept") => {
+		for (const gate of submitGates) {
+			const refused = await gate(tx, id, from, kind, phase);
+			if (typeof refused === "string") throw new Error(refused);
 		}
 	};
+	return Object.assign(check, { from });
+}
+
+type InputOrigin = Parameters<NonNullable<FeatureParts["submitGate"]>>[2];
+const unpreparedInputGate = inputGate;
+
+async function preflightInput(...args: Parameters<typeof inputGate>): Promise<typeof inputGate> {
+	const gate = await inputGate(...args);
+	if (gate === undefined) return inputGate;
+	// A successful preflight also rolls back. Only the acceptance commit can keep a gate's writes.
+	const checked = Symbol();
+	try {
+		await harness.commit(async (tx) => { await gate(tx, "preflight"); throw checked; }, context);
+	} catch (error) {
+		if (error !== checked) throw error;
+	}
+	// Keep the origin request-local, and keep the handlers' await at its original site.
+	return async () => gate;
+}
+
+async function checkQueuedInput(tx: Tx, id: ConversationId, origin: InputOrigin | undefined): Promise<boolean> {
+	const from: InputOrigin = origin?.person === true && (origin.device === undefined || typeof origin.device?.mailbox === "boolean")
+		? origin : { person: false };
+	for (const gate of submitGates) if (await gate(tx, id as unknown as number, from, "submit", "queued") !== undefined) return false;
+	return true;
 }
 
 const storage = markStorageCommits(await openNodeSqliteStorage(join(home, "session.sqlite")), log);
@@ -588,6 +613,7 @@ const harness = await Harness.open(
 				// A side chat's question gets its brief in front of it (sidechat.ts, docs/projects.md 6.7); anywhere else, nothing.
 				await placeSideChatInput(tx, id as unknown as number, now);
 			},
+			...(submitGates.length === 0 ? {} : { checkQueuedInput }),
 			retry: {
 				host: (message: Parameters<typeof retryLocalEngine>[0], attempt: number, id: unknown, localRetries = 0, network?: NetworkWait, now = Date.now()) => {
 					const local = retryLocalEngine(message, localRetries, home);
@@ -1468,6 +1494,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		// Attachments can be the whole message.
 		const content = attachments.length > 0 && params.text === undefined ? "" : text(params, "text");
 		if (content.trim() === "" && attachments.length === 0) throw new Error("The message is empty");
+		let inputGate = unpreparedInputGate;
+		if (submitGates.length !== 0) inputGate = await preflightInput(client, conv.id as unknown as number, "submit");
 		// The agent's settings may have changed since this conversation was set up: its model among them, which the check on
 		// pictures goes by.
 		await takeSwitch(conv.id);
@@ -1494,6 +1522,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		const gate = await inputGate(client, conv.id as unknown as number, "submit");
 		// A lead's earlier conversation takes no message, decided in the commit that takes it (orchestrator.ts, 15.11).
 		const fenced = leadFenced(params.id as number);
+		const queuedDraft = gate === undefined ? draft : { ...draft, inputOrigin: gate.from };
 		const submission =
 			tell === undefined && gate === undefined && !fenced
 				? await conv.submit(draft, context)
@@ -1504,10 +1533,10 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 								if (earlier !== undefined) throw new Error(earlier);
 							}
 							await gate?.(tx);
-							if (tell === undefined) return conv.submit(tx, draft);
+							if (tell === undefined) return conv.submit(tx, queuedDraft);
 							// The same request sent again is the same message, told once.
 							const again = draft.requestId === undefined ? undefined : await tx.submissionByRequest(conv.id, draft.requestId);
-							const id = await conv.submit(tx, draft);
+							const id = await conv.submit(tx, queuedDraft);
 							if (again === undefined) await tell(tx, content, attachments.length);
 							return id;
 						}, context),
@@ -1542,6 +1571,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		refuseSideChatMessage(meta);
 		await sideChatReady(meta);
 		if (client.device !== undefined && meta?.sideChat !== undefined && overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
+		let inputGate = unpreparedInputGate;
+		if (submitGates.length !== 0) inputGate = await preflightInput(client, conv.id as unknown as number, "continue");
 		await takeSwitch(conv.id);
 		// A feature's gate on who it is from (`submitGate`), where one is given, in the commit that takes it.
 		const gate = await inputGate(client, conv.id as unknown as number, "continue");

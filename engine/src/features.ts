@@ -266,9 +266,11 @@ export type FeatureParts = {
 	 * connection the engine takes for the app (`mayAnswer`) or a paired device's session, and `device` says which, and
 	 * whether its request came through the mailbox, as the engine knows it, never from the request's parameters. A string
 	 * refuses the input with it; to carry `data` (a limit's reading), throw a `RequestError` (requesterror.ts) instead. As
-	 * every hook in a commit, it has no effect outside it.
+	 * every hook in a commit, it has no effect outside it. Preflight (before model/tool sync) and queued placement are
+	 * read-only: no mutations or table reads. At queued placement a string or `false` holds the item; unexpected throws
+	 * abort the boundary. A queued origin never authorizes a live resume, even if it was live at acceptance.
 	 */
-	submitGate?(tx: Tx, conversationId: number, from: { person: boolean; device?: { mailbox: boolean } }, kind: "submit" | "continue"): Promise<string | undefined>;
+	submitGate?(tx: Tx, conversationId: number, from: { person: boolean; device?: { mailbox: boolean } }, kind: "submit" | "continue", phase: "preflight" | "accept" | "queued"): Promise<string | false | undefined>;
 	/**
 	 * A check inside a fork's own commit (15.9, 15.14): asked by `conversation.fork` (main.ts) in the fork's `init`, against
 	 * the source and the marks as committed there; a string refuses the fork, which then copies nothing. As every hook in
