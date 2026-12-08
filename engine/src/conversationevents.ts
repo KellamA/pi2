@@ -28,6 +28,8 @@ import { type AssistantLike, answeredNeeds, assistantParts, imagesOf, type Item,
 import { type UsageDocShape, type UsageJson, usageTotals } from "./usage.ts";
 import { points, versionsAllowed } from "./versions.ts";
 import { WAKE_ENTRY } from "./wakes.ts";
+import { mayAnswer } from "./mayanswer.ts";
+import { withoutEntryParts } from "./remote.ts";
 import { setupMarkdown } from "./worktrees.ts";
 
 // What this file uses of the running engine, handed over by main.ts once it has them (`wireConversationEvents`).
@@ -166,6 +168,42 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
  */
 async function subscribe(client: Client, id: number, newestFirst = false, tail = false): Promise<void> {
 	if (client.subscriptions.has(id)) return;
+	// What teams add to an entry is the person's apps' alone (remote.ts, `ENTRY_SLOTS`; #1485): a local connection is sent
+	// it only once the engine takes it for the app's (`slotsFor`), and a device's session through its own projection
+	// (remote.ts's `forDevice`). Where the app check is asked for an entry this connection is sent, and answers that it is
+	// the app's, everything it was sent of the conversation is sent again, whole, once (`sendAgain`).
+	let sentAgain = false;
+	const itemOf = (entry: EntryRecord) => {
+		const item = toItem(entry);
+		if (item === undefined || client.device !== undefined) return item;
+		return slotsFor(client, item, (asked) => {
+			if (sentAgain) return;
+			sentAgain = true;
+			asked
+				.then((app) => (app && client.subscriptions.get(id) === subscription && !client.socket.destroyed ? sendAgain() : undefined))
+				.catch((error) => log("could not send conversation", id, "again whole:", error instanceof Error ? error.message : error));
+		});
+	};
+	/** The oldest entry a read of older entries sent of this list (`readOlder`), which `sendAgain` sends again down to. */
+	let oldestRead: number | undefined;
+	/**
+	 * The list sent again from the start, then what reads of older entries had sent of it, down to the oldest of them, once
+	 * the list's own parts have gone: so the app, which starts over on a reset, keeps every page it had (#1485).
+	 */
+	const sendAgain = async () => {
+		const down = oldestRead;
+		lastSent = undefined;
+		push();
+		const list = lists;
+		while (down !== undefined && list === lists && client.subscriptions.get(id) === subscription && !client.socket.destroyed) {
+			if (older.length > 0 || sending !== undefined || reading !== undefined) {
+				await new Promise((resolve) => setImmediate(resolve));
+				continue;
+			}
+			if (below === undefined || Number(below) < down) break;
+			await readOlder();
+		}
+	};
 	let watch: Awaited<ReturnType<Conversation["watch"]>> | undefined;
 	let view: ConversationView | undefined;
 	/** The conversation `view` is of: the chat's version shown, whose own history the older entries are read from. */
@@ -204,7 +242,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const reset = lastSent === undefined || index === -1;
 		const fresh = reset ? view.entries : view.entries.slice(index + 1);
 		if (view.entries.length > 0) lastSent = view.entries.at(-1)!.id;
-		const items = fresh.map(toItem).filter((item) => item !== undefined);
+		const items = fresh.map(itemOf).filter((item) => item !== undefined);
 		const state = stateOf(view, library.conversations[String(id)]);
 		if (reset) {
 			below = view.before;
@@ -242,7 +280,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		const json = new ItemJSON<Item>();
 		const read = olderPart(
 			(cursor) => conv.entries({ maxEntryId: from, order: "descending" }, 100, cursor as never, context),
-			toItem,
+			itemOf,
 			json.size,
 			OLDER_BYTES,
 		);
@@ -253,6 +291,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 			if (list !== lists || client.subscriptions.get(id) !== subscription) return { more: below !== undefined };
 			below = part.next;
 			const more = below !== undefined;
+			for (const item of part.items) oldestRead = Math.min(oldestRead ?? item.id, item.id);
 			if (!client.socket.destroyed) client.socket.write(`${json.line({ event: "conversation.older", id, earlier: 0, more }, part.items)}\n`);
 			return { more };
 		} finally {
@@ -282,6 +321,7 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		view = next.value;
 		source = conv;
 		lastSent = undefined;
+		oldestRead = undefined;
 		push();
 		next.start(async (call) => {
 			if (call.kind !== "value" || watch !== next) return;
@@ -300,6 +340,52 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 		if (client.subscriptions.get(id) === subscription) client.subscriptions.delete(id);
 		throw error;
 	}
+}
+
+/**
+ * Whether local connection `client` is sent the slots teams add to an entry as they are (#1485): only the app's own
+ * (`mayAnswer`). Asked once a connection, and only when an entry holding a slot is about to be sent to it, so that no
+ * open or export of anything else waits on the app check; `known` is undefined until it answers, and what cannot be
+ * told is no.
+ */
+const slotVerdicts = new WeakMap<Client, { known?: boolean; asked: Promise<boolean> }>();
+
+function slotVerdict(client: Client): { known?: boolean; asked: Promise<boolean> } {
+	const found = slotVerdicts.get(client);
+	if (found !== undefined) return found;
+	const verdict: { known?: boolean; asked: Promise<boolean> } = { asked: Promise.resolve(false) };
+	verdict.asked = mayAnswer(client).then(
+		(answer) => (verdict.known = answer.allowed === true),
+		() => (verdict.known = false),
+	);
+	slotVerdicts.set(client, verdict);
+	return verdict;
+}
+
+/**
+ * Item `item` as local connection `client` is sent it now: whole where it holds no slot teams add, or the connection is
+ * known to be the app's; else without them (`withoutEntryParts`), failing closed while the app check is still asked, and
+ * `asking` is told of that check.
+ */
+function slotsFor<T extends object>(client: Client, item: T, asking?: (asked: Promise<boolean>) => void): T {
+	const without = withoutEntryParts(item);
+	if (without === item) return item;
+	const verdict = slotVerdict(client);
+	if (verdict.known === true) return item;
+	if (verdict.known === undefined) asking?.(verdict.asked);
+	return without;
+}
+
+/**
+ * The items of an export as `client` is given them, in place (#1485): the slots teams add only to the app's own
+ * connection, as the feeds have them (`slotsFor`), its check waited for here only where an item holds one; never to a
+ * device's session, whose answer no projection reads, nor to a request with no connection.
+ */
+async function exportedItems(client: Client | undefined, items: Item[]): Promise<void> {
+	if (!items.some((item) => withoutEntryParts(item) !== item)) return;
+	const whole = client !== undefined && client.device === undefined && (await slotVerdict(client).asked);
+	if (whole) return;
+	for (let at = 0; at < items.length; at++) items[at] = withoutEntryParts(items[at]!);
 }
 
 /** The most characters of entries one search from a paired device looks at, masked or not: masked all, some 0.3 s. */
@@ -425,6 +511,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 			cursor = (batch as { next?: unknown }).next;
 			if (cursor === undefined || batch.items.length === 0) break;
 		}
+		await exportedItems(client, items);
 		if (params.format === "json") return { text: JSON.stringify({ title: meta?.title ?? "", agent: agentOf(meta, agents)?.name ?? null, chat: isChat(meta), exportedAt: new Date().toISOString(), items }, null, 2) };
 		const agentName = agentOf(meta, agents)?.name ?? "Assistant";
 		const fence = "```";

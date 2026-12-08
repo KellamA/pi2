@@ -382,6 +382,8 @@ async function applyRecordedOp(tx: Tx, projectId: string, op: Op): Promise<Op> {
 		await applyOp(tx, projectId, op);
 		return op;
 	}
+	// A device's folder is held here too, as in the op's own `apply` (#1464).
+	await checkDeviceFolder(tx, op.fields);
 	const before = await storedTeamIn(tx, op.teamId);
 	const after = await teamChangeOf(tx, projectId, op);
 	const fields = op.fields.filter((field) => !field.name.startsWith("withoutAsking."));

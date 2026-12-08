@@ -80,7 +80,10 @@ function step(name: string): void {
 {
 	class StandInKeychain extends KeychainObjects {
 		readonly items = new Map<string, Record<string, unknown>>();
+		/** Every account read, in order: what is read apart from what is copied (#1485). */
+		readonly reads: string[] = [];
 		override async read(account: string) {
+			this.reads.push(account);
 			return this.items.has(account) ? structuredClone(this.items.get(account)) : undefined;
 		}
 		override async write(account: string, value: object) {
@@ -115,6 +118,7 @@ function step(name: string): void {
 	variables({} as never, standIn as never, new VariableValues(keychain));
 	keychain.items.set(variablesAccount("forge"), { TOKEN: "left by the deleted Forge" });
 	await copyAgentValues("forge", "copy", ["TOKEN"]);
+	assert.deepEqual([...keychain.reads], [], "no account read where the source's profile marks no value");
 	assert.equal(keychain.items.has(variablesAccount("copy")), false, "nothing copied from an account the source's profile says nothing of");
 	assert.deepEqual(stored.agents.copy.variables, [{ name: "TOKEN", set: false }], "the copy's profile as it was");
 	// The person gives the template its own value: its profile says so, and that value is what is copied.
@@ -122,6 +126,7 @@ function step(name: string): void {
 	stored.agents.forge.variables = [{ name: "TOKEN", set: true }];
 	await copyAgentValues("forge", "copy", ["TOKEN"]);
 	assert.deepEqual(keychain.items.get(variablesAccount("copy")), { TOKEN: "the template's own" });
+	assert.ok(keychain.reads.includes(variablesAccount("forge")), "the source's account read once its profile marks a value");
 	assert.deepEqual(stored.agents.copy.variables, [{ name: "TOKEN", set: true }]);
 	step("a pending copy of an agent's values takes only those its source's profile says it has: none left by a deleted agent of the same id");
 }

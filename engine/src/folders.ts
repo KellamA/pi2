@@ -12,9 +12,9 @@
 //   chat, not deleted), as it works now: set when it was made, or changed in its settings.
 // A deleted project lends none of these, through itself, its agents or its conversations. Never a folder's contents,
 // never a parent of one, never a folder that is not there now, never the data folder or anything in it (pi²'s own
-// worktrees among them) or the scratch folders, nor a folder that holds either (the home folder, `~/Library`, `/`),
-// and never one whose path holds something shaped like a key, which the masks of 5.7 would change (the phone could not
-// send it back). Folders no project has come first, the one used last first; then those of projects, the same way.
+// worktrees among them) or the scratch folders, by the path as used or once links are followed, nor a folder that
+// holds either (the home folder, `~/Library`, `/`), and never one whose path holds something shaped like a key, which
+// the masks of 5.7 would change (the phone could not send it back). Folders no project has come first, the one used last first; then those of projects, the same way.
 // Every string of the answer is masked again on its way to a phone (remote.ts, `forDevice`), as everything sent to one
 // is. The answer a device was sent is kept for that device alone (remote.ts and answers.ts, `offeredToDevice`), and its
 // device row for `projects.create` takes a folder from that phone only by the exact text of one it was offered (4.2):
@@ -59,7 +59,7 @@
 import { constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import type { Client } from "./clients.ts";
 import { commandEnvironment } from "./environment.ts";
@@ -261,13 +261,16 @@ function usedFolders(all: Project[], agents: AgentProfile[], conversations: Reco
  * the real path each folder used had, and the projects by their folders' real paths.
  */
 function chosenFolders(home: string, used: Map<string, number>, projects: Project[]) {
-	const own = [real(home) ?? home, real(scratchRoot(home)) ?? scratchRoot(home)];
+	const given = [home, scratchRoot(home)];
+	const own = [...given, ...given.map((folder) => real(folder) ?? folder)];
 	const byReal = new Map<string, number>();
 	const resolved = new Map<string, string>();
 	for (const [path, at] of used) {
 		const found = real(path);
-		// Never in pi²'s own folders, nor holding one (the home folder, `~/Library`, `/`).
-		if (found === null || own.some((folder) => within(found, folder) || within(folder, found)) || maskKeys(found) !== found) continue;
+		// Never in pi²'s own folders, nor holding one (the home folder, `~/Library`, `/`): by the path as used, and once
+		// links are followed, since a folder in one can be a link out (a managed worktree's subfolder, #1464).
+		const mine = (one: string) => own.some((folder) => within(one, folder) || within(folder, one));
+		if (found === null || mine(path) || mine(resolve(path)) || mine(found) || maskKeys(found) !== found) continue;
 		try {
 			if (!statSync(found).isDirectory()) continue;
 		} catch {
@@ -606,7 +609,7 @@ export function previewCounted(device: string, now = performance.now()): void {
 
 export const folders: Feature = (_host, engine) => {
 	wired = engine;
-	wireOfferedFolder(offeredFolder);
+	wireOfferedFolder(offeredFolder, NOT_OFFERED);
 	wireReadFolderOffers((tx) => offeredIn(tx, engine.home));
 	return {
 		start: async () => keepFolders(engine),
