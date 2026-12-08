@@ -989,12 +989,10 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 	const now = Date.now();
 	const chosen = lead === undefined ? { ...agent, role: "orchestrator" as const, updatedAt: now } : agent;
 	const configured = await host.agentChange(chosen, { subChat: false });
-	// A lead's conversation starts in its team's folder now (decision 9′), as `makeLeadConversation` makes it.
-	const folder = of.team === undefined ? null : await folderNow(of.team);
 	const created = await engine.harness().createConversation(
 		{
 			ownership: { kind: "ownerless" },
-			agent: folder === null ? configured : { ...configured, cwd: folder },
+			agent: configured,
 			init: async (tx, conversation) => {
 				const fresh = conversation as unknown as number;
 				const doc = await tx.doc(Projects);
@@ -1036,6 +1034,10 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 					if (of.team !== undefined && of.bySelf !== undefined && (team.startsFresh?.every !== of.bySelf || team.paused !== undefined)) {
 						throw new Error("This team no longer starts afresh by itself.");
 					}
+					// A lead's conversation starts in its team's folder now (decision 9′), as `makeLeadConversation` makes it: read in
+					// this commit, so that a folder changed meanwhile is the one it gets.
+					const folder = await folderNow(team.id, tx);
+					if (folder !== null) await configure(tx, conversation, { ...configured, cwd: folder });
 					// The old conversation goes to the end of the team's `earlier`, the new one is its current one, pinned to it.
 					await putTeam(tx, { ...team, earlier: before === null ? team.earlier : [...team.earlier, before], conversation: fresh, updatedAt: now });
 					await pinTeamIn(tx, id, fresh, { teamId: team.id });

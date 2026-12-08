@@ -2391,6 +2391,12 @@ FEATURES.push((host, engine) => {
 		// A pin taken away, as a damaged or older store may have it: a lead is still found by its team's record.
 		unpin: async ({ projectId, conversation }) => { await commit(async (tx) => { delete (await tx.doc(Teams)).projects[projectId].conversationTeams[String(conversation)]; }); return null; },
 		earlierNow: async ({ conversation }) => (await earlierLeadNow(conversation)) ?? null,
+		// The team's folder changed, and Start fresh asked at once, before the engine's other readings have caught up.
+		folderThenFresh: async ({ teamId, folder }) => {
+			await commit(async (tx) => { await putTeam(tx, { ...(await storedTeamIn(tx, teamId)), folder }); });
+			const handler = host.features.find((feature) => feature.handlers?.["teams.startFresh"] !== undefined).handlers["teams.startFresh"];
+			return (await handler({ teamId })).conversation;
+		},
 		tick: async ({ now }) => tickFresh(now),
 		armed: async () => nextFreshAt(),
 	};
@@ -2701,6 +2707,14 @@ FEATURES.push((host, engine) => {
 		g.open();
 		b.open();
 		step("4: a lead set to start afresh each day is started at 04:00 by pi², with its line; refused while it waits on the person, tried again each hour, started once it can; no timer without the setting");
+
+		// ---- 4: the folder read in the commit that makes the new conversation
+		const movedFolder = join(shop, "web-moved");
+		mkdirSync(movedFolder);
+		const inMoved = (await op("folderThenFresh", { teamId: team, folder: movedFolder })) as number;
+		await app.open(inMoved);
+		assert.equal(app.state(inMoved).agent.cwd, movedFolder, "the team's folder as the commit held it");
+		step("4: Start fresh puts the new conversation in the team's folder as its own commit reads it, changed just before");
 
 		// ---- With the preview off, what was made stays, and nothing of it is sent, refused or timed here
 		await op("set", { teamId: team, fields: { startsFresh: { every: "day" } } });
