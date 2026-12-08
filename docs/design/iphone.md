@@ -128,6 +128,7 @@ An Apple Watch glance and an iPad layout are left for later, if wanted.
 | Work: the list, a piece of work, giving it to an agent | As it is |
 | A pull request: checks, findings, diff, merge, send back | Another shape: one file's diff at a time, lines wrapped |
 | Agents (of a project), and an agent's page | Another shape: grouped settings |
+| An agent's folders it may read (Read files) | Another shape: the list, a folder removed with a swipe, and Add Folder choosing among the folders the Mac offers; any other folder is added on the Mac (#1464) |
 | Templates | Another shape: listed and edited as agents |
 | Rules, Notes | As it is |
 | Branches and worktrees | As it is |

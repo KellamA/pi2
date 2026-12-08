@@ -14,6 +14,16 @@ import SwiftUI
 enum BoardSample {
     static let asked = ProcessInfo.processInfo.environment["PI2_BOARD_SAMPLE"] != nil
 
+    /// The folders Add Folder offers on an agent's page while samples are asked for, as a Mac would offer them (#1464).
+    static var offeredFolders: [NewProjectFolder]? {
+        guard asked else { return nil }
+        return [
+            NewProjectFolder(path: "/Users/someone/Developer/website", name: "website", where: "~/Developer", repository: "someone/website"),
+            NewProjectFolder(path: "/Users/someone/Documents/Style guide", name: "Style guide", where: "~/Documents"),
+            NewProjectFolder(path: "/Users/someone/Developer/pi2", name: "pi2", where: "~/Developer", project: "pi2", repository: "someone/pi2"),
+        ]
+    }
+
     static func overlay(_ data: inout BoardData) {
         guard asked else { return }
         data.sample = "the branches, a proposed rule, a note an agent wrote, and some agents' marks"
@@ -182,6 +192,14 @@ enum BoardDebugAct {
         guard act != nil else { return }
         await settle()
         if take("new-template") != nil { view.debugNew(data) }
+    }
+
+    /// On an agent's page, under Folders it may read: `add-folder` opens Add Folder, `remove-folder` takes the first off.
+    static func readFolders(open: () -> Void, remove: () -> Void) async {
+        guard act != nil else { return }
+        await settle()
+        if take("add-folder") != nil { open() }
+        if take("remove-folder") != nil { remove() }
     }
 
     static func agent(_ form: BoardAgentForm, _ scroller: ScrollViewProxy) async {

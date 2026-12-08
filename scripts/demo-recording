@@ -256,7 +256,11 @@ async function main() {
 		const recordedAnswers = [{ answer: { method: 'github.diff', params: { projectId: site.id, number }, result: await client.ask('github.diff', { projectId: site.id, number }) } }];
 		// A template copied into Demo site and changed since, so that Update from Template has something to bring.
 		answer('projects.addAgent', { projectId: site.id, template: 'scout' });
-		answer('agents.save', { agent: { id: 'scout', name: 'Scout', description: 'Finds what the others need: sources, figures, and where each came from.' } });
+		// Scout reads files only (Read files), and two folders beside its conversation's own (#1464), for the phone's
+		// Folders it may read to show.
+		const styleGuide = join(data, 'style-guide');
+		mkdirSync(styleGuide, { recursive: true });
+		answer('agents.save', { agent: { id: 'scout', name: 'Scout', description: 'Finds what the others need: sources, figures, and where each came from.', access: 'read', readFolders: [siteFolder, styleGuide] } });
 
 		// The two kinds of card the fill leaves out (engine/scripts/test-copy-project.ts), asked as an orchestrator asks.
 		const projects = latestOf(client, 'projects')?.projects ?? [];
