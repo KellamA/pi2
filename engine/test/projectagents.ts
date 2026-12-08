@@ -14,8 +14,27 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
-import { AGENT_IN_FOLDER, TEMPLATE_DELETED } from "../src/projectagents.ts";
+import { AGENT_IN_FOLDER, type DelegateScope, delegateTargets, TEMPLATE_DELETED } from "../src/projectagents.ts";
 import { PROJECT_ARCHIVED } from "../src/projects.ts";
+import type { AgentProfile } from "../src/state.ts";
+
+// The order in the store is deliberately not the order of creation, or the worker's delegates order.
+{
+	const profiles = Object.fromEntries([
+		["web", "web", 0], ["api", "api", 1], ["late", "web", 6], ["top", "shop", 0], ["top-worker", "shop", 4],
+		["early", "web", 3], ["removed", "web", 2], ["top-first", "shop", 1], ["watch", "watch", 0],
+	].map(([id, _team, createdAt]) => [id, { id, createdAt, projectId: "shop", removedAt: id === "removed" ? 1 : undefined, delegates: ["late", "api", "removed", "early"] }])) as Record<string, AgentProfile>;
+	const members = new Map([["web", "web"], ["api", "api"], ["late", "web"], ["top", "shop"], ["top-worker", "shop"], ["early", "web"], ["removed", "web"], ["top-first", "shop"], ["watch", "watch"]]);
+	const targets = (id: string, scope: Omit<DelegateScope, "projectId" | "members">) => delegateTargets(profiles[id], profiles, undefined, { ...scope, projectId: "shop", members }).map((one) => one.id);
+	assert.deepEqual({
+		orchestrator: targets("top", { team: "shop", lead: true, blocked: false }),
+		lead: targets("web", { team: "web", lead: true, blocked: false }),
+		worker: targets("web", { team: "web", lead: false, blocked: false }),
+		watcher: targets("watch", { team: "watch", lead: true, blocked: true }),
+		flat: delegateTargets(profiles.web, profiles).map((one) => one.id),
+	}, { orchestrator: ["top-first", "top-worker"], lead: ["early", "late"], worker: ["late", "early"], watcher: [], flat: ["late", "api", "early"] });
+	step("delegateTargets: top and lead see their own agents in creation order, own chats see only same-team delegates in their order, watchers see none, and flat is unchanged");
+}
 
 const home = mkdtempSync(join(tmpdir(), "pi2-pagents-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-pagents-work-")));

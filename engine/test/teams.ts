@@ -2370,7 +2370,8 @@ FEATURES.push((host) => {
 		`import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
-import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams } from ${source("teams.ts")};
+import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams, wireWatcher } from ${source("teams.ts")};
+import { wireProjectSpend } from ${source("projectlimits.ts")};
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
 import { Agents, Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
@@ -2379,6 +2380,8 @@ const folder = process.env.LEAD_OPS;
 let driven = null;
 const fileClock = () => { try { return JSON.parse(readFileSync(join(folder, "clock.json"), "utf8")).at; } catch { return null; } };
 wireFreshClock(() => driven ?? fileClock() ?? Date.now());
+let watcher;
+wireWatcher((teamId) => teamId === watcher);
 FEATURES.push((host, engine) => {
 	const commit = (edit) => engine.harness().commit(edit, engine.context());
 	const ops = {
@@ -2428,6 +2431,8 @@ FEATURES.push((host, engine) => {
 		},
 		// An agent's settings naming a folder its project does not have, as they were read before a commit that holds none.
 		agentFolder: async ({ agentId, folder: cwd }) => { await commit(async (tx) => { (await tx.doc(Agents)).agents[agentId].cwd = cwd; }); return null; },
+		watcher: ({ teamId }) => { watcher = teamId; },
+		spend: ({ projectId }) => wireProjectSpend(async (_tx, id) => id === projectId ? 1 : 0),
 		clock: async ({ at }) => { driven = at; return null; },
 		// The clock set and the hour looked at in one step, so that no timer of the engine's looks at it first.
 		tickAt: async ({ at }) => { driven = at; return tickFresh(); },
@@ -2894,6 +2899,126 @@ FEATURES.push((host, engine) => {
 		await assert.rejects(app.call("teams.startFresh", { teamId: team }), { message: `Unknown team: ${team}` });
 		assert.equal((await op("record", { teamId: under })).conversation, ac, "nothing started");
 		step("a team removed, and one under it: neither's conversation is a lead's on library or state, and teams.startFresh answers as for a team not there");
+
+		// ---- Piece 5(a): the same engine fixtures, in a project that has had no team until now.
+		const root = flat.conversation as number;
+		const dept = flat.id as string;
+		const add = async (name: string, delegates: string[] = []) => (await app.call("projects.addAgent", { projectId: dept, agent: { name, delegates, access: "full" } })).id as string;
+		const deptWorker = await add("Builder", [flatAgent]);
+		const ownWorker = await add("Maker", [deptWorker, flatAgent]);
+		const shopLead = await add("Shop Lead", [ownWorker]);
+		const otherLead = await add("API");
+		const setProject = (settings: object) => app.call("projects.set", { id: dept, settings });
+		const delegateTo = (id: number, agent: string, title: string) => app.tools(id, `/tools ${JSON.stringify([{ name: "delegate", arguments: { agent, title, task: title } }])}`).then(([result]) => result);
+		const storedKids = (id: number) => Object.entries(JSON.parse(storedText("pi2.library", leadHome)!).conversations as Record<string, Meta>).filter(([, meta]) => meta.parent === id);
+		await app.open(root);
+		await setProject({ withoutAsking: { startAgents: true } });
+		assert.match((await delegateTo(root, "Builder", "Flat as before")).text, /You said: "Flat as before"/);
+		const flatChild = Number(storedKids(root).find(([, meta]) => meta.title === "Flat as before")![0]);
+		assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[dept], undefined, "a flat delegate stores no Teams data");
+		step("5(a): flat delegate works as before, without writing Teams data");
+		const shopTeam = `t-${randomUUID()}`;
+		const apiTeam = `t-${randomUUID()}`;
+		const local = (await op("make", { team: record({ id: shopTeam, projectId: dept, lead: shopLead, above: dept, folder: undefined }) })) as number;
+		await op("make", { team: record({ id: apiTeam, projectId: dept, lead: otherLead, above: shopTeam, folder: undefined }) });
+		for (const agentId of [deptWorker, ownWorker]) await op("member", { projectId: dept, agentId, teamId: shopTeam });
+		await app.open(local);
+		const { id: own } = await app.call("conversation.create", { agentId: ownWorker });
+		await app.open(own);
+		const switchTo = (value: boolean) => op("set", { teamId: shopTeam, fields: { withoutAsking: allOn({ startAgents: value, passLimits: false }) } });
+		const approvals = () => app.events.inbox?.items?.find((item: any) => item.conversationId === local && item.projectSwitch === "startAgents");
+		const approve = (item: any) => app.call("inbox.decide", { id: item.id, decision: "once" });
+		const switchAsk = (pending: Promise<any>) => Promise.race([app.until("the team's startAgents approval", approvals), pending.then((result) => { throw new Error(`No team switch ask: ${result.text}`); })]);
+		const failures: string[] = [];
+		const check = async (name: string, test: () => Promise<void>) => {
+			try { await test(); step(`5(a): ${name}`); }
+			catch (error) { const line = `${name}: ${(error as Error).message}`; failures.push(line); console.log(`FAIL 5(a): ${line}`); }
+		};
+		await check("a cross-team name is refused with its team's name", async () => {
+			const result = await delegateTo(root, "API", "Not from the top");
+			assert.equal(result.text, 'Unknown agent "API". Available: Flatty. API belongs to the API team: message its lead with team.');
+			assert.ok(!storedKids(root).some(([, meta]) => meta.title === "Not from the top"));
+		});
+		await check("a lead can delegate to its own team's agent even if it does not name it", async () => {
+			assert.match((await delegateTo(local, "Builder", "From our lead")).text, /You said: "From our lead"/);
+		});
+		await check("a worker's out-of-team delegate is not offered", async () => {
+			const section = await app.answer(own, "/system agents");
+			assert.match(section, /- Builder:/);
+			assert.doesNotMatch(section, /- Flatty:/);
+		});
+		await check("a watcher is offered neither delegate nor sub_chats", async () => {
+			await op("watcher", { teamId: shopTeam });
+			try {
+				const { full } = await app.told(local);
+				const names = JSON.parse(full.slice(5)).tools.map((tool: any) => tool.name);
+				assert.ok(!names.includes("delegate") && !names.includes("sub_chats"), JSON.stringify(names));
+			} finally { await op("watcher"); }
+		});
+		await check("a caller cannot continue a sub-chat whose agent is now in another team", async () => {
+			const [result] = await app.tools(root, `/continue ${flatChild}: Not after the move`);
+			assert.match(result.text, /permission changed/);
+		});
+		await switchTo(false);
+		await check("startAgents off in the lead's team asks even with the top on; the child inherits its parent's pin", async () => {
+			const pending = delegateTo(local, "Builder", "Approved by the person");
+			const item = await switchAsk(pending);
+			assert.equal(item.question, "Start a new sub-chat with Builder, “Approved by the person”.");
+			await approve(item);
+			assert.match((await pending).text, /You said: "Approved by the person"/);
+			const [child] = storedKids(local).find(([, meta]) => meta.title === "Approved by the person")!;
+			assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[dept].conversationTeams[child], shopTeam);
+		});
+		await check("a target moved after the switch ask is refused in the writing commit", async () => {
+			const targetMoved = delegateTo(local, "Builder", "Moved while asking");
+			const card = await switchAsk(targetMoved);
+			await op("member", { projectId: dept, agentId: deptWorker, teamId: dept });
+			try {
+				await approve(card);
+				assert.match((await targetMoved).text, /The project's permission changed/);
+				assert.ok(!storedKids(local).some(([, meta]) => meta.title === "Moved while asking"));
+			} finally { await op("member", { projectId: dept, agentId: deptWorker, teamId: shopTeam }); }
+		});
+		await switchTo(true);
+		await check("a switch let through at first must still hold at the write", async () => {
+			await app.call("conversation.configure", { id: local, access: "ask" });
+			try {
+				const args = { agent: "Builder", task: "Switch changed", title: "Switch changed", worktree: "never-made" };
+				const running = app.tools(local, `/tools ${JSON.stringify([{ name: "delegate", arguments: args }])}`);
+				const item = await Promise.race([
+					app.until("the worktree approval after the switch let through", () => app.events.inbox?.items?.find((item: any) => item.conversationId === local && item.question?.startsWith("Make a git worktree"))),
+					running.then(([result]) => { throw new Error(`No worktree approval: ${result.text}`); }),
+				]);
+				await switchTo(false);
+				await approve(item);
+				const [result] = await running;
+				assert.match(result.text, /The project's permission changed/);
+				assert.ok(!storedKids(local).some(([, meta]) => meta.title === "Switch changed"));
+			} finally {
+				await switchTo(true);
+				await app.call("conversation.configure", { id: local, access: "full" });
+			}
+		});
+		await op("spend", { projectId: dept });
+		await setProject({ limits: { dailySpend: 0.01, planShare: null }, withoutAsking: { passLimits: false } });
+		const limitCard = async (title: string) => {
+			assert.match((await delegateTo(local, "Builder", title)).text, /Not started:/);
+			return app.until(`the limit card for ${title}`, () => app.events.needs?.items?.find((item: any) => item.kind === "limit" && item.start.title === title));
+		};
+		const startAnyway = (card: any) => app.call("needs.answer", { id: card.id, answer: { kind: "limit", start: true } });
+		await check("Start Anyway makes the same pinned child", async () => {
+			const card = await limitCard("Held but allowed");
+			await startAnyway(card);
+			const [child] = storedKids(local).find(([, meta]) => meta.title === "Held but allowed")!;
+			assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[dept].conversationTeams[child], shopTeam);
+		});
+		await check("Start Anyway refuses a removed team even if no teams remain active", async () => {
+			const held = await limitCard("Team removed while held");
+			await op("set", { teamId: shopTeam, fields: { removedAt: Date.now() } });
+			await assert.rejects(startAnyway(held), { message: PERMISSION_CHANGED });
+			assert.ok(!storedKids(local).some(([, meta]) => meta.title === "Team removed while held"));
+		});
+		assert.deepEqual(failures, []);
 	} finally {
 		app.close();
 		if (engine !== undefined) await stop(engine);
