@@ -119,9 +119,8 @@ export type AgentSaveOptions = {
 	/** A reach request or Undo already names the exact path the person saw: never resolve it to a new target. */
 	pinnedReadFolders?: boolean;
 	/**
-	 * A duplicate: the agent whose folders it may read it copies, as stored in the copy's own commit, already allowed
-	 * grants even ones missing now, on the Mac or from a phone alike (#1464), so the copy reaches nothing its original
-	 * does not.
+	 * A duplicate: the agent it copies, whose settings, its reach and the folders it may read among them, it takes as stored
+	 * in the copy's own commit, on the Mac or from a phone alike (#1464), so the copy reaches nothing its original does not.
 	 */
 	copyOf?: string;
 	/** A copy: the allowed commands it takes from what it copies. A name already taken then gets " 2", " 3"… */

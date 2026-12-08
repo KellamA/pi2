@@ -16,7 +16,7 @@ import type { Host } from "./extensions.ts";
 import type { AgentSaveOptions, FeatureParts } from "./features.ts";
 import { agents } from "./indexes.ts";
 import { projectAgentFolder } from "./projectagents.ts";
-import { folderOfferedTo } from "./answers.ts";
+import { folderOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
 import { deviceHolds, maskKeys } from "./devices.ts";
 import { checkDeviceReadFolders, copy, deviceActedForIn, pinReadFolders, readFolderOffersIn, readFoldersAdded, readFoldersAsStored, validateReadFolders } from "./reach.ts";
 import { validateReferenceFiles } from "./reference.ts";
@@ -83,6 +83,39 @@ async function checkedIn(ask: (feature: FeatureParts) => Promise<string | undefi
 		const refused = await ask(feature);
 		if (refused !== undefined) throw new Error(refused);
 	}
+}
+
+/**
+ * What a copy takes of its original, as stored in the copy's commit: every setting `agents.save` takes, its reach among
+ * them (access, tools, folders, model, the rest), its folder its project's when it is in one. Not its name, its
+ * allowed commands (taken with it below), its variables and memory switch (their features copy them after), nor Allow
+ * everything or its marks.
+ */
+function copiedSettings(original: AgentProfile, project: string | undefined, id: string): Partial<AgentProfile> {
+	const was: AgentProfile = JSON.parse(JSON.stringify(original));
+	return {
+		description: was.description ?? "",
+		color: was.color ?? "violet",
+		model: was.model ?? null,
+		thinkingLevel: was.thinkingLevel ?? null,
+		instructions: was.instructions ?? "",
+		access: was.access ?? "none",
+		readFolders: was.readFolders ?? [],
+		cwd: project === undefined ? (was.cwd ?? null) : projectAgentFolder(project, undefined),
+		worktree: was.worktree ?? false,
+		setup: was.setup ?? "",
+		delegates: (was.delegates ?? []).filter((other) => other !== id),
+		maxTurns: was.maxTurns ?? null,
+		codeMode: was.codeMode ?? false,
+		mcpServers: was.mcpServers ?? [],
+		files: was.files ?? [],
+		computer: was.computer ?? { enabled: false, apps: [], ask: true, testCopies: false },
+		browser: was.browser ?? { enabled: false, ask: true },
+		schedule: was.schedule ?? { enabled: false },
+		toolsOff: was.toolsOff ?? [],
+		toolsOn: was.toolsOn ?? [],
+		compactionTokens: was.compactionTokens ?? null,
+	};
 }
 
 /**
@@ -188,8 +221,9 @@ async function saveAgentAsWas(
 			agent.name = name;
 			agent.delegates = agent.delegates.filter((other) => other !== id);
 		}
-		// Save never accepts rules from the app. Duplication alone supplies rules from the stored source.
-		const rules: CommandRule[] = JSON.parse(JSON.stringify(copiedRules ?? doc.agents[id]?.commandRules ?? []));
+		// Save never accepts rules from the app. Duplication alone supplies rules, from the source as stored in this commit.
+		const copied = options.copyOf === undefined ? undefined : doc.agents[options.copyOf]?.commandRules;
+		const rules: CommandRule[] = JSON.parse(JSON.stringify(copied ?? copiedRules ?? doc.agents[id]?.commandRules ?? []));
 		// Nor variables: they change through their own requests, and a copy gets theirs from variables.ts.
 		const variables = doc.agents[id]?.variables;
 		// Nor Allow everything, which has its own request; a new agent, a duplicate among them, never has it (#294).
@@ -198,14 +232,20 @@ async function saveAgentAsWas(
 		const stored = doc.agents[id];
 		before = copy(stored);
 		const storedFolders = stored?.readFolders ?? [];
-		// A copy's are its original's as stored now, a phone's copy too (#1464): it reaches nothing the original cannot.
-		const original = options.copyOf === undefined ? undefined : doc.agents[options.copyOf];
-		if (options.copyOf !== undefined && original === undefined) throw new Error(`Unknown agent: ${options.copyOf}`);
+		// A copy takes all of its original's settings as stored in this commit, its folders among them, on the Mac or from a
+		// phone (#1464's security read): it reaches nothing the original cannot. It is in the original's project, and a
+		// team's agent's copy is put in its team by `within` below; an original removed is copied from a phone never.
+		if (options.copyOf !== undefined) {
+			const original = doc.agents[options.copyOf];
+			if (original === undefined || original.projectId !== project) throw new Error(`Unknown agent: ${options.copyOf}`);
+			if (options.device !== undefined && original.removedAt !== undefined) throw new Error(ONLY_ON_THE_MAC);
+			Object.assign(agent, copiedSettings(original, project, id));
+		}
 		// A paired device's list, sent by it or made by its answer or Undo (`actingForDevice`): each folder it adds must be
 		// one the Mac offers now, read from this commit's documents, with the device still in good standing, and nothing
 		// awaited from that check to the write below; a folder it leaves out is removed; one kept stays as stored.
 		const acting = options.device ?? deviceActedForIn(tx);
-		const asSent = acting === undefined || readFolders === undefined
+		const asSent = acting === undefined || readFolders === undefined || options.copyOf !== undefined
 			? undefined
 			: options.device !== undefined ? readFoldersAsStored(storedFolders, readFolders, maskKeys) : readFolders;
 		if (acting !== undefined && asSent !== undefined) {
@@ -217,11 +257,12 @@ async function saveAgentAsWas(
 				checkDeviceReadFolders(adding, { offered, ...(options.device === undefined ? {} : { picked: (path: string) => folderOfferedTo(acting, path) }) });
 			}
 		}
-		agent.readFolders =
-			original !== undefined ? [...(original.readFolders ?? [])]
-			: readFolders === undefined ? copy(storedFolders)
-			: asSent !== undefined ? asSent
-			: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders);
+		if (options.copyOf === undefined) {
+			agent.readFolders =
+				readFolders === undefined ? copy(storedFolders)
+				: asSent !== undefined ? asSent
+				: pinReadFolders(readFolders, storedFolders, options.pinnedReadFolders);
+		}
 		const marks = JSON.parse(
 			JSON.stringify({
 				projectId: stored === undefined ? project : stored.projectId,
@@ -340,6 +381,7 @@ export const agentRequests: Record<string, (params: Params, client?: Client) => 
 			{
 				copiedRules: structuredClone(source.commandRules ?? []),
 				copyOf: sourceId,
+				...(client?.device === undefined ? {} : { device: client.device.id }),
 				...(source.projectId === undefined ? {} : { project: source.projectId }),
 			},
 			// In the copy's own commit: a copy of a team's agent is put in its team there (15.3, T22).

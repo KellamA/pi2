@@ -5152,15 +5152,23 @@ try {
 	const undoGone = await removalOf([originalFolder], "Device folders: remove the one to be gone", goneBeforeTheUndo);
 	rmSync(goneBeforeTheUndo, { recursive: true });
 	const phoneUndoGone = (await ask("changes.undo", { id: undoGone })).error;
-	assert.deepEqual({ phoneReachGone, phoneUndoGone, after: readFolderList() }, {
+	// A copy of an agent removed is not made from a phone; on the Mac it is, as before, and the copy is not removed.
+	await app.call("submit", { id: sideProject.conversation, text: `/tool project_agents ${JSON.stringify({ action: "remove", agent: targetName, why: "Device folders: removed" })}` });
+	await app.until("the agent removed", () => app.events.agents?.agents?.find((a: any) => a.id === folderTarget)?.removedAt !== undefined);
+	const phoneCopyOfRemoved = (await ask("agents.duplicate", { id: folderTarget })).error;
+	const macCopyOfRemoved = (await app.call("agents.duplicate", { id: folderTarget })).id;
+	const macCopy = await app.until("the Mac's copy of the removed agent", () => app.events.agents?.agents?.find((a: any) => a.id === macCopyOfRemoved));
+	assert.deepEqual({ phoneReachGone, phoneUndoGone, after: readFolderList(), phoneCopyOfRemoved, macCopy: [macCopy.removedAt, macCopy.readFolders, macCopy.projectId] }, {
 		phoneReachGone: READ_FOLDER_NOT_OFFERED,
 		phoneUndoGone: READ_FOLDER_NOT_OFFERED,
 		after: [originalFolder],
+		phoneCopyOfRemoved: ONLY_ON_THE_MAC,
+		macCopy: [undefined, [originalFolder], sideProject.id],
 	});
 	for (const name of ["Folder lender", "Gone folder lender", "Composed folder lender", "Per-device lender", "Disk folder lender", "Undo folder lender"]) {
 		await app.call("agents.delete", { id: agentNamed(name).id });
 	}
-	step("from a phone: an agent's request to read a folder allowed, and an Undo that puts one back, only for a folder the Mac offers at the write, in one sentence when the disk changed");
+	step("from a phone: an agent's request to read a folder allowed, and an Undo that puts one back, only for a folder the Mac offers at the write, in one sentence when the disk changed; no copy of a removed agent");
 
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);
