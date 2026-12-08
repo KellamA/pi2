@@ -92,7 +92,7 @@ import { dueForArchive, isArchived, isDeleted, isPutAway, migrateDeleted } from 
 import { versionRequests, Versions } from "./versions.ts";
 import { type Access, ACCESS_LEVELS, type AgentProfile, agentOf, Agents, Inbox, Library, type Meta, type ModelRef, projectFrom, runsAs, starterAgents, takeAgentSwitch } from "./state.ts";
 import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED, projectDeleted, projectOf, Projects, refuseInArchivedProject, refuseStartWith } from "./projects.ts";
-import { earlierLeadIn, leadFenced, orchestratorConversation, placeInput, refuseEarlier, refuseEarlierLead, tellOrchestrator } from "./orchestrator.ts";
+import { earlierLeadIn, leadFenced, oneAtATime, orchestratorConversation, placeInput, refuseEarlier, refuseEarlierLead, tellOrchestrator } from "./orchestrator.ts";
 import {
 	chooseSideChatModel,
 	isOpenSideChat,
@@ -1245,9 +1245,12 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		const instructions = typeof params.instructions === "string" && params.instructions.trim() !== "" ? params.instructions.trim() : undefined;
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
-		// A lead's earlier conversation is read-only: no summary made in it (orchestrator.ts, 15.11).
-		await refuseEarlierLead(params.id as number);
-		await conv.compact(instructions, context);
+		// A lead's earlier conversation is read-only: no summary made in it (orchestrator.ts, 15.11). Checked and admitted
+		// with no lead's Start fresh from it committing between the two (`oneAtATime`).
+		await oneAtATime(params.id as number, async () => {
+			await refuseEarlierLead(params.id as number);
+			await conv.compact(instructions, context);
+		});
 		return {};
 	},
 	"conversation.dismissCompactionError": async (params) => {

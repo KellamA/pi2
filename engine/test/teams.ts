@@ -2401,6 +2401,22 @@ FEATURES.push((host, engine) => {
 			const handler = host.features.find((feature) => feature.handlers?.["teams.startFresh"] !== undefined).handlers["teams.startFresh"];
 			return (await handler({ teamId })).conversation;
 		},
+		// A summary held between its check and its admission (conversation.compact): compact() waits while compact-hold is there,
+		// and says so in compact-held. A stand-in for a slow admission, so that a Start fresh can be asked in between.
+		holdSummaries: async ({ conversation }) => {
+			const proto = Object.getPrototypeOf(await engine.harness().conversation(conversation, engine.context()));
+			if (proto.compact.held === undefined) {
+				const admit = proto.compact;
+				proto.compact = async function (...args) {
+					if (existsSync(join(folder, "compact-hold"))) writeFileSync(join(folder, "compact-held"), "");
+					while (existsSync(join(folder, "compact-hold"))) await new Promise((resolve) => setTimeout(resolve, 20));
+					return admit.apply(this, args);
+				};
+				proto.compact.held = true;
+			}
+			writeFileSync(join(folder, "compact-hold"), "");
+			return null;
+		},
 		clock: async ({ at }) => { driven = at; return null; },
 		// The clock set and the hour looked at in one step, so that no timer of the engine's looks at it first.
 		tickAt: async ({ at }) => { driven = at; return tickFresh(); },
@@ -2479,7 +2495,8 @@ FEATURES.push((host, engine) => {
 	let engine: ChildProcess | undefined;
 	const start = async (preview?: boolean) => {
 		engine = spawn(process.execPath, ["--import", pathToFileURL(preload).href, main], {
-			env: { ...env, PI2_HOME: leadHome, LEAD_OPS: lead3, PI2_WAKES_PER_HOUR: "3" },
+			// The summary gate, closed but for the steps that hold a summary (the demo model then one that thinks).
+			env: { ...env, PI2_HOME: leadHome, LEAD_OPS: lead3, PI2_WAKES_PER_HOUR: "3", PI2_DEMO_COMPACTION_GATE: join(lead3, "summary") },
 			stdio: ["ignore", "ignore", "inherit"],
 		});
 		const connected = await Lead.connect(engine, leadHome);
@@ -2661,6 +2678,51 @@ FEATURES.push((host, engine) => {
 		assert.equal(await op("earlierNow", { conversation: nc }), null, "the current one takes input");
 		assert.equal(app.items(lc).length, inputsBefore, "nothing placed in it");
 		step("1: a lead's earlier conversation refuses submit, steer, continue and a summary in the commit, from its team's record, its pin taken away; Send back's check says so");
+
+		// ---- 3: Start fresh refused while a summary of the lead's current conversation is queued or being made
+		const summaryGate = join(lead3, "summary");
+		const summaryWords = "A summary of this conversation is being made. Let it finish first.";
+		const summaries = () => app.items(nc).filter((item: any) => item.details?.compaction?.trigger === "person").length;
+		const history = async () => {
+			await app.answer(nc, `/compaction-history ${"An old turn to summarize. ".repeat(4_000)}`);
+			await app.answer(nc, "A recent turn.");
+		};
+		await history();
+		writeFileSync(summaryGate, "hold");
+		await app.call("conversation.compact", { id: nc });
+		await app.until("the summary being made", () => existsSync(`${summaryGate}.started`), SOON);
+		await refused(summaryWords);
+		await refused(summaryWords, { teamId: team, conversation: nc, lead: web });
+		rmSync(summaryGate);
+		await app.until("summarised", () => summaries() === 1 && app.state(nc)?.compacting === false, SOON);
+		assert.equal((await op("record", { teamId: team })).conversation, nc, "nothing started");
+		step("3: teams.startFresh refused while a summary of the lead's current conversation is being made");
+
+		// ---- 3: a summary asked for as a Start fresh commits lands in no earlier conversation. The summary is held between its
+		// check and its admission (the test's stand-in), and Start fresh asked meanwhile waits its turn, then is refused, the
+		// summary being made. Without that turn it would commit, and the summary go into what is then an earlier conversation.
+		await history();
+		rmSync(`${summaryGate}.started`);
+		writeFileSync(summaryGate, "hold");
+		await op("holdSummaries", { conversation: nc });
+		const summaryAsked = app.call("conversation.compact", { id: nc }).then(
+			() => "admitted",
+			(error: Error) => error.message,
+		);
+		await app.until("the summary held before its admission", () => existsSync(join(lead3, "compact-held")), SOON);
+		const freshAsked = app.call("teams.startFresh", { teamId: team, conversation: nc, lead: web }).then(
+			(made: any) => made.conversation as number,
+			(error: Error) => error.message,
+		);
+		// Time for a Start fresh that does not wait its turn to commit; one that waits is not answered before the release.
+		await Promise.race([freshAsked, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+		rmSync(join(lead3, "compact-hold"));
+		assert.deepEqual(await Promise.all([summaryAsked, freshAsked]), ["admitted", summaryWords], "the summary admitted while the conversation is current, and Start fresh refused while it is made");
+		assert.equal((await op("record", { teamId: team })).conversation, nc, "nothing started");
+		rmSync(summaryGate);
+		await app.until("summarised again", () => summaries() === 2 && app.state(nc)?.compacting === false, SOON);
+		rmSync(join(lead3, "compact-held"));
+		step("3: a summary asked for while a Start fresh would commit takes its turn: admitted in the current conversation, and the Start fresh refused, never a summary in an earlier conversation");
 
 		// ---- 4: starting afresh by itself, with a driven clock
 		assert.equal(await op("armed"), null, "no team set to: no timer");

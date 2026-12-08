@@ -508,6 +508,30 @@ export async function refuseEarlierLead(conversation: number): Promise<void> {
 	if (refused !== undefined) throw new Error(refused);
 }
 
+/**
+ * One at a time for conversation `conversation`, in this engine: a summary's check that it is no lead's earlier
+ * conversation and the summary's admission (`conversation.compact`, two commits the harness does not let one hold), and
+ * a lead's Start fresh from it, across its commit (15.11). So no Start fresh commits between that check and that
+ * admission; and one that commits after the admission is refused while the summary is queued or being made.
+ */
+export async function oneAtATime<T>(conversation: number, run: () => Promise<T>): Promise<T> {
+	const turn = (turns.get(conversation) ?? Promise.resolve()).then(run);
+	const done = turn.then(
+		() => undefined,
+		() => undefined,
+	);
+	turns.set(conversation, done);
+	try {
+		return await turn;
+	} finally {
+		if (turns.get(conversation) === done) turns.delete(conversation);
+	}
+}
+const turns = new Map<number, Promise<void>>();
+
+/** A lead's Start fresh while a summary of its current conversation is queued or being made (15.11). */
+export const SUMMARY_BEING_MADE = "A summary of this conversation is being made. Let it finish first.";
+
 /** `earlierLeadIn`'s words for conversation `conversation`, read in a commit of its own, or undefined. */
 export async function earlierLeadNow(conversation: number): Promise<string | undefined> {
 	if (engineOf === undefined || !leadFenced(conversation)) return undefined;
@@ -990,7 +1014,7 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 	const now = lead === undefined ? Date.now() : freshClock();
 	const chosen = lead === undefined ? { ...agent, role: "orchestrator" as const, updatedAt: now } : agent;
 	const configured = await host.agentChange(chosen, { subChat: false });
-	const created = await engine.harness().createConversation(
+	const make = () => engine.harness().createConversation(
 		{
 			ownership: { kind: "ownerless" },
 			agent: configured,
@@ -1026,7 +1050,10 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 				if (before !== null) {
 					const queued = (await tx.doc(InboxDoc, before as unknown as ConversationId)).items.some((item) => item.mode !== "write");
 					if (queued) throw new Error("Send or take back your queued message first.");
-					if ((await tx.doc(LiveDoc, before as unknown as ConversationId)).run !== undefined) throw new Error(`${Who} is answering. Let it finish, or stop it, first.`);
+					const live = await tx.doc(LiveDoc, before as unknown as ConversationId);
+					if (live.run !== undefined) throw new Error(`${Who} is answering. Let it finish, or stop it, first.`);
+					// A lead's: nor while a summary of it is queued or being made, which would land in an earlier conversation.
+					if (team !== undefined && (live.compactions?.length ?? 0) > 0) throw new Error(SUMMARY_BEING_MADE);
 				}
 				if (team !== undefined) {
 					if (team.conversation !== old) throw new Error("The team's conversation changed meanwhile. Try again.");
@@ -1094,6 +1121,8 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 		},
 		engine.context(),
 	);
+	// A lead's commit takes its turn with a summary of the conversation it makes an earlier one (`oneAtATime`).
+	const created = lead !== undefined && before !== null ? await oneAtATime(before, make) : await make();
 	const conversation = created.id as unknown as number;
 	await reloadProjects();
 	await reloadWakes();
