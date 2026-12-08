@@ -90,6 +90,8 @@ enum DemoScreens {
             ("Demo site's hub, Work (#688)", .project(site.id, tab: .work)),
             // Nothing is written while no Mac is out of reach: the Outbox is the store's, which the demo never opens.
             ("The Outbox (#692)", .outbox),
+            // The demo starts with teams off (T68): the screen draws nothing of teams, and asks the demo nothing.
+            ("The Teams screen, teams off (#1405)", .teams(project: project.id)),
         ]
     }
 }
@@ -98,7 +100,7 @@ enum DemoScreens {
 /// `everyScreenOpensInTheDemoWithNoSocket` fails until `DemoScreens.all` opens a route of that case.
 enum DemoRoute: String, CaseIterable {
     case home, project, dashboard, conversation, needs, work, pullRequest, board, agent, templates, projectSettings, settings,
-         schedules, usage, conversations, archive, backgroundCommands, newProject, filePreview, outbox
+         schedules, usage, conversations, archive, backgroundCommands, newProject, filePreview, outbox, teams
 
     init(_ route: Route) {
         switch route {
@@ -122,6 +124,7 @@ enum DemoRoute: String, CaseIterable {
         case .newProject: self = .newProject
         case .filePreview: self = .filePreview
         case .outbox: self = .outbox
+        case .teams: self = .teams
         }
     }
 }

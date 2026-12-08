@@ -1,0 +1,332 @@
+
+import EngineKit
+import Foundation
+import PiModels
+import SwiftUI
+import Testing
+import UIKit
+@testable import pi2
+
+/// The phone's scaffold for teams (#1405, docs/iphone-app.md "Teams"): the Teams screen drawn from a `teams` event of the
+/// wire's shape (the Mac's fixture, `app/Sources/pi2-client-check/Fixture/teams.json`), the hub's More row and the
+/// Settings switch, each shown only where the preview is on, and `teams.setPreview` as the switch sends it, captured
+/// through a stand-in transport as `AppCallsTests` captures a screen's requests.
+@MainActor
+@Suite(.serialized)
+struct TeamsScreenTests {
+    static let ids = [
+        "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b", "t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4",
+        "t-fd8f3912-9c17-4679-9ba0-a0e6305f851b", "t-6791e822-9150-4016-9cd5-82d8ca328523",
+    ]
+
+    /// The Mac's fixture's four teams, as the engine sent them: Web (level 1) over Interfaces (2) over Pixel (3), and
+    /// API (1). Only Web's and API's leads have a current conversation.
+    static let teams = [
+        #"{"id":"t-b531621d-f6d3-48d4-8ce2-183ff63edb8b","projectId":"p1","lead":"web","above":"p1","conversation":21,"earlier":[22],"list":"own","withoutAsking":{"startAgents":true,"fileWork":false,"closeWork":true,"makeAgents":true,"addRules":true,"merge":true,"release":true,"passLimits":true,"answerQuestions":true},"madeBy":{"kind":"person"},"createdAt":10,"updatedAt":10,"folder":"/work/shop-web","level":1,"listNow":"pi2:t-b531621d-f6d3-48d4-8ce2-183ff63edb8b","folderNow":"/work/shop-web","effective":{"startAgents":true,"fileWork":false,"closeWork":true,"makeAgents":true,"addRules":true,"merge":false,"release":false,"passLimits":false,"answerQuestions":true},"watcher":null}"#,
+        #"{"id":"t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4","projectId":"p1","lead":"ui","above":"t-b531621d-f6d3-48d4-8ce2-183ff63edb8b","conversation":null,"earlier":[],"list":"above","withoutAsking":{"startAgents":true,"fileWork":true,"closeWork":true,"makeAgents":true,"addRules":true,"merge":true,"release":true,"passLimits":true,"answerQuestions":true},"madeBy":{"kind":"person"},"createdAt":11,"updatedAt":11,"level":2,"listNow":"pi2:t-b531621d-f6d3-48d4-8ce2-183ff63edb8b","folderNow":"/work/shop-web","effective":{"startAgents":true,"fileWork":false,"closeWork":true,"makeAgents":true,"addRules":true,"merge":false,"release":false,"passLimits":false,"answerQuestions":true},"watcher":null}"#,
+        #"{"id":"t-fd8f3912-9c17-4679-9ba0-a0e6305f851b","projectId":"p1","lead":"pixel","above":"t-d91b5e38-f644-4645-ba88-bbc1c6b9c7c4","conversation":null,"earlier":[],"list":{"owner":"acme","name":"pixel"},"withoutAsking":{"startAgents":true,"fileWork":true,"closeWork":true,"makeAgents":true,"addRules":true,"merge":true,"release":true,"passLimits":true,"answerQuestions":false},"madeBy":{"kind":"person"},"createdAt":12,"updatedAt":12,"level":3,"listNow":"gh:acme/pixel","folderNow":"/work/shop-web","effective":{"startAgents":true,"fileWork":false,"closeWork":true,"makeAgents":true,"addRules":true,"merge":false,"release":false,"passLimits":false,"answerQuestions":false},"watcher":null}"#,
+        #"{"id":"t-6791e822-9150-4016-9cd5-82d8ca328523","projectId":"p1","lead":"api","above":"p1","conversation":40,"earlier":[],"list":"above","withoutAsking":{"startAgents":true,"fileWork":true,"closeWork":true,"makeAgents":true,"addRules":true,"merge":true,"release":true,"passLimits":true,"answerQuestions":true},"madeBy":{"kind":"person"},"createdAt":13,"updatedAt":13,"level":1,"listNow":"pi2:p1","folderNow":"/work/shop","effective":{"startAgents":true,"fileWork":true,"closeWork":true,"makeAgents":true,"addRules":true,"merge":false,"release":false,"passLimits":false,"answerQuestions":true},"watcher":null}"#,
+    ]
+
+    static func object(_ json: String) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]) ?? [:]
+    }
+
+    static func line(_ object: [String: Any]) -> String {
+        String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data(), as: UTF8.self)
+    }
+
+    /// A `teams` event: project p1 with `teams` (each changed by `change`, by its index), and p2 with only a removed one.
+    static func event(preview: Bool = true, teams: [Int] = [0, 1, 2, 3], change: (Int, inout [String: Any]) -> Void = { _, _ in }) -> String {
+        guard preview else { return #"{"event":"teams","preview":false,"projects":{}}"# }
+        let rows: [[String: Any]] = teams.map { index in
+            var row = object(Self.teams[index])
+            change(index, &row)
+            return row
+        }
+        var removed = object(Self.teams[3])
+        removed["projectId"] = "p2"
+        removed["removedAt"] = 50
+        let members = Dictionary(uniqueKeysWithValues: rows.map { ($0["lead"] as? String ?? "", $0["id"] as? String ?? "") })
+        return line([
+            "event": "teams", "preview": true,
+            "projects": [
+                "p1": ["depth": 3, "answerQuestions": false, "teams": rows, "members": members],
+                "p2": ["depth": 3, "answerQuestions": false, "teams": [removed], "members": [String: String](), "removed": [removed]],
+            ],
+        ])
+    }
+
+    /// The leads' agents, with no profile for Pixel's: its row is named by its id.
+    static let agents = line(["event": "agents", "agents": [
+        ["web", "Web", "blue"], ["ui", "Interfaces", "teal"], ["api", "API", "orange"],
+    ].map { ["id": $0[0], "name": $0[1], "color": $0[2], "description": "", "instructions": "", "access": "ask", "delegates": [String](), "createdAt": 1, "projectId": "p1"] }])
+
+    /// Web's lead works, a sub-chat of it too, and API's waits; two things need the person in Web's conversation, one in
+    /// API's, and one in a sub-chat, which is not counted on the lead's row.
+    static let activity = #"{"event":"activity","runs":[{"conversationId":21,"rootConversationId":21,"title":"","status":"working","since":1},{"conversationId":40,"rootConversationId":40,"title":"","status":"waiting","since":2},{"conversationId":51,"rootConversationId":21,"title":"","status":"working","since":3}]}"#
+    static let needs = #"{"event":"needs","items":[{"id":"n1","kind":"question","conversationId":21,"rootConversationId":21,"title":"","rootTitle":"","blocking":false,"createdAt":1},{"id":"n2","kind":"decision","conversationId":21,"rootConversationId":21,"title":"","rootTitle":"","blocking":false,"createdAt":2},{"id":"n3","kind":"question","conversationId":40,"rootConversationId":40,"title":"","rootTitle":"","blocking":false,"createdAt":3},{"id":"n4","kind":"question","conversationId":51,"rootConversationId":21,"title":"","rootTitle":"","blocking":true,"createdAt":4}]}"#
+
+    /// A session on the stand-in Mac, connected at home, once `lines` have been taken in.
+    static func session(_ lines: String...) async throws -> (AppSession, TeamsWire) {
+        let wire = TeamsWire()
+        let session = AppSession()
+        session.start(wire, as: .connected(.home))
+        #expect(await Wait.until { session.engine.status == .connected })
+        for line in lines { wire.play(line) }
+        return (session, wire)
+    }
+
+    // MARK: - The Teams screen
+
+    @Test func theScreenDrawsTheTreeAsTheEngineSentIt() async throws {
+        let (session, _) = try await Self.session(Self.agents, Self.activity, Self.needs, Self.event { index, row in
+            if index == 1 { row["paused"] = ["at": 51, "by": "person"] }
+            if index == 2 { row["watcher"] = ["why": ["it has the tool server Mail"]] }
+        })
+        let project = try #require(TeamsShown.project("p1", in: session))
+        let rows = TeamsScreenRow.rows(project, engine: session.engine)
+
+        // The wire's order and levels, never sorted or worked out again: one step in for each level under the top.
+        #expect(rows.map(\.id) == Self.ids)
+        #expect(rows.map(\.indent) == [0, 1, 2, 0])
+        // The lead agent's name, else the id cut to "t-" and six characters; never "Lead".
+        #expect(rows.map(\.name) == ["Web", "Interfaces", "t-fd8f39", "API"])
+        #expect(!rows.contains { $0.name == "Lead" })
+        #expect(rows.map(\.marks) == [[], ["paused"], ["watcher"], []])
+        // T45's order, of what the engine sends today: paused, working, needs you, else asleep (a watcher) or idle.
+        #expect(rows.map(\.state) == ["working", "paused", "asleep", "needs you"])
+        #expect(rows.map(\.activity) == ["1 working", "paused", "asleep", "needs you"])
+        // The count of what needs the person in the lead's conversation, in a badge; none, no badge.
+        #expect(rows.map(\.badge) == [2, nil, nil, 1])
+        // Today's spending waits for `spend`.
+        #expect(rows.allSatisfy { $0.spend == "—" })
+        // A row with a conversation opens it; one without has nothing to open.
+        #expect(rows.map(\.conversation) == [21, nil, nil, 40])
+        #expect(rows.map(\.spoken) == [
+            "Web, Level 1, working, 2 need you, 1 working",
+            "Interfaces, Level 2, paused, 0 need you, 0 working",
+            "t-fd8f39, Level 3, asleep, 0 need you, 0 working, watcher",
+            "API, Level 1, needs you, 1 need you, 0 working",
+        ])
+
+        // A confirmed name goes first; a pause says who paused it; an idle lead with nothing waiting is idle.
+        let named = try await Self.session(Self.agents, Self.event(teams: [0, 1, 3]) { index, row in
+            if index == 0 { row["confirmedName"] = "Web platform" }
+            if index == 1 { row["paused"] = ["at": 51, "by": "all"] }
+        }).0
+        let other = TeamsScreenRow.rows(try #require(TeamsShown.project("p1", in: named)), engine: named.engine)
+        #expect(other.map(\.name) == ["Web platform", "Interfaces", "API"])
+        #expect(other.map(\.state) == ["idle", "paused with all leads", "idle"])
+
+        // Drawn, in the hub's navigation stack.
+        #expect(try await Self.draws(NavigationStack { TeamsView(projectID: "p1") }, session: session))
+    }
+
+    @Test func nothingOfTeamsWithThePreviewOffNoLiveTeamOrAReleaseBuild() async throws {
+        let (session, wire) = try await Self.session(Self.agents, Self.event())
+        #expect(TeamsMoreRow.shows("p1", in: session))
+        #expect(TeamsPreviewSwitch(session: session).shown)
+
+        // A project with no team, and one whose only team was removed.
+        #expect(!TeamsMoreRow.shows("p3", in: session))
+        #expect(!TeamsMoreRow.shows("p2", in: session))
+        #expect(TeamsShown.project("p2", in: session) == nil)
+
+        // A Release build shows nothing of teams, the switch included (T67).
+        #expect(!TeamsMoreRow.shows("p1", in: session, development: false))
+        #expect(!TeamsPreviewSwitch(session: session, development: false).shown)
+        #expect(TeamsShown.event(in: session, development: false) == nil)
+
+        // The preview off: the switch stays, off, and nothing else.
+        wire.play(Self.event(preview: false))
+        #expect(!TeamsMoreRow.shows("p1", in: session))
+        #expect(TeamsShown.project("p1", in: session) == nil)
+        #expect(TeamsPreviewSwitch(session: session).shown && !TeamsPreviewSwitch(session: session).isOn)
+        // An event that is off names no project, but a peer sending one anyway still shows nothing.
+        var off = Self.object(Self.event())
+        off["preview"] = false
+        wire.play(Self.line(off))
+        #expect(!TeamsMoreRow.shows("p1", in: session))
+
+        // A Mac that sends no `teams` event: no switch either.
+        let (older, _) = try await Self.session(Self.agents)
+        #expect(!TeamsPreviewSwitch(session: older).shown)
+        #expect(!TeamsMoreRow.shows("p1", in: older))
+    }
+
+    @Test func theDemoShowsNothingOfTeams() async throws {
+        let transport = try #require(DemoTransport.recorded())
+        transport.world.pace = 0.02
+        let session = AppSession()
+        session.start(transport, as: .demo)
+        #expect(await Wait.until { !session.engine.projects.isEmpty && !session.engine.needs.isEmpty })
+        // T68: it starts with teams off; its teams come with piece 41's recording.
+        #expect(TeamsShown.event(in: session) == nil)
+        #expect(!TeamsPreviewSwitch(session: session).shown)
+        for project in session.engine.projects {
+            #expect(!TeamsMoreRow.shows(project.id, in: session))
+        }
+    }
+
+    // MARK: - The Settings switch
+
+    @Test func theSwitchSendsOnlyAfterItsConfirmationAndReadsTheEvent() async throws {
+        let (session, wire) = try await Self.session(Self.event(preview: false))
+        let control = TeamsPreviewSwitch(session: session)
+        #expect(control.shown && !control.isOn && control.available)
+        // Turning it on widens from a phone: T58's line is under it.
+        #expect(control.widens)
+
+        // Turned on: 28's confirmation, and nothing sent until it is confirmed.
+        let ask = try #require(control.toggled(true))
+        #expect(ask == .turnOn)
+        #expect(ask.title == "Turn On Teams?" && ask.button == "Turn On")
+        #expect(ask.message == "Each project's Orchestrator is offered the team tool, to propose a lead to you. Nothing else changes until you make a lead. Do not open this data folder in a version from before teams: it cannot enforce watcher isolation.")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(wire.sent("teams.setPreview").isEmpty)
+
+        await control.confirmed(ask)
+        let sent = wire.sent("teams.setPreview")
+        #expect(sent.count == 1)
+        #expect(sent.first?.keys.sorted() == ["on"] && sent.first?["on"] as? Bool == true, "exactly { on: true }")
+        // The reply alone changes nothing: the switch reads the event.
+        #expect(!TeamsPreviewSwitch(session: session).isOn)
+        wire.play(Self.event())
+        #expect(TeamsPreviewSwitch(session: session).isOn)
+        #expect(!TeamsPreviewSwitch(session: session).widens)
+
+        // Turned off while leads exist: the count of every lead, and nothing sent until confirmed.
+        let off = try #require(TeamsPreviewSwitch(session: session).toggled(false))
+        #expect(off == .turnOff(leads: 4))
+        #expect(off.title == "Turn Off Teams?" && off.button == "Turn Off")
+        #expect(off.message == "4 leads are paused, their turns and checks stop, and nothing of teams is shown until you turn this on again. They come back paused.")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(wire.sent("teams.setPreview").count == 1)
+        await TeamsPreviewSwitch(session: session).confirmed(off)
+        #expect(wire.sent("teams.setPreview").last?.keys.sorted() == ["on"] && wire.sent("teams.setPreview").last?["on"] as? Bool == false)
+        #expect(TeamsPreviewSwitch(session: session).isOn, "still on until the event says otherwise")
+
+        // Off with no lead: no question, sent at once.
+        wire.play(#"{"event":"teams","preview":true,"projects":{}}"#)
+        #expect(TeamsPreviewSwitch(session: session).toggled(false) == nil)
+        #expect(await Wait.until { wire.sent("teams.setPreview").count == 3 })
+        #expect(wire.sent("teams.setPreview").last?["on"] as? Bool == false)
+    }
+
+    @Test func aRefusalIsShownAsTheEngineWordedIt() async throws {
+        let (session, wire) = try await Self.session(Self.event())
+        let refusal = "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any."
+        wire.refusals["teams.setPreview"] = refusal
+        let control = TeamsPreviewSwitch(session: session)
+        await control.confirmed(try #require(control.toggled(false)))
+        #expect(TeamsPreviewSwitch(session: session).problem == refusal)
+        #expect(TeamsPreviewSwitch(session: session).isOn)
+    }
+
+    @Test func outOfReachTheSwitchNeedsTheMac() async throws {
+        let (session, wire) = try await Self.session(Self.event(preview: false))
+        for connection: AppSession.Connection in [.outOfReach(lastSeen: nil), .connecting] {
+            session.connection = connection
+            let control = TeamsPreviewSwitch(session: session)
+            // Shown from the kept copy, as it was, and unavailable: a request teams add goes only on the live channel.
+            #expect(control.shown && !control.reachable && !control.available)
+            let ask = try #require(control.toggled(true))
+            await control.confirmed(ask)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(wire.sent("teams.setPreview").isEmpty)
+
+        // The kept copy's tree still reads, as every screen reads it out of reach.
+        wire.play(Self.event())
+        #expect(TeamsMoreRow.shows("p1", in: session))
+    }
+
+    // MARK: - Drawing
+
+    /// Draws `view` in a window of a phone's size, and says whether it drew anything: more than one colour.
+    static func draws(_ view: some View, session: AppSession) async throws -> Bool {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        window.rootViewController = UIHostingController(rootView: view.environment(session))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(150))
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        guard let data = image.cgImage?.dataProvider?.data as Data? else { return false }
+        return Set(stride(from: 0, to: data.count, by: 4 * 97).map { data[$0..<min($0 + 3, data.count)] }).count > 1
+    }
+}
+
+/// Pictures of the scaffold for the owner (#1405), into the folder `PI2_SHOTS` names (`TEST_RUNNER_PI2_SHOTS=<folder>`),
+/// drawn with `PairingShots.shoot`: the Teams screen with three leads, one paused and one a watcher; the Settings switch
+/// with its line; both confirmations; and the switch out of reach.
+@MainActor
+@Suite(.serialized, .enabled(if: TestPlaces.shots != nil, "PI2_SHOTS names no folder"))
+struct TeamsScreenShots {
+    @Test func theScaffold() async throws {
+        let (session, _) = try await TeamsScreenTests.session(
+            TeamsScreenTests.agents, TeamsScreenTests.activity, TeamsScreenTests.needs,
+            TeamsScreenTests.event(teams: [0, 1, 2]) { index, row in
+                if index == 1 { row["paused"] = ["at": 51, "by": "person"] }
+                if index == 2 {
+                    row["watcher"] = ["why": ["it has the tool server Mail"]]
+                    row["confirmedName"] = "Feedback"
+                }
+            })
+        try await PairingShots.shoot("teams-screen") {
+            NavigationStack { TeamsView(projectID: "p1") }.environment(session)
+        }
+
+        let (settings, _) = try await TeamsScreenTests.session(TeamsScreenTests.event(preview: false))
+        try await PairingShots.shoot("teams-switch", [.light, .dark]) { Form { TeamsPreviewSection() }.environment(settings) }
+        try await PairingShots.shoot("teams-turn-on", [.light]) { Form { TeamsPreviewSection(asking: .turnOn) }.environment(settings) }
+        try await PairingShots.shoot("teams-turn-off", [.light]) { Form { TeamsPreviewSection(asking: .turnOff(leads: 3)) }.environment(settings) }
+
+        let (refused, wire) = try await TeamsScreenTests.session(TeamsScreenTests.event())
+        wire.refusals["teams.setPreview"] = "Leads cannot be put away in this version, so the teams preview stays on while this Mac has any."
+        let control = TeamsPreviewSwitch(session: refused)
+        await control.confirmed(try #require(control.toggled(false)))
+        try await PairingShots.shoot("teams-switch-refused", [.light]) { Form { TeamsPreviewSection() }.environment(refused) }
+
+        settings.connection = .outOfReach(lastSeen: Date(timeIntervalSinceNow: -40 * 60))
+        try await PairingShots.shoot("teams-switch-out-of-reach", [.light]) { Form { TeamsPreviewSection() }.environment(settings) }
+    }
+}
+
+/// A stand-in for the Mac: keeps every request a screen sends, answers each with `refusals[method]` as the engine's
+/// error or an empty result, and hands the client the lines a test plays as if the engine had sent them.
+@MainActor
+final class TeamsWire: EngineTransport {
+    var refusals: [String: String] = [:]
+    private(set) var requests: [(method: String, params: [String: Any])] = []
+    private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+
+    func sent(_ method: String) -> [[String: Any]] {
+        requests.filter { $0.method == method }.map(\.params)
+    }
+
+    func play(_ line: String) {
+        handler?(.received(Data((line + "\n").utf8)))
+    }
+
+    func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) {
+        self.handler = handler
+        Task { @MainActor [weak self] in self?.handler?(.ready) }
+    }
+
+    func send(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["id"] as? Int, let method = object["method"] as? String else { return }
+        requests.append((method, object["params"] as? [String: Any] ?? [:]))
+        let answer: [String: Any] = refusals[method].map { ["id": id, "error": $0] } ?? ["id": id, "result": [String: Any]()]
+        let line = String(decoding: (try? JSONSerialization.data(withJSONObject: answer)) ?? Data(), as: UTF8.self)
+        Task { @MainActor [weak self] in self?.play(line) }
+    }
+
+    func cancel() { handler = nil }
+}

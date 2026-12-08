@@ -11,6 +11,7 @@ struct HubMoreTab: View {
     var body: some View {
         List {
             Section {
+                TeamsMoreRow(projectID: project.id)
                 row("Agents", icon: "person.2", .board(project: project.id, page: .agents))
                 row("Rules", icon: "list.bullet.rectangle", .board(project: project.id, page: .rules))
                 row("Notes", icon: "note.text", .board(project: project.id, page: .notes))
