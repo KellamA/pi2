@@ -18,13 +18,14 @@
 import { realpathSync } from "node:fs";
 import type { Context } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
+import { isPutAway } from "./archive.ts";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature, FeatureParts } from "./features.ts";
 import { allProjects, checkSwitchIn, inProject, PERMISSION_CHANGED, PROJECT_ARCHIVED, type Project, projectDeleted, projectOf, switchSiteIn, type SwitchPermission } from "./projects.ts";
 import { changedBy, restoredLine, settingsChanged, settingsLine } from "./settingslog.ts";
-import { type AgentProfile, agentOf, Agents, Library, type Meta } from "./state.ts";
-import { isWatcher, retainedTeamConversation, retainedTeamConversationIn, teamName, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
+import { type AgentProfile, agentOf, Agents, Library, type Meta, runsAs } from "./state.ts";
+import { folderNow, isWatcher, leadRefusal, pathOf, retainedTeamConversation, retainedTeamConversationIn, storedTeamIn, storedTeamOfAgentIn, teamName, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
 
 /** What `agents.save` refuses for a project agent given a folder that is not its project's (3.3). */
 export const AGENT_IN_FOLDER = "An agent of a project works in the project's folder";
@@ -168,7 +169,7 @@ async function delegateScope(projectId: string, own: AgentProfile | undefined, a
 	return { projectId, team, lead, blocked, members };
 }
 
-async function delegatePreviewOff(conversationId: number, tx?: Tx): Promise<boolean> {
+async function retainedPreviewOff(conversationId: number, tx?: Tx): Promise<boolean> {
 	const retained = tx !== undefined ? await retainedTeamConversationIn(tx, conversationId)
 		: wired === undefined ? undefined : await retainedTeamConversation(conversationId, wired.engine.harness());
 	return retained !== undefined && !retained.preview && (retained.lead || retained.lookOver || retained.marked);
@@ -181,7 +182,7 @@ export function durableProjectAgentIds(meta: Meta | undefined): string[] {
 
 /** The retained fences hold even when there is no live team and no team switch receipt. */
 export async function delegatePlacementRefusal(projectId: string | undefined, parent: number, callers: readonly string[], target: string, chat?: number, tx?: Tx): Promise<string | undefined> {
-	if (await delegatePreviewOff(parent, tx) || (chat !== undefined && await delegatePreviewOff(chat, tx))) {
+	if (await retainedPreviewOff(parent, tx) || (chat !== undefined && await retainedPreviewOff(chat, tx))) {
 		return "Teams are off. Turn on the teams preview to write to this conversation.";
 	}
 	if (projectId === undefined) return undefined;
@@ -195,7 +196,7 @@ export async function delegatePlacementRefusal(projectId: string | undefined, pa
 export async function delegateTargetsNow(own: AgentProfile | undefined, agents: Record<string, AgentProfile>, conversationId?: number): Promise<AgentProfile[]> {
 	const projectId = conversationId === undefined ? own?.projectId : projectOf(conversationId)?.id;
 	try {
-		if (conversationId !== undefined && await delegatePreviewOff(conversationId)) return [];
+		if (conversationId !== undefined && await retainedPreviewOff(conversationId)) return [];
 		if (projectId === undefined) return delegateTargets(own, agents, conversationId);
 		if (own !== undefined && await unavailableTeamPlacement(projectId, own.id)) return [];
 		const scope = await teamsOn(projectId) ? await delegateScope(projectId, own, agents, conversationId) : undefined;
@@ -273,12 +274,57 @@ export async function checkDelegateIn(tx: Tx, parent: number, target: string, ch
 	await checkSwitchIn(tx, { ...call, conversationId: parent }, "startAgents", gate.permission);
 }
 
-/**
- * The folder a project agent works in, for `agents.save`: its project's, whatever it is sent, and a folder given that is
- * not the project's is refused (3.3). The project's folder is not checked again: one that has gone since is kept.
- */
-export function projectAgentFolder(projectId: string, given: unknown): string | null {
-	const folder = allProjects()[projectId]?.folder ?? null;
+/** Creation order, with removed agents after all agents still in use (15.5 and the flat tool). */
+export function projectAgentOrder(a: AgentProfile, b: AgentProfile): number {
+	return Number(a.removedAt !== undefined) - Number(b.removedAt !== undefined) || a.createdAt - b.createdAt;
+}
+
+/** Current standing for project_agents (15.5). Undefined is the flat tool, not top-team standing. */
+export async function projectAgentsTeam(project: Project, conversation: number, meta: Meta | undefined, agentId: string, tx?: Tx): Promise<string | undefined> {
+	if (await retainedPreviewOff(conversation, tx)) throw new Error("Teams are off. Turn on the teams preview to write to this conversation.");
+	for (const id of durableProjectAgentIds(meta)) {
+		if (await unavailableTeamPlacement(project.id, id, tx)) throw new Error(PERMISSION_CHANGED);
+	}
+	if (!await teamsOn(project.id, tx)) return undefined;
+	const standing = await teamOfConversation(conversation, tx);
+	if (meta?.projectId !== project.id || meta.parent !== undefined || isPutAway(meta) || !standing?.current || await teamOf(conversation, tx) !== standing.team) throw new Error(PERMISSION_CHANGED);
+	if (tx !== undefined && runsAs(meta, (await tx.doc(Agents)).agents) !== agentId) throw new Error(PERMISSION_CHANGED);
+	const readTeam = (id: string) => tx === undefined ? teamRecord(id) : storedTeamIn(tx, id);
+	const team = standing.team;
+	const lead = team === project.id ? project.orchestratorId : (await readTeam(team))?.lead;
+	const path = await pathOf(team, tx);
+	if (lead !== agentId || path[0] !== project.id || await isWatcher(team, tx)) throw new Error(PERMISSION_CHANGED);
+	for (const id of path.slice(1)) {
+		const row = await readTeam(id);
+		if (row?.projectId !== project.id || row.paused !== undefined || row.removedAt !== undefined) throw new Error(PERMISSION_CHANGED);
+	}
+	return team;
+}
+
+/** Kept placements are checked independently of the preview. Current membership uses no conversation pin. */
+export async function onProjectAgentsTeam(project: string, agent: string, team: string | undefined, tx?: Tx): Promise<boolean> {
+	if (await unavailableTeamPlacement(project, agent, tx)) return false;
+	if (team === undefined) return true;
+	return tx === undefined ? await teamOfAgent(agent) === team : (await storedTeamOfAgentIn(tx, project, agent) ?? project) === team;
+}
+
+/** The tool must never edit a standing lead, even one outside the calling team. */
+export async function projectAgentLeadRefusal(agent: AgentProfile, tx: Tx, top: boolean): Promise<string | undefined> {
+	const refused = await leadRefusal(tx, agent.id);
+	if (refused === undefined && !top) return undefined;
+	if (refused !== undefined && !refused.endsWith(" leads a team: remove its team first.")) return refused;
+	return `${agent.name} leads a team: only the person changes or removes a lead.`;
+}
+
+/** A team's folder, including one inherited from above. No override for a flat project or an unavailable placement. */
+export async function projectAgentTeamFolder(projectId: string, agentId: string, tx?: Tx): Promise<string | null | undefined> {
+	if (!await teamsOn(projectId, tx) || await unavailableTeamPlacement(projectId, agentId, tx)) return undefined;
+	const team = await teamOfAgent(agentId, tx);
+	return team === undefined || team === projectId ? undefined : folderNow(team, tx);
+}
+
+/** The folder a project agent works in (3.3, 15.14). As before, a folder that has gone since is kept. */
+export function projectAgentFolder(projectId: string, given: unknown, folder = allProjects()[projectId]?.folder ?? null): string | null {
 	if (given === undefined || given === folder) return folder;
 	if (typeof given === "string" && folder !== null) {
 		try {
@@ -317,6 +363,8 @@ export async function removeAgentIn(tx: Tx, id: string): Promise<void> {
 	const project = allProjects()[agent.projectId];
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${agent.projectId}`);
 	if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+	const leads = await projectAgentLeadRefusal(agent, tx, agent.role === "orchestrator" && await teamsOn(project.id, tx));
+	if (leads !== undefined) throw new Error(leads);
 	if (agent.role === "orchestrator") throw new Error(`${agent.name} is the project's orchestrator. Make another agent the orchestrator first.`);
 	const working = Object.entries(host.conversations()).find(([key, meta]) => meta.deleted !== true && agentOf(meta, agents)?.id === id && host.working(Number(key)));
 	if (working !== undefined) {

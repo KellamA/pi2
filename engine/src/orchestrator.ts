@@ -52,6 +52,8 @@ import {
 	wireFresh,
 	wireLastWords,
 } from "./projects.ts";
+import { projectAgentsTeam } from "./projectagents.ts";
+import { agentsTool } from "./projecttools.ts";
 import { type Report, Reports } from "./reports.ts";
 import {
 	activeIn,
@@ -772,7 +774,8 @@ const SWITCH_WORDS: Record<SwitchName, string> = {
 	release: "release",
 	passLimits: "go past a limit",
 };
-const PROJECT_TOOLS = ["project_agents", "project_settings", "project_rules"];
+const TEAM_AGENT_TOOL = "project_agents";
+const PROJECT_TOOLS = [TEAM_AGENT_TOOL, "project_settings", "project_rules"];
 
 const folderWords = (project: Project) => (project.folder === null ? "with no folder" : `in ${project.folder}`);
 const listWords = (project: Project) => (project.repository === null ? "kept by pi²" : `the issues and pull requests of github.com/${project.repository.owner}/${project.repository.name}`);
@@ -924,7 +927,29 @@ async function teamSection(project: Project, conversation: number, offered: Read
 export const projectPrompt: Feature = (given, engine) => {
 	host = given;
 	engineOf = engine;
+	const agentsTeam = (project: Project, id: number, agentId: string) => projectAgentsTeam(project, id, given.conversations()[String(id)], agentId);
 	return {
+		teamTools: [agentsTool(given, engine, true)],
+		// A lead gets just this one of PROJECT_TOOLS. The changes feature still offers the top's tools in their old order.
+		toolNames: async (_access, agent, where) => {
+			const id = where.conversationId;
+			if (where.subChat || id === undefined || agent === undefined) return [];
+			const project = inProject(id);
+			if (project === undefined || project.conversation === id) return [];
+			try {
+				return (await agentsTeam(project, id, agent.id)) === undefined ? [] : [TEAM_AGENT_TOOL];
+			} catch { return []; }
+		},
+		// A call recovered before the conversation has synced its tools must not keep a previous offer.
+		narrowTools: async (names, id) => {
+			if (!names.includes(TEAM_AGENT_TOOL)) return undefined;
+			const project = inProject(id);
+			if (project === undefined || project.conversation === id) return undefined;
+			try {
+				if (await agentsTeam(project, id, given.agentOf(id as unknown as ConversationId)?.id ?? "") !== undefined) return undefined;
+			} catch { /* No standing. */ }
+			return new Set(names.filter((name) => name !== TEAM_AGENT_TOOL));
+		},
 		sections: [
 			{
 				key: "project",

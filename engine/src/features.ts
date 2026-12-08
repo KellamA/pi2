@@ -125,8 +125,10 @@ export type AgentSaveOptions = {
 	copyOf?: string;
 	/** A copy: the allowed commands it takes from what it copies. A name already taken then gets " 2", " 3"… */
 	copiedRules?: CommandRule[];
-	/** For a new agent: the project it is made in, whose folder it works in. */
+	/** For a new agent: the project it is made in. */
 	project?: string;
+	/** The folder of the team already checked in the commit making a new agent. Not taken from a request. */
+	projectTeamFolder?: string | null;
 	/** Marks of a project agent to set, over what is stored. */
 	marks?: Pick<AgentProfile, "template" | "madeBy">;
 	/** Save in this commit rather than one of its own: a change an agent makes through a tool, recorded with it (changes.ts). */
@@ -142,7 +144,7 @@ export type FeatureParts = {
 	// biome-ignore lint/suspicious/noExplicitAny: tools of any parameter shape
 	wraps?: Wrap<any>[];
 	/** Which of this feature's tools a conversation with this access and agent is given, in a sub-chat or not. `model` is the conversation's own, where it is known. */
-	toolNames?(access: Access, agent: AgentProfile | undefined, where: { subChat: boolean; conversationId?: number; projectId?: string | null; model?: ModelRef | null }): string[];
+	toolNames?(access: Access, agent: AgentProfile | undefined, where: { subChat: boolean; conversationId?: number; projectId?: string | null; model?: ModelRef | null }): string[] | Promise<string[]>;
 	/** Which of this feature's tools a chat (chat.ts) is given, with chat mode's settings as they are now. */
 	chatToolNames?(): string[];
 	/** Which of this feature's tools could do nothing right now, so are offered to no conversation, a chat included. */
