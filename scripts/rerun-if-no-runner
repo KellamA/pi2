@@ -36,7 +36,7 @@ if [[ $event == pull_request ]]; then
 		history=$(list_jobs "$run_path/jobs?filter=all&per_page=100")
 	fi
 	manual=$(printf '%s\n%s\n' "$jobs" "$history" | jq -sr 'add |
-		any(.[]; (.name == "App (build)" or .name == "Engine (type-check and tests)") and
+		any(.[]; (.name == "App (build)" or .name == "App (standalone)" or .name == "Engine (type-check and tests)") and
 			(((.runner_name // "") | ascii_downcase) == "pi2-mini" or
 			any((.labels // [])[]; ascii_downcase == "pi2-mini") or
 			(.conclusion != "skipped" and ((.labels // []) | length == 0))))')
@@ -55,17 +55,49 @@ if ! jq -e 'all(.[]; .status == "completed" and (.id | type == "number"))' <<<"$
 	exit 0
 fi
 failed=$(jq -c '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")]' <<<"$jobs")
-count=$(jq 'length' <<<"$failed")
-((count > 0)) || exit 0
+annotations() {
+	gh api --paginate "$api/check-runs/$(jq -r .id <<<"$1")/annotations?per_page=100"
+}
+missed_hosted() {
+	jq -e '.conclusion == "cancelled" and (.runner_id == 0 or .runner_id == null) and
+		(.runner_name == "" or .runner_name == null) and .steps == []' <<<"$1" >/dev/null &&
+		annotations "$1" | jq -se --arg msg "$HOSTED" 'add | any(.[]; (.message // "") | contains($msg))' >/dev/null
+}
+# A PR result check fails closed on a cancelled producer. Count it as a consequence, not another acquisition miss,
+# only when it names the selected producer and that exact job in THIS attempt meets the usual capacity criterion.
+# Don't accept a reporter's annotation as evidence of the producer's reason for cancellation.
+missed_dependency() {
+	[[ $event == pull_request ]] || return 1
+	local name standalone key notes id source
+	name=$(jq -er 'select(.conclusion == "failure") | .name' <<<"$1") || return 1
+	case $name in
+		'App (build)') standalone='App (standalone)'; key=app ;;
+		'Relay (protocol test)') standalone='Relay protocol (standalone)'; key=relay-protocol ;;
+		*) return 1 ;;
+	esac
+	jq -e '[.steps[] | select(.conclusion == "failure") | .name] == ["Report the selected CI result"]' <<<"$1" >/dev/null || return 1
+	notes=$(annotations "$1") || return 1
+	# The runner adds its own annotation for the reporter's exit 1. Other failures still make the result ambiguous.
+	id=$(jq -ser --arg check "CI result source: $key (cancelled)" '
+		add | [.[] | select(.annotation_level == "failure") | .message |
+		select(. != "Process completed with exit code 1.")] |
+		if . == [$check] then "standalone"
+		elif . == ["CI result source: app-relay (cancelled)"] then "paired"
+		else empty end' <<<"$notes") || return 1
+	[[ $id == standalone ]] || standalone='App + Relay (hosted)'
+	source=$(jq -ce --arg name "$standalone" '[.[] | select(.name == $name)] | select(length == 1) | .[0]' <<<"$jobs") || return 1
+	missed_hosted "$source"
+}
+count=0
 while IFS= read -r job; do
-	if ! jq -e '.conclusion == "cancelled" and (.runner_id == 0 or .runner_id == null) and
-		(.runner_name == "" or .runner_name == null) and .steps == []' <<<"$job" >/dev/null ||
-		! gh api --paginate "$api/check-runs/$(jq -r .id <<<"$job")/annotations?per_page=100" |
-			jq -se --arg msg "$HOSTED" 'add | any(.[]; (.message // "") | contains($msg))' >/dev/null; then
+	if missed_hosted "$job"; then
+		count=$((count + 1))
+	elif ! missed_dependency "$job"; then
 		echo 'Not every failed job ended for want of a hosted runner: leaving the failed checks alone.'
 		exit 0
 	fi
 done < <(jq -c '.[]' <<<"$failed")
+((count > 0)) || exit 0
 
 # Running an old run again could cancel a newer one. The last read narrows the race on #245's existing run-ID
 # endpoint, but isn't a compare-and-set; the mini path never reaches this endpoint.

@@ -149,3 +149,53 @@ fixture('dry run has no writes', { jobs: [hosted] }, { dry: true, output: /Would
 fixture('a self-hosted miss is never mistaken for a hosted miss', {
 	jobs: [{ ...missed, name: 'Relay (protocol test)' }], annotations: { 2: [annotation(missedMini)] },
 });
+
+const pair = { ...hosted, name: 'App + Relay (hosted)' };
+const resultStep = { name: 'Report the selected CI result', status: 'completed', conclusion: 'failure' };
+const appResult = { ...app, id: 5, labels: ['ubuntu-latest'], runner_name: 'GitHub Actions', steps: [resultStep] };
+const relayResult = { ...appResult, id: 6, name: 'Relay (protocol test)' };
+const sourceNote = (source, result = 'cancelled') => annotation(`CI result source: ${source} (${result})`);
+// GitHub's runner annotates the reporter's exit 1 in addition to the reporter's own error.
+const reporterNotes = source => [sourceNote(source), annotation('Process completed with exit code 1.')];
+const pairedNotes = { 4: [annotation(missedHosted)], 5: reporterNotes('app-relay'), 6: reporterNotes('app-relay') };
+const pairedMiss = { jobs: [appResult, relayResult, pair], annotations: pairedNotes };
+const refused = { output: /^Not every failed job ended for want of a hosted runner/m };
+fixture('an unacquired hosted pair retries even though both required reporters failed', pairedMiss, { post: true });
+fixture('a hosted retry counts the producer, not its two failed reporters', pairedMiss, {
+	dry: true, output: /Would rerun 1 checks that no hosted runner took/,
+});
+for (const [work, key, reporter] of [
+	['App (standalone)', 'app', appResult], ['Relay protocol (standalone)', 'relay-protocol', relayResult],
+]) {
+	fixture(`unacquired ${work} retries with its failed reporter`, {
+		jobs: [{ ...hosted, name: work }, reporter],
+		annotations: { 4: [annotation(missedHosted)], [reporter.id]: reporterNotes(key) },
+	}, { post: true });
+}
+fixture('the paired controller leaves ordinary build/test failures alone', {
+	...pairedMiss, jobs: [appResult, relayResult, { ...pair, conclusion: 'failure', runner_id: 42, steps: [resultStep] }],
+}, refused);
+fixture('a reporter is not evidence of a hosted capacity miss', {
+	...pairedMiss, annotations: { ...pairedNotes, 4: [annotation(missedMini)] },
+}, refused);
+fixture('a reporter for the other shape is not excused by an unacquired pair', {
+	...pairedMiss, annotations: { ...pairedNotes, 5: [sourceNote('app')] },
+}, refused);
+fixture('two source annotations on one reporter fail closed', {
+	...pairedMiss, annotations: { ...pairedNotes, 5: [sourceNote('app-relay'), sourceNote('app')] },
+}, refused);
+fixture('a reporter with no failure in its result step is not excused', {
+	...pairedMiss, jobs: [pair, { ...appResult, steps: [{ ...resultStep, conclusion: 'success' }] }],
+}, refused);
+fixture('a reporter with another failed step is not excused', {
+	...pairedMiss, jobs: [pair, { ...appResult, steps: [resultStep, { ...resultStep, name: 'Complete job' }] }],
+}, refused);
+fixture('a reporter with another failure annotation is not excused', {
+	...pairedMiss, annotations: { ...pairedNotes, 5: [...pairedNotes[5], annotation('The runner lost communication.')] },
+}, refused);
+fixture('an earlier attempt’s unacquired producer cannot explain the latest result failure', {
+	...pairedMiss, run: { ...run, run_attempt: 2 }, jobs: [appResult], history: [[pair], [appResult]],
+}, refused);
+fixture('an earlier standalone App run on the mini still blocks hosted retry', {
+	...pairedMiss, run: { ...run, run_attempt: 2 }, history: [[{ ...app, name: 'App (standalone)' }], pairedMiss.jobs],
+}, manual);

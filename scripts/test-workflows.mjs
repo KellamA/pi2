@@ -101,6 +101,7 @@
 //   `permissions:` is read from the schema of GitHub's workflow parser (actions/languageservices, workflow-v1.0.json),
 //   which has no empty value among its forms, so GitHub would refuse the workflow; that was not tried either (#1186).
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
@@ -2994,7 +2995,7 @@ test('every action is pinned to a full commit, with its version beside it', () =
  * fails until its number here is raised in the same change, where a reviewer reads why; a job not listed may have at most
  * the longest of its workflow's. Every job says how long, since a job with none waits six hours, GitHub's default. */
 const TIMEOUT_CEILINGS = {
-	'ci.yml': { changes: 5, engine: 20, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, iphone: 60 },
+	'ci.yml': { changes: 5, engine: 20, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, 'app-relay': 75, 'app-result': 5, 'relay-result': 5, iphone: 60 },
 	'release.yml': { test: 30, release: 60, draft: 10 },
 };
 
@@ -3030,7 +3031,7 @@ for (const [what, workflow, change, expect] of [
 	['the signing job given an hour more', 'release.yml', text => text.replace(/^ {4}timeout-minutes: 60$/m, () => '    timeout-minutes: 120'), /release\.yml:\d+: timeout-minutes: 120: the job release may wait 120 minutes, more than the 60/],
 	['the draft without a limit', 'release.yml', text => text.replace(/^ {4}timeout-minutes: 10\n( {4}permissions:\n {6}contents: write)/m, (_, rest) => rest), /release\.yml: the job draft has no timeout-minutes/],
 	['a limit from a variable', 'release.yml', text => text.replace(/^ {4}timeout-minutes: 30$/m, () => '    timeout-minutes: ${{ fromJSON(vars.T) }}'), /release\.yml:\d+: timeout-minutes: \$\{\{ fromJSON\(vars\.T\) \}\}: not a number of minutes/],
-	['a new job longer than any of its workflow', 'ci.yml', text => `${text.replace(/\n*$/, '')}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 90\n    steps:\n      - run: true\n`, /ci\.yml:\d+: timeout-minutes: 90: the job extra may wait 90 minutes, more than the 60/],
+	['a new job longer than any of its workflow', 'ci.yml', text => `${text.replace(/\n*$/, '')}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 90\n    steps:\n      - run: true\n`, /ci\.yml:\d+: timeout-minutes: 90: the job extra may wait 90 minutes, more than the 75/],
 ]) {
 	test(`a job's time limit, planted in ${workflow}: ${what} (#1168)`, () => {
 		const original = read(workflow);
@@ -3285,6 +3286,203 @@ for (const [what, change, expect] of [
 		assert.ok(found.some(fault => expect.test(fault)), found.join('\n') || 'nothing');
 	});
 }
+
+// #1486: read the actual plan, job/step conditions, outputs and reporters. No test runs a build or talks to GitHub.
+const CI_PARTS = [
+	{ part: 'app', work: 'app', check: 'App (build)', standalone: 'App (standalone)', notNeeded: 'relay-only' },
+	{ part: 'relay', work: 'relay-protocol', check: 'Relay (protocol test)', standalone: 'Relay protocol (standalone)', notNeeded: 'app-only' },
+];
+const ciJobs = () => jobs(read('ci.yml'));
+function ciScalar(text, indent, key) {
+	const found = new RegExp(`^ {${indent}}${key}: *(.*)$`, 'm').exec(text);
+	assert.ok(found, `missing ${key} at indent ${indent}`);
+	if (found[1] !== '>-') return found[1];
+	const lines = text.slice(found.index + found[0].length + 1).split('\n');
+	const end = lines.findIndex(line => !line.startsWith(' '.repeat(indent + 2)));
+	return lines.slice(0, end < 0 ? lines.length : end).map(line => line.trim()).join(' ');
+}
+function ciEval(scalar, context) {
+	const expression = scalar.replace(/^\$\{\{ | \}\}$/g, '').replace(/\b(always|cancelled)\(\)/g, '$1');
+	return evaluate(expression, { always: true, cancelled: false, ...context });
+}
+const jobCondition = (j, context) => ciEval(ciScalar(j.text, 4, 'if'), context);
+const eventContext = event => ({ 'github.event_name': event });
+const planContext = (plan, status = 'success') => ({
+	'needs.changes.outputs.app_relay_plan': plan, 'needs.changes.result': status,
+});
+function ciPlan(all, event, app, relay, runner, filesStatus = 'success', runnerStatus = 'success') {
+	return ciEval(ciScalar(all.get('changes').text, 6, 'app_relay_plan'), {
+		...eventContext(event), 'steps.files.outputs.app': app, 'steps.files.outputs.relay': relay,
+		'steps.runner.outputs.runner': runner, 'steps.files.outcome': filesStatus, 'steps.runner.outcome': runnerStatus,
+	});
+}
+
+test('ci.yml: the first job selects exactly one App/Relay shape, including fail-open routing (#1486)', () => {
+	const all = ciJobs();
+	const pair = all.get('app-relay');
+	assert.ok(pair, 'no hosted App/Relay job');
+	assert.deepEqual(pair.needs, ['changes']);
+	assert.equal(ciScalar(pair.text, 4, 'name'), 'App + Relay (hosted)');
+	assert.equal(ciScalar(pair.text, 4, 'runs-on'), 'macos-26');
+	const timeout = j => Number(ciScalar(j.text, 4, 'timeout-minutes'));
+	assert.ok(timeout(pair) >= timeout(all.get('app')) + timeout(all.get('relay-protocol')));
+	for (const event of ['pull_request', 'push', 'other']) {
+		for (const { part, work, check, standalone } of CI_PARTS) {
+			const producer = all.get(work);
+			const reporter = all.get(`${part}-result`);
+			assert.ok(reporter, `missing ${check} reporter`);
+			const name = j => ciEval(ciScalar(j.text, 4, 'name'), eventContext(event));
+			assert.equal(name(producer), event === 'pull_request' ? standalone : check);
+			assert.equal(name(reporter) === check, event === 'pull_request');
+			assert.equal(jobCondition(reporter, { ...eventContext(event), cancelled: true }), event === 'pull_request');
+		}
+		for (const app of ['true', 'false', '']) for (const relay of ['true', 'false', '']) {
+			for (const runner of ['', 'app', 'relay', 'engine', 'iphone']) {
+				const plan = ciPlan(all, event, app, relay, runner);
+				const both = app === 'true' && relay === 'true';
+				const paired = both && event === 'pull_request' && runner !== 'app' && runner !== 'relay';
+				const expected = !app || !relay ? '' : paired ? 'pair' : both ? 'separate'
+					: app === 'true' ? 'app-only' : relay === 'true' ? 'relay-only' : 'neither';
+				const label = `${event} app=${app} relay=${relay} runner=${runner}`;
+				assert.equal(plan, expected, label);
+				const context = { ...eventContext(event), ...planContext(plan) };
+				assert.equal(jobCondition(pair, context), paired, label);
+				assert.equal(jobCondition(all.get('app'), context), !plan || (!paired && app === 'true'), label);
+				assert.equal(jobCondition(all.get('relay-protocol'), context), !plan || (!paired && relay === 'true'), label);
+			}
+		}
+	}
+	for (const status of ['failure', 'cancelled', 'skipped', 'timed_out']) {
+		assert.equal(ciPlan(all, 'pull_request', 'true', 'true', '', status), '');
+		assert.equal(ciPlan(all, 'pull_request', 'true', 'true', '', 'success', status), '');
+		for (const plan of ['', 'pair', 'neither']) {
+			const context = { ...eventContext('pull_request'), ...planContext(plan, status) };
+			assert.equal(jobCondition(pair, context), false);
+			for (const { work } of CI_PARTS) assert.equal(jobCondition(all.get(work), context), true);
+		}
+	}
+});
+
+const hostedCISteps = j => steps(j).map(s => s.split('\n').filter(line => !/^ {0,6}#/.test(line)).join('\n').trimEnd());
+function ciStatusStep(job, id) {
+	const matches = runScripts(job, 'ci.yml').steps.filter(s => id ? s.key('id')?.value === id : true);
+	assert.equal(matches.length, 1, id ?? 'one result step');
+	const [step] = matches;
+	assert.equal(step.key('continue-on-error'), null);
+	assert.equal(step.key('shell'), null);
+	assert.ok(step.code);
+	return step;
+}
+function ciRunStep(step, names, context) {
+	const env = Object.fromEntries(names.map(name => [name, String(ciEval(ciScalar(step.text, 10, name), context) ?? '')]));
+	const run = spawnSync('/bin/bash', ['-e', '-c', step.code], { env, encoding: 'utf8' });
+	assert.ifError(run.error);
+	assert.equal(run.signal, null);
+	return run;
+}
+
+test('ci.yml: hosted copies match step for step; Relay still runs after an App failure (#1486)', () => {
+	const all = ciJobs();
+	const pair = all.get('app-relay');
+	assert.ok(pair, 'no hosted App/Relay job');
+	// This comparison assumes the jobs inherit the same workflow context. Allow only the job keys that control
+	// scheduling, display and result handoff; execution settings (env, defaults, services, etc.) must not drift.
+	const allowed = new Set(['name', 'needs', 'if', 'runs-on', 'timeout-minutes', 'concurrency', 'outputs', 'steps']);
+	for (const id of ['app', 'relay-protocol', 'app-relay']) {
+		const keys = structuralLines(all.get(id).text).flatMap(({ line }) => /^ {4}([\w-]+):/.exec(line)?.[1] ?? []);
+		const executionKeys = keys.filter(key => !allowed.has(key));
+		assert.deepEqual(executionKeys, [], `${id}: job-level settings break hosted step parity: ${executionKeys.join(', ')}`);
+	}
+	const standalone = id => hostedCISteps(all.get(id)).filter(s => !/^ {8}if: (?:always\(\) && )?runner\.environment == 'self-hosted'$/m.test(s));
+	const paired = hostedCISteps(pair);
+	const app = standalone('app');
+	const relay = standalone('relay-protocol');
+	assert.equal(paired.length, app.length + relay.length + 2);
+	const strip = (step, key, line) => {
+		const found = new RegExp(`^ {8}${key}: (.*)\\n`, 'm');
+		assert.equal(found.exec(step)?.[1], line);
+		return step.replace(found, '');
+	};
+	const appCopy = paired.slice(0, app.length);
+	assert.match(appCopy.at(-1), /^ {6}- name: Build RemoteKit for iOS$/m);
+	appCopy[appCopy.length - 1] = strip(appCopy.at(-1), 'id', 'app-ios');
+	assert.deepEqual(appCopy, app);
+	for (const step of app) assert.doesNotMatch(step, /^ {8}(?:if|continue-on-error):/m);
+	const ids = ['relay-checkout', 'relay-node', 'relay-install', 'relay-build', 'relay-client', 'relay-sealed', 'relay-engine', 'relay-helper-build', 'relay-remote'];
+	assert.equal(relay.length, ids.length);
+	for (let i = 0; i < relay.length; i++) {
+		let step = strip(paired[app.length + i], 'id', ids[i]);
+		const gate = i > 0 && i < 5 ? ` && steps.${ids[i - 1]}.outcome == 'success'` : '';
+		if (i < 5) step = strip(step, 'if', `\${{ !cancelled()${gate} }}`);
+		assert.equal(step, relay[i]);
+		assert.doesNotMatch(step, /^ {8}continue-on-error:/m);
+	}
+	for (const [output, step] of [['app', 'app-ios'], ['relay', 'relay-verdict'], ['verdict', 'pair-verdict']]) {
+		assert.equal(ciScalar(pair.text, 6, output), `\${{ steps.${step}.outcome }}`);
+	}
+	const relayVerdict = ciStatusStep(pair, 'relay-verdict');
+	const pairVerdict = ciStatusStep(pair, 'pair-verdict');
+	for (const step of [relayVerdict, pairVerdict]) assert.equal(step.key('if')?.value, '${{ !cancelled() }}');
+	const outcomes = Object.fromEntries(ids.slice(4).map(id => [`steps.${id}.outcome`, 'success']));
+	assert.equal(ciRunStep(relayVerdict, ['PASSED'], outcomes).status, 0);
+	for (const key of Object.keys(outcomes)) for (const bad of ['failure', 'cancelled', 'skipped', '']) {
+		assert.equal(ciRunStep(relayVerdict, ['PASSED'], { ...outcomes, [key]: bad }).status, 1, `${key} ${bad}`);
+	}
+	for (const a of ['success', 'failure', 'skipped', '']) for (const r of ['success', 'failure', 'skipped', '']) {
+		const run = ciRunStep(pairVerdict, ['APP', 'RELAY'], { 'steps.app-ios.outcome': a, 'steps.relay-verdict.outcome': r });
+		assert.equal(run.status, a === 'success' && r === 'success' ? 0 : 1, `${a} / ${r}`);
+	}
+});
+
+for (const { part, work, check, notNeeded } of CI_PARTS) test(`ci.yml: ${check} fails closed on the selected source in every attempt (#1486)`, () => {
+	const job = ciJobs().get(`${part}-result`);
+	assert.ok(job, `no reporter for ${check}`);
+	// Evaluating the expression alone misses GitHub's implicit success() when the status function is gone.
+	assert.match(ciScalar(job.text, 4, 'if'), /^(?:\$\{\{\s*)?always\(\)\s*&&/, `${check}: missing always() in the job condition; GitHub could skip this required check`);
+	assert.deepEqual(job.needs, ['changes', work, 'app-relay']);
+	assert.equal(ciScalar(job.text, 4, 'runs-on'), 'ubuntu-latest');
+	assert.doesNotMatch(job.code, /^ {4}continue-on-error:/m);
+	const step = ciStatusStep(job);
+	assert.equal(step.key('if')?.value, 'always()');
+	const probe = (label, { plan, classifier = 'success', separate = '', paired = '', verdict = '', result = '' }, expected, marker) => {
+		const run = ciRunStep(step, ['PAIRED', 'NOT_NEEDED', 'STANDALONE_RESULT', 'PAIRED_RESULT', 'PAIRED_VERDICT', 'PART_RESULT'], {
+			...planContext(plan, classifier), [`needs.${work}.result`]: separate,
+			'needs.app-relay.result': paired, 'needs.app-relay.outputs.verdict': verdict, [`needs.app-relay.outputs.${part}`]: result,
+		});
+		assert.equal(run.status, expected, `${label}: ${run.stdout}${run.stderr}`);
+		if (marker) assert.equal(run.stdout.trim(), `::error::CI result source: ${marker}`, label);
+	};
+	for (const state of ['success', 'failure', 'cancelled', 'timed_out', 'skipped', '']) {
+		// A passing result from the other shape is present in every case: it must not affect the decision.
+		probe(`standalone ${state}`, { plan: 'separate', separate: state, paired: 'success', verdict: 'success', result: 'success' }, state === 'success' ? 0 : 1);
+		probe(`paired job ${state}`, { plan: 'pair', separate: 'success', paired: state, verdict: state === 'failure' ? 'success' : state, result: 'success' }, state === 'success' ? 0 : 1);
+		probe(`paired part ${state}`, { plan: 'pair', separate: 'success', paired: 'failure', verdict: 'failure', result: state }, state === 'success' ? 0 : 1);
+		for (const plan of [notNeeded, 'neither']) probe(`not needed ${state}`, { plan, separate: state }, 0);
+	}
+	probe('paired missing verdict', { plan: 'pair', paired: 'success', result: 'success' }, 1);
+	probe('paired missing per-part result', { plan: 'pair', paired: 'success', verdict: 'success' }, 1);
+	probe('unacquired standalone producer', { plan: 'separate', separate: 'cancelled' }, 1, `${work} (cancelled)`);
+	probe('unacquired shared producer', { plan: 'pair', paired: 'cancelled' }, 1, 'app-relay (cancelled)');
+	const passPair = { plan: 'pair', paired: 'success', verdict: 'success', result: 'success', separate: 'failure' };
+	const passSeparate = { plan: 'separate', separate: 'success', paired: 'failure' };
+	const lostPlan = { plan: '', classifier: 'failure', separate: 'failure', paired: 'success', verdict: 'success', result: 'success' };
+	for (const [label, first, second, statuses] of [
+		['reuse paired plan', { plan: 'pair', paired: 'cancelled', separate: 'success' }, passPair, [1, 0]],
+		['reuse separate plan', { plan: 'separate', separate: 'failure' }, passSeparate, [1, 0]],
+		['recompute separate to pair with stale standalone success', passSeparate, { plan: 'pair', separate: 'success', paired: 'skipped' }, [0, 1]],
+		['recompute pair to separate with stale paired success', passPair, { ...passPair, plan: 'separate', separate: 'skipped' }, [0, 1]],
+		['classifier fails twice', lostPlan, { ...lostPlan, separate: 'success' }, [1, 0]],
+	]) {
+		probe(`${label}: first`, first, statuses[0]);
+		probe(`${label}: retry`, second, statuses[1]);
+	}
+	for (const classifier of ['failure', 'cancelled', 'skipped', '']) {
+		for (const plan of ['', 'pair', 'neither']) {
+			probe('invalid classifier cannot skip or pair', { ...passPair, plan, classifier, separate: 'skipped' }, 1);
+			probe('invalid classifier uses a successful standalone', { ...passPair, plan, classifier, separate: 'success' }, 0);
+		}
+	}
+});
 
 test('relay.yml: no deploying job runs unless the check of its environment passed first', () => {
 	const relay = jobs(read('relay.yml'));
