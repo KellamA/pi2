@@ -1,7 +1,7 @@
 // The side chat (#1271; docs/projects.md 6.7): a conversation beside a project's orchestrator in which the person asks
 // about the project, and which can read and do nothing else.
 //
-// First, without an engine, what a paired device may send: `sideChat.open` is the Mac's alone, and a message to a side
+// First, without an engine, what a paired device may send: `sideChat.open` takes only a project on a channel, and a message to a side
 // chat from a device is refused. Then a real engine on a throwaway data folder, driven over its socket with the scripted
 // demo model, whose `/tools` puts the orchestrator in each of its states: idle, answering (a command waiting on a file),
 // waiting in `delegate` with `wait: true`, waiting in `sub_chats` `wait`, and waiting on an approval. In each, the side
@@ -28,7 +28,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import { Providers } from "../src/providers.ts";
-import { entryLines, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
+import { deviceSideChatAllowed, entryLines, reserveSideChat, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
 import { makeScratch, scratchRoot } from "../src/scratch.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -36,15 +36,55 @@ function step(name: string): void {
 	console.log(`ok  ${name}`);
 }
 
-// ---- A paired device: the side chat is the Mac's alone
+// ---- A paired device: the side chat needs a channel
 
 {
-	assert.deepEqual(devicePlacement("sideChat.open"), { list: "MAC_ONLY", why: "the side chat is the Mac's for now" });
+	assert.equal(devicePlacement("sideChat.open")?.list, "FROM_A_DEVICE");
 	for (const path of ["relay", "home", "direct", "mailbox"] as const) {
 		const session: DeviceSession = { path, approvalSwitch: () => null, approvalHidden: () => false };
-		assert.equal(deviceMay("sideChat.open", { projectId: "p-1" }, session), "no", `sideChat.open from a device on the ${path} path`);
+		assert.equal(deviceMay("sideChat.open", { projectId: "p-1" }, session), path === "mailbox" ? "no" : "yes", path);
+		for (const params of [{}, { projectId: 1 }, { projectId: "p-1", id: 1 }]) assert.equal(deviceMay("sideChat.open", params, session), "no", JSON.stringify(params));
 	}
-	step("a paired device may not open a side chat (every other request of a device that names one is engine/test/devices.ts's)");
+	step("a paired device opens a side chat with projectId alone on a channel");
+}
+
+{
+	const rows = [
+		["sideChat.open", { projectId: "p-1" }],
+		["conversation.open", { id: 1, newestFirst: true, tail: true }],
+		["conversation.older", { id: 1 }], ["conversation.close", { id: 1 }],
+		["submission.get", { id: 1, submissionId: 2 }],
+		["conversation.image", { id: 1, entryId: 2, index: 0 }],
+		["submit", { id: 1, text: "question", mode: "steer", attachments: [], requestId: "q" }],
+		["continue", { id: 1 }], ["abort", { id: 1 }], ["withdraw", { submissionId: 2 }],
+		["conversation.configure", { id: 1, model: { provider: "demo", modelId: "demo-1" }, thinkingLevel: "low" }],
+		["conversation.archive", { id: 1 }],
+	] as const;
+	for (const [method, params] of rows) {
+		for (const path of ["relay", "home", "direct"] as const) {
+			assert.equal(deviceSideChatAllowed(method, params, path), true, `${path}: ${method}`);
+			assert.equal(deviceSideChatAllowed(method, { ...params, extra: true }, path), false, `${path}: ${method} with an extra parameter`);
+		}
+		assert.equal(deviceSideChatAllowed(method, params, "mailbox"), false, method);
+	}
+	for (const method of ["conversation.compact", "conversation.reset", "conversation.carryOn", "conversation.dismissCompactionError", "conversations.shown", "constructor"]) {
+		assert.equal(deviceSideChatAllowed(method, { id: 1 }, "relay"), false, method);
+	}
+	step("each side chat row has only its listed parameters and only on a channel");
+}
+
+{
+	const device = "quota-fixture";
+	const undo = reserveSideChat(device, 1);
+	for (let n = 2; n <= 10; n++) reserveSideChat(device, n);
+	const words = "This iPhone has started 10 side chats in an hour, fresh contexts included. Ask in the one that is open, or wait a while and try again.";
+	assert.throws(() => reserveSideChat(device, 11), { message: words });
+	undo();
+	reserveSideChat(device, 11);
+	assert.throws(() => reserveSideChat(device, 3_600_001), { message: words }, "the rolled-back start is not in the rolling window");
+	reserveSideChat(device, 3_600_002);
+	reserveSideChat("other-quota-fixture", 3_600_002);
+	step("the fresh-chat quota has one rolling window per device and gives back a reservation that made nothing");
 }
 
 // ---- Masked before it is cut: a line quoting an input pi² gave, with a key across its cut at 120 characters
