@@ -101,6 +101,7 @@
 //   `permissions:` is read from the schema of GitHub's workflow parser (actions/languageservices, workflow-v1.0.json),
 //   which has no empty value among its forms, so GitHub would refuse the workflow; that was not tried either (#1186).
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { test } from 'node:test';
@@ -1849,7 +1850,15 @@ const KEY_HOLDER_COPIES = [
 		names: /(?<![\w/.-])ci-runner-free\b|RUNNER_TEMP[}"']*\/+ci-runner-free/,
 		// The job's own functions, by name: a call to one counts as the function's only after its definition at the top
 		// of the same script (the security read of #1196).
-		functions: ['usage', 'phone_reads', 'need'],
+		functions: ['usage', 'phone_reads', 'need', 'iphone_workflow_only'],
+		// The shell reader does not follow Ruby. Allow just this invocation in ci-changes, and hold the complete
+		// data-only parser to the reviewed source. Do not extend this exception to ruby -e or another program.
+		ruby: {
+			caller: 'scripts/ci-changes',
+			file: 'scripts/ci-workflow-diff.rb',
+			sha256: 'cdecd9f7e02bc4e33aa5ad80942f1769e0bee75a8ae4422eaedb756ec0fc7f3f',
+			invocation: 'timeout -s KILL 3 ruby -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow" >"$workflow_answer" 2>"$workflow_errors" || return 1',
+		},
 		why: "main's own scripts/ci-runner-free, written out of git's objects of the commit this one is merged on",
 		// The programs and builtins the job may run by name, its own functions aside (#1186): those it runs today, each
 		// with null for any words, or the one way it is run, its words as written. Any other could run git, or a script
@@ -1857,7 +1866,9 @@ const KEY_HOLDER_COPIES = [
 		// sed's e. bash runs only what `follow` follows, or what it refuses.
 		programs: {
 			git: null, bash: null, echo: null, printf: null, rm: null, set: null, export: null, exit: null, local: null, shopt: null, return: null,
-			shift: null, ':': null, trap: null, read: null, continue: null, mktemp: null, true: null, tr: null,
+			shift: null, ':': null, trap: null, read: null, continue: null, mktemp: null, true: null, tr: null, cmp: null,
+			timeout: ['-s KILL 3 ruby -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow"'],
+			ruby: ['-ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow"'],
 			curl: ['--config - --silent --show-error --fail --max-time 5 --output "$RUNNER_TEMP/ci-runners.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"'],
 			sed: ["-e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' app/VERSION"],
 		},
@@ -1998,6 +2009,12 @@ function loadedBesideSteps(workflow, text, readScript) {
 			// What runs in the job could change what git reads at HEAD^1: a git command that writes (replace, update-ref,
 			// commit, reset, config), one given an option before its command, an --output, or any line naming git's folder.
 			const beforeRead = `, before the step excepted for ${c.why} reads HEAD^1:${c.copy}`;
+			if (c.ruby) {
+				const source = readScript(c.ruby.file);
+				if (source === null || createHash('sha256').update(source).digest('hex') !== c.ruby.sha256) {
+					faults.push(`${c.ruby.file}: differs from the Ruby parser held by KEY_HOLDER_COPIES: review its entire source before updating its digest${beforeRead}`);
+				}
+			}
 			for (const { where, words } of followed.git) {
 				const why = words[0] === null || words.some(word => word === null) ? 'a git command this check cannot resolve'
 					: !READ_ONLY_GIT.has(words[0]) ? `git ${words[0]}, which is not among the commands that only read (${[...READ_ONLY_GIT].join(', ')})`
@@ -2034,6 +2051,13 @@ function loadedBesideSteps(workflow, text, readScript) {
 					if (start) faults.push(`${where}: runs ${program} ${start}, which reads the start-up files of the runner's user (~/.bash_profile, ~/.bashrc, ~/.zshrc), which the job could have written${beforeRead}`);
 				}
 				const allowed = c.programs[program];
+				if (c.ruby && (program === 'ruby' || program === 'timeout')) {
+					const line = Number(/^[^:]+:(\d+):/.exec(where)?.[1]);
+					const source = scripts.get(c.ruby.caller)?.text.split('\n')[line - 1]?.trim();
+					if (!where.startsWith(`${c.ruby.caller}:`) || source !== c.ruby.invocation) {
+						faults.push(`${where}: runs ${program} outside its one allowed invocation in ${c.ruby.caller}${beforeRead}`);
+					}
+				}
 				if (allowed === undefined) faults.push(`${where}: runs ${program}, which is not among the programs the job ${name} runs (KEY_HOLDER_COPIES: ${Object.keys(c.programs).join(' ')}), and could run git as it likes${beforeRead}`);
 				else if (allowed !== null && !allowed.includes(words.join(' '))) faults.push(`${where}: runs ${program} with words KEY_HOLDER_COPIES does not hold for it (${allowed.join('; ')}), which could make it run git as it likes${beforeRead}`);
 			}
@@ -3559,6 +3583,8 @@ const OTHER_PLANTS = [
 	{ what: 'a checkout pinned to another commit', workflow: 'ci.yml', change: text => text.replace(/actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1\n {8}with:\n {10}# A pull request/, m => m.replace('3d3c42e5', 'ffffffff')), expect: /ci\.yml:\d+: actions\/checkout@ffffffff\w+: an action the job changes/ },
 	{ what: 'the excepted copy of ci-runner-free run twice in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)(word=\$\(bash "\$RUNNER_TEMP\/ci-runner-free" .*)$/m, (_, indent, line) => `${indent}${line}\n${indent}${line}`), expect: /the step excepted for .* is there 0 times/ },
 	{ what: 'a script the deploy runs writes GITHUB_ENV', workflow: 'relay.yml', scripts: { 'relay/scripts/deploy.mjs': text => `import { appendFileSync } from "node:fs";\nappendFileSync(process.env.GITHUB_ENV, "X=1\\n");\n${text}` }, expect: /^relay\/scripts\/deploy\.mjs:2: .*GITHUB_ENV/ },
+	{ what: 'the Ruby classifier helper changes without review', workflow: 'ci.yml', scripts: { 'scripts/ci-workflow-diff.rb': text => `${text}\n# Changed source\n` }, expect: /^scripts\/ci-workflow-diff\.rb: differs from the Ruby parser held by KEY_HOLDER_COPIES/ },
+	{ what: 'the classifier runs Ruby with other arguments', workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace('ruby -ryaml scripts/ci-workflow-diff.rb', 'ruby -e true') }, expect: /^scripts\/ci-changes:\d+: .*runs timeout with words KEY_HOLDER_COPIES does not hold/ },
 	{ what: 'ci-runner-free, followed in place of its copy, sets ENV', workflow: 'ci.yml', scripts: { 'scripts/ci-runner-free': text => `${text}\nexport ENV=./x.sh\n` }, expect: /^scripts\/ci-runner-free:\d+: export ENV=.*sets or writes ENV/ },
 	// The second read of #1136: the copy written from elsewhere, and the workflow's own env: and defaults:.
 	{ what: 'the copy written from another file in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)elif git cat-file blob 'HEAD\^1:scripts\/ci-runner-free' >"\$RUNNER_TEMP\/ci-runner-free"; then$/m, (_, indent) => `${indent}elif cp scripts/free-x "$RUNNER_TEMP/ci-runner-free"; then`), scripts: { 'scripts/free-x': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\nnpm install\n' }, expect: /the step excepted for .* is there 0 times/ },

@@ -12,7 +12,7 @@
 # - What the engine's browser test reaches in engine/test/, in this checkout, which must run the App job that runs the
 #   test (#1217), and the reading of it in trees made here (#1235).
 #
-# Needs bash and git; touches nothing outside a temporary folder, and runs on Linux as on a Mac.
+# Needs bash, git, Ruby with its standard YAML library, and timeout; runs on Linux as on the CI Mac.
 #
 #   scripts/test-ci-changes
 
@@ -37,9 +37,10 @@ put() { mkdir -p "$(dirname -- "$1")" && printf 'x\n' >"$1"; }
 # <base> and <change> are shell code run in the repository: the first on main before the change branches off, the
 # second on the change's branch. <expected> is "iphone engine app relay" as the script writes them, or "none" when it
 # must write nothing (and fail). For a push, `before` is the merge's first parent, another commit, or empty.
+# A workflow case can also require a decision in the log and run with a stand-in PATH.
 decide() {
 	local name=$1 event=$2 expected=$3 base=$4 change=$5 before_is=${6:-parent}
-	local repo out got before status
+	local decision=${7:-} bin=${8:-$PATH} repo out got before status
 	repo=$(mktemp -d "$T/repo.XXXX")
 	out="$repo.out"
 	: >"$out"
@@ -64,7 +65,7 @@ decide() {
 	other) before=0000000000000000000000000000000000000000 ;;
 	empty) before= ;;
 	esac
-	(cd "$repo" && GITHUB_OUTPUT=$out scripts/ci-changes "$event" "$before") >"$repo.log" 2>&1
+	(cd "$repo" && PATH=$bin GITHUB_OUTPUT=$out scripts/ci-changes "$event" "$before") >"$repo.log" 2>&1
 	status=$?
 	if [[ -s $out ]]; then
 		got="$(sed -n 's/^iphone=//p' "$out") $(sed -n 's/^engine=//p' "$out") $(sed -n 's/^app=//p' "$out") $(sed -n 's/^relay=//p' "$out")"
@@ -78,6 +79,9 @@ decide() {
 		fail "$name ($event): wrote nothing but exited 0"
 	elif [[ $got != none && $status != 0 ]]; then
 		fail "$name ($event): exited $status"
+	elif [[ -n $decision ]] && ! grep -Fxq "$decision" "$repo.log"; then
+		fail "$name ($event): missing decision '$decision'"
+		sed 's/^/    /' "$repo.log" >&2
 	fi
 	# Nothing in a name is run.
 	[[ ! -e $repo/ran ]] || fail "$name: something in a name ran"
@@ -129,6 +133,94 @@ decide "release.yml" $PR "false true true true" "" "put .github/workflows/releas
 # The owner's dispatch-only qualification of the mini (#993): as release.yml, a change to it runs the macOS jobs, and
 # neither the phone's job nor one that reads nothing of it.
 decide "mini-qualify.yml" $PR "false true true true" "" "put .github/workflows/mini-qualify.yml"
+
+ci=.github/workflows/ci.yml
+workflow_base() {
+	mkdir -p .github/workflows
+	printf '%s\n' 'name: CI' 'on: [pull_request]' 'permissions: {contents: read}' 'env: {SWITCH: one}' \
+		'jobs:' '  changes: {runs-on: ubuntu-latest, steps: [{run: echo decide}]}' \
+		'  engine: {runs-on: macos-26, steps: [{run: echo engine}]}' \
+		'  iphone:' '    name: iPhone checks' '    needs: changes' '    if: always()' '    runs-on: xcode-27' \
+		'    timeout-minutes: 60' '    steps:' '      - run: echo phone' >"$ci"
+	if [[ -f "$root/scripts/ci-workflow-diff.rb" ]]; then
+		cp "$root/scripts/ci-workflow-diff.rb" scripts/
+	fi
+}
+rewrite_ci() { sed "$1" "$ci" >ci.tmp && mv ci.tmp "$ci"; }
+phone_step='rewrite_ci "s/echo phone/echo phone again/"'
+phone_log='Workflow change only affects the iPhone job: leaving the other file rules in place.'
+all_log='Could not prove a change confined to the iPhone job: running every macOS job.'
+workflow_refuses() {
+	decide "$1" $PR 'true true true true' "$2" "$3" parent "$all_log" "${4:-$PATH}"
+}
+
+decide "iPhone workflow steps only" $PR 'true false false false' workflow_base "$phone_step" parent "$phone_log"
+decide "iPhone timeout only" $PR 'true false false false' workflow_base 'rewrite_ci "s/60/45/"' parent "$phone_log"
+decide "iPhone workflow edit plus engine source" $PR 'true true true true' workflow_base \
+	"$phone_step; put engine/src/main.ts" parent "$phone_log"
+decide "iPhone workflow edit plus App doc" $PR 'true false true false' workflow_base \
+	"$phone_step; put docs/development.md" parent "$phone_log"
+decide "iPhone workflow edit plus relay source" $PR 'true false false true' workflow_base \
+	"$phone_step; put relay/src/index.ts" parent "$phone_log"
+decide "iPhone workflow edit against the real workflow" $PR 'true false false false' \
+	'workflow_base; cp "$root/$ci" "$ci"' 'printf "      - run: echo extra-phone-check\n" >>"$ci"' parent "$phone_log"
+decide "iPhone workflow edit on main" push 'true true true true' workflow_base "$phone_step" parent 'A push: running every macOS job.'
+workflow_refuses "another job changes one letter" workflow_base "$phone_step; rewrite_ci 's/echo engine/echo enginE/'"
+workflow_refuses "shared env changes one letter" workflow_base "$phone_step; rewrite_ci 's/SWITCH: one/SWITCH: One/'"
+workflow_refuses "on changes one letter" workflow_base "$phone_step; rewrite_ci 's/pull_request/pull_quest/'"
+workflow_refuses "permissions changes one letter" workflow_base "$phone_step; rewrite_ci 's/contents: read/contents: Read/'"
+workflow_refuses "the classifier job changes one letter" workflow_base "$phone_step; rewrite_ci 's/echo decide/echo decidE/'"
+workflow_refuses "the classifier script changes" workflow_base "$phone_step; printf '# changed\n' >>scripts/ci-changes"
+workflow_refuses "the Ruby helper changes" workflow_base "$phone_step; printf '# changed\n' >>scripts/ci-workflow-diff.rb"
+workflow_refuses "unparsable head" workflow_base "$phone_step; printf 'jar: [\n' >>\"\$ci\""
+workflow_refuses "unparsable base" 'workflow_base; printf "jar: [\n" >>"$ci"' "$phone_step"
+workflow_refuses "a renamed job" workflow_base "$phone_step; rewrite_ci 's/^  engine:/  other:/'"
+workflow_refuses "an added job" workflow_base "$phone_step; printf '  extra: {runs-on: ubuntu-latest, steps: [{run: echo hello}]}\n' >>\"\$ci\""
+workflow_refuses "reordered jobs" workflow_base "$phone_step; rewrite_ci \$'/^  changes:/{\nh\nd\n}\n/^  engine:/G'"
+workflow_refuses "an anchor in the base" 'workflow_base; rewrite_ci "s/env: {/env: \&shared {/"' "$phone_step"
+workflow_refuses "an alias with no anchor" 'workflow_base; rewrite_ci "s/env: {.*/env: *shared/"' "$phone_step"
+workflow_refuses "a merge key" 'workflow_base; rewrite_ci "s/SWITCH: one/<<: {SWITCH: one}/"' "$phone_step"
+workflow_refuses "an explicit tag" 'workflow_base; rewrite_ci "s/SWITCH: one/SWITCH: !!str one/"' "$phone_step"
+workflow_refuses "a nested duplicate key" 'workflow_base; rewrite_ci "s/SWITCH: one/SWITCH: one, \&/"' "$phone_step"
+workflow_refuses "a second YAML document" workflow_base "$phone_step; printf '%s\n' '---' '{}' >>\"\$ci\""
+workflow_refuses "a non-string key" 'workflow_base; rewrite_ci "s/SWITCH: one/true: one/"' "$phone_step"
+workflow_refuses "a job lists iPhone as needs" 'workflow_base; rewrite_ci "s/engine: {/engine: {needs: [changes, iphone], /"' "$phone_step"
+workflow_refuses "a job lists iPhone with case differences" 'workflow_base; rewrite_ci "s/engine: {/engine: {Needs: IPHONE, /"' "$phone_step"
+workflow_refuses "a job mentions needs.iphone" 'workflow_base; rewrite_ci "s/echo engine/echo needs.iphone/"' "$phone_step"
+workflow_refuses "a job mentions needs with an index" 'workflow_base; rewrite_ci "s/echo engine/echo needs[iphone]/"' "$phone_step"
+for change in 's/if: always()/if: success()/' 's/runs-on: xcode-27/runs-on: macos-26/' \
+	's/name: iPhone checks/name: iPhone build/' 's/needs: changes/needs: engine/' \
+	's/timeout-minutes: 60/env: {SWITCH: two}/' 's/timeout-minutes: 60/outputs: {extra: value}/'; do
+	workflow_refuses "iPhone job policy ($change)" workflow_base "$phone_step; rewrite_ci '$change'"
+done
+
+# A stand-in may even print the success word; it must exit 0 in time with precisely the agreed output to count.
+mkdir "$T/no-ruby"
+for tool in mktemp git rm timeout cmp; do
+	ln -s "$(command -v "$tool")" "$T/no-ruby/$tool"
+done
+workflow_refuses "no Ruby on PATH" workflow_base "$phone_step" "$T/no-ruby"
+for mode in failure extra binary stderr stderr-only slow; do
+	mkdir "$T/$mode"
+	{
+		printf '#!/bin/bash\n'
+		if [[ $mode == stderr-only ]]; then
+			printf 'printf "iphone-only\\n" >&2\n'
+		else
+			printf 'printf "iphone-only\\n"\n'
+		fi
+		case $mode in
+		failure) printf 'exit 7\n' ;;
+		extra) printf 'printf "\\n"\n' ;;
+		binary) printf 'printf "\\000"\n' ;;
+		stderr) printf 'printf "warning\\n" >&2\n' ;;
+		slow) printf 'exec /bin/sleep 8\n' ;;
+		esac
+	} >"$T/$mode/ruby"
+	chmod +x "$T/$mode/ruby"
+	workflow_refuses "Ruby $mode" workflow_base "$phone_step" "$T/$mode:$PATH"
+done
+
 decide "the engine" $PR "false true true true" "" "put engine/src/engine.ts"
 decide "an engine script" $PR "false true true true" "" "put engine/scripts/patch-dependencies.ts"
 decide "the engine's packages" $PR "false true true true" "" "put engine/package.json"
