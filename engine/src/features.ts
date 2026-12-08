@@ -114,12 +114,15 @@ export type Engine = {
 
 /** What `Engine.saveAgent` sets that `agents.save` never takes from the app (projectagents.ts). */
 export type AgentSaveOptions = {
-	/** A settings request from a paired device, not a local app request or an internal save. */
-	fromDevice?: boolean;
+	/** The paired device a settings request came from, by its id: not set for the Mac's app or a save of the engine's. */
+	device?: string;
 	/** A reach request or Undo already names the exact path the person saw: never resolve it to a new target. */
 	pinnedReadFolders?: boolean;
-	/** A Mac duplicate copies already approved grants, even ones currently missing. */
-	copiedReadFolders?: string[];
+	/**
+	 * A duplicate: the agent it copies, whose settings, its reach and the folders it may read among them, it takes as stored
+	 * in the copy's own commit, on the Mac or from a phone alike (#1464), so the copy reaches nothing its original does not.
+	 */
+	copyOf?: string;
 	/** A copy: the allowed commands it takes from what it copies. A name already taken then gets " 2", " 3"… */
 	copiedRules?: CommandRule[];
 	/** For a new agent: the project it is made in, whose folder it works in. */

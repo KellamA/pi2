@@ -27,10 +27,12 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { type CommitChange, defineDoc, type HookApi, type Tx } from "@earendil-works/pi-durable";
+import { folderOfferedTo } from "./answers.ts";
 import { isPutAway } from "./archive.ts";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Feature } from "./features.ts";
+import { readFolderOffersIn } from "./reach.ts";
 import { Schedules } from "./schedules.ts";
 import { changedBy, settingsChanged, settingsLine } from "./settingslog.ts";
 import { type AgentProfile, Agents, Library, runsAs } from "./state.ts";
@@ -551,9 +553,12 @@ let offeredFolder = async (value: unknown): Promise<string | null> => {
 	if (value === null) return null;
 	throw new Error("A new project's folder is chosen on the Mac.");
 };
+/** The words `offeredFolder` refuses with, for the same check again in the commit that makes the project (#1464). */
+let notOffered = "A new project's folder is chosen on the Mac.";
 
-export function wireOfferedFolder(check: typeof offeredFolder): void {
+export function wireOfferedFolder(check: typeof offeredFolder, refusal = notOffered): void {
 	offeredFolder = check;
+	notOffered = refusal;
 }
 
 let reloadNow = async (): Promise<void> => {};
@@ -804,7 +809,8 @@ export const projects: Feature = (host, engine) => {
 			"projects.create": async (params, connection) => {
 				if (!("folder" in params)) throw new Error("folder must be a folder's path, or null");
 				// From a paired phone, only a folder the Mac offers it (folders.ts); the app chooses any in its own panel.
-				const folder = (connection as Client | undefined)?.device !== undefined ? await offeredFolder(params.folder) : checkFolder(params.folder);
+				const device = (connection as Client | undefined)?.device?.id;
+				const folder = device !== undefined ? await offeredFolder(params.folder) : checkFolder(params.folder);
 				const given = params.name === undefined || params.name === null ? undefined : checkName(params.name);
 				const template = params.template === undefined || params.template === null ? undefined : templateOf(params.template);
 				const now = Date.now();
@@ -838,6 +844,9 @@ export const projects: Feature = (host, engine) => {
 						ownership: { kind: "ownerless" },
 						agent: configured,
 						init: async (tx, conversation) => {
+							// From a phone, the folder again, before anything is written: one offered now, from this commit's own documents, as
+							// a phone's read folders are (reach.ts), and one that phone was sent (#1464).
+							if (device !== undefined && folder !== null && !((await readFolderOffersIn(tx)).has(folder) && folderOfferedTo(device, folder))) throw new Error(notOffered);
 							const doc = await tx.doc(Projects);
 							if (folder !== null) {
 								const same = ofFolder(doc, folder);

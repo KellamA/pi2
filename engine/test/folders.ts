@@ -10,8 +10,8 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { appendFileSync, linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { AgentDoc } from "@earendil-works/pi-durable";
-import { folderOffered } from "../src/answers.ts";
+import { AgentDoc, type Tx } from "@earendil-works/pi-durable";
+import { folderOfferedTo, offeredToDevice } from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import {
 	CHANGED,
@@ -32,17 +32,22 @@ import {
 	NOT_A_FILE,
 	NOT_A_PATH,
 	NOT_LINKED,
+	NOT_OFFERED,
 	NOT_TEXT,
 	OFFERED_MS,
 	OUTSIDE,
 	offeredFolders,
+	offeredIn,
 	PREVIEWS_PER_MINUTE,
 	previewCounted,
 	previewFile,
 	TOO_MANY_PREVIEWS,
 	tooLarge,
 } from "../src/folders.ts";
+import { Projects, projects, wireOfferedFolder } from "../src/projects.ts";
+import { wireReadFolderOffers } from "../src/reach.ts";
 import { scratchRoot } from "../src/scratch.ts";
+import { Agents, Library } from "../src/state.ts";
 import { EngineClient, standInApp, testKeychain } from "./patience.ts";
 
 // Repositories made here use a fixed identity and none of the person's own git settings.
@@ -214,7 +219,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	} as unknown as Engine;
 	const offered = (await offeredFolders(offering)).map((folder) => folder.path);
 	assert.deepEqual(offered, [top, agentFolder], "a top-level conversation's and an agent's, the one used last first");
-	assert.ok(folderOffered(top) && !folderOffered(`${top}/`) && !folderOffered(`${top}/../top`), "told to the device row, by exact text only");
+	assert.ok(!folderOfferedTo("a-device", top), "told to no device by itself: remote.ts tells the device the answer went to (#1464)");
 	step("never offered: a removed agent's, a sub-chat's, a chat's, a deleted conversation's folder, /, a scratch folder, the data folder, or a folder holding it");
 
 	const folder = dirname(standScratch);
@@ -277,6 +282,19 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	const commit = (id: number, change: Record<string, unknown>) =>
 		observer!.advance({ seq: 1, changes: [{ type: "document", record: { kind: "pi.agent" }, conversationId: id, ...change }] }, {});
 
+	// Inside a commit (#1464): every source from the commit's own documents, each conversation's folder among them.
+	const txCwds: Record<string, string> = { ...cwds };
+	const tx = {
+		doc: async (definition: unknown, id?: number) => {
+			if (definition === Projects) return { projects: {} };
+			if (definition === Agents) return { agents: {} };
+			if (definition === Library) return { conversations };
+			return { cwd: txCwds[String(id)] };
+		},
+	} as unknown as Tx;
+	const inCommit = async () => [...(await offeredIn(tx, standHome))];
+	assert.deepEqual(await inCommit(), [first, second, third], "in a commit, complete before anything was kept (#1464)");
+	assert.equal(snapshots, 0, "and from the commit's documents, not the engine's snapshots");
 	assert.deepEqual(await offered(), [`${first} example/first`, second, third]);
 	assert.equal(snapshots, 3, "each conversation's document read once");
 	git(first, "remote", "set-url", "origin", "git@github.com:example/renamed.git");
@@ -288,6 +306,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	step("projects.folders: a second call within the cache's life reads no document and no .git/config again; the folders are kept from the documents' commits after that");
 
 	rmSync(third, { recursive: true });
+	assert.deepEqual(await inCommit(), [first, second], "in a commit, worked out again at once, never from the answer kept");
 	assert.deepEqual(await offered(), [`${first} example/renamed`, second], "a folder removed a moment ago is not offered");
 	renameSync(second, `${second}-was`);
 	symlinkSync(linkedTo, second);
@@ -296,12 +315,15 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	symlinkSync(retargeted, second);
 	assert.deepEqual(await offered(), [`${first} example/renamed`, retargeted], "nor, once the link points elsewhere, where it pointed, though that is still there");
 	commit(1, { kind: "change", value: { cwd: movedTo } });
+	txCwds["1"] = movedTo;
+	assert.deepEqual(await inCommit(), [movedTo, retargeted], "in a commit, a conversation moved as its document says");
 	assert.deepEqual(await offered(), [movedTo, retargeted], "a conversation moved by a commit lends its new folder, not its old");
 	assert.equal(snapshots, 3, "from the commit itself");
 	commit(2, { kind: "retire" });
 	assert.deepEqual(await offered(), [movedTo, retargeted]);
 	assert.equal(snapshots, 4, "a document retired is read again");
 	conversations["1"]!.deleted = true;
+	assert.deepEqual(await inCommit(), [retargeted], "nor, in a commit, one deleted");
 	assert.deepEqual(await offered(), [retargeted], "a conversation deleted a moment ago lends none");
 	// A read a commit overtook is not kept: read again next time.
 	commit(2, { kind: "retire" });
@@ -412,6 +434,77 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	assert.equal(await preview(3), "in its worktree\n", "and that one's");
 	assert.equal(await preview(4), IN_PI2, "not another conversation's, working in it");
 	step("the worktree pi² made for a conversation is its folder and its sub-chats', and no other conversation's");
+}
+
+{
+	// A conversation's folder in one of pi²'s managed worktrees, as given, that is a link to a folder outside them (a
+	// checkout's subfolder that is a link on its branch, #1464): never offered, to the picker nor in a commit. A link
+	// elsewhere is followed, and its folder offered.
+	const lent = join(work, "lent");
+	const [outsideFolder, elsewhere] = [join(lent, "outside"), join(lent, "elsewhere")];
+	mkdirSync(outsideFolder, { recursive: true });
+	mkdirSync(elsewhere);
+	const checkout = join(standHome, "worktrees", "repo-2", "branch");
+	mkdirSync(checkout, { recursive: true });
+	symlinkSync(outsideFolder, join(checkout, "linked"));
+	symlinkSync(elsewhere, join(lent, "to-elsewhere"));
+	const cwds: Record<string, string> = { "1": join(checkout, "linked"), "2": join(lent, "to-elsewhere") };
+	const conversations = { "1": { title: "", createdAt: 0, updatedAt: 20, access: "read" }, "2": { title: "", createdAt: 0, updatedAt: 10, access: "read" } };
+	const stand = {
+		home: standHome,
+		agents: () => ({}),
+		library: () => ({ conversations }),
+		context: () => ({}),
+		harness: () => ({ snapshot: async (_doc: unknown, id: number) => ({ cwd: cwds[String(id)] }) }),
+	} as unknown as Engine;
+	const tx = {
+		doc: async (definition: unknown, id?: number) =>
+			definition === Projects ? { projects: {} } : definition === Agents ? { agents: {} } : definition === Library ? { conversations } : { cwd: cwds[String(id)] },
+	} as unknown as Tx;
+	assert.deepEqual((await offeredFolders(stand)).map((folder) => folder.path), [elsewhere], "what a phone is sent");
+	assert.deepEqual([...(await offeredIn(tx, standHome))], [elsewhere], "what is offered in a commit");
+	step("a folder in one of pi²'s managed worktrees that is a link out is not offered, to the picker nor in a commit");
+}
+
+{
+	// projects.create from a phone (#1464): its folder checked again inside the commit that makes the project, from that
+	// commit's own documents and against what that phone was sent. Here the one conversation that used the folder is
+	// deleted between the first check and the commit.
+	const folder = join(work, "creating");
+	mkdirSync(folder);
+	const conversations: Record<string, Record<string, unknown>> = { "1": { title: "", createdAt: 0, updatedAt: 10, access: "read" } };
+	const tx = {
+		doc: async (definition: unknown, id?: number) =>
+			definition === Projects ? { projects: {} }
+			: definition === Agents ? { agents: {} }
+			: definition === Library ? { conversations: { ...conversations } }
+			: { cwd: id === 1 ? folder : null },
+	} as unknown as Tx;
+	// The first check passes, as it did when the folder was offered; the one in the commit is this file's own.
+	wireOfferedFolder(async (value) => value as string, NOT_OFFERED);
+	wireReadFolderOffers((given) => offeredIn(given, standHome));
+	offeredToDevice("creating phone", [folder]);
+	let between = () => {};
+	const host = { agentChange: async (agent: unknown) => (between(), agent) } as never;
+	const stand = {
+		home: standHome,
+		context: () => ({}),
+		agents: () => ({}),
+		harness: () => ({
+			createConversation: async ({ init }: { init: (tx: Tx, id: number) => Promise<void> }) => {
+				await init(tx, 7);
+				throw new Error("made");
+			},
+		}),
+	} as unknown as Engine;
+	const create = projects(host, stand).handlers!["projects.create"]!;
+	const from = (device?: string) => create({ folder }, device === undefined ? {} : { device: { id: device, session: "s" } }).then(() => "made", (error: Error) => error.message);
+	assert.equal(await from("creating phone"), "made", "offered, and sent to that phone");
+	assert.equal(await from("another phone"), NOT_OFFERED, "not sent to that phone");
+	between = () => void (conversations["1"]!.deleted = true);
+	assert.equal(await from("creating phone"), NOT_OFFERED, "no longer used by the time of the commit");
+	assert.equal(await from(), "made", "the Mac's own app, as before");
+	step("projects.create from a phone checks its folder again in the commit that makes the project: one that stopped being offered after the first check is refused");
 }
 
 // ---- A real engine
