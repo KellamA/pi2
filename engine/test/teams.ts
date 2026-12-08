@@ -2571,6 +2571,11 @@ FEATURES.push((host, engine) => {
 		await app.until("idle again", () => app.state(lc)?.busy === false && app.state(lc)?.queued?.length === 0);
 		await refused("This team's lead has changed. Look at the team again before starting afresh.", { teamId: team, conversation: lc, lead: pixel });
 		await refused("This team has a newer conversation with its lead. Start afresh from that one.", { teamId: team, conversation: lc + 1000, lead: web });
+		// The person's Start fresh of a paused lead is no Resume: refused while paused, with the pair as shown or without.
+		await op("set", { teamId: team, fields: { paused: { at: Date.now(), by: "person" } } });
+		await refused("This lead is paused. Resume it first.", { teamId: team, conversation: lc, lead: web });
+		await refused("This lead is paused. Resume it first.");
+		await op("set", { teamId: team, fields: {}, unset: ["paused"] });
 		assert.equal((await op("record", { teamId: team })).conversation, lc, "nothing started");
 		step("3: teams.startFresh refused, in this order, while its lead waits on the person, answers, or has a message queued; and for a lead or a conversation not the one confirmed");
 

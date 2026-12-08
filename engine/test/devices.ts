@@ -4574,6 +4574,8 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		assert.equal((await phone.ask("teams.startFresh", { teamId: nowhere, conversation: goneChat, lead: hidden })).error, `Unknown team: ${nowhere}`);
 		assert.equal((await mailbox(fifth, "teams.startFresh", { teamId: web, conversation: leadChat, lead: scout })).outcome, "refused", "never by the mailbox");
 		assert.equal((await phone.ask("teams.startFresh", { teamId: garbled, conversation: leadChat, lead: forge })).error, `Unknown team: ${garbled}`, "a team whose row it is not sent: as one not there");
+		const long = (await phone.ask("teams.startFresh", { teamId: `t-${"x".repeat(200)}\n${"y".repeat(50)}`, conversation: leadChat, lead: scout })).error as string;
+		assert.ok(long.startsWith("Unknown team: t-xxx") && [...long.slice("Unknown team: ".length)].length <= 60 && !long.includes("\n") && !long.includes("y"), `the id echoed, cleaned and cut: ${long}`);
 		const fresh = (await phone.ask("teams.startFresh", { teamId: web, conversation: leadChat, lead: scout })).result;
 		assert.equal(typeof fresh?.conversation, "number", JSON.stringify(fresh));
 		const teamRow = await itsMac.until("the team's new conversation", () => itsMac.events.teams?.projects?.[shop]?.teams.find((one: any) => one.id === web && one.conversation === fresh.conversation));

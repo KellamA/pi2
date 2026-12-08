@@ -35,6 +35,7 @@
 import { type AgentChange, configure, type ConversationId, defineDoc, type DocumentReader, type EntryRecord, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
+import { unknownTeamWords } from "./devices.ts";
 import { needItems } from "./needs.ts";
 import {
 	allProjects,
@@ -946,7 +947,10 @@ type FreshOf =
 	| { team?: undefined; id: string; agentId?: string; confirmed?: FreshConfirmation }
 	| { team: string; confirmed?: LeadConfirmation; device?: boolean; bySelf?: "day" | "week" };
 
-const unknownTeam = (id: string) => `Unknown team: ${id}`;
+/** A team that is not there, or not seen: its id as given, cleaned and cut as the devices' log cuts it (15.13). */
+const unknownTeam = (id: string) => unknownTeamWords(id);
+/** The person's Start fresh of a paused lead (15.12's words for a paused lead). */
+export const LEAD_PAUSED = "This lead is paused. Resume it first.";
 
 /** The line a conversation pi² started afresh by itself begins with (decision 11), for lead `name`. */
 export const freshBySelfLine = (name: string, every: "day" | "week") => `pi² started this conversation afresh, as the person set ${name} to each ${every}.`;
@@ -1004,15 +1008,18 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 				const stored = doc.projects[id];
 				if (of.team !== undefined && (stored === undefined || stored.deletedAt !== undefined)) throw new Error(unknownTeam(of.team));
 				if (stored === undefined || stored.deletedAt !== undefined) throw new Error(`Unknown project: ${id}`);
-				if (stored.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 				// A lead's: its team active in this commit (the preview on, it and every team above it not removed), and, for a
-				// paired device, one it may see (15.13), each refused as a team that does not exist.
+				// paired device, one it may see (15.13), each refused as a team that does not exist, before anything else of it
+				// or its project can answer otherwise (its project archived among them).
 				let team: Team | undefined;
 				if (of.team !== undefined) {
 					if ((of.device === true && !(await deviceSeesIn(tx, { team: of.team }))) || !(await activeIn(tx, id, of.team))) throw new Error(unknownTeam(of.team));
 					team = await storedTeamIn(tx, of.team);
 					if (team === undefined) throw new Error(unknownTeam(of.team));
 				}
+				if (stored.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
+				// The person's Start fresh of a paused lead is no Resume (15.12): refused while it is paused.
+				if (team !== undefined && of.team !== undefined && of.bySelf === undefined && team.paused !== undefined) throw new Error(LEAD_PAUSED);
 				// The confirmation names what the person saw, not what was current when this request arrived.
 				if (of.team === undefined && of.confirmed !== undefined) {
 					if (stored.orchestratorId !== of.confirmed.orchestratorId) throw new Error("This project's orchestrator has changed. Look at the project again before starting afresh.");

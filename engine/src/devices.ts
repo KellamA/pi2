@@ -1303,6 +1303,11 @@ export function unknownListWords(list: unknown): string {
 	return `Unknown list: ${clip(logLine(said(list)), 60)}`;
 }
 
+/** The refusal of a team a device may not see, or that is not there: "Unknown team: <id>", the id as sent, cleaned and cut as a list's is (piece 3). */
+export function unknownTeamWords(id: unknown): string {
+	return `Unknown team: ${clip(logLine(said(id)), 60)}`;
+}
+
 /** A wake-up in a line: "wake-up u12", or the id as sent for one the device may not see. */
 export function wakeupNamed(id: unknown): string {
 	return `wake-up ${typeof id === "string" && deviceSees({ wakeup: id }) ? clip(id, 12) : sentId(id)}`;
