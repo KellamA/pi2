@@ -3,12 +3,14 @@ import { AgentDoc, type AgentChange, configure, type ConversationId, defineDoc, 
 import { isArchived, isPutAway } from "./archive.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, FeatureParts } from "./features.ts";
-import { type StoredNeed, onAnswer } from "./needs.ts";
+import { needsIn, type StoredNeed, onAnswer } from "./needs.ts";
 import { ownsSubChat } from "./orchestrator.ts";
+import { checkDelegateIn, type DelegateGate } from "./projectagents.ts";
 import { admit, rememberReading } from "./projectlimits.ts";
 import { addNews, PROJECT_ARCHIVED, Projects, type Start } from "./projects.ts";
 import { reportRun } from "./reports.ts";
 import { Agents, Library, type AgentProfile, type ModelRef, type Meta, runsAs } from "./state.ts";
+import { pinTeamIn } from "./teams.ts";
 import { watch } from "./wakes.ts";
 import { makeWorktree, subChatBranch, subChatFolder, worktreeOf } from "./worktrees.ts";
 
@@ -16,12 +18,30 @@ const conversation = (id: number) => id as unknown as ConversationId;
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 
 /** `branch`: the worktree a new sub-chat gets from its agent's own setting, with no `worktree` given (#604). */
-type Pending = { projectId: string; start: Start; child: number; model: ModelRef | null; title: string; branch?: string };
+type Pending = { projectId: string; start: Start; child: number; model: ModelRef | null; title: string; branch?: string; delegate?: HeldDelegate };
 type PendingDoc = { starts: Record<string, Pending> };
 const AllowedStarts = defineDoc<JsonObject>({
 	kind: "pi2.allowedStarts", version: 1, scope: "session", initial: () => ({ starts: {} }), checkpointWhen: () => true,
 });
 const allowedIn = async (tx: Tx) => (await tx.doc(AllowedStarts)) as unknown as PendingDoc;
+
+// Permission belongs to the held call, not to what Start Anyway sends or to the limit card's wire data.
+export type HeldDelegate = { task: string; call: string; gate: DelegateGate };
+const HeldDelegates = defineDoc<{ cards: Record<string, HeldDelegate> }>({
+	kind: "pi2.heldDelegates", version: 1, scope: "session", initial: () => ({ cards: {} }), checkpointWhen: () => true,
+});
+
+let heldDelegatesStored = false;
+
+export async function holdDelegateIn(tx: Tx, held: HeldDelegate): Promise<void> {
+	const needs = (await needsIn(tx)).items;
+	const card = Object.values(needs).find((need) => need.kind === "limit" && need.callId === held.call);
+	if (card === undefined) return;
+	const { cards } = await tx.doc(HeldDelegates);
+	for (const id of Object.keys(cards)) if (needs[id] === undefined) delete cards[id];
+	cards[card.id] ??= held;
+	heldDelegatesStored = true;
+}
 
 /** The same child setup for delegate and Start Anyway. A child's project is the parent's, not its target's. */
 export async function createDelegateChild(tx: Tx, args: { parent: number; target: AgentProfile; change: AgentChange; title: string; key: string }): Promise<ConversationId> {
@@ -37,6 +57,7 @@ export async function createDelegateChild(tx: Tx, args: { parent: number; target
 		...(target.allowEverything === true ? { allowEverything: true as const } : {}),
 		...(projectId === undefined ? {} : { projectId }),
 	};
+	if (projectId !== undefined) await pinTeamIn(tx, projectId, Number(created.id), { parentId: parent });
 	return created.id;
 }
 
@@ -100,6 +121,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 				try {
 					if (project?.deletedAt !== undefined || project?.archivedAt !== undefined || isPutAway(library[String(parent)])) throw new Error("The project or parent conversation was put away.");
 					checkChild(meta, parent, start.agentId, agents);
+					if (start.kind === "continue") await checkDelegateIn(tx, parent, start.agentId, child, pending.delegate ?? { task: "", call: "" }, pending.delegate?.gate);
 					if (JSON.stringify(model ?? null) !== JSON.stringify(pending.model)) throw new Error("The sub-chat's model changed. Ask for the start again.");
 				} catch (error) {
 					unavailable = error instanceof Error ? error.message : String(error);
@@ -125,6 +147,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 	onAnswer("limit", async (tx, need, answer) => {
 		const { id, projectId, start } = need;
 		if (!answer.start) {
+			if (heldDelegatesStored && start.kind !== "assign") delete (await tx.doc(HeldDelegates)).cards[id];
 			await decided(tx, projectId, id, `The person left the start with ${start.agentName} unstarted.`);
 			return;
 		}
@@ -152,6 +175,9 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 		const agents = (await tx.doc(Agents)).agents;
 		const target = agents[start.agentId];
 		if (target === undefined || target.removedAt !== undefined || (target.projectId !== undefined && target.projectId !== projectId)) throw new Error(`Unknown agent: ${start.agentId}`);
+		const held = heldDelegatesStored ? (await tx.doc(HeldDelegates)).cards : undefined;
+		const delegate = held?.[id];
+		await checkDelegateIn(tx, parent, start.agentId, start.chat ?? undefined, delegate ?? { task: "", call: need.callId ?? "" }, delegate?.gate);
 		const existing = start.chat === null ? undefined : library[String(start.chat)];
 		let change: AgentChange | undefined;
 		let model: ModelRef | null | undefined;
@@ -176,12 +202,14 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 		const child = start.chat ?? Number(await createDelegateChild(tx, { parent, target, change: change!, title, key: `limit:${id}` }));
 		// A new sub-chat of an agent whose own setting gives it a worktree gets one, as `delegate`'s does (#604).
 		const branch = start.kind === "new" && typeof start.options.worktree !== "string" ? await subChatBranch(undefined, target, change?.cwd ?? null) : undefined;
-		const pending: Pending = { projectId, start, child, model: copy(model ?? null), title, ...(branch === undefined ? {} : { branch }) };
+		const pending: Pending = { projectId, start, child, model: copy(model ?? null), title, ...(branch === undefined ? {} : { branch }), ...(delegate === undefined ? {} : { delegate }) };
+		if (held !== undefined) delete held[id];
 		(await allowedIn(tx)).starts[id] = pending;
 		return { after: () => run(id, pending) };
 	});
 
 	return { start: async () => {
+		heldDelegatesStored = (await harness().snapshot(HeldDelegates, context())) !== undefined;
 		const saved = (await harness().snapshot(AllowedStarts, context())) as PendingDoc | undefined;
 		if (saved === undefined) return;
 		void host.ready.then(async () => {

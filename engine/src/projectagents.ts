@@ -16,13 +16,15 @@
 //   here is the person's (and carrying over's, #458), which copies every setting as 3.3 says.
 
 import { realpathSync } from "node:fs";
+import type { Context } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature, FeatureParts } from "./features.ts";
-import { allProjects, inProject, PROJECT_ARCHIVED, type Project, projectDeleted, projectOf } from "./projects.ts";
+import { allProjects, checkSwitchIn, inProject, PERMISSION_CHANGED, PROJECT_ARCHIVED, type Project, projectDeleted, projectOf, switchSiteIn, type SwitchPermission } from "./projects.ts";
 import { changedBy, restoredLine, settingsChanged, settingsLine } from "./settingslog.ts";
-import { type AgentProfile, agentOf, Agents } from "./state.ts";
+import { type AgentProfile, agentOf, Agents, Library, type Meta } from "./state.ts";
+import { isWatcher, retainedTeamConversation, retainedTeamConversationIn, teamName, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
 
 /** What `agents.save` refuses for a project agent given a folder that is not its project's (3.3). */
 export const AGENT_IN_FOLDER = "An agent of a project works in the project's folder";
@@ -122,14 +124,19 @@ export function templateChanges(copy: AgentProfile, template: AgentProfile, memo
 	return changes;
 }
 
-/**
- * The agents a conversation may hand work to, in order (3.3, 5.1). In its project's orchestrator's current conversation, every other agent of the
- * project, whatever its `delegates` say; in any other conversation of a project, those its `delegates` name that are
- * agents of that project; outside any project, a deleted one's included, those that are templates. An agent removed
- * through a tool is offered to nobody. `conversationId` is undefined for a conversation not made yet, which will be in its agent's project.
- */
-export function delegateTargets(own: AgentProfile | undefined, agents: Record<string, AgentProfile>, conversationId?: number): AgentProfile[] {
+/** The placement read for this offering, or in the commit that checks a start. No scope means the flat rules. */
+export type DelegateScope = { projectId: string; team: string; lead: boolean; blocked: boolean; members: ReadonlyMap<string, string> };
+
+/** The agents a conversation may hand work to, in order (3.3, 5.1, 15.5). A removed agent is offered to nobody. */
+export function delegateTargets(own: AgentProfile | undefined, agents: Record<string, AgentProfile>, conversationId?: number, scope?: DelegateScope): AgentProfile[] {
 	const named = (own?.delegates ?? []).map((id) => agents[id]).filter((agent): agent is AgentProfile => agent !== undefined && agent.removedAt === undefined);
+	if (scope !== undefined) {
+		if (scope.blocked) return [];
+		const ours = (agent: AgentProfile) => agent.projectId === scope.projectId && scope.members.get(agent.id) === scope.team;
+		return scope.lead
+			? Object.values(agents).filter((agent) => ours(agent) && agent.removedAt === undefined && agent.id !== own?.id).sort((a, b) => a.createdAt - b.createdAt)
+			: named.filter(ours);
+	}
 	if (projectDeleted(own?.projectId)) return [];
 	const projectId = conversationId === undefined ? own?.projectId : projectOf(conversationId)?.id;
 	if (projectId === undefined) return named.filter((agent) => agent.projectId === undefined);
@@ -140,6 +147,130 @@ export function delegateTargets(own: AgentProfile | undefined, agents: Record<st
 			.sort((a, b) => a.createdAt - b.createdAt);
 	}
 	return named.filter((agent) => agent.projectId === projectId);
+}
+
+async function delegateScope(projectId: string, own: AgentProfile | undefined, agents: Record<string, AgentProfile>, conversationId?: number, tx?: Tx): Promise<DelegateScope> {
+	const team = (conversationId === undefined
+		? own === undefined ? undefined : await teamOfAgent(own.id, tx)
+		: await teamOf(conversationId, tx)) ?? projectId;
+	const standing = conversationId === undefined ? undefined : await teamOfConversation(conversationId, tx);
+	const lead = standing?.current === true && standing.team === team;
+	const blocked = own === undefined || own.projectId !== projectId || (standing !== undefined && !lead) || await isWatcher(team, tx);
+	const members = new Map<string, string>();
+	if (!blocked) {
+		const candidates = lead ? Object.keys(agents) : own.delegates;
+		await Promise.all(candidates.map(async (id) => {
+			if (agents[id]?.projectId !== projectId || agents[id]?.removedAt !== undefined) return;
+			const placed = await teamOfAgent(id, tx);
+			if (placed !== undefined) members.set(id, placed);
+		}));
+	}
+	return { projectId, team, lead, blocked, members };
+}
+
+async function delegatePreviewOff(conversationId: number, tx?: Tx): Promise<boolean> {
+	const retained = tx !== undefined ? await retainedTeamConversationIn(tx, conversationId)
+		: wired === undefined ? undefined : await retainedTeamConversation(conversationId, wired.engine.harness());
+	return retained !== undefined && !retained.preview && (retained.lead || retained.lookOver || retained.marked);
+}
+
+/** Carry-over keeps both identities. A removed profile still has a recorded placement to check. */
+export function durableProjectAgentIds(meta: Meta | undefined): string[] {
+	return [meta?.projectAgentId, meta?.agentId].filter((id): id is string => id !== undefined);
+}
+
+/** The retained fences hold even when there is no live team and no team switch receipt. */
+export async function delegatePlacementRefusal(projectId: string | undefined, parent: number, callers: readonly string[], target: string, chat?: number, tx?: Tx): Promise<string | undefined> {
+	if (await delegatePreviewOff(parent, tx) || (chat !== undefined && await delegatePreviewOff(chat, tx))) {
+		return "Teams are off. Turn on the teams preview to write to this conversation.";
+	}
+	if (projectId === undefined) return undefined;
+	for (const caller of callers) {
+		if (await unavailableTeamPlacement(projectId, caller, tx)) return PERMISSION_CHANGED;
+	}
+	return await unavailableTeamPlacement(projectId, target, tx) ? PERMISSION_CHANGED : undefined;
+}
+
+/** Tool offering, its agents section and the call use the same target resolver. */
+export async function delegateTargetsNow(own: AgentProfile | undefined, agents: Record<string, AgentProfile>, conversationId?: number): Promise<AgentProfile[]> {
+	const projectId = conversationId === undefined ? own?.projectId : projectOf(conversationId)?.id;
+	try {
+		if (conversationId !== undefined && await delegatePreviewOff(conversationId)) return [];
+		if (projectId === undefined) return delegateTargets(own, agents, conversationId);
+		if (own !== undefined && await unavailableTeamPlacement(projectId, own.id)) return [];
+		const scope = await teamsOn(projectId) ? await delegateScope(projectId, own, agents, conversationId) : undefined;
+		const targets = delegateTargets(own, agents, conversationId, scope);
+		const kept = await Promise.all(targets.map(async (agent) => !await unavailableTeamPlacement(projectId, agent.id)));
+		return targets.filter((_, i) => kept[i]);
+	} catch {
+		// An unreadable membership narrows the offer, not whether a conversation can be made or used.
+		return [];
+	}
+}
+
+/** The agent a name or id names, with the same matching for a target and a refusal. */
+export function delegateAgentNamed(agents: AgentProfile[], name: string): AgentProfile | undefined {
+	const wanted = name.trim();
+	return agents.find((a) => a.name.toLowerCase() === wanted.toLowerCase() || a.id === wanted);
+}
+
+/** Name the other team only for an agent of this project and in a different current team. */
+export async function delegateTeamHint(conversationId: number, name: string): Promise<string> {
+	const projectId = projectOf(conversationId)?.id;
+	if (projectId === undefined || !await teamsOn(projectId)) return "";
+	const target = delegateAgentNamed(Object.values(wired?.engine.agents() ?? {}).filter((agent) => agent.projectId === projectId && agent.removedAt === undefined), name);
+	if (target === undefined || await unavailableTeamPlacement(projectId, target.id)) return "";
+	const team = await teamOfAgent(target.id);
+	if (team === undefined || team === await teamOf(conversationId)) return "";
+	const record = await teamRecord(team);
+	// Piece 16 writes confirmedName; older records have only the lead's profile name.
+	const nameOfTeam = record !== undefined && "confirmedName" in record && typeof record.confirmedName === "string"
+		? record.confirmedName : await teamName(team);
+	return ` ${target.name} belongs to the ${nameOfTeam} team: message its lead with team.`;
+}
+
+export type DelegateGate = { projectId: string; caller: string; target: string; site: string; team: string; access: string; permission?: SwitchPermission };
+
+/** What the call is allowed to start before a switch is asked about, and again where it writes. */
+async function delegateSiteIn(tx: Tx, projectId: string, parent: number, target: string, chat: number | undefined): Promise<DelegateGate> {
+	const library = (await tx.doc(Library)).conversations;
+	const meta = library[String(parent)];
+	const agents = (await tx.doc(Agents)).agents;
+	const own = agentOf(meta, agents);
+	const child = chat === undefined ? undefined : library[String(chat)];
+	const refused = await delegatePlacementRefusal(projectId, parent, durableProjectAgentIds(meta), target, chat, tx);
+	if (refused !== undefined) throw new Error(refused);
+	if (meta === undefined || own === undefined || meta.parent !== undefined || (chat !== undefined && (child?.projectId !== projectId || agentOf(child, agents)?.id !== target))) throw new Error(PERMISSION_CHANGED);
+	const candidate = Object.hasOwn(agents, target) ? { [target]: agents[target]! } : {};
+	const scope = await delegateScope(projectId, own, candidate, parent, tx);
+	if (delegateTargets(own, candidate, parent, scope).length === 0) throw new Error(PERMISSION_CHANGED);
+	return { projectId, caller: own.id, target, site: await switchSiteIn(tx, projectId, parent, own.id, scope.lead), team: scope.team, access: meta.access };
+}
+
+/** Open the same checked site before the hook asks about the switch, without changing flat starts. */
+export async function delegateSwitchSite(projectId: string, parent: number, target: string, chat: number | undefined, context: Context): Promise<DelegateGate> {
+	if (wired === undefined) throw new Error(PERMISSION_CHANGED);
+	return wired.engine.harness().commit((tx) => delegateSiteIn(tx, projectId, parent, target, chat), context);
+}
+
+/** Recheck the same standing and the exact switch approval, including a start held by a limit. */
+export async function checkDelegateIn(tx: Tx, parent: number, target: string, chat: number | undefined, call: { task: string; call: string }, gate: DelegateGate | undefined): Promise<void> {
+	const library = (await tx.doc(Library)).conversations;
+	const meta = library[String(parent)];
+	const projectId = meta?.projectId;
+	if (gate === undefined) {
+		if (projectId !== undefined && await teamsOn(projectId, tx)) throw new Error(PERMISSION_CHANGED);
+		const agents = (await tx.doc(Agents)).agents;
+		const refused = await delegatePlacementRefusal(projectId, parent, durableProjectAgentIds(meta), target, chat, tx);
+		if (refused !== undefined) throw new Error(refused);
+		const child = chat === undefined ? undefined : agentOf(library[String(chat)], agents);
+		if (child?.projectId !== undefined && child.id !== target && await unavailableTeamPlacement(child.projectId, child.id, tx)) throw new Error(PERMISSION_CHANGED);
+		return;
+	}
+	if (projectId !== gate.projectId || !await teamsOn(projectId, tx)) throw new Error(PERMISSION_CHANGED);
+	const now = await delegateSiteIn(tx, projectId, parent, target, chat);
+	if (now.site !== gate.site || now.caller !== gate.caller || now.target !== gate.target || now.team !== gate.team || now.access !== gate.access || gate.permission === undefined) throw new Error(PERMISSION_CHANGED);
+	await checkSwitchIn(tx, { ...call, conversationId: parent }, "startAgents", gate.permission);
 }
 
 /**

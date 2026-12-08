@@ -113,7 +113,7 @@ import {
 } from "./sidechat.ts";
 import { wireProjectSpend } from "./projectlimits.ts";
 import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectspend.ts";
-import { delegateTargets } from "./projectagents.ts";
+import { delegateTargetsNow } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
 import { pinTeamIn, teamOf, teamsOnFrom } from "./teams.ts";
 import { markStorageCommits } from "./storagecommit.ts";
@@ -258,7 +258,7 @@ const host: Host = {
 	agent: (id) => (id === undefined ? undefined : agents[id]),
 	// A chat's version is the chat, as for `meta`.
 	agentOf: (id) => agentOf(library.conversations[String(chatOf(id))], agents),
-	delegatesOf: (id) => delegateTargets(agentOf(library.conversations[String(chatOf(id))], agents), agents, chatOf(id)),
+	delegatesOf: (id) => delegateTargetsNow(agentOf(library.conversations[String(chatOf(id))], agents), agents, chatOf(id)),
 	allowAlways: (id, tool) =>
 		editMeta(id, (meta) => {
 			if (!meta.autoApprove?.includes(tool)) meta.autoApprove = [...(meta.autoApprove ?? []), tool];
@@ -373,7 +373,7 @@ const tool = (name: string) => [...CodingTools.tools!, ...pi2.tools!, ...codemod
  * `conversation` is the conversation's id, undefined for one not made yet: in a project, whom it may hand work to
  * depends on which conversation it is (projectagents.ts, `delegateTargets`).
  */
-function toolsFor(access: Access, agent: AgentProfile | undefined, subChat: boolean, where: { conversationId?: number; projectId?: string | null; model?: ModelRef | null } = {}) {
+async function toolsFor(access: Access, agent: AgentProfile | undefined, subChat: boolean, where: { conversationId?: number; projectId?: string | null; model?: ModelRef | null } = {}) {
 	const files = access === "none" ? [] : access === "read" ? ["read"] : ["read", "write", "edit", "bash"];
 	const extras = [...(agent?.codeMode ? ["codemode"] : []), ...mcp.toolNames(agent?.mcpServers ?? [])];
 	// Reference files can be read whatever the access level: the person chose them for this agent.
@@ -383,7 +383,7 @@ function toolsFor(access: Access, agent: AgentProfile | undefined, subChat: bool
 	const screen = hasApps(agent?.computer, agent?.allowEverything === true) ? ["computer"] : [];
 	const web = agent?.browser?.enabled === true ? ["browser"] : [];
 	const added = host.features.flatMap((feature) => feature.toolNames?.(access, agent, { subChat, ...where }) ?? []);
-	const delegate = !subChat && delegateTargets(agent, agents, where.conversationId).length > 0;
+	const delegate = !subChat && (await delegateTargetsNow(agent, agents, where.conversationId)).length > 0;
 	const leftOut = new Set([...toolsLeftOut(agent), ...withheld()]);
 	return [...files, ...reference, ...screen, ...web, ...added, "ask_user", ...(delegate ? ["delegate", "sub_chats"] : []), ...extras]
 		.filter((name) => !leftOut.has(name))
@@ -392,7 +392,7 @@ function toolsFor(access: Access, agent: AgentProfile | undefined, subChat: bool
 }
 
 /** What to tell a model that still sees a tool the person or a server took away. */
-function toolRefusal(id: number, name: string, model: ModelRef | undefined): string | undefined {
+async function toolRefusal(id: number, name: string, model: ModelRef | undefined): Promise<string | undefined> {
 	const meta = library.conversations[String(id)];
 	if (meta === undefined) return undefined;
 	if (name.startsWith("mcp__") && tool(name) === undefined) return "it is no longer offered by a connected MCP server";
@@ -401,8 +401,8 @@ function toolRefusal(id: number, name: string, model: ModelRef | undefined): str
 	if (own !== undefined && toolsLeftOut(own).has(name)) return "it is turned off in the agent’s settings";
 	const where = { conversationId: id, model };
 	const subChat = isSubChat(meta);
-	if (toolsFor(meta.access, own, subChat, where).some((tool) => tool.name === name)) return undefined;
-	if ((meta.access === "none" || meta.access === "read") && toolsFor("full", own, subChat, where).some((tool) => tool.name === name)) {
+	if ((await toolsFor(meta.access, own, subChat, where)).some((tool) => tool.name === name)) return undefined;
+	if ((meta.access === "none" || meta.access === "read") && (await toolsFor("full", own, subChat, where)).some((tool) => tool.name === name)) {
 		return meta.access === "none" ? "this conversation’s tool access is off" : "this conversation’s tool access is read-only";
 	}
 	// An agent that was deleted or removed keeps its setup (syncTools).
@@ -459,7 +459,7 @@ async function agentChange(agent: AgentProfile, options: { subChat: boolean; pro
 		model,
 		thinkingLevel: (agent.thinkingLevel as never) ?? ((onDefault ? defaultModelThinking(model) : defaultThinking(model)) as never),
 		instructions: agent.instructions.trim() === "" ? null : agent.instructions,
-		tools: toolsFor(agent.access, agent, options.subChat, { projectId: options.projectId, model }),
+		tools: await toolsFor(agent.access, agent, options.subChat, { projectId: options.projectId, model }),
 		cwd: agent.cwd,
 		maxTurns: agent.maxTurns,
 	};
@@ -725,7 +725,7 @@ async function syncTools(conv: Conversation): Promise<void> {
 	}
 	const agent = await harness.snapshot(AgentDoc, conv.id, context);
 	const current = agent?.tools;
-	const wanted = keepingOrder(current, isChat(meta) ? chatTools(chatWeb(id)) : toolsFor(meta.access, own, isSubChat(meta), { conversationId: id, model: agent?.model }));
+	const wanted = keepingOrder(current, isChat(meta) ? chatTools(chatWeb(id)) : await toolsFor(meta.access, own, isSubChat(meta), { conversationId: id, model: agent?.model }));
 	const names = wanted.map((t) => t!.name);
 	if (Array.isArray(current) && current.length === names.length && current.every((name, index) => name === names[index])) return;
 	await conv.configure({ tools: wanted }, context);
@@ -1421,7 +1421,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 			const meta = library.conversations[String(id)];
 			const own = agentOf(meta, agents);
 			const agent = await harness.snapshot(AgentDoc, conv.id, context);
-			await conv.configure({ tools: keepingOrder(agent?.tools, toolsFor(access, own, isSubChat(meta), { conversationId: id, model: agent?.model })) }, context);
+			await conv.configure({ tools: keepingOrder(agent?.tools, await toolsFor(access, own, isSubChat(meta), { conversationId: id, model: agent?.model })) }, context);
 			await editMeta(conv.id, (meta) => void (meta.access = access));
 			for (const other of clients) other.subscriptions.get(id)?.push();
 		}

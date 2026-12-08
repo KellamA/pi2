@@ -13,9 +13,29 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
-import { AGENT_IN_FOLDER, TEMPLATE_DELETED } from "../src/projectagents.ts";
+import { AGENT_IN_FOLDER, type DelegateScope, delegateTargets, TEMPLATE_DELETED } from "../src/projectagents.ts";
 import { PROJECT_ARCHIVED } from "../src/projects.ts";
+import type { AgentProfile } from "../src/state.ts";
+
+// The order in the store is deliberately not the order of creation, or the worker's delegates order.
+{
+	const profiles = Object.fromEntries([
+		["web", "web", 0], ["api", "api", 1], ["late", "web", 6], ["top", "shop", 0], ["top-worker", "shop", 4],
+		["early", "web", 3], ["removed", "web", 2], ["top-first", "shop", 1], ["watch", "watch", 0],
+	].map(([id, _team, createdAt]) => [id, { id, createdAt, projectId: "shop", removedAt: id === "removed" ? 1 : undefined, delegates: ["late", "api", "removed", "early"] }])) as Record<string, AgentProfile>;
+	const members = new Map([["web", "web"], ["api", "api"], ["late", "web"], ["top", "shop"], ["top-worker", "shop"], ["early", "web"], ["removed", "web"], ["top-first", "shop"], ["watch", "watch"]]);
+	const targets = (id: string, scope: Omit<DelegateScope, "projectId" | "members">) => delegateTargets(profiles[id], profiles, undefined, { ...scope, projectId: "shop", members }).map((one) => one.id);
+	assert.deepEqual({
+		orchestrator: targets("top", { team: "shop", lead: true, blocked: false }),
+		lead: targets("web", { team: "web", lead: true, blocked: false }),
+		worker: targets("web", { team: "web", lead: false, blocked: false }),
+		watcher: targets("watch", { team: "watch", lead: true, blocked: true }),
+		flat: delegateTargets(profiles.web, profiles).map((one) => one.id),
+	}, { orchestrator: ["top-first", "top-worker"], lead: ["early", "late"], worker: ["late", "early"], watcher: [], flat: ["late", "api", "early"] });
+	step("delegateTargets: top and lead see their own agents in creation order, own chats see only same-team delegates in their order, watchers see none, and flat is unchanged");
+}
 
 const home = mkdtempSync(join(tmpdir(), "pi2-pagents-"));
 const work = realpathSync(mkdtempSync(join(tmpdir(), "pi2-pagents-work-")));
@@ -308,6 +328,27 @@ try {
 	assert.match(await client.answer(atlas, "/delegate Forge: no question"), /You said: "no question"/);
 	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { startAgents: true } } });
 	step("with startAgents off, delegate asks before each start, new or continued");
+
+	// A flat project's approval does not keep an idle target offered after another conversation removes it.
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		assert.equal(db.prepare("SELECT id FROM documents WHERE kind = ?").get(JSON.stringify("pi2.teams")), undefined);
+	} finally { db.close(); }
+	await client.call("agents.save", { agent: { ...client.agent(atlasCopyId), delegates: [scout, passing] } });
+	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { startAgents: false } } });
+	item = await asked(own, "/delegate Passing: Removed while asking");
+	assert.equal(item.question, "Start a new sub-chat with Passing.");
+	await client.answer(made.conversation, `/tools ${JSON.stringify([{ name: "project_agents", arguments: { action: "remove", agent: "Passing" } }])}`);
+	assert.match(client.result(made.conversation, "project_agents").text, /^Removed the agent Passing:/);
+	const beforeRemovalApproval = subChats();
+	await client.call("inbox.decide", { id: item.id, decision: "once" });
+	const result = await client.until("the approved call's result", () => {
+		const last = client.result(own, "delegate");
+		return client.conversations.get(own)?.state?.busy === false && last !== undefined && !last.text.includes('You said: "again"') ? last : undefined;
+	});
+	assert.deepEqual({ text: result.text, children: subChats() }, { text: 'Unknown agent "Passing". Available: Researcher.', children: beforeRemovalApproval });
+	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { startAgents: true } } });
+	step("a flat project's delegate refuses a target removed while its approval waits, making no child");
 
 	// ---- An archived project
 

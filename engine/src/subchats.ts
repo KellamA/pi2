@@ -220,7 +220,7 @@ async function limitsOf(host: Host, api: ToolExecutionApi, context: Context): Pr
 		users.set(provider, [...(users.get(provider) ?? []), who]);
 	};
 	add((await api.snapshot(AgentDoc, api.conversationId, context))?.model?.provider, "this conversation");
-	for (const agent of host.delegatesOf(api.conversationId)) {
+	for (const agent of await host.delegatesOf(api.conversationId)) {
 		// What a new sub-chat with that agent would run on: its own model, or the default one.
 		add((await host.agentChange(agent, { subChat: true }).catch(() => undefined))?.model?.provider, agent.name);
 	}
