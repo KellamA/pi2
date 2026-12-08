@@ -529,6 +529,9 @@ release_group=
 release_status=
 release_log=
 tests_run=
+# The groups sent KILL, each with a space either side, so that one is never signalled or probed again: by the time the
+# wait after KILL is over, its id can be a group of someone else's (see stop_group).
+killed_groups=" "
 # Refused before anything is built: a link at <derived data>/Release, Logs or the log would send the Release build or
 # its log somewhere the checks of derived_data_folder never looked, ~/Library among them, or truncate a file there.
 # derived_data_folder gives the folder's physical path, so with none of the three a link, all three are inside it.
@@ -596,21 +599,23 @@ finish_release_build() {
 	exit "$built"
 }
 # TERM to every process of a group of this script's own, then KILL to what is left $stop_seconds later on the clock,
-# only if any of it is: once the group is gone, its id is no longer this script's. KILL is taken, not waited out: what
-# it ends goes only once the kernel has, so the group is asked again for $stop_seconds and, if something of it is still
-# there then, said so in one line. The caller goes on either way: it is a group this script started, and its fate is not
-# the run's status (#1484's first).
+# only if any of it is: once the group is gone, its id is no longer this script's. What KILL ends goes only once the
+# kernel has, so the group is asked again for fifty turns of a tenth of a second, counted rather than read off the
+# clock, which need not be moving, and one line says so if something of it is still there. A group sent KILL is not
+# signalled or probed again, here or by the trap's pass, since its id can be another's by then (#1484's first). The
+# caller goes on either way: it is a group this script started, and its fate is not the run's status.
 stop_group() {
-	local group=$1 limit
+	local group=$1 limit tries=0
+	[[ $killed_groups == *" $group "* ]] && return 0
 	kill -TERM -- "-$group" 2>/dev/null || return 0
 	limit=$(($(clock) + stop_seconds))
 	while kill -0 -- "-$group" 2>/dev/null && (($(clock) < limit)); do sleep 0.1; done
 	kill -0 -- "-$group" 2>/dev/null || return 0
+	killed_groups+="$group "
 	kill -KILL -- "-$group" 2>/dev/null
-	limit=$(($(clock) + stop_seconds))
-	while kill -0 -- "-$group" 2>/dev/null && (($(clock) < limit)); do sleep 0.1; done
+	while kill -0 -- "-$group" 2>/dev/null && ((tries++ < 50)); do sleep 0.1 || break; done
 	kill -0 -- "-$group" 2>/dev/null || return 0
-	echo "iphone-sim: a process of the group $group is still there $stop_seconds seconds after KILL" >&2
+	echo "iphone-sim: a process of the group $group is still there after KILL" >&2
 }
 # How the script ends otherwise, once the Release build is going: the run of the tests stopped, by its pid, and the
 # Release build ended as above, with the status the script was ending with. The run stays in the script's own group,

@@ -1126,6 +1126,39 @@ expect_out "release build output"
 ! grep -qF "which had not ended" "$T/err" || fail "the Release build was stopped, not ended with a status of its own"
 rm -f "$T/sleep-seconds" "$T/sleep-real"
 clear_marks
+# A group that stays visible after KILL, as one the kernel has not ended yet can: the script's wait after KILL ends all
+# the same, by its count of turns rather than the clock, and says so once. The test copy of the script gets a `kill` of
+# its own for this case, which passes every call on to the builtin except the -0 probes of a group it has been sent
+# KILL for, which answer that it is still there: no real process is left behind for it, and the group's stubborn process
+# is ended by the real KILL as always (#1484's first, as #1515's read asked).
+cat >"$T/kill-function" <<'EOF'
+kill() {
+	local seen
+	seen=$(dirname "$LOG")/kill-seen
+	if [[ $1 == -KILL && $2 == -- ]]; then
+		printf '%s\n' "${3#-}" >>"$seen"
+		builtin kill "$@"
+		return
+	fi
+	if [[ $1 == -0 && $2 == -- && -s $seen ]] && grep -qxF -- "${3#-}" "$seen"; then return 0; fi
+	builtin kill "$@"
+}
+EOF
+cp -p "$sim" "$T/sim-plain"
+sed -e '/^set -uo pipefail$/r '"$T/kill-function" "$T/sim-plain" >"$T/sim-injected" && cat "$T/sim-injected" >"$sim"
+rm -f "$T/kill-seen"
+touch "$T/release-leaves-stubborn"
+echo 1 >"$T/sleep-seconds"
+run_bounded 60 "test when the Release build beside ends and its group stays visible after KILL" test pi2-beside --with-release-build
+expect_status 0
+expect_err "stopping what the Release build left running in its process group"
+[[ $(grep -cF -- "iphone-sim: a process of the group $(cat "$T/release-group") is still there after KILL" "$T/err") == 1 ]] ||
+	fail "no one line that the group of the Release build was still there after KILL"
+expect_out "release build output"
+expect_gone release-child-pid
+cp -p "$T/sim-plain" "$sim"
+rm -f "$T/kill-seen" "$T/sleep-seconds"
+clear_marks
 # A hard link at the log's name, to a file outside the build folder: the log is made afresh, the file left as it was.
 mkdir -p "$(dirname "$release_log")"
 echo "outside, not to be truncated" >"$T/outside-log"
