@@ -1252,11 +1252,11 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		const instructions = typeof params.instructions === "string" && params.instructions.trim() !== "" ? params.instructions.trim() : undefined;
 		const conv = await conversation(params.id);
 		refuseIfPutAway(params.id as number);
-		if (client.device !== undefined && isSideChat(library.conversations[String(conv.id)]) && overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
 		// A lead's earlier conversation is read-only: no summary made in it (orchestrator.ts, 15.11). Checked and admitted
 		// with no lead's Start fresh from it committing between the two (`oneAtATime`).
 		await oneAtATime(params.id as number, async () => {
 			await refuseEarlierLead(params.id as number);
+			if (client.device !== undefined && overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
 			await conv.compact(instructions, context);
 		});
 		return {};
@@ -1435,14 +1435,21 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		const { provider, modelId } = (params.model ?? {}) as Partial<ModelRef>;
 		if (typeof provider !== "string" || typeof modelId !== "string") throw new Error("Choose a model to carry on with");
 		const model = { provider, modelId };
-		const device = isSideChat(library.conversations[String(id)]) ? client.device?.id : undefined;
+		const device = client.device?.id;
 		const since = params.since;
 		const noWait = () => new Error("This run is no longer waiting for that limit");
 		let scope;
 		if (device !== undefined) {
-			if (overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
+			const checkBudget = () => {
+				if (overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
+			};
+			checkBudget();
 			if (typeof since !== "number" || params.subChats !== undefined) throw noWait();
-			scope = { since, check: await checkSideChatCarryOn(device, model) };
+			const checkModel = await checkSideChatCarryOn(device, model);
+			scope = { since, check: () => {
+				checkModel();
+				checkBudget();
+			} };
 		} else {
 			if (!(await usable(model))) throw new Error(`Model is not available: ${provider}/${modelId}`);
 			scope = params.subChats === true ? { subChats: true as const } : typeof since === "number" ? { since } : undefined;

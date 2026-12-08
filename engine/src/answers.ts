@@ -517,6 +517,17 @@ function approvalAnswer(decision: unknown, id: unknown, session: DeviceSession):
 const pastALimit = (params: Params): DeviceAnswer => (params.confirmLimit !== undefined ? "face" : "yes");
 const always = () => true;
 
+/** The banner requests take the same parameters on an ordinary conversation and an open side chat. */
+export const DEVICE_BANNER_PARAMS = {
+	"conversation.compact": ["id", "instructions"],
+	"conversation.dismissCompactionError": ["id", "errorId"],
+	"conversation.carryOn": ["id", "model", "since"],
+} as const;
+
+export function deviceCarryOnShape(params: Params): boolean {
+	return modelRef(params.model) && Number.isSafeInteger(params.since);
+}
+
 const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	// Reading.
 	"engine.info": { why: "reading", reading: true },
@@ -583,8 +594,11 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 		may: (params) => (params.cwd != null ? "no" : pastALimit(params)),
 		typed: typedMessage,
 	},
-	// Also available for an open side chat on a channel, with its own narrower parameter list (sidechat.ts, iphone.md 4.2).
-	"conversation.compact": { why: "the person's ordinary act", texts: { instructions: { what: "Instructions for compacting", max: FREE_TEXT } } },
+	"conversation.compact": {
+		why: "the person's ordinary act",
+		params: DEVICE_BANNER_PARAMS["conversation.compact"],
+		texts: { instructions: { what: "Instructions for compacting", max: FREE_TEXT } },
+	},
 	"conversation.reset": { why: "the person's ordinary act", texts: { note: { what: "A note for starting afresh", max: FREE_TEXT } } },
 	"conversation.edit": { why: "the person's ordinary act", typed: typedMessage },
 	"conversation.version": { why: "the person's ordinary act" },
@@ -597,7 +611,7 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	// Names, pins, notes.
 	"conversation.rename": { why: "a name" },
 	"conversation.pin": { why: "a pin" },
-	"conversation.dismissCompactionError": { why: "a notice dismissed" },
+	"conversation.dismissCompactionError": { why: "a notice dismissed", params: DEVICE_BANNER_PARAMS["conversation.dismissCompactionError"] },
 	"projects.rename": { why: "a name" },
 	"memory.add": { why: "notes never widen (projects.md 7.1)" },
 	"memory.edit": { why: "notes never widen" },
@@ -654,8 +668,11 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	},
 	// Changes that narrow, or are the person's ordinary acts.
 	"agents.allowEverything": { why: "turning Allow everything off narrows; on is the Mac's alone (question 5)", may: (params) => (params.on === true ? "no" : "yes") },
-	// For an open side chat, only its own wait and one model (sidechat.ts, iphone.md 4.2).
-	"conversation.carryOn": { why: "the person's ordinary act" },
+	"conversation.carryOn": {
+		why: "the person's ordinary act",
+		params: DEVICE_BANNER_PARAMS["conversation.carryOn"],
+		may: (params) => deviceCarryOnShape(params) ? "yes" : "no",
+	},
 	"conversation.archive": { why: "putting away narrows" },
 	"rules.remove": { why: "removing an allowed command narrows" },
 	"schedules.delete": { why: "deleting a schedule narrows" },
@@ -800,7 +817,7 @@ const TEXTS_WITH_FACE_ID: Record<string, Texts> = {
 
 type ConversationParam = "id" | "conversationId" | "ids" | "chats" | "submissionId" | "conversation";
 
-/** The conversation parameters of every request the phone may send. An empty row declares none; no row refuses it. */
+/** The parameters that name conversation or submission targets, not the full request shape. An empty row declares none; no row refuses it. */
 const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationParam[]>> = {
 	abort: ["id"],
 	"agents.allowEverything": [],

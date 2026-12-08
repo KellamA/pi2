@@ -45,7 +45,7 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
-import { deviceConversationParams, type DevicePath, modelRef, ONLY_ON_THE_MAC } from "./answers.ts";
+import { DEVICE_BANNER_PARAMS, deviceCarryOnShape, deviceConversationParams, type DevicePath, modelRef, ONLY_ON_THE_MAC } from "./answers.ts";
 import type { Client } from "./clients.ts";
 import { readUserEntryData, USER_ENTRY_KIND } from "./attachments.ts";
 import { deviceHolds, maskKeys } from "./devices.ts";
@@ -1230,10 +1230,8 @@ const SIDE_CHAT_PARAMS: Readonly<Record<string, readonly string[]>> = {
 	withdraw: ["submissionId"],
 	"conversation.configure": ["id", "model", "thinkingLevel"],
 	"conversation.archive": ["id"],
-	"conversation.compact": ["id", "instructions"],
 	"conversation.reset": ["id", "note"],
-	"conversation.dismissCompactionError": ["id", "errorId"],
-	"conversation.carryOn": ["id", "model", "since"],
+	...DEVICE_BANNER_PARAMS,
 };
 
 export function deviceSideChatAllowed(method: string, params: Record<string, unknown>, path: DevicePath): boolean {
@@ -1244,7 +1242,7 @@ export function deviceSideChatAllowed(method: string, params: Record<string, unk
 		return (params.model === undefined || modelRef(params.model)) &&
 			(params.thinkingLevel === undefined || params.thinkingLevel === null || typeof params.thinkingLevel === "string");
 	}
-	if (method === "conversation.carryOn") return modelRef(params.model) && Number.isSafeInteger(params.since);
+	if (method === "conversation.carryOn") return deviceCarryOnShape(params);
 	return true;
 }
 
