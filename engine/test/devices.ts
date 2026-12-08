@@ -5002,7 +5002,8 @@ try {
 	})();
 	// A folder whose path a mask changes reaches the phone masked, as every line to it is (5.7), and comes back so with the
 	// list: it stands for the folder stored, which is kept as it is while another is removed.
-	const keyFolder = join(work, "sk-ant-api03-aKeyShapedFolderName0123456789abcdefgh");
+	// Its last part longer than a line keeps of one (60), with the key past where it would be cut.
+	const keyFolder = join(work, `${"a".repeat(45)} sk-ant-api03-aKeyShapedFolderName0123456789abcdefgh`);
 	mkdirSync(keyFolder);
 	assert.notEqual(maskKeys(keyFolder), keyFolder, "the fixture's folder is one a mask changes");
 	await setFolders([keyFolder, originalFolder]);
@@ -5094,7 +5095,7 @@ try {
 	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "a save that keeps the list says nothing of it");
 	assert.equal(summaries.filter(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`).length, 2, "the masked folder sent back is neither added nor removed");
 	assert.ok(!JSON.stringify(summaries).includes(work), "never a folder's path, only its last name");
-	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary.startsWith(`Changed an agent's settings: folders it may read, removed “${KEY_HIDDEN}`)), JSON.stringify(summaries));
+	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${"a".repeat(45)} ${KEY_HIDDEN}”`), JSON.stringify(summaries));
 	assert.ok(!JSON.stringify(summaries).includes("sk-ant-api03"), "the folder masked before its last part is cut");
 	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "the same folders reordered say nothing of them");
 	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
