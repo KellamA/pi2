@@ -19,7 +19,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -34,6 +34,7 @@ import { TEAM_FEATURES } from "../src/teamfeatures.ts";
 import { Work } from "../src/work.ts";
 import { listNamed, projectNamed, summarize, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
 import { forDevice } from "../src/remote.ts";
+import { freshBySelfLine, freshDue, nextFreshLook } from "../src/orchestrator.ts";
 import { deviceListRefused } from "../src/teams.ts";
 import {
 	aboveOf,
@@ -953,6 +954,10 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	teamsFieldsForDevice(library);
 	assert.deepEqual(library.conversations, [{ id: 21, lead: { teamId: T1, current: true } }, { id: 22 }, { id: 23 }, { id: 24 }]);
 	assert.deepEqual(library.archived, [{ id: 25 }, { id: 26, lead: { teamId: "p1", current: false } }]);
+	// A row's pinned team (piece 3, #1373), as a conversation's state's: left out where it names what the device may not see.
+	const pinnedRows: any = { event: "library", conversations: [{ id: 31, team: T1 }, { id: 32, team: GONE }, { id: 33, team: "t-nowhere" }, { id: 34, team: 7 }], archived: [{ id: 35, team: GONE }, { id: 36, team: T3 }] };
+	teamsFieldsForDevice(pinnedRows);
+	assert.deepEqual([pinnedRows.conversations, pinnedRows.archived], [[{ id: 31, team: T1 }, { id: 32 }, { id: 33 }, { id: 34 }], [{ id: 35 }, { id: 36, team: T3 }]], "library rows' team");
 	const state = (team: unknown, lead: unknown) => ({ event: "conversation", id: 1, items: [], state: { busy: false, team, lead } });
 	const seen: any = state(T3, { teamId: T3, current: true });
 	teamsFieldsForDevice(seen);
@@ -989,7 +994,7 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	docs.get(Teams).preview.on = false;
 	await committed();
 	const off: any[] = [
-		{ event: "library", conversations: [{ id: 10, lead: { teamId: "p1", current: true } }], archived: [] },
+		{ event: "library", conversations: [{ id: 10, lead: { teamId: "p1", current: true }, team: T1 }], archived: [] },
 		{ event: "conversation", id: 10, items: [], state: { busy: false, lead: { teamId: "p1", current: true }, team: "p1" } },
 		{ event: "needs", items: [asked("p1")] },
 		listsOf("github"),
@@ -1930,5 +1935,398 @@ FEATURES.push((host) => {
 		app.close();
 		if (engine !== undefined) await stop(engine);
 		rmSync(seams, { recursive: true, force: true });
+	}
+}
+
+// ---- Piece 3 (#1373; docs/projects.md 15.11): starting afresh by itself, on the Mac's clock (decision 11), alone
+
+{
+	const monday = new Date(2026, 11, 7);
+	while (monday.getDay() !== 1) monday.setDate(monday.getDate() + 1);
+	const at = (days: number, hour: number, minute = 0) => new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + days, hour, minute).getTime();
+	const begun = at(-1, 10);
+	assert.equal(freshDue(at(0, 3, 59), "day", begun), false, "not before 04:00");
+	assert.equal(freshDue(at(0, 4), "day", begun), true, "at 04:00");
+	assert.equal(freshDue(at(0, 9, 30), "day", begun), true, "and at each hour after it that day while it was not begun afresh");
+	assert.equal(freshDue(at(0, 9, 30), "day", at(0, 6)), false, "not once begun afresh since that day's 04:00, by pi² or by the person");
+	assert.equal(freshDue(at(1, 4), "week", begun), false, "each week: Mondays alone");
+	assert.equal(freshDue(at(0, 4), "week", begun), true);
+	assert.equal(nextFreshLook(at(0, 2), "day", begun), at(0, 4));
+	assert.equal(nextFreshLook(at(0, 4), "day", begun), at(0, 5), "refused at 04:00: tried again at 05:00");
+	assert.equal(nextFreshLook(at(0, 23, 30), "day", begun), at(1, 4), "and else the next time");
+	assert.equal(nextFreshLook(at(0, 6), "day", at(0, 5)), at(1, 4), "begun afresh today: tomorrow at 04:00");
+	assert.equal(nextFreshLook(at(1, 2), "week", begun), at(7, 4), "each week: the next Monday");
+	assert.equal(nextFreshLook(at(0, 10), "week", at(0, 4)), at(7, 4));
+	assert.equal(freshBySelfLine("Web", "day"), "pi² started this conversation afresh, as the person set Web to each day.");
+	step("starting afresh by itself: at 04:00 on a day it is due (each day, or each Monday), each hour after it that day until begun afresh, else the next time");
+}
+
+// ---- Piece 3 (#1373; docs/projects.md 15.11): a lead's permanent conversation, on a real engine. A feature of this
+// test's own, loaded first as above (`--import`), stands for what a later piece does inside the engine: it makes a team
+// and its lead's conversation in one commit (piece 16 will, through `makeLeadConversation`), sets a field of a team
+// through `putTeam` (`startsFresh`, piece 16's to set), pins a sub-chat to its parent's team (piece 5's), puts what a
+// conversation waits for in `pi2.wakes`, and drives the clock of starting afresh by itself (`tickFresh`). It answers
+// each step through a file of the test's folder.
+
+{
+	const lead3 = realpathSync(mkdtempSync(join(tmpdir(), "pi2-teams-lead-")));
+	process.on("exit", () => rmSync(lead3, { recursive: true, force: true }));
+	const leadHome = join(lead3, "home");
+	mkdirSync(leadHome);
+	const shop = join(lead3, "shop");
+	mkdirSync(shop);
+	const webFolder = join(lead3, "web");
+	mkdirSync(webFolder);
+	const flatFolder = join(lead3, "flat");
+	mkdirSync(flatFolder);
+	const source = (name: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", name)).href);
+	const preload = join(lead3, "ops.mjs");
+	writeFileSync(
+		preload,
+		`import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { FEATURES } from ${source("features.ts")};
+import { pinTeamIn, putMember, putTeam, teamRecord } from ${source("teams.ts")};
+import { leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh } from ${source("orchestrator.ts")};
+import { Library } from ${source("state.ts")};
+import { Wakes } from ${source("wakes.ts")};
+const folder = process.env.LEAD_OPS;
+FEATURES.push((host, engine) => {
+	const commit = (edit) => engine.harness().commit(edit, engine.context());
+	const ops = {
+		make: async ({ team }) => { const id = await commit(async (tx) => { await putTeam(tx, team); return makeLeadConversation(tx, team.id); }); await leadConversationMade(id); return id; },
+		makeAgain: async ({ teamId }) => commit((tx) => makeLeadConversation(tx, teamId)),
+		set: async ({ teamId, fields, unset = [] }) => { await commit(async (tx) => { const team = { ...(await teamRecord(teamId, tx)), ...fields }; for (const key of unset) delete team[key]; await putTeam(tx, team); }); return null; },
+		member: async ({ projectId, agentId, teamId }) => { await commit((tx) => putMember(tx, projectId, agentId, teamId)); return null; },
+		subChat: async ({ parent, agentId }) => {
+			const agent = host.agent(agentId);
+			const change = await host.agentChange(agent, { subChat: true });
+			const made = await engine.harness().createConversation({ ownership: { kind: "ownerless" }, agent: change, init: async (tx, id) => {
+				const conversations = (await tx.doc(Library)).conversations;
+				const projectId = conversations[String(parent)].projectId;
+				conversations[String(id)] = { title: "A sub-chat", parent, projectId, agentId, createdAt: Date.now(), updatedAt: Date.now(), access: agent.access };
+				await pinTeamIn(tx, projectId, Number(id), { parentId: parent });
+			} }, engine.context());
+			return Number(made.id);
+		},
+		wakes: async ({ conversation, woken }) => { await commit(async (tx) => { const wakes = await tx.doc(Wakes); const at = Date.now(); wakes.arrived[String(conversation)] = [{ key: "test:arrived", kind: "answer", ref: "x", label: "an answer", ended: "answered", text: "It arrived.", at }]; wakes.woken[String(conversation)] = woken.map((ago) => at - ago); wakes.held[String(conversation)] = { why: "cap", since: at }; }); return null; },
+		wakesOf: async ({ conversations }) => { const doc = await engine.harness().snapshot(Wakes, engine.context()); return Object.fromEntries(conversations.map((id) => [id, { arrived: doc?.arrived[String(id)] ?? null, woken: doc?.woken[String(id)]?.length ?? 0, held: doc?.held[String(id)]?.why ?? null, watching: Object.values(doc?.watching ?? {}).filter((one) => one.conversationId === id).map((one) => ({ kind: one.kind, label: one.label })) }])); },
+		record: async ({ teamId }) => (await teamRecord(teamId)) ?? null,
+		tick: async ({ now }) => tickFresh(now),
+		armed: async () => nextFreshAt(),
+	};
+	return { start: async () => {
+		setInterval(async () => {
+			const file = join(folder, "op.json");
+			const taken = join(folder, "op.taken.json");
+			if (!existsSync(file)) return;
+			try { renameSync(file, taken); } catch { return; }
+			const { n, op, args } = JSON.parse(readFileSync(taken, "utf8"));
+			let out;
+			try { out = { n, result: (await ops[op](args)) ?? null }; } catch (error) { out = { n, error: error instanceof Error ? error.message : String(error) }; }
+			writeFileSync(join(folder, "out.tmp"), JSON.stringify(out));
+			renameSync(join(folder, "out.tmp"), join(folder, "out-" + n + ".json"));
+		}, 20).unref();
+	} };
+});
+`,
+	);
+	let ops = 0;
+	/** One step of the test's feature, in the engine; its answer, or its refusal thrown. */
+	const op = async (name: string, args: Record<string, unknown> = {}): Promise<any> => {
+		const n = ++ops;
+		writeFileSync(join(lead3, "op.tmp"), JSON.stringify({ n, op: name, args }));
+		renameSync(join(lead3, "op.tmp"), join(lead3, "op.json"));
+		const out = join(lead3, `out-${n}.json`);
+		for (const started = Date.now(); !existsSync(out); ) {
+			if (Date.now() - started > 120_000) throw new Error(`the test's feature did not answer ${name}`);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		}
+		const answered = JSON.parse(readFileSync(out, "utf8"));
+		if (answered.error !== undefined) throw new Error(answered.error);
+		return answered.result;
+	};
+
+	class Lead extends Client {
+		items(id: number, kind?: string): any[] {
+			return (this.conversations.get(id)?.items ?? []).filter((item: any) => kind === undefined || item.kind === kind);
+		}
+		state(id: number): any {
+			return this.conversations.get(id)?.state;
+		}
+		row(id: number): any {
+			return this.events.library?.conversations.find((row: any) => row.id === id);
+		}
+		async open(id: number): Promise<void> {
+			await this.call("conversation.open", { id });
+			await this.until(`conversation ${id} open`, () => this.state(id));
+		}
+		/** The `project` section the model of conversation `id` is given now. */
+		async section(id: number): Promise<string> {
+			const said = await this.answer(id, "/system project");
+			const found = /<project>\n([\s\S]*?)\n<\/project>/.exec(said);
+			assert.ok(found !== null, said);
+			return found[1]!;
+		}
+		/** Sends a message the demo model answers with tool calls, and gives their results once its answer is in. */
+		async tools(id: number, text: string, count = 1): Promise<any[]> {
+			const before = this.items(id, "tool").length;
+			await this.call("submit", { id, text });
+			return await this.until(`results of ${text.slice(0, 60)}`, () => {
+				const results = this.items(id, "tool");
+				if (this.state(id)?.busy !== false || results.length < before + count) return undefined;
+				const after = this.items(id).slice(this.items(id).indexOf(results[before + count - 1]!) + 1);
+				return after.some((item: any) => item.kind === "assistant") ? results.slice(before, before + count) : undefined;
+			});
+		}
+	}
+	const gates = join(lead3, "gates");
+	mkdirSync(gates);
+	const gate = (name: string) => ({ open: () => writeFileSync(join(gates, name), ""), wait: `until [ -e '${join(gates, name)}' ]; do sleep 0.05; done` });
+	let engine: ChildProcess | undefined;
+	const start = async (preview?: boolean) => {
+		engine = spawn(process.execPath, ["--import", pathToFileURL(preload).href, main], {
+			env: { ...env, PI2_HOME: leadHome, LEAD_OPS: lead3, PI2_WAKES_PER_HOUR: "3" },
+			stdio: ["ignore", "ignore", "inherit"],
+		});
+		const connected = await Lead.connect(engine, leadHome);
+		await connected.until("teams", () => connected.events.teams && connected.events.library && connected.events.agents);
+		if (preview !== undefined) assert.equal(connected.events.teams.preview, preview);
+		return connected;
+	};
+	let app = await start();
+	try {
+		const made = await app.call("projects.create", { folder: shop });
+		const projectId = made.id as string;
+		const flat = await app.call("projects.create", { folder: flatFolder });
+		const orchestrator = app.events.agents.agents.find((one: any) => one.id === app.events.projects.projects.find((row: any) => row.id === projectId).orchestratorId).name as string;
+		const forge = (await app.call("projects.addAgent", { projectId, agent: { name: "Forge", access: "full" } })).id as string;
+		const web = (await app.call("projects.addAgent", { projectId, agent: { name: "Web", access: "full", delegates: [forge] } })).id as string;
+		const pixel = (await app.call("projects.addAgent", { projectId, agent: { name: "Pixel", access: "full" } })).id as string;
+		const flatAgent = (await app.call("projects.addAgent", { projectId: flat.id, agent: { name: "Flatty", access: "full" } })).id as string;
+		const team = `t-${randomUUID()}`;
+		const record = (fields: Partial<Team> = {}): Team => ({ id: team, projectId, lead: web, above: projectId, conversation: null, earlier: [], folder: webFolder, list: "own", withoutAsking: allOn({ merge: false }), madeBy: { kind: "person" }, createdAt: Date.now(), updatedAt: Date.now(), ...fields });
+
+		// The preview off: no lead's conversation can be made, and Start fresh for a team is a team that does not exist.
+		await assert.rejects(op("make", { team: record() }), { message: `Unknown team: ${team}` });
+		await assert.rejects(app.call("teams.startFresh", { teamId: team }), { message: `Unknown team: ${team}` });
+		assert.equal(storedText("pi2.teams", leadHome), undefined, "stored data: nothing of teams written");
+		assert.equal(await op("armed"), null, "no timer");
+		step("the preview off: a lead's conversation is not made, teams.startFresh answers as for a team not there, nothing is written and no timer is set");
+
+		// ---- 1: made with its team, in one commit
+		await app.call("teams.setPreview", { on: true });
+		const lc = (await op("make", { team: record() })) as number;
+		await op("member", { projectId, agentId: forge, teamId: team });
+		const stored = await op("record", { teamId: team });
+		assert.equal(stored.conversation, lc, "the team's current conversation");
+		assert.deepEqual(stored.earlier, []);
+		assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[projectId].conversationTeams[String(lc)], team, "pinned to its team in the commit that made it");
+		await app.open(lc);
+		await app.until("its row", () => app.row(lc)?.lead !== undefined);
+		assert.deepEqual([app.row(lc).agentId, app.row(lc).projectId, app.row(lc).title], [web, projectId, ""]);
+		assert.equal(app.state(lc).agent.cwd, webFolder, "in the team's folder now");
+		await assert.rejects(op("makeAgain", { teamId: team }), { message: "This team has a conversation with its lead already: start afresh from it instead." });
+		await assert.rejects(op("make", { team: { ...record(), id: `t-${randomUUID()}`, lead: pixel, above: `t-${randomUUID()}` } }), /Unknown team/);
+		step("1: a lead's conversation is made in the commit that makes its team, of its lead, in its folder now, pinned and set as the team's; not twice");
+
+		// ---- 5: library and state read the same pinned team (the contract's named case)
+		const { id: worker } = await app.call("conversation.create", { agentId: forge });
+		await app.open(worker);
+		await app.answer(worker, "A worker's first message.");
+		const { id: fork } = await app.call("conversation.fork", { id: worker, entryId: app.items(worker).at(-1).id });
+		const sub = (await op("subChat", { parent: worker, agentId: forge })) as number;
+		const { id: top } = await app.call("conversation.create", { agentId: pixel });
+		const { id: flatOne } = await app.call("conversation.create", { agentId: flatAgent });
+		for (const id of [fork, sub, top, flatOne, made.conversation]) await app.open(id);
+		const pinnedOn = (id: number) => app.row(id)?.team !== undefined && app.state(id)?.team !== undefined;
+		await app.until("each pin read", () => [lc, worker, fork, sub].every(pinnedOn));
+		for (const [id, what] of [[lc, "lead"], [worker, "create"], [fork, "fork"], [sub, "sub-chat"]] as const) {
+			assert.equal(app.row(id).team, team, `${what}: library`);
+			assert.equal(app.state(id).team, team, `${what}: state, the same pin`);
+		}
+		assert.deepEqual(app.row(lc).lead, { teamId: team, current: true });
+		assert.deepEqual(app.state(lc).lead, { teamId: team, current: true });
+		for (const [id, what] of [[worker, "worker"], [fork, "fork"], [sub, "sub-chat"]] as const) assert.ok(!("lead" in app.row(id)) && !("lead" in app.state(id)), `${what}: no lead`);
+		for (const [id, what] of [[top, "top"], [flatOne, "flat"], [made.conversation, "the orchestrator's"]] as const) {
+			assert.ok(!("team" in app.row(id)) && !("lead" in app.row(id)), `${what}: nothing in library`);
+			assert.ok(!("team" in app.state(id)) && !("lead" in app.state(id)), `${what}: nothing in state`);
+		}
+		step("library and state read the same pinned team: create, fork, lead, worker and sub-chat; no pin on top/flat");
+
+		// ---- 6: the project section's texts
+		const leadText = await app.section(lc);
+		assert.equal(
+			leadText,
+			[
+				`You are Web, the lead of the Web team of the pi² project “shop”, in ${webFolder}. You answer to ${orchestrator}, and the person may also write to you here; this is your team's one conversation with you.`,
+				`Your team is you and the agents you hand work to: Forge. Hand work to your agents with delegate or work (assign). Give work to a lead directly under you with team (message), and tell ${orchestrator} what was done with team (report): only what you report reaches it.`,
+				"Your team's work list is kept by pi². Keep it with the work tool, not with scripts or gh of your own.",
+				"You may, without asking: start agents, file work, close work, make and change agents, add rules, answer your team's questions for the person. You ask first to: merge, release, go past a limit. What holds for you is your own switch and every one above it, except that answering for the person does not depend on the orchestrator's switch.",
+				"When something happens in your team while you are not answering, pi² tells you at the start of your next turn.",
+				"Put a decision that is the person's to them with needs_you and carry on; do not stop to wait for it.",
+			].join("\n"),
+		);
+		const workerText = await app.section(worker);
+		assert.equal(
+			workerText,
+			[`You are Forge, an agent of the Web team of the pi² project “shop”, in ${webFolder}. Web leads your team; ${orchestrator} is the project's orchestrator.`, "Your team's work list is kept by pi². Keep it with the work tool: take what you work on, note progress, and finish it with what was done."].join("\n"),
+		);
+		await app.open(made.conversation);
+		const orchestratorText = await app.section(made.conversation);
+		assert.match(orchestratorText, new RegExp(`\\nLeads under you: Web\\. Give them work with team \\(message\\), never with delegate, which hands work only to your own team's agents: Pixel\\.\\nYou may, without asking: `));
+		const topText = await app.section(top);
+		assert.equal(topText.split("\n")[0], `You are Pixel, an agent of the pi² project “shop”, in ${shop}. ${orchestrator} is its orchestrator.`, "an agent of the top team: 6.1's text");
+		const flatText = await app.section(flatOne);
+		assert.equal(flatText.split("\n")[0], `You are Flatty, an agent of the pi² project “flat”, in ${flatFolder}. ${app.events.agents.agents.find((one: any) => one.id === app.events.projects.projects.find((row: any) => row.id === flat.id).orchestratorId).name} is its orchestrator.`);
+		step("6: the project section for a lead's current conversation, an agent of its team, and the orchestrator's line of leads; 6.1's texts for the top team and a flat project");
+
+		// ---- 3: Start fresh for a lead, refused while it answers, has a message queued, or waits on the person
+		const refused = (message: string, params: Record<string, unknown> = { teamId: team }) => assert.rejects(app.call("teams.startFresh", params), { message });
+		await refused("Start Fresh needs both a conversation id and a lead id, or neither.", { teamId: team, conversation: lc });
+		await refused("Start Fresh needs both a conversation id and a lead id, or neither.", { teamId: team, lead: web });
+		await app.call("submit", { id: lc, text: "/ask Which endpoint?" });
+		await app.until("its question", () => app.events.inbox?.items?.some((item: any) => item.conversationId === lc));
+		await refused("Answer what Web is waiting for first.");
+		await refused("Answer what Web is waiting for first.", { teamId: team, conversation: lc, lead: web });
+		await app.call("abort", { id: lc });
+		await app.until("idle", () => app.state(lc)?.busy === false && !app.events.inbox?.items?.some((item: any) => item.conversationId === lc));
+		await app.call("submit", { id: lc, text: "/slow Take your time." });
+		await app.until("answering", () => app.state(lc)?.busy === true);
+		await refused("Web is answering. Let it finish, or stop it, first.");
+		await app.call("submit", { id: lc, text: "Queued for later.", mode: "followUp" });
+		await refused("Send or take back your queued message first.");
+		await app.call("abort", { id: lc });
+		await app.until("idle again", () => app.state(lc)?.busy === false && app.state(lc)?.queued?.length === 0);
+		await refused("This team's lead has changed. Look at the team again before starting afresh.", { teamId: team, conversation: lc, lead: pixel });
+		await refused("This team has a newer conversation with its lead. Start afresh from that one.", { teamId: team, conversation: lc + 1000, lead: web });
+		assert.equal((await op("record", { teamId: team })).conversation, lc, "nothing started");
+		step("3: teams.startFresh refused, in this order, while its lead waits on the person, answers, or has a message queued; and for a lead or a conversation not the one confirmed");
+
+		// ---- Pending state survives Start fresh: what the old conversation waits for moves, for a lead
+		const g = gate("sub");
+		const [handed] = await app.tools(lc, `/tools ${JSON.stringify([{ name: "delegate", arguments: { agent: "Forge", task: `/timeout 600 ${g.wait}; echo handed`, title: "Gated", wait: false } }])}`);
+		assert.equal(handed!.isError, false, handed!.text);
+		const gatedChat = handed!.details.conversationId as number;
+		const b = gate("background");
+		await app.tools(lc, `/tool bash ${JSON.stringify({ command: `${b.wait}; echo done`, background: true, wake: true })}`);
+		const asked = await app.tools(lc, `/tool needs_you ${JSON.stringify({ action: "ask", question: "Ship it on Friday?", choices: ["Yes", "No"] })}`);
+		const need = /Put to the person as (n\d+)\./.exec(asked[0]!.text)?.[1];
+		assert.ok(need !== undefined, asked[0]!.text);
+		await op("wakes", { conversation: lc, woken: [1_000, 2_000, 3_000, 7_200_000] });
+		const before = (await op("wakesOf", { conversations: [lc] }))[lc];
+		assert.deepEqual(before.watching.map((one: any) => one.kind).sort(), ["background", "subchat"], JSON.stringify(before));
+		const news = JSON.stringify(JSON.parse(storedText("pi2.teams", leadHome)!).projects[projectId].news);
+		const { conversation: nc } = await app.call("teams.startFresh", { teamId: team, conversation: lc, lead: web });
+		assert.notEqual(nc, lc);
+		const after = await op("record", { teamId: team });
+		assert.equal(after.conversation, nc);
+		assert.deepEqual(after.earlier, [lc], "the old one at the end of earlier");
+		const moved = await op("wakesOf", { conversations: [lc, nc] });
+		assert.deepEqual({ ...moved[lc], woken: undefined }, { arrived: null, woken: undefined, held: null, watching: [] }, "nothing left to wake the old one (when it was woken stays its history)");
+		assert.deepEqual(moved[nc].arrived.map((one: any) => one.key), ["test:arrived"], "what arrived moved");
+		assert.equal(moved[nc].woken, 3, "the hour's wakes moved, not older ones");
+		assert.equal(moved[nc].held, "cap", "and the hold for the cap");
+		assert.deepEqual(moved[nc].watching.map((one: any) => one.kind).sort(), ["background", "subchat"], "the sub-chat's and the background command's watches");
+		assert.ok(moved[nc].watching.find((one: any) => one.kind === "background").label.endsWith(", started in your earlier conversation"));
+		assert.equal(JSON.stringify(JSON.parse(storedText("pi2.teams", leadHome)!).projects[projectId].news), news, "the team's news untouched, for its state block (piece 14)");
+		assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[projectId].conversationTeams[String(nc)], team, "the new one pinned");
+		await app.open(nc);
+		await app.until("the roles", () => app.row(lc)?.lead?.current === false && app.row(nc)?.lead?.current === true && app.state(lc)?.lead?.current === false);
+		assert.equal(app.row(nc).freshFrom, lc);
+		assert.equal(app.state(nc).agent.cwd, webFolder);
+		await assert.rejects(app.call("submit", { id: lc, text: "Still there?" }), { message: "This is an earlier conversation with Web. Write in the current one." });
+		await assert.rejects(app.call("continue", { id: lc }), { message: "This is an earlier conversation with Web. Write in the current one." });
+		assert.ok(app.items(lc).length > 0 && app.row(lc).archivedAt === undefined, "readable, not archived");
+		const listing = await app.tools(nc, '/tool sub_chats {"action":"list"}');
+		assert.match(listing[0]!.text, new RegExp(`${gatedChat} \\(from your earlier conversation ${lc}\\)`), "sub_chats lists the earlier one's sub-chats");
+		await app.call("needs.answer", { id: need, answer: { kind: "decision", choice: "c1" } });
+		const wokenFor = (id: number) => app.items(id, "marker").filter((item: any) => JSON.stringify(item).includes("Ship it on Friday?"));
+		await app.until("the answer wakes the current conversation", () => wokenFor(nc).length > 0 && app.state(nc)?.busy === false);
+		assert.equal(wokenFor(lc).length, 0, "not the earlier one");
+		step("pending state survives Start fresh, for a lead: its sub-chats' and background commands' watches, what arrived, the hour's wakes and the cap's hold move, an answer goes to the current one; the old one stays readable and refuses submit and continue");
+
+		// ---- 4: starting afresh by itself, with a driven clock
+		assert.equal(await op("armed"), null, "no team set to: no timer");
+		await op("set", { teamId: team, fields: { startsFresh: { every: "day" } } });
+		const armed = await (async () => {
+			for (let tries = 0; tries < 500; tries++) {
+				const at = await op("armed");
+				if (at !== null) return at as number;
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			return null;
+		})();
+		assert.ok(armed !== null && armed > Date.now() && new Date(armed).getMinutes() === 0 && new Date(armed).getHours() >= 4, String(armed));
+		const day = (days: number, hour: number) => {
+			const d = new Date();
+			return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, hour).getTime();
+		};
+		await app.until("its lead idle", () => app.state(nc)?.busy === false && !app.events.inbox?.items?.some((item: any) => item.conversationId === nc));
+		assert.deepEqual(await op("tick", { now: day(1, 3) }), [], "nothing before 04:00");
+		const [first] = (await op("tick", { now: day(1, 4) })) as { teamId: string; conversation: number }[];
+		assert.equal(first!.teamId, team);
+		const bySelf = first!.conversation;
+		await app.open(bySelf);
+		await app.until("its first line", () => app.items(bySelf, "marker").some((item: any) => item.text === "pi² started this conversation afresh, as the person set Web to each day."));
+		assert.deepEqual((await op("record", { teamId: team })).earlier, [lc, nc]);
+		const carried = (await op("wakesOf", { conversations: [bySelf] }))[bySelf].watching.find((one: any) => one.kind === "background").label as string;
+		assert.equal(carried.split(", started in your earlier conversation").length, 2, `said once, however many times it moved: ${carried}`);
+		await app.call("submit", { id: bySelf, text: "/ask Shall I?" });
+		await app.until("its question", () => app.events.inbox?.items?.some((item: any) => item.conversationId === bySelf));
+		assert.deepEqual(await op("tick", { now: day(2, 4) }), [{ teamId: team, refused: "Answer what Web is waiting for first." }], "refused at 04:00");
+		assert.deepEqual(await op("tick", { now: day(2, 5) }), [{ teamId: team, refused: "Answer what Web is waiting for first." }], "tried again at 05:00");
+		const question = app.events.inbox.items.find((item: any) => item.conversationId === bySelf);
+		await app.call("inbox.answer", { id: question.id, text: "Yes." });
+		await app.until("idle", () => app.state(bySelf)?.busy === false && !app.events.inbox?.items?.some((item: any) => item.conversationId === bySelf));
+		const [retried] = (await op("tick", { now: day(2, 6) })) as { teamId: string; conversation: number }[];
+		assert.equal(typeof retried!.conversation, "number", "and started at 06:00, once nothing holds it");
+		assert.deepEqual((await op("record", { teamId: team })).earlier, [lc, nc, bySelf]);
+		await op("set", { teamId: team, fields: {}, unset: ["startsFresh"] });
+		await (async () => {
+			for (let tries = 0; tries < 500 && (await op("armed")) !== null; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+		})();
+		assert.equal(await op("armed"), null, "the setting cleared: no timer");
+		g.open();
+		b.open();
+		step("4: a lead set to start afresh each day is started at 04:00 by pi², with its line; refused while it waits on the person, tried again each hour, started once it can; no timer without the setting");
+
+		// ---- With the preview off, what was made stays, and nothing of it is sent, refused or timed here
+		await op("set", { teamId: team, fields: { startsFresh: { every: "day" } } });
+		app.close();
+		await stop(engine!);
+		const doc = JSON.parse(storedText("pi2.teams", leadHome)!);
+		storeTeams({ ...doc, preview: { on: false, at: 1 } }, leadHome);
+		app = await start(false);
+		for (const id of [lc, retried!.conversation, worker, fork]) await app.open(id);
+		await app.until("rows", () => app.row(lc) && app.row(retried!.conversation));
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		for (const id of [lc, retried!.conversation, worker, fork]) {
+			assert.ok(!("lead" in app.row(id)) && !("team" in app.row(id)), `library ${id}`);
+			assert.ok(!("lead" in app.state(id)) && !("team" in app.state(id)), `state ${id}`);
+		}
+		assert.equal(await op("armed"), null, "no timer with the preview off");
+		await assert.rejects(app.call("teams.startFresh", { teamId: team }), { message: `Unknown team: ${team}` });
+		await app.open(worker);
+		assert.equal((await app.section(worker)).split("\n")[0], `You are Forge, an agent of the pi² project “shop”, in ${shop}. ${orchestrator} is its orchestrator.`, "6.1's text");
+		step("the preview off with leads stored: no lead or team on library or state, no timer, teams.startFresh as for a team not there, 6.1's texts; an earlier lead conversation is piece 21's to fence");
+
+		// A team, and one under it, each with its conversation: the one above removed, neither is active, in the commit too.
+		await app.call("teams.setPreview", { on: true });
+		const api = (await app.call("projects.addAgent", { projectId, agent: { name: "Api", access: "full" } })).id as string;
+		const under = `t-${randomUUID()}`;
+		const ac = (await op("make", { team: { ...record(), id: under, lead: api, above: team, folder: undefined } })) as number;
+		await app.open(ac);
+		await app.until("its lead row", () => app.row(ac)?.lead?.current === true);
+		await op("set", { teamId: team, fields: { removedAt: Date.now() } });
+		await app.until("no lead any more", () => app.row(ac) !== undefined && !("lead" in app.row(ac)) && !("team" in app.row(ac)) && !("lead" in app.state(ac)));
+		await assert.rejects(app.call("teams.startFresh", { teamId: under }), { message: `Unknown team: ${under}` });
+		await assert.rejects(app.call("teams.startFresh", { teamId: under, conversation: ac, lead: api }), { message: `Unknown team: ${under}` });
+		await assert.rejects(app.call("teams.startFresh", { teamId: team }), { message: `Unknown team: ${team}` });
+		assert.equal((await op("record", { teamId: under })).conversation, ac, "nothing started");
+		step("a team removed, and one under it: neither's conversation is a lead's on library or state, and teams.startFresh answers as for a team not there");
+	} finally {
+		app.close();
+		if (engine !== undefined) await stop(engine);
 	}
 }

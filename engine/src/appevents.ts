@@ -9,7 +9,7 @@ import { isChat } from "./chat.ts";
 import { broadcast, coalesced } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import { agents, busyConversations, chatOf, library, rootOf, since, working } from "./indexes.ts";
-import { orchestratorRole } from "./orchestrator.ts";
+import { leadFields, orchestratorRole } from "./orchestrator.ts";
 import { runningCommands } from "./running.ts";
 import { agentOf, type Inbox, runsAs } from "./state.ts";
 
@@ -56,6 +56,9 @@ export function libraryEvent() {
 			orchestrator: orchestratorRole(Number(id)),
 			// The conversation with the orchestrator this one was started fresh from.
 			freshFrom: meta.freshFrom ?? null,
+			// Where teams are on for its project: a team's current or earlier conversation with its lead, and the team it was
+			// made in (orchestrator.ts; docs/projects.md 15.11). Absent otherwise.
+			...leadFields(Number(id)),
 		}))
 		.sort((a, b) => b.updatedAt - a.updatedAt);
 	// The Archive: archived conversations, and sub-chats an agent archived on their own while their conversation stays in
@@ -77,6 +80,8 @@ export function libraryEvent() {
 			projectId: meta.projectId ?? null,
 			// A side chat put away: the project it was beside (6.7). Its projectId, agentId and parent are null.
 			...(meta.sideChat === undefined ? {} : { sideChat: { projectId: meta.sideChat.projectId } }),
+			// As in the sidebar's rows (15.11).
+			...leadFields(Number(id)),
 		}))
 		.sort((a, b) => b.archivedAt - a.archivedAt);
 	return { event: "library", conversations, archived, autoArchiveDays: settings.autoArchiveDays ?? null };

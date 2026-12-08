@@ -1111,7 +1111,10 @@ export function teamsFieldsForDevice(message: Record<string, unknown>): void {
 				if (!Array.isArray(rows)) continue;
 				for (const row of rows) {
 					const fields = recordOf(row);
-					if (fields !== undefined) leadForDevice(fields);
+					if (fields === undefined) continue;
+					leadForDevice(fields);
+					// The pinned team a row carries too (piece 3, 15.11), as a conversation's state's.
+					dropUnless(fields, "team", (team) => isText(team) && seenWithTeams({ team }));
 				}
 			}
 			return;
@@ -1464,7 +1467,7 @@ export async function topRefusalIn(tx: Tx, projectId: string, agentId: string): 
  * preview on, the project there and not deleted, and the team and every team above it there and not removed (note 3 of
  * 2a's read). Never throws: a tree that cannot be read is not active.
  */
-async function activeIn(tx: Tx, projectId: string, teamId: string): Promise<boolean> {
+export async function activeIn(tx: Tx, projectId: string, teamId: string): Promise<boolean> {
 	try {
 		const view = await viewOf(tx);
 		if (!on(view, projectId) || teamId === projectId) return false;
@@ -1523,6 +1526,42 @@ export async function teamsOnFrom(read: DocumentReader, context: Context, projec
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Team `teamId`'s record as stored, a plain copy, removed or not (piece 3, #1373: the lead's conversation and Start fresh
+ * read and write it through `putTeam`): from the documents as committed, in commit `tx`, or as `read` holds them. Kept
+ * under its own key, of its own project; undefined for no such team or a record that cannot be read. Never throws, and
+ * never makes `pi2.teams`. A stored read, whatever the preview: knowing a record is no permission to act (`activeIn` is
+ * the gate).
+ */
+export async function teamRecord(teamId: string, from?: Tx | DocumentReader): Promise<Team | undefined> {
+	try {
+		if (from === undefined) return recordIn(current, teamId);
+		if ("doc" in from) return stored ? recordIn(await from.doc(Teams), teamId) : undefined;
+		return recordIn(await from.snapshot(Teams, wired?.engine.context() ?? BACKGROUND_CONTEXT), teamId);
+	} catch {
+		return undefined;
+	}
+}
+
+/** `teamRecord` as committed, at once: for what cannot wait, a line of the devices' log (`summarize`). */
+export function teamRecordNow(teamId: string): Team | undefined {
+	return recordIn(current, teamId);
+}
+
+/** Team `teamId`'s record in `doc`, a plain copy, read with care: undefined where it is not there or cannot be read. */
+function recordIn(doc: unknown, teamId: string): Team | undefined {
+	try {
+		for (const [projectId, project] of Object.entries(recordOf(recordOf(doc)?.projects) ?? {})) {
+			const teams = recordOf(recordOf(project)?.teams);
+			const record = teams !== undefined && Object.hasOwn(teams, teamId) ? recordOf(teams[teamId]) : undefined;
+			if (record !== undefined && record.id === teamId && record.projectId === projectId) return JSON.parse(JSON.stringify(record)) as Team;
+		}
+	} catch {
+		// Unreadable is none.
+	}
+	return undefined;
 }
 
 // ---- A conversation's team, pinned as it is made (15.11, 15.14; #1485)
