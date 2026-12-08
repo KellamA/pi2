@@ -2,10 +2,10 @@ import EngineKit
 import Foundation
 import PiModels
 
-/// A side chat never uses the ordinary message sender: that sender may retry or save a message for later. Make this
-/// value when a button is tapped or a prompt opens, and use it when the question or choice is ready to send.
+/// The side chat and the status banners send only on the live channel, never with the ordinary message sender (which
+/// may retry or save a message for later). Capture this value when a button is tapped or a prompt opens.
 @MainActor
-struct SideChatRequests {
+struct ConversationChannelRequests {
     nonisolated static let notOnItsConnection = "Your Mac can't be reached. Ask again once it can."
 
     private let session: AppSession
@@ -34,9 +34,23 @@ struct SideChatRequests {
         return transport
     }
 
-    private var isOnItsConnection: Bool {
+    var isOnItsConnection: Bool {
         guard let channel else { return false }
         return Self.liveChannel(in: session, attachedNow: attachedNow) === channel
+    }
+
+    func compact(_ id: Int, instructions: String? = nil) async -> String? {
+        var params: [String: Any] = ["id": id]
+        if let instructions { params["instructions"] = instructions }
+        return await request("conversation.compact", params)
+    }
+
+    func dismissCompactionError(_ id: Int, errorId: Int) async -> String? {
+        await request("conversation.dismissCompactionError", ["id": id, "errorId": errorId])
+    }
+
+    func carryOn(_ id: Int, model: ModelRef, since: Double) async -> String? {
+        await request("conversation.carryOn", ["id": id, "model": Self.modelParams(model), "since": since])
     }
 
     struct Opened: Equatable {
@@ -91,24 +105,10 @@ struct SideChatRequests {
 
     func archive(_ id: Int) async -> String? { await request("conversation.archive", ["id": id]) }
 
-    func compact(_ id: Int, instructions: String? = nil) async -> String? {
-        var params: [String: Any] = ["id": id]
-        if let instructions { params["instructions"] = instructions }
-        return await request("conversation.compact", params)
-    }
-
     func reset(_ id: Int, note: String? = nil) async -> String? {
         var params: [String: Any] = ["id": id]
         if let note { params["note"] = note }
         return await request("conversation.reset", params)
-    }
-
-    func dismissCompactionError(_ id: Int, errorId: Int) async -> String? {
-        await request("conversation.dismissCompactionError", ["id": id, "errorId": errorId])
-    }
-
-    func carryOn(_ id: Int, model: ModelRef, since: Double) async -> String? {
-        await request("conversation.carryOn", ["id": id, "model": Self.modelParams(model), "since": since])
     }
 
     /// Done and a swipe always drop the local subscription, even offline. This is not Put Away.
@@ -136,6 +136,8 @@ struct SideChatRequests {
     }
 
     private struct ReachedNoMac: LocalizedError {
-        var errorDescription: String? { SideChatRequests.notOnItsConnection }
+        var errorDescription: String? { ConversationChannelRequests.notOnItsConnection }
     }
 }
+
+typealias SideChatRequests = ConversationChannelRequests

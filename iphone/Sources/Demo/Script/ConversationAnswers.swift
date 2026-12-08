@@ -228,14 +228,14 @@ enum DemoReplies {
     static let beat = 0.06
 
     /// The scripted demo model's answer to `text`, as `engine/src/providers.ts` writes it, ending for a phone.
-    static func answer(to text: String, pictures: Int = 0, files: Int = 0) -> String {
+    static func answer(to text: String, pictures: Int = 0, files: Int = 0, ending: String? = nil) -> String {
         let came = [
             pictures == 0 ? nil : "\(pictures) picture\(pictures == 1 ? "" : "s")",
             files == 0 ? nil : "\(files) attached file\(files == 1 ? "" : "s")",
         ].compactMap { $0 }
         return "You said: \"\(text)\". " + (came.isEmpty ? "" : "With it came \(came.joined(separator: " and ")). ")
             + "I am the demo model, a scripted stand-in with no intelligence behind it. "
-            + "In the demo nothing reaches a Mac: once this iPhone is paired, the orchestrator answers here with its own model."
+            + (ending ?? "In the demo nothing reaches a Mac: once this iPhone is paired, the orchestrator answers here with its own model.")
     }
 
     /// Takes a message: answered now if the conversation is idle, else queued until its answer is written. A message to
@@ -303,7 +303,8 @@ enum DemoReplies {
         }
         working(id, true, world: world)
         let pictures = message.attachments.filter { $0["kind"] as? String == "image" }.count
-        let whole = answer(to: message.text, pictures: pictures, files: message.attachments.count - pictures)
+        let whole = answer(to: message.text, pictures: pictures, files: message.attachments.count - pictures,
+                           ending: DemoSideChats.replyEnding(for: id, in: world))
         var writing = world.kept[writingKey] as? [Int: Writing] ?? [:]
         writing[id] = Writing(submission: message.submission, text: "", step: world.after(start) { world in write(whole, in: id, world: world) })
         world.kept[writingKey] = writing

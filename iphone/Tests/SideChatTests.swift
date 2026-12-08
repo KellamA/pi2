@@ -257,6 +257,9 @@ struct SideChatTests {
         #expect(session.engine.open[opened.id]?.state?.sideChatModel?.from == "project")
         #expect(await requests.submit("How is the project going?", to: opened.id) == nil)
         try await eventually { session.engine.open[opened.id]?.items.contains { $0.kind == "assistant" && $0.text.contains("How is the project going?") } == true }
+        let answer = try #require(session.engine.open[opened.id]?.items.last { $0.kind == "assistant" }?.text)
+        #expect(answer.contains("A side chat can read about the project but changes nothing. The orchestrator is not told what you ask here."))
+        #expect(!answer.contains("the orchestrator answers here"))
         #expect(!session.engine.activity.contains { $0.conversationId == opened.id })
         #expect(await requests.compact(opened.id, instructions: "Keep the plan") == nil)
         #expect(await requests.reset(opened.id, note: "Fresh start") == nil)

@@ -488,8 +488,6 @@ struct SideChatFooter: View {
 
     @Environment(AppSession.self) private var session
     @Environment(PhoneLink.self) private var link: PhoneLink?
-    @State private var summaryPrompt: SideChatRequests?
-    @State private var summaryNote = ""
     @State private var notesHeight: CGFloat = 0
     @ScaledMetric(relativeTo: .body) private var notesLimit: CGFloat = 200
 
@@ -539,14 +537,6 @@ struct SideChatFooter: View {
         .padding(.top, 8)
         .padding(.bottom, 8)
         .background(.bar)
-        .alert("Summarise earlier messages?", isPresented: Binding(get: { summaryPrompt != nil }, set: { if !$0 { summaryPrompt = nil } })) {
-            TextField("What should the summary keep? (optional)", text: $summaryNote)
-            Button("Summarise") {
-                let note = summaryNote, requests = summaryPrompt, id = conversationID
-                run { await requests?.compact(id, instructions: note) }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
     }
 
     private var notes: some View {
@@ -560,9 +550,8 @@ struct SideChatFooter: View {
                 }
             }
             ForEach(status.banners) { banner in
-                ConversationNote(text: banner.text, symbol: banner.symbol, tint: banner.tone == .accent ? Color.pi2Accent : .orange) {
-                    bannerActions(banner)
-                }
+                ConversationBannerNote(conversationID: conversationID, banner: banner, action: bannerAction(banner),
+                                       requests: { requests }, problem: $problem)
             }
             if let failure = status.failure {
                 ConversationNote(text: failure.message, symbol: failure.stopped ? "stop.circle" : "exclamationmark.triangle.fill", tint: failure.stopped ? .secondary : .red) {
@@ -584,44 +573,15 @@ struct SideChatFooter: View {
         }
     }
 
-    /// A failed summary's Try Again… and Dismiss, and a provider's wait's Carry on with…, as the Mac's banners have them.
-    @ViewBuilder
-    private func bannerActions(_ banner: ConversationStatus.Banner) -> some View {
+    private func bannerAction(_ banner: ConversationStatus.Banner) -> ConversationStatus.Banner.Action? {
+        guard controls.available else { return nil }
         if banner.id == "compaction-error", controls.tryAgain != nil || controls.dismiss != nil {
-            HStack(spacing: 8) {
-                if let enabled = controls.tryAgain {
-                    Button("Try Again…") {
-                        summaryNote = ""
-                        summaryPrompt = requests
-                    }
-                    .disabled(!enabled || !controls.available)
-                }
-                if let errorID = controls.dismiss {
-                    Button("Dismiss") {
-                        let requests = requests, id = conversationID
-                        run { await requests.dismissCompactionError(id, errorId: errorID) }
-                    }
-                    .disabled(!controls.available)
-                }
-            }
-            .buttonStyle(.bordered)
-        } else if banner.id == "limit", let since = controls.carryOnSince {
-            Menu("Carry on with…") {
-                ForEach(reading.carryOnGroups, id: \.provider) { group in
-                    Section(group.name) {
-                        ForEach(group.models, id: \.ref) { model in
-                            Button(model.listName) {
-                                let requests = requests, id = conversationID
-                                run { await requests.carryOn(id, model: model.ref, since: since) }
-                            }
-                        }
-                    }
-                }
-            }
-            .buttonStyle(.bordered)
-            .disabled(!controls.available)
-            .accessibilityHint("Continue this run with a different model")
+            return .summary(tryAgain: controls.tryAgain, errorID: controls.dismiss)
         }
+        if banner.id == "limit", let since = controls.carryOnSince {
+            return .carryOn(since: since, groups: reading.carryOnGroups)
+        }
+        return nil
     }
 
     /// Put away: in the sheet, the line with New Side Chat (none while the project is archived); in the Archive, the

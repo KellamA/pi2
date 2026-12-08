@@ -113,7 +113,7 @@ struct ConversationView: View {
                     )
                 } else if !pictureFullscreen {
                     ConversationFooter(
-                        status: status, draft: data?.draft, pictures: pictures, steer: $steer,
+                        conversationID: conversationID, status: status, draft: data?.draft, pictures: pictures, steer: $steer,
                         answerNotice: canAskForAnswerNotice || tellWhenAnswered ? $tellWhenAnswered : nil,
                         connected: engine.status == .connected, problem: $problem,
                         send: send, stop: stop, withdraw: withdraw, carryOn: carryOn, restore: restore,

@@ -3,6 +3,7 @@ import SwiftUI
 /// Everything under the transcript: what went wrong with the last request, what the run is doing, what waits for the
 /// person, the chips, and the message field (or, for an archived conversation, the way back).
 struct ConversationFooter: View {
+    let conversationID: Int
     let status: ConversationStatus
     let draft: MessageField?
     let pictures: ConversationPictures
@@ -21,6 +22,11 @@ struct ConversationFooter: View {
     let openNeeds: () -> Void
     /// Opens the Outbox, from a message it keeps.
     var openOutbox: () -> Void = {}
+
+    @Environment(AppSession.self) private var session
+    @Environment(PhoneLink.self) private var link: PhoneLink?
+
+    private var bannerRequests: ConversationChannelRequests { ConversationChannelRequests(session: session, link: link) }
 
     /// How tall the lines above the chips are; past `notesLimit` they scroll, so that at the largest text sizes the
     /// transcript keeps its room.
@@ -71,7 +77,11 @@ struct ConversationFooter: View {
                 }
             }
             ForEach(status.banners) { banner in
-                ConversationNote(text: banner.text, symbol: banner.symbol, tint: banner.tone == .accent ? Color.pi2Accent : .orange) { EmptyView() }
+                ConversationBannerNote(
+                    conversationID: conversationID, banner: banner,
+                    action: banner.action != nil && bannerRequests.isOnItsConnection ? banner.action : nil,
+                    requests: { bannerRequests }, problem: $problem
+                )
             }
             if let failure = status.failure {
                 ConversationNote(text: failure.message, symbol: failure.stopped ? "stop.circle" : "exclamationmark.triangle.fill", tint: failure.stopped ? .secondary : .red) {

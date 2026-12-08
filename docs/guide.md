@@ -236,6 +236,8 @@ On the iPhone, **Search or run a command** on Home finds projects, agents, templ
 
 On the iPhone, a conversation’s bar has its context meter and a menu, as the Mac’s hub panels have them. The meter offers Summarise; Start Fresh… for a project’s current conversation with its orchestrator, after asking; and Start Fresh Context… and Fork From Last Answer in any other conversation. The menu has Parent in a sub-chat, Web in a chat, the model and thinking level (in a project, the agent’s, for all its conversations), and Export, which opens the share sheet. Tap a project’s name at the top of its hub for the orchestrator’s model and thinking. While your Mac can’t be reached, each says so and does nothing.
 
+As on the Mac, a failed summary offers **Try Again…** or **Dismiss**, and a provider’s wait offers **Carry on with…** to switch models; on iPhone these actions need a reachable Mac and never wait in the Outbox.
+
 On the iPhone, tap **Undo**, **Fork from here** or **Output** in the conversation to open a sheet for that entry. In a chat, **Try Again**, **Edit** and the version arrows work the same way. The sheet’s own buttons act only while your Mac can be reached.
 
 On the iPhone, use **Attach › Choose File** while writing, alongside **Photo Library** and **Take Photo**. Choose a picture, a PDF with readable text, or a text file; pi² sends the text of a document, not the original file. Photos and files go only while your Mac can be reached. From another app, **Save for pi²** in the share sheet saves a draft, with photos and files waiting for at most a day. Open pi² to send it, or tap the reminder if you’ve allowed notifications.
