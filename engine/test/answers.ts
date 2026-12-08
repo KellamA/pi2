@@ -12,9 +12,87 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { ONLY_IN_THE_APP } from "../src/answers.ts";
+import { deviceConversationParams, deviceMay, ONLY_IN_THE_APP } from "../src/answers.ts";
+import type { Client as EngineConnection } from "../src/clients.ts";
+import { conversationRequests, wireConversationEvents } from "../src/conversationevents.ts";
+import { setLibrary } from "../src/indexes.ts";
+import { deviceSideChatAllowed } from "../src/sidechat.ts";
 import { socketPathFor } from "../src/socket.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
+
+{
+	const params = { id: 1, thinkingLevel: "low" };
+	const channel = {
+		path: "direct" as const,
+		approvalSwitch: () => null,
+		approvalHidden: () => false,
+		sideChatModel: (given: Record<string, unknown>) => given.id === 1 && deviceSideChatAllowed("conversation.configure", given, "direct"),
+	};
+	assert.equal(deviceMay("conversation.configure", params, channel), "yes");
+	assert.equal(deviceMay("conversation.configure", { ...params, id: 2 }, channel), "face");
+	assert.equal(deviceMay("conversation.configure", { ...params, access: "full" }, channel), "face");
+	assert.equal(deviceMay("conversation.configure", params, { ...channel, path: "mailbox" }), "no");
+	assert.deepEqual(deviceConversationParams("projects.startFresh"), ["conversation"]);
+	console.log("ok  only a side chat's model choice is ordinary; Start Fresh declares the confirmed conversation");
+}
+
+{
+	let held!: () => void;
+	const watching = new Promise<void>((resolve) => { held = resolve; });
+	let release!: () => void;
+	const ready = new Promise<void>((resolve) => { release = resolve; });
+	let started = 0;
+	let stopped = 0;
+	wireConversationEvents({
+		conversation: async () => ({
+			id: 1,
+			watch: async () => {
+				held();
+				await ready;
+				return { value: undefined, start: () => { started++; }, stop: async () => { stopped++; } };
+			},
+		}) as never,
+		host: {} as never, context: {} as never, providers: {} as never,
+		log: (...parts) => assert.fail(parts.join(" ")), followedModel: () => undefined, chatWeb: () => false,
+	});
+	const client: EngineConnection = { socket: { destroyed: false, write: () => true, destroy: () => {} }, subscriptions: new Map(), shown: new Set() };
+	const opening = conversationRequests["conversation.open"]!({ id: 1 }, client);
+	await watching;
+	try {
+		await conversationRequests["conversation.close"]!({ id: 1 }, client);
+	} finally {
+		release();
+		await opening;
+	}
+	assert.deepEqual([client.subscriptions.size, started, stopped], [0, 0, 1], "a closed subscription never starts its late watch");
+	console.log("ok  a close during subscription setup stops the watch without starting it");
+}
+
+{
+	let release!: () => void;
+	const ready = new Promise<void>((resolve) => { release = resolve; });
+	let watched = false;
+	wireConversationEvents({
+		conversation: async () => {
+			await ready;
+			return { id: 1, watch: async () => { watched = true; return { value: undefined, start: () => {}, stop: async () => {} }; } } as never;
+		},
+		host: {} as never, context: {} as never, providers: {} as never,
+		log: (...parts) => assert.fail(parts.join(" ")), followedModel: () => undefined, chatWeb: () => false,
+	});
+	setLibrary({ conversations: { 1: { title: "Side chat", access: "read", createdAt: 0, updatedAt: 0, sideChat: { projectId: "p-1", root: null } } } });
+	const phone: EngineConnection = { socket: { destroyed: false, write: () => true, destroy: () => {} }, subscriptions: new Map(), shown: new Set(), device: { id: "device", session: "session" } };
+	const opening = conversationRequests["conversation.open"]!({ id: 1 }, phone);
+	try {
+		await conversationRequests["conversation.close"]!({ id: 1 }, phone);
+	} finally {
+		release();
+		await opening;
+		setLibrary({ conversations: {} });
+	}
+	assert.deepEqual([phone.subscriptions.size, watched], [0, false], "a side chat's Close cancels Open even during the initial lookup");
+	console.log("ok  a device can close its side chat even during the first conversation lookup");
+}
 
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";
 process.env.PI2_LOGIN_SHELL ??= "off";
