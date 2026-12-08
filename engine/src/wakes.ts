@@ -620,6 +620,7 @@ async function deliverLegacy(id: number, projectId?: string): Promise<void> {
 	try {
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Wakes);
+			if (reservedPlacement?.enabled() && doc.arrived[String(id)]?.some(placementHook)) throw teamed;
 			if (projectId !== undefined) await requireLegacyIn(tx, id);
 			const arrived = copy(doc.arrived[String(id)] ?? []);
 			// A report goes only if `settle` gives it in this commit (reports.ts): one a wait or a read took, or one past a
@@ -736,7 +737,10 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 				} catch { /* A sibling's unreadable admission belongs to its own attempt. */ }
 			})();
 			if (batch === undefined) continue;
-			if (batch.target !== to) continue;
+			if (batch.target !== to) {
+				if (reservedPlacement?.enabled() && batch.discarded.size > 0) batches.set(key, { ...batch, kept: batch.arrived.filter((item) => !batch.discarded.has(item.key)) });
+				continue;
+			}
 			batches.set(key, batch);
 			items.push(...batch.items);
 			if (batch.retry !== undefined) retry = Math.min(retry ?? Infinity, batch.retry);
@@ -772,6 +776,9 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 		if (doc.held[target]?.why === why) return { to, retry, ...saved };
 		doc.held[target] = { why, since: now };
 		return { to, retry, note: over !== undefined ? { held: why, budget: over } : { held: why, until, perHour: WAKES_PER_HOUR } };
+	}
+	if (reservedPlacement?.enabled() && handles.get(to) === undefined) {
+		for (const [key, { arrived, discarded }] of batches) if (discarded.size > 0) saveQueue(key, arrived.filter((item) => !discarded.has(item.key)));
 	}
 	if (!handles.has(to)) return { lookup: to };
 	const conv = handles.get(to);

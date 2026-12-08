@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
-import { type ConversationId, type Tx } from "@earendil-works/pi-durable";
+import { ConversationBusy, type ConversationId, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { changes } from "../src/changes.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
@@ -123,6 +123,131 @@ async function scheduled(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	wire();
 	return { ...f, wakesDoc: f.doc, doc, reservations, wire, sync, tick, put, unwire, row: async () => (await doc()).schedules["s-test"]! };
 }
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const timeout = globalThis.setTimeout;
+	mock.method(globalThis, "setTimeout", (fn: () => void, ms?: number) => timeout(fn, ms === 60_000 ? 20 : ms));
+	try {
+		f.moveClock();
+		await f.put({ repeat: { kind: "once", at: Date.now() } });
+		await f.sync();
+		const snapshot = store.read().snapshot.bind(store.read());
+		let movedKey: string | undefined;
+		mock.method(store.read(), "snapshot", async (...args: Parameters<typeof snapshot>) => {
+			if (Object.is(args[0], Wakes) && movedKey === undefined) {
+				await store.commit(async (tx) => {
+					const { arrived } = await tx.doc(Wakes);
+					movedKey = arrived[f.current]![0]!.key;
+					arrived[f.earlier] = JSON.parse(JSON.stringify(arrived[f.current]));
+					delete arrived[f.current];
+					await teamIn(tx, f, { conversation: f.earlier, earlier: [f.current] });
+				});
+				await f.sync();
+				await reloadWakes({ from: f.current, to: f.earlier });
+			}
+			return snapshot(...args);
+		});
+		await tickSchedules();
+		assert.ok(movedKey, "automatic Start fresh moved the reserved arrival before its first delivery");
+		await f.given(f.earlier, movedKey, "the clock alone delivers a one-shot moved before its first attempt");
+		assert.equal(await f.entry(f.current, movedKey), undefined);
+	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule moved before delivery");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	try {
+		await f.put({ id: "first", repeat: { kind: "once", at: Date.now() } });
+		await f.put({ id: "disabled" }); await f.put({ id: "retimed" });
+		const snapshot = store.read().snapshot.bind(store.read());
+		let edited = false;
+		mock.method(store.read(), "snapshot", async (...args: Parameters<typeof snapshot>) => {
+			if (Object.is(args[0], Wakes) && !edited) {
+				edited = true;
+				await store.commit(async (tx) => {
+					const { schedules } = await tx.doc(Schedules);
+					schedules.disabled!.enabled = false;
+					schedules.retimed!.nextRunAt = Date.now() + 60_000;
+				});
+				await f.sync();
+			}
+			return snapshot(...args);
+		});
+		await f.tick();
+		assert.ok(edited);
+		assert.deepEqual(Object.keys((await f.reservations())!.runs), ["first"], "rows disabled or retimed mid-tick reserve nothing");
+		assert.deepEqual((await f.queue(f.current)).map((item) => item.ref), ["first"], "neither edited row arrives");
+	} finally { f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule due race");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	try {
+		f.moveClock();
+		await store.commit(async (tx) => {
+			await arriveIn(tx, f.current, item("normal"));
+			await arriveIn(tx, f.current, item("schedule-wake:stale-origin"));
+			await arriveIn(tx, f.earlier, item("schedule-wake:stale-sibling"));
+		});
+		mock.method(store.read(), "conversation", async () => undefined);
+		await arrivedIn(f.current);
+		await eventually(() => f.queue(f.current), (items) => items.map((item) => item.key).join() === "normal", "the missing handle still persists origin drops");
+		await eventually(() => f.queue(f.earlier), (items) => items.length === 0, "targetless sibling drops are persisted");
+	} finally { f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule drop cleanup");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	try {
+		await store.commit(async (tx) => { delete (await tx.doc(Library)).conversations[f.current]!.projectId; });
+		await f.refresh(); // The legacy path sees no project, though committed standing below is teamed again.
+		await store.commit(async (tx) => {
+			(await tx.doc(Library)).conversations[f.current]!.projectId = projectId;
+			await arriveIn(tx, f.current, item("legacy-trigger"));
+		});
+		await f.put();
+		const conversation = store.read().conversation.bind(store.read());
+		let reserved = false;
+		mock.method(store.read(), "conversation", async (...args: Parameters<typeof conversation>) => {
+			if (!reserved) { reserved = true; await f.tick(); }
+			return conversation(...args);
+		});
+		await arrivedIn(f.current);
+		const key = (await eventually(f.reservations, (doc) => doc?.runs["s-test"] !== undefined, "the reservation arrives during legacy lookup"))!.runs["s-test"]!.key;
+		await f.held(f.current, "limit", ["legacy-trigger", key], "a legacy commit hands a concurrent reservation to teamed admission");
+		assert.equal((await f.wakesDoc()).woken[f.current], undefined);
+	} finally { f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule legacy race");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	try {
+		f.moveClock(); f.busy(true);
+		await f.put(); await f.tick();
+		const state = async () => [await f.queue(f.current), await f.reservations(), await f.row(), (await f.wakesDoc()).woken];
+		const before = await state();
+		const key = (await f.reservations())!.runs["s-test"]!.key;
+		const conv = (await store.read().conversation(chat(f.current), context))!;
+		const submit = conv.submit.bind(conv);
+		let refused = false;
+		const racing = mock.method(conv, "submit", async (tx: Tx, draft: unknown) => {
+			// Stage the busy state after wake admission; run pi-durable's actual submit against it.
+			(await tx.doc(LiveDoc, conv.id)).compactions = [{ taskId: "racing-compaction" as never, trigger: "manual", blocking: false, attempt: 1 }];
+			try { return await Reflect.apply(submit, undefined, [tx, draft]); }
+			catch (error) { refused = error instanceof ConversationBusy; throw error; }
+		});
+		mock.method(store.read(), "conversation", async () => conv);
+		f.busy(false); await arrivedIn(f.current);
+		await eventually(async () => refused, Boolean, "the real submit refuses as busy after admission");
+		assert.deepEqual(await state(), before, "the busy refusal rolls back queue, reservation, run fields, next time and count");
+		racing.mock.restore();
+		await arrivedIn(f.current);
+		await f.given(f.current, key, "the busy reservation retries exactly once");
+		assert.equal((await f.wakesDoc()).woken[f.current]?.length, 1);
+		assert.deepEqual(await f.queue(f.current), []);
+	} finally { f.unwire(); setAgents({}); setSchedules({}); }
+}, "schedule busy rollback");
 
 await fixture(async (store) => {
 	const f = await scheduled(store, false);

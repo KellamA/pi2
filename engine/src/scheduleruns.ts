@@ -43,7 +43,7 @@ export let scheduleTimer: ReturnType<typeof setTimeout> | undefined;
 const firing = new Set<string>();
 const scheduleRecheck = new Map<string, number>();
 const recheckMs = 60_000;
-let unanchored = false;
+let retryWakeRuns = false;
 const wakePrefix = "schedule-wake:";
 const promoted = "This schedule's agent now leads a team: allow this schedule again on its page.";
 const lostLead = "This schedule's agent no longer leads the team it was allowed for: allow this schedule again on its page.";
@@ -73,11 +73,13 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 		let run: typeof runs[string] | undefined = runs[current.id];
 		if (run?.anchored) {
 			// Wakes' own Cancel can remove an arrival; it must not block every later occurrence of a repeating schedule.
-			if (Object.values((await tx.doc(Wakes)).arrived).some((items) => items.some((item) => item.key === run!.key))) return;
+			const holder = Object.entries((await tx.doc(Wakes)).arrived).find(([, items]) => items.some((item) => item.key === run!.key));
+			if (holder !== undefined) return { anchor: Number(holder[0]) };
 			delete runs[current.id];
 			run = undefined;
 		}
 		if (run === undefined && recover) return;
+		if (run === undefined && current.pending === null && (!current.enabled || current.nextRunAt === null || current.nextRunAt > now)) return;
 		if (await previewOn(tx) && await mismatch(tx, current) !== undefined) {
 			current.holdReason = lostLead;
 			delete runs[current.id];
@@ -96,7 +98,8 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 		runs[current.id]!.anchored = true;
 		return { anchor };
 	}, context);
-	if (result?.unanchored) unanchored = true;
+	// Start fresh can move an arrival before its first attempt, without itself scheduling a turn.
+	if (result !== undefined) retryWakeRuns = true;
 	if (result?.anchor !== undefined) await arrivedIn(result.anchor);
 }
 
@@ -287,7 +290,7 @@ async function fire(id: string, manual: boolean, confirm?: string): Promise<stri
 export function armSchedules(): void {
 	clearTimeout(scheduleTimer);
 	const due = Object.values(schedules).filter((x) => x.holdReason === undefined && x.enabled && x.nextRunAt !== null);
-	if (scheduleLeadGate !== undefined && unanchored) {
+	if (scheduleLeadGate !== undefined && retryWakeRuns) {
 		const next = Math.min(Date.now() + recheckMs, ...due.map((x) => Math.max(x.nextRunAt!, scheduleRecheck.get(x.id) ?? 0)));
 		scheduleTimer = setTimeout(() => void tickSchedules(), Math.max(next - Date.now(), overBudget() ? recheckMs : 0));
 		return;
@@ -303,14 +306,11 @@ export function armSchedules(): void {
 export async function tickSchedules(): Promise<void> {
 	const now = Date.now();
 	if (scheduleLeadGate !== undefined) {
-		unanchored = false;
+		retryWakeRuns = false;
 		const store = await harness.snapshot(ScheduleWakeRuns, context);
-		for (const [id, run] of Object.entries(store?.runs ?? {})) if (!run.anchored && schedules[id] !== undefined) {
-			unanchored = true;
-			await reserveWake(schedules[id]!, now, store?.edits[id], true).catch((error) => {
-				unanchored = true;
-				log("schedule", id, "arrival failed:", error);
-			});
+		for (const id of Object.keys(store?.runs ?? {})) if (schedules[id] !== undefined) {
+			retryWakeRuns = true;
+			await reserveWake(schedules[id]!, now, store?.edits[id], true).catch((error) => log("schedule", id, "arrival failed:", error));
 		}
 	}
 	for (const schedule of Object.values(schedules)) {
