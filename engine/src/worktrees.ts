@@ -911,10 +911,9 @@ export const worktrees: Feature = (_host, engine) => {
 			await noteSetup(id, setup);
 			return;
 		}
-		if (beforeStep === undefined) {
-			await recordSetup(id, { run, command, status: "running" });
-			await noteSetup(id, { run, command, status: "running" });
-		} else await beforeStep("setup");
+		if (beforeStep !== undefined) await beforeStep("setup");
+		await recordSetup(id, { run, command, status: "running" });
+		await noteSetup(id, { run, command, status: "running" });
 		let output = "";
 		let stopped: string | undefined;
 		let failedToStart: string | undefined;
@@ -957,16 +956,11 @@ export const worktrees: Feature = (_host, engine) => {
 			// Something it started in the background may hold its output open long after it exits; do not wait on that.
 			child.once("exit", (code, signal) => setTimeout(() => resolve({ code, signal }), SETUP_GRACE_MS).unref());
 		});
-		// A fenced dispatch must not leave a running record. Once spawned, publish it before the outcome or process note.
-		const running = beforeStep === undefined ? undefined : recordSetup(id, { run, command, status: "running" })
-			.then(() => noteSetup(id, { run, command, status: "running" }))
-			.catch((error) => engine.log("could not record the set-up of conversation", id, error));
 		// Its process group, that group's start and the run's marker, so that if this engine dies, the next one can stop what
 		// it left running.
 		void noteProcess(child, marker)
 			.then(async (noted) => {
 				if (noted === undefined) return;
-				if (running !== undefined) await running;
 				let kept = false;
 				await save((doc) => {
 					const setup = doc[String(id)]?.setup;
@@ -982,7 +976,6 @@ export const worktrees: Feature = (_host, engine) => {
 		const settled = ended.then(async ({ code, signal }) => {
 			clearTimeout(timer);
 			clearTimeout(pushing);
-			if (running !== undefined) await running;
 			child.stdout?.destroy();
 			child.stderr?.destroy();
 			const reason =

@@ -17,7 +17,7 @@
 
 import { realpathSync } from "node:fs";
 import type { Context } from "@earendil-works/chord/context";
-import { type ConversationId, InboxDoc, type Tx, UserEntry } from "@earendil-works/pi-durable";
+import { type ConversationId, InboxDoc, type Tx } from "@earendil-works/pi-durable";
 import { isPutAway } from "./archive.ts";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
@@ -312,7 +312,7 @@ async function hasDelegateInput(tx: Tx, child: ConversationId): Promise<boolean>
 	let cursor;
 	do {
 		const page = await tx.scanEntries({ conversationId: child }, 32, cursor);
-		if (page.items.some((entry) => entry.kind === UserEntry.kind)) return true;
+		if (page.items.some((entry) => entry.model?.some((message) => message.role === "user"))) return true;
 		cursor = page.next;
 	} while (cursor !== undefined);
 	return false;
