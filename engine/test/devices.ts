@@ -78,17 +78,19 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
-import { shownToTheDevice, toldTheDevice } from "../src/devices.ts";
+import { GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
-import { GITHUB_READ_UNDER_WAY, githubExtraPages, githubFailedPages } from "../src/remote.ts";
-import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
-import { SIDE_CHAT_REFUSALS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
-import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
+import { GITHUB_READ_UNDER_WAY, githubElapsedPages, githubExtraPages, githubShowFor } from "../src/remote.ts";
+import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
+import { LEGACY_SIDE_CHAT, SIDE_CHAT_REFUSALS, TOO_MANY_SIDE_CHATS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
+import { chooseSideChatModel, deviceSideChatRefusal, sideChat as sideChatFeature, wireSideChat } from "../src/sidechat.ts";
+import { defaultProjectSettings, Projects, projects as projectsFeature, reloadProjects } from "../src/projects.ts";
+import { providerRequests, wireProviderRequests } from "../src/providerrequests.ts";
 import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
-import type { Meta } from "../src/state.ts";
+import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -1277,7 +1279,7 @@ class Phone {
 			const params = byId.has(method) ? { id: sideId } : method === "conversations.shown" ? { ids: [sideId] } : method === "reports.wake" ? { chats: [sideId] } :
 				method === "wakes.cancel" || method === "wakes.resume" ? { conversationId: sideId } : method === "work.act" || method === "changes.undo" ? { id: sideId } : {};
 			const names = byId.has(method) || "ids" in params || "chats" in params || "conversationId" in params;
-			assert.equal(await deviceSideChatRefusal(method, params), names ? UNKNOWN_DEVICE_CONVERSATION : undefined, method);
+			assert.equal(await deviceSideChatRefusal(method, params, "relay"), names ? UNKNOWN_DEVICE_CONVERSATION : method === "sideChat.open" ? ONLY_ON_THE_MAC : undefined, method);
 		}
 	});
 	await checkSideChat("the limits event and crash-recovery greeting omit open side chats for a device", () => {
@@ -1320,7 +1322,9 @@ class Phone {
 	live.id = `dev_${b64url(randomBytes(16))}`;
 	await harness.commit(async (tx) => void (await tx.doc(Devices)).devices.push(recordOf(live)), context);
 	await wire();
+	const legacyDoorMethods = ["conversation.image", "conversation.older", "submission.get", "withdraw", "presented.list", "presented.picture", "files.preview", "conversations.shown"];
 	const liveHandlers = { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort"), withdraw: ranHandler("withdraw"), "worktree.create": ranHandler("worktree.create"), "worktree.remove": ranHandler("worktree.remove"), "worktree.suggest": ranHandler("worktree.suggest") };
+	Object.assign(liveHandlers, Object.fromEntries(legacyDoorMethods.map((method) => [method, ranHandler(method)])));
 	wireRemote({ log: () => {}, bundle: null, handlers: liveHandlers, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
 	const binding = randomBytes(32);
 	const { session: liveSession } = await helperRequests["remote.attach"]!(current, { attach: live.attach({ pairing, challenge: attachChallenge().challenge, binding }), binding: b64url(binding), path: "relay" }) as { session: string };
@@ -1355,7 +1359,7 @@ class Phone {
 	try {
 		const trace = async (submissionId: SubmissionId) => {
 			reads.length = 0;
-			assert.equal(await deviceSideChatRefusal("withdraw", { submissionId }), UNKNOWN_DEVICE_SUBMISSION);
+			assert.equal(await deviceSideChatRefusal("withdraw", { submissionId }, "relay"), UNKNOWN_DEVICE_SUBMISSION);
 			return reads.slice();
 		};
 		const missingReads = await trace(missing);
@@ -1363,6 +1367,56 @@ class Phone {
 		await checkSideChat("a missing submission and a side chat's submission each take one record read", () => {
 			assert.deepEqual({ missing: missingReads, owned: ownedReads }, { missing: [missing], owned: [stored] });
 		});
+		// These handlers are inert: none can hide a missed refusal at the door with a second check of its own.
+		const legacyId = sideId + 1;
+		const neverExisted = Number.MAX_SAFE_INTEGER;
+		const paramsFor = (method: string, id: number, submissionId: number): Record<string, unknown> => {
+			switch (method) {
+				case "conversation.image": return { id, entryId: 1, index: 0 };
+				case "submission.get": return { id, submissionId };
+				case "withdraw": return { submissionId };
+				case "presented.picture": return { id, presentation: "p1", version: 1, item: 0 };
+				case "files.preview": return { id, path: "notes.md" };
+				case "conversations.shown": return { ids: [4, id] };
+				default: return { id };
+			}
+		};
+		owner = legacyId;
+		for (const deleted of [false, true]) {
+			const state = deleted ? "deleted" : "archived";
+			conversations[legacyId] = { ...conversations[sideId]!, archivedAt: 1, ...(deleted ? { deleted: true } : {}) };
+			for (const method of legacyDoorMethods) {
+				await checkSideChat(`the door alone refuses ${method} of a ${state} legacy side chat as absent`, async () => {
+					const absent = paramsFor(method, neverExisted, missing);
+					const legacy = paramsFor(method, legacyId, stored);
+					const words = method === "withdraw" ? UNKNOWN_DEVICE_SUBMISSION : UNKNOWN_DEVICE_CONVERSATION;
+					assert.equal(await deviceSideChatRefusal(method, absent, "relay"), words, "an absent target");
+					assert.equal(await deviceSideChatRefusal(method, legacy, "relay"), words, "the legacy target");
+					const lines = async () => (await entries()).filter((entry) => entry.device === live.id && entry.method === method);
+					const before = await lines();
+					ran.length = 0;
+					await deviceLine(liveSession, { id: 1, method, params: absent });
+					const afterAbsent = await lines();
+					await deviceLine(liveSession, { id: 2, method, params: legacy });
+					const afterLegacy = await lines();
+					assert.deepEqual(ran, [], "neither request reached its handler");
+					if (!deviceLogged(method, legacy)) {
+						assert.deepEqual(afterAbsent, before, "the absent reading leaves no log line");
+						assert.deepEqual(afterLegacy, before, "nor does the legacy reading");
+					} else {
+						const missingLine = afterAbsent.at(-1)!;
+						const legacyLine = afterLegacy.at(-1)!;
+						assert.equal(missingLine.why, words);
+						assert.equal(missingLine.outcome, "refused");
+						assert.equal(afterLegacy.length, afterAbsent.length, "same stored line, not two different refusals");
+						assert.equal(legacyLine.at, missingLine.at);
+						assert.equal(legacyLine.summary, missingLine.summary);
+						assert.equal((legacyLine.count ?? 1), (missingLine.count ?? 1) + 1, "the repeat counts on that line");
+					}
+				});
+			}
+		}
+		delete conversations[legacyId];
 		await checkSideChat("unpairing during the live submission record read stops owner and library lookup as well as the handler", async () => {
 			reads.length = 0;
 			ownerReads = libraryReads = 0;
@@ -3698,6 +3752,60 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	assert.deepEqual([(settings.agentDefault as { model?: unknown })?.model, saves], [demo, 2], "with nothing changed meanwhile, the phone's is written");
 	delete settings.agentDefault;
 	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
+	await checkSideChat("a model switched off during the side chat's catalog read is refused by the check at the write", async () => {
+		const projectId = "p-side-chat-choice";
+		const meta: Meta = { title: "Side chat", createdAt: 1, updatedAt: 1, access: "read", sideChat: { projectId, root: null } };
+		const library = { conversations: { 1: meta } };
+		await harness.commit(async (tx) => {
+			(await tx.doc(Library)).conversations = library.conversations;
+			(await tx.doc(Projects)).projects[projectId] = {
+				id: projectId, name: "Model choice", folder: null, repository: null, orchestratorId: "orchestrator",
+				conversation: null, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1,
+			};
+		}, context);
+		const runtime = { harness: () => harness, context: () => context, library: () => library, broadcast: () => {}, log: () => {} } as unknown as Engine;
+		projectsFeature({} as never, runtime);
+		await reloadProjects();
+		sideChatFeature({} as never, runtime);
+		const barrier = () => {
+			let resolve!: () => void;
+			const promise = new Promise<void>((done) => { resolve = done; });
+			return { promise, resolve };
+		};
+		const announced = barrier();
+		const checking = barrier();
+		const release = barrier();
+		// Leave the catalog and its generation unchanged. The real Settings handler saves the hidden flag,
+		// but the stand-in announcer cannot invalidate this request's check before its write.
+		const choiceSettings: { hiddenModels?: Record<string, string[]> } = {};
+		wireSettingsRequests({ settings: choiceSettings, saveSettings: () => {}, providers, sweepArchive: async () => {} });
+		wireProviderRequests({ providers, settings: choiceSettings, saveSettings: () => {}, announceProviders: () => announced.promise, log: () => {}, changing: () => assert.fail("the catalog changed") });
+		wireSideChat({
+			home: work, workspace: work, tools: () => [], orchestrator: () => ({ model: demo, thinkingLevel: null }), changed: () => {},
+			offered: async () => {
+				checking.resolve();
+				await release.promise;
+				return [{ provider: demo.provider, models: [{ ...demo, thinkingLevels: ["low"] }] }];
+			},
+		});
+		const selection = { model: demo, thinkingLevel: "low" };
+		const choice = chooseSideChatModel(1, meta, selection, fromPhone);
+		try {
+			await Promise.race([checking.promise, choice.then(() => assert.fail("the choice did not read the catalog"))]);
+			await providerRequests["providers.setHiddenModels"]!({ id: demo.provider, hidden: [demo.modelId] }, mac);
+			assert.deepEqual(choiceSettings.hiddenModels, { [demo.provider]: [demo.modelId] });
+			release.resolve();
+			await assert.rejects(choice, { message: MODEL_NOT_OFFERED });
+			const doc = await harness.snapshot(Projects, context);
+			assert.deepEqual([doc?.sideChatModels, doc?.lastSideChatModel], [undefined, undefined], "neither choice was written");
+			await providerRequests["providers.setHiddenModels"]!({ id: demo.provider, hidden: [] }, mac);
+			assert.equal(await chooseSideChatModel(1, meta, selection, fromPhone), true, "the same model is accepted once shown");
+		} finally {
+			release.resolve();
+			await choice.catch(() => {});
+			announced.resolve();
+		}
+	});
 	await assert.rejects(held(fromPhone, () => deviceRequests["devices.revoke"]!({ device: phone.id }, mac)), /No such device is paired/, "revoked while the list was read");
 	assert.deepEqual([settings.agentDefault, saves], [undefined, 2], "and nothing was written");
 	step("a device's choice of the default model, held at the thinking level's read of the providers' list: refused at its write if the model was switched off or the device revoked meanwhile, written with nothing changed; the Mac's own call as before");
@@ -3832,10 +3940,19 @@ class App extends EngineClient {
 const KEY_IN_AN_ISSUE = "sk-ant-api03-aKeyShapedStringInAnIssue0123456789";
 const ghState = join(work, "gh-1363.json");
 const ghShim = join(work, "gh-1363");
-// With `<state>.diag` there, every gh fails saying what it holds, as gh says its own diagnostics.
+// With `<state>.diag` there, gh fails saying what it holds, optionally only for the command in `.diagCommand`.
 writeFileSync(
 	ghShim,
-	`#!/bin/sh\nif [ -f '${ghState}.diag' ]; then cat '${ghState}.diag' >&2; exit 1; fi\nif [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`,
+	`#!/bin/sh
+if [ -f '${ghState}.diag' ]; then
+  if [ ! -f '${ghState}.diagCommand' ] || [ "$1 $2" = "$(cat '${ghState}.diagCommand')" ]; then
+    cat '${ghState}.diag' >&2
+    exit 1
+  fi
+fi
+if [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi
+GH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
+`,
 	{ mode: 0o755 },
 );
 {
@@ -3855,7 +3972,13 @@ writeFileSync(
 		...issue, number, title: `An issue of ${count} comments`, url: `https://github.com/example/widgets/issues/${number}`, body: "Long.",
 		comments: Array.from({ length: count }, (_, i) => ({ id: `IC_${number}_${i}`, author: { login: "reader" }, body: `Comment ${i}.`, createdAt: at, url: `https://github.com/example/widgets/issues/${number}#c${i}` })),
 	});
-	writeFileSync(ghState, JSON.stringify({ repos: { "example/widgets": { defaultBranch: "main", labels: [], issues: [issue, commented(4, 950), commented(5, 100)], pulls: [pull], next: 8 } } }));
+	const open = { ...pull, number: 8, state: "OPEN", closedAt: null, mergedAt: null, mergeable: "MERGEABLE" };
+	const closed = { ...pull, number: 9, state: "CLOSED", mergedAt: null };
+	const conflict = { ...open, number: 10, mergeable: "CONFLICTING", baseRefName: "example-base" };
+	writeFileSync(ghState, JSON.stringify({ repos: {
+		"example/widgets": { defaultBranch: "main", labels: [], issues: [issue, commented(4, 950), commented(5, 100)], pulls: [pull, open, closed, conflict], next: 11 },
+		"example/unread": { defaultBranch: "main", labels: [], issues: [], pulls: [], next: 1 },
+	} }));
 }
 const ghCalls = (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line).args as string[]) : []);
 
@@ -4583,10 +4706,10 @@ try {
 
 	const ask = (method: string, params: Record<string, unknown> = {}) => remote.inSession(session, method, params);
 	const info = (await ask("engine.info")).result;
-	assert.deepEqual(info, { build: null, pid: engine.pid }, "no path of the Mac's");
+	assert.deepEqual(info, { build: null, pid: engine.pid, sideChat: 1 }, "no path of the Mac's; side chat protocol version 1");
 	assert.ok(!("main" in info) && !("backup" in info), "neither the engine's file nor the last unfinished backup's folder");
 	const appInfo = await app.call("engine.info");
-	assert.ok("main" in appInfo && "backup" in appInfo, "the app is told both");
+	assert.ok("main" in appInfo && "backup" in appInfo && !("sideChat" in appInfo), "the Mac's answer is unchanged");
 	assert.deepEqual((await ask("connection.mayAnswer")).result, { mayAnswer: false, why: "this is a paired device's session, which is never the app" });
 	for (const [method, params] of [
 		["agents.allowEverything", { id: "forge", on: true }],
@@ -4600,15 +4723,17 @@ try {
 		assert.equal((await ask(method, params)).error, ONLY_ON_THE_MAC, method);
 	}
 	assert.deepEqual((await ask("agents.allowEverything", { id: "forge", on: false })).result, {}, "turning it off is the device's too");
-	// An open side chat is the Mac's for now (projects.md 6.7, #1271): every request of a device that names one, by its
-	// number or by a submission in it, is refused with the same words, before its handler; one put away is the Archive's.
+	// An open side chat takes only its own allow-list (projects.md 6.7). Nothing else may discover it by its id.
 	const sideFolder = join(work, "side-chat-project");
 	mkdirSync(sideFolder);
 	const gitSide = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", ...args], { cwd: sideFolder, stdio: "pipe" });
 	gitSide("init", "-b", "main");
 	gitSide("commit", "--allow-empty", "-m", "fixture");
 	const sideProject = await app.call("projects.create", { folder: sideFolder, name: "Side" });
-	const { id: sideChat } = await app.call("sideChat.open", { projectId: sideProject.id });
+	const { id: sideChat, made: sideMade } = (await ask("sideChat.open", { projectId: sideProject.id })).result;
+	assert.equal(sideMade, true);
+	assert.deepEqual((await ask("sideChat.open", { projectId: sideProject.id })).result, { id: sideChat, made: false });
+	assert.equal((await ask("sideChat.open", { projectId: sideProject.id, id: sideChat })).error, ONLY_ON_THE_MAC);
 	const { submissionId: sideSubmission } = await app.call("submit", { id: sideChat, text: "A question asked at the Mac." });
 	const branches = (line: any) => line?.event === "branches" && line.conversations?.[sideProject.conversation]?.branch;
 	await app.call("branches.refresh");
@@ -4641,34 +4766,32 @@ try {
 		assert.ok(entries.every((entry) => entry.why === missing.error && entry.outcome === "refused" && entry.summary === "conversation.export"));
 	});
 	await checkSideChat("mailbox receipts and the phone's new log cannot distinguish an open side chat from an absent conversation", async () => {
-		const mail = async (id: number) => {
-			const item = phone.item(remote.pairing, "submit", { id, text: "A synthetic mailbox request." });
+		const mail = async (method: string, params: Record<string, unknown>) => {
+			const item = phone.item(remote.pairing, method, params);
 			const nonce = JSON.parse(item.signed).nonce;
 			const response = (await remote.call("remote.mailboxIn", { device: phone.id, id: nonce, item })).result;
 			const receipt = await until("the mailbox response", () => remote.events.find((event) => event.kind === "mailboxOut" && event.item?.body?.nonce === nonce));
 			const { nonce: _nonce, ...body } = receipt.item.body;
 			return { response, body };
 		};
-		const missing = await mail(absent);
-		const privateTarget = await mail(sideChat);
-		assert.deepEqual(privateTarget, missing);
-		assert.equal(missing.response.outcome, "refused");
-		const logged = (await phoneLog()).filter((entry) => entry.method === "submit" && entry.path === "mailbox").slice(0, 2);
-		assert.ok(logged.length > 0);
-		for (const entry of logged) assert.deepEqual(targetRefusal(entry), { why: missing.body.why, outcome: "refused", summary: "submit" });
+		for (const [method, params] of [["submit", { text: "A synthetic mailbox request." }], ["abort", {}]] as const) {
+			const missing = await mail(method, { ...params, id: absent });
+			const privateTarget = await mail(method, { ...params, id: sideChat });
+			assert.deepEqual(privateTarget, missing);
+			assert.equal(missing.response.outcome, "refused");
+			const logged = (await phoneLog()).filter((entry) => entry.method === method && entry.path === "mailbox").slice(0, 2);
+			assert.ok(logged.length > 0);
+			for (const entry of logged) assert.deepEqual(targetRefusal(entry), { why: missing.body.why, outcome: "refused", summary: method });
+		}
+		assert.equal((await mail("sideChat.open", { projectId: sideProject.id })).body.why, ONLY_ON_THE_MAC);
 	});
 	const naming: [string, Record<string, unknown>][] = [
-		["conversation.open", { id: sideChat }],
-		["conversation.older", { id: sideChat }],
-		["conversation.close", { id: sideChat }],
-		["conversation.image", { id: sideChat, entryId: 1, index: 0 }],
 		["conversation.export", { id: sideChat }],
-		["conversations.shown", { ids: [sideChat] }],
-		["submission.get", { id: sideChat, submissionId: sideSubmission }],
-		["submit", { id: sideChat, text: "From the phone" }],
-		["continue", { id: sideChat }],
-		["abort", { id: sideChat }],
-		["withdraw", { submissionId: sideSubmission }],
+		["conversations.shown", { ids: [sideProject.conversation, sideChat] }],
+		["submit", { id: sideChat, text: "From the phone", tellWhenAnswered: true }],
+		["conversation.configure", { id: sideChat, thinkingLevel: "low", access: "full" }],
+		["conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1", extra: true } }],
+		["projects.startFresh", { id: sideProject.id, conversation: sideChat, orchestratorId: "fixture" }],
 		["conversation.compact", { id: sideChat }],
 		["conversation.reset", { id: sideChat }],
 		["conversation.edit", { id: sideChat, entryId: 1, text: "x" }],
@@ -4678,8 +4801,6 @@ try {
 		["conversation.pin", { id: sideChat, pinned: true }],
 		["conversation.dismissCompactionError", { id: sideChat, errorId: "x" }],
 		["conversation.carryOn", { id: sideChat, model: { provider: "demo", modelId: "demo-1" }, since: 0 }],
-		["conversation.archive", { id: sideChat }],
-		["conversation.configure", { id: sideChat, thinkingLevel: "low" }],
 		["conversation.fork", { id: sideChat, entryId: 1 }],
 		["conversation.unarchive", { id: sideChat }],
 		["conversation.delete", { id: sideChat }],
@@ -4691,7 +4812,26 @@ try {
 		["projects.restoreConversation", { id: sideChat, dryRun: true }],
 		["chat.continueWithAgent", { id: sideChat, agentId: "forge" }],
 	];
-	for (const [method, params] of naming) assert.equal((await ask(method, params)).error, method === "withdraw" ? UNKNOWN_DEVICE_SUBMISSION : UNKNOWN_DEVICE_CONVERSATION, `${method} of an open side chat`);
+	for (const [method, params] of naming) {
+		const missing = Object.fromEntries(Object.entries(params).map(([key, value]) => [key, value === sideChat ? absent : Array.isArray(value) ? value.map((id) => id === sideChat ? absent : id) : value]));
+		assert.equal((await ask(method, params)).error, UNKNOWN_DEVICE_CONVERSATION, `${method} of an open side chat`);
+		assert.equal((await ask(method, missing)).error, UNKNOWN_DEVICE_CONVERSATION, `${method} of an absent conversation`);
+	}
+	await checkSideChat("the phone's side chat rows reach their handlers, not another conversation's submission", async () => {
+		assert.deepEqual((await ask("conversation.open", { id: sideChat, newestFirst: true, tail: true })).result, {});
+		assert.deepEqual((await ask("conversation.older", { id: sideChat })).result, { more: false });
+		assert.equal((await ask("submission.get", { id: sideChat, submissionId: sideSubmission })).result.submission.id, sideSubmission);
+		assert.equal((await ask("submission.get", { id: sideProject.conversation, submissionId: sideSubmission })).error, UNKNOWN_DEVICE_SUBMISSION);
+		assert.equal((await ask("conversation.image", { id: sideChat, entryId: 1, index: 0 })).error, "That entry has no such picture");
+		assert.deepEqual((await ask("continue", { id: sideChat })).result, {});
+		const question = "A unique side-chat question from the phone";
+		assert.ok((await ask("submit", { id: sideChat, text: question, requestId: "phone-side-chat" })).result.submissionId);
+		assert.deepEqual((await ask("abort", { id: sideChat })).result, {});
+		assert.deepEqual((await ask("withdraw", { submissionId: sideSubmission })).result, {});
+		assert.deepEqual((await ask("conversation.close", { id: sideChat })).result, {});
+		assert.equal((await ask("conversation.older", { id: sideChat })).error, "That conversation is not open");
+		assert.deepEqual((await ask("search", { query: question })).result.results, [], "not in search while open");
+	});
 	await checkSideChat("presented.list refuses an open side chat on a device session", async () => {
 		assert.equal((await ask("presented.list", { id: sideChat })).error, UNKNOWN_DEVICE_CONVERSATION);
 	});
@@ -4719,19 +4859,56 @@ try {
 	const sentBefore = (remote.sessionLines.get(session) ?? []).length;
 	await app.call("projects.rename", { id: sideProject.id, name: "Side, renamed" });
 	await until("the renamed project sent to the phone", () => (remote.sessionLines.get(session) ?? []).slice(sentBefore).some((line: any) => line.event === "projects" && line.projects.some((row: any) => row.name === "Side, renamed")));
-	const phoneSaw = { events: remote.sessionLines.get(session), set: await ask("projects.set", { id: sideProject.id, settings: {} }), list: await ask("projects.list") };
+	const phoneSaw = { events: remote.sessionLines.get(session)?.filter((line) => line.event === "projects"), set: await ask("projects.set", { id: sideProject.id, settings: {} }), list: await ask("projects.list") };
 	assert.ok("result" in phoneSaw.set, JSON.stringify(phoneSaw.set));
 	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("sideChatModel"), `no side chat model in what the phone was sent: ${what}`);
 	for (const [what, seen] of Object.entries(phoneSaw)) assert.ok(!JSON.stringify(seen).includes("no model offered"), `nor the side chat's stand-in model: ${what}`);
-	await app.call("conversation.archive", { id: sideChat });
+	await checkSideChat("a phone's side-chat model and thinking level are ordinary; a model the Mac doesn't offer is refused before the handler", async () => {
+		const model = { provider: "demo", modelId: "demo-1" };
+		assert.deepEqual((await ask("conversation.configure", { id: sideChat, model })).result, {});
+		assert.deepEqual((await ask("conversation.configure", { id: sideChat, thinkingLevel: null })).result, {});
+		assert.equal((await ask("conversation.configure", { id: sideChat, model: { ...model, modelId: "no-such-model" } })).error, MODEL_NOT_OFFERED);
+		await app.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-1"] });
+		try {
+			assert.equal((await ask("conversation.configure", { id: sideChat, model })).error, MODEL_NOT_OFFERED);
+		} finally {
+			await app.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+		}
+	});
+	assert.deepEqual((await ask("conversation.archive", { id: sideChat })).result, {});
+	await checkSideChat("the Mac's admitted side-chat lines name the project and do not widen", async () => {
+		const stored = ((await app.call("devices.log", { device: phone.id })).entries as DeviceLogEntry[]);
+		for (const summary of ["Opened the side chat (Side)", "Asked the side chat (Side)", "Continued the side chat (Side)", "Stopped the side chat (Side)",
+			"Put away the side chat (Side, renamed)", "Chose the side chats' model (Side, renamed): demo/demo-1", "Chose the side chats' model (Side, renamed): thinking off"]) {
+			assert.ok(stored.some((entry) => entry.summary === summary && entry.outcome === "done" && !entry.widens), summary);
+		}
+		assert.ok(stored.some((entry) => entry.method === "conversation.configure" && entry.outcome === "refused" && entry.why === MODEL_NOT_OFFERED && entry.summary === "Changed the settings of a conversation"));
+		assert.ok(!JSON.stringify(stored).includes("A unique side-chat question from the phone"));
+	});
 	assert.deepEqual((await ask("conversation.open", { id: sideChat })).result, {}, "a side chat put away is read as any archived conversation");
-	const putAwayRead = await until("the side chat put away, as the phone reads it", () => (remote.sessionLines.get(session) ?? []).findLast((line: any) => line.event === "conversation" && line.id === sideChat));
+	const putAwayRead = await until("the side chat put away, as the phone reads it", () => (remote.sessionLines.get(session) ?? []).findLast((line: any) => line.event === "conversation" && line.id === sideChat && line.state.archived === true));
 	assert.ok(!JSON.stringify(putAwayRead).includes("no model offered") && !JSON.stringify(putAwayRead).includes("sideChatModel"), "neither its choice nor the stand-in model in what the phone reads of it");
 	// The project's side chat model is the Mac's (#1347): not through a side chat put away, nor the project's settings.
 	assert.equal((await ask("conversation.configure", { id: sideChat, model: { provider: "demo", modelId: "demo-1" } })).error, SIDE_CHAT_REFUSALS.putAway, "a side chat put away takes no model from a device");
 	assert.equal((await ask("projects.set", { id: sideProject.id, settings: { sideChatModel: { model: { provider: "demo", modelId: "demo-1" }, thinkingLevel: null } } })).error, "Unknown setting: sideChatModel");
 	assert.ok(!JSON.stringify(app.events.projects).includes("sideChatModel"), "nor in the projects event the Mac's app is sent");
 	await ask("conversation.close", { id: sideChat });
+	await checkSideChat("fresh side chats count only once, across projects and sessions, and Put Away gives nothing back", async () => {
+		for (let n = 2; n <= 10; n++) {
+			const { id } = await app.call("projects.create", { folder: null, name: `Quota ${n}` });
+			const opened = (await ask("sideChat.open", { projectId: id })).result;
+			assert.equal(opened.made, true, String(n));
+			assert.deepEqual((await ask("sideChat.open", { projectId: id })).result, { id: opened.id, made: false });
+		}
+		const { id } = await app.call("projects.create", { folder: null, name: "Quota past 10" });
+		const otherSession = (await attach()).reply.result.session as string;
+		try {
+			assert.equal((await remote.inSession(otherSession, "sideChat.open", { projectId: id })).error, TOO_MANY_SIDE_CHATS);
+			assert.equal((await app.call("sideChat.open", { projectId: id })).made, true, "nothing was made by the refusal");
+		} finally {
+			await remote.call("remote.sessionEnd", { session: otherSession });
+		}
+	});
 	// A save from the phone is said in engine.log as one at the Mac is, naming the device by its id (#1155,
 	// engine/test/settingslog.ts): never its name, which the person typed, nor the instructions.
 	const forgeInstructions = app.events.agents?.agents?.find((agent: any) => agent.id === "forge")?.instructions;
@@ -6309,8 +6486,8 @@ try {
 		assert.ok(!engineLog.slice(logFrom).includes("tttttttt"), "by its kind and size, nothing of what it held");
 		assert.ok(!remote.closed && remote.longest <= MAX_LINE_TO_HELPER, `pi² Remote is written no line longer than it takes: ${remote.longest} bytes at most`);
 		assert.equal(echoOf(over, overFrom), undefined, "the phone is sent no echo of it");
-		assert.deepEqual((await ask("engine.info")).result, { build: null, pid: engine.pid }, "and its session goes on");
-		assert.deepEqual((await remote.inSession(otherSession, "engine.info")).result, { build: null, pid: engine.pid }, "so does the other device's");
+		assert.deepEqual((await ask("engine.info")).result, { build: null, pid: engine.pid, sideChat: 1 }, "and its session goes on");
+		assert.deepEqual((await remote.inSession(otherSession, "engine.info")).result, { build: null, pid: engine.pid, sideChat: 1 }, "so does the other device's");
 		const otherLongest = remote.sessionLines.get(otherSession)!.slice(otherFrom).reduce((most: any, line) => (JSON.stringify(line).length > JSON.stringify(most ?? null).length ? line : most), null);
 		assert.ok(JSON.stringify(otherLongest).length < 1024 * 1024, `which was sent nothing of either text: ${JSON.stringify(otherLongest).slice(0, 300)} (${JSON.stringify(otherLongest).length})`);
 		const open = app.devicesEvents.at(-1).sessions.map((one: any) => one.session);
@@ -6616,7 +6793,7 @@ try {
 		// One read at a time for a device, and a read that fails charged for how long it ran (#1363's security read): Kai's
 		// read held in gh, a second of Kai's is refused at once (counted as one); the first, failed after four and a half
 		// seconds (the engine's clock is its own: no time can be handed it), counts 1 + 2 at least.
-		assert.deepEqual([githubFailedPages(1_999), githubFailedPages(2_000), githubFailedPages(4_500), githubFailedPages(1e9)], [0, 1, 2, GITHUB_READS_PER_MINUTE]);
+		assert.deepEqual([githubElapsedPages(1_999), githubElapsedPages(2_000), githubElapsedPages(4_500), githubElapsedPages(1e9)], [0, 1, 2, GITHUB_READS_PER_MINUTE]);
 		const unheld = readFileSync(ghState, "utf8");
 		writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "issue view 3 ", when: "before", name: "kai" } }));
 		const heldRead = askKai("github.show", { projectId: widgets.id, number: 3 });
@@ -6638,6 +6815,213 @@ try {
 		assert.ok(kaiLeft <= 30 - 1 - 1 - 2, `${kaiLeft} left: the held read, the one refused while it ran, and at least 2 for the time the first ran`);
 		assert.equal((await app.call("github.show", { projectId: widgets.id, number: 3 })).item.id, 3, "and the Mac is not counted");
 		step(`from the phone: an issue and a pull request of the project's own repository read whole, masked, unlogged; refused with a repository, an address, a path or arguments beside them, by mailbox, for a project with none, and past ${GITHUB_READS_PER_MINUTE} a minute`);
+
+		const replies: Record<string, unknown> = {};
+		const expected: Record<string, unknown> = {};
+		const checkPhone = (label: string, value: unknown, words: string) => {
+			replies[label] = value;
+			expected[label] = words;
+		};
+
+		// A successful PR read that returns no countable extra pages still spends its time charge. Hold the same gh
+		// stand-in, but use a clock we advance only when it has reached the gate, not a wait for elapsed wall time.
+		{
+			let now = performance.now();
+			const clock = () => now;
+			const reader = "held-success";
+			const release = `${ghState}.release.success`;
+			writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
+			githubReadCounted(reader, clock());
+			const read = githubShowFor(reader, async () => {
+				const { stdout } = await execFileAsync(ghShim, ["pr", "view", "7", "--repo", "example/widgets", "--json", "number"]);
+				return { pull: JSON.parse(stdout) };
+			}, clock);
+			try {
+				await until("the successful read held in gh", () => existsSync(`${ghState}.blocked.success`));
+				now += 4_500;
+			} finally {
+				writeFileSync(release, "");
+				writeFileSync(ghState, unheld);
+			}
+			assert.deepEqual(await read, { pull: { number: 7 } });
+			for (let left = GITHUB_READS_PER_MINUTE - 3; left > 0; left--) githubReadCounted(reader, clock());
+			let refusal: string | undefined;
+			try {
+				githubReadCounted(reader, clock());
+			} catch (error) {
+				refusal = (error as Error).message;
+			}
+			checkPhone("successful held read spends two extra reads by time", refusal, TOO_MANY_GITHUB_READS);
+		}
+
+		// Without a cached list, work.list propagates a read failure instead of falling back to the last list.
+		const unread = await app.call("projects.create", { folder: realpathSync(mkdtempSync(join(work, "unread-"))), name: "Unread repository" });
+		const setDiagnostic = (command: string, words: string) => {
+			writeFileSync(`${ghState}.diagCommand`, command);
+			writeFileSync(`${ghState}.diag`, words);
+		};
+		const clearDiagnostic = () => {
+			rmSync(`${ghState}.diag`);
+			rmSync(`${ghState}.diagCommand`);
+		};
+		setDiagnostic("issue list", diagnostic);
+		await app.call("github.attach", { projectId: unread.id, repository: "example/unread" });
+		await app.until("the fresh listing's failed read", () => {
+			const listing = app.events.github?.projects?.[unread.id];
+			return listing?.reading === false && listing?.error?.includes(diagnostic);
+		});
+		clearDiagnostic();
+
+		const changeRefused = "GitHub refused this change. Look on the Mac for why.";
+		const listRefused = "GitHub did not give your Mac this list. Look on the Mac for why.";
+		const unknownWords = "pi² could not tell whether GitHub took this change. Look at the repository before trying again.";
+		const addressAndPath = "https://ghe.internal.example/api from /Users/someone/.config/gh/hosts.yml";
+		const diffParams = { projectId: widgets.id, number: 8 };
+		const failedRows = [
+			["github.diff", diffParams, "pr diff", "error connecting to", "GitHub cannot be reached", GITHUB_TROUBLE.unreachable],
+			["github.refresh", { projectId: unread.id }, "issue list", "gh auth login required at", "gh is not signed in to GitHub", GITHUB_TROUBLE.signed_out],
+			["github.merge", diffParams, "pr merge", "GraphQL: a required review is missing at", "GitHub would not merge pull request #8", unknownWords],
+			["github.merge", diffParams, "pr view", "HTTP 403: cannot read at", "GitHub refused it", changeRefused],
+			["github.sendBack", { ...diffParams, reason: "Needs changes." }, "pr comment", "HTTP 403: cannot comment at", "GitHub refused it", unknownWords],
+			["github.attach", { projectId: unread.id, repository: "example/unread" }, "repo view", "HTTP 503 from", "gh cannot reach example/unread", GITHUB_TROUBLE.unclear],
+			["work.list", { projectId: unread.id }, "issue list", "rate limit at", "GitHub's rate limit is reached", GITHUB_TROUBLE.rate_limited],
+			["github.refresh", { projectId: unread.id }, "issue list", "HTTP 403: refresh refused at", "GitHub refused it", listRefused],
+			["work.list", { projectId: unread.id }, "issue list", "HTTP 403: list refused at", "GitHub refused it", listRefused],
+			["work.create", { projectId: widgets.id, title: "File this", text: "For the test." }, "issue create", "HTTP 403: cannot file at", "GitHub refused it", unknownWords],
+			["work.act", { projectId: widgets.id, id: 3, action: "reopen" }, "issue reopen", "HTTP 403: cannot reopen at", "GitHub refused it", unknownWords],
+		] as const;
+		for (const [method, params, command, prefix, macPrefix, words] of failedRows) {
+			const said = `${prefix} ${addressAndPath} (${method}).`;
+			const suffix = prefix.startsWith("gh auth login") ? ". The person can sign in with gh auth login." : prefix.startsWith("rate limit") ? ". Try again later." : "";
+			const macWords = `${macPrefix}: ${said}${suffix}`;
+			setDiagnostic(command, said);
+			try {
+				const from = engineLog.length;
+				const calls = ghCalls().length;
+				const reply = await ask(method, params);
+				checkPhone(`${method}: ${prefix}`, reply.error, words);
+				if (command === "pr view") assert.ok(!ghCalls().slice(calls).some((args) => args[1] === "merge"), "a refusal before the merge never starts its write");
+				if (reply.error === words) {
+					assert.doesNotMatch(JSON.stringify(reply), /ghe\.internal|\/Users\/someone/, method);
+					await until(`${method}'s own diagnostic in engine.log`, () => engineLog.slice(from).includes(macWords));
+					if (deviceLogged(method, params)) {
+						const own = (await app.call("devices.log", { device: phone.id })).entries as DeviceLogEntry[];
+						assert.ok(own.some((entry) => entry.method === method && entry.why === words), `${method}'s log entry matches the reply`);
+					}
+				}
+				await assert.rejects(app.call(method, params), (error: Error) => error.message === macWords, `${method} on the Mac`);
+			} finally {
+				clearDiagnostic();
+			}
+		}
+		const issues = (): { number: number; state: string; comments: unknown[] }[] => JSON.parse(readFileSync(ghState, "utf8")).repos["example/widgets"].issues;
+		const beforeCreate = issues().length;
+		setDiagnostic("issue view", `error connecting to ${addressAndPath} on read-back`);
+		try {
+			const reply = await ask("work.create", { projectId: widgets.id, title: "Filed before its read failed", text: "Once only." });
+			checkPhone("work.create fails while reading back the new issue", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		assert.equal(issues().length, beforeCreate + 1, "the issue was filed exactly once despite the failed reply");
+		const created = issues().at(-1)!;
+		const beforeClose = created.comments.length;
+		setDiagnostic("issue close", `HTTP 403: cannot close at ${addressAndPath}`);
+		try {
+			const reply = await ask("work.act", { projectId: widgets.id, id: created.number, action: "close", as: "done", text: "Finished once." });
+			checkPhone("work.act posts a comment before a later step is refused", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		const partlyClosed = issues().at(-1)!;
+		assert.equal(partlyClosed.comments.length, beforeClose + 1, "the comment was posted once");
+		assert.equal(partlyClosed.state, "OPEN", "but the issue was not closed");
+
+		const demoWorker = { provider: "demo", modelId: "demo-1" };
+		const worker = await app.call("projects.addAgent", { projectId: widgets.id, agent: { name: "Worktree check", access: "full", model: demoWorker } });
+		const assign = { projectId: widgets.id, id: created.number, action: "assign", agentId: worker.id, worktree: "main" };
+		const worktreeWords = "No worktree could be made for the sub-chat, so nothing was handed over. Look on the Mac for why.";
+		const worktreeReply = await ask("work.act", assign);
+		checkPhone("work.act cannot make a worktree", worktreeReply.error, worktreeWords);
+		await assert.rejects(app.call("work.act", assign), (error: Error) => error.message.startsWith("No worktree could be made for the sub-chat, so nothing was handed over: ") && error.message.includes(repoFolder));
+		assert.deepEqual(await byMailbox(phone, "work.act", assign), ["refused", ONLY_ON_THE_MAC], "assign is not a mailbox row");
+		if (worktreeReply.error === worktreeWords) {
+			assert.ok((await logOf(phone.id)).some((entry) => entry.method === "work.act" && entry.why === worktreeWords), "the devices' log keeps the fixed worktree refusal");
+			assert.ok((await ask("devices.selfLog")).result.entries.some((entry: DeviceLogEntry) => entry.method === "work.act" && entry.why === worktreeWords), "the phone's copy keeps the same fixed refusal");
+		}
+
+		// Old log entries may still have what gh or git said. Exact fixed words survive, not a prefix with more text.
+		const legacy = { at: 1, device: phone.id, path: "relay" as const, presence: true, outcome: "failed" as const, summary: "Old GitHub failure" };
+		const reasons = toldTheDevice([
+			{ ...legacy, method: "github.merge", why: `GitHub refused it: ${addressAndPath}` },
+			{ ...legacy, method: "work.act", why: `${worktreeWords} ${addressAndPath}` },
+			{ ...legacy, method: "github.sendBack", why: unknownWords },
+			{ ...legacy, method: "work.create", outcome: "done" },
+			{ ...legacy, method: "work.act", outcome: "refused", why: TOO_MANY_LOGGED },
+		]).map((entry) => entry.why);
+		checkPhone("old GitHub log entry", reasons[0], "Look on the Mac for why.");
+		checkPhone("old log entry mimicking a fixed refusal", reasons[1], "Look on the Mac for why.");
+		assert.deepEqual(reasons.slice(2, 4), [unknownWords, undefined], "exact fixed words and absent reasons are left alone");
+		checkPhone("a refused entry keeps the engine's own reason", reasons[4], TOO_MANY_LOGGED);
+
+		const invalidJson = `${addressAndPath} is not JSON`;
+		writeFileSync(`${ghState}.stdout`, invalidJson);
+		try {
+			const params = { projectId: unread.id };
+			const reply = await ask("github.refresh", params);
+			checkPhone("github.refresh with malformed JSON", reply.error, GITHUB_TROUBLE.unclear);
+			if (reply.error === GITHUB_TROUBLE.unclear) assert.doesNotMatch(JSON.stringify(reply), /ghe\.internal|\/Users\/someone/);
+			await assert.rejects(app.call("github.refresh", params), /JSON/);
+		} finally {
+			rmSync(`${ghState}.stdout`);
+		}
+		for (const [number, phoneWords, macWords] of [
+			[9, "This pull request is closed. It cannot be merged.", "Pull request #9 is closed, so it cannot be merged."],
+			[10, "This pull request conflicts with its base branch. Resolve the conflicts before merging.", "Pull request #10 cannot be merged: it conflicts with example-base."],
+		] as const) {
+			const params = { ...diffParams, number };
+			checkPhone(`merge #${number}`, (await ask("github.merge", params)).error, phoneWords);
+			await assert.rejects(app.call("github.merge", params), (error: Error) => error.message === macWords);
+		}
+		assert.deepEqual((await ask("github.merge", { ...diffParams, number: 7 })).result, {}, "a pull request already merged still succeeds");
+
+		// A write whose outcome is unknown calls for looking, not retrying. Settling it succeeds even when its
+		// background refresh fails. That failure reaches the phone in the listing alone, in fixed words.
+		const sendBack = { ...diffParams, reason: "Still needs changes." };
+		const connectionReset = `connection reset at ${addressAndPath}`;
+		setDiagnostic("pr comment", connectionReset);
+		const unknownFrom = engineLog.length;
+		const uncertain = await ask("github.sendBack", sendBack);
+		checkPhone("an uncertain write", uncertain.error, unknownWords);
+		if (uncertain.error === unknownWords) await until("engine.log keeps the uncertain write's original failure", () => engineLog.slice(unknownFrom).includes(connectionReset));
+		const { unknown } = await app.call("github.unknown", { projectId: widgets.id });
+		const intent = unknown.find((write: { summary: string }) => write.summary === "sending back pull request #8")?.intent;
+		assert.equal(typeof intent, "string", "the uncertain write is still offered for settlement");
+		clearDiagnostic();
+		const afterSettle = `gh auth login required at ${addressAndPath} (after github.settle)`;
+		setDiagnostic("issue list", afterSettle);
+		const settleFrom = remote.sessionLines.get(session)!.length;
+		assert.deepEqual((await ask("github.settle", { projectId: widgets.id, intent, happened: false })).result, {});
+		await app.until("the Mac keeps the failed refresh after settling", () => app.events.github?.projects?.[widgets.id]?.error?.includes(afterSettle));
+		await until("engine.log keeps the failed refresh after settling", () => engineLog.includes(`gh is not signed in to GitHub: ${afterSettle}. The person can sign in with gh auth login.`));
+		const settledEvent = await until("the phone's listing after settling", () => remote.sessionLines.get(session)!.slice(settleFrom).findLast((line) =>
+			line.event === "github" && line.projects?.[widgets.id]?.reading === false && line.projects[widgets.id].state === "signed_out",
+		));
+		checkPhone("github.settle's refresh event", settledEvent.projects[widgets.id].error, GITHUB_TROUBLE.signed_out);
+		assert.doesNotMatch(JSON.stringify(remote.sessionLines.get(session)!.slice(settleFrom)), /ghe\.internal|\/Users\/someone/);
+		clearDiagnostic();
+
+		// The repository check is a read. Refusing the local attachment must not sound like an uncertain GitHub write.
+		const local = await app.call("projects.create", { folder: realpathSync(mkdtempSync(join(work, "attach-"))), name: "Work before attaching" });
+		const title = "Left open in pi²";
+		const left = await app.call("work.create", { projectId: local.id, title });
+		const attach = { projectId: local.id, repository: "example/widgets" };
+		const openWork = `Close or move this project's open work first: #${left.id} “${title}”.`;
+		checkPhone("github.attach refuses open local work after checking the repository", (await ask("github.attach", attach)).error, openWork);
+		await assert.rejects(app.call("github.attach", attach), (error: Error) => error.message === openWork);
+
+		assert.deepEqual(replies, expected, "device GitHub replies, by row and kind");
+		step(`fixed device GitHub replies: ${Object.keys(expected).length} cases; the Mac keeps gh's words`);
 
 		// B. The default model for new agents: one the Mac offers now, or the model used last; logged, never notified.
 		eachRow.push(["settings.setAgentDefault", { model: null }]);
@@ -7154,6 +7538,17 @@ try {
 	assert.ok(!engineLog.includes("deeper than APPROVAL_DEPTH"), "no line a device was sent held an approval deeper than the gate judges (#881)");
 	step("remote access off stops pi² Remote; the devices event goes only to the app's connection that asked");
 
+	// Make genuine conversations, then remove just their root marker in the stopped test store.
+	const legacyRows: { projectId: string; id: number; query: string }[] = [];
+	for (const route of ["Mac Put Away", "project archive", "project deletion", "auto-archive"]) {
+		const { id: projectId } = await app.call("projects.create", { folder: null, name: `Legacy: ${route}` });
+		const { id } = await app.call("sideChat.open", { projectId });
+		await app.call("conversation.configure", { id, model: { provider: "demo", modelId: "demo-1" } });
+		const query = `Legacy transcript for ${route}`;
+		await app.call("submit", { id, text: query });
+		legacyRows.push({ projectId, id, query });
+	}
+
 	// ---- The engine's own bound on a session (4.5, 5.2): a day after its last attach, here shortened
 	app.close();
 	await stop(engine);
@@ -7201,6 +7596,152 @@ try {
 	} finally {
 		macApp.close();
 		await stop(limited);
+	}
+
+	// ---- The phone's side chat at the archive boundary and the model write.
+	const legacyDb = new DatabaseSync(join(home, "session.sqlite"));
+	try {
+		const latest = legacyDb.prepare("SELECT r.document_id AS doc, r.seq FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.library"))!;
+		const change = legacyDb.prepare("UPDATE document_revisions SET content = json_remove(content, ?) WHERE document_id = ? AND seq = ?");
+		for (const { id } of legacyRows) assert.equal(change.run(`$.conversations."${id}".sideChat.root`, latest.doc!, latest.seq!).changes, 1);
+		// Only this row is old enough for the auto-archive check. It was made by this test.
+		legacyDb.prepare("UPDATE document_revisions SET content = json_set(content, ?, ?) WHERE document_id = ? AND seq = ?")
+			.run(`$.conversations."${legacyRows[3]!.id}".updatedAt`, Date.now() - 5 * 86_400_000, latest.doc!, latest.seq!);
+	} finally {
+		legacyDb.close();
+	}
+	const offeredGate = join(home, "side-chat-device-offered-gate");
+	const sideRemoteIndex = remotes.length + 1;
+	const sideEngine = spawn(process.execPath, [main], {
+		env: { ...env, PI2_DEMO_COST: "50", PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COMPACTION_GATE: join(home, "side-chat-summary"), PI2_SIDE_CHAT_OFFERED_GATE: offeredGate },
+		stdio: ["ignore", "ignore", "inherit"],
+	});
+	engines.push(sideEngine);
+	const sideMac = await App.connect(sideEngine, home);
+	try {
+		await sideMac.call("devices.watch");
+		const sideRemote = await nextRemote(sideRemoteIndex);
+		const challenge = (await sideRemote.call("remote.attachBegin")).result.challenge;
+		const binding = randomBytes(32);
+		const { result: { session } } = await sideRemote.call("remote.attach", {
+			attach: phone2.attach({ pairing: remote.pairing, challenge, binding }), binding: b64url(binding), path: "relay",
+		});
+		const askSide = (method: string, params: Record<string, unknown>) => sideRemote.inSession(session, method, params);
+		const absent = Number.MAX_SAFE_INTEGER;
+		const assertInvisible = async ({ id, query }: typeof legacyRows[number]) => {
+			for (const method of ["conversation.open", "conversation.export"]) {
+				assert.equal((await askSide(method, { id })).error, UNKNOWN_DEVICE_CONVERSATION);
+				assert.equal((await askSide(method, { id: absent })).error, UNKNOWN_DEVICE_CONVERSATION);
+			}
+			assert.deepEqual((await askSide("search", { query })).result.results, []);
+		};
+		await checkSideChat("legacy side chats stay absent while open, put away by every route, and deleted", async () => {
+			for (const row of legacyRows) {
+				await assertInvisible(row);
+				assert.equal((await askSide("sideChat.open", { projectId: row.projectId })).error, LEGACY_SIDE_CHAT);
+				assert.deepEqual(await sideMac.call("sideChat.open", { projectId: row.projectId }), { id: row.id, made: false });
+				assert.match((await sideMac.call("conversation.export", { id: row.id })).text, new RegExp(row.query));
+			}
+			await sideMac.call("conversation.archive", { id: legacyRows[0]!.id });
+			assert.ok((await askSide("projects.archive", { id: legacyRows[1]!.projectId })).result !== undefined);
+			assert.ok((await askSide("projects.delete", { id: legacyRows[2]!.projectId })).result !== undefined);
+			await sideMac.call("settings.setAutoArchive", { days: 1 });
+			await sideMac.until("all four legacy rows in the Mac archive", () => legacyRows.every(({ id }) => sideMac.events.library?.archived?.some((row: { id: number }) => row.id === id)));
+			const rootedProject = await sideMac.call("projects.create", { folder: null, name: "Archive control" });
+			const rooted = await sideMac.call("sideChat.open", { projectId: rootedProject.id });
+			await sideMac.call("conversation.archive", { id: rooted.id });
+			const archive = await until("the phone receives the change to the Archive", () => sideRemote.sessionLines.get(session)?.findLast(
+				(line) => line.event === "library" && line.archived.some((row: { id: number }) => row.id === rooted.id),
+			));
+			for (const row of legacyRows) {
+				assert.ok(!archive.archived.some((other: { id: number }) => other.id === row.id));
+				await assertInvisible(row);
+				await sideMac.call("conversation.delete", { id: row.id });
+				await assertInvisible(row);
+			}
+			const read = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+			try {
+				const revision = read.prepare("SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = ? AND d.retired_at IS NULL ORDER BY r.document_id DESC, r.seq DESC LIMIT 1").get(JSON.stringify("pi2.library"))!;
+				const rows = JSON.parse(String(revision.content)).conversations;
+				for (const { id, projectId } of legacyRows) assert.deepEqual([rows[id].deleted, rows[id].sideChat], [true, { projectId }]);
+				assert.deepEqual(rows[rooted.id].sideChat, { projectId: rootedProject.id, root: null });
+			} finally {
+				read.close();
+			}
+			await sideMac.call("settings.setAutoArchive", { days: null });
+		});
+		const fresh = await sideMac.call("projects.create", { folder: null, name: "Model race" });
+		const { id } = await sideMac.call("sideChat.open", { projectId: fresh.id });
+		const demo = { provider: "demo", modelId: "demo-1" };
+		await sideMac.call("conversation.open", { id });
+		await sideMac.call("conversation.configure", { id, model: demo, thinkingLevel: "low" });
+		await checkSideChat("a phone continuing a side chat must be within the day's budget", async () => {
+			await sideMac.call("usage.setBudget", { daily: null });
+			await sideMac.call("submit", { id, text: "A priced demo answer." });
+			await sideMac.until("the demo spend", () => sideMac.events.usage?.today?.cost >= 0.01);
+			await sideMac.call("usage.setBudget", { daily: 0.01 });
+			try {
+				assert.equal((await askSide("continue", { id })).error, "Today's budget of $0.01 is used up. Raise it in Usage to carry on.");
+				assert.deepEqual(await sideMac.call("continue", { id }), {}, "Mac behavior unchanged");
+			} finally {
+				await sideMac.call("usage.setBudget", { daily: null });
+			}
+		});
+		await checkSideChat("a local model with no engine stays the Mac's choice alone", async () => {
+			const localModels = join(home, "local-models.json");
+			const pack = { provider: "local", modelId: "pack-side-chat" };
+			writeFileSync(localModels, JSON.stringify({ engine: null, models: [{ id: pack.modelId, name: "A pack with no engine", pack: pack.modelId, path: join(work, "no-such-pack") }] }));
+			try {
+				assert.equal((await askSide("conversation.configure", { id, model: pack })).error, MODEL_NOT_OFFERED);
+			} finally {
+				rmSync(localModels);
+			}
+		});
+		const heldChoice = async (selection: Record<string, unknown>, during: () => Promise<unknown>) => {
+			writeFileSync(offeredGate, "hold");
+			const requestId = "side-chat-held-choice";
+			const after = (sideRemote.sessionLines.get(session) ?? []).length;
+			sideRemote.socket.write(`${JSON.stringify({ session, message: { id: requestId, method: "conversation.configure", params: { id, ...selection } } })}\n`);
+			try {
+				await until("the selection's own catalog check is held", () => existsSync(`${offeredGate}.started`));
+				await during();
+			} finally {
+				rmSync(offeredGate, { force: true });
+				rmSync(`${offeredGate}.started`, { force: true });
+			}
+			return after;
+		};
+		await checkSideChat("a provider change during this phone choice refuses the write without changing the current level", async () => {
+			const textModelHidden = (hidden: boolean) => sideMac.until("the other demo model's setting was announced", () =>
+				sideMac.events.providers?.models.some((model: { provider: string; id: string; hidden: boolean }) => model.provider === "demo" && model.id === "demo-text" && model.hidden === hidden));
+			await textModelHidden(false);
+			try {
+				const after = await heldChoice({ model: demo, thinkingLevel: null }, async () => {
+					// Change another model, so the chosen demo-1 stays eligible. Wait for that specific announcement.
+					await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: ["demo-text"] });
+					await textModelHidden(true);
+				});
+				const answer = await until("the out-of-date model choice answered", () => sideRemote.sessionLines.get(session)?.slice(after).find((line) => line.id === "side-chat-held-choice"));
+				assert.equal(answer.error, MODEL_NOT_OFFERED);
+				assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+			} finally {
+				await sideMac.call("providers.setHiddenModels", { id: "demo", hidden: [] });
+				await textModelHidden(false);
+			}
+		});
+		await checkSideChat("a device revoked during its own model check cannot store the choice", async () => {
+			await heldChoice({ thinkingLevel: null }, () => sideMac.call("devices.revoke", { device: phone2.id }));
+			// Revocation closes the session; the handler's failure is still logged.
+			const logged = await until("the revoked choice finishes", () => onDisk((entry) => entry.device === phone2.id &&
+				entry.summary === "Chose the side chats' model (Model race): thinking off" &&
+				(entry.outcome === "done" || entry.outcome === "failed")));
+			assert.ok(logged);
+			assert.ok(onDisk((entry) => entry.device === phone2.id && entry.method === "conversation.configure" && entry.why === "No such device is paired with this Mac."));
+			assert.equal(sideMac.conversations.get(id)?.state.sideChatModel.next.thinkingLevel, "low");
+		});
+	} finally {
+		sideMac.close();
+		await stop(sideEngine);
 	}
 
 	// ---- A record that cannot be read refuses devices, and stops nothing else

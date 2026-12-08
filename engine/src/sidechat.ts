@@ -45,9 +45,10 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { arr, int, obj, opt, str } from "@earendil-works/pi-schema";
-import { deviceConversationParams, ONLY_ON_THE_MAC } from "./answers.ts";
+import { deviceConversationParams, type DevicePath, modelRef, ONLY_ON_THE_MAC } from "./answers.ts";
+import type { Client } from "./clients.ts";
 import { readUserEntryData, USER_ENTRY_KIND } from "./attachments.ts";
-import { maskKeys } from "./devices.ts";
+import { deviceHolds, maskKeys } from "./devices.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { pullLines } from "./github.ts";
@@ -60,6 +61,7 @@ import { allProjects, type Project, PROJECT_ARCHIVED, Projects, type ProjectsDoc
 import { defaultThinking } from "./providers.ts";
 import { testSwitch } from "./testswitches.ts";
 import { reportAsRead } from "./reports.ts";
+import { deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
 import { type AgentProfile, Library, type Meta, type ModelRef } from "./state.ts";
 import { listSubChats } from "./subchats.ts";
 import { WAKE_ENTRY, wakeMarker } from "./wakes.ts";
@@ -74,6 +76,13 @@ export const SIDE_CHAT_TITLE = "Side chat";
 export const sideChatTools = (files: boolean): string[] => files ? ["read", "list_files", "find_files", "search_files", "project_read"] : ["project_read"];
 
 export const isSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined;
+/** Without a recorded fence, a side chat's earlier reads are the Mac's alone, even after Put Away or Delete. */
+export const isLegacySideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined && meta.sideChat.root === undefined;
+
+export function isLegacySideChatId(id: unknown): boolean {
+	return typeof id === "number" && Number.isSafeInteger(id) && isLegacySideChat(engine?.library().conversations[String(id)]);
+}
+
 export const isOpenSideChat = (meta: Meta | undefined): boolean => meta?.sideChat !== undefined && meta.deleted !== true && meta.archivedAt === undefined;
 
 /** No files without a folder, when the agent or its current conversation lacks file reach, or when the file-tool group is off. */
@@ -734,6 +743,33 @@ function projectReadTool() {
 
 // ---- Opening one (6.7, "Requests")
 
+export const LEGACY_SIDE_CHAT = "This project's side chat was started before this version of pi². Put it away on your Mac, then open a new one here.";
+export const TOO_MANY_SIDE_CHATS = "This iPhone has started 10 side chats in an hour, fresh contexts included. Ask in the one that is open, or wait a while and try again.";
+const SIDE_CHAT_HOUR = 60 * 60_000;
+const SIDE_CHATS_PER_HOUR = 10;
+const freshSideChats = new Map<string, { at: number }[]>();
+
+/** Reserve one start, with no await between checking and counting; give it back if the commit makes nothing. */
+export function reserveSideChat(device: string, now = performance.now()): () => void {
+	for (const [id, times] of freshSideChats) {
+		const recent = times.filter(({ at }) => now - at < SIDE_CHAT_HOUR);
+		if (recent.length === 0) freshSideChats.delete(id);
+		else freshSideChats.set(id, recent);
+	}
+	const recent = freshSideChats.get(device) ?? [];
+	if (recent.length >= SIDE_CHATS_PER_HOUR) throw new Error(TOO_MANY_SIDE_CHATS);
+	const reserved = { at: now };
+	recent.push(reserved);
+	freshSideChats.set(device, recent);
+	return () => {
+		const times = freshSideChats.get(device);
+		if (times === undefined) return;
+		const index = times.indexOf(reserved);
+		if (index >= 0) times.splice(index, 1);
+		if (times.length === 0) freshSideChats.delete(device);
+	};
+}
+
 /** Thrown in the commit that would make a side chat when the project has one already: the one to answer. */
 class Found extends Error {
 	readonly id: number;
@@ -756,16 +792,29 @@ function liveProjectOf(doc: Pick<ProjectsDoc, "projects">, projectId: string): P
 }
 
 /** `{ projectId }`: the project's open side chat, or a new one, looked for and made in one commit. */
-async function openSideChat(params: Record<string, unknown>): Promise<{ id: number; made: boolean }> {
+async function openSideChat(params: Record<string, unknown>, client?: Client): Promise<{ id: number; made: boolean }> {
 	if (typeof params.projectId !== "string") throw new Error("projectId must be a project's id");
 	const projectId = params.projectId;
 	const project = liveProjectOf({ projects: allProjects() }, projectId);
 	if (project.conversation !== null) await follow(project.conversation);
 	await askOffered();
-	const known = openOf(engine!.library().conversations, projectId);
-	if (known !== undefined) return { id: known, made: false };
+	const device = client?.device?.id;
+	const checkDevice = () => {
+		if (device === undefined) return;
+		const why = deviceHolds(device);
+		if (why !== null) throw new Error(why);
+	};
+	const found = (conversations: Record<string, Meta>, id: number) => {
+		if (device !== undefined && isLegacySideChat(conversations[String(id)])) throw new Error(LEGACY_SIDE_CHAT);
+		return { id, made: false };
+	};
+	checkDevice();
+	const current = liveProjectOf({ projects: allProjects() }, projectId);
+	const conversations = engine!.library().conversations;
+	const known = openOf(conversations, projectId);
+	if (known !== undefined) return found(conversations, known);
 	if (parts === undefined) throw new Error("The engine is still starting. Try again in a moment.");
-	const folder = liveProjectOf({ projects: allProjects() }, projectId).folder;
+	const folder = current.folder;
 	let root: string | null = null;
 	if (folder !== null) {
 		try {
@@ -785,6 +834,7 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 		maxTurns: null,
 	};
 	const now = Date.now();
+	let release: (() => void) | undefined;
 	try {
 		const created = await engine!.harness().createConversation(
 			{
@@ -794,16 +844,23 @@ async function openSideChat(params: Record<string, unknown>): Promise<{ id: numb
 					const current = liveProjectOf(await tx.doc(Projects), projectId);
 					const conversations = (await tx.doc(Library)).conversations;
 					const there = openOf(conversations, projectId);
-					if (there !== undefined) throw new Found(there);
+					checkDevice();
+					if (there !== undefined) {
+						found(conversations, there);
+						throw new Found(there);
+					}
 					if (current.folder !== folder) throw new Error("The project's folder changed while opening the side chat. Try again.");
+					if (device !== undefined) release = reserveSideChat(device);
 					conversations[String(id)] = { title: SIDE_CHAT_TITLE, renamed: true, createdAt: now, updatedAt: now, access: "read", sideChat: { projectId, root } };
 				},
 			},
 			engine!.context(),
 		);
+		release = undefined; // A successful create keeps its count even if a later step fails.
 		engine!.log(`project ${projectId}: side chat ${created.id} made`);
 		return { id: created.id as unknown as number, made: true };
 	} catch (error) {
+		release?.();
 		if (error instanceof Found) return { id: error.id, made: false };
 		throw error;
 	}
@@ -1027,10 +1084,10 @@ const LEVEL_CHARS = 20;
  * last one, or the orchestrator's. The commit then reads what is stored, merges in only the fields this request gave,
  * checks the level against that record, and takes the last pick from it, so that two choices made at once both hold.
  * Its folder and tools are pi²'s. Refused for a side chat put away, checked again in that commit, so that nothing can
- * change the project's choice through a side chat in the Archive, which a paired phone reads; a phone's request naming an
- * open one is refused before its handler (`deviceSideChatRefusal`). Answers whether anything was chosen.
+ * change the project's choice through a side chat in the Archive. A device's standing and model eligibility are checked
+ * at the write. Answers whether anything was chosen.
  */
-export async function chooseSideChatModel(id: number, meta: Meta, params: Record<string, unknown>): Promise<boolean> {
+export async function chooseSideChatModel(id: number, meta: Meta, params: Record<string, unknown>, client?: Client): Promise<boolean> {
 	if (params.cwd !== undefined || params.access !== undefined || params.web !== undefined) throw new Error(SIDE_CHAT_REFUSALS.configure);
 	if (meta.sideChat === undefined) throw new Error("Not a side chat");
 	if (meta.deleted === true || meta.archivedAt !== undefined) throw new Error(SIDE_CHAT_REFUSALS.putAway);
@@ -1047,23 +1104,25 @@ export async function chooseSideChatModel(id: number, meta: Meta, params: Record
 		wanted = { provider, modelId };
 	}
 	const check = await askOffered();
+	const device = client?.device?.id;
 	const couldNotCheck = (provider: string) => new Error(`pi² could not check what ${provider} offers just now. Try again in a moment.`);
 	/**
 	 * The catalog's entry for `model` in this request's own check, which must have succeeded for its provider (a failed
 	 * check is not an empty list) and still be current: no provider changed since it began. Compared again in the commit.
 	 */
 	const checked = (model: ModelRef): OfferedModel => {
-		if (check.at !== providerChanges) throw couldNotCheck(model.provider);
-		if (!check.answers.has(model.provider)) throw new Error(`Model is not available: ${model.provider}/${model.modelId}`);
+		const notAvailable = () => new Error(device === undefined ? `Model is not available: ${model.provider}/${model.modelId}` : MODEL_NOT_OFFERED);
+		const notChecked = () => device === undefined ? couldNotCheck(model.provider) : new Error(MODEL_NOT_OFFERED);
+		if (check.at !== providerChanges) throw notChecked();
+		if (!check.answers.has(model.provider)) throw notAvailable();
 		const models = check.answers.get(model.provider);
-		if (models === undefined) throw couldNotCheck(model.provider);
+		if (models === undefined) throw notChecked();
 		const found = models.find((one) => one.modelId === model.modelId);
-		if (found === undefined) throw new Error(`Model is not available: ${model.provider}/${model.modelId}`);
+		if (found === undefined) throw notAvailable();
 		return found;
 	};
-	const found = wanted === undefined ? undefined : checked(wanted);
-	const picked = found === undefined ? undefined : { provider: found.provider, modelId: found.modelId };
-	const orchestrator = parts.orchestrator(projectId);
+	const found = device !== undefined || wanted === undefined ? undefined : checked(wanted);
+	const picked = found === undefined ? wanted : { provider: found.provider, modelId: found.modelId };
 	const said = await engine.harness().commit(async (tx) => {
 		// Still open as the choice is stored: archived or deleted since it was asked, nothing is stored.
 		const stored = (await tx.doc(Library)).conversations[String(id)];
@@ -1079,13 +1138,22 @@ export async function chooseSideChatModel(id: number, meta: Meta, params: Record
 		};
 		// The model the level is for: the one picked, or the one the next question runs on; its provider's own answer
 		// to this request's check, still current, is what the choice rests on, a thinking level alone (null too) as well.
-		const coming = nextOf(before, doc.lastSideChatModel, orchestrator);
-		if (picked === undefined && coming.from === "none") throw new Error(NO_SIDE_CHAT_MODEL);
+		const coming = nextOf(before, doc.lastSideChatModel, parts!.orchestrator(projectId));
+		if (device !== undefined) {
+			const why = deviceHolds(device);
+			if (why !== null) throw new Error(why);
+			if (isLegacySideChat(stored)) throw new Error(UNKNOWN_DEVICE_CONVERSATION);
+		}
+		if (picked === undefined && coming.from === "none") throw new Error(device === undefined ? NO_SIDE_CHAT_MODEL : MODEL_NOT_OFFERED);
 		const intended = picked ?? coming.next.model;
 		const entry = checked(intended);
 		if (typeof level === "string" && !entry.thinkingLevels.includes(level)) throw new Error(`${intended.modelId} has no thinking level “${level}”.`);
 		const last = picked === undefined ? undefined : { model: picked, thinkingLevel: chosen.thinkingLevel !== undefined ? chosen.thinkingLevel : defaultThinking(picked) };
-		await setSideChatModel(tx, projectId, chosen, last);
+		if (device !== undefined) {
+			const why = deviceDefaultRefusal(device, intended, [{ provider: entry.provider, id: entry.modelId }]);
+			if (why !== null) throw new Error(why);
+		}
+		setSideChatModel(doc, projectId, chosen, last);
 		return chosen;
 	}, engine.context());
 	await reloadProjects();
@@ -1139,16 +1207,44 @@ export function refuseSideChatMessage(meta: Meta | undefined): void {
 	liveProjectOf({ projects: allProjects() }, meta.sideChat.projectId);
 }
 
-/** Treat open side chats exactly like absent targets on the phone. The Mac's handlers still see the whole library. */
-export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>, stillPaired: () => boolean = () => true): Promise<string | undefined> {
+/** The channel-only rows (iphone.md 4.2); the Mac's four menu and banner actions are piece (i-c). */
+const SIDE_CHAT_PARAMS: Readonly<Record<string, readonly string[]>> = {
+	"sideChat.open": ["projectId"],
+	"conversation.open": ["id", "newestFirst", "tail"],
+	"conversation.older": ["id"],
+	"conversation.close": ["id"],
+	"submission.get": ["id", "submissionId"],
+	"conversation.image": ["id", "entryId", "index"],
+	submit: ["id", "text", "attachments", "mode", "requestId"],
+	continue: ["id"],
+	abort: ["id"],
+	withdraw: ["submissionId"],
+	"conversation.configure": ["id", "model", "thinkingLevel"],
+	"conversation.archive": ["id"],
+};
+
+export function deviceSideChatAllowed(method: string, params: Record<string, unknown>, path: DevicePath): boolean {
+	if (path === "mailbox" || !Object.hasOwn(SIDE_CHAT_PARAMS, method)) return false;
+	if (Object.keys(params).some((key) => !SIDE_CHAT_PARAMS[method]!.includes(key))) return false;
+	if (method === "sideChat.open") return typeof params.projectId === "string";
+	if (method === "conversation.configure") {
+		return (params.model === undefined || modelRef(params.model)) &&
+			(params.thinkingLevel === undefined || params.thinkingLevel === null || typeof params.thinkingLevel === "string");
+	}
+	return true;
+}
+
+/** A side chat is an absent target unless it is device-visible and its open-chat row lets this request through. */
+export async function deviceSideChatRefusal(method: string, params: Record<string, unknown>, path: DevicePath, stillPaired: () => boolean = () => true): Promise<string | undefined> {
 	const fields = deviceConversationParams(method);
-	if (fields === undefined) return ONLY_ON_THE_MAC;
+	if (fields === undefined || (method === "sideChat.open" && !deviceSideChatAllowed(method, params, path))) return ONLY_ON_THE_MAC;
 	if (engine === undefined) return undefined;
 	const running = engine;
+	const allowed = deviceSideChatAllowed(method, params, path);
 	const absent = (id: unknown) => {
 		if (typeof id !== "number" || !Number.isSafeInteger(id)) return false; // The handler validates the parameter's shape.
 		const meta = running.library().conversations[String(id)];
-		return meta === undefined || isOpenSideChat(meta);
+		return meta === undefined || isLegacySideChat(meta) || (isOpenSideChat(meta) && !allowed);
 	};
 	for (const field of fields) {
 		const value = params[field];
@@ -1160,8 +1256,10 @@ export async function deviceSideChatRefusal(method: string, params: Record<strin
 			// would read the record twice only when it exists.
 			const submission = await running.harness().commit((tx) => tx.submission(value as SubmissionId), running.context());
 			if (!stillPaired()) return undefined; // The caller reports the device's ineligibility.
-			const owner = running.library().conversations[String(submission?.conversationId)];
-			if (submission === undefined || owner === undefined || isOpenSideChat(owner)) return UNKNOWN_DEVICE_SUBMISSION;
+			if (submission === undefined) return UNKNOWN_DEVICE_SUBMISSION;
+			const ownerId = Number(submission.conversationId);
+			if (absent(ownerId) ||
+				(method === "submission.get" && params.id !== ownerId && (isOpenSideChatId(ownerId) || isOpenSideChatId(params.id)))) return UNKNOWN_DEVICE_SUBMISSION;
 		} else if (absent(value)) return UNKNOWN_DEVICE_CONVERSATION;
 	}
 	return undefined;
@@ -1228,7 +1326,7 @@ export const sideChat: Feature = (given, running) => {
 			void given.ready.then(() => sweep(allProjects()));
 		},
 		handlers: {
-			"sideChat.open": async (params) => openSideChat(params),
+			"sideChat.open": async (params, client) => openSideChat(params, client as Client | undefined),
 		},
 	};
 };

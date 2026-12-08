@@ -292,6 +292,38 @@ struct PullRequestTests {
 
     // MARK: - In the demo mode
 
+    @Test func theDemoUsesThePhoneWordsForGitHubRefusals() async throws {
+        let transport = try #require(DemoTransport.recorded())
+        let session = AppSession()
+        session.start(transport, as: .demo)
+        #expect(try await eventually { session.engine.hasLoadedLibrary && session.engine.extras["github"] != nil })
+        let site = try #require(session.engine.projects.first { $0.name == "Demo site" })
+        let pull = try #require(GitHubWork.of(session.engine.extras["github"], project: site.id)?.pulls.first)
+        let missing = await PullRequestRequest.diff(project: site.id, number: pull.number + 100).send(through: session.engine)
+        if case .failure(let refusal) = missing {
+            #expect(refusal.words == "GitHub did not give your Mac this issue or pull request. Look on the Mac for why.")
+        } else {
+            Issue.record("The demo found a missing diff")
+        }
+
+        let listing = try #require(DemoGitHub.listing(site.id, world: transport.world))
+        var row = try #require((listing["pulls"] as? [[String: Any]])?.first)
+        for (state, mergeable, words) in [
+            ("closed", "yes", "This pull request is closed. It cannot be merged."),
+            ("open", "no", "This pull request conflicts with its base branch. Resolve the conflicts before merging."),
+        ] {
+            row["state"] = state
+            row["mergeable"] = mergeable
+            DemoGitHub.keep(pull: row, in: site.id, world: transport.world)
+            let result = await PullRequestRequest.merge(project: site.id, number: pull.number).send(through: session.engine)
+            if case .failure(let refusal) = result {
+                #expect(refusal.words == words)
+            } else {
+                Issue.record("The demo merged the \(state) pull request (mergeable: \(mergeable))")
+            }
+        }
+    }
+
     @Test func theDemosProjectsHaveNoPullRequestsAndAskTheDemoNothing() async throws {
         let transport = try #require(DemoTransport.recorded())
         transport.world.pace = 0.02

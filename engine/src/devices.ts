@@ -189,7 +189,11 @@ export const IPHONE_TEAM_ID: string | null = releaseEngine ? bundledTeam(join(di
 
 // ---- Wiring
 
-type Names = { conversation: (id: number) => string | undefined; project: (id: string) => string | undefined };
+type Names = {
+	conversation: (id: number) => string | undefined;
+	project: (id: string) => string | undefined;
+	sideChat?: (id: number) => string | undefined;
+};
 type DeviceParts = {
 	harness: Harness;
 	context: Context;
@@ -1175,9 +1179,9 @@ export const DEVICE_FAULT_AFTER = testSwitch("PI2_DEVICE_FAULT_AFTER");
  * throws: a device chooses every parameter it reads, and it runs before the request's own `try` (remote.ts), where a
  * throw would end the engine.
  */
-export function summarize(given: string, params: Params): string {
+export function summarize(given: string, params: Params, admittedSideChat = false): string {
 	try {
-		return summaryLine(given, params);
+		return summaryLine(given, params, admittedSideChat);
 	} catch {
 		return loggedMethod(given);
 	}
@@ -1188,11 +1192,11 @@ export function summarize(given: string, params: Params): string {
  * name. An issue that lets a device send a new request adds its line here (12.1). Never the text of a message, which
  * may hold anything.
  */
-function summaryLine(given: string, params: Params): string {
+function summaryLine(given: string, params: Params, admittedSideChat: boolean): string {
 	const method = loggedMethod(given);
 	if (DEVICE_FAULT !== undefined && method === DEVICE_FAULT) throw new Error("PI2_DEVICE_FAULT: the log line");
 	const title = typeof params.id === "number" ? names?.conversation(params.id) : undefined;
-	const project = typeof params.projectId === "string" ? names?.project(params.projectId) : undefined;
+	const project = typeof params.projectId === "string" && (method !== "sideChat.open" || admittedSideChat) ? names?.project(params.projectId) : undefined;
 	// A conversation not named yet has an empty title: it is left out, as one not found is.
 	const inConversation = title === undefined || title === "" ? "" : ` in “${title}”`;
 	// A `list` given to `work.*` or `github.*` (projects.md 15.6, T10; iphone.md 4.6): the line names the project and the
@@ -1200,7 +1204,27 @@ function summaryLine(given: string, params: Params): string {
 	const list = (method.startsWith("work.") || method.startsWith("github.")) && params.list !== undefined ? listNamed(params.list) : undefined;
 	const inProject =
 		list !== undefined ? ` (${params.projectId === undefined ? "" : `${projectNamed(params.projectId)}, `}${list})` : project === undefined || project === "" ? "" : ` (${project})`;
+	// Refusals at the door never look up a side chat's project. Only admitted requests get these lines.
+	if (admittedSideChat && typeof params.id === "number") {
+		const name = names?.sideChat?.(params.id);
+		const inSideProject = name ? ` (${name})` : "";
+		const sideLines: Record<string, () => string> = {
+			submit: () => `Asked the side chat${inSideProject}`,
+			continue: () => `Continued the side chat${inSideProject}`,
+			abort: () => `Stopped the side chat${inSideProject}`,
+			"conversation.archive": () => `Put away the side chat${inSideProject}`,
+			"conversation.configure": () => {
+				const model = params.model as Params | undefined;
+				const choices = [];
+				if (model !== undefined) choices.push(clip(logLine(`${said(model.provider)}/${said(model.modelId)}`), 60));
+				if (params.thinkingLevel !== undefined) choices.push(`thinking ${params.thinkingLevel === null ? "off" : said(params.thinkingLevel)}`);
+				return `Chose the side chats' model${inSideProject}${choices.length === 0 ? "" : `: ${choices.join(", ")}`}`;
+			},
+		};
+		if (Object.hasOwn(sideLines, method)) return clip(logLine(sideLines[method]!()), MAX_SUMMARY);
+	}
 	const lines: Record<string, () => string> = {
+		"sideChat.open": () => admittedSideChat ? `Opened the side chat${inProject}` : method,
 		submit: () => `Sent a message${inConversation}`,
 		continue: () => `Continued${inConversation}`,
 		abort: () => `Stopped${inConversation}`,
@@ -1518,12 +1542,14 @@ const COALESCE_MS = 60_000;
  * phone did not ask for (#1015's security read); and for a refusal the words of its why before the first number in
  * them. A refusal's words are the engine's own sentences, and one that carries a size (#924, #940: "this one has
  * 1.2 MB", "… 20,001 characters") is the same refusal whatever the size; a failure's are its handler's, which can
- * repeat what the phone sent, so the failures of one request about one thing are alike whatever they say. What was done
- * is never merged. Requests about other things are not merged: the split of a device's share bounds them.
+ * repeat what the phone sent, so such failures of one request about one thing are alike whatever they say. Fixed
+ * GitHub and Work reasons stay distinct: a refusal before a write and a failure after it must not share a reason.
+ * What was done is never merged. Requests about other things are not merged: the split of a device's share bounds them.
  */
 function mergedBy(entry: DeviceLogEntry): string | undefined {
 	if (entry.outcome === "done") return undefined;
-	const kind = entry.outcome === "failed" ? null : (entry.why ?? "").replace(/[0-9][\s\S]*$/, "");
+	const why = entry.why ?? "";
+	const kind = entry.outcome === "failed" ? (hasGithubLogWhy(entry.method) && GITHUB_FIXED_REASONS.has(why) ? why : null) : why.replace(/[0-9][\s\S]*$/, "");
 	return JSON.stringify([entry.device, entry.path, entry.method, entry.outcome, entry.summary, kind]);
 }
 
@@ -1730,12 +1756,40 @@ export function shownToTheDevice(entry: DeviceLogEntry): boolean {
 	return entry.presence;
 }
 
+/** The fixed reasons the live GitHub and Work rows answer, and the only ones their stored replies may expose (#1445). */
+export const GITHUB_TROUBLE = {
+	rate_limited: "GitHub's rate limit is reached for your Mac's sign-in. Try again later.",
+	signed_out: "Your Mac is not signed in to GitHub. Sign in on the Mac, then try again.",
+	unreachable: "Your Mac cannot reach GitHub now. Try again later.",
+	unclear: "GitHub did not answer your Mac clearly. Try again.",
+	refused: "GitHub did not give your Mac this issue or pull request. Look on the Mac for why.",
+	listRefused: "GitHub did not give your Mac this list. Look on the Mac for why.",
+	changeRefused: "GitHub refused this change. Look on the Mac for why.",
+	closed: "This pull request is closed. It cannot be merged.",
+	conflicting: "This pull request conflicts with its base branch. Resolve the conflicts before merging.",
+	unknownWrite: "pi² could not tell whether GitHub took this change. Look at the repository before trying again.",
+	worktree: "No worktree could be made for the sub-chat, so nothing was handed over. Look on the Mac for why.",
+} as const;
+
+export const GITHUB_LIST_ROWS: ReadonlySet<string> = new Set(["github.refresh", "work.list"]);
+export const GITHUB_CHANGE_ROWS: ReadonlySet<string> = new Set(["github.attach", "github.merge", "github.sendBack", "work.create", "work.act"]);
+const GITHUB_FIXED_REASONS: ReadonlySet<string> = new Set(Object.values(GITHUB_TROUBLE));
+
+function hasGithubLogWhy(method: string): boolean {
+	return GITHUB_CHANGE_ROWS.has(method) || GITHUB_LIST_ROWS.has(method) || method === "github.diff" || method === "github.show" || method === "github.settle";
+}
+
+function githubLogWhy(method: string, why: string): string {
+	return !hasGithubLogWhy(method) || GITHUB_FIXED_REASONS.has(why) ? why : "Look on the Mac for why.";
+}
+
 /**
  * A device's own entries as the device itself is shown them (#1363): those `shownToTheDevice` keeps, each with a summary
  * the engine can vouch for, never the stored one, which an entry written before #1313 can hold an open side chat's
  * title in: an entry of its own the summary its kind has with nothing named ("Paired", "Attached"), and a request its
- * method's name, which the phone puts in words. A request keeps its `why`, the words the device was answered; an entry
- * of the engine's own has none.
+ * method's name, which the phone puts in words. A request keeps its `why`, except that a failed GitHub or Work entry
+ * may have an old command diagnostic: those keep an exact fixed sentence or point to the Mac. Refusals before the
+ * handler ran keep the engine's words. An entry of the engine's own has none.
  */
 export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
 	const shown: DeviceLogEntry[] = [];
@@ -1744,7 +1798,10 @@ export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
 		if (LOG_OWN.has(entry.method) && entry.method !== "unknown") {
 			const { why: _, ...rest } = entry;
 			shown.push({ ...rest, summary: summarize(entry.method, {}) });
-		} else shown.push({ ...entry, summary: loggedMethod(entry.method) });
+		} else {
+			const { why, ...rest } = entry;
+			shown.push({ ...rest, summary: loggedMethod(entry.method), ...(why === undefined ? {} : { why: entry.outcome === "failed" ? githubLogWhy(entry.method, why) : why }) });
+		}
 	}
 	return shown;
 }

@@ -52,9 +52,10 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
-import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
+import { deviceSideChatAllowed, deviceSideChatRefusal, isLegacySideChatId, isOpenSideChatId } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
-import { GhError } from "./github.ts";
+import { GhError, GhOutputError, MergeBlocked, trackGithubWrites, UnknownWrite } from "./github.ts";
+import { AssignmentWorktreeError } from "./work.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
 	checkRequestItem,
@@ -71,6 +72,9 @@ import {
 	deviceLeft,
 	devicesState,
 	fromBase64url,
+	GITHUB_CHANGE_ROWS,
+	GITHUB_LIST_ROWS,
+	GITHUB_TROUBLE,
 	helperReported,
 	helperWant,
 	relayHeard,
@@ -955,20 +959,26 @@ function hideSideChatLimits(fields: Record<string, unknown>): void {
 	fields.notices = fields.notices.flatMap((notice: unknown) => {
 		const one = recordOf(notice);
 		if (typeof one?.id !== "string" || !Array.isArray(one.runs)) return [];
-		const visible = deviceLimitNotice(one as LimitNotice, isOpenSideChatId);
+		const visible = deviceLimitNotice(one as LimitNotice, hideSideChatId);
 		return visible === undefined ? [] : [visible];
 	});
 }
 
+function hideLegacySideChatArchive(fields: Record<string, unknown>): void {
+	if (Array.isArray(fields.archived)) fields.archived = fields.archived.filter((row: unknown) => !isLegacySideChatId(recordOf(row)?.id));
+}
+
+const hideSideChatId = (id: unknown) => isOpenSideChatId(id) || isLegacySideChatId(id);
+
 function hideSideChatBranches(fields: Record<string, unknown>): void {
 	const conversations = recordOf(fields.conversations);
 	if (conversations === undefined) return;
-	for (const id of Object.keys(conversations)) if (isOpenSideChatId(Number(id))) delete conversations[id];
+	for (const id of Object.keys(conversations)) if (hideSideChatId(Number(id))) delete conversations[id];
 }
 
 function hideSideChatRecovery(fields: Record<string, unknown>): void {
 	const recovery = recordOf(fields.recovery);
-	if (Array.isArray(recovery?.conversations)) recovery.conversations = recovery.conversations.filter((row: unknown) => !isOpenSideChatId(recordOf(row)?.id));
+	if (Array.isArray(recovery?.conversations)) recovery.conversations = recovery.conversations.filter((row: unknown) => !hideSideChatId(recordOf(row)?.id));
 }
 
 /** When a line could not be made fit for a device, said in engine.log at most once a minute. */
@@ -996,6 +1006,7 @@ export function forDevice(line: string): string | null {
 			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
 			teamsFieldsForDevice(fields);
 			if (fields.event === "providers") endpointsByName(fields);
+			else if (fields.event === "library") hideLegacySideChatArchive(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
 			else if (fields.event === "branches") hideSideChatBranches(fields);
 			else if (fields.event === "recovery") hideSideChatRecovery(fields);
@@ -1342,18 +1353,6 @@ function loggedSpent(device: string, now = Date.now()): void {
 }
 
 /**
- * What a device is told of GitHub's trouble on the Mac, by its kind (#1363's security read): fixed words a person can act
- * on, never what `gh` said, which can name an address or a path of the Mac. The Mac's app and engine.log keep `gh`'s own.
- */
-export const GITHUB_TROUBLE: Readonly<Record<string, string>> = {
-	rate_limited: "GitHub's rate limit is reached for your Mac's sign-in. Try again later.",
-	signed_out: "Your Mac is not signed in to GitHub. Sign in on the Mac, then try again.",
-	unreachable: "Your Mac cannot reach GitHub now. Try again later.",
-	unclear: "GitHub did not answer your Mac clearly. Try again.",
-	refused: "GitHub did not give your Mac this issue or pull request. Look on the Mac for why.",
-};
-
-/**
  * The refusals of a device's `github.show` passed on as they are, by an explicit list (#1363's security read): those
  * the handler words for what the phone sent (a number that is not one, a project unknown or with no repository, an
  * issue or pull request GitHub does not have), and remote.ts's own for its budget. Nothing in them is what gh printed.
@@ -1377,7 +1376,32 @@ function githubShowRefusal(error: unknown): { error: string } {
 	const own = message === TOO_MANY_GITHUB_READS || message === GITHUB_READ_UNDER_WAY || GITHUB_SHOW_OWN_WORDS.some((words) => words.test(message));
 	if (own && !(error instanceof GhError)) return { error: message };
 	log("remote: a device's github.show failed:", message);
-	return { error: (error instanceof GhError ? GITHUB_TROUBLE[error.kind] : undefined) ?? GITHUB_TROUBLE.unclear! };
+	return { error: error instanceof GhError ? GITHUB_TROUBLE[error.kind] : GITHUB_TROUBLE.unclear };
+}
+
+/** Once a write may have started, even a refused read-back or later step must not invite a repeat. */
+function githubRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined): { error: string } | undefined {
+	const change = GITHUB_CHANGE_ROWS.has(method);
+	const list = GITHUB_LIST_ROWS.has(method);
+	if (!change && !list && method !== "github.diff") return undefined;
+	if (error instanceof UnknownWrite || (change && writeStarted !== false)) {
+		const detail = error instanceof UnknownWrite && error.cause instanceof Error ? error.cause : error;
+		log("remote: a device's GitHub write could not be confirmed:", method, detail instanceof Error ? detail.message : detail);
+		return { error: GITHUB_TROUBLE.unknownWrite };
+	}
+	if (!(error instanceof Error)) return undefined;
+	if (error instanceof MergeBlocked) return { error: GITHUB_TROUBLE[error.kind] };
+	if (error instanceof AssignmentWorktreeError) {
+		log("remote: a device's worktree could not be made:", error.message);
+		return { error: GITHUB_TROUBLE.worktree };
+	}
+	// Merge and attach keep their existing words for the Mac, with the command failure as their cause.
+	const command = error instanceof GhError || error instanceof GhOutputError ? error : error.cause;
+	if (!(command instanceof GhError || command instanceof GhOutputError)) return undefined;
+	// readListing logs its own failure once, even when several refresh or list requests share the read.
+	if (!list) log("remote: a device's GitHub request failed:", method, error.message);
+	const kind = command instanceof GhError ? command.kind : "unclear";
+	return { error: kind === "refused" && change ? GITHUB_TROUBLE.changeRefused : kind === "refused" && list ? GITHUB_TROUBLE.listRefused : GITHUB_TROUBLE[kind] };
 }
 
 /** The `github` event for a device: each project's trouble in GITHUB_TROUBLE's words by its state, never `gh`'s own. */
@@ -1387,7 +1411,8 @@ function githubTroubleInWords(fields: Record<string, unknown>): void {
 	for (const project of Object.values(projects)) {
 		const listed = recordOf(project);
 		if (listed === undefined || listed.error == null) continue;
-		listed.error = GITHUB_TROUBLE[String(listed.state)] ?? GITHUB_TROUBLE.unclear!;
+		const state = listed.state;
+		listed.error = state === "rate_limited" || state === "signed_out" || state === "unreachable" ? GITHUB_TROUBLE[state] : GITHUB_TROUBLE.unclear;
 	}
 }
 
@@ -1456,16 +1481,12 @@ export function githubExtraPages(result: unknown): number {
 	return Math.min(extra, GITHUB_READS_PER_MINUTE);
 }
 
-/** How long a failed read is taken to have paged for each request it is charged for beyond its first: two seconds. */
-const FAILED_READ_PAGE_MS = 2_000;
+/** How long a read is taken to have paged for each request it is charged for beyond its first: two seconds. */
+const READ_PAGE_MS = 2_000;
 
-/**
- * What a device's `github.show` that failed is charged beyond the one read it was counted for, with no answer to count
- * pages from (#1363's security read): one for each whole two seconds it ran, at most a whole window, so that a read that
- * paged through a long item and then failed is not free. An estimate that only ever makes the budget stricter.
- */
-export function githubFailedPages(ms: number): number {
-	return Math.min(Math.max(0, Math.floor(ms / FAILED_READ_PAGE_MS)), GITHUB_READS_PER_MINUTE);
+/** Extra pages estimated by time, even on success: the returned lists leave out some of what gh reads. */
+export function githubElapsedPages(ms: number): number {
+	return Math.min(Math.max(0, Math.floor(ms / READ_PAGE_MS)), GITHUB_READS_PER_MINUTE);
 }
 
 /** What a device is told of a `github.show` while another of its own is still being read. */
@@ -1476,22 +1497,22 @@ const githubReading = new Set<string>();
 /**
  * A device's `github.show`, `read`, once it was counted (`githubReadCounted`), and then charged (#1363's security read):
  * one at a time for a device, across its sessions, a second refused at once in GITHUB_READ_UNDER_WAY's words (counted
- * as one read); once read, for the pages its answer shows it cost (`githubExtraPages`); failed, for how long it ran
- * (`githubFailedPages`). A read under way cannot be stopped part way, so with the three together the most a device
- * makes the Mac ask of GitHub in a minute is the window's 30 reads and the one read that overran it.
+ * as one read); once it comes back, for the larger of the extra pages its answer shows (`githubExtraPages`) and an
+ * estimate by time (`githubElapsedPages`). This is not a bound on GitHub requests: each read runs to its end and the
+ * answer omits some of what gh read.
  */
-async function githubShowFor<T>(device: string, read: () => Promise<T>): Promise<T> {
+export async function githubShowFor<T>(device: string, read: () => Promise<T>, now = () => performance.now()): Promise<T> {
 	if (githubReading.has(device)) throw new Error(GITHUB_READ_UNDER_WAY);
 	githubReading.add(device);
-	const began = performance.now();
+	const began = now();
+	let pages = 0;
 	try {
 		const result = await read();
-		githubPagesCharged(device, githubExtraPages(result));
+		pages = githubExtraPages(result);
 		return result;
-	} catch (error) {
-		githubPagesCharged(device, githubFailedPages(performance.now() - began));
-		throw error;
 	} finally {
+		const ended = now();
+		githubPagesCharged(device, Math.max(pages, githubElapsedPages(ended - began)), ended);
 		githubReading.delete(device);
 	}
 }
@@ -1563,7 +1584,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	// A typed text over 1 MB first (#924), and any other text over its bound (#940), measured in place: nothing below
 	// reads or copies it before it is refused.
 	const tooLong = typedRefusal(method, params as Params);
-	const gate = { path, approvalSwitch, approvalHidden };
+	const gate = {
+		path, approvalSwitch, approvalHidden,
+		sideChatModel: (given: Params) => isOpenSideChatId(given.id) && !isLegacySideChatId(given.id) && deviceSideChatAllowed("conversation.configure", given, path),
+	};
 	const answer = tooLong === null ? deviceMay(method, params as Params, gate) : "no";
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
 	// A request refused for its text is summarized by its method alone: a summary reads the title, path or folder it
@@ -1595,8 +1619,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		return true;
 	};
 	if (refuseGone()) return "refused";
-	// An absent conversation and an open side chat look alike on both paths and in the device's log.
-	const unavailable = await deviceSideChatRefusal(method, params as Params, () => deviceHolds(deviceId) === null);
+	// A side chat the device cannot reach looks absent on both paths and in the device's log.
+	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null);
 	if (refuseGone()) return "refused";
 	if (unavailable !== undefined) {
 		answerOnce({ error: unavailable });
@@ -1624,15 +1648,6 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 	}
 	const logged = deviceLogged(method, params as Params);
-	const summary = requestSummary();
-	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
-	const widens = answer === "face";
-	const writeLog = (outcome: "done" | "failed", why?: string) =>
-		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
-			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
-		);
-	// deviceHolds just checked that the device is still paired.
-	const device = pairedDevice(deviceId)!;
 	// No more than LOGGED_PER_MINUTE requests the log records, a minute (#1088).
 	if (logged) {
 		if (!loggedRoom(deviceId)) {
@@ -1642,17 +1657,38 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 		loggedSpent(deviceId);
 	}
+	const sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
+	if (sideChat && method === "conversation.configure" && params.model !== undefined) {
+		const unoffered = await modelRefusal(deviceId, params);
+		if (refuseGone()) return "refused";
+		if (unoffered !== undefined) {
+			answerOnce({ error: unoffered });
+			record("refused", unoffered);
+			return "refused";
+		}
+	}
+	const summary = logged ? summarize(requestLogged(method), params, sideChat || method === "sideChat.open") : "";
+	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
+	const widens = answer === "face";
+	const writeLog = (outcome: "done" | "failed", why?: string) =>
+		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
+			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
+		);
+	// deviceHolds just checked that the device is still paired.
+	const device = pairedDevice(deviceId)!;
 	// Tell me when it answers (7): waited for from before the run the message starts, which may end before it is answered.
 	const conversation = (params as Params).id;
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
 	if (tellMe) pushes?.answerWanted(device.id, conversation);
+	const writeAttempt = GITHUB_CHANGE_ROWS.has(method) ? { started: false } : undefined;
 	try {
 		// An issue or pull request read whole runs gh, a request to GitHub: a device's are counted, as its files shown are (#1363).
 		if (method === "github.show") githubReadCounted(deviceId);
 		// Called unbound, as takeRequest calls one (#1131): a handler's `this` is never the table of every request.
 		const handler = handlers[method]!;
 		// A device's read of an issue or pull request: one at a time, and charged for what it cost (#1363's security read).
-		const handled = method === "github.show" ? await githubShowFor(deviceId, () => handler(params as Params, client)) : await handler(params as Params, client);
+		const run = () => handler(params as Params, client);
+		const handled = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
 		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
 		const result = Object.hasOwn(ANSWERS_FOR_A_DEVICE, method) ? ANSWERS_FOR_A_DEVICE[method]!(handled) : handled;
 		if (logged) await writeLog("done");
@@ -1673,7 +1709,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = method === "github.show" ? githubShowRefusal(error) : refusal(error);
+		const refused = method === "github.show" ? githubShowRefusal(error) : githubRequestRefusal(method, error, writeAttempt?.started) ?? refusal(error);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
 		if (logged) await writeLog("failed", refused.error);
 		answerOnce(refused);

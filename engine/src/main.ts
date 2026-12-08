@@ -95,6 +95,7 @@ import { allProjects, inProject, type Project, PROJECT_ARCHIVED, PROJECT_DELETED
 import { orchestratorConversation, placeInput, refuseEarlier, tellOrchestrator } from "./orchestrator.ts";
 import {
 	chooseSideChatModel,
+	isLegacySideChat,
 	isOpenSideChat,
 	isSideChat,
 	isSubmissionId,
@@ -662,7 +663,11 @@ await wireDevices({
 	release: build !== null,
 	names: { conversation: (id) => {
 		const meta = library.conversations[String(id)];
-		return isOpenSideChat(meta) ? undefined : meta?.title;
+		return isOpenSideChat(meta) || isLegacySideChat(meta) ? undefined : meta?.title;
+	}, sideChat: (id) => {
+		const side = library.conversations[String(id)]?.sideChat;
+		const projects = allProjects();
+		return side !== undefined && Object.hasOwn(projects, side.projectId) ? projects[side.projectId]?.name : undefined;
 	}, project: (id) => {
 		// Its own key only: a name on Object's prototype (`constructor`) is no project.
 		const projects = allProjects();
@@ -1101,7 +1106,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 	// `backup`: whether the last backup did not finish, for Settings › Storage (backup.ts, #792). A device is told no path of
 	// the Mac's, and nothing of its upkeep (docs/iphone.md 5.7).
 	"engine.info": async (_params, client) =>
-		client.device !== undefined ? { build, pid: process.pid } : { build, main: engineMain, pid: process.pid, backup: backupStatus(home), presented: presentedStorage(home) },
+		client.device !== undefined ? { build, pid: process.pid, sideChat: 1 } : { build, main: engineMain, pid: process.pid, backup: backupStatus(home), presented: presentedStorage(home) },
 	// Whether this connection may act for the person (#504): the app asks once it has connected.
 	...mayAnswerRequests,
 	/** How late the engine's thread ran since the last time this was asked (lag.ts): for the load script. */
@@ -1333,7 +1338,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		if (side?.sideChat !== undefined) {
 			// Its model and thinking level alone, the project's from its next question (sidechat.ts, #1347); a run going
 			// finishes on its own (`followAgent`).
-			if (await chooseSideChatModel(id, side, params)) {
+			if (await chooseSideChatModel(id, side, params, client)) {
 				await takeModel(conv.id);
 				await syncTools(conv).catch((error) => log("could not update the tools of conversation", params.id, error instanceof Error ? error.message : ""));
 				followersChanged();
@@ -1487,8 +1492,10 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		refuseIfPutAway(params.id as number);
 		refuseInArchivedProject(params.id as number);
 		refuseEarlier(params.id as number);
-		refuseSideChatMessage(library.conversations[String(conv.id)]);
-		await sideChatReady(library.conversations[String(conv.id)]);
+		const meta = library.conversations[String(conv.id)];
+		refuseSideChatMessage(meta);
+		await sideChatReady(meta);
+		if (client.device !== undefined && meta?.sideChat !== undefined && overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
 		await takeSwitch(conv.id);
 		// A feature's gate on who it is from (`submitGate`), where one is given, in the commit that takes it.
 		const gate = await inputGate(client, conv.id as unknown as number, "continue");
