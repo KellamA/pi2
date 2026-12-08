@@ -232,9 +232,9 @@ async function delegateSiteIn(tx: Tx, projectId: string, parent: number, target:
 	const agents = (await tx.doc(Agents)).agents;
 	const own = agentOf(meta, agents);
 	const child = chat === undefined ? undefined : library[String(chat)];
-	if (meta === undefined || own === undefined || meta.parent !== undefined || (chat !== undefined && (child?.projectId !== projectId || agentOf(child, agents)?.id !== target))) throw new Error(PERMISSION_CHANGED);
-	const refused = await delegatePlacementRefusal(projectId, parent, own.id, target, chat, tx);
+	const refused = await delegatePlacementRefusal(projectId, parent, meta?.agentId, target, chat, tx);
 	if (refused !== undefined) throw new Error(refused);
+	if (meta === undefined || own === undefined || meta.parent !== undefined || (chat !== undefined && (child?.projectId !== projectId || agentOf(child, agents)?.id !== target))) throw new Error(PERMISSION_CHANGED);
 	const candidate = Object.hasOwn(agents, target) ? { [target]: agents[target]! } : {};
 	const scope = await delegateScope(projectId, own, candidate, parent, tx);
 	if (delegateTargets(own, candidate, parent, scope).length === 0) throw new Error(PERMISSION_CHANGED);
@@ -255,8 +255,7 @@ export async function checkDelegateIn(tx: Tx, parent: number, target: string, ch
 	if (gate === undefined) {
 		if (projectId !== undefined && await teamsOn(projectId, tx)) throw new Error(PERMISSION_CHANGED);
 		const agents = (await tx.doc(Agents)).agents;
-		const caller = agentOf(meta, agents)?.id;
-		const refused = await delegatePlacementRefusal(projectId, parent, caller, target, chat, tx);
+		const refused = await delegatePlacementRefusal(projectId, parent, meta?.agentId, target, chat, tx);
 		if (refused !== undefined) throw new Error(refused);
 		const child = chat === undefined ? undefined : agentOf(library[String(chat)], agents);
 		if (child?.projectId !== undefined && child.id !== target && await unavailableTeamPlacement(child.projectId, child.id, tx)) throw new Error(PERMISSION_CHANGED);

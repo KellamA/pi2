@@ -13,6 +13,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 import { AGENT_IN_FOLDER, type DelegateScope, delegateTargets, TEMPLATE_DELETED } from "../src/projectagents.ts";
 import { PROJECT_ARCHIVED } from "../src/projects.ts";
@@ -327,6 +328,27 @@ try {
 	assert.match(await client.answer(atlas, "/delegate Forge: no question"), /You said: "no question"/);
 	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { startAgents: true } } });
 	step("with startAgents off, delegate asks before each start, new or continued");
+
+	// A flat project's approval does not keep an idle target offered after another conversation removes it.
+	const db = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try {
+		assert.equal(db.prepare("SELECT id FROM documents WHERE kind = ?").get(JSON.stringify("pi2.teams")), undefined);
+	} finally { db.close(); }
+	await client.call("agents.save", { agent: { ...client.agent(atlasCopyId), delegates: [scout, passing] } });
+	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { startAgents: false } } });
+	item = await asked(own, "/delegate Passing: Removed while asking");
+	assert.equal(item.question, "Start a new sub-chat with Passing.");
+	await client.answer(made.conversation, `/tools ${JSON.stringify([{ name: "project_agents", arguments: { action: "remove", agent: "Passing" } }])}`);
+	assert.match(client.result(made.conversation, "project_agents").text, /^Removed the agent Passing:/);
+	const beforeRemovalApproval = subChats();
+	await client.call("inbox.decide", { id: item.id, decision: "once" });
+	const result = await client.until("the approved call's result", () => {
+		const last = client.result(own, "delegate");
+		return client.conversations.get(own)?.state?.busy === false && last !== undefined && !last.text.includes('You said: "again"') ? last : undefined;
+	});
+	assert.deepEqual({ text: result.text, children: subChats() }, { text: 'Unknown agent "Passing". Available: Researcher.', children: beforeRemovalApproval });
+	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { startAgents: true } } });
+	step("a flat project's delegate refuses a target removed while its approval waits, making no child");
 
 	// ---- An archived project
 

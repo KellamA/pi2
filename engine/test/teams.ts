@@ -2372,6 +2372,7 @@ import { join } from "node:path";
 import { FEATURES } from ${source("features.ts")};
 import { pinTeamIn, putMember, putTeam, storedTeamIn, teamRecord, Teams, wireWatcher } from ${source("teams.ts")};
 import { wireProjectSpend } from ${source("projectlimits.ts")};
+import { removeAgentIn } from ${source("projectagents.ts")};
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
 import { Agents, Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
@@ -2389,6 +2390,7 @@ FEATURES.push((host, engine) => {
 		makeAgain: async ({ teamId }) => commit((tx) => makeLeadConversation(tx, teamId)),
 		set: async ({ teamId, fields, unset = [] }) => { await commit(async (tx) => { const team = { ...(await storedTeamIn(tx, teamId)), ...fields }; for (const key of unset) delete team[key]; await putTeam(tx, team); }); return null; },
 		member: async ({ projectId, agentId, teamId }) => { await commit((tx) => putMember(tx, projectId, agentId, teamId)); return null; },
+		removeAgent: async ({ agentId }) => { await commit((tx) => removeAgentIn(tx, agentId)); return null; },
 		subChat: async ({ parent, agentId }) => {
 			const agent = host.agent(agentId);
 			const change = await host.agentChange(agent, { subChat: true });
@@ -2927,6 +2929,9 @@ FEATURES.push((host, engine) => {
 		await app.open(local);
 		const { id: own } = await app.call("conversation.create", { agentId: ownWorker });
 		await app.open(own);
+		const { id: retainedCaller } = await app.call("conversation.create", { agentId: ownWorker });
+		await app.open(retainedCaller);
+		const ownedTopChild = await op("subChat", { parent: retainedCaller, agentId: flatAgent });
 		const switchTo = (value: boolean) => op("set", { teamId: shopTeam, fields: { withoutAsking: allOn({ startAgents: value, passLimits: false }) } });
 		const approvals = () => app.events.inbox?.items?.find((item: any) => item.conversationId === local && item.projectSwitch === "startAgents");
 		const approve = (item: any) => app.call("inbox.decide", { id: item.id, decision: "once" });
@@ -3030,6 +3035,11 @@ FEATURES.push((host, engine) => {
 		await check("after the last team is removed, its retained caller is offered no targets", async () => {
 			const section = await app.answer(own, "/system agents");
 			assert.doesNotMatch(section, /- (Builder|Flatty):/);
+		});
+		await check("after the last team is removed, its removed caller cannot continue its own top-team child", async () => {
+			await op("removeAgent", { agentId: ownWorker });
+			const [result] = await app.tools(retainedCaller, `/continue ${ownedTopChild}: Continue from removed caller`);
+			assert.match(result.text, /The project's permission changed/);
 		});
 		await check("after the last team is removed, a child of its retained agent cannot be continued", async () => {
 			const [result] = await app.tools(root, `/continue ${flatChild}: Continue after removal`);
