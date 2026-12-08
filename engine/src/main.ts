@@ -116,6 +116,7 @@ import { conversationSpend, dayKey, noSpend, spendingProject } from "./projectsp
 import { delegateTargets } from "./projectagents.ts";
 import { syncWorkForInput } from "./work.ts";
 import { pinTeamIn, teamOf, teamsOnFrom } from "./teams.ts";
+import { markStorageCommits } from "./storagecommit.ts";
 import { engineBuild, ignoredLine, ignoredTestSwitches, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 const namedHome = process.env.PI2_HOME;
@@ -523,7 +524,7 @@ async function inputGate(client: Client | undefined, id: number, kind: "submit" 
 	};
 }
 
-const storage = await openNodeSqliteStorage(join(home, "session.sqlite"));
+const storage = markStorageCommits(await openNodeSqliteStorage(join(home, "session.sqlite")), log);
 const harness = await Harness.open(
 	storage,
 	{

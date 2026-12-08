@@ -75,6 +75,7 @@ import {
 	GITHUB_CHANGE_ROWS,
 	GITHUB_LIST_ROWS,
 	GITHUB_TROUBLE,
+	STORAGE_COMMIT_FAILED,
 	helperReported,
 	helperWant,
 	relayHeard,
@@ -113,6 +114,7 @@ import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
 import type { Params } from "./requests.ts";
 import { refusal } from "./requesterror.ts";
+import { isStorageCommitFailure } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
 import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
 import { type DeviceTarget, deviceSees } from "./teams.ts";
@@ -1550,6 +1552,15 @@ function githubRequestRefusal(method: string, error: unknown, writeStarted: bool
 	return { error: kind === "refused" && change ? GITHUB_TROUBLE.changeRefused : kind === "refused" && list ? GITHUB_TROUBLE.listRefused : GITHUB_TROUBLE[kind] };
 }
 
+/** The one refusal used for a device handler's reply, mailbox receipt and log. */
+export function deviceRequestRefusal(method: string, error: unknown, writeStarted: boolean | undefined): ReturnType<typeof refusal> {
+	// A local save may have failed after GitHub took the change; do not invite a repeat in that case.
+	const github = githubRequestRefusal(method, error, writeStarted);
+	if (github !== undefined) return github;
+	if (isStorageCommitFailure(error)) return { error: STORAGE_COMMIT_FAILED };
+	return method === "github.show" ? githubShowRefusal(error) : refusal(error);
+}
+
 /** The `github` event for a device: each project's trouble in GITHUB_TROUBLE's words by its state, never `gh`'s own. */
 function githubTroubleInWords(fields: Record<string, unknown>): void {
 	const projects = recordOf(fields.projects);
@@ -1870,7 +1881,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			faultAfterAnswer(device.id, path, method, error);
 			return "done";
 		}
-		const refused = method === "github.show" ? githubShowRefusal(error) : githubRequestRefusal(method, error, writeAttempt?.started) ?? refusal(error);
+		const refused = deviceRequestRefusal(method, error, writeAttempt?.started);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
 		if (logged) await writeLog("failed", refused.error);
 		answerOnce(refused);

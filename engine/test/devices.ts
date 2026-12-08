@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, generateKeyPairSync, type KeyObject, randomBytes, randomUUID, sign } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer, type Socket } from "node:net";
 import { tmpdir, totalmem } from "node:os";
@@ -73,7 +73,8 @@ import { forTheHelper } from "../src/answers.ts";
 import { deviceConversationParams } from "../src/answers.ts";
 import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
-import { deviceLine, helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
+import { deviceLine, deviceRequestRefusal, helperRequests, LOGGED_PER_MINUTE, stopRemote, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
+import { markStorageCommits } from "../src/storagecommit.ts";
 import { DeviceNonces, ofRecord, owedAtRelay } from "../src/devices.ts";
 import { helperWant, INVISIBLE_NON_JOINERS, joiningType, KIND_KEPT, OWED_LONGEST_WAIT_MS, OWED_TRY_MS, owedTry, readsOtherwise } from "../src/devices.ts";
 import { OWED_TIMER_FLOOR_MS, owedTimerDelay, reachHidden } from "../src/remote.ts";
@@ -4022,6 +4023,124 @@ class App extends EngineClient {
 	}
 	notice(kind: string, after = 0): Promise<any> {
 		return this.until(`a notice of ${kind}`, () => this.devicesEvents.slice(after).find((event) => event.notice?.kind === kind)?.notice);
+	}
+}
+
+// #1496: the request's SQLite commit fails, not the nonce or log commit. Durable latches a failed store, so the
+// stand-in handlers write to a second real SQLite store and leave the devices' harness able to write and read the log.
+const storageRefusalFailures: string[] = [];
+{
+	const folder = mkdtempSync(join(work, "storage-refusal-"));
+	const path = join(folder, "engine.log");
+	const log = (...parts: unknown[]) => appendFileSync(path, `${parts.join(" ")}\n`);
+	writeFileSync(path, "");
+	const harness = await Harness.open(markStorageCommits(await openNodeSqliteStorage(join(folder, "session.sqlite")), log), { registry: createRegistry(), models: createModels() }, context);
+	const phone = new Phone("Storage check iPhone");
+	phone.id = `dev_${b64url(randomBytes(16))}`;
+	const pairing = b64url(randomBytes(16));
+	const savedHooks = { ...remoteHooks };
+	const standby = process.env.PI2_REMOTE_STAND_IN;
+	const engineWords = "That conversation is not open";
+	const saveWords = "Your Mac could not save this. Look on the Mac for why.";
+	const requestStore = (id: string) => join(folder, `request-${id}.sqlite`);
+	const diagnostic = (id: string) => `The test store could not write ${requestStore(id)}`;
+	const failSave = async (id: string) => {
+		const file = requestStore(id);
+		const storage = await openNodeSqliteStorage(file);
+		const edits = await Harness.open(markStorageCommits(storage, log), { registry: createRegistry(), models: createModels() }, context);
+		try {
+			using db = new DatabaseSync(file);
+			db.exec(`CREATE TRIGGER fail_save BEFORE INSERT ON document_revisions BEGIN SELECT RAISE(ABORT, '${diagnostic(id).replaceAll("'", "''")}'); END`);
+			await edits.commit(async (tx) => { (await tx.doc(Devices)).pairing = pairing; }, context);
+			assert.fail("the request's SQLite write did not fail");
+		} finally {
+			await edits.close(context);
+		}
+	};
+	try {
+		await harness.commit(async (tx) => {
+			const doc = await tx.doc(Devices);
+			Object.assign(doc, { pairing, relay: "ws://127.0.0.1:9/v1" });
+			doc.remote = { ...doc.remote, preview: true, on: true };
+			doc.devices.push({ id: phone.id, ...phone.description(), pendingPresenceKey: null, attestKeyId: phone.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null });
+		}, context);
+		await wireDevices({ harness, context, log, release: false, names: { conversation: () => undefined, project: () => undefined } });
+		process.env.PI2_REMOTE_STAND_IN = standIn;
+		wireRemote({ log, bundle: null, handlers: {
+			...deviceRequests,
+			"github.attach": async () => failSave("session"),
+			"inbox.answer": async () => failSave("mailbox"),
+			abort: async () => harness.commit(async (tx) => {
+				await tx.doc(Devices);
+				throw new Error(engineWords);
+			}, context),
+		}, greet: () => {}, drop: (client) => { liveClients.delete(client); }, approvalSwitch: () => null, approvalHidden: () => false });
+		const remote = await nextRemote(1);
+		await until("the storage fixture's helper said hello", () => remoteHooks.helper().running);
+		const challenge = (await remote.call("remote.attachBegin")).result.challenge;
+		const binding = randomBytes(32);
+		const { session } = (await remote.call("remote.attach", { attach: phone.attach({ pairing, challenge, binding }), binding: b64url(binding), path: "relay" })).result;
+		const ask = (method: string, params?: Record<string, unknown>) => remote.inSession(session, method, params);
+		const leave = async (method: string, params: Record<string, unknown>) => {
+			const item = phone.item(pairing, method, params);
+			const nonce = JSON.parse(item.signed).nonce;
+			const from = remote.events.length;
+			assert.deepEqual((await remote.call("remote.mailboxIn", { device: phone.id, id: nonce, item })).result, { taken: true, outcome: "failed" });
+			const receipt = await remote.event("mailboxOut", from);
+			assert.equal(receipt.item.body.nonce, nonce);
+			return receipt.item.body;
+		};
+		const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } satisfies Client;
+		const logRows = async (method: string, path: DevicePath) => {
+			await flushDeviceLog();
+			const stored = (await deviceRequests["devices.log"]!({ device: phone.id }, mac) as { entries: DeviceLogEntry[] }).entries;
+			const first = (await ask("devices.self")).result.log as DeviceLogEntry[];
+			const page = (await ask("devices.selfLog")).result.entries as DeviceLogEntry[];
+			return [stored, first, page].map((entries) => entries.find((entry) => entry.method === method && entry.path === path && entry.outcome === "failed"));
+		};
+		for (const route of ["session", "mailbox"] as const) {
+			const what = `${route}: a failed commit keeps only the fixed reason in the answer and devices' log, and keeps the storage diagnostic in engine.log`;
+			try {
+				// Attach has not started a GitHub write, and its log also goes through the GitHub-specific phone projection.
+				const [method, answer] = route === "session"
+					? ["github.attach", await ask("github.attach", { projectId: "storage-check", repository: "example/storage-check" })]
+					: ["inbox.answer", await leave("inbox.answer", { id: route, text: "An answer from the phone" })];
+				const rows = await logRows(method, route === "session" ? "relay" : route);
+				const reasons = [answer.error ?? answer.why, ...rows.map((entry) => entry?.why)];
+				assert.deepEqual(reasons, Array(4).fill(saveWords), "answer or receipt, stored why, devices.self and devices.selfLog (no diagnostic or data path)");
+				const exposed = JSON.stringify([answer, ...rows]);
+				assert.ok(!exposed.includes(folder) && !exposed.includes(diagnostic(route)));
+				assert.ok(readFileSync(path, "utf8").includes(diagnostic(route)), "engine.log keeps the storage diagnostic and its path");
+				step(what);
+			} catch (error) {
+				// Either regression must be reported even if the other fails, and the suite still runs to its end.
+				storageRefusalFailures.push(what);
+				console.error(`not ok  ${what}`, error);
+			}
+		}
+		const params = { id: "not open" };
+		assert.equal((await ask("abort", params)).error, engineWords);
+		assert.equal((await leave("abort", params)).why, engineWords);
+		for (const path of ["relay", "mailbox"] as const) {
+			assert.deepEqual((await logRows("abort", path)).map((entry) => entry?.why), Array(3).fill(engineWords));
+		}
+		step("an ordinary engine refusal from inside a commit's edit keeps its own words in the reply, receipt and both phone log views");
+		await assert.rejects(failSave("mac"), (error: Error) => {
+			assert.equal(error.message, diagnostic("mac"), "the same commit's error reaching the Mac keeps the original words");
+			assert.deepEqual(deviceRequestRefusal("github.sendBack", error, true), {
+				error: "pi² could not tell whether GitHub took this change. Look at the repository before trying again.",
+			});
+			return true;
+		});
+		step("a failed commit keeps its original error on the Mac, and the GitHub write-started mark still says the outcome is unknown");
+	} finally {
+		stopRemote();
+		if (standby === undefined) delete process.env.PI2_REMOTE_STAND_IN;
+		else process.env.PI2_REMOTE_STAND_IN = standby;
+		await until("the storage fixture's helper closed", () => remotes[0]?.closed);
+		remotes.length = 0;
+		Object.assign(remoteHooks, savedHooks);
+		await harness.close(context);
 	}
 }
 
@@ -8430,3 +8549,4 @@ try {
 	server.close();
 }
 assert.deepEqual(sideChatFailures, [], "the side chat and log checks above");
+assert.deepEqual(storageRefusalFailures, [], "the device storage refusal checks above");
