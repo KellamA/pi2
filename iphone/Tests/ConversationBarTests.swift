@@ -622,8 +622,73 @@ struct ConversationBarTests {
         #expect((object["items"] as? [Any])?.isEmpty == false)
 
         // What the demo does not do is said, not done.
-        #expect(await bar.summarise()?.hasPrefix("Not summarised. The demo does not do conversation.compact") == true)
+        #expect(await bar.freshContext(note: "")?.hasPrefix("Not started afresh. The demo does not do conversation.reset") == true)
+    }
 
+    // MARK: The banners, as the Mac sends them
+
+    private func bannerRequest(
+        _ method: String, params: [String: Any],
+        send: (ConversationChannelRequests) async -> String?,
+        seed: (DemoWorld) -> Void, check: (DemoWorld) throws -> Void
+    ) async throws {
+        let wire = BarRecordingTransport()
+        let session = try await connected(wire)
+        var attached = true
+        let asked = ConversationChannelRequests(session: session, attachedNow: { attached })
+        #expect(await send(asked) == nil)
+        attached = false // The session mirror still says connected, but the channel would hold the request.
+        #expect(await send(asked) == ConversationChannelRequests.notOnItsConnection)
+        let request = try #require(wire.sent.first)
+        #expect(wire.sent.map(\.method) == [method])
+        #expect(NSDictionary(dictionary: request.params).isEqual(to: ["id": 338].merging(params) { _, value in value }))
+
+        let demo = try #require(DemoTransport.recorded())
+        let demoSession = try await connected(demo, as: .demo)
+        defer { demo.cancel() }
+        seed(demo.world)
+        let refusal = await send(ConversationChannelRequests(session: demoSession, link: nil))
+        try #require(refusal == nil)
+        try check(demo.world)
+    }
+
+    @Test func tryAgainSendsTheSummaryNote() async throws {
+        try await bannerRequest("conversation.compact", params: ["instructions": "Keep the dates"], send: {
+            await $0.compact(338, instructions: "Keep the dates")
+        }, seed: { world in
+            world.changeState(of: 338) { $0["busy"] = false; $0["compactionError"] = "Summary failed"; $0["compactionErrorId"] = 71 }
+        }, check: { world in
+            #expect(world.conversations[338]?.state["compactionError"] is NSNull)
+            #expect(world.conversations[338]?.items.last?["text"] as? String == "Earlier messages were summarized")
+        })
+    }
+
+    @Test func dismissSendsTheSummaryErrorID() async throws {
+        try await bannerRequest("conversation.dismissCompactionError", params: ["errorId": 71], send: {
+            await $0.dismissCompactionError(338, errorId: 71)
+        }, seed: { world in
+            world.changeState(of: 338) { $0["compactionError"] = "Summary failed"; $0["compactionErrorId"] = 71 }
+        }, check: { world in
+            #expect(world.conversations[338]?.state["compactionError"] is NSNull)
+            #expect(world.conversations[338]?.state["compactionErrorId"] is NSNull)
+        })
+    }
+
+    @Test func carryOnSendsTheModelAndWait() async throws {
+        let model = ModelRef(provider: "demo", modelId: "demo-1")
+        try await bannerRequest("conversation.carryOn", params: ["model": ["provider": "demo", "modelId": "demo-1"], "since": 23.5], send: {
+            await $0.carryOn(338, model: model, since: 23.5)
+        }, seed: { world in
+            world.changeState(of: 338) {
+                $0["busy"] = true
+                $0["limitWait"] = ["kind": "rate_limit", "since": 23.5, "until": 29, "told": false, "refusals": 1, "provider": "Other"]
+            }
+        }, check: { world in
+            #expect(world.conversations[338]?.state["limitWait"] is NSNull)
+            let agent = world.conversations[338]?.state["agent"] as? [String: Any]
+            #expect(agent?["model"] as? [String: String] == ["provider": "demo", "modelId": "demo-1"])
+            #expect(world.conversations[338]?.state["busy"] as? Bool == true)
+        })
     }
 
     // MARK: The requests, as the Mac sends them

@@ -9,12 +9,6 @@ struct SideChatReading {
         case project, last, orchestrator, none
     }
 
-    struct ProviderGroup: Equatable {
-        let provider: String
-        let name: String
-        let models: [ModelInfo]
-    }
-
     let source: Source?
     let selectedModel: ModelRef?
     let modelLabel: String
@@ -23,8 +17,8 @@ struct SideChatReading {
     let thinkingLevel: String?
     let thinkingLabel: String?
     let thinkingLevels: [String]
-    let modelGroups: [ProviderGroup]
-    let carryOnGroups: [ProviderGroup]
+    let modelGroups: [ConversationModelGroup]
+    let carryOnGroups: [ConversationModelGroup]
     let putAway: Bool
 
     static let providersHelp = "Providers are signed in on your Mac, in Settings › Providers."
@@ -62,22 +56,12 @@ struct SideChatReading {
         thinkingLevels = levels
         thinkingLevel = next?.thinkingLevel
         thinkingLabel = levels.isEmpty ? nil : next?.thinkingLevel.map { "Thinking: \($0.capitalized)" } ?? "Thinking"
-        modelGroups = Self.groups(offered)
+        modelGroups = ConversationModelGroup.offered(models)
         if let wait = state?.limitWait, !putAway {
-            let waitingModel = wait.model ?? state?.agent.model
-            carryOnGroups = Self.groups(offered.filter { $0.ref != waitingModel })
+            carryOnGroups = ConversationModelGroup.alternatives(to: wait.model ?? state?.agent.model, from: models)
         } else {
             carryOnGroups = []
         }
-    }
-
-    private static func groups(_ models: [ModelInfo]) -> [ProviderGroup] {
-        Dictionary(grouping: models, by: \.provider)
-            .compactMap { provider, rows in rows.first.map { ProviderGroup(provider: provider, name: $0.providerName, models: rows) } }
-            .sorted { lhs, rhs in
-                let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
-                return order == .orderedSame ? lhs.provider < rhs.provider : order == .orderedAscending
-            }
     }
 }
 

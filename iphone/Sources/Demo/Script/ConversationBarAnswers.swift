@@ -2,7 +2,7 @@ import Foundation
 
 /// What a conversation's bar asks of the demo (#1358), answered as the engine answers it (`conversationevents.ts`
 /// `conversation.export`, `main.ts` `conversation.configure`): the transcript as Markdown or JSON, and a chat's web switch,
-/// model and thinking. Summarising, a fresh context and a fork are not done by the demo, which says so.
+/// model and thinking. `ConversationBannerAnswers` answers Summarise; a fresh context and a fork are still refused.
 extension DemoScript {
     static let conversationBar: [String: DemoAnswer] = [
         "conversation.export": { request, world in

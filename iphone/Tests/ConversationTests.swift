@@ -177,6 +177,34 @@ struct ConversationTests {
         ).archived == .itself)
     }
 
+    @Test func ordinaryBannersReadTheFailureAndWaitWithoutOfferingOfflineActions() throws {
+        let failure = #""compactionError":"Summary failed","compactionErrorId":71"#
+        let waiting = #""limitWait":{"kind":"rate_limit","since":23.5,"until":29,"told":false,"refusals":1,"provider":"Anthropic","model":{"provider":"anthropic","modelId":"opus"}}"#
+        let models = try decode([ModelInfo].self, """
+        [{"provider":"anthropic","providerName":"Anthropic","id":"opus","name":"Opus","thinkingLevels":[]},
+         {"provider":"demo","providerName":"Demo","id":"demo-1","name":"Demo model","thinkingLevels":[]},
+         {"provider":"demo","providerName":"Demo","id":"hidden","name":"Hidden model","hidden":true,"thinkingLevels":[]}]
+        """)
+        let running = try state("\(failure),\(waiting),\"busy\":true")
+        func banners(_ state: ConversationState, connected: Bool = true, archived: Bool = false, models: [ModelInfo]) -> [ConversationStatus.Banner] {
+            ConversationStatus.make(conversationID: 9, state: state, agentName: nil, outgoing: [], connected: connected,
+                                    inbox: [], needs: [], archivedInLibrary: archived, models: models).banners
+        }
+        let busy = banners(running, models: models)
+        #expect(busy.map(\.id) == ["compaction-error", "limit"])
+        #expect(busy.first?.action == .summary(tryAgain: false, errorID: 71))
+        #expect(busy.last?.action == .carryOn(since: 23.5, groups: [.init(provider: "demo", name: "Demo", models: [models[1]])]))
+        let offline = banners(running, connected: false, models: models)
+        #expect(offline.map(\.text) == busy.map(\.text))
+        #expect(offline.allSatisfy { $0.action == nil })
+        let archived = banners(running, archived: true, models: models)
+        #expect(archived.first?.action == .summary(tryAgain: nil, errorID: 71))
+        #expect(archived.last?.action == nil)
+        #expect(banners(running, models: [models[0], models[2]]).last?.action == nil)
+        #expect(try banners(state(failure), models: []).first?.action == .summary(tryAgain: true, errorID: 71))
+        #expect(try banners(state("\(failure),\"compacting\":true"), models: []).map(\.id) == ["compacting"])
+    }
+
     @Test func whatWaitsIsListedForNeedsYou() throws {
         let inbox = try decode([InboxItem].self, """
         [{"id":"i1","kind":"approval","conversationId":214,"callId":"c","tool":"bash","arguments":{},"question":null,

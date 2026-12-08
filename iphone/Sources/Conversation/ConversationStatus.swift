@@ -44,10 +44,16 @@ struct ConversationStatus: Equatable {
     /// A line about the run: summarising, a provider's limit, a retry.
     struct Banner: Identifiable, Equatable {
         enum Tone: Equatable { case accent, warning }
+        enum Action: Equatable {
+            /// `tryAgain` is nil when it is not offered, false while the conversation is busy.
+            case summary(tryAgain: Bool?, errorID: Int?)
+            case carryOn(since: Double, groups: [ConversationModelGroup])
+        }
         let id: String
         let text: String
         let symbol: String
         let tone: Tone
+        var action: Action? = nil
     }
 
     /// How the last run ended without an answer.
@@ -127,10 +133,17 @@ struct ConversationStatus: Equatable {
             status.banners.append(Banner(id: "compacting", text: "Summarising earlier messages to free up context…", symbol: "arrow.down.right.and.arrow.up.left", tone: .accent))
         }
         if let error = state?.compactionError, state?.compacting != true {
-            status.banners.append(Banner(id: "compaction-error", text: error, symbol: "exclamationmark.triangle", tone: .warning))
+            let action: Banner.Action? = status.isSideChat || !connected ? nil : .summary(
+                tryAgain: status.archived == nil ? !status.busy : nil, errorID: state?.compactionErrorId
+            )
+            status.banners.append(Banner(id: "compaction-error", text: error, symbol: "exclamationmark.triangle", tone: .warning, action: action))
         }
         if let wait = state?.limitWait {
-            status.banners.append(Banner(id: "limit", text: wait.sentence, symbol: "hourglass", tone: .warning))
+            let groups = status.isSideChat || !connected || status.archived != nil ? [] : ConversationModelGroup.alternatives(
+                to: wait.model ?? state?.agent.model, from: models
+            )
+            let action: Banner.Action? = groups.isEmpty ? nil : .carryOn(since: wait.since, groups: groups)
+            status.banners.append(Banner(id: "limit", text: wait.sentence, symbol: "hourglass", tone: .warning, action: action))
         } else if let retry = state?.retry {
             let text = retry.closed == true ? "The provider closed the connection. Trying again…"
                 : retry.network == true ? "No network just now. Trying again…"
@@ -209,5 +222,25 @@ struct ConversationStatus: Equatable {
         if carried.isEmpty { return item.text }
         let names = carried.count == 1 ? carried[0].name : "\(carried.count) attachments"
         return item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? names : "\(item.text) · \(names)"
+    }
+}
+
+/// Models the Mac offers this device, in the provider groups used by the side chat and both kinds of wait banner.
+struct ConversationModelGroup: Equatable {
+    let provider: String
+    let name: String
+    let models: [ModelInfo]
+
+    static func offered(_ models: [ModelInfo]) -> [Self] {
+        Dictionary(grouping: models.filter { $0.hidden != true }, by: \.provider)
+            .compactMap { provider, rows in rows.first.map { Self(provider: provider, name: $0.providerName, models: rows) } }
+            .sorted { lhs, rhs in
+                let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                return order == .orderedSame ? lhs.provider < rhs.provider : order == .orderedAscending
+            }
+    }
+
+    static func alternatives(to waitingModel: ModelRef?, from models: [ModelInfo]) -> [Self] {
+        offered(models.filter { $0.ref != waitingModel })
     }
 }
