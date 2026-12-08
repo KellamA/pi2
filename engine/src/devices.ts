@@ -1590,14 +1590,14 @@ const COALESCE_MS = 60_000;
  * phone did not ask for (#1015's security read); and for a refusal the words of its why before the first number in
  * them. A refusal's words are the engine's own sentences, and one that carries a size (#924, #940: "this one has
  * 1.2 MB", "… 20,001 characters") is the same refusal whatever the size; a failure's are its handler's, which can
- * repeat what the phone sent, so such failures of one request about one thing are alike whatever they say. Fixed
- * GitHub and Work reasons stay distinct: a refusal before a write and a failure after it must not share a reason.
+ * repeat what the phone sent, so such failures of one request about one thing are alike whatever they say. The fixed
+ * storage and GitHub/Work reasons stay distinct: a refusal before a write and a failure after it must not share a reason.
  * What was done is never merged. Requests about other things are not merged: the split of a device's share bounds them.
  */
 function mergedBy(entry: DeviceLogEntry): string | undefined {
 	if (entry.outcome === "done") return undefined;
 	const why = entry.why ?? "";
-	const kind = entry.outcome === "failed" ? (hasGithubLogWhy(entry.method) && GITHUB_FIXED_REASONS.has(why) ? why : null) : why.replace(/[0-9][\s\S]*$/, "");
+	const kind = entry.outcome === "failed" ? (fixedFailureWhy(entry.method, why) ? why : null) : why.replace(/[0-9][\s\S]*$/, "");
 	return JSON.stringify([entry.device, entry.path, entry.method, entry.outcome, entry.summary, kind]);
 }
 
@@ -1804,7 +1804,10 @@ export function shownToTheDevice(entry: DeviceLogEntry): boolean {
 	return entry.presence;
 }
 
-/** The fixed reasons the live GitHub and Work rows answer, and the only ones their stored replies may expose (#1445). */
+/** What a device is told when the storage commit for its request fails (#1496). */
+export const STORAGE_COMMIT_FAILED = "Your Mac could not save this. Look on the Mac for why.";
+
+/** The fixed GitHub and Work reasons; their stored failures may expose one of these or the storage reason (#1445). */
 export const GITHUB_TROUBLE = {
 	rate_limited: "GitHub's rate limit is reached for your Mac's sign-in. Try again later.",
 	signed_out: "Your Mac is not signed in to GitHub. Sign in on the Mac, then try again.",
@@ -1827,8 +1830,12 @@ function hasGithubLogWhy(method: string): boolean {
 	return GITHUB_CHANGE_ROWS.has(method) || GITHUB_LIST_ROWS.has(method) || method === "github.diff" || method === "github.show" || method === "github.settle";
 }
 
+function fixedFailureWhy(method: string, why: string): boolean {
+	return why === STORAGE_COMMIT_FAILED || (hasGithubLogWhy(method) && GITHUB_FIXED_REASONS.has(why));
+}
+
 function githubLogWhy(method: string, why: string): string {
-	return !hasGithubLogWhy(method) || GITHUB_FIXED_REASONS.has(why) ? why : "Look on the Mac for why.";
+	return !hasGithubLogWhy(method) || fixedFailureWhy(method, why) ? why : "Look on the Mac for why.";
 }
 
 /**
