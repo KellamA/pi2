@@ -2427,7 +2427,7 @@ FEATURES.push((host) => {
 		`import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
-import { defineTool } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
+import { defineTool, GenerationTask, hook } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
 import { InboxDoc } from ${JSON.stringify(new URL("./harness/inbox.js", import.meta.resolve("@earendil-works/pi-durable")).href)};
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 import { FEATURES } from ${source("features.ts")};
@@ -2581,11 +2581,18 @@ FEATURES.push((host, engine) => {
 		armed: async () => nextFreshAt(),
 	};
 	return {
-		...(queueGate ? { submitGate: async (tx, id, from, kind, phase) => {
-			if (id !== queueGate) return;
-			if (phase === "queued" && existsSync(queueFile("throw")) && ++queuedChecks === 2) throw new Error("The test's queued gate threw.");
-			return leadSubmitGate(tx, id, from, kind, phase);
-		} } : {}),
+		...(queueGate ? {
+			submitGate: async (tx, id, from, kind, phase) => {
+				if (id !== queueGate) return;
+				if (phase === "queued" && existsSync(queueFile("throw")) && ++queuedChecks === 2) throw new Error("The test's queued gate threw.");
+				return leadSubmitGate(tx, id, from, kind, phase);
+			},
+			hooks: [hook(GenerationTask, { beforeRequest: async (_request, api) => {
+				if (api.conversationId !== queueGate || !existsSync(queueFile("hold-request"))) return;
+				writeFileSync(queueFile("post-tools"), "");
+				while (existsSync(queueFile("hold-request"))) await new Promise((resolve) => setTimeout(resolve, 20));
+			} })],
+		} : {}),
 		tools: [defineTool({ name: "resolved_test_tools", description: "Read the test conversation's resolved tools.", parameters: obj({}),
 			execute: async (_args, api, context) => {
 				if (existsSync(queueFile("hold"))) writeFileSync(queueFile("waiting"), "");
@@ -2845,15 +2852,24 @@ FEATURES.push((host, engine) => {
 			const { submissionId } = await app.call("submit", { id: lc, text: "From the person" });
 			assert.equal(await inbox(), JSON.stringify({ items: [...held, { id: submissionId, mode: "followUp", content: "From the person", inputOrigin: { person: true } }] }), "the inbox stores trusted origin, not request fields");
 			setTime(cutoff);
+			// Arm only after the first model request reached the tool, so the hook stops the next request.
+			setFlag(queueFile("hold-request"));
 			rmSync(queueFile("hold"));
+			await app.until("the first post-tools model request", () => existsSync(queueFile("post-tools")), SOON);
+			assert.equal(await status(submissionId), "queued", "an allowed follow-up waits through the first post-tools model request");
+			rmSync(queueFile("hold-request"));
 			await app.until("the admitted sibling answered", () => app.state(lc)?.busy === false && seenInput("From the person") === 1, SOON);
+			assert.equal(await status(submissionId), "done", "the final boundary placed the follow-up");
 			for (const { id, content } of held) {
 				assert.equal(await status(id), "queued", `the limit at placement holds: ${content}`);
 				assert.equal(seenInput(content), 0);
 			}
 			assert.equal(await inbox(), JSON.stringify({ items: held }), "held items keep their bytes and order");
 			assert.equal(Object.hasOwn(app.items(lc, "user").find((item) => item.text === "From the person"), "inputOrigin"), false);
-		} finally { rmSync(queueFile("hold"), { force: true }); }
+		} finally {
+			rmSync(queueFile("hold"), { force: true });
+			rmSync(queueFile("hold-request"), { force: true });
+		}
 		await refused("Send or take back your queued message first.");
 		await op("set", { teamId: team, fields: { paused: { at: cutoff, by: "person" } } });
 		const paused = await app.call("submit", { id: lc, text: "Person held by Pause" });

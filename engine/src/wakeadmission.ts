@@ -96,7 +96,13 @@ export const leadSubmitGate: NonNullable<FeatureParts["submitGate"]> = async (tx
 	const queued = phase === "queued";
 	// At acceptance only the project's limit belongs to this rule. Pieces 16, 20 and 21 own the fences before it.
 	if (!queued && from.person) return;
-	const admission = await wakeAdmissionIn(tx, id, from.person ? { person: true } : undefined);
+	let admission: WakeAdmission;
+	try {
+		admission = await wakeAdmissionIn(tx, id, from.person ? { person: true } : undefined);
+	} catch (error) {
+		if (queued && error instanceof Error && error.message === STANDING_UNREADABLE) return false;
+		throw error;
+	}
 	if (queued) {
 		if (admission.kind === "hold" || (admission.kind === "lead" && admission.target.conversationId !== id)) return false;
 	} else if (admission.kind === "hold" && admission.why === "limit") throw limitError(admission.limit);

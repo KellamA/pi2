@@ -508,32 +508,38 @@ async function forTeams<Agent extends { tools: readonly ToolRegistration[]; call
 
 /**
  * The gates features give on who a `submit` or `continue` to conversation `id` is from (`submitGate`, 15.14; piece 2b
- * makes the seam, piece 10 the rule). Only called when a gate is registered. Capture the origin once for the preflight,
- * the acceptance commit and any queued input. `person`: the app's own connection (`mayAnswer`) or a
- * paired device's session, which says whether its request came through the mailbox.
+ * makes the seam, piece 10 the rule). With a gate, capture the origin once for preflight, acceptance and any queued
+ * input. `person`: the app's own connection (`mayAnswer`) or a paired device's session, which says whether its request
+ * came through the mailbox.
  */
 async function inputGate(client: Client | undefined, id: number, kind: "submit" | "continue") {
+	if (submitGates.length === 0) return undefined;
 	const from: InputOrigin =
 		client?.device !== undefined ? { person: true, device: { mailbox: client.device.session === "mailbox" } } : { person: client !== undefined && (await mayAnswer(client)).allowed };
-	const check = async (tx: Tx, phase: "preflight" | "accept") => {
+	const check = async (tx: Tx, phase: "preflight" | "accept" = "accept") => {
 		for (const gate of submitGates) {
 			const refused = await gate(tx, id, from, kind, phase);
 			if (typeof refused === "string") throw new Error(refused);
 		}
 	};
-	return { from, check };
+	return Object.assign(check, { from });
 }
 
 type InputOrigin = Parameters<NonNullable<FeatureParts["submitGate"]>>[2];
+const unpreparedInputGate = inputGate;
 
-async function preflightInput(gate: Awaited<ReturnType<typeof inputGate>>): Promise<void> {
+async function preflightInput(...args: Parameters<typeof inputGate>): Promise<typeof inputGate> {
+	const gate = await inputGate(...args);
+	if (gate === undefined) return inputGate;
 	// A successful preflight also rolls back. Only the acceptance commit can keep a gate's writes.
 	const checked = Symbol();
 	try {
-		await harness.commit(async (tx) => { await gate.check(tx, "preflight"); throw checked; }, context);
+		await harness.commit(async (tx) => { await gate(tx, "preflight"); throw checked; }, context);
 	} catch (error) {
 		if (error !== checked) throw error;
 	}
+	// Keep the origin request-local, and keep the handlers' await at its original site.
+	return async () => gate;
 }
 
 async function checkQueuedInput(tx: Tx, id: ConversationId, origin: InputOrigin | undefined): Promise<boolean> {
@@ -1488,8 +1494,8 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		// Attachments can be the whole message.
 		const content = attachments.length > 0 && params.text === undefined ? "" : text(params, "text");
 		if (content.trim() === "" && attachments.length === 0) throw new Error("The message is empty");
-		const gate = submitGates.length === 0 ? undefined : await inputGate(client, conv.id as unknown as number, "submit");
-		if (gate !== undefined) await preflightInput(gate);
+		let inputGate = unpreparedInputGate;
+		if (submitGates.length !== 0) inputGate = await preflightInput(client, conv.id as unknown as number, "submit");
 		// The agent's settings may have changed since this conversation was set up: its model among them, which the check on
 		// pictures goes by.
 		await takeSwitch(conv.id);
@@ -1509,13 +1515,14 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 			whenBusy: params.mode === "steer" ? ("steer" as const) : ("followUp" as const),
 			...(typeof params.requestId === "string" ? { requestId: params.requestId } : {}),
 		};
-		const queuedDraft = gate === undefined ? draft : { ...draft, inputOrigin: gate.from };
 		// In a project, a message to an agent other than the orchestrator is told to the orchestrator at its next turn, in
 		// the commit that takes it (orchestrator.ts). Anywhere else the message is taken as it always was. A feature's gate on
 		// who it is from (`submitGate`), where one is given, is asked in the same commit, before it is taken.
 		const tell = tellOrchestrator(params.id as number);
+		const gate = await inputGate(client, conv.id as unknown as number, "submit");
 		// A lead's earlier conversation takes no message, decided in the commit that takes it (orchestrator.ts, 15.11).
 		const fenced = leadFenced(params.id as number);
+		const queuedDraft = gate === undefined ? draft : { ...draft, inputOrigin: gate.from };
 		const submission =
 			tell === undefined && gate === undefined && !fenced
 				? await conv.submit(draft, context)
@@ -1525,7 +1532,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 								const earlier = await earlierLeadIn(tx, conv.id as unknown as number);
 								if (earlier !== undefined) throw new Error(earlier);
 							}
-							await gate?.check(tx, "accept");
+							await gate?.(tx);
 							if (tell === undefined) return conv.submit(tx, queuedDraft);
 							// The same request sent again is the same message, told once.
 							const again = draft.requestId === undefined ? undefined : await tx.submissionByRequest(conv.id, draft.requestId);
@@ -1564,9 +1571,11 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 		refuseSideChatMessage(meta);
 		await sideChatReady(meta);
 		if (client.device !== undefined && meta?.sideChat !== undefined && overBudget()) throw new Error(`Today's budget of $${settings.dailyBudget!.toFixed(2)} is used up. Raise it in Usage to carry on.`);
-		const gate = submitGates.length === 0 ? undefined : await inputGate(client, conv.id as unknown as number, "continue");
-		if (gate !== undefined) await preflightInput(gate);
+		let inputGate = unpreparedInputGate;
+		if (submitGates.length !== 0) inputGate = await preflightInput(client, conv.id as unknown as number, "continue");
 		await takeSwitch(conv.id);
+		// A feature's gate on who it is from (`submitGate`), where one is given, in the commit that takes it.
+		const gate = await inputGate(client, conv.id as unknown as number, "continue");
 		const inProject = library.conversations[String(conv.id)]?.projectId !== undefined;
 		const fenced = leadFenced(params.id as number);
 		if (!inProject && gate === undefined) await conv.submit({ type: "continue" }, context);
@@ -1576,7 +1585,7 @@ const handlers: Record<string, (params: Params, client: Client) => Promise<unkno
 				const earlier = await earlierLeadIn(tx, conv.id as unknown as number);
 				if (earlier !== undefined) throw new Error(earlier);
 			}
-			await gate?.check(tx, "accept");
+			await gate?.(tx);
 			if (inProject) await syncWorkForInput(tx, conv.id, (await tx.doc(Library)).conversations[String(conv.id)]);
 			await conv.submit(tx, { type: "continue" });
 		}, context);

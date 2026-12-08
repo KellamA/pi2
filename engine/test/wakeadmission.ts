@@ -164,6 +164,9 @@ await withWakeStore(async ({ commit, preview, read }) => {
 		assert.equal(await gate(current, script, "accept"), undefined, `10(c) does not own the acceptance ${reason} fence`);
 		assert.equal(await gate(current, mac, "queued"), false, `queued live origin does not bypass ${reason}`);
 	}
+	await arrange((s) => { row(s).above = otherTeam; });
+	assert.equal(await gate(current, script, "queued"), false, "unreadable standing holds the item without failing the boundary");
+	for (const phase of ["preflight", "accept"] as const) await assert.rejects(gate(current, script, phase), { message: STANDING_UNREADABLE });
 	await commit(async (tx) => { await teamIn(tx, ids); (await tx.doc(Teams)).preview = { on: false, at: 4 }; });
 	assert.equal(await gate(current, script, "accept"), undefined, "21 owns the preview refusal");
 	assert.equal(await gate(current, mac, "queued"), false, "queued input cannot cross the preview fence");
