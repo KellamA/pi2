@@ -2991,11 +2991,12 @@ test('every action is pinned to a full commit, with its version beside it', () =
 });
 
 /** How long each job of ci.yml and release.yml may run at most, in minutes: its `timeout-minutes` as these files gave
- * it when this list was written (#1168), and the iPhone job's 60 since #1434. A job may be given less. One given more
- * fails until its number here is raised in the same change, where a reviewer reads why; a job not listed may have at most
- * the longest of its workflow's. Every job says how long, since a job with none waits six hours, GitHub's default. */
+ * it when this list was written (#1168), the iPhone job's 60 since #1434, and the engine job's 30 since #1486, its Mac
+ * tests having outgrown 20. A job may be given less. One given more fails until its number here is raised in the same
+ * change, where a reviewer reads why; a job not listed may have at most the longest of its workflow's. Every job says how
+ * long, since a job with none waits six hours, GitHub's default. */
 const TIMEOUT_CEILINGS = {
-	'ci.yml': { changes: 5, engine: 20, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, 'app-relay': 75, 'app-result': 5, 'relay-result': 5, iphone: 60 },
+	'ci.yml': { changes: 5, engine: 30, 'engine-linux': 20, transcript: 10, scripts: 10, relay: 10, 'relay-protocol': 30, app: 45, 'app-relay': 75, 'app-result': 5, 'relay-result': 5, iphone: 60 },
 	'release.yml': { test: 30, release: 60, draft: 10 },
 };
 

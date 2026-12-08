@@ -168,7 +168,7 @@ jobs:
     # outsiders is GitHub's setting that has the owner approve their runs; for a collaborator who can push, there is none
     # but trust.
     runs-on: "${{ github.run_attempt == '1' && needs.changes.outputs.runner == 'engine' && vars.CI_MAC_RUNNER != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == github.repository_owner && github.actor == github.repository_owner && vars.CI_MAC_RUNNER || 'macos-26' }}"
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: engine
