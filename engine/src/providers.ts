@@ -27,6 +27,7 @@ import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@e
 import { isAttachmentBlock } from "./attachments.ts";
 import type { LocalSetup } from "./localengine.ts";
 import { FileModelsStore, type ListedModel, listerFor } from "./modellists.ts";
+import { separateStreamingCalls } from "./modelcalls.ts";
 import { placingPromptChanges } from "./promptchanges.ts";
 import { testSwitch } from "./testswitches.ts";
 import { THINKING_LEVELS } from "./thinkingretry.ts";
@@ -766,13 +767,13 @@ export class Providers {
 		this.#deviceId = deviceId;
 		this.#log = options.log ?? (() => {});
 		// A model that would have a changed section of the system prompt folded into the first is sent it in place (#629).
-		this.models = placingPromptChanges(
+		this.models = separateStreamingCalls(placingPromptChanges(
 			(options.builtins ?? builtinModels)({
 				credentials,
 				modelsStore: new FileModelsStore(join(home, "model-catalogs.json")),
 				identity: { attribution: { name: "pi2", url: "https://github.com/earendil-works/pi" } },
 			}),
-		);
+		));
 		this.#addedPath = join(home, "added-models.json");
 		try {
 			this.#added = JSON.parse(readFileSync(this.#addedPath, "utf8"));
