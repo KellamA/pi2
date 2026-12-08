@@ -4,6 +4,7 @@ import { defineDoc, type JsonObject, type Tx } from "@earendil-works/pi-durable"
 import { canonical, copy } from "./reach.ts";
 import { storedProjectTeamsIn } from "./teams.ts";
 import { type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
+import type { BoundWake, FindResult, RunTicket } from "./wakeupruns.ts";
 
 type Shown = { title: string; words: string; kind: string; spec: JsonObject; every: number; tell: "fired" | "found" };
 export type WakeScope = { projectId: string; team: string };
@@ -36,7 +37,9 @@ type WakeKind = {
 	isCheck: boolean;
 	carriesOutsideText: boolean;
 	check(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<void>;
-	binding(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<{ digest: string }>;
+	binding(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<BoundWake>;
+	/** Recheck external identity against bound.handle immediately before spawning or calling; do not substitute a handle. */
+	run(ticket: RunTicket, bound: BoundWake, signal: AbortSignal): Promise<FindResult>;
 };
 const kinds = new Map<string, WakeKind>();
 export function defineWakeKind(kind: string, registration: WakeKind): void {

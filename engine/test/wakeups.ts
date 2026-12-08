@@ -8,7 +8,8 @@ const draft = { ...scope, title: "Look", words: "Take a look", kind: "test-check
 const checkKind: Parameters<typeof defineWakeKind>[1] = {
 	isCheck: true, carriesOutsideText: true,
 	check: async (_tx, spec) => { if (spec.a !== 1) throw new Error("Bad test spec"); },
-	binding: async (tx, _spec, target) => ({ digest: (await folderNow(target.team, tx)) ?? "none" }),
+	binding: async (tx, _spec, target) => ({ digest: (await folderNow(target.team, tx)) ?? "none", handle: null }),
+	run: async () => { throw new Error("the store must not start a run"); },
 };
 defineWakeKind(draft.kind, checkKind);
 defineWakeKind("test-work", { ...checkKind, isCheck: false, carriesOutsideText: false });
