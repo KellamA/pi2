@@ -381,7 +381,7 @@ async function toolsFor(access: Access, agent: AgentProfile | undefined, subChat
 	// with test copies of pi² allowed, or with Allow everything, under which any app may be used (#294).
 	const screen = hasApps(agent?.computer, agent?.allowEverything === true) ? ["computer"] : [];
 	const web = agent?.browser?.enabled === true ? ["browser"] : [];
-	const added = host.features.flatMap((feature) => feature.toolNames?.(access, agent, { subChat, ...where }) ?? []);
+	const added = (await Promise.all(host.features.map((feature) => feature.toolNames?.(access, agent, { subChat, ...where }) ?? []))).flat();
 	const delegate = !subChat && (await delegateTargetsNow(agent, agents, where.conversationId)).length > 0;
 	const leftOut = new Set([...toolsLeftOut(agent), ...withheld()]);
 	return [...files, ...reference, ...screen, ...web, ...added, "ask_user", ...(delegate ? ["delegate", "sub_chats"] : []), ...extras]

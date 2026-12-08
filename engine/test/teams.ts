@@ -33,7 +33,7 @@ import { applyOp, ASKED_CHANGED, Changes, CHANGED_SINCE, checkOp, inverseOf, opW
 import { copy, lowerForMove, movePlan, MOVE_REVIEW, teamFieldWidens } from "../src/reach.ts";
 import { admit, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
 import { projectTools } from "../src/projecttools.ts";
-import { Agents, Library, type Meta } from "../src/state.ts";
+import { type AgentProfile, Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
 import { Memory } from "../src/knowledge.ts";
 import { checkWriterIn, Work } from "../src/work.ts";
@@ -2385,13 +2385,27 @@ let watcher;
 wireWatcher((teamId) => teamId === watcher);
 FEATURES.push((host, engine) => {
 	const commit = (edit) => engine.harness().commit(edit, engine.context());
+	let observed, batches;
 	const ops = {
+		observeAgentWrites: () => {
+			batches = [];
+			observed = engine.harness().observeCommits({ advance: ({ changes }) => {
+				const kinds = changes.filter((change) => change.type === "document").map((change) => change.record.kind);
+				if (kinds.includes("pi2.agents")) batches.push(kinds);
+			}, end: () => {} });
+		},
+		agentWrites: () => { observed?.detach(); return batches; },
+		projectAgentOffer: async ({ conversation, tool = "project_agents" }) => (await host.toolRefusal(conversation, tool)) === undefined,
+		staleProjectAgentList: async ({ conversation }) => {
+			const registration = host.features.flatMap((feature) => feature.tools ?? []).find((tool) => tool.name === "project_agents");
+			return (await registration.execute({ action: "list" }, { conversationId: conversation }, engine.context())).output[0].text;
+		},
 		make: async ({ team }) => { const id = await commit(async (tx) => { await putTeam(tx, team); return makeLeadConversation(tx, team.id); }); await leadConversationMade(id); return id; },
 		makeAgain: async ({ teamId }) => commit((tx) => makeLeadConversation(tx, teamId)),
 		set: async ({ teamId, fields, unset = [] }) => { await commit(async (tx) => { const team = { ...(await storedTeamIn(tx, teamId)), ...fields }; for (const key of unset) delete team[key]; await putTeam(tx, team); }); return null; },
 		member: async ({ projectId, agentId, teamId }) => { await commit((tx) => putMember(tx, projectId, agentId, teamId)); return null; },
 		removeAgent: async ({ agentId }) => { await commit((tx) => removeAgentIn(tx, agentId)); return null; },
-		markCarried: async ({ conversation, template, copy }) => { await commit(async (tx) => { const meta = (await tx.doc(Library)).conversations[String(conversation)]; meta.agentId = template; meta.projectAgentId = copy; }); return null; },
+		markCarried: async ({ conversation, template, copy }) => { await commit(async (tx) => { const meta = (await tx.doc(Library)).conversations[String(conversation)]; meta.agentId = template; if (copy === undefined) delete meta.projectAgentId; else meta.projectAgentId = copy; }); return null; },
 		subChat: async ({ parent, agentId }) => {
 			const agent = host.agent(agentId);
 			const change = await host.agentChange(agent, { subChat: true });
@@ -2883,6 +2897,9 @@ FEATURES.push((host, engine) => {
 		await app.open(worker);
 		assert.equal((await app.section(worker)).split("\n")[0], `You are Forge, an agent of the pi² project “shop”, in ${shop}. ${orchestrator} is its orchestrator.`, "6.1's text");
 		step("the preview off with leads stored: no lead or team on library or state, no timer, teams.startFresh as for a team not there, 6.1's texts; an earlier lead conversation is piece 21's to fence");
+		assert.equal(await op("projectAgentOffer", { conversation: (await op("record", { teamId: team })).conversation }), false);
+		assert.doesNotMatch(await app.section(retried!.conversation), /project_agents/);
+		step("5(b) offering: an otherwise-current lead does not get project_agents with the preview off");
 
 		// A team, and one under it, each with its conversation: the one above removed, neither is active, in the commit too.
 		await app.call("teams.setPreview", { on: true });
@@ -3054,6 +3071,180 @@ FEATURES.push((host, engine) => {
 		await check("after the last team is removed, a child of its retained agent cannot be continued", async () => {
 			const [result] = await app.tools(root, `/continue ${flatChild}: Continue after removal`);
 			assert.match(result.text, /The project's permission changed/);
+		});
+
+		// ---- Piece 5(b): the same top, leads, carried profiles and retained placements.
+		const checkB = async (name: string, test: () => Promise<void>) => {
+			try { await test(); step(`5(b): ${name}`); }
+			catch (error) { const line = `${name}: ${(error as Error).message}`; failures.push(line); console.log(`FAIL 5(b): ${line}`); }
+		};
+		const manage = (id: number, args: object) => app.tools(id, `/tools ${JSON.stringify([{ name: "project_agents", arguments: args }])}`).then(([result]) => result.text as string);
+		const names = async (id: number) => JSON.parse((await app.told(id)).full.slice(5)).tools.map((tool: { name: string }) => tool.name) as string[];
+		const projectToolsOf = async (id: number) => (await names(id)).filter((name) => ["project_agents", "project_settings", "project_rules"].includes(name));
+		const agentsDoc = () => JSON.parse(storedText("pi2.agents", leadHome)!).agents;
+		const tree = () => JSON.parse(storedText("pi2.teams", leadHome)!).projects[dept];
+		const changes = async () => (await app.call("changes.list", { projectId: dept })).changes as { id: number; op: { kind: string; team?: string; agent?: { id: string } }; inverse: { team?: string } }[];
+		const place = (agentId: string, teamId: string) => op("member", { projectId: dept, agentId, teamId });
+		const setLocal = (fields: object, unset?: string[]) => op("set", { teamId: shopTeam, fields, unset });
+		const localFolder = join(flatFolder, "department");
+		mkdirSync(localFolder);
+		await checkB("retained targets are not top agents, even after the last team is removed", async () => {
+			const list = await manage(root, { action: "list" });
+			assert.doesNotMatch(list, /- (Builder|Maker|Shop Lead|API)[: ]/);
+			assert.equal(await manage(root, { action: "change", agent: "Builder", settings: { description: "Never applied" } }), PERMISSION_CHANGED);
+		});
+		const topAgent = (Object.values(agentsDoc()) as AgentProfile[]).find((agent) => agent.projectId === dept && agent.role === "orchestrator")!.id;
+		for (const [field, agentId, copy] of [["agentId", ownWorker, topAgent], ["projectAgentId", topAgent, ownWorker]]) {
+			await checkB(`${field} fences a carried caller, even when it runs as the top lead`, async () => {
+				const original = JSON.parse(storedText("pi2.library", leadHome)!).conversations[root] as Meta;
+				try {
+					await op("markCarried", { conversation: root, template: agentId, copy });
+					// A turn that kept the tool before the move must be refused at the call as well as the offer.
+					assert.equal(await op("staleProjectAgentList", { conversation: root }), PERMISSION_CHANGED);
+				} finally { await op("markCarried", { conversation: root, template: original.agentId, copy: original.projectAgentId }); }
+			});
+		}
+		await setLocal({ folder: localFolder, withoutAsking: allOn() }, ["removedAt"]);
+		await checkB("a removed team's placement grants no standing while another team is live", async () => {
+			assert.equal(await manage(root, { action: "change", agent: "API" }), "API is not an agent of your team.");
+		});
+		await op("set", { teamId: apiTeam, fields: {}, unset: ["removedAt"] });
+		await setProject({ withoutAsking: { makeAgents: true } });
+		await checkB("offering: current lead gets just project_agents; orchestrator keeps its three tools", async () => {
+			assert.deepEqual(await projectToolsOf(local), ["project_agents"]);
+			for (const tool of ["project_agents", "project_settings", "project_rules"]) assert.equal(await op("projectAgentOffer", { conversation: root, tool }), true, tool);
+		});
+		await checkB("offering: not an agent's own conversation or a sub-chat", async () => {
+			const { id } = await app.call("conversation.create", { agentId: shopLead });
+			await app.open(id);
+			assert.deepEqual(await projectToolsOf(id), []);
+			assert.equal(await op("projectAgentOffer", { conversation: flatChild }), false);
+		});
+		await checkB("offering: not a watcher's current conversation", async () => {
+			await op("watcher", { teamId: shopTeam });
+			try { assert.deepEqual(await projectToolsOf(local), []); }
+			finally { await op("watcher"); }
+		});
+		await checkB("offering: not a paused or a removed team's lead", async () => {
+			for (const fields of [{ paused: { at: Date.now(), by: "person" } }, { removedAt: Date.now() }]) {
+				await setLocal(fields);
+				try { assert.equal(await op("projectAgentOffer", { conversation: local }), false); }
+				finally { await setLocal({}, Object.keys(fields)); }
+			}
+		});
+		const bTemplate = (await app.call("agents.save", { agent: { name: "B template" } })).id as string;
+		const retiredTop = await add("Retired top");
+		await op("removeAgent", { agentId: retiredTop });
+		for (const [role, id, sameAgent, otherAgent, itself] of [
+			["top", root, "Flatty", "Builder", agentsDoc()[topAgent].name as string], ["lead", local, "Builder", "Flatty", "Shop Lead"],
+		] as const) {
+			const inTeam = role === "top" ? dept : shopTeam;
+			const agent = (await app.call("projects.addAgent", { projectId: dept, template: bTemplate })).id as string;
+			const named = `Copy for ${role}`;
+			await app.call("agents.save", { agent: { id: agent, name: named } });
+			await place(agent, inTeam);
+			await checkB(`${role} still lists templates`, async () => {
+				assert.match(await manage(id, { action: "templates" }), /\n- B template(?::|\n|$)/);
+			});
+			await checkB(`${role} lists just its own team, removed agents last`, async () => {
+				const list = await manage(id, { action: "list" });
+				const lines = list.split("\n").slice(1);
+				assert.deepEqual(lines.map((line) => /^- (.*?):/.exec(line)?.[1]?.replace(/ \(the orchestrator, you\)$/, "")), role === "top" ? [itself, sameAgent, named, "Retired top (removed)"] : [sameAgent, itself, named, "Maker (removed)"]);
+			});
+			await checkB(`${role} makes its own agent and records its team; Undo and Undo again keep standing`, async () => {
+				const name = `Made by ${role}`;
+				await op("observeAgentWrites");
+				let made: string;
+				let batches: string[][];
+				try { made = await manage(id, { action: "make", settings: { name } }); }
+				finally { batches = await op("agentWrites"); }
+				assert.match(made, new RegExp(`^Made the agent ${name} `));
+				const created = (await changes())[0]!;
+				const madeId = created.op.agent!.id;
+				assert.deepEqual([created.op.kind, created.op.team, created.inverse.team], ["agent.make", inTeam, inTeam]);
+				const entry = role === "top" ? undefined : inTeam;
+				const folder = role === "top" ? flatFolder : localFolder;
+				assert.equal(tree().members[madeId], entry);
+				assert.equal(agentsDoc()[madeId].cwd, folder);
+				if (role === "lead") assert.ok(batches.some((kinds) => ["pi2.agents", "pi2.teams", "pi2.changes"].every((kind) => kinds.includes(kind))), JSON.stringify(batches));
+				await app.call("changes.undo", { id: created.id });
+				assert.equal(tree().members[madeId], entry);
+				assert.equal(typeof agentsDoc()[madeId].removedAt, "number");
+				assert.match(await manage(id, { action: "list" }), new RegExp(`\\n- ${name} \\(removed\\):`));
+				const undone = (await changes())[0]!;
+				assert.deepEqual([undone.op.kind, undone.op.team, undone.inverse.team], ["agent.remove", inTeam, inTeam]);
+				await app.call("changes.undo", { id: undone.id });
+				const redone = (await changes())[0]!;
+				assert.deepEqual([redone.op.kind, redone.op.team, redone.inverse.team], ["agent.restore", inTeam, inTeam]);
+				assert.equal(tree().members[madeId], entry);
+				assert.equal(agentsDoc()[madeId].removedAt, undefined);
+			});
+			await checkB(`${role} changes its own agent in its team's folder`, async () => {
+				assert.match(await manage(id, { action: "change", agent: named, settings: { description: "Edited here" } }), /^Changed /);
+				assert.equal(agentsDoc()[agent].description, "Edited here");
+				assert.equal(agentsDoc()[agent].cwd, role === "top" ? flatFolder : localFolder);
+			});
+			await checkB(`${role} previews and applies an update only to its own agent`, async () => {
+				await app.call("agents.save", { agent: { id: bTemplate, name: "B template", description: `Template for ${role}` } });
+				assert.match(await manage(id, { action: "update_from_template", agent: named }), /would change:/);
+				assert.notEqual(agentsDoc()[agent].description, `Template for ${role}`);
+				assert.match(await manage(id, { action: "update_from_template", agent: named, apply: true }), /^Updated /);
+				assert.equal(agentsDoc()[agent].description, `Template for ${role}`);
+			});
+			await checkB(`${role} removes and restores its own agent without changing membership`, async () => {
+				assert.match(await manage(id, { action: "remove", agent: named }), /^Removed /);
+				assert.equal(typeof agentsDoc()[agent].removedAt, "number");
+				assert.equal(tree().members[agent] ?? dept, inTeam);
+				assert.match(await manage(id, { action: "restore", agent: named }), /^Restored /);
+				assert.equal(agentsDoc()[agent].removedAt, undefined);
+				assert.equal(tree().members[agent] ?? dept, inTeam);
+			});
+			for (const args of [{ action: "change" }, { action: "remove" }, { action: "restore" }, { action: "update_from_template" }, { action: "update_from_template", apply: true }]) {
+				const label = args.action + (args.apply === true ? " (apply)" : "");
+				await checkB(`${role} refuses ${label} outside its team`, async () => {
+					assert.equal(await manage(id, { ...args, agent: otherAgent }), `${otherAgent} is not an agent of your team.`);
+				});
+				await checkB(`${role} refuses ${label} on any lead, itself included`, async () => {
+					for (const lead of [itself, "API"]) assert.equal(await manage(id, { ...args, agent: lead }), `${lead} leads a team: only the person changes or removes a lead.`);
+				});
+			}
+			for (const args of [{ action: "make" }, { action: "change", agent: named }]) {
+				await checkB(`${role} refuses cross-team delegates on ${args.action}`, async () => {
+					const before = storedText("pi2.agents", leadHome);
+					assert.equal(await manage(id, { ...args, settings: { ...(args.action === "make" ? { name: `Refused ${role}` } : {}), delegates: [otherAgent] } }), `${otherAgent} is not an agent of your team.`);
+					assert.equal(storedText("pi2.agents", leadHome), before);
+				});
+			}
+		}
+		const approving = (id: number, pending: Promise<string>) => Promise.race([
+			app.until("the Make agents approval", () => app.events.inbox?.items?.find((item: any) => item.conversationId === id && item.projectSwitch === "makeAgents")),
+			pending.then((result) => { throw new Error(`No Make agents approval: ${result}`); }),
+		]);
+		await setLocal({ withoutAsking: allOn({ makeAgents: false }) });
+		await checkB("a target moved after the switch ask is refused in the writing commit", async () => {
+			const pending = manage(local, { action: "change", agent: "Builder", settings: { description: "Not after a move" } });
+			const card = await approving(local, pending);
+			await place(deptWorker, dept);
+			const before = [storedText("pi2.agents", leadHome), storedText("pi2.changes", leadHome)];
+			try {
+				await approve(card);
+				assert.equal(await pending, PERMISSION_CHANGED);
+				assert.deepEqual([storedText("pi2.agents", leadHome), storedText("pi2.changes", leadHome)], before);
+			} finally { await place(deptWorker, shopTeam); }
+		});
+		await checkB("an earlier lead is not offered the tool and a waiting write loses standing", async () => {
+			const pending = manage(local, { action: "make", settings: { name: "Stale call" } });
+			const card = await approving(local, pending);
+			await setLocal({ conversation: null, earlier: [local] });
+			try {
+				assert.equal(await op("projectAgentOffer", { conversation: local }), false);
+				await approve(card);
+				assert.equal(await pending, PERMISSION_CHANGED);
+				assert.ok(!Object.values(agentsDoc()).some((row: any) => row.name === "Stale call"));
+			} finally { await setLocal({ conversation: local, earlier: [] }); }
+		});
+		await checkB("removeAgentIn itself refuses the team's lead", async () => {
+			await assert.rejects(op("removeAgent", { agentId: shopLead }), { message: "Shop Lead leads a team: only the person changes or removes a lead." });
 		});
 		assert.deepEqual(failures, []);
 	} finally {

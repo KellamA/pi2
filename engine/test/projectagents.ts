@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
-import { AGENT_IN_FOLDER, type DelegateScope, delegateTargets, TEMPLATE_DELETED } from "../src/projectagents.ts";
+import { AGENT_IN_FOLDER, type DelegateScope, delegateTargets, projectAgentFolder, projectAgentOrder, TEMPLATE_DELETED } from "../src/projectagents.ts";
 import { PROJECT_ARCHIVED } from "../src/projects.ts";
 import type { AgentProfile } from "../src/state.ts";
 
@@ -35,6 +35,17 @@ import type { AgentProfile } from "../src/state.ts";
 		flat: delegateTargets(profiles.web, profiles).map((one) => one.id),
 	}, { orchestrator: ["top-first", "top-worker"], lead: ["early", "late"], worker: ["late", "early"], watcher: [], flat: ["late", "api", "early"] });
 	step("delegateTargets: top and lead see their own agents in creation order, own chats see only same-team delegates in their order, watchers see none, and flat is unchanged");
+}
+
+{
+	const rows = [{ id: "removed-new", removedAt: 5, createdAt: 2 }, { id: "live-new", createdAt: 4 }, { id: "removed-old", removedAt: 9, createdAt: 1 }, { id: "live-old", createdAt: 3 }] as AgentProfile[];
+	assert.deepEqual(rows.sort(projectAgentOrder).map(({ id }) => id), ["live-old", "live-new", "removed-old", "removed-new"]);
+	step("5(b) unit: live and removed agents each keep creation order, not removal order");
+	assert.equal(projectAgentFolder("shop", undefined, "/team"), "/team");
+	assert.equal(projectAgentFolder("shop", "/team", "/team"), "/team");
+	assert.equal(projectAgentFolder("shop", undefined, null), null);
+	assert.throws(() => projectAgentFolder("shop", "/elsewhere", "/team"), { message: AGENT_IN_FOLDER });
+	step("5(b) unit: a resolved team folder, including no folder, is held by the save check");
 }
 
 const home = mkdtempSync(join(tmpdir(), "pi2-pagents-"));
@@ -349,6 +360,24 @@ try {
 	assert.deepEqual({ text: result.text, children: subChats() }, { text: 'Unknown agent "Passing". Available: Researcher.', children: beforeRemovalApproval });
 	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { startAgents: true } } });
 	step("a flat project's delegate refuses a target removed while its approval waits, making no child");
+
+	const flatAgents = async (args: object) => {
+		await client.answer(made.conversation, `/tools ${JSON.stringify([{ name: "project_agents", arguments: args }])}`);
+		return client.result(made.conversation, "project_agents").text as string;
+	};
+	const flatBefore = await flatAgents({ action: "list" });
+	assert.ok(flatBefore.split("\n")[0]!.startsWith("The agents of "), flatBefore);
+	assert.match(flatBefore, /\n- Passing \(removed\):/);
+	assert.equal(await flatAgents({ action: "change", agent: "Nobody" }), "Nobody is not an agent of this project. list shows them.");
+	assert.equal(await flatAgents({ action: "restore", agent: "Researcher" }), "Researcher is not removed.");
+	await client.call("projects.set", { id: made.id, settings: { withoutAsking: { makeAgents: true } } });
+	assert.match(await flatAgents({ action: "make", settings: { name: "Flat from tool" } }), /^Made the agent Flat from tool /);
+	const { changes } = await client.call("changes.list", { projectId: made.id });
+	assert.deepEqual([changes[0].op.kind, changes[0].op.team, changes[0].inverse.team], ["agent.make", undefined, undefined]);
+	const dbAfter = new DatabaseSync(join(home, "session.sqlite"), { readOnly: true });
+	try { assert.equal(dbAfter.prepare("SELECT id FROM documents WHERE kind = ?").get(JSON.stringify("pi2.teams")), undefined); }
+	finally { dbAfter.close(); }
+	step("5(b) flat control: list, refusals and make without team metadata or a Teams document");
 
 	// ---- An archived project
 

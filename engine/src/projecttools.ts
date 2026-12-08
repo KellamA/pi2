@@ -16,14 +16,14 @@ import { afterChanges, applyAgentFields, applyOp, askedText, askReach, canSetOrc
 import type { Host } from "./extensions.ts";
 import type { Engine } from "./features.ts";
 import { putNeed } from "./needs.ts";
-import { removeAgentIn, TEMPLATE_DELETED, TEMPLATE_SETTINGS } from "./projectagents.ts";
+import { onProjectAgentsTeam, projectAgentLeadRefusal, projectAgentOrder, projectAgentsTeam, removeAgentIn, TEMPLATE_DELETED, TEMPLATE_SETTINGS } from "./projectagents.ts";
 import { addRule, editRule, moveRule, type ProjectRule, ruleBinding, rulesIn, ruleText } from "./projectrules.ts";
 import { changeProjectSettings, checkFolder, inProject, type Project, Projects, requireSwitch, checkSwitchIn, PERMISSION_CHANGED, switchHolds, switchHoldsIn, switchSiteIn, SWITCH_NAMES, type SwitchName, type SwitchPermission } from "./projects.ts";
 import { ACCESS_LABELS, AGENT_FIELDS, type AgentValues, agentFieldWidens, agentValues, copy, describeFields, type Field, labelOf, pinReadFolders, projectFieldWidens, projectFields, projectValues, render, same, splitNew, validateReadFolders } from "./reach.ts";
 import { type CommandRule, type MadeWorktree, ruleFolder, ruleRefusal, sameFolder, wordsOf } from "./rules.ts";
-import { ACCESS_LEVELS, type Access, type AgentProfile, Agents, type ModelRef } from "./state.ts";
+import { ACCESS_LEVELS, type Access, type AgentProfile, Agents, Library, type ModelRef } from "./state.ts";
 import { madeWorktrees } from "./worktrees.ts";
-import { storedTeamOfAgentIn, teamsOn } from "./teams.ts";
+import { folderNow, putMember } from "./teams.ts";
 import { checkRepository, parseRepository, type Repository } from "./github.ts";
 
 export const TOOL_NAMES = ["project_agents", "project_settings", "project_rules"] as const;
@@ -304,13 +304,44 @@ const AGENTS_DESCRIPTION =
 	"- update_from_template: what would change in `agent` to match its template; with `apply: true`, change it.\n" +
 	"Each change is made at once, and the person sees it as a line they can undo; the result ends with its number. A setting that widens what agents may do (more access, Allow everything, a built-in tool, app, MCP server, reference file, allowed command or delegate added, computer use, the browser, scheduling, worktrees, a set-up command, memory) is never made by this tool: it is put to the person, whose answer comes to you later. Give `why` to tell them why. Variables, sign-ins, colours and the templates themselves are the person's.";
 
-function agentsTool(host: Host, engine: Engine) {
+const wrongTeam = (name: string) => `${name} is not an agent of your team.`;
+
+async function checkAgentTarget(tx: Tx, project: Project, agents: Record<string, AgentProfile>, team: string | undefined, name: string | undefined, restore: boolean): Promise<AgentProfile> {
+	const named = name === undefined ? undefined : agentNamed(agents, project.id, name) ?? agentNamed(agents, project.id, name, true);
+	if (named !== undefined) {
+		const refused = await projectAgentLeadRefusal(named, tx, team !== undefined && project.orchestratorId === named.id);
+		if (refused !== undefined) throw new Error(refused);
+	}
+	if (name !== undefined && name.trim() !== "" && team !== undefined && (named === undefined || !await onProjectAgentsTeam(project.id, named.id, team, tx))) throw new Error(wrongTeam(named?.name ?? name));
+	if (team === undefined && named !== undefined && !await onProjectAgentsTeam(project.id, named.id, team, tx)) throw new Error(PERMISSION_CHANGED);
+	return agentOrRefuse(agents, project.id, name, restore);
+}
+
+async function checkAgentDelegates(tx: Tx, agents: Record<string, AgentProfile>, projectId: string, team: string | undefined, names: readonly string[] | undefined): Promise<string[]> {
+	const ids: string[] = [];
+	for (const name of names ?? []) {
+		const agent = agentNamed(agents, projectId, name);
+		if (agent === undefined) {
+			if (team !== undefined) throw new Error(wrongTeam(name));
+			continue; // Keep the flat tool's existing validation and refusal order in wanted().
+		}
+		if (!await onProjectAgentsTeam(projectId, agent.id, team, tx)) throw new Error(team === undefined ? PERMISSION_CHANGED : wrongTeam(agent.name));
+		ids.push(agent.id);
+	}
+	return ids;
+}
+
+/** The team variant changes only the scope words; the same executor checks standing on every call. */
+export function agentsTool(host: Host, engine: Engine, scoped = false) {
 	return defineTool({
 		name: "project_agents",
-		description: AGENTS_DESCRIPTION,
+		description: scoped ? AGENTS_DESCRIPTION
+			.replace("the agents of this project", "the agents of your team")
+			.replace("Only the project's orchestrator has it.", "Only a lead or the orchestrator has it, in its current conversation.")
+			.replace("the project's agents", "your team's agents") : AGENTS_DESCRIPTION,
 		parameters: obj({
 			action: str({ description: "list, templates, make, change, remove, restore or update_from_template" }),
-			agent: opt(str({ description: "The name of an agent of the project: change, remove, restore, update_from_template" })),
+			agent: opt(str({ description: `The name of an agent of ${scoped ? "your team" : "the project"}: change, remove, restore, update_from_template` })),
 			template: opt(str({ description: "make: the name of a template to copy" })),
 			settings: opt(
 				obj(
@@ -327,7 +358,7 @@ function agentsTool(host: Host, engine: Engine) {
 						summarise_at: opt(nullable(int({ description: "Summarise the conversation at this many tokens; null for the default" }))),
 						memory: opt(bool()),
 						code_mode: opt(bool()),
-						delegates: opt(arr(str(), { description: "The names of the project's agents it may hand work to" })),
+						delegates: opt(arr(str(), { description: `The names of ${scoped ? "your team's" : "the project's"} agents it may hand work to` })),
 						built_in_tools: opt(obj({ on: opt(arr(str())), off: opt(arr(str())) }, { description: `Built-in tools by key: ${BUILT_IN_TOOLS.map((tool) => tool.key).join(", ")}` })),
 						computer: opt(obj({ enabled: opt(bool()), apps: opt(arr(str(), { description: "Bundle ids" })), ask: opt(bool()), test_copies: opt(bool()) })),
 						browser: opt(obj({ enabled: opt(bool()), ask: opt(bool()) })),
@@ -346,19 +377,33 @@ function agentsTool(host: Host, engine: Engine) {
 		}),
 		replay: "safe",
 		execute: async (args, api, context): Promise<ToolExecutionResult> => {
-			const call = callOf(host, api);
+			const conversationId = Number(api.conversationId);
+			const project = inProject(conversationId);
+			if (project === undefined) return refuse(NOT_HERE);
+			const meta = host.meta(api.conversationId);
+			const agentId = host.agentOf(api.conversationId)?.id ?? "";
+			let team: string | undefined;
+			try { team = await projectAgentsTeam(project, conversationId, meta, agentId); }
+			catch (error) { return refuse((error as Error).message); }
+			const call: Call | string = team === undefined ? callOf(host, api) : {
+				conversationId, project, agentId, access: meta?.access ?? "none",
+				by: { kind: "agent", agentId, conversationId, callId: api.callId },
+			};
 			if (typeof call === "string") return refuse(call);
 			const action = args.action.trim().toLowerCase();
 			const agents = engine.agents();
-			const project = call.project;
 			if (action === "list") {
 				const conversations = host.conversations();
 				const working = (id: string) => Object.entries(conversations).some(([key, meta]) => meta.deleted !== true && host.agentOf(Number(key) as never)?.id === id && host.working(Number(key)));
 				const line = (agent: AgentProfile) =>
 					`- ${agent.name}${agent.role === "orchestrator" ? " (the orchestrator, you)" : ""}${agent.removedAt !== undefined ? " (removed)" : ""}: ${render("model", agent.model ?? null)}, ${ACCESS_LABELS[agent.access]}${agent.removedAt === undefined ? `, ${working(agent.id) ? "working" : "idle"}` : ""}${agent.description.trim() === "" ? "" : `. ${agent.description.trim()}`}`;
-				const mine = Object.values(agents)
-					.filter((agent) => agent.projectId === project.id)
-					.sort((a, b) => Number(a.removedAt !== undefined) - Number(b.removedAt !== undefined) || a.createdAt - b.createdAt);
+				const mine: AgentProfile[] = [];
+				try {
+					for (const agent of Object.values(agents)) {
+						if (agent.projectId === project.id && await onProjectAgentsTeam(project.id, agent.id, team)) mine.push(agent);
+					}
+				} catch (error) { return refuse((error as Error).message); }
+				mine.sort(projectAgentOrder);
 				return { output: text(`The agents of ${project.name}:\n${mine.map(line).join("\n")}`) };
 			}
 			if (action === "templates") {
@@ -372,18 +417,36 @@ function agentsTool(host: Host, engine: Engine) {
 			if (!mayChange(call)) return refuse(NO_ACCESS);
 			const earlier = await prior(api, context);
 			if (earlier !== undefined) return answer(earlier);
-			// Refuse what cannot be done before asking the person about it.
+			const dryRun = action === "update_from_template" && args.apply !== true;
+			const delegates = action === "make" || action === "change" ? args.settings?.delegates : undefined;
+			const siteIn = async (tx: Tx) => {
+				const now = (await tx.doc(Projects)).projects[project.id];
+				const current = (await tx.doc(Library)).conversations[String(conversationId)];
+				if (now === undefined || now.archivedAt !== undefined || now.deletedAt !== undefined || team !== await projectAgentsTeam(now, conversationId, current, agentId, tx)) throw new Error(PERMISSION_CHANGED);
+				const site = dryRun ? null : await switchSiteIn(tx, project.id, conversationId, agentId, true);
+				const folder = team === undefined ? project.folder : await folderNow(team, tx);
+				return { key: JSON.stringify([site, team, team === undefined ? null : [current?.access, folder]]), folder };
+			};
+			// Refuse what cannot be done before asking the person about it. Bind the same names in the writing commit.
+			const preflight = async (tx: Tx) => {
+				const site = await siteIn(tx);
+				const all = (await tx.doc(Agents)).agents;
+				const target = action === "make" ? undefined : await checkAgentTarget(tx, project, all, team, args.agent, action === "restore");
+				const ids = await checkAgentDelegates(tx, all, project.id, team, delegates);
+				return { site, target: target === undefined ? undefined : { id: target.id, name: target.name }, ids };
+			};
 			let what: string;
-			let targetId: string | undefined;
+			let checked: Awaited<ReturnType<typeof preflight>> | undefined;
 			try {
+				// Keep the flat tool's validation before its switch check.
+				if (team !== undefined) checked = await api.commit(preflight, context);
 				if (action === "make") {
 					if (args.template !== undefined && templateNamed(agents, args.template) === undefined) throw new Error(`There is no template called ${args.template}. templates lists them.`);
 					const name = args.settings?.name ?? (args.template === undefined ? undefined : templateNamed(agents, args.template)?.name);
 					if (name === undefined || name.trim() === "") throw new Error("Give the new agent a name in settings, or a template to copy.");
 					what = `Make the agent ${name.trim()}${args.template === undefined ? "" : `, a copy of the template ${templateNamed(agents, args.template)!.name}`}.`;
 				} else {
-					const agent = agentOrRefuse(agents, project.id, args.agent, action === "restore");
-					targetId = agent.id;
+					const agent = checked?.target ?? agentOrRefuse(agents, project.id, args.agent, action === "restore");
 					if (action === "change") what = `Change ${agent.name}'s settings: ${Object.keys(args.settings ?? {}).join(", ") || "none"}.`;
 					else if (action === "remove") what = `Remove the agent ${agent.name}.`;
 					else if (action === "restore") what = `Restore the agent ${agent.name}.`;
@@ -394,15 +457,10 @@ function agentsTool(host: Host, engine: Engine) {
 			}
 			// Only Update from template's look at what would change changes nothing, and so asks nothing.
 			const task = String(api.taskId);
-			let site: string | undefined;
 			let permission: SwitchPermission | undefined;
-			const targetTeam = async (tx: Tx) => targetId !== undefined && await teamsOn(project.id, tx) ? await storedTeamOfAgentIn(tx, project.id, targetId) : undefined;
-			let originalTargetTeam: string | undefined;
-			if (!(action === "update_from_template" && args.apply !== true)) {
+			if (!dryRun) {
 				try {
-					const checked = await api.commit(async (tx) => ({ site: await switchSiteIn(tx, project.id, call.conversationId, call.agentId, true), team: await targetTeam(tx) }), context);
-					site = checked.site;
-					originalTargetTeam = checked.team;
+					checked ??= await api.commit(preflight, context);
 				} catch (error) {
 					return refuse((error as Error).message);
 				}
@@ -413,13 +471,15 @@ function agentsTool(host: Host, engine: Engine) {
 			const worktrees = args.settings?.allowed_commands === undefined ? [] : await madeWorktrees(api, context);
 			const why = args.why?.trim() || null;
 			return once(api, context, async (tx) => {
-				await projectIn(tx, project.id);
-				if (site !== undefined) {
-					if (site !== await switchSiteIn(tx, project.id, call.conversationId, call.agentId, true) || originalTargetTeam !== await targetTeam(tx)) throw new Error(PERMISSION_CHANGED);
-					await checkSwitchIn(tx, { conversationId: call.conversationId, task, call: api.callId }, "makeAgents", permission);
-				}
-				const stored = (await tx.doc(Agents)).agents;
-				const all = copy(stored);
+				if (team === undefined) await projectIn(tx, project.id);
+				let current: Awaited<ReturnType<typeof preflight>>;
+				try { current = await preflight(tx); }
+				catch (error) { throw team !== undefined && checked !== undefined ? new Error(PERMISSION_CHANGED) : error; }
+				if (checked !== undefined && (current.site.key !== checked.site.key || current.target?.id !== checked.target?.id || (team !== undefined && !same(current.ids, checked.ids)))) throw new Error(PERMISSION_CHANGED);
+				if (!dryRun) await checkSwitchIn(tx, { conversationId, task, call: api.callId }, "makeAgents", permission);
+				const all = copy((await tx.doc(Agents)).agents);
+				const { folder } = current.site;
+				const settingsProject = team === undefined ? project : { ...project, folder };
 				if (action === "make") {
 					let base: AgentValues;
 					let template: AgentProfile | undefined;
@@ -428,40 +488,43 @@ function agentsTool(host: Host, engine: Engine) {
 						if (template === undefined) throw new Error(`There is no template called ${args.template}. templates lists them.`);
 						base = agentValues(template, await memoryOf(tx, template.id));
 						// Its delegates as the project's copies of the templates they name (3.3); one with none is left out.
-						const copyOf = (id: string) =>
-							Object.values(all)
-								.filter((agent) => agent.projectId === project.id && agent.removedAt === undefined && agent.template?.id === id)
-								.sort((a, b) => a.createdAt - b.createdAt)[0]?.id;
-						base.delegates = template.delegates.map(copyOf).filter((id): id is string => id !== undefined);
+						const copies = new Map<string, string>();
+						for (const agent of Object.values(all).sort((a, b) => a.createdAt - b.createdAt)) {
+							const of = agent.template?.id;
+							if (of !== undefined && !copies.has(of) && agent.projectId === project.id && agent.removedAt === undefined && await onProjectAgentsTeam(project.id, agent.id, team, tx)) copies.set(of, agent.id);
+						}
+						base.delegates = template.delegates.map((id) => copies.get(id)).filter((id): id is string => id !== undefined);
 						base.allowEverything = false;
 						base.readFolders = [];
 					} else base = agentValues(NEW_AGENT, false);
-					const want = wanted(base, args.settings ?? {}, { agents: all, project, worktrees });
+					const want = wanted(base, args.settings ?? {}, { agents: all, project: settingsProject, worktrees });
 					if (want.name === "") throw new Error("Give the new agent a name in settings, or a template to copy.");
 					// Made at the baseline for every setting that would widen reach, and one request for all of those (7.1, 7.2).
 					const { made, asked } = splitNew(want);
 					const now = Date.now();
 					const { id } = await engine.saveAgent(
-						{ ...profileOf(made), id: undefined, cwd: project.folder },
+						{ ...profileOf(made), id: undefined, cwd: folder },
 						{
 							tx,
 							project: project.id,
+							...(team === undefined ? {} : { projectTeamFolder: folder }),
 							marks: { madeBy: { agentId: call.agentId, conversationId: call.conversationId }, ...(template === undefined ? {} : { template: { id: template.id, copiedAt: now, templateUpdatedAt: template.updatedAt ?? template.createdAt } }) },
 							// A copy takes " 2", " 3"… when its name is taken, as a duplicate does; its allowed commands are asked for.
 							...(template === undefined ? {} : { copiedRules: [] }),
 						},
 					);
+					if (team !== undefined) await putMember(tx, project.id, id, team);
 					const agent = copy((await tx.doc(Agents)).agents[id]!);
 					const summary = `Made the agent ${agent.name}${template === undefined ? "" : `, a copy of the template ${template.name}`} (${render("model", agent.model)}, ${ACCESS_LABELS[agent.access]})`;
-					const change = await record(tx, project.id, { by: call.by, op: { kind: "agent.make", agent }, inverse: { kind: "agent.remove", id }, summary });
+					const op: Op = { kind: "agent.make", agent, ...(team === undefined ? {} : { team }) };
+					const change = await record(tx, project.id, { by: call.by, op, inverse: inverseOf(op), summary });
 					const done: Done = { text: `${summary}. The person can undo it. (change ${change.id})`, change: change.id };
 					if (asked.length === 0) return done;
 					const reach = reachOf({ kind: "agent.change", id, fields: asked }, `Change ${agent.name}: ${describeFields(asked, namesIn({ ...all, [id]: agent }))}`);
 					const { need, already } = await askReach(tx, { projectId: project.id, conversationId: call.conversationId, callId: api.callId, change: reach, why });
 					return { text: `${done.text}\n${askedText(reach.summary, need, already)}`, change: change.id, need: need.id };
 				}
-				const agent = agentOrRefuse(all, project.id, args.agent, action === "restore");
-				if (site !== undefined && agent.id !== targetId) throw new Error(PERMISSION_CHANGED);
+				const agent = all[current.target!.id]!;
 				if (action === "remove") {
 					await removeAgentIn(tx, agent.id);
 					const summary = `Removed the agent ${agent.name}`;
@@ -477,7 +540,7 @@ function agentsTool(host: Host, engine: Engine) {
 				}
 				const now = agentValues(agent, await memoryOf(tx, agent.id));
 				if (action === "change") {
-					const want = wanted(now, args.settings ?? {}, { agents: all, project, self: agent.id, worktrees });
+					const want = wanted(now, args.settings ?? {}, { agents: all, project: settingsProject, self: agent.id, worktrees });
 					const fields = AGENT_FIELDS.filter((name) => !same(now[name], want[name])).map((name): Field => ({ name, before: now[name], after: want[name] }));
 					return changeAgent(tx, call, agent, fields, all, `Changed ${agent.name}`, why);
 				}
