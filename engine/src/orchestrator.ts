@@ -677,18 +677,11 @@ export async function makeLeadConversation(tx: Tx, teamId: string, change?: Agen
 }
 
 /**
- * After the commit that made a lead's conversation (`makeLeadConversation`) or started one afresh: what features do for
- * a conversation the person starts with an agent (`created`), as for `projects.create`, and the leads read again.
+ * After the commit that made a lead's conversation (`makeLeadConversation`): the leads read again. Not what features do
+ * for a conversation the person starts with an agent (`created`): a lead's conversation is made in its team's folder,
+ * with no checkout of its own and no set-up command, whatever its agent's own setting (15.11), for Start fresh too.
  */
-export async function leadConversationMade(conversation: number): Promise<void> {
-	const agent = host?.agentOf(conversation as unknown as ConversationId);
-	for (const feature of host?.features ?? []) {
-		try {
-			if (agent !== undefined) await feature.created?.(conversation, agent);
-		} catch (error) {
-			engineOf?.log("a lead's conversation was made, but a feature could not set it up:", error instanceof Error ? error.message : error);
-		}
-	}
+export async function leadConversationMade(_conversation: number): Promise<void> {
 	await leadsRead?.();
 }
 
@@ -1097,8 +1090,9 @@ async function startFresh(host: Host, engine: Engine, of: FreshOf): Promise<numb
 	await reloadProjects();
 	await reloadWakes();
 	if (lead !== undefined) await leadsRead?.();
-	// What features do for a conversation the person starts with an agent; the conversation is made by now.
-	for (const feature of host.features) {
+	// What features do for a conversation the person starts with an agent; the conversation is made by now. Not for a
+	// lead's, made in its team's folder with no checkout or set-up of its own (`leadConversationMade`).
+	for (const feature of lead === undefined ? host.features : []) {
 		try {
 			await feature.created?.(conversation, chosen);
 		} catch (error) {

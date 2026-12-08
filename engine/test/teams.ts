@@ -2341,8 +2341,17 @@ FEATURES.push((host) => {
 	mkdirSync(leadHome);
 	const shop = join(lead3, "shop");
 	mkdirSync(shop);
-	const webFolder = join(lead3, "web");
+	// The project's folder a repository, and the team's a folder in it, so that a lead whose own setting gives each
+	// conversation a worktree, with a set-up command, would get both from the ordinary path (#1373's correction 4).
+	const webFolder = join(shop, "web");
 	mkdirSync(webFolder);
+	writeFileSync(join(webFolder, "README"), "Web\n");
+	const gitShop = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: shop, stdio: "pipe" });
+	gitShop("init", "-q", "-b", "main");
+	gitShop("add", ".");
+	gitShop("commit", "-q", "-m", "first");
+	const setupMark = join(lead3, "set-up-ran");
+	const worktreesOf = () => execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: shop, encoding: "utf8" }).split("\n").filter((line) => line.startsWith("worktree ")).length;
 	const flatFolder = join(lead3, "flat");
 	mkdirSync(flatFolder);
 	const source = (name: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", name)).href);
@@ -2472,7 +2481,7 @@ FEATURES.push((host, engine) => {
 		const flat = await app.call("projects.create", { folder: flatFolder });
 		const orchestrator = app.events.agents.agents.find((one: any) => one.id === app.events.projects.projects.find((row: any) => row.id === projectId).orchestratorId).name as string;
 		const forge = (await app.call("projects.addAgent", { projectId, agent: { name: "Forge", access: "full" } })).id as string;
-		const web = (await app.call("projects.addAgent", { projectId, agent: { name: "Web", access: "full", delegates: [forge] } })).id as string;
+		const web = (await app.call("projects.addAgent", { projectId, agent: { name: "Web", access: "full", delegates: [forge], worktree: true, setup: `touch '${setupMark}'` } })).id as string;
 		const pixel = (await app.call("projects.addAgent", { projectId, agent: { name: "Pixel", access: "full" } })).id as string;
 		const flatAgent = (await app.call("projects.addAgent", { projectId: flat.id, agent: { name: "Flatty", access: "full" } })).id as string;
 		const team = `t-${randomUUID()}`;
@@ -2497,6 +2506,7 @@ FEATURES.push((host, engine) => {
 		await app.until("its row", () => app.row(lc)?.lead !== undefined, SOON);
 		assert.deepEqual([app.row(lc).agentId, app.row(lc).projectId, app.row(lc).title], [web, projectId, ""]);
 		assert.equal(app.state(lc).agent.cwd, webFolder, "in the team's folder now");
+		assert.deepEqual([worktreesOf(), existsSync(setupMark)], [1, false], "its lead's own worktree setting made no checkout and ran no set-up command");
 		await assert.rejects(op("makeAgain", { teamId: team }), { message: "This team has a conversation with its lead already: start afresh from it instead." });
 		await assert.rejects(op("make", { team: { ...record(), id: `t-${randomUUID()}`, lead: pixel, above: `t-${randomUUID()}` } }), /Unknown team/);
 		step("1: a lead's conversation is made in the commit that makes its team, of its lead, in its folder now, pinned and set as the team's; not twice");
@@ -2611,6 +2621,7 @@ FEATURES.push((host, engine) => {
 		await app.until("the roles", () => app.row(lc)?.lead?.current === false && app.row(nc)?.lead?.current === true && app.state(lc)?.lead?.current === false, SOON);
 		assert.equal(app.row(nc).freshFrom, lc);
 		assert.equal(app.state(nc).agent.cwd, webFolder);
+		assert.deepEqual([worktreesOf(), existsSync(setupMark)], [1, false], "nor did the person's Start fresh of it");
 		await assert.rejects(app.call("submit", { id: lc, text: "Still there?" }), { message: "This is an earlier conversation with Web. Write in the current one." });
 		await assert.rejects(app.call("continue", { id: lc }), { message: "This is an earlier conversation with Web. Write in the current one." });
 		assert.ok(app.items(lc).length > 0 && app.row(lc).archivedAt === undefined, "readable, not archived");
