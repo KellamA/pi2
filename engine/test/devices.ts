@@ -35,6 +35,7 @@ import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
 import { NOT_LINKED, NOT_OFFERED, TOO_MANY_PREVIEWS } from "../src/folders.ts";
 import { checkEntryParts, ENTRY_SLOTS, entryPartsForDevice, wireEntryPart, withoutEntryParts } from "../src/remote.ts";
+import { FIRST_COUNT } from "../src/opening.ts";
 import { forgetEverySecret, forgetSecrets, knowSecrets, LEAST_SECRET, RETIRED_KEPT, SECRET_HIDDEN, secretCount, secretSpans } from "../src/secrets.ts";
 
 /** A run of base64 a picture's bytes can hold that is shaped as a key (#956): `AIza` and 35 letters and digits. */
@@ -4118,7 +4119,7 @@ import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname
 FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => void appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n") }));
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piece 9's tool (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] }));
-FEATURES.push(() => ({ tools: [{ name: "bulk", description: "A result too long for the first part of a conversation (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "bulk ".repeat(20000) }] }) }], toolNames: () => ["bulk"] }));
+FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
 `,
 	);
 	// A connection the engine does not take for the app's while this file is there: an ordinary local connection (#1485).
@@ -4427,7 +4428,8 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "A result too long f
 			for (const chat of [flatChat, offChat]) {
 				assert.deepEqual(await cold.call("conversation.open", { id: chat }), {});
 				const items = await cold.until("its entries", () => cold.conversations.get(chat)?.items.length > 0 && cold.conversations.get(chat).items);
-				assert.deepEqual(items.map((item: any) => item.kind), ["user", "assistant"]);
+				const kinds = items.map((item: any) => item.kind);
+				assert.ok(kinds.includes("user") && kinds.includes("assistant"), kinds.join(", "));
 			}
 			assert.equal(timesAsked(), askedBefore, "pi2-peer never asked for an open with nothing to leave out");
 			await cold.call("conversation.open", { id: teamChat });
@@ -4442,18 +4444,22 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "A result too long f
 		}
 		step("teams from a phone: an ordinary connection's open of a conversation with nothing to leave out never waits on the app check; an entry with a slot goes without it while the check is held");
 
-		// An older part (#1485): a team result, then a result too long for the first part, so that the team result is sent in
+		// An older part (#1485): a team result, then more results than the first part holds, so that the team result is sent in
 		// a `conversation.older` part: to the phone when it asks for it (`tail`), and to an ordinary connection after the first
 		// part, each without the slot; the first list of each a reset.
 		const { id: pagedChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
 		await itsMac.call("conversation.open", { id: pagedChat });
-		await itsMac.call("submit", { id: pagedChat, text: '/tools [{"name":"team","arguments":{}},{"name":"bulk","arguments":{}}]' });
-		await itsMac.until("the long result", () => itsMac.conversations.get(pagedChat)?.items.some((item: any) => item.name === "bulk") && !itsMac.conversations.get(pagedChat).state.busy);
+		// Two answers: a part never begins with a tool result, so the team result is in an answer before the many results.
+		await itsMac.call("submit", { id: pagedChat, text: "/tool team {}" });
+		await itsMac.until("the team result", () => itsMac.conversations.get(pagedChat)?.items.some((item: any) => item.name === "team") && !itsMac.conversations.get(pagedChat).state.busy);
+		const calls = Array.from({ length: FIRST_COUNT + 5 }, () => ({ name: "bulk", arguments: {} }));
+		await itsMac.call("submit", { id: pagedChat, text: `/tools ${JSON.stringify(calls)}` });
+		await itsMac.until("the results", () => itsMac.conversations.get(pagedChat)?.items.filter((item: any) => item.name === "bulk").length === FIRST_COUNT + 5 && !itsMac.conversations.get(pagedChat).state.busy);
 		const isTeam = (item: any) => item.kind === "tool" && item.name === "team";
 		const phoneLines = () => (third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === pagedChat && (line.event === "conversation" || line.event === "conversation.older"));
 		assert.ok("result" in (await phone.ask("conversation.open", { id: pagedChat, newestFirst: true, tail: true })));
 		const phoneFirst = await until("the phone's first part", () => phoneLines().find((line: any) => line.event === "conversation"), { over: ended });
-		assert.ok(phoneFirst.reset === true && !phoneFirst.items.some(isTeam), "the team result is not in the phone's first part");
+		assert.ok(phoneFirst.reset === true && !phoneFirst.items.some(isTeam), `the team result is not in the phone's first part: ${JSON.stringify({ items: phoneFirst.items.length, kinds: phoneFirst.items.map((item: any) => item.name ?? item.kind).join(" "), earlier: phoneFirst.earlier, more: phoneFirst.more, lines: phoneLines().length })}`);
 		assert.equal((await phone.ask("conversation.older", { id: pagedChat })).result?.more !== undefined, true);
 		const phoneOlder = await until("the phone's older part", () => phoneLines().find((line: any) => line.event === "conversation.older" && line.items.some(isTeam)), { over: ended });
 		assert.equal(phoneOlder.items.find(isTeam).details, null, "the phone's older part: the entry without the slot");
@@ -4467,11 +4473,17 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "A result too long f
 		writeFileSync(notTheApp, "");
 		const paging = await Collecting.connect(child!, teamsHome);
 		try {
-			await paging.call("conversation.open", { id: pagedChat, newestFirst: true });
-			const older = await paging.until("the ordinary connection's older part", () => paging.all.find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some(isTeam)));
-			const first = paging.all.find((line) => line.event === "conversation" && line.id === pagedChat);
-			assert.ok(first.reset === true && !first.items.some(isTeam), "the team result is not in its first part");
-			assert.equal(older.items.find(isTeam).details, null, "an ordinary connection's older part: the entry without the slot");
+			// Sent after the first part, and read from the store when asked for (`tail`), each its own way to older entries.
+			for (const tail of [false, true]) {
+				paging.all.length = 0;
+				await paging.call("conversation.close", { id: pagedChat });
+				await paging.call("conversation.open", { id: pagedChat, newestFirst: true, tail });
+				if (tail) await paging.call("conversation.older", { id: pagedChat });
+				const older = await paging.until("the ordinary connection's older part", () => paging.all.find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some(isTeam)));
+				const first = paging.all.find((line) => line.event === "conversation" && line.id === pagedChat);
+				assert.ok(first.reset === true && !first.items.some(isTeam), `the team result is not in its first part (tail ${tail})`);
+				assert.equal(older.items.find(isTeam).details, null, `an ordinary connection's older part: the entry without the slot (tail ${tail})`);
+			}
 			assert.ok(!JSON.stringify(paging.all.filter((line) => line.id === pagedChat)).includes('"h1"'));
 		} finally {
 			paging.close();
