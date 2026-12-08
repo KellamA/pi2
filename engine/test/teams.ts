@@ -2454,9 +2454,30 @@ wireWatcher((teamId) => {
 FEATURES.push((host, engine) => {
 	const commit = (edit) => engine.harness().commit(edit, engine.context());
 	let observed, batches, queuedChecks = 0;
+	let delegateRace, raceMark, startTrace;
+	const markDelegate = ({ teamId, removed }) => commit(async (tx) => {
+		const row = await storedTeamIn(tx, teamId);
+		await putTeam(tx, { ...row, ...(removed ? { removedAt: Date.now() } : { paused: { at: Date.now(), by: "person" } }) });
+	});
+	const send = host.sendToChat;
+	host.sendToChat = async (id, task, ...rest) => {
+		if (delegateRace?.at === "input" && task === delegateRace.title) {
+			const race = delegateRace;
+			delegateRace = undefined;
+			if (race.accepted) {
+				const chat = await engine.harness().conversation(id, engine.context());
+				await chat.submit({ type: "input", content: "Already accepted" }, engine.context());
+			}
+			await markDelegate(race);
+		}
+		return send(id, task, ...rest);
+	};
 	const queueGate = Number(process.env.QUEUE_GATE);
 	const queueFile = (name) => join(folder, "queue-" + name);
 	const ops = {
+		delegateRace: (race) => { delegateRace = race; raceMark = undefined; },
+		delegateTrace: () => { const recorded = startTrace; startTrace = recorded === undefined ? [] : undefined; return recorded; },
+		delegateMarked: async () => { await raceMark; return delegateRace === undefined; },
 		inbox: async ({ conversation }) => JSON.stringify(await engine.harness().snapshot(InboxDoc, conversation, engine.context())),
 		queueDirect: async ({ conversation, content, inputOrigin }) => {
 			const chat = await engine.harness().conversation(conversation, engine.context());
@@ -2601,6 +2622,17 @@ FEATURES.push((host, engine) => {
 			} })],
 		toolNames: () => ["resolved_test_tools"],
 		start: async () => {
+		engine.harness().observeCommits({ advance: ({ changes }) => {
+			const kinds = changes.filter((c) => c.type === "document").map((c) => c.record.kind);
+			if (startTrace !== undefined && changes.some((c) => c.type === "submission" && c.value.type === "input" && c.value.requestId?.startsWith("delegate:"))) {
+				startTrace.push(kinds.includes("pi2.library"));
+			}
+			const race = delegateRace;
+			if (race?.at === "worktree" && changes.some((c) => c.type === "conversation") || race?.at === "setup" && kinds.includes("pi2.worktrees")) {
+				delegateRace = undefined;
+				raceMark = markDelegate(race);
+			}
+		}, end: () => {} });
 		setInterval(async () => {
 			const file = join(folder, "op.json");
 			const taken = join(folder, "op.taken.json");
@@ -3177,11 +3209,13 @@ FEATURES.push((host, engine) => {
 		const shopLead = await add("Shop Lead", [ownWorker]);
 		const otherLead = await add("API");
 		const setProject = (settings: object) => app.call("projects.set", { id: dept, settings });
-		const delegateTo = (id: number, agent: string, title: string) => app.tools(id, `/tools ${JSON.stringify([{ name: "delegate", arguments: { agent, title, task: title } }])}`).then(([result]) => result);
+		const delegateTo = (id: number, agent: string, title: string, options = {}) => app.tools(id, `/tools ${JSON.stringify([{ name: "delegate", arguments: { agent, title, task: title, ...options } }])}`).then(([result]) => result);
 		const storedKids = (id: number) => Object.entries(JSON.parse(storedText("pi2.library", leadHome)!).conversations as Record<string, Meta>).filter(([, meta]) => meta.parent === id);
 		await app.open(root);
 		await setProject({ withoutAsking: { startAgents: true } });
+		await op("delegateTrace");
 		assert.match((await delegateTo(root, "Builder", "Flat as before")).text, /You said: "Flat as before"/);
+		assert.deepEqual(await op("delegateTrace"), [false, false], "flat input admissions/settlement must not write Library in their commit");
 		const flatChild = Number(storedKids(root).find(([, meta]) => meta.title === "Flat as before")![0]);
 		const [flatContinued] = await app.tools(root, `/continue ${flatChild}: Flat continue as before`);
 		assert.match(flatContinued.text, /You said: "Flat continue as before"/);
@@ -3272,6 +3306,54 @@ FEATURES.push((host, engine) => {
 				await app.call("conversation.configure", { id: local, access: "full" });
 			}
 		});
+		const fenceMark = join(lead3, "delegate-setup");
+		const fenceWorker = await add("Fence Worker");
+		await app.call("agents.save", { agent: { id: fenceWorker, name: "Fence Worker", setup: `touch '${fenceMark}'` } });
+		await op("agentFolder", { agentId: fenceWorker, folder: shop });
+		await op("member", { projectId: dept, agentId: fenceWorker, teamId: shopTeam });
+		for (const [at, wait, removed] of [["worktree", true, false], ["setup", true, false], ["input", true, false], ["input", false, true]] as const) {
+			await check(`10(d) fence at ${at}, ${wait ? "waited" : "detached"}`, async () => {
+				const title = `Fenced ${at} ${wait}`;
+				const branch = `fence-${at}`;
+				const before = worktreesOf();
+				await op("delegateRace", { at, teamId: shopTeam, title, removed });
+				try {
+					const result = await delegateTo(local, "Fence Worker", title, { wait, ...(at === "input" ? {} : { worktree: branch }) });
+					assert.equal(await op("delegateMarked"), true);
+					assert.equal(worktreesOf(), before + Number(at === "setup"), `10(d) checkout dispatch at ${at}`);
+					if (at !== "input") assert.equal(existsSync(fenceMark), false, "10(d) setup was not dispatched");
+					assert.equal(result.text, PERMISSION_CHANGED, `10(d) refusal at ${at}`);
+					const [id, meta] = storedKids(local).find(([, each]) => each.title === title)!;
+					assert.ok(meta.archivedAt !== undefined && meta.deleted !== true && meta.subChatTask === undefined);
+					if (at === "setup") assert.equal(JSON.parse(storedText("pi2.worktrees", leadHome)!).conversations[id].branch, branch);
+					await app.open(Number(id));
+					assert.deepEqual(app.items(Number(id), "user"), []);
+					if (at === "setup") assert.deepEqual(app.items(Number(id), "setup"), []);
+				} finally { await op("set", { teamId: shopTeam, fields: {}, unset: ["paused", "removedAt"] }); }
+			});
+		}
+		await check("10(d) refuses without archiving a child with accepted input or a continuation", async () => {
+			const title = "Already has input";
+			await op("delegateRace", { at: "input", teamId: shopTeam, title, accepted: true });
+			try { assert.equal((await delegateTo(local, "Builder", title)).text, PERMISSION_CHANGED); }
+			finally { await op("set", { teamId: shopTeam, fields: {}, unset: ["paused"] }); }
+			const child = Number(storedKids(local).find(([, meta]) => meta.title === title)![0]);
+			const continuation = "Do not start continuation";
+			const existing = await op("subChat", { parent: local, agentId: deptWorker });
+			await op("delegateRace", { at: "input", teamId: shopTeam, title: continuation });
+			try { assert.ok((await delegateTo(local, "Builder", continuation, { chat: existing })).text.includes(PERMISSION_CHANGED)); }
+			finally { await op("set", { teamId: shopTeam, fields: {}, unset: ["paused"] }); }
+			for (const id of [child, existing]) {
+				const meta = storedKids(local).find(([key]) => Number(key) === id)![1];
+				assert.equal(meta.archivedAt, undefined);
+				assert.notEqual(meta.deleted, true);
+			}
+			await app.open(existing);
+			assert.deepEqual(app.items(existing, "user"), []);
+			await app.open(child);
+			assert.deepEqual(app.items(child, "user").map((item) => item.text), ["Already accepted"]);
+		});
+		await op("member", { projectId: dept, agentId: fenceWorker, teamId: apiTeam });
 		await op("spend", { projectId: dept });
 		await setProject({ limits: { dailySpend: 0.01, planShare: null }, withoutAsking: { passLimits: false } });
 		const limitCard = async (title: string) => {

@@ -444,6 +444,8 @@ try {
 		assert.equal(cwdOf(lead), project, "the parent stays where it was");
 		assert.equal((client.events.library?.conversations ?? []).find((c: Event) => c.id === one)?.title, "Worker: sub-one", "without a title, it is named after its branch");
 		assert.equal(realpathSync(readFileSync(setupRan, "utf8").trim()), realpathSync(oneRoot), "the agent's set-up command ran in it");
+		assert.deepEqual(client.conversations.get(one)?.items.filter((item: Event) => item.kind === "setup").map((item: Event) => item.details.status),
+			["running", "done"], "the callback-free path records the original setup lifecycle once");
 		const told = await client.tool(lead, `/continue ${one}: /system`);
 		assert.ok(told.text.includes("This conversation works in a git worktree of its own") && told.text.includes("sub-one"), `continued, it is told about its worktree: ${told.text}`);
 		assert.ok(told.text.includes("Do not use `git stash`"), `and not to stash, since every worktree shares the stashes: ${told.text}`);

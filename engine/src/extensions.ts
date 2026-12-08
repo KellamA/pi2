@@ -42,7 +42,7 @@ import { judgeCommand, proposeRule, ruleFolder } from "./rules.ts";
 import { isArchived, isPutAway } from "./archive.ts";
 import { noteSubChats, subChatsTool } from "./subchats.ts";
 import { ALLOWED_BY_EVERYTHING, type AgentProfile, type Inbox, type InboxItem, Library, type Meta, type ModelRef } from "./state.ts";
-import { madeWorktrees, makeWorktree, repoOf, subChatBranch, subChatFolder, worktreeOf } from "./worktrees.ts";
+import { type BeforeWorktreeStep, madeWorktrees, makeWorktree, repoOf, subChatBranch, subChatFolder, worktreeOf, WorktreeStepRefused } from "./worktrees.ts";
 import { limitOf } from "./limitwait.ts";
 import { CARRY_ON, plainProviderError } from "./providererror.ts";
 import { nearlyUsedUp, usedUpUntil } from "./limits.ts";
@@ -50,7 +50,7 @@ import { unlessMessaged } from "./heed.ts";
 import { handOffWords, reportRun, waitForRun } from "./reports.ts";
 import { watch } from "./wakes.ts";
 import { PERMISSION_CHANGED, PROJECT_DELETED, projectDeleted, projectOf, requireSwitch, type Start, startWithRefusal, type SwitchPermission } from "./projects.ts";
-import { checkDelegateIn, delegateAgentNamed, type DelegateGate, delegatePlacementRefusal, delegateSwitchSite, delegateTeamHint, durableProjectAgentIds } from "./projectagents.ts";
+import { checkDelegateIn, delegateAgentNamed, type DelegateGate, delegatePlacementRefusal, delegateStartFence, delegateSwitchSite, delegateTeamHint, durableProjectAgentIds } from "./projectagents.ts";
 import { admit, limitRefusal } from "./projectlimits.ts";
 import { createDelegateChild, holdDelegateIn } from "./projectlimitstarts.ts";
 import { teamsOn } from "./teams.ts";
@@ -149,14 +149,16 @@ export async function giveWorktree(
 	branch: string,
 	from: string | undefined,
 	context: Context,
+	beforeStep?: BeforeWorktreeStep,
 ): Promise<string | undefined> {
 	const meta = (await read.snapshot(Library, context))?.conversations[String(child)];
 	if (meta?.deleted === true) return "it failed before, and the sub-chat was removed.";
 	if ((await worktreeOf(read, child, context)) !== undefined) return undefined;
 	try {
-		await makeWorktree(child, branch.trim(), from);
+		await makeWorktree(child, branch.trim(), from, beforeStep);
 		return undefined;
 	} catch (error) {
+		if (error instanceof WorktreeStepRefused) throw error;
 		// The sub-chat never had a message: nothing in it is worth keeping, so it is not left in the sidebar.
 		await read.commit(async (tx) => {
 			const stored = (await tx.doc(Library)).conversations[String(child)];
@@ -504,13 +506,31 @@ export function pi2Extension(host: Host): Extension {
 				return createDelegateChild(tx, { parent, target, change, title: named, key: String(api.taskId) });
 			}, context);
 			if (child === undefined) return { output: text(held ?? "Not started."), isError: true };
+			const fence = delegateStartFence(gate, {
+				parent, target: target.id, child, madeBy: key.task, call: key, requestId: `delegate:${key.task}`,
+				commit: (edit) => api.commit(edit, context),
+			});
 			const branch = await subChatBranch(args.worktree, target, change.cwd ?? null);
 			if (branch !== undefined) {
-				const failed = await giveWorktree(api, child as unknown as number, branch, args.from, context);
-				if (failed !== undefined) return { output: text(`No worktree could be made for the sub-chat, so nothing was handed over: ${failed}`), isError: true };
+				try {
+					const failed = await giveWorktree(api, child as unknown as number, branch, args.from, context, fence?.beforeStep);
+					if (failed !== undefined) return { output: text(`No worktree could be made for the sub-chat, so nothing was handed over: ${failed}`), isError: true };
+				} catch (error) {
+					if (!(error instanceof WorktreeStepRefused)) throw error;
+					return { output: text(error.message), isError: true };
+				}
 			}
 			// Lets the app open the subagent's transcript from the call's card.
 			await api.details({ conversationId: child as unknown as number, agentId: target.id, agentName: target.name }, context);
+			if (fence !== undefined) {
+				let refused: string | undefined;
+				const sent = await host.sendToChat(child as unknown as number, args.task, `delegate:${key.task}`, async (tx) => {
+					refused = await fence.checkIn(tx);
+					return refused === undefined;
+				});
+				if (sent === undefined) return { output: text(refused ?? "The sub-chat could not be reached, so nothing was handed over."), isError: true };
+				return withLimit(waits ? await answer(child as unknown as number, target, named, sent) : await handOff(child as unknown as number, sent, target.name, named, target.id));
+			}
 			if (!waits) {
 				// Belonging to no call, it is reached as the person's messages reach a conversation.
 				const sent = await host.sendToChat(child as unknown as number, args.task, `delegate:${String(api.taskId)}`);

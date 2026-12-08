@@ -5,14 +5,14 @@ import type { Host } from "./extensions.ts";
 import type { Engine, FeatureParts } from "./features.ts";
 import { needsIn, type StoredNeed, onAnswer } from "./needs.ts";
 import { ownsSubChat } from "./orchestrator.ts";
-import { checkDelegateIn, type DelegateGate } from "./projectagents.ts";
+import { checkDelegateIn, type DelegateGate, delegateStartFence } from "./projectagents.ts";
 import { admit, rememberReading } from "./projectlimits.ts";
 import { addNews, PROJECT_ARCHIVED, Projects, type Start } from "./projects.ts";
 import { reportRun } from "./reports.ts";
 import { Agents, Library, type AgentProfile, type ModelRef, type Meta, runsAs } from "./state.ts";
 import { pinTeamIn } from "./teams.ts";
 import { watch } from "./wakes.ts";
-import { makeWorktree, subChatBranch, subChatFolder, worktreeOf } from "./worktrees.ts";
+import { makeWorktree, subChatBranch, subChatFolder, worktreeOf, WorktreeStepRefused } from "./worktrees.ts";
 
 const conversation = (id: number) => id as unknown as ConversationId;
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -81,6 +81,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 	const harness = () => engine.harness();
 	const context = () => engine.context();
 	const decided = (tx: Tx, projectId: string, id: string, line: string) => addNews(tx, projectId, { kind: "limit", ref: id, text: line });
+	const failedStart = (start: Start, reason: string) => `The person allowed the start with ${start.agentName}, but it could not start: ${reason}`;
 
 	async function finish(id: string, pending: Pending, failure?: string): Promise<void> {
 		await harness().commit(async (tx) => {
@@ -93,7 +94,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 			}
 			await decided(tx, pending.projectId, id, failure === undefined
 				? `The person allowed the start with ${pending.start.agentName}: sub-chat ${pending.child} “${pending.title}”.`
-				: `The person allowed the start with ${pending.start.agentName}, but it could not start: ${failure}`);
+				: failedStart(pending.start, failure));
 		}, context());
 	}
 
@@ -104,17 +105,34 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 			const { start, child, projectId } = pending;
 			const parent = start.parent!;
 			const key = `limit:${id}`;
+			const fence = delegateStartFence(start.kind === "new" ? pending.delegate?.gate : undefined, {
+				parent, target: start.agentId, child: conversation(child), madeBy: key, requestId: key,
+				call: pending.delegate ?? { task: "", call: "" },
+				commit: (edit) => harness().commit(edit, context()),
+				refusedIn: async (tx, reason) => {
+					const doc = await allowedIn(tx);
+					if (doc.starts[id] === undefined) return;
+					delete doc.starts[id];
+					await decided(tx, projectId, id, failedStart(start, reason));
+				},
+			});
 			const branch = typeof start.options.worktree === "string" ? start.options.worktree.trim() : pending.branch;
 			if (branch !== undefined) {
 				try {
-					if ((await worktreeOf(harness(), child, context())) === undefined) await makeWorktree(child, branch, typeof start.options.from === "string" ? start.options.from : undefined);
+					if ((await worktreeOf(harness(), child, context())) === undefined) await makeWorktree(child, branch, typeof start.options.from === "string" ? start.options.from : undefined, fence?.beforeStep);
 				} catch (error) {
+					if (error instanceof WorktreeStepRefused) throw error;
 					await finish(id, pending, error instanceof Error ? error.message : String(error));
 					throw error;
 				}
 			}
 			let unavailable: string | undefined;
+			let fenced: string | undefined;
 			const sent = await host.sendToChat(child, start.task, key, async (tx, meta, model) => {
+				if (fence !== undefined) {
+					fenced = await fence.checkIn(tx);
+					if (fenced !== undefined) return false;
+				}
 				const project = (await tx.doc(Projects)).projects[projectId];
 				const library = (await tx.doc(Library)).conversations;
 				const agents = (await tx.doc(Agents)).agents;
@@ -131,6 +149,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 				if (start.title !== null && meta.renamed !== true) meta.title = start.title;
 				return true;
 			});
+			if (fenced !== undefined) throw new Error(fenced);
 			if (sent === undefined) {
 				await finish(id, pending, unavailable ?? "The sub-chat could not be reached.");
 				throw new Error(unavailable ?? "The sub-chat could not be reached.");
@@ -202,7 +221,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 		const child = start.chat ?? Number(await createDelegateChild(tx, { parent, target, change: change!, title, key: `limit:${id}` }));
 		// A new sub-chat of an agent whose own setting gives it a worktree gets one, as `delegate`'s does (#604).
 		const branch = start.kind === "new" && typeof start.options.worktree !== "string" ? await subChatBranch(undefined, target, change?.cwd ?? null) : undefined;
-		const pending: Pending = { projectId, start, child, model: copy(model ?? null), title, ...(branch === undefined ? {} : { branch }), ...(delegate === undefined ? {} : { delegate }) };
+		const pending: Pending = { projectId, start, child, model: copy(model ?? null), title, ...(branch === undefined ? {} : { branch }), ...(delegate === undefined ? {} : { delegate: copy(delegate) }) };
 		if (held !== undefined) delete held[id];
 		(await allowedIn(tx)).starts[id] = pending;
 		return { after: () => run(id, pending) };
