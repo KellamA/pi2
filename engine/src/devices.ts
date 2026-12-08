@@ -193,6 +193,8 @@ type Names = {
 	conversation: (id: number) => string | undefined;
 	project: (id: string) => string | undefined;
 	sideChat?: (id: number) => string | undefined;
+	/** The folders an agent may read beside its own, as stored now (#1464): what a phone's save adds or removes. */
+	readFolders?: (id: string) => readonly string[] | undefined;
 };
 type DeviceParts = {
 	harness: Harness;
@@ -1238,7 +1240,7 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
 		"inbox.answer": () => "Answered a question",
 		"needs.answer": () => `Answered under Needs you${inProject}`,
 		"agents.allowEverything": () => `Turned Allow everything ${params.on === true ? "on" : "off"}`,
-		"agents.save": () => "Changed an agent's settings",
+		"agents.save": () => `Changed an agent's settings${foldersChanged(params.agent)}`,
 		// #1363: the model by its provider and id, as the request names it; none is the model used last.
 		"settings.setAgentDefault": () => {
 			const model = typeof params.model === "object" && params.model !== null ? (params.model as Params) : null;
@@ -1276,6 +1278,24 @@ function summaryLine(given: string, params: Params, admittedSideChat: boolean): 
 	};
 	// With a list, the line a request with none falls back to names no conversation: the list is what it is about.
 	return clip(logLine(lines[method]?.() ?? `${method}${list === undefined ? inConversation : ""}${inProject}`), MAX_SUMMARY);
+}
+
+/**
+ * What a phone's save of an agent adds to or removes from the folders it may read (#1464), against the list stored as
+ * the line is made, before the handler: ": folders it may read, added “docs”, removed “old”", each folder by its last
+ * name alone, as `projects.create`'s line names one (iphone.md 4.4), never more of its path than `projects.folders`
+ * sends a phone. Nothing when the save carries no list, or the same folders.
+ */
+function foldersChanged(agent: unknown): string {
+	if (typeof agent !== "object" || agent === null || Array.isArray(agent)) return "";
+	const { id, readFolders: wanted } = agent as Params;
+	if (!Array.isArray(wanted)) return "";
+	const stored = typeof id === "string" ? (names?.readFolders?.(id) ?? []) : [];
+	const given = wanted.filter((path): path is string => typeof path === "string");
+	const named = (verb: string, paths: string[]) =>
+		paths.length === 0 ? [] : [`${verb} ${paths.map((path) => `“${clip(path.split("/").filter(Boolean).at(-1) ?? path, 60)}”`).join(", ")}`];
+	const parts = [...named("added", given.filter((path) => !stored.includes(path))), ...named("removed", stored.filter((path) => !given.includes(path)))];
+	return parts.length === 0 ? "" : `: folders it may read, ${parts.join(", ")}`;
 }
 
 // ---- How the lines teams add name what they name (iphone.md 4.6, projects.md 15.9 "Names too"; #1462)

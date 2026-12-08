@@ -118,8 +118,12 @@ export type AgentSaveOptions = {
 	fromDevice?: boolean;
 	/** A reach request or Undo already names the exact path the person saw: never resolve it to a new target. */
 	pinnedReadFolders?: boolean;
-	/** A Mac duplicate copies already approved grants, even ones currently missing. */
-	copiedReadFolders?: string[];
+	/**
+	 * A duplicate: the agent whose folders it may read it copies, as stored in the copy's own commit, already allowed
+	 * grants even ones missing now, on the Mac or from a phone alike (#1464), so the copy reaches nothing its original
+	 * does not.
+	 */
+	readFoldersOf?: string;
 	/** A copy: the allowed commands it takes from what it copies. A name already taken then gets " 2", " 3"… */
 	copiedRules?: CommandRule[];
 	/** For a new agent: the project it is made in, whose folder it works in. */

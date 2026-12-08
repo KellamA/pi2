@@ -34,6 +34,7 @@ import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY
 import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
 import { NOT_LINKED, NOT_OFFERED, TOO_MANY_PREVIEWS } from "../src/folders.ts";
+import { READ_FOLDER_NOT_OFFERED } from "../src/reach.ts";
 import { forgetEverySecret, forgetSecrets, knowSecrets, LEAST_SECRET, RETIRED_KEPT, SECRET_HIDDEN, secretCount, secretSpans } from "../src/secrets.ts";
 
 /** A run of base64 a picture's bytes can hold that is shaped as a key (#956): `AIza` and 35 letters and digits. */
@@ -4921,68 +4922,137 @@ try {
 	assert.ok(!engineLog.includes(phoneInstructions) && !engineLog.slice(savedFrom).includes("Alex's iPhone"), "neither the text nor the device's name");
 	await app.call("agents.save", { agent: { id: "forge", name: "Forge", instructions: forgeInstructions } });
 
+	// ---- The folders a Read files agent may read, from a paired phone (#1464, iphone.md 4.2): it removes any, and adds
+	// only one the Mac offers at that moment (projects.folders), checked again in the commit that writes it; any other is
+	// refused in one sentence, whether it is there or not. Each guard is kept in one comparison below, so that a run
+	// with the checks taken out shows every one of them failing at once.
 	const originalFolder = join(work, "readable-fixture");
 	const anotherFolder = join(work, "another-readable-fixture");
+	const goneFolder = join(work, "offered-then-gone-fixture");
+	const missingFolder = join(work, "no-such-readable-fixture");
 	mkdirSync(originalFolder);
 	mkdirSync(anotherFolder);
+	mkdirSync(goneFolder);
+	const agentNamed = (name: string) => app.events.agents?.agents?.find((agent: any) => agent.name === name && agent.projectId === undefined);
+	// The Mac offers a folder an agent works in: two agents of no project lend originalFolder and goneFolder.
+	for (const [name, cwd] of [["Folder lender", originalFolder], ["Gone folder lender", goneFolder]] as const) {
+		await app.call("agents.save", { agent: { name, cwd } });
+		await app.until(`${name} on the Mac`, () => agentNamed(name)?.cwd === cwd);
+	}
 	const forge = () => app.events.agents?.agents?.find((agent: any) => agent.id === "forge");
 	const setFolders = async (folders: string[]) => {
 		await app.call("agents.save", { agent: { id: "forge", name: "Forge", readFolders: folders, description: "" } });
 		await app.until("the Mac's folder list", () => forge()?.description === "" && JSON.stringify(forge()?.readFolders) === JSON.stringify(folders));
 	};
-	const folderPhoneRefusals: unknown[] = [];
-	for (const candidate of [[originalFolder, anotherFolder], [], [anotherFolder]]) {
-		await setFolders([originalFolder]);
-		const before = structuredClone(forge());
-		const answer = await ask("agents.save", { agent: { id: "forge", name: "Forge", description: "Must not be written", readFolders: candidate } });
-		folderPhoneRefusals.push([answer.error, before.readFolders, forge().readFolders, forge().description]);
-	}
+	const offeredNow = (await ask("projects.folders")).result.folders.map((folder: any) => folder.path);
+	assert.ok(offeredNow.includes(originalFolder) && offeredNow.includes(goneFolder) && !offeredNow.includes(anotherFolder), "the fixture's folders as offered");
+	const phoneSave = async (readFolders: string[], description: string) => {
+		const answer = await ask("agents.save", { agent: { id: "forge", name: "Forge", description, readFolders } });
+		if (answer.error === undefined) await app.until("the phone's save", () => forge()?.description === description);
+		return [answer.error ?? "saved", forge().readFolders, forge().description];
+	};
 	await setFolders([originalFolder]);
-	for (const [description, settings] of [["No list", {}], ["Same list", { readFolders: [originalFolder] }]] as const) {
-		assert.deepEqual((await ask("agents.save", { agent: { id: "forge", name: "Forge", description, ...settings } })).result, { id: "forge" });
-		await app.until("the phone saved another setting", () => forge()?.description === description);
-		assert.deepEqual(forge().readFolders, [originalFolder]);
-	}
+	const removedByPhone = await phoneSave([], "Removed by the phone");
+	const widenedFrom = app.devicesEvents.length;
+	const addedByPhone = await phoneSave([originalFolder], "Added by the phone");
+	// The removal's notice may come after its answer: the addition's is the one that names a folder added.
+	const addNotice = await app.until("the Mac told of the folder added", () => app.devicesEvents.slice(widenedFrom).find((event) => event.notice?.kind === "widening" && event.notice.text.includes("added"))?.notice.text);
+	const notOffered = await phoneSave([originalFolder, anotherFolder], "Must not be written: there");
+	const notThere = await phoneSave([originalFolder, missingFolder], "Must not be written: not there");
+	// Offered when the phone asked, and no longer by the commit: the agent that lent it works elsewhere now. The first
+	// check, against what the phone was offered, lets it by; the commit's, against what is offered then, does not.
+	await app.call("agents.save", { agent: { id: agentNamed("Gone folder lender").id, name: "Gone folder lender", cwd: null } });
+	await app.until("the lender works in no folder", () => agentNamed("Gone folder lender")?.cwd === null);
+	const goneAtTheCommit = await phoneSave([originalFolder, goneFolder], "Must not be written: gone");
+	const sameList = await phoneSave([originalFolder], "Same list");
+	const noList = await (async () => {
+		const answer = await ask("agents.save", { agent: { id: "forge", name: "Forge", description: "No list" } });
+		await app.until("the phone's save with no list", () => forge()?.description === "No list");
+		return [answer.error ?? "saved", forge().readFolders];
+	})();
+	const savesLogged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.method === "agents.save");
 	const phoneCopy = (await ask("agents.duplicate", { id: "forge" })).result?.id;
 	assert.ok(phoneCopy);
 	const copiedByPhone = await app.until("the phone's duplicate", () => app.events.agents?.agents?.find((a: any) => a.id === phoneCopy));
-	await setFolders([]);
 	const projectAgent = { name: "Phone folder fixture", access: "read" };
-	const added = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, readFolders: [originalFolder] } });
+	const madeWithFolder = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, readFolders: [originalFolder] } });
+	const madeUnoffered = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, name: "Phone unoffered folder fixture", readFolders: [anotherFolder] } });
 	const madeWithoutFolder = await ask("projects.addAgent", { projectId: sideProject.id, agent: { ...projectAgent, name: "Phone no folder fixture" } });
-	assert.ok(madeWithoutFolder.result?.id);
-	await app.until("the project agent without folders", () => app.events.agents?.agents?.some((a: any) => a.id === madeWithoutFolder.result.id));
-	assert.deepEqual({ saves: folderPhoneRefusals, make: added.error, wroteNewAgent: app.events.agents?.agents?.some((a: any) => a.name === projectAgent.name) }, {
-		saves: Array.from({ length: 3 }, () => [ONLY_ON_THE_MAC, [originalFolder], [originalFolder], ""]),
-		make: ONLY_ON_THE_MAC,
-		wroteNewAgent: false,
+	assert.ok(madeWithFolder.result?.id && madeWithoutFolder.result?.id);
+	const madeAgent = await app.until("the phone's project agents", () => {
+		const all = app.events.agents?.agents ?? [];
+		const withFolder = all.find((a: any) => a.id === madeWithFolder.result.id);
+		return withFolder !== undefined && all.some((a: any) => a.id === madeWithoutFolder.result.id) ? withFolder : undefined;
 	});
-	step("only the Mac adds, removes or replaces allowed folders; a phone may save other settings or make a project agent without them");
+	const summaries = savesLogged.map((entry: any) => [entry.outcome, entry.summary, entry.why ?? null]);
+	const folderName = (path: string) => path.split("/").at(-1);
+	assert.deepEqual({
+		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList,
+		copy: copiedByPhone.readFolders,
+		make: [madeAgent.readFolders, madeUnoffered.error, app.events.agents?.agents?.some((a: any) => a.name === "Phone unoffered folder fixture")],
+	}, {
+		removedByPhone: ["saved", [], "Removed by the phone"],
+		addedByPhone: ["saved", [originalFolder], "Added by the phone"],
+		addNotice: `Alex's iPhone: Changed an agent's settings: folders it may read, added “${folderName(originalFolder)}”`,
+		notOffered: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
+		notThere: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
+		goneAtTheCommit: [READ_FOLDER_NOT_OFFERED, [originalFolder], "Added by the phone"],
+		sameList: ["saved", [originalFolder], "Same list"],
+		noList: ["saved", [originalFolder]],
+		copy: [originalFolder],
+		make: [[originalFolder], READ_FOLDER_NOT_OFFERED, false],
+	});
+	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === `Changed an agent's settings: folders it may read, removed “${folderName(originalFolder)}”`), JSON.stringify(summaries));
+	assert.ok(summaries.some(([outcome, summary, why]: string[]) => outcome === "failed" && summary === `Changed an agent's settings: folders it may read, added “${folderName(missingFolder)}”` && why === READ_FOLDER_NOT_OFFERED), JSON.stringify(summaries));
+	assert.ok(summaries.some(([outcome, summary]: string[]) => outcome === "done" && summary === "Changed an agent's settings"), "a save that keeps the list says nothing of it");
+	assert.ok(!JSON.stringify(summaries).includes(work), "never a folder's path, only its last name");
+	step("from a phone: a folder an agent may read removed, or added only from those the Mac offers, checked again at the commit; any other refused in one sentence whether it is there or not; logged by the folder's name; a phone's duplicate keeps them; a project agent made with one offered");
 
 	const folderTarget = madeWithoutFolder.result.id;
 	const targetName = "Phone no folder fixture";
 	const readFolderList = () => app.events.agents?.agents?.find((a: any) => a.id === folderTarget)?.readFolders;
 	await app.call("projects.set", { id: sideProject.id, settings: { withoutAsking: { makeAgents: true } } });
-	const askFolders = (read_folders: string[]) => app.call("submit", { id: sideProject.conversation, text: `/tool project_agents ${JSON.stringify({ action: "change", agent: targetName, settings: { read_folders }, why: "Device folders fixture" })}` });
-	await askFolders([originalFolder]);
-	const folderNeed = await app.until("the folder reach request", () => app.events.needs?.items?.find((item: any) => item.kind === "reach" && item.why === "Device folders fixture"));
-	const reachAnswer = { id: folderNeed.id, answer: { kind: "reach", allow: true } };
-	const phoneReach = await ask("needs.answer", reachAnswer);
-	if (phoneReach.error === undefined) await app.until("the unguarded phone approved the addition", () => readFolderList()?.length === 1);
-	const afterPhoneReach = structuredClone(readFolderList());
-	if (phoneReach.error !== undefined) await app.call("needs.answer", reachAnswer);
-	await app.until("the Mac approved the addition", () => readFolderList()?.length === 1);
-	await askFolders([]);
-	await app.until("the tool removed the folder", () => readFolderList()?.length === 0);
-	const folderChanges = await app.call("changes.list", { projectId: sideProject.id });
-	const removal = folderChanges.changes.find((change: any) => change.op?.id === folderTarget && change.op.fields?.some((field: any) => field.name === "readFolders" && field.after.length === 0));
-	assert.ok(removal, "the folder removal was recorded");
-	const phoneUndo = await ask("changes.undo", { id: removal.id });
-	if (phoneUndo.error === undefined) await app.until("the unguarded phone undid the removal", () => readFolderList()?.length === 1);
-	assert.deepEqual({ copy: copiedByPhone.readFolders, approval: [phoneReach.error, afterPhoneReach], undo: [phoneUndo.error, readFolderList()] }, {
-		copy: [], approval: [ONLY_ON_THE_MAC, []], undo: [ONLY_ON_THE_MAC, []],
+	const askFolders = (read_folders: string[], why: string) => app.call("submit", { id: sideProject.conversation, text: `/tool project_agents ${JSON.stringify({ action: "change", agent: targetName, settings: { read_folders }, why })}` });
+	const reachFor = async (read_folders: string[], why: string) => {
+		await askFolders(read_folders, why);
+		const need = await app.until(`the reach request: ${why}`, () => app.events.needs?.items?.find((item: any) => item.kind === "reach" && item.why === why));
+		return { id: need.id, answer: { kind: "reach", allow: true } };
+	};
+	const sameAs = (list: string[]) => () => JSON.stringify(readFolderList()) === JSON.stringify(list);
+	// An agent's request to read a folder the Mac does not offer: the phone may not allow it; the Mac may.
+	const unofferedReach = await reachFor([anotherFolder], "Device folders: not offered");
+	const phoneReachRefused = await ask("needs.answer", unofferedReach);
+	const afterRefusedReach = structuredClone(readFolderList());
+	if (phoneReachRefused.error !== undefined) await app.call("needs.answer", unofferedReach);
+	await app.until("the Mac allowed the folder not offered", sameAs([anotherFolder]));
+	// One it does offer: the phone may.
+	const offeredReach = await reachFor([anotherFolder, originalFolder], "Device folders: offered");
+	const phoneReachAllowed = await ask("needs.answer", offeredReach);
+	if (phoneReachAllowed.error === undefined) await app.until("the phone allowed the folder offered", sameAs([anotherFolder, originalFolder]));
+	else await app.call("needs.answer", offeredReach);
+	await app.until("both folders allowed", sameAs([anotherFolder, originalFolder]));
+	const removalOf = async (read_folders: string[], why: string, gone: string) => {
+		await askFolders(read_folders, why);
+		await app.until(`the tool removed a folder: ${why}`, sameAs(read_folders));
+		const { changes: listed } = await app.call("changes.list", { projectId: sideProject.id });
+		const removal = listed.find((change: any) => change.op?.id === folderTarget && change.op.fields?.some((field: any) => field.name === "readFolders" && field.before.includes(gone) && !field.after.includes(gone)));
+		assert.ok(removal, `the removal was recorded: ${why}`);
+		return removal.id;
+	};
+	// Undo from the phone puts back a folder only if the Mac offers it now.
+	const phoneUndoRefused = await ask("changes.undo", { id: await removalOf([originalFolder], "Device folders: remove the one not offered", anotherFolder) });
+	const afterRefusedUndo = structuredClone(readFolderList());
+	const phoneUndoAllowed = await ask("changes.undo", { id: await removalOf([], "Device folders: remove the one offered", originalFolder) });
+	if (phoneUndoAllowed.error === undefined) await app.until("the phone put a folder back", () => readFolderList()?.length > 0);
+	assert.deepEqual({
+		reach: [phoneReachRefused.error, afterRefusedReach, phoneReachAllowed.error ?? "allowed"],
+		undo: [phoneUndoRefused.error, afterRefusedUndo, phoneUndoAllowed.error ?? "undone", readFolderList()],
+	}, {
+		reach: [READ_FOLDER_NOT_OFFERED, [], "allowed"],
+		undo: [READ_FOLDER_NOT_OFFERED, [originalFolder], "undone", [originalFolder]],
 	});
-	step("a paired session cannot copy allowed folders, approve a folder addition or undo a folder removal");
+	for (const name of ["Folder lender", "Gone folder lender"]) await app.call("agents.delete", { id: agentNamed(name).id });
+	step("from a phone: an agent's request to read a folder allowed, and an Undo that puts one back, only for a folder the Mac offers now");
 
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);

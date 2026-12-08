@@ -4,7 +4,8 @@
 
 import assert from "node:assert/strict";
 import { inverseOf, type Op, opWidens } from "../src/changes.ts";
-import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, projectFieldWidens, splitNew, validateReadFolders } from "../src/reach.ts";
+import { offerFolders } from "../src/answers.ts";
+import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, checkDeviceReadFolders, projectFieldWidens, READ_FOLDER_NOT_OFFERED, splitNew, validateReadFolders, wireReadFolderOffers } from "../src/reach.ts";
 import type { AgentProfile } from "../src/state.ts";
 
 function step(name: string): void {
@@ -66,6 +67,35 @@ assert.deepEqual(validateReadFolders(["/fixtures/spelling ", "/fixtures/path/../
 assert.throws(() => validateReadFolders(["relative"]), /absolute folder paths/);
 assert.throws(() => validateReadFolders(Array.from({ length: 21 }, (_, i) => `/fixtures/${i}`)), /at most 20/);
 step("extra read folders keep their spelling, take at most twenty absolute folder paths, and adding but not removing widens");
+
+// A paired phone's change to the list (#1464): removing, keeping or reordering is the phone's; each folder it adds must
+// be one the Mac offers at the check (and, for one it chose, one it was offered), else one sentence, there or not.
+{
+	let offeredAtCommit = new Set(["/fixtures/offered"]);
+	wireReadFolderOffers({ now: () => offeredAtCommit, refresh: async () => {} });
+	offerFolders(["/fixtures/offered", "/fixtures/offered-when-asked"]);
+	const refused = (stored: string[], wanted: string[], options?: { picked?: boolean; atCommit?: boolean }) => {
+		try {
+			checkDeviceReadFolders(stored, wanted, options);
+			return "allowed";
+		} catch (error) {
+			return (error as Error).message;
+		}
+	};
+	assert.equal(refused(["/a", "/b"], ["/b"]), "allowed", "removing narrows");
+	assert.equal(refused(["/a", "/b"], ["/b", "/a"]), "allowed", "the same folders in another order add none");
+	assert.equal(refused(["/a"], ["/a", "/fixtures/offered"]), "allowed", "a folder the Mac offers now");
+	assert.equal(refused(["/a"], ["/a", "/fixtures/offered"], { picked: true }), "allowed", "one it offered, and offers still");
+	assert.equal(refused([], ["/fixtures/elsewhere"]), READ_FOLDER_NOT_OFFERED, "one it does not offer");
+	assert.equal(refused([], ["/fixtures/offered-when-asked"], { picked: true }), READ_FOLDER_NOT_OFFERED, "offered when the phone asked, not at the commit");
+	assert.equal(refused([], ["/fixtures/offered-when-asked"], { picked: true, atCommit: false }), "allowed", "the first check is against the offer alone");
+	offeredAtCommit = new Set(["/fixtures/offered", "/fixtures/never-asked"]);
+	assert.equal(refused([], ["/fixtures/never-asked"], { picked: true }), READ_FOLDER_NOT_OFFERED, "a folder chosen from a list must be one the list held");
+	assert.ok(!READ_FOLDER_NOT_OFFERED.includes("exist") && !READ_FOLDER_NOT_OFFERED.includes("/"), "the sentence says nothing of whether it is there");
+	wireReadFolderOffers({ now: () => new Set(), refresh: async () => {} });
+	offerFolders([]);
+}
+step("a phone removes any folder an agent may read, and adds only one the Mac offers at the check, refused in one sentence otherwise");
 
 // ---- A project's settings (7.1)
 

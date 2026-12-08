@@ -29,7 +29,7 @@ import { type ProjectNote, putBackProjectNote, removeProjectNote } from "./proje
 import { addRule, editRule, moveRule, type ProjectRule, putBackRule, removeRule, rulesIn } from "./projectrules.ts";
 import { addNews, allProjects, applyProjectChange, inProject, PROJECT_ARCHIVED, Projects, type Who } from "./projects.ts";
 import { projectTools, TOOL_NAMES } from "./projecttools.ts";
-import { agentFieldWidens, agentValues, checkDeviceReadFolders, copy, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
+import { agentFieldWidens, agentValues, checkDeviceReadFolders, copy, type Field, refreshReadFolderOffers, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
 import { type ReportWake, setWakeChoicesIn, wakeChoicesIn } from "./reports.ts";
 import type { CommandRule } from "./rules.ts";
 import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
@@ -647,6 +647,7 @@ export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, fromDev
 	const { projectId, change } = found!;
 	const inverse = change.inverse!;
 	if (who.kind === "agent" && inverse.kind === "team.change" && opWidens(inverse)) throw new Error("The person must allow this Undo first.");
+	// From a phone, a folder the Undo puts back for an agent to read only one the Mac offers at this moment (#1464).
 	if (fromDevice && inverse.kind === "agent.change") {
 		for (const field of inverse.fields) if (field.name === "readFolders") checkDeviceReadFolders(field.before, field.after);
 	}
@@ -909,7 +910,10 @@ export const changes: Feature = (host, engine) => {
 			/** `{ id }`: the person's Undo of a change (3.12). Never checked against reach: the person's own. */
 			"changes.undo": async (params, connection) => {
 				if (!Number.isInteger(params.id)) throw new Error("id must be a change's id");
-				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }, (connection as Client | undefined)?.device !== undefined), engine.context());
+				const fromDevice = (connection as Client | undefined)?.device !== undefined;
+				// What the check of a folder put back from a phone needs, read before the commit that checks it (#1464).
+				if (fromDevice) await refreshReadFolderOffers();
+				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }, fromDevice), engine.context());
 				await afterChanges();
 				await reload();
 				return {};

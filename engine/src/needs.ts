@@ -33,7 +33,7 @@ import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
 import { repeated } from "./requests.ts";
-import { checkDeviceReadFolders } from "./reach.ts";
+import { checkDeviceReadFolders, refreshReadFolderOffers } from "./reach.ts";
 
 // ---- What is stored (3.9)
 
@@ -390,11 +390,15 @@ export async function claim(id: string, answer: NeedAnswer, fromDevice = false):
 	const seen = current.items[id];
 	if (seen === undefined) throw new Error(GONE);
 	const engine = running;
+	// A phone allowing a folder for an agent to read (#1464): what the check in the commit needs is read first.
+	const addsFolders = (need: StoredNeed) => need.kind === "reach" && need.change.fields.some((field) => field.name === "readFolders");
+	if (fromDevice && answer.kind === "reach" && answer.allow && addsFolders(seen as StoredNeed)) await refreshReadFolderOffers();
 	const outcome = await engine.harness().commit(async (tx) => {
 		const doc = await needsIn(tx);
 		const need = doc.items[id];
 		if (need === undefined) throw new Error(GONE);
 		checkStored(need, answer);
+		// From a phone, a folder an agent asked to read only one the Mac offers at this moment (#1464, docs/iphone.md 4.2).
 		if (fromDevice && need.kind === "reach" && answer.kind === "reach" && answer.allow) {
 			for (const field of need.change.fields) if (field.name === "readFolders") checkDeviceReadFolders(field.before, field.after);
 		}

@@ -36,6 +36,7 @@ import {
 	OFFERED_MS,
 	OUTSIDE,
 	offeredFolders,
+	offeredNow,
 	PREVIEWS_PER_MINUTE,
 	previewCounted,
 	previewFile,
@@ -277,8 +278,11 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	const commit = (id: number, change: Record<string, unknown>) =>
 		observer!.advance({ seq: 1, changes: [{ type: "document", record: { kind: "pi.agent" }, conversationId: id, ...change }] }, {});
 
+	assert.deepEqual([...offeredNow(stand)], [], "with nothing awaited, no conversation lends a folder before offeredFolders read it (#1464)");
 	assert.deepEqual(await offered(), [`${first} example/first`, second, third]);
 	assert.equal(snapshots, 3, "each conversation's document read once");
+	assert.deepEqual([...offeredNow(stand)], [first, second, third], "and then as offeredFolders offers them");
+	assert.equal(snapshots, 3, "reading no document");
 	git(first, "remote", "set-url", "origin", "git@github.com:example/renamed.git");
 	assert.deepEqual(await offered(), [`${first} example/first`, second, third], "the same answer: .git/config not read again");
 	assert.equal(snapshots, 3, "and no document read again");
@@ -288,6 +292,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	step("projects.folders: a second call within the cache's life reads no document and no .git/config again; the folders are kept from the documents' commits after that");
 
 	rmSync(third, { recursive: true });
+	assert.deepEqual([...offeredNow(stand)], [first, second], "worked out again at once, never from the answer kept");
 	assert.deepEqual(await offered(), [`${first} example/renamed`, second], "a folder removed a moment ago is not offered");
 	renameSync(second, `${second}-was`);
 	symlinkSync(linkedTo, second);
@@ -296,12 +301,14 @@ const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd,
 	symlinkSync(retargeted, second);
 	assert.deepEqual(await offered(), [`${first} example/renamed`, retargeted], "nor, once the link points elsewhere, where it pointed, though that is still there");
 	commit(1, { kind: "change", value: { cwd: movedTo } });
+	assert.deepEqual([...offeredNow(stand)], [movedTo, retargeted], "a conversation moved by a commit, with nothing awaited");
 	assert.deepEqual(await offered(), [movedTo, retargeted], "a conversation moved by a commit lends its new folder, not its old");
 	assert.equal(snapshots, 3, "from the commit itself");
 	commit(2, { kind: "retire" });
 	assert.deepEqual(await offered(), [movedTo, retargeted]);
 	assert.equal(snapshots, 4, "a document retired is read again");
 	conversations["1"]!.deleted = true;
+	assert.deepEqual([...offeredNow(stand)], [retargeted], "nor, with nothing awaited, one deleted");
 	assert.deepEqual(await offered(), [retargeted], "a conversation deleted a moment ago lends none");
 	// A read a commit overtook is not kept: read again next time.
 	commit(2, { kind: "retire" });

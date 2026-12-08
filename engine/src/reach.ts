@@ -8,7 +8,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Tx } from "@earendil-works/pi-durable";
-import { ONLY_ON_THE_MAC } from "./answers.ts";
+import { folderOffered } from "./answers.ts";
 import type { CommandRule } from "./rules.ts";
 import { sameFolder } from "./rules.ts";
 import type { ProjectSettings } from "./projects.ts";
@@ -131,9 +131,42 @@ export function pinReadFolders(wanted: string[], stored: readonly string[], alre
 	}))];
 }
 
-// Until #1464 the phone may save other settings, but not change this list in either direction.
-export function checkDeviceReadFolders(stored: unknown, wanted: unknown): void {
-	if (!same(stored, wanted)) throw new Error(ONLY_ON_THE_MAC);
+/**
+ * What a paired phone is told when it would add a folder the Mac does not offer now, whether the folder is there or not
+ * (#1464, docs/iphone.md 4.2): one sentence, which never says which.
+ */
+export const READ_FOLDER_NOT_OFFERED = "That folder is not one your Mac offers, so only the Mac can let this agent read it.";
+
+/**
+ * The folders `projects.folders` offers at this moment (folders.ts wires it): `now` works them out with nothing awaited,
+ * so that it can be asked inside the commit that writes; `refresh`, awaited before that commit, reads what `now` needs
+ * (each recent conversation's folder). Until it is wired, none.
+ */
+let readFolderOffers: { now: () => ReadonlySet<string>; refresh: () => Promise<void> } = { now: () => new Set(), refresh: async () => {} };
+
+export function wireReadFolderOffers(offers: typeof readFolderOffers): void {
+	readFolderOffers = offers;
+}
+
+/** Reads, before a commit, what the check of a phone's added folders inside it needs. */
+export const refreshReadFolderOffers = () => readFolderOffers.refresh();
+
+/**
+ * A paired phone's change to the folders an agent may read (#1464, docs/iphone.md 4.2): removing any narrows, and is
+ * the phone's; each folder it adds must be one the Mac offers now (`projects.folders`), worked out again here, by its
+ * exact text, which is its real path; with `picked`, also one `projects.folders` offered when the phone last asked, as a
+ * folder it chose from that list is. Anything else is refused in one fixed sentence that does not say whether the
+ * folder exists. `atCommit` false is the first check, before the commit, against that last offer alone. A list given
+ * back unchanged, or in another order, adds nothing.
+ */
+export function checkDeviceReadFolders(stored: unknown, wanted: unknown, { picked = false, atCommit = true }: { picked?: boolean; atCommit?: boolean } = {}): void {
+	const kept = strings(stored);
+	const adding = strings(wanted).filter((path) => !kept.includes(path));
+	if (adding.length === 0) return;
+	const offered = atCommit ? readFolderOffers.now() : undefined;
+	for (const path of adding) {
+		if ((picked && !folderOffered(path)) || (offered !== undefined && !offered.has(path))) throw new Error(READ_FOLDER_NOT_OFFERED);
+	}
 }
 
 const ACCESS_ORDER: readonly Access[] = ["none", "read", "ask", "full"];
