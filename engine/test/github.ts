@@ -37,6 +37,7 @@ if [ "$1" = issue ] && [ "$2" = view ] && [ -f '${finishGate}/number' ] && [ "$3
     # Hold the backend's read after work has checked the switch and before its first intent.
     if mkdir '${finishGate}/first' 2>/dev/null; then :
     elif mkdir '${finishGate}/second' 2>/dev/null; then
+        if [ -f '${finishGate}/restart' ]; then echo $$ > '${state}.blocked'; fi
         while [ -d '${finishGate}' ] && [ ! -f '${finishGate}/go' ]; do sleep 0.05; done
     fi
 fi
@@ -1064,21 +1065,83 @@ try {
 	}
 	await client.call("projects.set", { id: projectId, settings: { withoutAsking: { fileWork: true, closeWork: true } } });
 	await client.call("conversation.open", { id: worker });
-	const interrupted = filedId(await client.work(worker, "file", { title: "Finish across restart" }));
-	said(await client.work(worker, "take", { id: interrupted }));
-	const lastWork = client.results(worker, "work").at(-1).id;
-	changeStandIn((whole) => { whole.block = { match: "Done.** Across restart", when: "after" }; });
-	await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "finish", id: interrupted, text: "Across restart" })}` });
-	await until("Done posted before restart", () => existsSync(`${state}.blocked`));
+	const startFinish = async (title: string, hold: (number: number) => void) => {
+		await closeWork(true);
+		const number = filedId(await client.work(worker, "file", { title }));
+		said(await client.work(worker, "take", { id: number }));
+		const issue = () => widgets().issues.find((one) => one.number === number);
+		const before = issue();
+		const lastWork = client.results(worker, "work").at(-1).id;
+		hold(number);
+		await client.call("submit", { id: worker, text: `/tool work ${JSON.stringify({ action: "finish", id: number, text: title })}` });
+		await until(`finish held at ${title}`, () => existsSync(`${state}.blocked`));
+		const result = () => !client.conversations.get(worker)?.state.busy && client.results(worker, "work").find((item: any) => item.id > lastWork);
+		return { number, issue, before, result };
+	};
+	const restartFinish = async () => {
+		await restartAtWrite();
+		await client.call("conversation.open", { id: worker });
+	};
+	const denyResumedFinish = async (run: Awaited<ReturnType<typeof startFinish>>) => {
+		const seen = await client.until("the resumed finish asked or answered", () => {
+			const approval = client.events.inbox?.items?.find((item: any) => item.projectSwitch === "closeWork" && item.arguments?.id === run.number);
+			return approval === undefined ? (run.result() ? { asked: false } : undefined) : { asked: true, id: approval.id };
+		});
+		assert.equal(run.issue().state, "OPEN", "no close before the person answers");
+		if (seen.asked) await client.call("inbox.decide", { id: seen.id, decision: "deny" });
+		const result = await client.until("the resumed finish answered", run.result);
+		console.log(`    Close work off (asked: ${seen.asked}): ${result.text}`);
+		return { asked: seen.asked, result };
+	};
+	const afterDone = (title: string) => startFinish(title, () => {
+		changeStandIn((whole) => { whole.block = { match: `Done.** ${title}`, when: "after" }; });
+	});
+
+	const unrecorded = await startFinish("Restart before the first finish intent", (number) => {
+		rmSync(finishGate, { recursive: true });
+		mkdirSync(finishGate);
+		writeFileSync(join(finishGate, "number"), String(number));
+		writeFileSync(join(finishGate, "restart"), "");
+	});
 	await closeWork(false);
-	await restartAtWrite();
-	await client.call("conversation.open", { id: worker });
-	const retryResult = await client.until("the resumed finish stopped", () => !client.conversations.get(worker)?.state.busy && client.results(worker, "work").find((item: any) => item.id > lastWork));
-	refusal(retryResult, /it was taken outside the work tool,? /);
-	const stranded = widgets().issues.find((issue) => issue.number === interrupted);
-	assert.equal(stranded.state, "OPEN");
-	assert.equal(stranded.comments.filter((comment: any) => comment.body.includes("Done.** Across restart")).length, 1);
-	step("today a restarted finish can refuse before checking Close work: Done is posted, but the issue remains open with no recognized holder");
+	await restartFinish();
+	rmSync(finishGate, { recursive: true });
+	const unadmitted = await denyResumedFinish(unrecorded);
+	assert.equal(unadmitted.asked, true);
+	refusal(unadmitted.result, /The person declined this action/);
+	assert.deepEqual(unrecorded.issue(), unrecorded.before, "without a first finish intent, nothing has been written");
+	step("a finish restarted before its first intent still needs approval when Close work is turned off");
+
+	const needsApproval = await afterDone("Restart with Close work off");
+	await closeWork(false);
+	await restartFinish();
+	const notAllowed = await denyResumedFinish(needsApproval);
+	assert.equal(needsApproval.issue().state, "OPEN");
+	assert.ok(needsApproval.issue().labels.some((label: any) => label.name === "in progress"));
+	assert.equal(needsApproval.issue().comments.length, needsApproval.before.comments.length + 1);
+
+	await closeWork(true);
+	const newer = await client.work(worker, "finish", { id: needsApproval.number, text: "A different finish call" });
+	console.log(`    A different finish call: ${newer.text}`);
+	refusal(newer, /it was taken outside the work tool/);
+	assert.equal(needsApproval.issue().state, "OPEN");
+	assert.equal(needsApproval.issue().comments.length, needsApproval.before.comments.length + 1);
+	step("an older Done comment from the same agent does not admit a different finish call");
+
+	const interrupted = await afterDone("Restart with Close work on");
+	await restartFinish();
+	const retryResult = await client.until("the resumed finish answered", interrupted.result);
+	console.log(`    Close work on: ${retryResult.text}`);
+	assert.deepEqual(
+		{ asked: notAllowed.asked, denied: /The person declined this action/.test(notAllowed.result.text), resumed: !retryResult.isError },
+		{ asked: true, denied: true, resumed: true },
+	);
+	step("a finish restarted after its Done comment asks again when Close work is turned off");
+	assert.match(said(retryResult), /^Finished /);
+	assert.equal(interrupted.issue().state, "CLOSED");
+	assert.ok(!interrupted.issue().labels.some((label: any) => label.name === "in progress"));
+	assert.equal(interrupted.issue().comments.length, interrupted.before.comments.length + 1);
+	step("a finish restarted after its own Done comment removes the status label and closes without posting twice");
 
 	await closeWork(true);
 	const outcomes = [];
