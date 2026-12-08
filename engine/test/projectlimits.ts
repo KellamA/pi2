@@ -1,28 +1,92 @@
 // Project limits (#464), over the socket on a throwaway engine with a scripted model and stand-in Usage readings.
 import assert from "node:assert/strict";
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { type ProviderLimits } from "../src/limits.ts";
 import { GONE } from "../src/needs.ts";
 import { localMidnight, uncovered } from "../src/projectlimits.ts";
-import { defaultProjectSettings, type LimitReading } from "../src/projects.ts";
+import { defaultProjectSettings, type LimitReading, PERMISSION_CHANGED } from "../src/projects.ts";
 import { conversationSpend } from "../src/projectspend.ts";
 import { EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-pl-"));
 const main = join(import.meta.dirname, "..", "src", "main.ts");
-const feature = pathToFileURL(join(import.meta.dirname, "..", "src", "features.ts")).href;
+const source = (name: string) => JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", name)).href);
+const parked = join(home, "delegate-parked");
+const query = join(home, "fixture-query");
+const response = join(home, "fixture-response");
 const reading = join(home, "stand-in.json");
 const bundle = standInApp();
-const setup = `import { readFileSync } from 'node:fs';
-import { FEATURES } from ${JSON.stringify(feature)};
+const setup = `import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { defineDoc } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-durable"))};
+import { FEATURES } from ${source("features.ts")};
+import { putMember, putTeam } from ${source("teams.ts")};
+import { leadConversationMade, makeLeadConversation } from ${source("orchestrator.ts")};
+import { Library } from ${source("state.ts")};
+import { Projects } from ${source("projects.ts")};
 const index = FEATURES.findIndex(f => f.name === 'limits');
 if (index === -1) throw Error('No Usage readings feature');
 const limits = FEATURES[index];
-FEATURES[index] = (...args) => ({ ...limits(...args), planLimits: () => JSON.parse(readFileSync(${JSON.stringify(reading)}, 'utf8')) });`;
+FEATURES[index] = (...args) => ({ ...limits(...args), planLimits: () => JSON.parse(readFileSync(${JSON.stringify(reading)}, 'utf8')) });
+const allowed = defineDoc({ kind: 'pi2.allowedStarts', version: 1, scope: 'session', initial: () => ({ starts: {} }) });
+FEATURES.push((host, engine) => {
+	const commit = (edit) => engine.harness().commit(edit, engine.context());
+	const park = async (child) => {
+		writeFileSync(${JSON.stringify(parked)}, String(child));
+		await new Promise(() => {});
+	};
+	const send = host.sendToChat;
+	host.sendToChat = async (child, task, ...rest) => {
+		if (process.env.PL_PARK === 'input' && task === 'Never submit this pending start') await park(child);
+		return send(child, task, ...rest);
+	};
+	const ops = {
+		team: async ({ id, projectId, lead, worker }) => {
+			const conversation = await commit(async (tx) => {
+				await putTeam(tx, { id, projectId, lead, above: projectId, conversation: null, earlier: [], list: 'own', withoutAsking: { startAgents: true }, madeBy: { kind: 'person' }, createdAt: Date.now(), updatedAt: Date.now() });
+				await putMember(tx, projectId, worker, id);
+				return makeLeadConversation(tx, id);
+			});
+			await leadConversationMade(conversation);
+			return conversation;
+		},
+		pending: async ({ card, projectId, title }) => {
+			const snapshot = (token) => engine.harness().snapshot(token, engine.context());
+			return { pending: (await snapshot(allowed))?.starts[card] ?? null,
+				child: Object.entries((await snapshot(Library)).conversations).find(([, meta]) => meta.title === title),
+				news: (await snapshot(Projects)).news[projectId] ?? [] };
+		},
+	};
+	const query = ${JSON.stringify(query)}, response = ${JSON.stringify(response)};
+	return { start: async () => {
+		if (process.env.PL_PARK === 'worktree') {
+			const harness = engine.harness();
+			const snapshot = harness.snapshot.bind(harness);
+			harness.snapshot = async (token, ...args) => {
+				if (token.definition?.kind === 'pi2.worktrees') {
+					const saved = await snapshot(allowed, engine.context());
+					const start = Object.values(saved?.starts ?? {}).find((pending) => pending.start.options.worktree === 'fenced-pending');
+					if (start !== undefined) await park(start.child);
+				}
+				return snapshot(token, ...args);
+			};
+		}
+		setInterval(async () => {
+			if (!existsSync(query)) return;
+			const { op, args } = JSON.parse(readFileSync(query, 'utf8'));
+			rmSync(query);
+			let value;
+			try { value = { result: await ops[op](args) }; } catch (error) { value = { error: String(error) }; }
+			writeFileSync(response + '.tmp', JSON.stringify(value));
+			renameSync(response + '.tmp', response);
+		}, 20).unref();
+	} };
+});`;
 const preload = `data:text/javascript,${encodeURIComponent(setup)}`;
 const demo = { provider: "demo", modelId: "demo-1" };
 const reset = Date.now() + 3_600_000;
@@ -34,8 +98,8 @@ function plan(used?: number, resetsAt = reset, weekly?: number): void {
 }
 plan();
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-projectlimits-${process.pid}`);
-const startEngine = () => spawn(process.execPath, ["--import", preload, main], { env: {
-	...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_APP_BUNDLE: bundle, PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COST: "10000", PI2_DEMO_TOKENS_PER_SECOND: "100000",
+const startEngine = (park = "") => spawn(process.execPath, ["--import", preload, main], { env: {
+	...process.env, PL_PARK: park, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: KEYCHAIN_SERVICE, PI2_LOGIN_SHELL: "off", PI2_APP_BUNDLE: bundle, PI2_DEMO_TEXT_MODEL: "1", PI2_DEMO_COST: "10000", PI2_DEMO_TOKENS_PER_SECOND: "100000",
 }, stdio: ["ignore", "ignore", "inherit"] });
 
 let engine: ChildProcess | undefined;
@@ -297,6 +361,83 @@ try {
 	assert.deepEqual(await answer(c, other.id), {});
 	await c.until("the start past both limits ran", () => c.children(root).find((each) => each.title === "Another limit"));
 	console.log("ok  a tighter limit, or another limit the card did not name, holds it again with a distinct answer");
+
+	await c.call("teams.setPreview", { on: true });
+	const lead = (await c.call("projects.addAgent", { projectId: project, agent: { name: "Lead", model: demo, access: "full" } })).id;
+	const team = `t-${randomUUID()}`;
+	const fixture = async (op: string, args: object) => {
+		writeFileSync(query + ".tmp", JSON.stringify({ op, args }));
+		renameSync(query + ".tmp", query);
+		await c.until(`fixture ${op}`, () => existsSync(response));
+		const value = JSON.parse(readFileSync(response, "utf8"));
+		rmSync(response);
+		if (value.error !== undefined) throw new Error(value.error);
+		return value.result;
+	};
+	const parent = await fixture("team", { id: team, projectId: project, lead, worker });
+	await set({ limits: { planShare: 90, dailySpend: null } });
+	const disconnect = async () => { c.close(); second?.close(); second = undefined; await stop(engine!); };
+	const connect = async (park = "") => { engine = startEngine(park); c = await Client.connect(engine, home); };
+	const setPause = (at?: number) => {
+		const db = new DatabaseSync(join(home, "session.sqlite"));
+		try {
+			const where = "kind = 'base' AND (document_id, seq) = (SELECT r.document_id, max(r.seq) FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = '\"pi2.teams\"' AND d.retired_at IS NULL)";
+			const value = JSON.parse(db.prepare(`SELECT content FROM document_revisions WHERE ${where}`).get()!.content as string);
+			const row = value.projects[project].teams[team];
+			if (at === undefined) delete row.paused; else row.paused = { at, by: "person" };
+			assert.equal(db.prepare(`UPDATE document_revisions SET content = ? WHERE ${where}`).run(JSON.stringify(value)).changes, 1);
+		} finally { db.close(); }
+	};
+	const checkouts = () => execFileSync("git", ["-C", repo, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+	for (const step of ["input", "worktree"]) {
+		const title = `Fenced after restart at ${step}`;
+		const taskToFence = "Never submit this pending start";
+		const worktree = step === "worktree" ? "fenced-pending" : undefined;
+		const beforeCheckouts = checkouts();
+		await c.call("conversation.open", { id: parent });
+		assert.match((await c.tool(parent, "delegate", { agent: "Worker", title, task: taskToFence, worktree })).text, /Not started:/);
+		const held = await c.until("the teamed limit card", () => c.cards().find((row) => row.start.title === title));
+		const status = () => fixture("pending", { card: held.id, projectId: project, title });
+		await disconnect();
+		await connect(step);
+		const parkedAnswer = answer(c, held.id).catch(() => {});
+		await c.until(`the pending start is on disk, before ${step}`, () => existsSync(parked));
+		const savedStart = await status();
+		const seenNews = new Set(savedStart.news.map((row: any) => row.id));
+		const newsForStart = (value: any) => value.news.filter((row: any) => row.ref === held.id && !seenNews.has(row.id)).map((row: any) => row.text);
+		assert.ok(savedStart.pending.delegate.gate);
+		assert.equal(savedStart.pending.start.options.worktree, worktree);
+		assert.equal(savedStart.pending.child, Number(savedStart.child[0]));
+		assert.equal(checkouts(), beforeCheckouts);
+		await disconnect();
+		await parkedAnswer;
+		rmSync(parked);
+		const moved = reset + (worktree === undefined ? 60_000 : 120_000);
+		plan(95, moved);
+		setPause(moved);
+		await connect();
+		let resumed = await status();
+		for (let n = 0; resumed.pending !== null && n < 100; n++) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			resumed = await status();
+		}
+		assert.equal(resumed.pending, null, "10(d) recovery consumes the fenced start");
+		assert.ok(resumed.child[1].archivedAt !== undefined && resumed.child[1].deleted !== true, "10(d) recovery archives the empty child");
+		assert.equal(checkouts(), beforeCheckouts, "10(d) recovery did not dispatch a checkout");
+		const failed = [`The person allowed the start with Worker, but it could not start: ${PERMISSION_CHANGED}`];
+		assert.deepEqual(newsForStart(resumed), failed);
+		await disconnect();
+		setPause();
+		await connect();
+		const afterResume = await status();
+		assert.equal(afterResume.pending, null);
+		assert.equal(afterResume.child[1].archivedAt, resumed.child[1].archivedAt);
+		assert.deepEqual(newsForStart(afterResume), failed);
+		assert.equal(checkouts(), beforeCheckouts);
+		await c.call("conversation.open", { id: savedStart.pending.child });
+		assert.deepEqual(c.items(savedStart.pending.child, "user"), []);
+		console.log(`ok  10(d) recovery fences pending ${step}; one failure, no checkout or replay`);
+	}
 } finally {
 	c.close(); second?.close();
 	await stop(engine);

@@ -17,7 +17,7 @@
 
 import { realpathSync } from "node:fs";
 import type { Context } from "@earendil-works/chord/context";
-import type { Tx } from "@earendil-works/pi-durable";
+import { type ConversationId, InboxDoc, type Tx } from "@earendil-works/pi-durable";
 import { isPutAway } from "./archive.ts";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
@@ -26,6 +26,7 @@ import { allProjects, checkSwitchIn, inProject, PERMISSION_CHANGED, PROJECT_ARCH
 import { changedBy, restoredLine, settingsChanged, settingsLine } from "./settingslog.ts";
 import { type AgentProfile, agentOf, Agents, Library, type Meta, runsAs } from "./state.ts";
 import { folderNow, isWatcher, leadRefusal, pathOf, retainedTeamConversation, retainedTeamConversationIn, storedTeamIn, storedTeamOfAgentIn, teamName, teamOf, teamOfAgent, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
+import { WorktreeStepRefused } from "./worktrees.ts";
 
 /** What `agents.save` refuses for a project agent given a folder that is not its project's (3.3). */
 export const AGENT_IN_FOLDER = "An agent of a project works in the project's folder";
@@ -272,6 +273,49 @@ export async function checkDelegateIn(tx: Tx, parent: number, target: string, ch
 	const now = await delegateSiteIn(tx, projectId, parent, target, chat);
 	if (now.site !== gate.site || now.caller !== gate.caller || now.target !== gate.target || now.team !== gate.team || now.access !== gate.access || gate.permission === undefined) throw new Error(PERMISSION_CHANGED);
 	await checkSwitchIn(tx, { ...call, conversationId: parent }, "startAgents", gate.permission);
+}
+
+/** Only the creating call's existing team receipt opts in, including on restart. */
+export function delegateStartFence(gate: DelegateGate | undefined, start: {
+	parent: number; target: string; child: ConversationId; madeBy: string; requestId: string;
+	call: { task: string; call: string };
+	commit: (edit: (tx: Tx) => Promise<string | undefined>) => Promise<string | undefined>;
+	refusedIn?: (tx: Tx, reason: string) => Promise<void>;
+}) {
+	if (gate === undefined) return undefined;
+	async function checkIn(tx: Tx): Promise<string | undefined> {
+		const meta = (await tx.doc(Library)).conversations[String(start.child)];
+		let reason: string;
+		try {
+			await checkDelegateIn(tx, start.parent, start.target, undefined, start.call, gate);
+			if (!isPutAway(meta)) return undefined;
+			reason = PERMISSION_CHANGED;
+		} catch (error) {
+			reason = error instanceof Error ? error.message : String(error);
+		}
+		if (meta?.madeBy === start.madeBy && !isPutAway(meta) && meta.subChatTask === undefined &&
+			await tx.submissionByRequest(start.child, start.requestId) === undefined && !await hasDelegateInput(tx, start.child)) {
+			meta.archivedAt = Date.now();
+		}
+		await start.refusedIn?.(tx, reason);
+		return reason;
+	}
+	return { checkIn, beforeStep: async () => {
+		// The worktree and setup dispatch after this short commit, not under its writer. Only input is atomic.
+		const reason = await start.commit(checkIn);
+		if (reason !== undefined) throw new WorktreeStepRefused(reason);
+	} };
+}
+
+async function hasDelegateInput(tx: Tx, child: ConversationId): Promise<boolean> {
+	if ((await tx.doc(InboxDoc, child)).items.some((item) => item.mode !== "write")) return true;
+	let cursor;
+	do {
+		const page = await tx.scanEntries({ conversationId: child }, 32, cursor);
+		if (page.items.some((entry) => entry.model?.some((message) => message.role === "user"))) return true;
+		cursor = page.next;
+	} while (cursor !== undefined);
+	return false;
 }
 
 /** Creation order, with removed agents after all agents still in use (15.5 and the flat tool). */

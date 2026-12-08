@@ -897,7 +897,7 @@ export const worktrees: Feature = (_host, engine) => {
 	 * inherits, so that the next engine can know them if this one dies (`stopLeftOver`): a marker in its environment, and
 	 * its run's file, open (`newRun`).
 	 */
-	async function startSetup(id: number, root: string, command: string): Promise<void> {
+	async function startSetup(id: number, root: string, command: string, beforeStep?: BeforeWorktreeStep): Promise<void> {
 		const run = `${id}-${Date.now()}`;
 		const started = Date.now();
 		// The variables the person gave the conversation's agent (variables.ts). Without them the command is not run.
@@ -911,6 +911,7 @@ export const worktrees: Feature = (_host, engine) => {
 			await noteSetup(id, setup);
 			return;
 		}
+		if (beforeStep !== undefined) await beforeStep("setup");
 		await recordSetup(id, { run, command, status: "running" });
 		await noteSetup(id, { run, command, status: "running" });
 		let output = "";
@@ -998,7 +999,7 @@ export const worktrees: Feature = (_host, engine) => {
 	 * Make a worktree for conversation `id` from the repository its folder is in, and move the conversation into it. A new
 	 * branch starts from the commit the folder is on, or from `from` (a branch, tag or commit as the repository has it now).
 	 */
-	async function create(id: number, requested?: string, from?: string): Promise<{ path: string; branch: string }> {
+	async function create(id: number, requested?: string, from?: string, beforeStep?: BeforeWorktreeStep): Promise<{ path: string; branch: string }> {
 		if (mine[String(id)] !== undefined) throw new Error("This conversation already has a worktree of its own");
 		if (changing.has(id)) throw new Error("A worktree is already being made for this conversation");
 		changing.add(id);
@@ -1008,14 +1009,14 @@ export const worktrees: Feature = (_host, engine) => {
 			if (cwd === null) throw new Error("Choose a folder in a git repository for this conversation first");
 			const repo = await repoOf(cwd);
 			if (repo === undefined) throw new Error("This conversation's folder is not in a git repository");
-			return await inRepo(repo.commonDir, () => createInRepo(id, cwd, repo, requested, from));
+			return await inRepo(repo.commonDir, () => createInRepo(id, cwd, repo, requested, from, beforeStep));
 		} finally {
 			changing.delete(id);
 			void refresh();
 		}
 	}
 
-	async function createInRepo(id: number, cwd: string, repo: Repo, requested?: string, from?: string) {
+	async function createInRepo(id: number, cwd: string, repo: Repo, requested?: string, from?: string, beforeStep?: BeforeWorktreeStep) {
 		const named = from?.trim();
 		if (named !== undefined && (named === "" || named.startsWith("-"))) throw new Error(`“${from}” is not a branch, tag or commit`);
 		const start = await tryGit(["rev-parse", "--verify", "--quiet", `${named ?? "HEAD"}^{commit}`], repo.root);
@@ -1038,6 +1039,7 @@ export const worktrees: Feature = (_host, engine) => {
 		const parent = join(engine.home, "worktrees", `${basename(repo.main)}-${createHash("sha256").update(realish(repo.commonDir)).digest("hex").slice(0, 6)}`);
 		mkdirSync(parent, { recursive: true });
 		const registered = new Set((await registrations(repo.root)).map((entry) => canonicalPath(entry.path)));
+		if (beforeStep !== undefined) await beforeStep("worktree");
 		const stem = join(parent, folderName(branch));
 		const canonicalParent = realpathSync(parent);
 		let path = stem;
@@ -1096,7 +1098,10 @@ export const worktrees: Feature = (_host, engine) => {
 		const command = agent?.setup?.trim() ?? "";
 		const theirs = command === "" || agent?.cwd == null ? undefined : await repoOf(agent.cwd);
 		if (theirs !== undefined && realish(theirs.commonDir) === realish(repo.commonDir)) {
-			await startSetup(id, path, command).catch((error) => engine.log("could not start the set-up of conversation", id, error instanceof Error ? error.message : error));
+			await startSetup(id, path, command, beforeStep).catch((error) => {
+				if (error instanceof WorktreeStepRefused) throw error;
+				engine.log("could not start the set-up of conversation", id, error instanceof Error ? error.message : error);
+			});
 		}
 		return { path: target, branch };
 	}
@@ -1438,16 +1443,19 @@ export async function madeWorktrees(read: DocumentReader, context: Context, tx?:
 	return Object.values(doc?.conversations ?? {}).map(({ path, repo }) => ({ path, repo }));
 }
 
+export type BeforeWorktreeStep = (step: "worktree" | "setup") => Promise<void>;
+export class WorktreeStepRefused extends Error {}
+
 /** The worktrees feature's own ways to make and remove a worktree, for the rest of the engine; set once it is made. */
-let made: { create(id: number, branch?: string, from?: string): Promise<{ path: string; branch: string }>; remove(id: number, options: RemoveOptions): Promise<RemovalResult> } | undefined;
+let made: { create(id: number, branch?: string, from?: string, beforeStep?: BeforeWorktreeStep): Promise<{ path: string; branch: string }>; remove(id: number, options: RemoveOptions): Promise<RemovalResult> } | undefined;
 
 /**
  * Make a worktree for conversation `id` and move it there, exactly as New Worktree… does: the same folder, record, set-up
  * command and tracking. Throws with the reason when it cannot.
  */
-export function makeWorktree(id: number, branch: string | undefined, from: string | undefined): Promise<{ path: string; branch: string }> {
+export function makeWorktree(id: number, branch: string | undefined, from: string | undefined, beforeStep?: BeforeWorktreeStep): Promise<{ path: string; branch: string }> {
 	if (made === undefined) throw new Error("Worktrees are not available");
-	return made.create(id, branch, from);
+	return made.create(id, branch, from, beforeStep);
 }
 
 /** Remove conversation `id`'s worktree with the rules Remove Worktree… has: refused with uncommitted changes unless forced. */
