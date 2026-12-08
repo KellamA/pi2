@@ -2434,6 +2434,7 @@ import { agentRequests } from ${source("agentrequests.ts")};
 import { earlierLeadNow, leadConversationMade, makeLeadConversation, nextFreshAt, tickFresh, wireFreshClock } from ${source("orchestrator.ts")};
 import { Agents, Library } from ${source("state.ts")};
 import { Wakes } from ${source("wakes.ts")};
+import { Reports, settle } from ${source("reports.ts")};
 const folder = process.env.LEAD_OPS;
 // The clock of starting afresh by itself: the test's (set by a step, or in a file before the engine starts), else the Mac's.
 let driven = null;
@@ -2477,6 +2478,35 @@ FEATURES.push((host, engine) => {
 			const registration = host.features.flatMap((feature) => feature.tools ?? []).find((tool) => tool.name === "project_agents");
 			return (await registration.execute({ action: "list" }, { conversationId: conversation }, engine.context())).output[0].text;
 		},
+		reportCall: async ({ conversation, action, chats, teamId }) => {
+			const tool = host.features.flatMap((feature) => feature.tools ?? []).find((tool) => tool.name === "reports");
+			const harness = engine.harness();
+			const original = harness.commit;
+			const gate = new AsyncLocalStorage();
+			const change = () => commit(async (tx) => {
+				const row = await storedTeamIn(tx, teamId);
+				await putTeam(tx, { ...row, conversation: null, earlier: [...row.earlier, conversation] });
+			});
+			if (teamId !== undefined && action === "wake") harness.commit = function (...args) {
+				if (!gate.getStore()) return original.apply(this, args);
+				return gate.exit(async () => { await change(); return original.apply(this, args); });
+			};
+			try {
+				return (await gate.run(true, () => tool.execute({ action, chats, when: "each" }, {
+					conversationId: conversation, snapshot: async () => undefined,
+					commit: async (edit) => { if (teamId !== undefined && action === "read") await change(); return commit(edit); },
+				}, engine.context()))).output[0].text;
+			} finally { harness.commit = original; }
+		},
+		reportWait: ({ submissionId, conversation }) => commit((tx) => settle(tx, submissionId, { by: "wait", conversationId: conversation })),
+		queueReportWait: ({ conversation, reports }) => commit(async (tx) => {
+			// Model a queue formed before the delivery check; sub_chats wait must recheck even queued reports.
+			const wakes = await tx.doc(Wakes);
+			wakes.arrived[String(conversation)] = reports.map((row) => ({ key: "report:" + row.submissionId, kind: "subchat",
+				ref: String(row.conversationId), label: row.title, ended: "answered", text: row.title, at: row.ended.at, report: row.submissionId }));
+		}),
+		reportOfChat: async ({ chat, projectId }) => (await engine.harness().snapshot(Reports, engine.context()))?.projects[projectId]?.find((row) => row.conversationId === chat) ?? null,
+		retireReportLead: async ({ id, retired }) => { await commit(async (tx) => { const agent = (await tx.doc(Agents)).agents[id]; if (retired) agent.removedAt = Date.now(); else delete agent.removedAt; }); },
 		make: async ({ team }) => { const id = await commit(async (tx) => { await putTeam(tx, team); return makeLeadConversation(tx, team.id); }); await leadConversationMade(id); return id; },
 		makeAgain: async ({ teamId }) => commit((tx) => makeLeadConversation(tx, teamId)),
 		set: async ({ teamId, fields, unset = [] }) => { await commit(async (tx) => { const team = { ...(await storedTeamIn(tx, teamId)), ...fields }; for (const key of unset) delete team[key]; await putTeam(tx, team); }); return null; },
@@ -2688,6 +2718,7 @@ FEATURES.push((host, engine) => {
 				`Your team is you and the agents you hand work to: Forge. Hand work to your agents with delegate or work (assign). Give work to a lead directly under you with team (message), and tell ${orchestrator} what was done with team (report): only what you report reaches it.`,
 				"Your team's work list is kept by pi². Keep it with the work tool, not with scripts or gh of your own.",
 				"You may, without asking: start agents, file work, close work, make and change agents, add rules, answer your team's questions for the person. You ask first to: merge, release, go past a limit. What holds for you is your own switch and every one above it, except that answering for the person does not depend on the orchestrator's switch.",
+				...(await op("projectAgentOffer", { conversation: lc, tool: "reports" }) ? ["A report from an agent does not wake you; it waits until you read it with reports. Choose otherwise for particular hand-offs with reports."] : []), // 5(c) checks presence and offering separately below.
 				"When something happens in your team while you are not answering, pi² tells you at the start of your next turn.",
 				"Put a decision that is the person's to them with needs_you and carry on; do not stop to wait for it.",
 			].join("\n"),
@@ -2980,6 +3011,9 @@ FEATURES.push((host, engine) => {
 		step("the preview off with leads stored: no lead or team on library or state, no timer, teams.startFresh as for a team not there, 6.1's texts; an earlier lead conversation is piece 21's to fence");
 		assert.equal(await op("projectAgentOffer", { conversation: (await op("record", { teamId: team })).conversation }), false);
 		assert.doesNotMatch(await app.section(retried!.conversation), /project_agents/);
+		assert.equal(await op("projectAgentOffer", { conversation: retried!.conversation, tool: "reports" }), false);
+		assert.doesNotMatch(await app.section(retried!.conversation), /with reports/);
+		step("5(c) offering: not a lead's conversation with the preview off, and no reports line");
 		step("5(b) offering: an otherwise-current lead does not get project_agents with the preview off");
 
 		// A team, and one under it, each with its conversation: the one above removed, neither is active, in the commit too.
@@ -3394,6 +3428,253 @@ FEATURES.push((host, engine) => {
 		});
 		await checkB("removeAgentIn itself refuses the team's lead", async () => {
 			await assert.rejects(op("removeAgent", { agentId: shopLead }), { message: "Shop Lead leads a team: only the person changes or removes a lead." });
+		});
+
+		// ---- Piece 5(c): real delegate runs and report tools, plus stale calls recovered after offering.
+		const checkC = async (name: string, test: () => Promise<void>) => {
+			try { await test(); step(`5(c): ${name}`); }
+			catch (error) { const line = `${name}: ${(error as Error).message}`; failures.push(line); console.log(`FAIL 5(c): ${line}`); }
+		};
+		const refusal = "reports is for a lead, in its current conversation.";
+		const reportTool = async (id: number, args: object) => (await app.tools(id, `/tool reports ${JSON.stringify(args)}`))[0];
+		const directReport = (conversation: number, args: object = {}) => op("reportCall", { conversation, action: "list", ...args });
+		const offer = (conversation: number) => op("projectAgentOffer", { conversation, tool: "reports" });
+		const apiLead = (await op("record", { teamId: apiTeam })).conversation as number;
+		const apiWorker = await add("API Worker");
+		await place(apiWorker, apiTeam);
+		await app.open(apiLead);
+		const { id: reportWorker } = await app.call("conversation.create", { agentId: apiWorker });
+		await app.open(reportWorker);
+		await switchTo(true);
+		await checkC("reports and its prompt line are offered to the current lead", async () => {
+			assert.equal((await names(local)).includes("reports"), true);
+			assert.match(await app.section(local), /Choose otherwise for particular hand-offs with reports\./);
+		});
+		for (const [kind, id, fields] of [
+			["worker", reportWorker, {}], ["sub-chat", flatChild, {}], ["earlier lead", local, { conversation: null, earlier: [local] }],
+			["paused team's lead", local, { paused: { at: Date.now(), by: "person" } }],
+			["removed team's lead", local, { removedAt: Date.now() }], ["watcher", local, {}],
+		] as const) {
+			await checkC(`no offer and exact refusal: ${kind}`, async () => {
+				if (kind === "watcher") await op("watcher", { teamId: shopTeam });
+				else if (kind === "removed team's lead") {
+					// Leave another reached team so this is the teams-on refusal.
+					await op("set", { teamId: apiTeam, fields: { above: dept } });
+					await setLocal(fields);
+				} else if (Object.keys(fields).length > 0) await setLocal(fields);
+				try {
+					assert.equal(await offer(id), false);
+					assert.equal(await directReport(id), refusal);
+					if (kind === "watcher") assert.doesNotMatch(await app.section(id), /with reports/);
+				} finally {
+					if (kind === "watcher") await op("watcher");
+					else if (kind === "earlier lead") await setLocal({ conversation: local, earlier: [] });
+					else if (Object.keys(fields).length > 0) await setLocal({}, Object.keys(fields));
+					if (kind === "removed team's lead") await op("set", { teamId: apiTeam, fields: { above: shopTeam } });
+				}
+			});
+		}
+		const savedReport = (chat: number) => JSON.parse(storedText("pi2.reports", leadHome) ?? "{}").projects?.[dept]?.find((one: any) => one.conversationId === chat);
+		const heldReport = async (id: number, agent: string, title: string) => {
+			const release = gate(title);
+			try {
+				const [result] = await app.tools(id, `/tool delegate ${JSON.stringify({ agent, title, wait: false, task: `/timeout 600 ${release.wait}; echo ${title}` })}`);
+				assert.equal(result.isError, false, result.text);
+				const chat = Number(storedKids(id).find(([, meta]) => meta.title === title)![0]);
+				const read = () => savedReport(chat);
+				const ending = async () => { release.open(); return app.until(`ended report for ${title}`, () => {
+					const row = read();
+					if (row?.ended) return row;
+					if (!read() && !app.events.wakes?.items.some((one: any) => one.ref === String(chat))) assert.fail(`No report was stored for ${title}`);
+				}, SOON); };
+				return { chat, read, ending, release: release.open };
+			} catch (error) { release.open(); throw error; }
+		};
+		const begin = (title: string) => heldReport(local, "Builder", title);
+		const wokenForReport = async (run: Awaited<ReturnType<typeof begin>>, id: number) => {
+			await run.ending();
+			await app.until(`wake for ${run.chat}`, () => run.read()?.delivered, SOON);
+			assert.equal(run.read()?.delivered?.by, "wake");
+			assert.equal(run.read()?.delivered?.conversationId, id);
+			await app.until(`wake answered by ${id}`, () => app.state(id)?.busy === false && app.items(id, "marker").some((item) => item.text.startsWith("pi² woke the agent") && item.text.includes(String(run.chat))), SOON);
+		};
+		await setProject({ wakeOnReports: true });
+		await checkC("a run wakes its current lead", async () => {
+			await wokenForReport(await begin("ReportCurrentLead"), local);
+		});
+		await checkC("Start fresh routes an earlier parent's run to the new lead", async () => {
+			const run = await begin("ReportEarlierLead");
+			let fresh: number | undefined;
+			try {
+				fresh = (await app.call("teams.startFresh", { teamId: shopTeam, conversation: local, lead: shopLead })).conversation as number;
+				await app.open(fresh);
+				await wokenForReport(run, fresh);
+			} finally { run.release(); if (fresh !== undefined) await setLocal({ conversation: local, earlier: [fresh] }); }
+		});
+		await setProject({ wakeOnReports: false });
+		await checkC("lists, reads and wake choices stay with the owning lead; top reports and the event are unchanged", async () => {
+			const localRun = await begin("ReportLocalOnly");
+			try {
+				const topRun = await heldReport(root, "Flatty", "ReportTopOnly");
+				try {
+					const otherRun = await heldReport(apiLead, "API Worker", "ReportAPIOnly");
+					try {
+						const wake = await reportTool(local, { action: "wake", chats: [topRun.chat, otherRun.chat], when: "each" });
+						assert.match(wake.text, /have no run going now/);
+						await Promise.all([localRun.ending(), topRun.ending(), otherRun.ending()]);
+						const writes = await op("wakesOf", { conversations: [local, root, apiLead] });
+						for (const run of [localRun, topRun, otherRun]) assert.equal(run.read().delivered, null);
+						for (const value of Object.values(writes) as any[]) assert.equal(value.arrived, null);
+						const watched = await app.until("the top's finished report event", () => {
+							const list = app.events.reports?.projects[dept];
+							return list?.some((row: any) => row.conversationId === topRun.chat && row.ended && !row.delivered) ? list : undefined;
+						}, SOON);
+						assert.ok(!watched.some((row: any) => [localRun.chat, otherRun.chat].includes(row.conversationId)));
+						for (const [id, ownRun, name, not] of [[local, localRun, "Local", /ReportTopOnly|ReportAPIOnly/], [root, topRun, "Top", /ReportLocalOnly|ReportAPIOnly/], [apiLead, otherRun, "API", /ReportTopOnly|ReportLocalOnly/]] as const) {
+							const list = await reportTool(id, { action: "list" });
+							assert.match(list.text, new RegExp(`Report${name}Only`));
+							assert.doesNotMatch(list.text, not);
+							const read = await reportTool(id, { action: "read" });
+							assert.match(read.text, new RegExp(`Report${name}Only`));
+							assert.doesNotMatch(read.text, not);
+							assert.equal(ownRun.read().delivered?.conversationId, id);
+						}
+					} finally { otherRun.release(); }
+				} finally { topRun.release(); }
+			} finally { localRun.release(); }
+		});
+		await checkC("a lead's own wake choice overrides wakeOnReports off", async () => {
+			const run = await begin("ReportOwnChoice");
+			try {
+				const choice = await reportTool(local, { action: "wake", chats: [run.chat], when: "each" });
+				assert.equal(choice.text, `You will be woken when sub-chat ${run.chat} ends.`);
+				await wokenForReport(run, local);
+			} finally { run.release(); }
+		});
+		await checkC("read, wait, and wake choices recheck standing where they write", async () => {
+			const unread = await begin("ReportStaleRead");
+			await unread.ending();
+			try {
+				assert.equal(await directReport(local, { action: "read", chats: [unread.chat], teamId: shopTeam }), PERMISSION_CHANGED);
+				assert.equal((await op("reportWait", { submissionId: unread.read().submissionId, conversation: local })).give, false);
+				assert.equal(unread.read().delivered, null);
+			} finally { await setLocal({ conversation: local, earlier: [] }); }
+			const going = await begin("ReportStaleChoice");
+			try {
+				assert.equal(await directReport(local, { action: "wake", chats: [going.chat], teamId: shopTeam }), PERMISSION_CHANGED);
+				const row = app.events.wakes.items.find((one: any) => one.ref === String(going.chat));
+				assert.equal(row?.wake, null);
+			} finally { await setLocal({ conversation: local, earlier: [] }); await going.ending(); }
+		});
+		await setProject({ wakeOnReports: true });
+		for (const [kind, id, agent, fields] of [
+			["paused team", local, "Builder", { paused: { at: Date.now(), by: "person" } }],
+			["last reached team removed", local, "Builder", { removedAt: Date.now() }],
+			["under a removed team", apiLead, "API Worker", { removedAt: Date.now() }],
+			["no longer in the team's lineage", local, "Builder", { conversation: null, earlier: [] }],
+			["removed lead profile", local, "Builder", {}],
+		] as const) {
+			await checkC(`ends unread and wakes nobody: ${kind}`, async () => {
+				const run = await heldReport(id, agent, `ReportUnavailable${id}-${kind.replaceAll(/[^a-z]/g, "")}`);
+				try {
+					if (kind === "removed lead profile") await op("retireReportLead", { id: shopLead, retired: true });
+					else await setLocal(fields);
+					await run.ending();
+					assert.equal(run.read().delivered, null);
+					const wakes = await op("wakesOf", { conversations: [local, apiLead, root] });
+					for (const one of Object.values(wakes) as any[]) assert.equal(one.arrived, null);
+					assert.doesNotMatch((await reportTool(root, { action: "list" })).text, /ReportUnavailable/);
+				} finally {
+					run.release();
+					if (kind === "removed lead profile") await op("retireReportLead", { id: shopLead, retired: false });
+					else if ("conversation" in fields) await setLocal({ conversation: local, earlier: [] });
+					else await setLocal({}, Object.keys(fields));
+				}
+			});
+		}
+		await checkC("a carried lead's two ids are fenced, including a removed profile with unavailable placement", async () => {
+			const template = await add("Report carried template");
+			await place(template, apiTeam);
+			await op("removeAgent", { agentId: template });
+			try {
+				await op("markCarried", { conversation: local, template, copy: shopLead });
+				assert.equal(await offer(local), true, "the live copy has standing while both placements are reachable");
+				await op("set", { teamId: apiTeam, fields: { removedAt: Date.now() } });
+				assert.equal(await offer(local), false);
+				assert.equal(await directReport(local), refusal);
+			} finally {
+				await op("markCarried", { conversation: local, template: shopLead });
+				await op("set", { teamId: apiTeam, fields: {}, unset: ["removedAt"] });
+			}
+		});
+		await setProject({ wakeOnReports: false });
+		await checkC("delegate wait gives a lead's own report but refuses after standing is lost", async () => {
+			for (const keepStanding of [true, false]) {
+				const title = keepStanding ? "DelegateWaitOwn" : "DelegateWaitStale";
+				const release = gate(title);
+				const pending = app.tools(local, `/tool delegate ${JSON.stringify({ agent: "Builder", title, wait: true, task: `/timeout 600 ${release.wait}; echo ${title}` })}`);
+				try {
+					const chat = await app.until(`the staged report for ${title}`, () => {
+						const child = storedKids(local).find(([, meta]) => meta.title === title);
+						return child && savedReport(Number(child[0])) ? Number(child[0]) : undefined;
+					}, SOON);
+					if (!keepStanding) await setLocal({ paused: { at: Date.now(), by: "person" } });
+					release.open();
+					const [result] = await pending;
+					if (keepStanding) {
+						assert.equal(result.isError, false, result.text);
+						assert.match(result.text, /DelegateWaitOwn/);
+						assert.equal(savedReport(chat).delivered?.by, "wait");
+						assert.equal(savedReport(chat).delivered?.conversationId, local);
+					} else {
+						assert.equal(result.text, PERMISSION_CHANGED);
+						assert.equal(savedReport(chat).delivered, null);
+					}
+				} finally {
+					release.open();
+					if (!keepStanding) await setLocal({}, ["paused"]);
+				}
+			}
+		});
+		await checkC("sub_chats wait gives the lead's own report, not the other team's or the top's", async () => {
+			const own = await (await begin("SubChatsWaitOwn")).ending();
+			const other = await (await heldReport(apiLead, "API Worker", "SubChatsWaitOther")).ending();
+			const top = await (await heldReport(root, "Flatty", "SubChatsWaitTop")).ending();
+			await op("queueReportWait", { conversation: local, reports: [other, top] });
+			const [result] = await app.tools(local, `/tool sub_chats ${JSON.stringify({ action: "wait", chats: [own.conversationId, other.conversationId, top.conversationId] })}`);
+			assert.equal(result.isError, false, result.text);
+			assert.match(result.text, /SubChatsWaitOwn/);
+			assert.doesNotMatch(result.text, /SubChatsWaitOther|SubChatsWaitTop/);
+			assert.equal(savedReport(own.conversationId).delivered?.by, "wait");
+			for (const row of [other, top]) assert.equal(savedReport(row.conversationId).delivered, null);
+		});
+		await checkC("reports wake all cannot batch runs across teams in either direction", async () => {
+			const runs: Awaited<ReturnType<typeof begin>>[] = [];
+			const startRun = async (id: number, agent: string, title: string) => {
+				const run = await heldReport(id, agent, title);
+				runs.push(run);
+				return run;
+			};
+			try {
+				const a = await startRun(local, "Builder", "TeamBatchOwnA");
+				const b = await startRun(local, "Builder", "TeamBatchOwnB");
+				const other = await startRun(apiLead, "API Worker", "TeamBatchOther");
+				const top = await startRun(root, "Flatty", "TeamBatchTop");
+				const chats = runs.map((run) => run.chat);
+				const leadChoice = await reportTool(local, { action: "wake", chats, when: "all" });
+				assert.match(leadChoice.text, /when all two have ended/);
+				const batch = a.read().batch;
+				assert.ok(batch);
+				assert.equal(b.read().batch, batch);
+				assert.equal(other.read().batch, null);
+				assert.equal(top.read().batch, null);
+				const topChoice = await reportTool(root, { action: "wake", chats, when: "all" });
+				assert.match(topChoice.text, new RegExp(`You will be woken when sub-chat ${top.chat} has ended\\.`));
+				assert.equal(top.read().batch, null);
+				assert.equal(other.read().batch, null);
+				assert.equal(a.read().batch, batch);
+				assert.equal(b.read().batch, batch);
+			} finally { for (const run of runs) run.release(); }
 		});
 		assert.deepEqual(failures, []);
 	} finally {
