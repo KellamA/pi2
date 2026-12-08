@@ -29,7 +29,7 @@ import { type ProjectNote, putBackProjectNote, removeProjectNote } from "./proje
 import { addRule, editRule, moveRule, type ProjectRule, putBackRule, removeRule, rulesIn } from "./projectrules.ts";
 import { addNews, allProjects, applyProjectChange, inProject, PROJECT_ARCHIVED, Projects, type Who } from "./projects.ts";
 import { projectTools, TOOL_NAMES } from "./projecttools.ts";
-import { agentFieldWidens, agentValues, checkDeviceReadFolders, copy, type Field, refreshReadFolderOffers, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
+import { agentFieldWidens, agentValues, actingForDevice, copy, type Field, projectFieldWidens, projectValues, same, teamFieldWidens, lowerForMove, movePlan, MOVE_REVIEW } from "./reach.ts";
 import { type ReportWake, setWakeChoicesIn, wakeChoicesIn } from "./reports.ts";
 import type { CommandRule } from "./rules.ts";
 import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work.ts";
@@ -640,17 +640,16 @@ export function undoRefusal(found: { change: Change } | undefined, id: number): 
  * inverse, record that as a change of its own, and mark it undone. Answers the change the Undo made. Throws, changing
  * nothing, when any check fails.
  */
-export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, fromDevice = false): Promise<Change> {
+export async function undoIn(tx: Tx, id: number, by: ChangeBy, who: Who, device?: string): Promise<Change> {
 	const found = await changeIn(tx, id);
 	const refused = undoRefusal(found, id);
 	if (refused !== undefined) throw new Error(refused);
 	const { projectId, change } = found!;
 	const inverse = change.inverse!;
 	if (who.kind === "agent" && inverse.kind === "team.change" && opWidens(inverse)) throw new Error("The person must allow this Undo first.");
-	// From a phone, a folder the Undo puts back for an agent to read only one the Mac offers at this moment (#1464).
-	if (fromDevice && inverse.kind === "agent.change") {
-		for (const field of inverse.fields) if (field.name === "readFolders") checkDeviceReadFolders(field.before, field.after);
-	}
+	// From a paired device: the agent's save the Undo makes holds a folder it puts back for the agent to read to what that
+	// device may add, at the write itself (agentrequests.ts, #1464).
+	if (device !== undefined) actingForDevice(tx, device);
 	const why = await checkOp(tx, projectId, inverse);
 	if (why !== undefined) throw new Error(why);
 	const applied = await applyRecordedOp(tx, projectId, inverse);
@@ -910,10 +909,8 @@ export const changes: Feature = (host, engine) => {
 			/** `{ id }`: the person's Undo of a change (3.12). Never checked against reach: the person's own. */
 			"changes.undo": async (params, connection) => {
 				if (!Number.isInteger(params.id)) throw new Error("id must be a change's id");
-				const fromDevice = (connection as Client | undefined)?.device !== undefined;
-				// What the check of a folder put back from a phone needs, read before the commit that checks it (#1464).
-				if (fromDevice) await refreshReadFolderOffers();
-				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }, fromDevice), engine.context());
+				const device = (connection as Client | undefined)?.device?.id;
+				await engine.harness().commit((tx) => undoIn(tx, params.id as number, { kind: "person" }, { kind: "person" }, device), engine.context());
 				await afterChanges();
 				await reload();
 				return {};

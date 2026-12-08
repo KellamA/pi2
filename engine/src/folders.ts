@@ -16,11 +16,13 @@
 // and never one whose path holds something shaped like a key, which the masks of 5.7 would change (the phone could not
 // send it back). Folders no project has come first, the one used last first; then those of projects, the same way.
 // Every string of the answer is masked again on its way to a phone (remote.ts, `forDevice`), as everything sent to one
-// is. Each offering is also told to answers.ts (`offerFolders`), whose device row for `projects.create` takes a folder
-// from a phone only by the exact text of one offered (4.2): the decision is the device lists', and `offeredFolder`
-// below checks it again, against what is offered at that moment, before the project is made.
-// The same offer bounds the folders a paired phone may add for a Read files agent to read (#1464, `checkDeviceReadFolders`
-// in reach.ts): `offeredNow` works it out again, with nothing awaited, inside the commit that writes them.
+// is. The answer a device was sent is kept for that device alone (remote.ts and answers.ts, `offeredToDevice`), and its
+// device row for `projects.create` takes a folder from that phone only by the exact text of one it was offered (4.2):
+// the decision is the device lists', and `offeredFolder` below checks it again, against what is offered at that
+// moment, before the project is made. The same offer bounds the folders a paired phone may add for a Read files agent
+// to read (#1464, `checkDeviceReadFolders` in reach.ts): `offeredIn` works it out again from the documents of the
+// commit that writes them. A device cannot set a folder itself (answers.ts, `FOLDER_KEPT_TO_THE_MAC`), so what is
+// offered is what the Mac set, or what an agent proposed and the person allowed.
 //
 // `files.preview` takes a file only when all of these hold, and says which did not: the conversation has a folder; one
 // of its agent's answers links to the file (a Markdown link or picture, or a `file:` address in angle brackets, outside
@@ -58,17 +60,17 @@ import { constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSyn
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname } from "node:path";
-import { AgentDoc, type ConversationId } from "@earendil-works/pi-durable";
+import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
 import type { Client } from "./clients.ts";
 import { commandEnvironment } from "./environment.ts";
 import type { Engine, Feature } from "./features.ts";
-import { offerFolders } from "./answers.ts";
 import { maskKeys } from "./devices.ts";
 import { parseRemote } from "./github.ts";
 import { runOffThread } from "./offthread.ts";
-import { allProjects, wireOfferedFolder } from "./projects.ts";
+import { allProjects, type Project, Projects, wireOfferedFolder } from "./projects.ts";
 import { wireReadFolderOffers } from "./reach.ts";
 import { scratchRoot } from "./scratch.ts";
+import { type AgentProfile, Agents, Library, type Meta } from "./state.ts";
 import { toItem } from "./transcript.ts";
 import { allWorktrees } from "./worktrees.ts";
 
@@ -228,24 +230,26 @@ function repositoryOf(folder: string): string | undefined {
 	return undefined;
 }
 
+type Used = { used: Map<string, number>; use: (path: string | null | undefined, at: number) => void; projects: Project[]; started: [string, Meta][] };
+
 /**
- * What the folders offered are made of, from the engine's memory: each folder of a project or an agent, with when it
- * was used, the projects not deleted, and the newest conversations the person started, whose folders `use` adds.
+ * What the folders offered are made of, from the projects, agents and library given: each folder of a project or an
+ * agent, with when it was used, the projects not deleted, and the newest conversations the person started, whose
+ * folders `use` adds.
  */
-function usedFolders(engine: Engine) {
+function usedFolders(all: Project[], agents: AgentProfile[], conversations: Record<string, Meta>): Used {
 	const used = new Map<string, number>();
 	const use = (path: string | null | undefined, at: number) => {
 		if (typeof path !== "string" || !path.startsWith("/")) return;
 		used.set(path, Math.max(used.get(path) ?? 0, at));
 	};
-	const all = Object.values(allProjects());
 	const deleted = new Set(all.filter((project) => project.deletedAt !== undefined).map((project) => project.id));
 	const projects = all.filter((project) => project.deletedAt === undefined);
 	for (const project of projects) use(project.folder, project.updatedAt);
-	for (const agent of Object.values(engine.agents())) {
+	for (const agent of agents) {
 		if (agent.removedAt === undefined && !(agent.projectId !== undefined && deleted.has(agent.projectId))) use(agent.cwd, agent.updatedAt ?? agent.createdAt);
 	}
-	const started = Object.entries(engine.library().conversations)
+	const started = Object.entries(conversations)
 		.filter(([, meta]) => meta.deleted !== true && meta.parent === undefined && meta.chat !== true && !(meta.projectId !== undefined && deleted.has(meta.projectId)))
 		.sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
 		.slice(0, RECENT_CONVERSATIONS);
@@ -256,8 +260,8 @@ function usedFolders(engine: Engine) {
  * The folders to offer from what was used, each by its real path, in the order to show them, at most MAX_FOLDERS; with
  * the real path each folder used had, and the projects by their folders' real paths.
  */
-function chosenFolders(engine: Engine, used: Map<string, number>, projects: ReturnType<typeof usedFolders>["projects"]) {
-	const own = [real(engine.home) ?? engine.home, real(scratchRoot(engine.home)) ?? scratchRoot(engine.home)];
+function chosenFolders(home: string, used: Map<string, number>, projects: Project[]) {
+	const own = [real(home) ?? home, real(scratchRoot(home)) ?? scratchRoot(home)];
 	const byReal = new Map<string, number>();
 	const resolved = new Map<string, string>();
 	for (const [path, at] of used) {
@@ -279,24 +283,26 @@ function chosenFolders(engine: Engine, used: Map<string, number>, projects: Retu
 }
 
 /**
- * The paths `offeredFolders` would offer at this moment, worked out with nothing awaited (#1464): asked inside the commit
- * that lets an agent read a folder a paired phone added, so that a folder no longer offered by then is refused. A
- * recent conversation lends its folder only once `offeredFolders` has read it (kept, and kept up to date from the
- * documents' commits): one not read yet lends none, so this offers no more than `offeredFolders` would, and an await of
- * that first (`refresh`) reads them. Never from the last answer kept: each folder used is resolved again.
+ * The paths `offeredFolders` would offer at this moment, read inside the commit `tx` that is about to let an agent read
+ * a folder a paired phone added or allowed (#1464 and its security read): the projects, the agents, the library and
+ * each recent conversation's folder all from that commit's own documents, so the whole set is worked out from one view
+ * and from all of it, never from what is kept between requests nor from the last answer; each folder used is resolved
+ * again on the disk. Only reads through `tx` are awaited: the caller checks and writes after it with nothing awaited.
  */
-export function offeredNow(engine: Engine | undefined = wired): Set<string> {
-	if (engine === undefined) return new Set();
-	const { used, use, projects, started } = usedFolders(engine);
-	const cwds = kept.get(engine)?.cwds;
-	for (const [id, meta] of started) if (cwds?.has(Number(id))) use(cwds.get(Number(id)), meta.updatedAt);
-	return new Set(chosenFolders(engine, used, projects).paths);
+export async function offeredIn(tx: Tx, home: string | undefined = wired?.home): Promise<Set<string>> {
+	if (home === undefined) return new Set();
+	const all = Object.values((await tx.doc(Projects)).projects);
+	const agents = Object.values((await tx.doc(Agents)).agents);
+	const { conversations } = await tx.doc(Library);
+	const { used, use, projects, started } = usedFolders(all, agents, conversations);
+	for (const [id, meta] of started) use(cwdIn(await tx.doc(AgentDoc, Number(id) as unknown as ConversationId)), meta.updatedAt);
+	return new Set(chosenFolders(home, used, projects).paths);
 }
 
 /** The folders the Mac offers a phone for a new project now, in the order to show them (see the top of this file). */
 export async function offeredFolders(engine: Engine | undefined = wired): Promise<OfferedFolder[]> {
 	if (engine === undefined) return [];
-	const { used, use, projects, started } = usedFolders(engine);
+	const { used, use, projects, started } = usedFolders(Object.values(allProjects()), Object.values(engine.agents()), engine.library().conversations);
 	const keeping = kept.get(engine);
 	for (const [id, meta] of started) use(await folderOf(engine, Number(id), keeping), meta.updatedAt);
 	// Folders of conversations no longer among the newest are forgotten now and then: read again should they come back.
@@ -312,10 +318,9 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 	]);
 	const last = keeping?.offered;
 	if (keeping !== undefined && last !== undefined && last.key === key && keeping.now() - last.at < OFFERED_MS && stillThere(last)) {
-		offerFolders(last.folders.map((folder) => folder.path));
 		return last.folders.map((folder) => ({ ...folder }));
 	}
-	const { paths, resolved, projectOf } = chosenFolders(engine, used, projects);
+	const { paths, resolved, projectOf } = chosenFolders(engine.home, used, projects);
 	const offered = paths.map((path) => {
 		const project = projectOf.get(path);
 		const repository = project?.repository != null ? `${project.repository.owner}/${project.repository.name}` : repositoryOf(path);
@@ -327,7 +332,6 @@ export async function offeredFolders(engine: Engine | undefined = wired): Promis
 			...(repository === undefined ? {} : { repository }),
 		};
 	});
-	offerFolders(offered.map((folder) => folder.path));
 	if (keeping !== undefined) {
 		const offeredPaths = new Set(paths);
 		const sources = [...resolved].filter(([, found]) => offeredPaths.has(found));
@@ -603,12 +607,7 @@ export function previewCounted(device: string, now = performance.now()): void {
 export const folders: Feature = (_host, engine) => {
 	wired = engine;
 	wireOfferedFolder(offeredFolder);
-	wireReadFolderOffers({
-		now: () => offeredNow(engine),
-		refresh: async () => {
-			await offeredFolders(engine);
-		},
-	});
+	wireReadFolderOffers((tx) => offeredIn(tx, engine.home));
 	return {
 		start: async () => keepFolders(engine),
 		handlers: {

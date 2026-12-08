@@ -20,7 +20,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
-import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, ONLY_ON_THE_MAC } from "./answers.ts";
+import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, forgetOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
 import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verifyAttestation } from "./appattest.ts";
 import type { Client } from "./clients.ts";
 import { readFoldersAsStored } from "./reach.ts";
@@ -2622,6 +2622,8 @@ function forget(device: Device, now: number): void {
 
 /** Told of each device revoked, once its record says so: what is kept for it elsewhere goes with it (pushes.ts). */
 export const revokedWatchers = new Set<(device: string) => void>();
+// The folders it was last offered go with it (answers.ts, #1464).
+revokedWatchers.add(forgetOfferedTo);
 
 /**
  * Tells every watcher of a device taken away — revoked, taken back or replaced — each in its own `try`: no watcher's fault

@@ -50,7 +50,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
-import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
+import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, offeredToDevice, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
 import { deviceSideChatAllowed, deviceSideChatRefusal, isLegacySideChatId, isOpenSideChatId } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
@@ -1255,6 +1255,13 @@ function deviceLineFailed(id: string, message: unknown): (error: unknown) => voi
 	};
 }
 
+/** The folders' paths in an answer of `projects.folders`, each masked as it went to the device (`forDevice`). */
+function foldersSent(result: unknown): string[] {
+	const folders = (result as { folders?: unknown } | null)?.folders;
+	if (!Array.isArray(folders)) return [];
+	return folders.flatMap((folder) => (typeof (folder as { path?: unknown })?.path === "string" ? [maskKeys((folder as { path: string }).path)] : []));
+}
+
 /** Endpoints by name only: their addresses often carry a token typed outside the secret fields (5.7). */
 function endpointsByName(message: Record<string, unknown>): void {
 	const providers = Array.isArray(message.providers) ? (message.providers as { endpoint?: { id?: unknown; name?: unknown } | null; ask?: { can?: boolean; url?: unknown } | null }[]) : [];
@@ -1585,7 +1592,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	// reads or copies it before it is refused.
 	const tooLong = typedRefusal(method, params as Params);
 	const gate = {
-		path, approvalSwitch, approvalHidden,
+		path, approvalSwitch, approvalHidden, device: deviceId,
 		sideChatModel: (given: Params) => isOpenSideChatId(given.id) && !isLegacySideChatId(given.id) && deviceSideChatAllowed("conversation.configure", given, path),
 	};
 	const answer = tooLong === null ? deviceMay(method, params as Params, gate) : "no";
@@ -1696,6 +1703,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;
 		if (picture === undefined) answerOnce({ result });
 		else answerOnce({ result: { mimeType: picture.mimeType } }, picture.data);
+		// The folders offered, as this device was sent them, masked (#1464): what its next choice of one is checked against.
+		if (method === "projects.folders") offeredToDevice(deviceId, foldersSent(result));
 		if (widens) notify("widening", device.id, `${device.name}: ${summary}`);
 		// A fault in a step after the answer, for a test (#905): `PI2_DEVICE_FAULT_AFTER`'s method, asked with the id
 		// "after-answer", throws here so that engine/test/devices.ts meets the one-answer-per-id rule. A development

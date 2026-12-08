@@ -308,6 +308,8 @@ export type DeviceSession = {
 	approvalHidden: (id: string) => boolean;
 	/** A channel's ordinary model choice on an open side chat, not a change to reach. */
 	sideChatModel?: (params: Params) => boolean;
+	/** The device that asks, for what it was offered (`folderOfferedTo`). */
+	device?: string;
 };
 
 /** What a device is told when it would allow an approval it was not shown whole. */
@@ -654,12 +656,12 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	"rules.remove": { why: "removing an allowed command narrows" },
 	"schedules.delete": { why: "deleting a schedule narrows" },
 	"coauthor.set": { why: "the person's ordinary act" },
-	// With a folder only one projects.folders offered, by its exact text (`folderOffered` below), and its handler checks
+	// With a folder only one projects.folders offered this device, by its exact text (`folderOfferedTo` below), and its handler checks
 	// it again against what is offered at that moment (folders.ts, `offeredFolder`). With a template it copies an agent
 	// with its reach, as agents.duplicate does, so it widens (decision 27).
 	"projects.create": {
 		why: "a new project; with a folder only one the Mac offered (projects.folders), by its exact text; with a template it copies an agent, which widens",
-		may: (params) => (params.folder != null && !folderOffered(params.folder) ? "no" : params.template != null ? "face" : "yes"),
+		may: (params, session) => (params.folder != null && !folderOfferedTo(session.device, params.folder) ? "no" : params.template != null ? "face" : "yes"),
 	},
 	"projects.archive": { why: "putting away narrows" },
 	"projects.startFresh": { why: "the person's ordinary act" },
@@ -713,19 +715,27 @@ export function modelRef(value: unknown): value is { provider: string; modelId: 
 }
 
 /**
- * The folders `projects.folders` offered last (folders.ts tells each offering here), by their real paths as sent. A
- * phone only ever gives `projects.create` a folder back as it was offered, so its exact text is compared, and nothing a
+ * The folders `projects.folders` last offered each device, as it was sent them (#1464's security read): remote.ts tells
+ * it here once the answer went to that device, masked as everything sent to one is, and nothing else does (not the
+ * Mac's own reads, not another device's, not a refresh of the engine's). A phone only ever gives `projects.create`, or
+ * a list of folders an agent may read, a folder back as it was offered, so its exact text is compared, and nothing a
  * phone names is looked up on the disk: a folder it was not offered is refused here, whatever a handler does (#698).
+ * At most MAX_OFFERED_KEPT for a device; forgotten when it is revoked or unpairs (devices.ts, `forgetOfferedTo`).
  */
-let foldersOffered: ReadonlySet<string> = new Set();
+const offeredTo = new Map<string, ReadonlySet<string>>();
+const MAX_OFFERED_KEPT = 50;
 
-export function offerFolders(paths: Iterable<string>): void {
-	foldersOffered = new Set(paths);
+export function offeredToDevice(device: string, paths: readonly string[]): void {
+	offeredTo.set(device, new Set(paths.slice(0, MAX_OFFERED_KEPT)));
 }
 
-/** Whether `folder` is, by its exact text, one `projects.folders` offered last. */
-export function folderOffered(folder: unknown): boolean {
-	return typeof folder === "string" && foldersOffered.has(folder);
+export function forgetOfferedTo(device: string): void {
+	offeredTo.delete(device);
+}
+
+/** Whether `folder` is, by its exact text, one `projects.folders` last sent `device`. */
+export function folderOfferedTo(device: string | undefined, folder: unknown): boolean {
+	return device !== undefined && typeof folder === "string" && offeredTo.get(device)?.has(folder) === true;
 }
 
 /**

@@ -4,8 +4,7 @@
 
 import assert from "node:assert/strict";
 import { inverseOf, type Op, opWidens } from "../src/changes.ts";
-import { offerFolders } from "../src/answers.ts";
-import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, checkDeviceReadFolders, projectFieldWidens, READ_FOLDER_NOT_OFFERED, readFoldersAsStored, splitNew, validateReadFolders, wireReadFolderOffers } from "../src/reach.ts";
+import { AGENT_FIELDS, agentFieldWidens, agentValues, baselineOf, checkDeviceReadFolders, projectFieldWidens, READ_FOLDER_NOT_OFFERED, readFoldersAdded, readFoldersAsStored, splitNew, validateReadFolders } from "../src/reach.ts";
 import type { AgentProfile } from "../src/state.ts";
 
 function step(name: string): void {
@@ -68,40 +67,42 @@ assert.throws(() => validateReadFolders(["relative"]), /absolute folder paths/);
 assert.throws(() => validateReadFolders(Array.from({ length: 21 }, (_, i) => `/fixtures/${i}`)), /at most 20/);
 step("extra read folders keep their spelling, take at most twenty absolute folder paths, and adding but not removing widens");
 
-// A paired phone's change to the list (#1464): removing, keeping or reordering is the phone's; each folder it adds must
-// be one the Mac offers at the check (and, for one it chose, one it was offered), else one sentence, there or not.
+// A paired phone's change to the list (#1464): removing, keeping or reordering adds nothing; each folder it adds must
+// be one the Mac offers at the write (and, for one it chose, one it was sent), else one sentence, there or not.
 {
-	let offeredAtCommit = new Set(["/fixtures/offered"]);
-	wireReadFolderOffers({ now: () => offeredAtCommit, refresh: async () => {} });
-	offerFolders(["/fixtures/offered", "/fixtures/offered-when-asked"]);
-	const refused = (stored: string[], wanted: string[], options?: { picked?: boolean; atCommit?: boolean }) => {
+	const offered = new Set(["/fixtures/offered", "/fixtures/never-sent"]);
+	const sent = new Set(["/fixtures/offered", "/fixtures/sent-not-offered-now"]);
+	const refused = (stored: string[], wanted: string[], at: { atTheWrite?: boolean; picked?: boolean } = {}) => {
 		try {
-			checkDeviceReadFolders(stored, wanted, options);
+			checkDeviceReadFolders(readFoldersAdded(stored, wanted), {
+				...(at.atTheWrite === false ? {} : { offered }),
+				...(at.picked === true ? { picked: (path: string) => sent.has(path) } : {}),
+			});
 			return "allowed";
 		} catch (error) {
 			return (error as Error).message;
 		}
 	};
+	assert.deepEqual(readFoldersAdded(["/a", "/b"], ["/b", "/a"]), [], "the same folders in another order add none");
 	assert.equal(refused(["/a", "/b"], ["/b"]), "allowed", "removing narrows");
-	assert.equal(refused(["/a", "/b"], ["/b", "/a"]), "allowed", "the same folders in another order add none");
 	assert.equal(refused(["/a"], ["/a", "/fixtures/offered"]), "allowed", "a folder the Mac offers now");
-	assert.equal(refused(["/a"], ["/a", "/fixtures/offered"], { picked: true }), "allowed", "one it offered, and offers still");
+	assert.equal(refused(["/a"], ["/a", "/fixtures/offered"], { picked: true }), "allowed", "one it was sent, and offered still");
 	assert.equal(refused([], ["/fixtures/elsewhere"]), READ_FOLDER_NOT_OFFERED, "one it does not offer");
-	assert.equal(refused([], ["/fixtures/offered-when-asked"], { picked: true }), READ_FOLDER_NOT_OFFERED, "offered when the phone asked, not at the commit");
-	assert.equal(refused([], ["/fixtures/offered-when-asked"], { picked: true, atCommit: false }), "allowed", "the first check is against the offer alone");
-	offeredAtCommit = new Set(["/fixtures/offered", "/fixtures/never-asked"]);
-	assert.equal(refused([], ["/fixtures/never-asked"], { picked: true }), READ_FOLDER_NOT_OFFERED, "a folder chosen from a list must be one the list held");
+	assert.equal(refused([], ["/fixtures/sent-not-offered-now"], { picked: true }), READ_FOLDER_NOT_OFFERED, "sent the phone, not offered at the write");
+	assert.equal(refused([], ["/fixtures/sent-not-offered-now"], { picked: true, atTheWrite: false }), "allowed", "the first check is against what it was sent alone");
+	assert.equal(refused([], ["/fixtures/never-sent"], { picked: true }), READ_FOLDER_NOT_OFFERED, "a folder chosen from a list must be one the list held");
 	assert.ok(!READ_FOLDER_NOT_OFFERED.includes("exist") && !READ_FOLDER_NOT_OFFERED.includes("/"), "the sentence says nothing of whether it is there");
-	wireReadFolderOffers({ now: () => new Set(), refresh: async () => {} });
-	offerFolders([]);
 }
-step("a phone removes any folder an agent may read, and adds only one the Mac offers at the check, refused in one sentence otherwise");
+step("a phone removes any folder an agent may read, and adds only one the Mac offers at the write, refused in one sentence otherwise");
 
-// A folder a phone was shown masked comes back masked: it stands for the one stored, kept as stored (#1464).
+// A folder a phone was shown masked comes back masked: it stands for the one stored, kept as stored, matched before
+// anything is taken for an addition (#1464).
 {
 	const mask = (text: string) => text.replace(/sk-[a-z0-9]+/g, "[hidden]");
 	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/a"], ["/k/[hidden]"], mask), ["/k/sk-abc"], "another folder removed, the masked one kept");
-	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/sk-def"], ["/k/[hidden]"], mask), ["/k/sk-abc", "/k/sk-def"], "two stored that show alike are both kept");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/sk-def"], ["/k/[hidden]"], mask), ["/k/sk-abc", "/k/sk-def"], "two stored that show alike are kept together");
+	assert.deepEqual(readFoldersAsStored(["/k/sk-abc", "/k/sk-def", "/a"], ["/a"], mask), ["/a"], "and removed together when the text is left out");
+	assert.deepEqual(readFoldersAdded(["/k/sk-abc"], readFoldersAsStored(["/k/sk-abc"], ["/k/[hidden]"], mask)), [], "never taken for an addition");
 	assert.deepEqual(readFoldersAsStored(["/a"], ["/a", "/b", "/k/[hidden]"], mask), ["/a", "/b", "/k/[hidden]"], "anything else is as sent, to be checked as an addition");
 	assert.deepEqual(readFoldersAsStored([], [], mask), []);
 }

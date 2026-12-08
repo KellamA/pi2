@@ -62,7 +62,7 @@ function png(width: number, height: number, body = true): Buffer {
 	parts.push(chunk("IEND", Buffer.alloc(0)));
 	return Buffer.concat(parts);
 }
-import { offerFolders } from "../src/answers.ts";
+import { forgetOfferedTo, offeredToDevice } from "../src/answers.ts";
 import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { deviceRequestsListed, MAX_OTHER_FROM_A_DEVICE } from "../src/answers.ts";
 import { DELETED_TO_A_DEVICE, NO_SVG_TO_A_DEVICE, NOT_PRESENTED, pictureSize, tooLargeForAPhone } from "../src/presented.ts";
@@ -266,11 +266,14 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	assert.equal(deviceMay("chat.set", { memory: false }, relay), "yes");
 	assert.equal(deviceMay("chat.set", { instructions: "x" }, relay), "face");
 	assert.equal(deviceMay("projects.create", { folder: "/Users" }, relay), "no", "a folder the Mac has not offered (#698)");
-	offerFolders(["/x/offered"]);
-	assert.equal(deviceMay("projects.create", { folder: "/x/offered" }, relay), "yes", "one it offered, by its exact text");
-	assert.equal(deviceMay("projects.create", { folder: "/x/offered/" }, relay), "no", "and by no other text for it");
-	assert.equal(deviceMay("projects.create", { folder: "/x/offered", template: "forge" }, relay), "face");
-	offerFolders([]);
+	offeredToDevice("offered-to", ["/x/offered"]);
+	const offeredTo: DeviceSession = { ...relay, device: "offered-to" };
+	assert.equal(deviceMay("projects.create", { folder: "/x/offered" }, offeredTo), "yes", "one it offered this device, by its exact text");
+	assert.equal(deviceMay("projects.create", { folder: "/x/offered" }, { ...relay, device: "another" }), "no", "not one it offered another device (#1464)");
+	assert.equal(deviceMay("projects.create", { folder: "/x/offered/" }, offeredTo), "no", "and by no other text for it");
+	assert.equal(deviceMay("projects.create", { folder: "/x/offered", template: "forge" }, offeredTo), "face");
+	forgetOfferedTo("offered-to");
+	assert.equal(deviceMay("projects.create", { folder: "/x/offered" }, offeredTo), "no", "forgotten with the device");
 	// A request that sets a folder by its path is the Mac's (#1464's security read): a folder it set would be offered.
 	for (const [method, params] of [
 		["conversation.configure", { id: 1, cwd: "/tmp" }],
@@ -5008,6 +5011,24 @@ try {
 	assert.deepEqual(phoneSees, [maskKeys(keyFolder), originalFolder], "masked on its way to the phone");
 	const maskedKept = await phoneSave(phoneSees.filter((path) => path !== originalFolder), "Masked kept");
 	await setFolders([originalFolder]);
+	// Only a folder offered this phone, by its exact text: not one in another spelling of it (a case-insensitive volume, a
+	// Unicode-normalising one), and not one the Mac's own read was offered since this phone last asked.
+	const otherCase = originalFolder.replace("readable-fixture", "Readable-Fixture");
+	const composed = join(work, "caf\u00e9-fixture");
+	mkdirSync(composed);
+	const perDevice = join(work, "offered-to-the-mac-fixture");
+	mkdirSync(perDevice);
+	for (const [name, cwd] of [["Composed folder lender", composed], ["Per-device lender", perDevice]] as const) {
+		await app.call("agents.save", { agent: { name, cwd } });
+		await app.until(`${name} on the Mac`, () => agentNamed(name)?.cwd === cwd);
+	}
+	assert.ok((await app.call("projects.folders")).folders.some((folder: any) => folder.path === perDevice), "offered on the Mac's read");
+	const otherSpelling = [await phoneSave([originalFolder, otherCase], "Must not be written: case")];
+	const notSentThisPhone = await phoneSave([originalFolder, perDevice], "Must not be written: the Mac's read");
+	assert.ok((await ask("projects.folders")).result.folders.some((folder: any) => folder.path === composed));
+	otherSpelling.push(await phoneSave([originalFolder, composed.normalize("NFD")], "Must not be written: decomposed"));
+	const sentThisPhone = await phoneSave([originalFolder, perDevice], "Sent this phone");
+	await setFolders([originalFolder]);
 	// A folder set by a request a phone may not send with one is never offered (the orchestrator's ruling on the
 	// security read): a conversation's, an agent's, a project's.
 	const setByPhone = join(work, "set-by-a-phone-fixture");
@@ -5039,7 +5060,8 @@ try {
 	const summaries = savesLogged.map((entry: any) => [entry.outcome, entry.summary, entry.why ?? null]);
 	const folderName = (path: string) => path.split("/").at(-1);
 	assert.deepEqual({
-		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept, folderSetters, setByPhoneOffered: [offeredAfter.includes(setByPhone), offeredOnceTheMacSetIt],
+		removedByPhone, addedByPhone, addNotice, notOffered, notThere, goneAtTheCommit, sameList, noList, maskedKept,
+		otherSpelling, notSentThisPhone, sentThisPhone, folderSetters, setByPhoneOffered: [offeredAfter.includes(setByPhone), offeredOnceTheMacSetIt],
 		copy: copiedByPhone.readFolders,
 		make: [madeAgent.readFolders, madeUnoffered.error, app.events.agents?.agents?.some((a: any) => a.name === "Phone unoffered folder fixture")],
 	}, {
@@ -5052,6 +5074,9 @@ try {
 		sameList: ["saved", [originalFolder], "Same list"],
 		noList: ["saved", [originalFolder]],
 		maskedKept: ["saved", [keyFolder], "Masked kept"],
+		otherSpelling: [[READ_FOLDER_NOT_OFFERED, [originalFolder], ""], [READ_FOLDER_NOT_OFFERED, [originalFolder], ""]],
+		notSentThisPhone: [READ_FOLDER_NOT_OFFERED, [originalFolder], ""],
+		sentThisPhone: ["saved", [originalFolder, perDevice], "Sent this phone"],
 		folderSetters: [ONLY_ON_THE_MAC, ONLY_ON_THE_MAC, ONLY_ON_THE_MAC, ONLY_ON_THE_MAC],
 		setByPhoneOffered: [false, true],
 		copy: [originalFolder],
@@ -5107,8 +5132,35 @@ try {
 		reach: [READ_FOLDER_NOT_OFFERED, [], "allowed"],
 		undo: [READ_FOLDER_NOT_OFFERED, [originalFolder], "undone", [originalFolder]],
 	});
-	for (const name of ["Folder lender", "Gone folder lender"]) await app.call("agents.delete", { id: agentNamed(name).id });
-	step("from a phone: an agent's request to read a folder allowed, and an Undo that puts one back, only for a folder the Mac offers now");
+	// The disk changed after the folder was offered: the phone's approval and Undo get the one sentence at the write, not
+	// the disk's words a Mac's would (READ_FOLDER_NOT_FOUND).
+	const goneFromTheDisk = join(work, "gone-from-the-disk-fixture");
+	const goneBeforeTheUndo = join(work, "gone-before-the-undo-fixture");
+	mkdirSync(goneFromTheDisk);
+	mkdirSync(goneBeforeTheUndo);
+	for (const [name, cwd] of [["Disk folder lender", goneFromTheDisk], ["Undo folder lender", goneBeforeTheUndo]] as const) {
+		await app.call("agents.save", { agent: { name, cwd } });
+		await app.until(`${name} on the Mac`, () => agentNamed(name)?.cwd === cwd);
+	}
+	const diskReach = await reachFor([originalFolder, goneFromTheDisk], "Device folders: gone from the disk");
+	rmSync(goneFromTheDisk, { recursive: true });
+	const phoneReachGone = (await ask("needs.answer", diskReach)).error;
+	await app.call("needs.answer", { id: diskReach.id, answer: { kind: "reach", allow: false } });
+	const undoReach = await reachFor([originalFolder, goneBeforeTheUndo], "Device folders: for the Undo");
+	await app.call("needs.answer", undoReach);
+	await app.until("the Mac allowed the folder for the Undo", sameAs([originalFolder, goneBeforeTheUndo]));
+	const undoGone = await removalOf([originalFolder], "Device folders: remove the one to be gone", goneBeforeTheUndo);
+	rmSync(goneBeforeTheUndo, { recursive: true });
+	const phoneUndoGone = (await ask("changes.undo", { id: undoGone })).error;
+	assert.deepEqual({ phoneReachGone, phoneUndoGone, after: readFolderList() }, {
+		phoneReachGone: READ_FOLDER_NOT_OFFERED,
+		phoneUndoGone: READ_FOLDER_NOT_OFFERED,
+		after: [originalFolder],
+	});
+	for (const name of ["Folder lender", "Gone folder lender", "Composed folder lender", "Per-device lender", "Disk folder lender", "Undo folder lender"]) {
+		await app.call("agents.delete", { id: agentNamed(name).id });
+	}
+	step("from a phone: an agent's request to read a folder allowed, and an Undo that puts one back, only for a folder the Mac offers at the write, in one sentence when the disk changed");
 
 	const widened = app.devicesEvents.length;
 	assert.ok((await ask("usage.setBudget", { daily: 25 })).result !== undefined);
