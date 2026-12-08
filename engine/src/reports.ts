@@ -118,21 +118,24 @@ type ReportSite = { project: Project; conversation: number; team?: string; earli
 /** Offering and writing use the same current-standing check as project_agents, never the lead's pin. */
 async function reportSite(project: Project, conversation: number, tx?: Tx, offeredAs?: string): Promise<ReportSite | undefined> {
 	const top = project.conversation === conversation;
+	const scoped = await teamsOn(project.id, tx);
+	if (!scoped && !top) return undefined;
+	const meta = (tx === undefined ? host?.conversations() : (await tx.doc(Library)).conversations)?.[String(conversation)];
+	const agents = tx === undefined ? engine?.agents() : (await tx.doc(Agents)).agents;
+	const agentId = offeredAs ?? (agents === undefined ? undefined : runsAs(meta, agents)) ?? "";
+	if (scoped && (agents?.[agentId] === undefined || agents[agentId]?.removedAt !== undefined)) return undefined;
+	let team: string | undefined;
 	try {
-		const scoped = await teamsOn(project.id, tx);
-		if (!scoped && !top) return undefined;
-		const meta = (tx === undefined ? host?.conversations() : (await tx.doc(Library)).conversations)?.[String(conversation)];
-		const agents = tx === undefined ? engine?.agents() : (await tx.doc(Agents)).agents;
-		const agentId = offeredAs ?? (agents === undefined ? undefined : runsAs(meta, agents)) ?? "";
-		if (scoped && (agents?.[agentId] === undefined || agents[agentId]?.removedAt !== undefined)) return undefined;
-		const team = await projectAgentsTeam(project, conversation, meta, agentId, tx);
-		if (!top && team === undefined) return undefined;
-		const row = team === undefined || team === project.id ? undefined : tx === undefined ? await teamRecord(team) : await storedTeamIn(tx, team);
-		if (!top && row?.conversation !== conversation) return undefined;
-		return { project, conversation, team: row?.id, earlier: row?.earlier ?? project.earlier, scoped, agentId };
-	} catch {
-		return undefined;
+		team = await projectAgentsTeam(project, conversation, meta, agentId, tx);
+	} catch (error) {
+		// projectAgentsTeam uses these two errors for an ordinary refusal, not for unreadable standing.
+		if (error instanceof Error && (error.message === PERMISSION_CHANGED || error.message === "Teams are off. Turn on the teams preview to write to this conversation.")) return undefined;
+		throw error;
 	}
+	if (!top && team === undefined) return undefined;
+	const row = team === undefined || team === project.id ? undefined : tx === undefined ? await teamRecord(team) : await storedTeamIn(tx, team);
+	if (!top && row?.conversation !== conversation) return undefined;
+	return { project, conversation, team: row?.id, earlier: row?.earlier ?? project.earlier, scoped, agentId };
 }
 
 async function currentSite(tx: Tx, projectId: string, conversation: number): Promise<ReportSite | undefined> {
@@ -380,7 +383,7 @@ export async function reportRun(parent: number, run: Run): Promise<void> {
 				return true;
 			}
 			// The run already started. Retained lineage can keep a report, but cannot give it to anyone.
-			const { preview, entry } = await storedProjectTeamsIn(tx, current.id).catch(() => ({ preview: false, entry: undefined }));
+			const { preview, entry } = await storedProjectTeamsIn(tx, current.id);
 			if (!preview || entry === undefined) return false;
 			const team = (await teamOfConversation(parent, tx))?.team ?? Object.values(entry.teams).find((row) => row?.conversation === parent || row?.earlier?.includes(parent))?.id;
 			if (team === undefined || team === current.id) return false;
@@ -498,22 +501,28 @@ async function ended(submissionId: number, settled?: SettledSubmissionRecord | "
 	await reload();
 	// A run of the batch that ended as this one was decided: its text is made now, and joins the wake if it was not given meanwhile.
 	const missing = decided.missing ?? [];
+	let lateTo: number | undefined;
 	if (decided.to !== undefined && missing.length > 0) {
 		const late: Arrived[] = [];
 		for (const id of missing) {
 			const other = reportOf(id);
 			if (other !== undefined) late.push(await arrival(other));
 		}
-		await commitWakes(async (tx, wakes) => {
+		lateTo = await commitWakes(async (tx, wakes) => {
 			const doc = (await tx.doc(Reports)) as ReportsDoc;
 			const still: Arrived[] = [];
+			let to: number | undefined;
 			for (const item of late) {
 				const found = locate(doc, item.report!);
 				if (found?.report.delivered !== null) continue;
-				if (found.report.team !== undefined && (await leadRecipient(found.projectId, found.report, tx))?.conversation !== decided.to) continue;
+				const recipient = found.report.team === undefined ? decided.to : (await leadRecipient(found.projectId, found.report, tx))?.conversation;
+				if (recipient === undefined) continue;
+				// A batch belongs to one team; its current lead may have changed since the first commit.
+				to = recipient;
 				still.push(item);
 			}
-			if (still.length > 0) wakes.arrived[String(decided.to)] = [...(wakes.arrived[String(decided.to)] ?? []), ...still];
+			if (to !== undefined) wakes.arrived[String(to)] = [...(wakes.arrived[String(to)] ?? []), ...still];
+			return to;
 		});
 	}
 	const parent = host?.conversations()[String(report.conversationId)]?.parent;
@@ -522,6 +531,7 @@ async function ended(submissionId: number, settled?: SettledSubmissionRecord | "
 	const current = parent === undefined ? null : report.team === undefined ? (orchestratorOf(parent)?.conversation ?? null) : ((await teamRecord(report.team))?.conversation ?? null);
 	if (current !== null && current !== parent) heard(current);
 	if (decided.to !== undefined) wakeUp(decided.to);
+	if (lateTo !== undefined && lateTo !== decided.to) wakeUp(lateTo);
 }
 
 /** A watch was made for a run that has a report (wakes.ts): if the run has ended already, decide again now, with the watch. */
@@ -805,6 +815,8 @@ export const reports: Feature = (given, running) => {
 		narrowTools: async (names, id, read) => {
 			if (!names.includes("reports")) return undefined;
 			const project = inProject(id);
+			// As at offering, the top keeps its tool without a Teams read; a call still checks its standing.
+			if (project?.conversation === id) return undefined;
 			if (project !== undefined && await teamsOn(project.id)) {
 				if (await reportSite(project, id) !== undefined) return undefined;
 			} else if (!(await retainedTeamConversation(id, read)).lead) return undefined;

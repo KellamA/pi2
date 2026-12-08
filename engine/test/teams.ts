@@ -2490,6 +2490,12 @@ FEATURES.push((host, engine) => {
 			} finally { harness.commit = original; }
 		},
 		reportWait: ({ submissionId, conversation }) => commit((tx) => settle(tx, submissionId, { by: "wait", conversationId: conversation })),
+		queueReportWait: ({ conversation, reports }) => commit(async (tx) => {
+			// Model a queue formed before the delivery check; sub_chats wait must recheck even queued reports.
+			const wakes = await tx.doc(Wakes);
+			wakes.arrived[String(conversation)] = reports.map((row) => ({ key: "report:" + row.submissionId, kind: "subchat",
+				ref: String(row.conversationId), label: row.title, ended: "answered", text: row.title, at: row.ended.at, report: row.submissionId }));
+		}),
 		reportOfChat: async ({ chat, projectId }) => (await engine.harness().snapshot(Reports, engine.context()))?.projects[projectId]?.find((row) => row.conversationId === chat) ?? null,
 		retireReportLead: async ({ id, retired }) => { await commit(async (tx) => { const agent = (await tx.doc(Agents)).agents[id]; if (retired) agent.removedAt = Date.now(); else delete agent.removedAt; }); },
 		make: async ({ team }) => { const id = await commit(async (tx) => { await putTeam(tx, team); return makeLeadConversation(tx, team.id); }); await leadConversationMade(id); return id; },
@@ -3459,13 +3465,14 @@ FEATURES.push((host, engine) => {
 				}
 			});
 		}
+		const savedReport = (chat: number) => JSON.parse(storedText("pi2.reports", leadHome) ?? "{}").projects?.[dept]?.find((one: any) => one.conversationId === chat);
 		const heldReport = async (id: number, agent: string, title: string) => {
 			const release = gate(title);
 			try {
 				const [result] = await app.tools(id, `/tool delegate ${JSON.stringify({ agent, title, wait: false, task: `/timeout 600 ${release.wait}; echo ${title}` })}`);
 				assert.equal(result.isError, false, result.text);
 				const chat = Number(storedKids(id).find(([, meta]) => meta.title === title)![0]);
-				const read = () => JSON.parse(storedText("pi2.reports", leadHome) ?? "{}").projects?.[dept]?.find((one: any) => one.conversationId === chat);
+				const read = () => savedReport(chat);
 				const ending = async () => { release.open(); return app.until(`ended report for ${title}`, () => {
 					const row = read();
 					if (row?.ended) return row;
@@ -3590,6 +3597,75 @@ FEATURES.push((host, engine) => {
 				await op("markCarried", { conversation: local, template: shopLead });
 				await op("set", { teamId: apiTeam, fields: {}, unset: ["removedAt"] });
 			}
+		});
+		await setProject({ wakeOnReports: false });
+		await checkC("delegate wait gives a lead's own report but refuses after standing is lost", async () => {
+			for (const keepStanding of [true, false]) {
+				const title = keepStanding ? "DelegateWaitOwn" : "DelegateWaitStale";
+				const release = gate(title);
+				const pending = app.tools(local, `/tool delegate ${JSON.stringify({ agent: "Builder", title, wait: true, task: `/timeout 600 ${release.wait}; echo ${title}` })}`);
+				try {
+					const chat = await app.until(`the staged report for ${title}`, () => {
+						const child = storedKids(local).find(([, meta]) => meta.title === title);
+						return child && savedReport(Number(child[0])) ? Number(child[0]) : undefined;
+					}, SOON);
+					if (!keepStanding) await setLocal({ paused: { at: Date.now(), by: "person" } });
+					release.open();
+					const [result] = await pending;
+					if (keepStanding) {
+						assert.equal(result.isError, false, result.text);
+						assert.match(result.text, /DelegateWaitOwn/);
+						assert.equal(savedReport(chat).delivered?.by, "wait");
+						assert.equal(savedReport(chat).delivered?.conversationId, local);
+					} else {
+						assert.equal(result.text, PERMISSION_CHANGED);
+						assert.equal(savedReport(chat).delivered, null);
+					}
+				} finally {
+					release.open();
+					if (!keepStanding) await setLocal({}, ["paused"]);
+				}
+			}
+		});
+		await checkC("sub_chats wait gives the lead's own report, not the other team's or the top's", async () => {
+			const own = await (await begin("SubChatsWaitOwn")).ending();
+			const other = await (await heldReport(apiLead, "API Worker", "SubChatsWaitOther")).ending();
+			const top = await (await heldReport(root, "Flatty", "SubChatsWaitTop")).ending();
+			await op("queueReportWait", { conversation: local, reports: [other, top] });
+			const [result] = await app.tools(local, `/tool sub_chats ${JSON.stringify({ action: "wait", chats: [own.conversationId, other.conversationId, top.conversationId] })}`);
+			assert.equal(result.isError, false, result.text);
+			assert.match(result.text, /SubChatsWaitOwn/);
+			assert.doesNotMatch(result.text, /SubChatsWaitOther|SubChatsWaitTop/);
+			assert.equal(savedReport(own.conversationId).delivered?.by, "wait");
+			for (const row of [other, top]) assert.equal(savedReport(row.conversationId).delivered, null);
+		});
+		await checkC("reports wake all cannot batch runs across teams in either direction", async () => {
+			const runs: Awaited<ReturnType<typeof begin>>[] = [];
+			const startRun = async (id: number, agent: string, title: string) => {
+				const run = await heldReport(id, agent, title);
+				runs.push(run);
+				return run;
+			};
+			try {
+				const a = await startRun(local, "Builder", "TeamBatchOwnA");
+				const b = await startRun(local, "Builder", "TeamBatchOwnB");
+				const other = await startRun(apiLead, "API Worker", "TeamBatchOther");
+				const top = await startRun(root, "Flatty", "TeamBatchTop");
+				const chats = runs.map((run) => run.chat);
+				const leadChoice = await reportTool(local, { action: "wake", chats, when: "all" });
+				assert.match(leadChoice.text, /when all two have ended/);
+				const batch = a.read().batch;
+				assert.ok(batch);
+				assert.equal(b.read().batch, batch);
+				assert.equal(other.read().batch, null);
+				assert.equal(top.read().batch, null);
+				const topChoice = await reportTool(root, { action: "wake", chats, when: "all" });
+				assert.match(topChoice.text, new RegExp(`You will be woken when sub-chat ${top.chat} has ended\\.`));
+				assert.equal(top.read().batch, null);
+				assert.equal(other.read().batch, null);
+				assert.equal(a.read().batch, batch);
+				assert.equal(b.read().batch, batch);
+			} finally { for (const run of runs) run.release(); }
 		});
 		assert.deepEqual(failures, []);
 	} finally {

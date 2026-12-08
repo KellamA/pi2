@@ -809,7 +809,7 @@ export function projectSection(project: Project, conversation: number, offered: 
 				...(asks.includes("release") ? ["“Release” is the person's policy: pi² cannot check it, so keep to it yourself."] : []),
 			].join(" "),
 			limits.length === 0 ? "Limits: none." : `Limits: ${limits.join(", ")}. Past a limit a start is refused with the reason, and reports do not wake you.`,
-			...(offered.has("reports") ? [reportLine(project)] : []),
+			`A report from an agent ${settings.wakeOnReports ? "wakes you" : "does not wake you; it waits until you read it with reports"}.${offered.has("reports") ? " Choose otherwise for particular hand-offs with reports." : ""}`,
 			"When something happens in the project while you are not answering, pi² tells you at the start of your next turn.",
 			...(offered.has("needs_you") ? ["Put a decision that is the person's to them with needs_you and carry on; do not stop to wait for it."] : []),
 		].join("\n");
