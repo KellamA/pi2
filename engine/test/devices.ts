@@ -5653,7 +5653,7 @@ try {
 		// The path, two texts: were the summary made from it, previewedPath would split the whole 66 MiB into its names
 		// and join them again before keeping 120 characters (742 MB and 836 MB in two fault runs of #1030). For the title,
 		// RSS swings by two texts either way, and even sixteen rounds can leave the mean above its one-text bound (#1499).
-		// A fresh 320 MB heap instead answers four refusals with room to spare (it also passed at 288 MB), but aborts if
+		// A fresh 320 MB heap instead answers four refusals (256 MB was the lowest clean pass measured), but aborts if
 		// the title is unhidden and masked before clipping, even if the result is dropped and never logged. This does not
 		// detect a smaller or shorter-lived copy that fits under the cap; the timing and log checks below stay in place.
 		const { id: renamed } = (await ask("conversation.create", { model: demo })).result;
