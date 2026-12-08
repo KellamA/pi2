@@ -226,10 +226,11 @@ await withWakeStore(async ({ read, commit, restart, preview }) => {
 		wire(read());
 		await sync();
 		assert.equal((await doc()).schedules[id]!.lead, team, "the stamp survives restart with the clock past due");
+		unwire();
 		wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
 		await tickSchedules();
 		const ran = (await doc()).schedules[id]!;
-		assert.equal(ran.lastRunAt, now, "the due schedule still runs in the existing runner until (f)");
+		assert.equal(ran.lastRunAt, now, "the due schedule still runs in the existing runner without registration");
 		assert.ok(ran.lastConversationId !== null && ran.lastConversationId !== ids.current, "it starts a new conversation, not a wake");
 	} finally {
 		unwire?.();
