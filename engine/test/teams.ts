@@ -2031,6 +2031,8 @@ FEATURES.push((host, engine) => {
 });
 `,
 	);
+	/** How long a wait on what this piece sends is given: past it, a change undone fails rather than waits ten minutes. */
+	const SOON = 120_000;
 	let ops = 0;
 	/** One step of the test's feature, in the engine; its answer, or its refusal thrown. */
 	const op = async (name: string, args: Record<string, unknown> = {}): Promise<any> => {
@@ -2123,7 +2125,7 @@ FEATURES.push((host, engine) => {
 		assert.deepEqual(stored.earlier, []);
 		assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[projectId].conversationTeams[String(lc)], team, "pinned to its team in the commit that made it");
 		await app.open(lc);
-		await app.until("its row", () => app.row(lc)?.lead !== undefined);
+		await app.until("its row", () => app.row(lc)?.lead !== undefined, SOON);
 		assert.deepEqual([app.row(lc).agentId, app.row(lc).projectId, app.row(lc).title], [web, projectId, ""]);
 		assert.equal(app.state(lc).agent.cwd, webFolder, "in the team's folder now");
 		await assert.rejects(op("makeAgain", { teamId: team }), { message: "This team has a conversation with its lead already: start afresh from it instead." });
@@ -2140,7 +2142,7 @@ FEATURES.push((host, engine) => {
 		const { id: flatOne } = await app.call("conversation.create", { agentId: flatAgent });
 		for (const id of [fork, sub, top, flatOne, made.conversation]) await app.open(id);
 		const pinnedOn = (id: number) => app.row(id)?.team !== undefined && app.state(id)?.team !== undefined;
-		await app.until("each pin read", () => [lc, worker, fork, sub].every(pinnedOn));
+		await app.until("each pin read", () => [lc, worker, fork, sub].every(pinnedOn), SOON);
 		for (const [id, what] of [[lc, "lead"], [worker, "create"], [fork, "fork"], [sub, "sub-chat"]] as const) {
 			assert.equal(app.row(id).team, team, `${what}: library`);
 			assert.equal(app.state(id).team, team, `${what}: state, the same pin`);
@@ -2232,7 +2234,7 @@ FEATURES.push((host, engine) => {
 		assert.equal(JSON.stringify(JSON.parse(storedText("pi2.teams", leadHome)!).projects[projectId].news), news, "the team's news untouched, for its state block (piece 14)");
 		assert.equal(JSON.parse(storedText("pi2.teams", leadHome)!).projects[projectId].conversationTeams[String(nc)], team, "the new one pinned");
 		await app.open(nc);
-		await app.until("the roles", () => app.row(lc)?.lead?.current === false && app.row(nc)?.lead?.current === true && app.state(lc)?.lead?.current === false);
+		await app.until("the roles", () => app.row(lc)?.lead?.current === false && app.row(nc)?.lead?.current === true && app.state(lc)?.lead?.current === false, SOON);
 		assert.equal(app.row(nc).freshFrom, lc);
 		assert.equal(app.state(nc).agent.cwd, webFolder);
 		await assert.rejects(app.call("submit", { id: lc, text: "Still there?" }), { message: "This is an earlier conversation with Web. Write in the current one." });
@@ -2242,7 +2244,7 @@ FEATURES.push((host, engine) => {
 		assert.match(listing[0]!.text, new RegExp(`${gatedChat} \\(from your earlier conversation ${lc}\\)`), "sub_chats lists the earlier one's sub-chats");
 		await app.call("needs.answer", { id: need, answer: { kind: "decision", choice: "c1" } });
 		const wokenFor = (id: number) => app.items(id, "marker").filter((item: any) => JSON.stringify(item).includes("Ship it on Friday?"));
-		await app.until("the answer wakes the current conversation", () => wokenFor(nc).length > 0 && app.state(nc)?.busy === false);
+		await app.until("the answer wakes the current conversation", () => wokenFor(nc).length > 0 && app.state(nc)?.busy === false, SOON);
 		assert.equal(wokenFor(lc).length, 0, "not the earlier one");
 		step("pending state survives Start fresh, for a lead: its sub-chats' and background commands' watches, what arrived, the hour's wakes and the cap's hold move, an answer goes to the current one; the old one stays readable and refuses submit and continue");
 
@@ -2268,7 +2270,7 @@ FEATURES.push((host, engine) => {
 		assert.equal(first!.teamId, team);
 		const bySelf = first!.conversation;
 		await app.open(bySelf);
-		await app.until("its first line", () => app.items(bySelf, "marker").some((item: any) => item.text === "pi² started this conversation afresh, as the person set Web to each day."));
+		await app.until("its first line", () => app.items(bySelf, "marker").some((item: any) => item.text === "pi² started this conversation afresh, as the person set Web to each day."), SOON);
 		assert.deepEqual((await op("record", { teamId: team })).earlier, [lc, nc]);
 		const carried = (await op("wakesOf", { conversations: [bySelf] }))[bySelf].watching.find((one: any) => one.kind === "background").label as string;
 		assert.equal(carried.split(", started in your earlier conversation").length, 2, `said once, however many times it moved: ${carried}`);
@@ -2317,9 +2319,11 @@ FEATURES.push((host, engine) => {
 		const under = `t-${randomUUID()}`;
 		const ac = (await op("make", { team: { ...record(), id: under, lead: api, above: team, folder: undefined } })) as number;
 		await app.open(ac);
-		await app.until("its lead row", () => app.row(ac)?.lead?.current === true);
+		await app.until("its lead row", () => app.row(ac)?.lead?.current === true, SOON);
 		await op("set", { teamId: team, fields: { removedAt: Date.now() } });
-		await app.until("no lead any more", () => app.row(ac) !== undefined && !("lead" in app.row(ac)) && !("team" in app.row(ac)) && !("lead" in app.state(ac)));
+		await app.until("no lead any more", () => app.row(ac) !== undefined && !("lead" in app.row(ac)) && !("team" in app.row(ac)) && !("lead" in app.state(ac)), SOON);
+		// Its lead deleted for good, which a removed team's may be: still a team not there, never its lead's words.
+		await app.call("agents.delete", { id: web });
 		await assert.rejects(app.call("teams.startFresh", { teamId: under }), { message: `Unknown team: ${under}` });
 		await assert.rejects(app.call("teams.startFresh", { teamId: under, conversation: ac, lead: api }), { message: `Unknown team: ${under}` });
 		await assert.rejects(app.call("teams.startFresh", { teamId: team }), { message: `Unknown team: ${team}` });

@@ -1334,6 +1334,9 @@ export const orchestrator: Feature = (given, engine) => {
 			 */
 			"teams.startFresh": async ({ teamId, conversation, lead }, connection) => {
 				if (typeof teamId !== "string") throw new Error("teamId must be a team's id");
+				const device = (connection as { device?: unknown } | undefined)?.device !== undefined;
+				// A paired device sends what its confirmation showed, both, always (iphone.md 4.6); the Mac's app may send neither.
+				if (device && (conversation === undefined || conversation === null || lead === undefined || lead === null)) throw new Error("Start Fresh from a phone needs the conversation and the lead it showed you.");
 				let confirmed: LeadConfirmation | undefined;
 				if (conversation !== undefined || lead !== undefined) {
 					if (typeof conversation !== "number" || !Number.isSafeInteger(conversation) || conversation < 1 || typeof lead !== "string" || lead.trim() === "") {
@@ -1341,9 +1344,6 @@ export const orchestrator: Feature = (given, engine) => {
 					}
 					confirmed = { conversation, lead };
 				}
-				const device = (connection as { device?: unknown } | undefined)?.device !== undefined;
-				// A paired device sends what its confirmation showed, always (iphone.md 4.6); the Mac's app may send neither.
-				if (device && confirmed === undefined) throw new Error("Start Fresh from a phone needs the conversation and the lead it showed you.");
 				return { conversation: await startFresh(given, engine, { team: teamId, device, ...(confirmed === undefined ? {} : { confirmed }) }) };
 			},
 			/** `{ id, agentId }`: another agent of the project as its orchestrator, with a fresh conversation, in one commit (6.5). */

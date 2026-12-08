@@ -90,6 +90,8 @@ const FOR_THE_PERSON_SETTINGS: Record<string, (params: Record<string, unknown>) 
 	"projects.startFresh": () => true, // Start fresh
 	// Teams (projects.md 15.2, T4): on offers agents a new tool, and off will put the leads away, so both are the person's.
 	"teams.setPreview": () => true,
+	// Start fresh for a lead (projects.md 15.4, piece 3), as projects.startFresh is for the orchestrator.
+	"teams.startFresh": () => true,
 	"projects.setOrchestrator": () => true, // the orchestrator's role carries its switches and tools
 	"projects.watch": () => true, // which of a project's tabs this connection watches; it attaches nothing (iphone.md decision 27)
 	"projects.addAgent": () => true, // making an agent is the person's; through tools it is baseline-gated
@@ -683,6 +685,10 @@ const FROM_A_DEVICE: Record<string, DeviceRow> = {
 	// answer 1 of projects.md 15.16). Off narrows; on offers agents a new tool, so it widens: the Mac tells the person and
 	// the log keeps it apart. Neither waits in the mailbox.
 	"teams.setPreview": { why: "the teams preview, as on the Mac: off narrows; on offers agents a new tool, which widens (projects.md 15.16, answer 1)", may: (params) => (params.on === true ? "face" : "yes") },
+	// Start fresh for a lead (iphone.md 4.6; piece 3, #1373), as projects.startFresh is: the person's ordinary act, on a
+	// channel alone. A phone sends the team and the conversation and lead its confirmation showed, both, and nothing else;
+	// its handler refuses one without both in words of their own, and a team the phone may not see as one not there.
+	"teams.startFresh": { why: "the person's ordinary act, as projects.startFresh: with the conversation and the lead the phone's confirmation showed (iphone.md 4.6)", params: ["teamId", "conversation", "lead"] },
 	// A device's own (4.2's last paragraph).
 	"devices.self": { why: "its own record and log" },
 	"devices.forgetSelf": { why: "it unpairs itself (3.6)" },
@@ -867,6 +873,8 @@ const DEVICE_CONVERSATION_PARAMS: Readonly<Record<string, readonly ConversationP
 	submit: ["id"],
 	"teams.list": [],
 	"teams.setPreview": [],
+	// Its `conversation` is a check, as projects.startFresh's is, and names no conversation to act on (iphone.md 4.6).
+	"teams.startFresh": [],
 	"usage.setBudget": [],
 	"wakes.cancel": ["conversationId"],
 	"wakes.resume": ["conversationId"],

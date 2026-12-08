@@ -25,7 +25,7 @@ import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verify
 import type { Client } from "./clients.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
-import { deviceSees } from "./teams.ts";
+import { deviceSees, teamRecordNow } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // ---- The records (3.2, 4.3, 4.4)
@@ -1240,6 +1240,11 @@ function summaryLine(given: string, params: Params): string {
 		"pushes.follow": () => `${params.on === true ? "Followed" : "Stopped following"}${inProject || " a project"} in a Live Activity`,
 		// Teams (iphone.md 4.6; #1462).
 		"teams.setPreview": () => `Turned the teams preview ${params.on === true ? "on" : params.on === false ? "off" : "?"}`,
+		// A lead's Start fresh (piece 3, #1373): the team by id and its project, the project only from a team the device sees.
+		"teams.startFresh": () => {
+			const team = typeof params.teamId === "string" && deviceSees({ team: params.teamId }) ? teamRecordNow(params.teamId) : undefined;
+			return `Started a fresh conversation with ${teamNamed(params.teamId)}${team === undefined ? "" : ` (${projectNamed(team.projectId)})`}`;
+		},
 		// #698: the folders offered for a new project, a project made from one, and a file shown on the phone, by its name.
 		"projects.folders": () => "Asked for the folders offered for a new project",
 		"projects.create": () => `Made a project ${typeof params.folder === "string" ? `from the folder “${clip(params.folder.split("/").filter(Boolean).at(-1) ?? params.folder, 60)}”` : "with no folder"}${params.template != null ? " and a copy of a template" : ""}`,

@@ -67,6 +67,7 @@ import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
 import { deviceRequestsListed, MAX_OTHER_FROM_A_DEVICE } from "../src/answers.ts";
 import { DELETED_TO_A_DEVICE, NO_SVG_TO_A_DEVICE, NOT_PRESENTED, pictureSize, tooLargeForAPhone } from "../src/presented.ts";
 import { forTheHelper } from "../src/answers.ts";
+import { deviceConversationParams } from "../src/answers.ts";
 import { activeDevices, devicesEvent, type DevicesState, helperReported, PAIRING_AT_ANOTHER_RELAY, PAIRING_AT_ANOTHER_RELAY_OFF, PAIRING_AT_NO_RELAY, pushClockChanged, RELAY_WORD_MISSING } from "../src/devices.ts";
 import { type DeviceLogEntry, deviceRequests as devicesRequests } from "../src/devices.ts";
 import { deviceLine, helperRequests, LOGGED_PER_MINUTE, TOO_MANY_LOGGED, wireRemote } from "../src/remote.ts";
@@ -216,6 +217,8 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	"limits.dismiss": ["a notice dismissed", "never"],
 	// Teams (#1462): the preview, as on the Mac (the owner's answer 1 of projects.md 15.16).
 	"teams.setPreview": ["the teams preview, as on the Mac: off narrows; on offers agents a new tool, which widens (projects.md 15.16, answer 1)", "by its parameters"],
+	// Teams, piece 3 (#1373): Start fresh for a lead, as projects.startFresh.
+	"teams.startFresh": ["the person's ordinary act, as projects.startFresh: with the conversation and the lead the phone's confirmation showed (iphone.md 4.6)", "never"],
 };
 
 {
@@ -350,6 +353,18 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	for (const on of [true, false]) assert.equal(personOnly("teams.setPreview", { on }), SETTINGS_ONLY_IN_THE_APP);
 	assert.equal(typedRefusal("teams.setPreview", { on: true }), null);
 	step("teams: teams.list reads from a phone on a channel, unlogged; teams.setPreview off narrows and on widens there, by no mailbox; both the app's alone on the socket but the list");
+
+	// Teams, piece 3 (#1373; iphone.md 4.6): a lead's Start fresh, the person's ordinary act on a channel, with the team, the
+	// conversation and the lead alone; never by the mailbox; logged; the app's alone on the socket, as projects.startFresh.
+	const lead = { teamId: "t-1", conversation: 4, lead: "a" };
+	for (const path of ["relay", "home", "direct"] as const) assert.equal(deviceMay("teams.startFresh", lead, { ...relay, path }), "yes", path);
+	assert.equal(deviceMay("teams.startFresh", lead, outbox), "no", "never by the mailbox");
+	assert.equal(deviceMay("teams.startFresh", { ...lead, projectId: "p" }, relay), "no", "no parameter its row does not name");
+	assert.equal(deviceLogged("teams.startFresh", lead), true);
+	assert.equal(personOnly("teams.startFresh", lead), SETTINGS_ONLY_IN_THE_APP);
+	assert.deepEqual(deviceConversationParams("teams.startFresh"), [], "its conversation is a check, and names none to act on");
+	assert.equal(typedRefusal("teams.startFresh", lead), null);
+	step("teams: teams.startFresh from a phone on a channel, with its three parameters alone, logged, never by the mailbox; the app's alone on the socket");
 }
 
 // ---- #1363: what a paired phone could not do only for want of a row in the table, each a row with the parameters it
@@ -4377,6 +4392,56 @@ FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piec
 			rmSync(notTheApp, { force: true });
 		}
 		step("teams from a phone: a slot teams add to a transcript entry reaches the Mac's app as it is, and neither the phone, with no piece's registration, nor an ordinary local connection");
+
+		// A lead's Start fresh from the phone (piece 3, #1373; iphone.md 4.6): with the conversation and the lead its
+		// confirmation showed, both; refused when the pair changed; a team it may not see (one removed) answered and logged as
+		// one not there; `lead` and `team` on its library rows and state only for what it sees.
+		const { id: leadChat } = await itsMac.call("conversation.create", { agentId: scout });
+		const { id: goneChat } = await itsMac.call("conversation.create", { agentId: hidden });
+		await stopIt();
+		const withChats = structuredClone(stored);
+		Object.assign(withChats.projects[shop]!.teams[web] as Record<string, unknown>, { conversation: leadChat });
+		Object.assign(withChats.projects[shop]!.teams[gone] as Record<string, unknown>, { conversation: goneChat });
+		Object.assign(withChats.projects[shop]!, { conversationTeams: { [String(leadChat)]: web, [String(goneChat)]: gone } });
+		await storeTeams(withChats);
+		itsMac = await startIt();
+		const fifth = await until("the teams engine's fifth pi² Remote", () => (itsRemotes[4] !== undefined && itsRemotes[4].standIn !== null ? itsRemotes[4] : undefined), { over: ended });
+		await fifth.event("start");
+		phone = await attachVia(fifth);
+		await phone.teamsEvent(true);
+		const lines = () => fifth.sessionLines.get(phone.session) ?? [];
+		const rowOf = (id: number) => lines().findLast((line: any) => line.event === "library")?.conversations.find((row: any) => row.id === id);
+		const leadRow = await until("the lead's row on the phone", () => rowOf(leadChat)?.lead, { over: ended });
+		assert.deepEqual([leadRow, rowOf(leadChat).team], [{ teamId: web, current: true }, web]);
+		assert.ok(rowOf(goneChat) !== undefined && !("lead" in rowOf(goneChat)) && !("team" in rowOf(goneChat)), "nothing of a removed team's conversation");
+		assert.ok("result" in (await phone.ask("conversation.open", { id: leadChat })));
+		const stateOf = await until("its state on the phone", () => lines().findLast((line: any) => line.event === "conversation" && line.id === leadChat && line.state?.lead !== undefined)?.state, { over: ended });
+		assert.deepEqual([stateOf.lead, stateOf.team], [{ teamId: web, current: true }, web], "the state reads the same pin");
+		const both = "Start Fresh from a phone needs the conversation and the lead it showed you.";
+		assert.equal((await phone.ask("teams.startFresh", { teamId: web })).error, both);
+		assert.equal((await phone.ask("teams.startFresh", { teamId: web, conversation: leadChat })).error, both);
+		assert.equal((await phone.ask("teams.startFresh", { teamId: web, conversation: leadChat, lead: scout, projectId: shop })).error, ONLY_ON_THE_MAC, "no parameter its row does not name");
+		assert.equal((await phone.ask("teams.startFresh", { teamId: web, conversation: leadChat, lead: forge })).error, "This team's lead has changed. Look at the team again before starting afresh.");
+		assert.equal((await phone.ask("teams.startFresh", { teamId: web, conversation: goneChat, lead: scout })).error, "This team has a newer conversation with its lead. Start afresh from that one.");
+		const nowhere = `t-${randomUUID()}`;
+		assert.equal((await phone.ask("teams.startFresh", { teamId: gone, conversation: goneChat, lead: hidden })).error, `Unknown team: ${gone}`, "a removed team: as one not there");
+		assert.equal((await phone.ask("teams.startFresh", { teamId: nowhere, conversation: goneChat, lead: hidden })).error, `Unknown team: ${nowhere}`);
+		assert.equal((await mailbox(fifth, "teams.startFresh", { teamId: web, conversation: leadChat, lead: scout })).outcome, "refused", "never by the mailbox");
+		const fresh = (await phone.ask("teams.startFresh", { teamId: web, conversation: leadChat, lead: scout })).result;
+		assert.equal(typeof fresh?.conversation, "number", JSON.stringify(fresh));
+		const teamRow = await itsMac.until("the team's new conversation", () => itsMac.events.teams?.projects?.[shop]?.teams.find((one: any) => one.id === web && one.conversation === fresh.conversation));
+		assert.deepEqual(teamRow.earlier, [leadChat]);
+		const started = (await logOf("teams.startFresh")).reverse();
+		const said = JSON.stringify(started.map((entry) => [entry.summary, entry.outcome, entry.why]));
+		const seenLine = `Started a fresh conversation with team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`;
+		const entryOf = (why: string | undefined, outcome: string) => started.find((entry) => entry.why === why && entry.outcome === outcome);
+		assert.equal(entryOf(both, "failed")?.summary, seenLine, said);
+		assert.equal(entryOf(ONLY_ON_THE_MAC, "refused")?.summary, seenLine, `refused by its row, and by the mailbox: ${said}`);
+		// A removed team's and a made-up one's read alike: the id as sent, no project, the same refusal.
+		assert.equal(entryOf(`Unknown team: ${gone}`, "failed")?.summary, `Started a fresh conversation with team “${gone}”`, said);
+		assert.equal(entryOf(`Unknown team: ${nowhere}`, "failed")?.summary, `Started a fresh conversation with team “${nowhere}”`, said);
+		assert.deepEqual([started.at(-1)!.summary, started.at(-1)!.outcome, started.at(-1)!.widens], [seenLine, "done", undefined], `last, taken, and it does not widen: ${said}`);
+		step("teams from a phone: a lead's Start fresh with both of what its confirmation showed, refused when either changed; a removed team's answered and logged as one not there; lead and team on the rows and state it sees");
 	} finally {
 		await stopIt();
 		itsServer.close();
