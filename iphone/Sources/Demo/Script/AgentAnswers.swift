@@ -12,7 +12,8 @@ extension DemoScript {
             guard let given = request.params["agent"] as? [String: Any] else { throw DemoRefusal("Give the agent a name") }
             return ["id": try DemoAgents.save(given, world: world)]
         },
-        // A copy of an agent's saved settings, "<name> copy", in the same project; neither its role nor its template.
+        // A copy of an agent's saved settings, "<name> copy", in the same project; neither its role nor its template. It keeps
+        // the folders it may read, as the engine's copy does from a phone too (#1464).
         "agents.duplicate": { request, world in
             let source = try DemoAgents.agent(request.string("id"), world: world)
             var copy = source
@@ -96,7 +97,8 @@ extension DemoScript {
                         .min { ($0["createdAt"] as? Double ?? 0) < ($1["createdAt"] as? Double ?? 0) }?["id"] as? String
                 }
                 var copy = template
-                for key in ["id", "allowEverything", "variables", "madeBy", "removedAt", "updatedAt", "createdAt"] { copy.removeValue(forKey: key) }
+                // Nor the folders it may read, which a project's copy of a template never carries (projectagents.ts).
+                for key in ["id", "allowEverything", "readFolders", "variables", "madeBy", "removedAt", "updatedAt", "createdAt"] { copy.removeValue(forKey: key) }
                 copy["cwd"] = project["folder"] ?? NSNull()
                 copy["delegates"] = (template["delegates"] as? [String] ?? []).compactMap(copies)
                 let id = try DemoAgents.save(copy, world: world, project: projectID, copying: template["commandRules"] as? [Any] ?? [], marks: [
@@ -148,7 +150,10 @@ extension DemoScript {
 
 @MainActor
 enum DemoAgents {
-    static let accessLevels = ["none", "ask", "full"]
+    static let accessLevels = ["none", "read", "ask", "full"]
+    /// What the engine tells a phone that adds a folder for an agent to read that the Mac does not offer (`READ_FOLDER_NOT_OFFERED`,
+    /// reach.ts, #1464), there or not.
+    static let folderNotOffered = "That folder is not one your Mac offers, so only the Mac can let this agent read it."
     /// The settings Update from template compares, in its order (`TEMPLATE_SETTINGS`), with each one's value when unset.
     static let templateSettings: [(String, Any)] = [
         ("description", ""), ("color", "violet"), ("model", NSNull()), ("thinkingLevel", NSNull()), ("instructions", ""),
@@ -257,6 +262,19 @@ enum DemoAgents {
                 throw DemoRefusal("The size for summarizing must be a whole number of tokens, 0 or more, or unset.")
             }
         }
+        // The folders it may read (`readFolders`, #1464), as the engine takes them from a phone: a list of at most 20 absolute
+        // paths; one left out is removed; one added only if the Mac offers it (`projects.folders`). A copy keeps its original's.
+        if let list = input["readFolders"] {
+            guard let paths = list as? [String], paths.count <= 20, paths.allSatisfy({ $0.hasPrefix("/") && !$0.contains("\0") }) else {
+                throw DemoRefusal("Folders it may read must be a list of at most 20 absolute folder paths.")
+            }
+            let kept = previous?["readFolders"] as? [String] ?? []
+            let offered = Set(DemoNewProject.folders(world).compactMap { $0["path"] as? String })
+            if rules == nil, paths.contains(where: { !kept.contains($0) && !offered.contains($0) }) { throw DemoRefusal(folderNotOffered) }
+            var unique: [String] = []
+            for path in paths where !unique.contains(path) { unique.append(path) }
+            input["readFolders"] = unique
+        }
         let taken = { (name: String) in
             agents.contains { $0["id"] as? String != givenID && $0["projectId"] as? String == project && ($0["name"] as? String)?.lowercased() == name.lowercased() }
         }
@@ -282,7 +300,7 @@ enum DemoAgents {
             }
         }
         var agent: [String: Any] = previous ?? [:]
-        let keys = ["description", "color", "model", "thinkingLevel", "instructions", "access", "cwd", "worktree", "setup", "delegates",
+        let keys = ["description", "color", "model", "thinkingLevel", "instructions", "access", "readFolders", "cwd", "worktree", "setup", "delegates",
                     "maxTurns", "codeMode", "mcpServers", "files", "computer", "browser", "schedule", "toolsOff", "toolsOn", "compactionTokens"]
         for (key, unset) in templateSettings + [("cwd", NSNull()), ("delegates", [Any]())] where agent[key] == nil { agent[key] = unset }
         for key in keys { if let value = input[key] { agent[key] = value } }

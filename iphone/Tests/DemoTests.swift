@@ -60,6 +60,7 @@ enum DemoScreens {
             ("The board's Branches (#696)", .board(project: project.id, page: .branches)),
             ("An agent's page (#696)", .agent(project.orchestratorId, project: project.id)),
             ("A template's page (#696)", .agent(try #require(engine.agents.first?.id))),
+            ("A Read files template's page, with the folders it may read (#1464)", .agent("scout")),
             ("The templates (#696)", .templates),
             ("Work, the list (#694)", .work(project: project.id)),
             ("Work, a piece of work (#694)", .work(project: project.id, item: 3)),
@@ -1029,6 +1030,34 @@ extension DemoTests {
         #expect(engine.hubProject(site.id)?.conversation != before)
         #expect(engine.conversations.first { $0.id == before }?.orchestrator == "earlier")
         #expect(await BoardRequests.makeOrchestrator(engine, project: site.id, agent: made)?.hasSuffix("is the project's orchestrator already. To begin again with it, start a fresh conversation.") == true)
+        #expect(transport.world.unanswered.isEmpty)
+    }
+
+    /// The folders a Read files agent may read (#1464), kept as the engine keeps them from a phone: one taken off with Save,
+    /// one the Mac does not offer refused in the engine's words (the demo's Mac offers none: its folders are in its data
+    /// folder), and kept by a copy.
+    @Test func theFoldersAnAgentMayReadAreKeptAsTheEngineKeepsThem() async throws {
+        let (session, transport) = try await demo()
+        let engine = session.engine
+        let scout = try #require(engine.agent("scout"))
+        #expect(scout.access == "read" && BoardReadFolders.isVisible(access: scout.access))
+        let folders = try #require(scout.readFolders)
+        #expect(folders.count == 2, "the demo shows a list")
+        var draft = scout
+        draft.readFolders = AgentReadFolders.removing(folders[1], from: folders)
+        #expect(BoardAgentDraft.edited(draft, from: scout) == ["readFolders"])
+        #expect(await BoardRequests.save(engine, draft: draft, edited: ["readFolders"]) == nil)
+        #expect(try await eventually { engine.agent("scout")?.readFolders == [folders[0]] })
+        let kept = try #require(engine.agent("scout"))
+        var adding = kept
+        adding.readFolders = BoardReadFolders.adding("/Users/someone/Elsewhere", to: [folders[0]])
+        #expect(await BoardRequests.save(engine, draft: adding, edited: ["readFolders"]) == DemoAgents.folderNotOffered)
+        #expect(engine.agent("scout")?.readFolders == [folders[0]], "nothing was written")
+        guard case .success(let copy) = await BoardRequests.duplicate(engine, agent: "scout") else {
+            Issue.record("no copy was made")
+            return
+        }
+        #expect(try await eventually { engine.agent(copy)?.readFolders == [folders[0]] })
         #expect(transport.world.unanswered.isEmpty)
     }
 

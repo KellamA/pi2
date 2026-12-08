@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The sections of an agent's page, for a debug build's `PI2_BOARD_SCROLL` to bring one up for a picture.
 enum BoardAgentSection: String, CaseIterable {
-    case profile, model, instructions, files, memory, tools, everything, builtins, commands, variables, extras, mac, schedule, delegates, template, actions
+    case profile, model, instructions, files, memory, tools, readFolders, everything, builtins, commands, variables, extras, mac, schedule, delegates, template, actions
 }
 
 /// An agent's settings as grouped sections, in the Mac's order and words. The form is edited as a draft and saved with
@@ -67,6 +67,10 @@ struct BoardAgentForm: View {
                 files.id(BoardAgentSection.files)
                 memory.id(BoardAgentSection.memory)
                 tools.id(BoardAgentSection.tools)
+                if BoardReadFolders.isVisible(access: draft.access) {
+                    BoardReadFoldersSection(folders: Binding(get: { draft.readFolders ?? [] }, set: { draft.readFolders = $0 }), data: data)
+                        .id(BoardAgentSection.readFolders)
+                }
                 BoardAllowEverything(agent: saved, data: data, problem: $everythingProblem)
                     .id(BoardAgentSection.everything)
                 if !data.builtInTools.isEmpty { builtIns.id(BoardAgentSection.builtins) }

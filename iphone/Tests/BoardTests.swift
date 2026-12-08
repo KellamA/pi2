@@ -244,6 +244,77 @@ struct BoardTests {
         #expect(BoardAgentDraft.edited(rebased, from: latest) == ["description", "delegates"])
     }
 
+    /// The folders a Read files agent may read (#1464): shown for Read files alone, as on the Mac; a folder added once, at
+    /// most 20; and Save sends the list whole, as the Mac's page does, only when it changed.
+    @Test func theFoldersAnAgentMayReadAreForReadFilesAndSentWithSave() async throws {
+        #expect(BoardReadFolders.isVisible(access: "read"))
+        #expect(!["none", "ask", "full"].contains { BoardReadFolders.isVisible(access: $0) })
+        #expect(BoardReadFolders.adding("/b", to: ["/a"]) == ["/a", "/b"])
+        #expect(BoardReadFolders.adding("/a", to: ["/a"]) == ["/a"], "a folder already in the list is not added twice")
+        let full = (1...AgentReadFolders.limit).map { "/f\($0)" }
+        #expect(!BoardReadFolders.canAdd(full) && BoardReadFolders.canAdd(Array(full.dropLast())))
+        #expect(BoardReadFolders.adding("/more", to: full) == full, "none past the limit")
+        #expect(BoardReadFolders.footer(full).contains("This is as many as an agent may have: 20."))
+        #expect(!BoardReadFolders.footer(["/a"]).contains("as many as"))
+        #expect(BoardReadFolders.name("/Users/someone/Docs") == "Docs" && BoardReadFolders.name("/") == "/")
+        #expect(BoardReadFolders.detail(NewProjectFolder(path: "/u/pi2", name: "pi2", where: "~/Developer", project: "pi2", repository: "someone/pi2"))
+            == "The folder of pi2 · someone/pi2 · ~/Developer")
+
+        let base = try agent(["access": "read", "readFolders": ["/u/notes", "/u/docs"]])
+        #expect(BoardAgentDraft.edited(base, from: base).isEmpty)
+        var removed = base
+        removed.readFolders = AgentReadFolders.removing("/u/notes", from: base.readFolders ?? [])
+        #expect(BoardAgentDraft.edited(removed, from: base) == ["readFolders"])
+        var added = base
+        added.readFolders = BoardReadFolders.adding("/u/site", to: base.readFolders ?? [])
+        let (engine, transport) = try await recordingEngine()
+        _ = await BoardRequests.save(engine, draft: removed, edited: BoardAgentDraft.edited(removed, from: base))
+        _ = await BoardRequests.save(engine, draft: added, edited: BoardAgentDraft.edited(added, from: base))
+        var other = base
+        other.description = "Reads the docs"
+        _ = await BoardRequests.save(engine, draft: other, edited: BoardAgentDraft.edited(other, from: base))
+        // Add Folder asks the Mac for the folders it offers, as New Project does.
+        transport.answers["projects.folders"] = ["folders": [["path": "/u/site", "name": "site", "where": "~"]]]
+        let offered = await ConversationsRequests.folders(engine)
+        let sent = transport.sent.filter { $0.method != "conversations.shown" }
+        #expect(sent.map(\.method) == ["agents.save", "agents.save", "agents.save", "projects.folders"])
+        #expect((sent[0].params["agent"] as? [String: Any])?["readFolders"] as? [String] == ["/u/docs"])
+        #expect((sent[1].params["agent"] as? [String: Any])?["readFolders"] as? [String] == ["/u/notes", "/u/docs", "/u/site"])
+        #expect((sent[2].params["agent"] as? [String: Any])?["readFolders"] == nil, "a save that leaves the list alone does not send it")
+        #expect(sent[3].params.isEmpty)
+        #expect((try? offered.get())?.map(\.path) == ["/u/site"])
+    }
+
+    /// What Add Folder sends is the exact path the Mac offered, not the name or the place its row shows; it asks the Mac
+    /// afresh each time it opens; and a save the Mac refused is not sent again by itself.
+    @Test func addFolderSendsTheOfferedPathAndAsksAfresh() async throws {
+        let offered = NewProjectFolder(path: "/Users/someone/Developer/site", name: "site", where: "~/Developer", repository: "someone/site")
+        #expect(BoardReadFolders.chosen(offered) == "/Users/someone/Developer/site")
+        let (engine, transport) = try await recordingEngine()
+        transport.answers["projects.folders"] = ["folders": [["path": offered.path, "name": "site", "where": "~/Developer"]]]
+        _ = await BoardReadFolders.offered(engine)
+        _ = await BoardReadFolders.offered(engine)
+        let base = try agent(["access": "read", "readFolders": [String]()])
+        var draft = base
+        draft.readFolders = BoardReadFolders.adding(BoardReadFolders.chosen(offered), to: [])
+        let refused = await BoardRequests.save(engine, draft: draft, edited: BoardAgentDraft.edited(draft, from: base))
+        #expect(refused == "Refused in the test.")
+        try await Task.sleep(for: .milliseconds(300))
+        let sent = transport.sent.filter { $0.method != "conversations.shown" }
+        #expect(sent.map(\.method) == ["projects.folders", "projects.folders", "agents.save"], "asked twice, and the refused save sent once")
+        #expect((sent[2].params["agent"] as? [String: Any])?["readFolders"] as? [String] == [offered.path])
+    }
+
+    @Test func aFolderRemovedHereStaysRemovedWhenTheMacSavesAnother() throws {
+        let base = try agent(["access": "read", "readFolders": ["/u/notes", "/u/docs"]])
+        var draft = base
+        draft.readFolders = ["/u/docs"]
+        var latest = base
+        latest.readFolders = ["/u/notes", "/u/docs", "/u/site"]
+        let rebased = BoardAgentDraft.rebase(draft, from: base, onto: latest)
+        #expect(rebased.readFolders == ["/u/docs", "/u/site"])
+    }
+
     @Test func aNewAgentGetsANameNoneHas() throws {
         #expect(BoardAgentDraft.uniqueName(among: []) == "New Agent")
         let taken = [try agent(["name": "New Agent"]), try agent(["id": "b", "name": "new agent 2"])]
