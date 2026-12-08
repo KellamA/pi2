@@ -1,7 +1,7 @@
 
 import Foundation
 
-/// The items an end has taken from the relay's mailbox, opened, verified and kept in the last 25 hours, by writer and
+/// The items an end has taken from the relay's mailbox, opened, verified and kept (normally for 25 hours), by writer and
 /// id, so that one handed over again is dropped (#767's security read). The relay is not trusted, and an item the Mac
 /// writes that is not a state carries no number its reader could refuse a repeat by; a request item's nonce is the
 /// engine's to check as well, but a receipt's is nobody's. An item lives a day at the relay at most, so 25 hours covers
@@ -10,7 +10,7 @@ import Foundation
 ///
 /// **Only what the caller has opened and verified goes in** (`RelayClient.remember`, after `SealedItem.openRequest` or
 /// `openMacItem` took the item and it is kept): items the relay made up are never remembered, so they cannot fill the
-/// memory and push a real one out. At its bound it takes nothing more until ids are 25 hours old: it never forgets a
+/// memory and push a real one out. At its bound it takes nothing more until entries expire: it never forgets a
 /// younger one to make room.
 ///
 /// Kept only in memory it would forget across a relaunch, so it is `Codable`: the phone keeps it in its store (#692)
@@ -31,14 +31,24 @@ public struct RelayItemMemory: Codable, Equatable, Sendable {
 
 	/// Whether `item` was remembered in the last 25 hours.
 	public func contains(_ item: RelayMailItem, at now: Int64) -> Bool {
+		contains(item, since: now - Self.keptFor + 1)
+	}
+
+	/// Whether `item` was remembered at or after the caller's earliest retained millisecond.
+	public func contains(_ item: RelayMailItem, since earliest: Int64) -> Bool {
 		guard let at = taken[Self.key(item)] else { return false }
-		return at > now - Self.keptFor
+		return at >= earliest
 	}
 
 	/// Remembers an item its reader has opened, verified and kept. Answers false if the memory is full of ids younger
 	/// than 25 hours, and takes nothing then.
 	public mutating func remember(_ item: RelayMailItem, at now: Int64) -> Bool {
-		forget(before: now - Self.keptFor)
+		remember(item, at: now, since: now - Self.keptFor + 1)
+	}
+
+	/// Remembers a verified item, retaining entries at or after the caller's earliest retained millisecond.
+	public mutating func remember(_ item: RelayMailItem, at now: Int64, since earliest: Int64) -> Bool {
+		forget(before: earliest)
 		let key = Self.key(item)
 		guard taken[key] != nil || taken.count < Self.most else { return false }
 		taken[key] = now
@@ -51,8 +61,8 @@ public struct RelayItemMemory: Codable, Equatable, Sendable {
 	private static func key(_ item: RelayMailItem) -> String { "\(item.from.text) \(item.id.text)" }
 
 	private mutating func forget(before time: Int64) {
-		guard oldest <= time else { return }
-		taken = taken.filter { $0.value > time }
+		guard oldest < time else { return }
+		taken = taken.filter { $0.value >= time }
 		oldest = taken.values.min() ?? .max
 	}
 
