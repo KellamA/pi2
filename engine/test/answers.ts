@@ -18,6 +18,7 @@ import { conversationRequests, wireConversationEvents } from "../src/conversatio
 import { setLibrary } from "../src/indexes.ts";
 import { deviceSideChatAllowed } from "../src/sidechat.ts";
 import { socketPathFor } from "../src/socket.ts";
+import { holdFirstConversationLookup } from "./heldconversation.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 {
@@ -92,6 +93,34 @@ import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patien
 	}
 	assert.deepEqual([phone.subscriptions.size, watched], [0, false], "a side chat's Close cancels Open even during the initial lookup");
 	console.log("ok  a device can close its side chat even during the first conversation lookup");
+}
+
+{
+	const params = { id: 2 };
+	const lookup = holdFirstConversationLookup(params.id);
+	const events: string[] = [];
+	const client: EngineConnection = {
+		socket: { destroyed: false, write: (line) => events.push(JSON.parse(line).event), destroy: () => {} },
+		subscriptions: new Map(), shown: new Set(),
+	};
+	const opening = conversationRequests["conversation.open"]!(params, client);
+	try {
+		await Promise.race([lookup.fetching, opening.then(() => assert.fail("Open finished before the first lookup was held"))]);
+		assert.deepEqual(await conversationRequests["conversation.close"]!(params, client), {});
+	} finally {
+		lookup.release();
+		assert.deepEqual(await opening, {});
+	}
+	try {
+		assert.deepEqual({ subscriptions: client.subscriptions.size, watches: lookup.watches(), events },
+			{ subscriptions: 0, watches: 0, events: [] }, "the window's Close cancels Open during an ordinary conversation's first lookup");
+		assert.deepEqual(await conversationRequests["conversation.open"]!(params, client), {});
+		assert.deepEqual({ subscriptions: client.subscriptions.size, watches: lookup.watches(), events },
+			{ subscriptions: 1, watches: 1, events: ["conversation"] }, "the window can open it again");
+	} finally {
+		await conversationRequests["conversation.close"]!(params, client);
+	}
+	console.log("ok  a window can close an ordinary conversation during the first lookup and open it again");
 }
 
 process.env.PI2_DEMO_TOKENS_PER_SECOND ??= "100000";

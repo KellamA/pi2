@@ -31,6 +31,7 @@ import { bundledTeam, TEAM_FILE, TEAM_FILE_MOST } from "../src/devices.ts";
 import { logDevice as writeDeviceEntry } from "../src/devices.ts";
 import { APPROVAL_DEPTH, checkRequestItem, type Device, deviceRequests, DeviceLog, Devices, devicesState, flushDeviceLog, fromBase64url, helperWanted, hidesSomething, LEAVE_NOT_SIGNED, logDevice, macNameNow, maskValue, NOT_A_LEAVE, NOT_KEPT, pairClaim, pairUnkept, PART_HIDDEN, remoteHooks, revokedWatchers, shownName, summarize, TOO_DEEP, ITEM_TOO_OLD, ITEM_TOO_OLD_FACE, KEY_HIDDEN, maskKeys, maskKeysFrom, readSigned, SECOND_CLAIM, START_AGAIN_CHANGED, wireDevices } from "../src/devices.ts";
 import { type Client, clients as liveClients } from "../src/clients.ts";
+import { conversationRequests } from "../src/conversationevents.ts";
 import { attachChallenge, checkAttach, offerPresenceKey, PRESENCE_BY_NEITHER_KEY, PRESENCE_KEY_ALREADY_WAITS, PRESENCE_KEY_CHANGED, PRESENCE_KEY_WAITS } from "../src/devices.ts";
 import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
@@ -98,6 +99,7 @@ import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
+import { holdFirstConversationLookup } from "./heldconversation.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 /**
@@ -4068,6 +4070,9 @@ const storageRefusalFailures: string[] = [];
 		process.env.PI2_REMOTE_STAND_IN = standIn;
 		wireRemote({ log, bundle: null, handlers: {
 			...deviceRequests,
+			"conversation.open": conversationRequests["conversation.open"]!,
+			"conversation.close": conversationRequests["conversation.close"]!,
+			"conversation.older": conversationRequests["conversation.older"]!,
 			"github.attach": async () => failSave("session"),
 			"inbox.answer": async () => failSave("mailbox"),
 			abort: async () => harness.commit(async (tx) => {
@@ -4133,6 +4138,33 @@ const storageRefusalFailures: string[] = [];
 			return true;
 		});
 		step("a failed commit keeps its original error on the Mac, and the GitHub write-started mark still says the outcome is unknown");
+
+		// As in #1456's first-lookup test in answers.ts, but through a paired session and its real event wire.
+		const ordinary = { id: 902, newestFirst: true };
+		const library = { conversations: { [ordinary.id]: { title: "Ordinary", createdAt: 0, updatedAt: 0, access: "read" } satisfies Meta } };
+		sideChatFeature({} as never, { library: () => library } as Engine);
+		const lookup = holdFirstConversationLookup(ordinary.id);
+		const events = () => (remote.sessionLines.get(session) ?? [])
+			.filter((line) => line.id === ordinary.id && typeof line.event === "string").map((line) => line.event);
+		const opening = ask("conversation.open", ordinary);
+		try {
+			await Promise.race([lookup.fetching, opening.then(() => assert.fail("Open finished before the first lookup was held"))]);
+			assert.deepEqual((await ask("conversation.close", { id: ordinary.id })).result, {});
+		} finally {
+			lookup.release();
+			const opened = await opening;
+			assert.deepEqual(opened.result, {}, opened.error);
+		}
+		try {
+			const older = await ask("conversation.older", { id: ordinary.id });
+			assert.deepEqual({ olderError: older.error, watches: lookup.watches(), events: events() },
+				{ olderError: engineWords, watches: 0, events: [] }, "the phone's Close cancels Open during an ordinary conversation's first lookup");
+			assert.deepEqual((await ask("conversation.open", ordinary)).result, {});
+			assert.deepEqual({ watches: lookup.watches(), events: events() }, { watches: 1, events: ["conversation"] }, "the phone can open it again");
+		} finally {
+			assert.deepEqual((await ask("conversation.close", { id: ordinary.id })).result, {});
+		}
+		step("a paired device can close an ordinary conversation during the first lookup and open it again");
 	} finally {
 		stopRemote();
 		if (standby === undefined) delete process.env.PI2_REMOTE_STAND_IN;
