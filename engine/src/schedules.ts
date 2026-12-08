@@ -58,7 +58,7 @@ export const Schedules = defineDoc<{ schedules: Record<string, Schedule> }>({
 // Not part of Schedule or its projection. Edit keys also fence a save that writes identical schedule bytes.
 export const ScheduleWakeRuns = defineDoc<{
 	edits: Record<string, string>;
-	runs: Record<string, { key: string; at: number; anchored: boolean }>;
+	runs: Record<string, { key: string; at: number; anchored: boolean; manual?: true }>;
 }>({
 	kind: "pi2.schedule-wake-runs",
 	version: 1,

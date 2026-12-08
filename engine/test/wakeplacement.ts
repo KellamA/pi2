@@ -3,30 +3,33 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
-import { ConversationBusy, type ConversationId, LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, ConversationBusy, type ConversationId, type HarnessSettings, InboxDoc, LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import { changes } from "../src/changes.ts";
+import type { Client } from "../src/clients.ts";
+import { conversationRequests, wireConversationEvents } from "../src/conversationevents.ts";
 import type { Host } from "../src/extensions.ts";
 import type { Engine } from "../src/features.ts";
-import { setAgents } from "../src/indexes.ts";
+import { setAgents, setLibrary } from "../src/indexes.ts";
 import { claim, needs, putNeed } from "../src/needs.ts";
 import { orchestrator } from "../src/orchestrator.ts";
-import { projectLimits, wireProjectSpend } from "../src/projectlimits.ts";
-import { Projects, projects } from "../src/projects.ts";
+import { projectLimits, wakePastLimit, wireProjectSpend } from "../src/projectlimits.ts";
+import { type LimitReading, Projects, projects } from "../src/projects.ts";
 import { settle, stageReportRun } from "../src/reports.ts";
-import { scheduleRequests, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
+import { runScheduleNow, scheduleRequests, scheduleTimer, setSchedules, tickSchedules, wireSchedules } from "../src/scheduleruns.ts";
 import { ScheduleWakeRuns, type Schedule, Schedules, wireScheduleLeadGate } from "../src/schedules.ts";
 import { Agents, Library } from "../src/state.ts";
 import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
+import { checkQueuedWakeInput, leadSubmitGate } from "../src/wakeadmission.ts";
 import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
-import { lead, otherLead, otherTeamFixture, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const chat = (id: number) => id as unknown as ConversationId;
 const item = (key: string, kind: "team" | "wakeup" | "answer" = "team") => ({ key, kind, ref: key, label: key, ended: "arrived", text: key });
 
-async function fixture(setup: Parameters<typeof withWakeStore>[0], name: string) {
+async function fixture(setup: Parameters<typeof withWakeStore>[0], name: string, settings?: HarnessSettings) {
 	if (process.argv[2] !== undefined && process.argv[2] !== name) return;
-	try { await withWakeStore(setup); }
+	try { await withWakeStore(setup, settings); }
 	finally { mock.restoreAll(); }
 	console.log(`ok  ${name}`);
 }
@@ -40,7 +43,7 @@ async function eventually<T>(read: () => Promise<T>, when: (value: T) => boolean
 	}
 }
 
-async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], teamed = true, start = Date.now()) {
+async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], teamed = true, start = Date.now(), hasSubmitGates?: () => boolean) {
 	const { commit, preview, read } = store;
 	const ids = await commit(projectIn);
 	if (teamed) { await commit((tx) => teamIn(tx, ids)); await preview(); }
@@ -54,7 +57,7 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	}
 	const host = { features: [], ready: Promise.resolve(), inbox: { list: () => [], get: () => undefined }, conversations: () => people.library.conversations,
 		agentChange: async () => ({}), working: () => busy } as unknown as Host;
-	const engine = { harness: read, context: () => context, library: () => people.library, agents: () => people.agents, busy: () => busy,
+	const engine = { harness: read, context: () => context, library: () => people.library, agents: () => people.agents, busy: () => busy, hasSubmitGates,
 		log: (...args: unknown[]) => logs.push(args.join(" ")), overBudget: () => budget, broadcast() {}, libraryChanged() {}, stateChanged() {} } as unknown as Engine;
 	projectLimits(host, engine);
 	wireProjectSpend(async () => Date.now() < tomorrow ? 10 : 0);
@@ -259,6 +262,10 @@ await fixture(async (store) => {
 		assert.equal(JSON.stringify(await f.doc()), JSON.stringify({ schedules: { [row.id]: { ...row, nextRunAt: Date.now() + 60_000,
 			lastRunAt: Date.now(), lastConversationId: ran.lastConversationId } } }), "gate off preserves the stored schedule bytes");
 		assert.ok(ran.lastConversationId !== null && ran.lastConversationId !== f.current, "gate off still starts an ordinary conversation");
+		await f.sync();
+		const manual = await runScheduleNow({ id: row.id }, async () => { assert.fail("gate off must not resolve the proof"); });
+		assert.ok(manual.conversationId !== null && manual.conversationId !== ran.lastConversationId && manual.conversationId !== f.current);
+		assert.equal((await f.row()).nextRunAt, ran.nextRunAt);
 		assert.equal(await f.reservations(), undefined, "gate off creates no reservation document");
 	} finally { f.unwire(); setAgents({}); setSchedules({}); }
 }, "schedule ungated");
@@ -271,7 +278,6 @@ await fixture(async (store) => {
 		const before = Object.keys((await library())!.conversations);
 		await f.put();
 		await f.sync();
-		await assert.rejects(scheduleRequests["schedules.runNow"]!({ id: "s-test" }), /Run Now is not available/);
 		await store.commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
 		await f.tick();
 		const run = (await f.reservations())!.runs["s-test"]!;
@@ -422,6 +428,230 @@ await fixture(async (store) => {
 		assert.equal(await pinnedTeamOf(projectId, member.lastConversationId!, store.read()), team, "gated ordinary member run pins its checked team");
 	} finally { f.unwire(); setAgents({}); setSchedules({}); }
 }, "schedule fences");
+
+const person = async () => true;
+const lostStamp = "This schedule's agent no longer leads the team it was allowed for: allow this schedule again on its page.";
+const waitingRun = "This schedule already has a run waiting for its team.";
+function limitOf(error: unknown): LimitReading {
+	const limit = (error as { data?: { limit: LimitReading } }).data?.limit;
+	assert.ok(limit?.id && limit.reason);
+	assert.equal((error as Error).message, `Past the project's limit: ${limit.reason}. Work already running carries on.`);
+	return limit;
+}
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const { commit } = store;
+	const row = await f.put({ nextRunAt: Date.now() + 60_000 });
+	const state = async () => [await f.doc(), await f.reservations(), await f.queue(f.current)];
+	const teamRow = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
+	const run = async (confirmLimit?: unknown) => { await f.sync(); return runScheduleNow({ id: row.id, confirmLimit }, person); };
+	try {
+		const before = await state();
+		await f.sync();
+		await assert.rejects(runScheduleNow({ id: row.id, person: true, device: {}, confirmLimit: {} }, async () => false),
+			{ message: "Only the person can run a lead's schedule now. Nothing was run." });
+		assert.deepEqual(await state(), before, "an untrusted connection reserves nothing, even with forged caller fields");
+		await f.put({ holdReason: lostStamp, pending: { conversationId: f.earlier, runAt: Date.now() } });
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		await assert.rejects(run({}), { message: lostStamp });
+		await f.put({ pending: { conversationId: f.earlier, runAt: Date.now() } });
+		await assert.rejects(run({}), { message: "Teams are off: turn Teams on to run this schedule." });
+		await store.preview();
+		await assert.rejects(run({}), { message: waitingRun });
+		await f.put(); await f.tick();
+		await f.held(f.current, "limit", [(await f.reservations())!.runs[row.id]!.key], "a timed run is outstanding");
+		await assert.rejects(run({}), { message: waitingRun });
+		await scheduleRequests["schedules.delete"]!({ id: row.id });
+		await f.put(row);
+		await commit(async (tx) => { (await teamRow(tx)).conversation = null; });
+		await assert.rejects(run({}), { message: "This schedule's team has no conversation to wake yet. Nothing was run." });
+		await commit(async (tx) => { const here = await teamRow(tx); here.conversation = f.current; here.removedAt = Date.now(); });
+		await assert.rejects(run({}), { message: lostStamp });
+		assert.equal((await f.row()).holdReason, lostStamp, "reservation-time loss is held durably before refusing");
+		assert.deepEqual((await f.reservations())!.runs, {}, "all refusals reserve nothing");
+	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
+}, "manual schedule guards");
+
+await fixture(async (store) => {
+	const f = await scheduled(store);
+	const { commit, read } = store;
+	const start = Date.now(), due = start + 60_000;
+	const schedule = await f.put({ nextRunAt: due });
+	const run = (confirmLimit?: string, id = schedule.id) => runScheduleNow({ id, confirmLimit }, person);
+	const limits = async (tx: Tx) => (await tx.doc(Projects)).projects[projectId]!.settings.limits;
+	const teamRow = async (tx: Tx) => (await tx.doc(Teams)).projects[projectId]!.teams[team]!;
+	let reading!: LimitReading;
+	const refused = (token?: string, id?: string) => assert.rejects(run(token, id), (error) => { reading = limitOf(error); return true; });
+	const setModel = (modelId: string) => commit(async (tx) => { (await tx.doc(AgentDoc, chat(f.current))).model = { provider: "demo", modelId }; });
+	const plan = { id: "demo", name: "Demo", plan: null, note: null, reports: "usage", source: "usage", error: null, errorAt: null,
+		windows: [{ id: "weekly", label: "This week", usedPercent: 90, resetsAt: null }] } as const;
+	const plans = () => [{ ...plan, reports: "usage" as const, fetchedAt: Date.now(), windows: [...plan.windows] }];
+	try {
+		await setModel("demo-1"); await f.sync();
+		await refused();
+		assert.equal(reading.limit, "dailySpend");
+		assert.deepEqual(await f.queue(f.current), []);
+		assert.equal(await f.reservations(), undefined);
+		const token = reading.id;
+		await f.put({ ...schedule, id: "different" }); await f.sync(); await refused(token, "different");
+		await scheduleRequests["schedules.delete"]!({ id: "different" });
+		await f.put({ ...schedule, prompt: "Other prompt" }); await f.sync(); await refused(token);
+		await f.put(schedule); await f.sync();
+		await setModel("demo-2"); await refused(token); await setModel("demo-1");
+		await commit((tx) => teamIn(tx, f, { conversation: f.earlier, earlier: [f.current] }));
+		await refused(token);
+		await commit((tx) => teamIn(tx, f));
+		const changeTeam = (from: string, to: string) => commit(async (tx) => {
+			const entry = (await tx.doc(Teams)).projects[projectId]!;
+			entry.teams[to] = { ...entry.teams[from]!, id: to }; delete entry.teams[from];
+			entry.members[lead] = to;
+			(await tx.doc(Schedules)).schedules[schedule.id]!.lead = to;
+		});
+		await changeTeam(team, otherTeam); await f.sync(); await refused(token);
+		await changeTeam(otherTeam, team); await f.sync();
+		const changeLead = (from: string, to: string) => commit(async (tx) => {
+			const { agents } = await tx.doc(Agents);
+			agents[to] = { ...agents[from]!, id: to }; delete agents[from];
+			const entry = (await tx.doc(Teams)).projects[projectId]!;
+			entry.teams[team]!.lead = to; entry.members[to] = team; delete entry.members[from];
+			for (const meta of Object.values((await tx.doc(Library)).conversations)) if (meta.agentId === from) meta.agentId = to;
+			(await tx.doc(Schedules)).schedules[schedule.id]!.agentId = to;
+		});
+		await changeLead(lead, "replacement"); await f.sync(); await refused(token);
+		await changeLead("replacement", lead); await f.sync();
+		const changeProject = (from: string, to: string) => commit(async (tx) => {
+			const { projects } = await tx.doc(Projects);
+			projects[to] = { ...projects[from]!, id: to }; delete projects[from];
+			const rows = (await tx.doc(Teams)).projects;
+			rows[to] = rows[from]!; delete rows[from];
+			for (const row of Object.values(rows[to]!.teams)) { row.projectId = to; if (row.above === from) row.above = to; }
+			for (const agent of Object.values((await tx.doc(Agents)).agents)) if (agent.projectId === from) agent.projectId = to;
+			for (const meta of Object.values((await tx.doc(Library)).conversations)) if (meta.projectId === from) meta.projectId = to;
+		});
+		await changeProject(projectId, "p-replacement"); await refused(token);
+		await changeProject("p-replacement", projectId);
+		// An edit between the snapshot and reservation is a race even when the row bytes stay identical.
+		const snapshot = read().snapshot.bind(read());
+		const race = mock.method(read(), "snapshot", async (...args: Parameters<typeof snapshot>) => {
+			const value = await snapshot(...args);
+			if (Object.is(args[0], ScheduleWakeRuns)) await commit(async (tx) => { (await tx.doc(ScheduleWakeRuns)).edits[schedule.id] = "new-edit"; });
+			return value;
+		});
+		await assert.rejects(run(token), /schedule changed/);
+		race.mock.restore();
+		await refused(token);
+		const confirmed = reading;
+		await commit(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+		await assert.rejects(run(confirmed.id), { message: "Teams are off: turn Teams on to run this schedule." });
+		await store.preview();
+		await commit(async (tx) => { (await teamRow(tx)).paused = { at: start, by: "person" }; });
+		const calls = await Promise.allSettled([run(confirmed.id), run(confirmed.id)]);
+		assert.deepEqual(calls.filter((r) => r.status === "fulfilled"), [{ status: "fulfilled", value: { conversationId: f.current } }]);
+		assert.equal((calls.find((r) => r.status === "rejected") as PromiseRejectedResult).reason.message, waitingRun);
+		const key = (await f.reservations())!.runs[schedule.id]!.key;
+		await f.held(f.current, "paused", [key], "a confirmed Run Now waits without resuming its team");
+		assert.deepEqual((await f.queue(f.current))[0]!.confirmed, [confirmed]);
+		assert.equal((await f.queue(f.current))[0]!.person, undefined);
+		assert.equal((await f.row()).nextRunAt, due);
+		await store.restart(); await f.boot(); f.wire();
+		projectLimits({ features: [{ planLimits: plans }] } as unknown as Host, {} as Engine);
+		await commit(async (tx) => { delete (await teamRow(tx)).paused; (await limits(tx)).planShare = 80; });
+		const timeout = globalThis.setTimeout, delays = new Map<ReturnType<typeof setTimeout>, number | undefined>();
+		const clock = mock.method(globalThis, "setTimeout", (fn: () => void, ms?: number) => {
+			const timer = timeout(fn, ms); delays.set(timer, ms); return timer;
+		});
+		f.setClock(due + 120_000); await f.tick();
+		assert.equal(delays.get(scheduleTimer!), 60_000, "an overdue time behind a manual run does not spin the timer");
+		clock.mock.restore();
+		await f.held(f.current, "limit", [key], "the receipt did not cover a newly breached plan window");
+		await commit(async (tx) => { (await limits(tx)).planShare = null; });
+		await arrivedIn(f.current);
+		await f.given(f.current, key, "the durable receipt still covers spend after restart");
+		assert.equal((await f.row()).nextRunAt, due, "manual placement does not eat a due occurrence");
+		assert.equal((await f.reservations())!.runs[schedule.id], undefined);
+		assert.equal((await f.wakesDoc()).woken[f.current]?.length, 1);
+		await f.sync(); await refused(confirmed.id);
+		await f.tick();
+		const timed = (await f.reservations())!.runs[schedule.id]!;
+		assert.notEqual(timed.key, key);
+		await f.held(f.current, "limit", [timed.key], "the next tick reserves one new, automatic occurrence");
+		assert.equal((await f.row()).nextRunAt, Date.now() + 60_000);
+		assert.equal(Object.keys((await read().snapshot(Library, context))!.conversations).length, 4);
+	} finally { clearTimeout(scheduleTimer); f.unwire(); setAgents({}); setSchedules({}); }
+}, "manual schedule receipt and clock");
+
+const queuedWakeGate: NonNullable<HarnessSettings["checkQueuedInput"]> = (tx, id, origin) =>
+	origin !== undefined && "wakes" in origin ? checkQueuedWakeInput(tx, Number(id), origin, [leadSubmitGate])
+		: leadSubmitGate(tx, Number(id), origin ?? { person: false }, "submit", "queued").then((refusal) => refusal === undefined);
+
+for (const receipt of [false, true]) await fixture(async (store) => {
+	let gates = false;
+	const f = await placement(store, true, Date.now(), () => gates);
+	const { commit, read } = store;
+	const conversation = async (id: unknown) => (await read().conversation(chat(Number(id)), context))!;
+	wireConversationEvents({ providers: { models: {} } as never, host: { features: [] } as never, context, log() {}, conversation,
+		followedModel: () => undefined, chatWeb: () => false });
+	setLibrary((await read().snapshot(Library, context))!);
+	const see = async (id: number) => {
+		const events: { event: string; items: { id: number; kind: string }[]; state: { queued: unknown[] } }[] = [];
+		const client: Client = { socket: { destroyed: false, destroy() {}, write: (line) => events.push(JSON.parse(line)) }, shown: new Set(), subscriptions: new Map() };
+		await conversationRequests["conversation.open"]!({ id }, client);
+		await conversationRequests["conversation.close"]!({ id }, client);
+		return events.find((evt) => evt.event === "conversation")!;
+	};
+	const confirmed = receipt ? [(await commit((tx) => wakePastLimit(tx, projectId, f.current)))!] : undefined;
+	// The two stores assign their own entry IDs and wall-clock timestamps.
+	const comparable = (value: unknown) => JSON.stringify(value, (key, item) => key === "timestamp" ? undefined : item);
+	const key = "same-wake", wake = { ...item(key), ...(confirmed === undefined ? {} : { confirmed }) };
+	const from = receipt ? undefined : { person: true } as const;
+	const given = async () => (await eventually(() => f.entry(f.current, key), Boolean, "the wake must pass the real queued boundary"))!;
+	const automatic = async () => (await read().snapshot(InboxDoc, chat(f.current), context))!.items;
+	try {
+		const conv = await conversation(f.current);
+		const submit = conv.submit.bind(conv);
+		const captured = mock.method(conv, "submit", async (tx: Tx, draft: object) => {
+			assert.ok(!("inputOrigin" in draft), "no gate means no stored wake provenance even in the draft");
+			return Reflect.apply(submit, undefined, [tx, draft]);
+		});
+		const lookup = mock.method(read(), "conversation", async () => conv);
+		await commit((tx) => arriveIn(tx, f.current, wake, from)); await arrivedIn(f.current);
+		const plain = await given();
+		assert.equal(captured.mock.callCount(), 1);
+		lookup.mock.restore(); captured.mock.restore();
+		const first = await see(f.current);
+		assert.equal(first.items.length, 1);
+		// Use a fresh store for the gated sample so submissions, entry IDs and the hourly cap cannot alias.
+		await withWakeStore(async (fresh) => {
+			gates = true;
+			const b = await placement(fresh, true, Date.now(), () => gates);
+			const to = (await fresh.read().conversation(chat(b.current), context))!;
+			await fresh.commit(async (tx) => {
+				const live = await tx.doc(LiveDoc, to.id);
+				live.compactions = [{ taskId: "test-busy" as never, trigger: "manual", blocking: true, attempt: 1 }];
+				await to.submit(tx, { type: "input", content: "held automatic" });
+				delete live.compactions;
+			});
+			assert.equal((await fresh.read().snapshot(InboxDoc, to.id, context))!.items.length, 1);
+			await fresh.commit((tx) => arriveIn(tx, b.current, wake, from));
+			await arrivedIn(b.current);
+			const placed = (await eventually(() => b.entry(b.current, key), Boolean, "provenance places the wake behind wholly held input"))!;
+			const { id: _old, ...plainEntry } = plain, { id: _new, ...placedEntry } = placed;
+			assert.equal(comparable(placedEntry), comparable(plainEntry), "the stored entry is unchanged by queued provenance");
+			wireConversationEvents({ providers: { models: {} } as never, host: { features: [] } as never, context, log() {}, conversation: async () => to,
+				followedModel: () => undefined, chatWeb: () => false });
+			const event = await see(b.current);
+			assert.equal(comparable(event.items.map(({ id: _, ...data }) => data)), comparable(first.items.map(({ id: _, ...data }) => data)));
+			assert.equal(event.state.queued.length, 1);
+			assert.ok(!JSON.stringify(event).includes("inputOrigin"));
+			await arrivedIn(b.current);
+			assert.equal((await b.doc()).woken[b.current]?.length, 1);
+			assert.deepEqual(await b.queue(b.current), []);
+		}, { checkQueuedInput: queuedWakeGate });
+		assert.deepEqual(await automatic(), []);
+		await conv.abort(context);
+	} finally { setLibrary({ conversations: {} }); }
+}, receipt ? "receipt wake queued provenance" : "person wake queued provenance");
 
 await fixture(async (store) => {
 	const f = await placement(store);

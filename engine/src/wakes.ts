@@ -796,7 +796,13 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	const data = { items: given.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })) };
 	await syncWorkForInput(tx, conv.id, conversations[target]);
 	// Refused, writing nothing, if a run started meanwhile. Its end looks again.
-	await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}` });
+	if (running.hasSubmitGates?.()) {
+		const inputOrigin = { person: false, wakes: given.map(({ person, confirmed }) => person === true ? { person }
+			: confirmed === undefined ? { person: false } : { person: false, confirmed }) };
+		await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}`, inputOrigin });
+	} else {
+		await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "reject", requestId: `wake:${to}:${given[0]!.key}` });
+	}
 	for (const batch of batches.values()) for (const item of given) batch.placed.get(item.key)?.(to);
 	doc.woken[target] = [...(doc.woken[target] ?? []).filter((at) => at > Date.now() - HOUR), Date.now()];
 	delete doc.held[target];

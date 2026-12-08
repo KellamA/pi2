@@ -11,7 +11,7 @@ import { Agents, Library, type ModelRef } from "./state.ts";
 import { installLimitAnswers } from "./projectlimitstarts.ts";
 
 type Breach = Omit<LimitReading, "id">;
-export type Admission = { ok: true; note?: string } | { ok: false; limit: LimitReading };
+export type Admission = { ok: true; note?: string; confirmed?: LimitReading[] } | { ok: false; limit: LimitReading };
 export type AdmissionSite = {
 	tx: Tx;
 	/** The configured model, not the profile's suggestion (default model, or a conversation that changed models). */
@@ -21,6 +21,8 @@ export type AdmissionSite = {
 	callId?: string;
 	/** The receipt on a claimed card, not a token from a socket client. */
 	card?: readonly LimitReading[];
+	/** A wake that must carry the spent socket confirmation to its later placement. */
+	keepConfirmation?: true;
 };
 
 type Confirmation = { start: string; readings: LimitReading[]; expires: number };
@@ -135,7 +137,8 @@ export async function admit(start: Start, confirm: string | undefined, site: Adm
 		await switchHoldsIn(tx, start.by.conversationId, "passLimits");
 	if (blocked === undefined || mayPass) {
 		if (blocked !== undefined) for (const reading of breaches) notes.push(`Passed a project limit: ${reading.reason}.`);
-		return notes.length === 0 ? { ok: true } : { ok: true, note: notes.join("\n") };
+		const result = notes.length === 0 ? { ok: true as const } : { ok: true as const, note: notes.join("\n") };
+		return site.keepConfirmation && matched ? { ...result, confirmed: token!.readings } : result;
 	}
 	const limit = { ...blocked, id: randomUUID() };
 	if (site.card === undefined) {
