@@ -1948,8 +1948,17 @@ try {
 	const { changes: [undoOfChange] } = await client.call("changes.list", { projectId: made.id, limit: 1 });
 	await client.call("changes.undo", { id: undoOfChange.id });
 	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, false, "the pending card's before-value holds again");
+	const toldOf = () => (client.conversations.get(made.conversation)?.items ?? []).filter((item: any) => item.kind === "marker" && JSON.stringify(item).includes("Narrowed the team's merge switch"));
+	const toldBefore = toldOf().length;
 	await assert.rejects(client.call("needs.answer", { id: undoCard.id, answer: { kind: "reach", allow: true } }), { message: ASKED_CHANGED }, "the same Undo must still be pending, even when its before-value holds again");
 	assert.equal(JSON.parse(storedText("pi2.teams")!).projects[made.id].teams[web].withoutAsking.merge, false);
+	// The answer told the conversation that asked, and woke it (changes.ts, `tell`): its run ends before the engine is
+	// stopped below, so that none is left to resume there and the greetings compared next are both taken with it idle.
+	await client.until("the woken orchestrator's answer, and idle", () => {
+		const conv = client.conversations.get(made.conversation);
+		const told = toldOf().at(-1);
+		return toldOf().length > toldBefore && conv.state.busy === false && conv.items.slice(conv.items.indexOf(told) + 1).some((item: any) => item.kind === "assistant");
+	});
 	step("an old widening Undo card cannot replay an Undo already taken, even after the setting returns to its before-value");
 
 	// A stored team that cannot be read (a restored or damaged document: its switches left out), the preview off.
