@@ -668,6 +668,8 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.ok(wokenSent.data.items[1] === woken.data.items[1] && wokenSent.data.items[0] !== woken.data.items[0], "an item of data.items with no slot shared, the one with a slot copied");
 	const fromOutside = given[1] as any;
 	assert.equal(withoutEntryParts(fromOutside).attachments, fromOutside.attachments, "what is beside a slot shared");
+	const bare = { ...without[0]! };
+	assert.equal(withoutEntryParts(bare), bare, "a team result whose details are null already holds nothing to leave out");
 	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
 	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
 	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
@@ -4518,6 +4520,43 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		} finally {
 			paging.close();
 			rmSync(notTheApp, { force: true });
+		}
+		// An older part read while the app check is held goes without its slot (#1485's second read). If the check then answers
+		// that the connection is the app's, everything it was sent is sent again: from the start, then that part, with its slot,
+		// nothing it had lost. If it answers no, nothing is sent again.
+		for (const isApp of [true, false]) {
+			if (!isApp) writeFileSync(notTheApp, "");
+			writeFileSync(peerHeld, "");
+			const upgrading = await Collecting.connect(child!, teamsHome);
+			try {
+				await upgrading.call("conversation.open", { id: pagedChat, newestFirst: true, tail: true });
+				const askedNow = timesAsked();
+				await upgrading.call("conversation.older", { id: pagedChat });
+				const stripped = await upgrading.until("the older part, its check held", () => upgrading.all.find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some(isTeam)));
+				assert.equal(stripped.items.find(isTeam).details, null, `the check held (the app's: ${isApp}): the older part without the slot`);
+				await until("the check asked", () => timesAsked() > askedNow || undefined, { over: ended });
+				const sentOfIt = (lines: any[]) => lines.filter((line) => line.id === pagedChat && Array.isArray(line.items));
+				const had = new Set(sentOfIt(upgrading.all).flatMap((line) => line.items.map((item: any) => item.id)));
+				const before = upgrading.all.length;
+				rmSync(peerHeld);
+				assert.equal((await upgrading.call("connection.mayAnswer")).mayAnswer, isApp);
+				await upgrading.call("engine.info");
+				if (isApp) {
+					const whole = await upgrading.until("the older part again, whole", () => upgrading.all.slice(before).find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some((item: any) => isTeam(item) && item.details !== null)));
+					assert.deepEqual(whole.items.find(isTeam).details, { handoff: "h1", message: "m1" }, "the app's: the older part again, with its slot");
+					const again = sentOfIt(upgrading.all.slice(before));
+					assert.ok(again[0]?.event === "conversation" && again[0].reset === true, "sent again from the start");
+					const kept = new Set(again.flatMap((line) => line.items.map((item: any) => item.id)));
+					assert.deepEqual([...had].filter((entry) => !kept.has(entry)), [], "nothing it had is lost");
+				} else {
+					assert.deepEqual(sentOfIt(upgrading.all.slice(before)), [], "not the app's: nothing sent again");
+					assert.ok(!JSON.stringify(sentOfIt(upgrading.all)).includes('"h1"'));
+				}
+			} finally {
+				upgrading.close();
+				rmSync(peerHeld, { force: true });
+				rmSync(notTheApp, { force: true });
+			}
 		}
 		step("teams from a phone: a team result in an older part goes without its slot to the phone, asked for, and to an ordinary connection, sent after the first part");
 	} finally {

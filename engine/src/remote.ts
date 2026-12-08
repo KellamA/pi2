@@ -1016,8 +1016,9 @@ function holdsEntrySlot(item: Record<string, unknown>): boolean {
 	let holds = false;
 	eachEntrySlot(
 		item,
-		() => {
-			holds = true;
+		// A `team` result whose details are null already holds nothing to leave out (#1485).
+		(slot, value) => {
+			if (!(slot === "details" && value === null)) holds = true;
 			return undefined;
 		},
 		false,
