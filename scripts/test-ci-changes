@@ -147,6 +147,7 @@ workflow_base() {
 	fi
 }
 rewrite_ci() { sed "$1" "$ci" >ci.tmp && mv ci.tmp "$ci"; }
+prepend_ci() { { printf '%s\n' "$@"; cat "$ci"; } >ci.tmp && mv ci.tmp "$ci"; }
 phone_step='rewrite_ci "s/echo phone/echo phone again/"'
 phone_log='Workflow change only affects the iPhone job: leaving the other file rules in place.'
 all_log='Could not prove a change confined to the iPhone job: running every macOS job.'
@@ -181,13 +182,27 @@ workflow_refuses "an anchor in the base" 'workflow_base; rewrite_ci "s/env: {/en
 workflow_refuses "an alias with no anchor" 'workflow_base; rewrite_ci "s/env: {.*/env: *shared/"' "$phone_step"
 workflow_refuses "a merge key" 'workflow_base; rewrite_ci "s/SWITCH: one/<<: {SWITCH: one}/"' "$phone_step"
 workflow_refuses "an explicit tag" 'workflow_base; rewrite_ci "s/SWITCH: one/SWITCH: !!str one/"' "$phone_step"
-workflow_refuses "a nested duplicate key" 'workflow_base; rewrite_ci "s/SWITCH: one/SWITCH: one, \&/"' "$phone_step"
+workflow_refuses "a nested duplicate key" 'workflow_base; rewrite_ci "s/SWITCH: one/SWITCH: one, SWITCH: two/"' "$phone_step"
+workflow_refuses "a reusable workflow" 'workflow_base; rewrite_ci "s/\[pull_request\]/[pull_request, workflow_call]/"' "$phone_step"
+workflow_refuses "a YAML version directive" 'workflow_base; prepend_ci "%YAML 1.1" "---"' "$phone_step"
+workflow_refuses "a YAML tag directive" 'workflow_base; prepend_ci "%TAG !example! tag:example.invalid,2026:" "---"' "$phone_step"
+# The rest of each line remains a comment whether the reader treats the character as a line break or not.
+for separator in 0085 2028 2029; do
+	case $separator in
+	0085) bytes='\0302\0205' ;;
+	2028) bytes='\0342\0200\0250' ;;
+	2029) bytes='\0342\0200\0251' ;;
+	esac
+	comment="prepend_ci \"\$(printf '#%b#' '$bytes')\""
+	workflow_refuses "U+$separator in the base" "workflow_base; $comment" "$phone_step"
+	workflow_refuses "U+$separator in the head" workflow_base "$phone_step; $comment"
+done
 workflow_refuses "a second YAML document" workflow_base "$phone_step; printf '%s\n' '---' '{}' >>\"\$ci\""
 workflow_refuses "a non-string key" 'workflow_base; rewrite_ci "s/SWITCH: one/true: one/"' "$phone_step"
 workflow_refuses "a job lists iPhone as needs" 'workflow_base; rewrite_ci "s/engine: {/engine: {needs: [changes, iphone], /"' "$phone_step"
 workflow_refuses "a job lists iPhone with case differences" 'workflow_base; rewrite_ci "s/engine: {/engine: {Needs: IPHONE, /"' "$phone_step"
 workflow_refuses "a job mentions needs.iphone" 'workflow_base; rewrite_ci "s/echo engine/echo needs.iphone/"' "$phone_step"
-workflow_refuses "a job mentions needs with an index" 'workflow_base; rewrite_ci "s/echo engine/echo needs[iphone]/"' "$phone_step"
+workflow_refuses "a job mentions needs with an index" 'workflow_base; rewrite_ci "s/echo engine/\"echo needs[iphone]\"/"' "$phone_step"
 for change in 's/if: always()/if: success()/' 's/runs-on: xcode-27/runs-on: macos-26/' \
 	's/name: iPhone checks/name: iPhone build/' 's/needs: changes/needs: engine/' \
 	's/timeout-minutes: 60/env: {SWITCH: two}/' 's/timeout-minutes: 60/outputs: {extra: value}/'; do
@@ -196,7 +211,7 @@ done
 
 # A stand-in may even print the success word; it must exit 0 in time with precisely the agreed output to count.
 mkdir "$T/no-ruby"
-for tool in mktemp git rm timeout cmp; do
+for tool in mktemp git rm env timeout cmp; do
 	ln -s "$(command -v "$tool")" "$T/no-ruby/$tool"
 done
 workflow_refuses "no Ruby on PATH" workflow_base "$phone_step" "$T/no-ruby"
@@ -219,6 +234,36 @@ for mode in failure extra binary stderr stderr-only slow; do
 	} >"$T/$mode/ruby"
 	chmod +x "$T/$mode/ruby"
 	workflow_refuses "Ruby $mode" workflow_base "$phone_step" "$T/$mode:$PATH"
+done
+
+mkdir "$T/clean-ruby"
+cat >"$T/clean-ruby/ruby" <<'EOF'
+#!/bin/bash
+[[ $1 == --disable=gems,rubyopt && $2 == -ryaml ]] || exit 1
+[[ -z ${RUBYLIB+x}${RUBYOPT+x}${GEM_PATH+x}${GEM_HOME+x}${XDG_DATA_HOME+x}${RUBYGEMS_GEMDEPS+x} ]] || exit 1
+printf 'iphone-only\n'
+EOF
+chmod +x "$T/clean-ruby/ruby"
+RUBYLIB=probe RUBYOPT=probe GEM_PATH=probe GEM_HOME=probe XDG_DATA_HOME=probe RUBYGEMS_GEMDEPS=probe \
+	decide "Ruby ignores the inherited startup environment" $PR 'true false false false' workflow_base "$phone_step" \
+	parent "$phone_log" "$T/clean-ruby:$PATH"
+
+# Check the helper directly: the classifier deliberately never echoes a parser diagnostic.
+: >"$T/empty.yml"
+{
+	printf 'nested: '
+	printf '%.0s[' {1..10000}
+	printf 'leaf'
+	printf '%.0s]' {1..10000}
+	printf '\n'
+} >"$T/deep.yml"
+for bad in empty deep; do
+	ruby --disable=gems,rubyopt -ryaml "$root/scripts/ci-workflow-diff.rb" "$T/$bad.yml" "$root/$ci" >"$T/parser.out" 2>"$T/parser.err"
+	status=$?
+	if [[ $status != 1 || -s $T/parser.out ]] || ! cmp -s "$T/parser.err" <(printf 'Could not compare CI workflows.\n'); then
+		fail "Ruby $bad input: expected exit 1, no stdout and a single plain diagnostic (got exit $status)"
+		sed 's/^/    /' "$T/parser.err" >&2
+	fi
 done
 
 decide "the engine" $PR "false true true true" "" "put engine/src/engine.ts"

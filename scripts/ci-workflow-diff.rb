@@ -40,7 +40,9 @@ end
 
 def workflow(path)
   text = File.binread(path, 512_001)
-  raise Uncertain if text.bytesize > 512_000
+  raise Uncertain if !text || text.empty? || text.bytesize > 512_000
+  # YAML readers disagree on whether U+0085, U+2028 and U+2029 start a new line.
+  raise Uncertain if /\xC2\x85|\xE2\x80[\xA8\xA9]/n.match?(text)
   docs = YAML.parse_stream(text).children
   raise Uncertain unless docs.size == 1 && docs[0].version.empty? && docs[0].tag_directives.empty?
   root = tree(docs[0].root, true)
@@ -112,6 +114,7 @@ begin
   local = %w[steps timeout-minutes]
   exit 1 unless before.reject { |k, _| local.include?(k) } == after.reject { |k, _| local.include?(k) }
   puts 'iphone-only'
-rescue Uncertain, Psych::Exception, SystemCallError, ArgumentError
+rescue StandardError, SystemStackError
+  warn 'Could not compare CI workflows.'
   exit 1
 end

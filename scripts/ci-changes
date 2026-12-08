@@ -87,7 +87,8 @@ iphone_workflow_only() {
 	git cat-file blob 'HEAD:.github/workflows/ci.yml' >"$head_workflow" || return 1
 	workflow_answer=$(mktemp) || return 1
 	workflow_errors=$(mktemp) || return 1
-	timeout -s KILL 3 ruby -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow" >"$workflow_answer" 2>"$workflow_errors" || return 1
+	# Load the standard library only, not options, libraries or gems named by the inherited environment.
+	env -u RUBYLIB -u RUBYOPT -u GEM_PATH -u GEM_HOME -u XDG_DATA_HOME -u RUBYGEMS_GEMDEPS timeout -s KILL 3 ruby --disable=gems,rubyopt -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow" >"$workflow_answer" 2>"$workflow_errors" || return 1
 	[[ ! -s $workflow_errors ]] && cmp -s "$workflow_answer" <(printf 'iphone-only\n')
 }
 if [[ $event == pull_request ]] ||

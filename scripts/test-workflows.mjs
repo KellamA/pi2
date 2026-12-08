@@ -1755,6 +1755,10 @@ const setting = name => new RegExp([
 /** A line that sets a name of git's own environment (GIT_DIR, GIT_EXTERNAL_DIFF, GIT_CONFIG_COUNT…), as `setting` reads one
  * (#1186), or the folders git reads its configuration from (HOME, XDG_CONFIG_HOME: the security read of #1196). */
 const GIT_SETTING = setting('(?:GIT_\\w*|HOME|XDG_CONFIG_HOME)');
+const RUBY_STARTUP = ['RUBYLIB', 'RUBYOPT', 'GEM_PATH', 'GEM_HOME', 'XDG_DATA_HOME', 'RUBYGEMS_GEMDEPS'];
+const RUBY_CLEAN_ENV = RUBY_STARTUP.map(name => `-u ${name}`).join(' ');
+const RUBY_WORKFLOW_ARGS = '--disable=gems,rubyopt -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow"';
+const RUBY_WORKFLOW_TIMEOUT = `-s KILL 3 ruby ${RUBY_WORKFLOW_ARGS}`;
 
 /** Names a job that holds a key may not set or write, in its text, the workflow's text outside its jobs, or any script
  * it runs, each with the pattern that finds it on a line. A file the runner reads between steps (`GITHUB_ENV`,
@@ -1770,10 +1774,12 @@ const LOADS_CODE = [
 	['the folder GITHUB_ENV and GITHUB_PATH are in', /_runner_file_commands\b/],
 	['BASH_ENV', /\bBASH_ENV\b/],
 	['NODE_OPTIONS', /\bNODE_OPTIONS\b/],
+	// The pinned Ruby call in CI may name these with env -u; nothing in its key-holding job may set them.
+	...RUBY_STARTUP.map(name => [name, setting(name), 'all', 'which can load other code into Ruby', true]),
 	['ENV', setting('ENV')],
 	['PATH', setting('PATH'), 'shell', "which decides what program a command by its name runs: run a program by its name from the PATH the job was given, or a script of the checkout by its path"],
 	["PATH (zsh's path)", setting('path'), 'zsh', "which in zsh is PATH as a list, and decides what program a command by its name runs: run a program by its name from the PATH the script was given"],
-].map(([name, pattern, files = 'all', why = 'which would load code of its own into a later step']) => ({ name, pattern, files, why }));
+].map(([name, pattern, files = 'all', why = 'which would load code of its own into a later step', rubyOnly = false]) => ({ name, pattern, files, why, rubyOnly }));
 
 /** Each line of `text` that sets or writes one of LOADS_CODE's names, as `where:line: text: name`. In shell and YAML
  * (not `slashes`), whole-line `#` comments are left out, and each line is read a second time as the shell puts it
@@ -1782,7 +1788,7 @@ const LOADS_CODE = [
  * comments too: a `/*` or `//` inside a string or a template literal would make a line of code look like one, and no
  * comment of a real file names these (#1160). `zsh` for a script zsh runs; `yaml` for a workflow's text, whose comments
  * are its structure's and its scripts' (`yamlComments`, #1186). */
-function loadsCode(text, where, first = 1, slashes = false, zsh = false, yaml = false) {
+function loadsCode(text, where, first = 1, slashes = false, zsh = false, yaml = false, usesRuby = false) {
 	const found = [];
 	const lines = text.split('\n');
 	const comments = slashes ? lines.map(() => false) : yaml ? yamlComments(text) : commentLines(text, false);
@@ -1795,8 +1801,8 @@ function loadsCode(text, where, first = 1, slashes = false, zsh = false, yaml = 
 			for (let k = i; /(?:^|[^\\])(?:\\\\)*\\$/.test(joined) && k + 1 < lines.length; ) joined = joined.slice(0, -1) + lines[++k].trimStart();
 			readings.push(joined.replace(/["'\\]/g, ''));
 		}
-		for (const { name, pattern, files, why } of LOADS_CODE) {
-			if (kinds.has(files) && readings.some(reading => pattern.test(reading))) found.push(`${where}:${first + i}: ${line.trim().slice(0, 120)}: sets or writes ${name}, ${why}`);
+		for (const { name, pattern, files, why, rubyOnly } of LOADS_CODE) {
+			if ((!rubyOnly || usesRuby) && kinds.has(files) && readings.some(reading => pattern.test(reading))) found.push(`${where}:${first + i}: ${line.trim().slice(0, 120)}: sets or writes ${name}, ${why}`);
 		}
 	});
 	return found;
@@ -1856,8 +1862,8 @@ const KEY_HOLDER_COPIES = [
 		ruby: {
 			caller: 'scripts/ci-changes',
 			file: 'scripts/ci-workflow-diff.rb',
-			sha256: 'cdecd9f7e02bc4e33aa5ad80942f1769e0bee75a8ae4422eaedb756ec0fc7f3f',
-			invocation: 'timeout -s KILL 3 ruby -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow" >"$workflow_answer" 2>"$workflow_errors" || return 1',
+			sha256: 'ba0bda07fdb1a744210ab3a44e42fcb98e8e86beea8f4623e9b716a6b48d544a',
+			invocation: `env ${RUBY_CLEAN_ENV} timeout ${RUBY_WORKFLOW_TIMEOUT} >"$workflow_answer" 2>"$workflow_errors" || return 1`,
 		},
 		why: "main's own scripts/ci-runner-free, written out of git's objects of the commit this one is merged on",
 		// The programs and builtins the job may run by name, its own functions aside (#1186): those it runs today, each
@@ -1867,8 +1873,9 @@ const KEY_HOLDER_COPIES = [
 		programs: {
 			git: null, bash: null, echo: null, printf: null, rm: null, set: null, export: null, exit: null, local: null, shopt: null, return: null,
 			shift: null, ':': null, trap: null, read: null, continue: null, mktemp: null, true: null, tr: null, cmp: null,
-			timeout: ['-s KILL 3 ruby -ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow"'],
-			ruby: ['-ryaml scripts/ci-workflow-diff.rb "$base_workflow" "$head_workflow"'],
+			env: [`${RUBY_CLEAN_ENV} timeout ${RUBY_WORKFLOW_TIMEOUT}`],
+			timeout: [RUBY_WORKFLOW_TIMEOUT],
+			ruby: [RUBY_WORKFLOW_ARGS],
 			curl: ['--config - --silent --show-error --fail --max-time 5 --output "$RUNNER_TEMP/ci-runners.json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"'],
 			sed: ["-e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' app/VERSION"],
 		},
@@ -1925,7 +1932,8 @@ function loadedBesideSteps(workflow, text, readScript) {
 	if (!holders.length) return { faults, unfollowed };
 	// The workflow's own `env:` and `defaults:` reach every job, wherever they stand. Its `defaults:` could give every
 	// step another folder or shell than the one followed here: refused where a job holds a key, as release.yml's are.
-	faults.push(...loadsCode(around, file, 1, false, false, true));
+	const usesRuby = workflow === 'ci.yml';
+	faults.push(...loadsCode(around, file, 1, false, false, true, usesRuby));
 	around.split('\n').forEach((line, i) => {
 		if (/^defaults:/.test(line)) faults.push(`${file}:${i + 1}: ${line.trim()}: the workflow's own defaults, which this check does not read: give the job its defaults: (defaults:, run:, working-directory:) or the step its working-directory:`);
 	});
@@ -1977,7 +1985,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 			if (key) faults.push(`${file}:${j.first + i}: ${line.trim()}: a job that holds a key run ${key === 'container' ? 'in a container, whose image every step runs in' : 'beside services, images of their own'}: run it on the runner itself, with no ${key}:`);
 		});
 		yamlFaults(j.body, j.first);
-		faults.push(...loadsCode(j.body.join('\n'), file, j.first, false, false, true));
+		faults.push(...loadsCode(j.body.join('\n'), file, j.first, false, false, true, usesRuby));
 		const read = runScripts(j, file, { readDefaults: workflow !== 'release.yml' });
 		const followed = follow(read.sources, readScript);
 		unfollowed.push(...read.faults, ...namedFaults(followed));
@@ -2051,7 +2059,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 					if (start) faults.push(`${where}: runs ${program} ${start}, which reads the start-up files of the runner's user (~/.bash_profile, ~/.bashrc, ~/.zshrc), which the job could have written${beforeRead}`);
 				}
 				const allowed = c.programs[program];
-				if (c.ruby && (program === 'ruby' || program === 'timeout')) {
+				if (c.ruby && (program === 'env' || program === 'ruby' || program === 'timeout')) {
 					const line = Number(/^[^:]+:(\d+):/.exec(where)?.[1]);
 					const source = scripts.get(c.ruby.caller)?.text.split('\n')[line - 1]?.trim();
 					if (!where.startsWith(`${c.ruby.caller}:`) || source !== c.ruby.invocation) {
@@ -2085,7 +2093,7 @@ function loadedBesideSteps(workflow, text, readScript) {
 		}
 		for (const [path, { text: script, type, zsh }] of scripts) {
 			const slashes = type === 'module' || type === 'swift';
-			faults.push(...loadsCode(script, path, 1, slashes, zsh));
+			faults.push(...loadsCode(script, path, 1, slashes, zsh, false, usesRuby));
 			// Nor does a script the job runs write the copy, the copy itself aside.
 			const comments = commentLines(script, slashes);
 			for (const c of copies) {
@@ -3584,7 +3592,18 @@ const OTHER_PLANTS = [
 	{ what: 'the excepted copy of ci-runner-free run twice in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)(word=\$\(bash "\$RUNNER_TEMP\/ci-runner-free" .*)$/m, (_, indent, line) => `${indent}${line}\n${indent}${line}`), expect: /the step excepted for .* is there 0 times/ },
 	{ what: 'a script the deploy runs writes GITHUB_ENV', workflow: 'relay.yml', scripts: { 'relay/scripts/deploy.mjs': text => `import { appendFileSync } from "node:fs";\nappendFileSync(process.env.GITHUB_ENV, "X=1\\n");\n${text}` }, expect: /^relay\/scripts\/deploy\.mjs:2: .*GITHUB_ENV/ },
 	{ what: 'the Ruby classifier helper changes without review', workflow: 'ci.yml', scripts: { 'scripts/ci-workflow-diff.rb': text => `${text}\n# Changed source\n` }, expect: /^scripts\/ci-workflow-diff\.rb: differs from the Ruby parser held by KEY_HOLDER_COPIES/ },
-	{ what: 'the classifier runs Ruby with other arguments', workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace('ruby -ryaml scripts/ci-workflow-diff.rb', 'ruby -e true') }, expect: /^scripts\/ci-changes:\d+: .*runs timeout with words KEY_HOLDER_COPIES does not hold/ },
+	{ what: 'the classifier runs Ruby with other arguments', workflow: 'ci.yml', scripts: { 'scripts/ci-changes': text => text.replace('ruby --disable=gems,rubyopt -ryaml scripts/ci-workflow-diff.rb', 'ruby -e true') }, expect: /^scripts\/ci-changes:\d+: .*runs timeout with words KEY_HOLDER_COPIES does not hold/ },
+	...RUBY_STARTUP.map((name, i) => ({
+		what: `the classifier is given ${name} in ${i % 2 === 0 ? 'its script' : 'the workflow step'}`,
+		workflow: 'ci.yml',
+		...(i % 2 === 0 ? {
+			scripts: { 'scripts/ci-changes': text => text.replace(/^set -euo pipefail$/m, line => `${line}\nexport ${name}=probe`) },
+			expect: new RegExp(`^scripts/ci-changes:\\d+: .*sets or writes ${name},`),
+		} : {
+			change: text => text.replace(/^(          BEFORE: .*)$/m, line => `${line}\n          ${name}: probe`),
+			expect: new RegExp(`^\\.github/workflows/ci\\.yml:\\d+: .*sets or writes ${name},`),
+		}),
+	})),
 	{ what: 'ci-runner-free, followed in place of its copy, sets ENV', workflow: 'ci.yml', scripts: { 'scripts/ci-runner-free': text => `${text}\nexport ENV=./x.sh\n` }, expect: /^scripts\/ci-runner-free:\d+: export ENV=.*sets or writes ENV/ },
 	// The second read of #1136: the copy written from elsewhere, and the workflow's own env: and defaults:.
 	{ what: 'the copy written from another file in its block', workflow: 'ci.yml', change: text => text.replace(/^( +)elif git cat-file blob 'HEAD\^1:scripts\/ci-runner-free' >"\$RUNNER_TEMP\/ci-runner-free"; then$/m, (_, indent) => `${indent}elif cp scripts/free-x "$RUNNER_TEMP/ci-runner-free"; then`), scripts: { 'scripts/free-x': () => 'echo "NODE_OPTIONS=--require ./x.cjs" >> "$GITHUB_ENV"\nnpm install\n' }, expect: /the step excepted for .* is there 0 times/ },
