@@ -1099,7 +1099,14 @@ async function handOverToOrchestrator(projectId: string, agent: AgentProfile, ch
 async function pinOwnTeam(tx: Tx, id: ConversationId): Promise<void> {
 	const projectId = (await tx.doc(Library)).conversations[String(id)]?.projectId;
 	if (projectId === undefined) return;
-	const teamId = await teamOf(id as unknown as number, tx);
+	let teamId: string | undefined;
+	try {
+		teamId = await teamOf(id as unknown as number, tx);
+	} catch {
+		// Membership that cannot be read (#1485's read): the conversation is made, pinned to nothing. Only this read is passed
+		// over; the creating commit's own checks are not.
+		return;
+	}
 	if (teamId !== undefined) await pinTeamIn(tx, projectId, id as unknown as number, { teamId });
 }
 

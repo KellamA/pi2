@@ -168,17 +168,24 @@ function stateOf(view: ConversationView, meta: Meta | undefined) {
  */
 async function subscribe(client: Client, id: number, newestFirst = false, tail = false): Promise<void> {
 	if (client.subscriptions.has(id)) return;
-	// What teams add to an entry is the person's apps' alone (remote.ts, `ENTRY_SLOTS`; #1485): a local connection the
-	// engine does not take for the app's is sent each entry without it. A device's session is sent it through its own
-	// projection (remote.ts's `forDevice`), and the app as it is.
-	const ordinary = client.device === undefined && !(await mayAnswer(client)).allowed;
-	if (client.subscriptions.has(id)) return;
-	const itemOf = !ordinary
-		? toItem
-		: (entry: EntryRecord) => {
-				const item = toItem(entry);
-				return item === undefined ? undefined : withoutEntryParts(item);
-			};
+	// What teams add to an entry is the person's apps' alone (remote.ts, `ENTRY_SLOTS`; #1485): a local connection is sent
+	// it only once the engine takes it for the app's (`slotsFor`), and a device's session through its own projection
+	// (remote.ts's `forDevice`). Where the app check is asked for an entry of this list, and answers that it is the app's,
+	// the list is sent again from the start, whole, once.
+	let sentAgain = false;
+	const itemOf = (entry: EntryRecord) => {
+		const item = toItem(entry);
+		if (item === undefined || client.device !== undefined) return item;
+		return slotsFor(client, item, (asked) => {
+			if (sentAgain) return;
+			sentAgain = true;
+			void asked.then((app) => {
+				if (!app || client.subscriptions.get(id) !== subscription || client.socket.destroyed) return;
+				lastSent = undefined;
+				push();
+			});
+		});
+	};
 	let watch: Awaited<ReturnType<Conversation["watch"]>> | undefined;
 	let view: ConversationView | undefined;
 	/** The conversation `view` is of: the chat's version shown, whose own history the older entries are read from. */
@@ -304,6 +311,52 @@ async function subscribe(client: Client, id: number, newestFirst = false, tail =
 	}
 }
 
+/**
+ * Whether local connection `client` is sent the slots teams add to an entry as they are (#1485): only the app's own
+ * (`mayAnswer`). Asked once a connection, and only when an entry holding a slot is about to be sent to it, so that no
+ * open or export of anything else waits on the app check; `known` is undefined until it answers, and what cannot be
+ * told is no.
+ */
+const slotVerdicts = new WeakMap<Client, { known?: boolean; asked: Promise<boolean> }>();
+
+function slotVerdict(client: Client): { known?: boolean; asked: Promise<boolean> } {
+	const found = slotVerdicts.get(client);
+	if (found !== undefined) return found;
+	const verdict: { known?: boolean; asked: Promise<boolean> } = { asked: Promise.resolve(false) };
+	verdict.asked = mayAnswer(client).then(
+		(answer) => (verdict.known = answer.allowed === true),
+		() => (verdict.known = false),
+	);
+	slotVerdicts.set(client, verdict);
+	return verdict;
+}
+
+/**
+ * Item `item` as local connection `client` is sent it now: whole where it holds no slot teams add, or the connection is
+ * known to be the app's; else without them (`withoutEntryParts`), failing closed while the app check is still asked, and
+ * `asking` is told of that check.
+ */
+function slotsFor<T extends object>(client: Client, item: T, asking?: (asked: Promise<boolean>) => void): T {
+	const without = withoutEntryParts(item);
+	if (without === item) return item;
+	const verdict = slotVerdict(client);
+	if (verdict.known === true) return item;
+	if (verdict.known === undefined) asking?.(verdict.asked);
+	return without;
+}
+
+/**
+ * The items of an export as `client` is given them, in place (#1485): the slots teams add only to the app's own
+ * connection, as the feeds have them (`slotsFor`), its check waited for here only where an item holds one; never to a
+ * device's session, whose answer no projection reads, nor to a request with no connection.
+ */
+async function exportedItems(client: Client | undefined, items: Item[]): Promise<void> {
+	if (!items.some((item) => withoutEntryParts(item) !== item)) return;
+	const whole = client !== undefined && client.device === undefined && (await slotVerdict(client).asked);
+	if (whole) return;
+	for (let at = 0; at < items.length; at++) items[at] = withoutEntryParts(items[at]!);
+}
+
 /** The most characters of entries one search from a paired device looks at, masked or not: masked all, some 0.3 s. */
 export const SEARCH_MASKED_CHARS = 64 * 1024 * 1024;
 
@@ -402,7 +455,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 		if (image === undefined) throw new Error("That entry has no such picture");
 		return image;
 	},
-	"conversation.export": async (params) => {
+	"conversation.export": async (params, client) => {
 		const conv = await conversation(params.id);
 		const meta = library.conversations[String(chatOf(conv.id))];
 		const items: Item[] = [];
@@ -424,6 +477,7 @@ export const conversationRequests: Record<string, (params: Params, client: Clien
 			cursor = (batch as { next?: unknown }).next;
 			if (cursor === undefined || batch.items.length === 0) break;
 		}
+		await exportedItems(client, items);
 		if (params.format === "json") return { text: JSON.stringify({ title: meta?.title ?? "", agent: agentOf(meta, agents)?.name ?? null, chat: isChat(meta), exportedAt: new Date().toISOString(), items }, null, 2) };
 		const agentName = agentOf(meta, agents)?.name ?? "Assistant";
 		const fence = "```";

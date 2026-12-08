@@ -744,6 +744,9 @@ async function plannedWorktree(project: Project, item: Pick<WorkItem, "id" | "ti
 	return { branch: branchForWork(item), ...(from === undefined ? {} : { from }) };
 }
 
+/** An assignment stopped before handing work over; git's reason may name a path on the Mac. */
+export class AssignmentWorktreeError extends Error {}
+
 type Reader = DocumentReader & { commit<T>(edit: (tx: Tx) => Promise<T>, context: Context): Promise<T> };
 
 const whoPerson: Who = { kind: "person" };
@@ -845,7 +848,7 @@ export const work: Feature = (host, engine) => {
 			const reason = await giveWorktree(reader as Reader, child, plan.branch, plan.from, context);
 			if (reason !== undefined) {
 				await dropSubChat(reader as Reader, child, context);
-				throw new Error(`No worktree could be made for the sub-chat, so nothing was handed over: ${reason}`);
+				throw new AssignmentWorktreeError(`No worktree could be made for the sub-chat, so nothing was handed over: ${reason}`);
 			}
 		}
 		const launch: Runner = async (tx, current, item) => {

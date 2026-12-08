@@ -35,6 +35,7 @@ import { personOnly } from "../src/answers.ts";
 import { ANSWER_NOT_SENT, DEVICE_LINE_FAILED, forDevice, MAX_FAULT_DETAIL, MAX_HELPER_LINE, MAX_LINE_TO_HELPER, MAX_PHONE_LINE, NOT_AN_ID, PICTURE_TYPES, pictureAnswer, restartWait, RUN_THAT_LASTED, sayFault, SESSION_OVER, sessionLine } from "../src/remote.ts";
 import { NOT_LINKED, NOT_OFFERED, TOO_MANY_PREVIEWS } from "../src/folders.ts";
 import { checkEntryParts, ENTRY_SLOTS, entryPartsForDevice, wireEntryPart, withoutEntryParts } from "../src/remote.ts";
+import { FIRST_COUNT } from "../src/opening.ts";
 import { forgetEverySecret, forgetSecrets, knowSecrets, LEAST_SECRET, RETIRED_KEPT, SECRET_HIDDEN, secretCount, secretSpans } from "../src/secrets.ts";
 
 /** A run of base64 a picture's bytes can hold that is shaped as a key (#956): `AIza` and 35 letters and digits. */
@@ -80,12 +81,12 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
-import { shownToTheDevice, toldTheDevice } from "../src/devices.ts";
+import { GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
-import { GITHUB_READ_UNDER_WAY, githubExtraPages, githubFailedPages } from "../src/remote.ts";
-import { GITHUB_READS_PER_MINUTE, GITHUB_TROUBLE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
+import { GITHUB_READ_UNDER_WAY, githubElapsedPages, githubExtraPages, githubShowFor } from "../src/remote.ts";
+import { GITHUB_READS_PER_MINUTE, githubReadCounted, MODEL_NOT_OFFERED, TOO_MANY_GITHUB_READS } from "../src/remote.ts";
 import { SIDE_CHAT_REFUSALS, UNKNOWN_DEVICE_CONVERSATION, UNKNOWN_DEVICE_SUBMISSION } from "../src/sidechat.ts";
 import { deviceSideChatRefusal, sideChat as sideChatFeature } from "../src/sidechat.ts";
 import * as answers from "../src/answers.ts";
@@ -676,6 +677,12 @@ const channels1363 = ["relay", "home", "direct"] as const;
 	assert.deepEqual(given.map((item) => withoutEntryParts(item)), without);
 	assert.deepEqual(given, withSlots(), "the entries themselves untouched");
 	assert.equal(withoutEntryParts(given[3]!), given[3], "an entry with none: itself");
+	// Only what holds a slot is copied, the rest shared, so that a long entry is not copied whole for each connection.
+	const woken = given[2] as any;
+	const wokenSent = withoutEntryParts(woken);
+	assert.ok(wokenSent.data.items[1] === woken.data.items[1] && wokenSent.data.items[0] !== woken.data.items[0], "an item of data.items with no slot shared, the one with a slot copied");
+	const fromOutside = given[1] as any;
+	assert.equal(withoutEntryParts(fromOutside).attachments, fromOutside.attachments, "what is beside a slot shared");
 	// A registration is one piece's: a slot not reserved, or one registered twice, stops the engine as remote.ts loads.
 	assert.throws(() => checkEntryParts([wireEntryPart("outsideText", () => true), wireEntryPart("outsideText", () => true)]), { message: "The transcript's slot outsideText is registered already: one piece owns it." });
 	assert.throws(() => checkEntryParts([wireEntryPart("data.items[].text" as never, () => true)]), { message: "A transcript entry has no slot data.items[].text for teams to fill." });
@@ -3896,10 +3903,19 @@ class App extends EngineClient {
 const KEY_IN_AN_ISSUE = "sk-ant-api03-aKeyShapedStringInAnIssue0123456789";
 const ghState = join(work, "gh-1363.json");
 const ghShim = join(work, "gh-1363");
-// With `<state>.diag` there, every gh fails saying what it holds, as gh says its own diagnostics.
+// With `<state>.diag` there, gh fails saying what it holds, optionally only for the command in `.diagCommand`.
 writeFileSync(
 	ghShim,
-	`#!/bin/sh\nif [ -f '${ghState}.diag' ]; then cat '${ghState}.diag' >&2; exit 1; fi\nif [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi\nGH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"\n`,
+	`#!/bin/sh
+if [ -f '${ghState}.diag' ]; then
+  if [ ! -f '${ghState}.diagCommand' ] || [ "$1 $2" = "$(cat '${ghState}.diagCommand')" ]; then
+    cat '${ghState}.diag' >&2
+    exit 1
+  fi
+fi
+if [ -f '${ghState}.stdout' ]; then cat '${ghState}.stdout'; exit 0; fi
+GH_STAND_IN_STATE='${ghState}' exec '${process.execPath}' '${join(import.meta.dirname, "gh-stand-in.mjs")}' "$@"
+`,
 	{ mode: 0o755 },
 );
 {
@@ -3919,7 +3935,13 @@ writeFileSync(
 		...issue, number, title: `An issue of ${count} comments`, url: `https://github.com/example/widgets/issues/${number}`, body: "Long.",
 		comments: Array.from({ length: count }, (_, i) => ({ id: `IC_${number}_${i}`, author: { login: "reader" }, body: `Comment ${i}.`, createdAt: at, url: `https://github.com/example/widgets/issues/${number}#c${i}` })),
 	});
-	writeFileSync(ghState, JSON.stringify({ repos: { "example/widgets": { defaultBranch: "main", labels: [], issues: [issue, commented(4, 950), commented(5, 100)], pulls: [pull], next: 8 } } }));
+	const open = { ...pull, number: 8, state: "OPEN", closedAt: null, mergedAt: null, mergeable: "MERGEABLE" };
+	const closed = { ...pull, number: 9, state: "CLOSED", mergedAt: null };
+	const conflict = { ...open, number: 10, mergeable: "CONFLICTING", baseRefName: "example-base" };
+	writeFileSync(ghState, JSON.stringify({ repos: {
+		"example/widgets": { defaultBranch: "main", labels: [], issues: [issue, commented(4, 950), commented(5, 100)], pulls: [pull, open, closed, conflict], next: 11 },
+		"example/unread": { defaultBranch: "main", labels: [], issues: [], pulls: [], next: 1 },
+	} }));
 }
 const ghCalls = (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, "utf8").trim().split("\n").map((line) => JSON.parse(line).args as string[]) : []);
 
@@ -4082,6 +4104,21 @@ for (const side of [engine, test]) side.on("close", end).on("error", end);
 	};
 }
 
+/** The 448 MB heap can let a refused title's summary through (#1060); keep this one on a fresh, smaller heap. */
+const TITLE_HEAP_MB = 320;
+async function titleUnderHeap(title: string, refusal: string): Promise<void> {
+	const engine = await heapBoundedEngine(TITLE_HEAP_MB);
+	try {
+		const { answered } = await engine.flood("title", "conversation.rename", async () => ({ id: await engine.conversation(), title }), BOUNDED_ROUNDS);
+		assert.deepEqual(answered, Array.from({ length: BOUNDED_ROUNDS }, () => refusal), `with an engine of the test's own held to ${TITLE_HEAP_MB} MB of heap, ${answered.filter((why) => why === refusal).length} of its ${BOUNDED_ROUNDS} rounds of the 66 MiB title were refused, where computing the summary of a refused title runs the engine out of heap`);
+		// The refusal goes out before the summary is made; check the engine still answers after the last refusal too.
+		await engine.conversation();
+		console.log(`    66 MiB title: ${answered.length} of ${BOUNDED_ROUNDS} rounds refused with the engine still up at ${TITLE_HEAP_MB} MB of heap`);
+	} finally {
+		await engine.close();
+	}
+}
+
 // ---- A handler placed in no list stops the engine before it listens
 
 {
@@ -4127,11 +4164,16 @@ import { FEATURES } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname
 FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind) => void appendFileSync(${JSON.stringify(gates)}, JSON.stringify({ conversationId, from, kind }) + "\\n") }));
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piece 9's tool (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] }));
+FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
 `,
 	);
 	// A connection the engine does not take for the app's while this file is there: an ordinary local connection (#1485).
 	const notTheApp = join(teamsHome, "not-the-app");
-	const itsPeer = standInApp(`#!/bin/sh\nif [ -f ${JSON.stringify(notTheApp)} ]; then echo '{"app":false,"why":"the test says not the app"}'; else echo '{"app":true,"why":"the stand-in"}'; fi\n`);
+	// Each time it is asked it says so in `peerAsked`, and it answers only once `peerHeld` is gone (#1485).
+	const peerAsked = join(teamsHome, "peer-asked");
+	const peerHeld = join(teamsHome, "peer-held");
+	const itsPeer = standInApp(`#!/bin/sh\necho asked >> ${JSON.stringify(peerAsked)}\nwhile [ -f ${JSON.stringify(peerHeld)} ]; do sleep 0.05; done\nif [ -f ${JSON.stringify(notTheApp)} ]; then echo '{"app":false,"why":"the test says not the app"}'; else echo '{"app":true,"why":"the stand-in"}'; fi\n`);
+	const timesAsked = () => (existsSync(peerAsked) ? readFileSync(peerAsked, "utf8").split("\n").filter(Boolean).length : 0);
 	const lastGate = () => (existsSync(gates) ? JSON.parse(readFileSync(gates, "utf8").trim().split("\n").at(-1)!) : undefined);
 	const itsRemotes: Remote[] = [];
 	const itsServer = createServer((socket) => itsRemotes.push(new Remote(socket)));
@@ -4378,7 +4420,11 @@ FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piec
 			await ordinary.call("conversation.open", { id: teamChat });
 			await itsMac.call("submit", { id: teamChat, text: "/tool team {}" });
 			const teamResult = (items: any[] | undefined) => items?.find((item) => item.kind === "tool" && item.name === "team");
-			const onMac = await itsMac.until("the team result on the Mac", () => teamResult(itsMac.conversations.get(teamChat)?.items));
+			// Sent first without the slot, while the engine asks whether this connection is the app's, then the list again whole.
+			const onMac = await itsMac.until("the team result on the Mac, whole", () => {
+				const one = teamResult(itsMac.conversations.get(teamChat)?.items);
+				return one?.details !== null && one?.details !== undefined ? one : undefined;
+			});
 			assert.deepEqual(onMac.details, { handoff: "h1", message: "m1" }, "the Mac's app: the slot as it is");
 			const onOrdinary = await ordinary.until("the team result on an ordinary connection", () => teamResult(ordinary.conversations.get(teamChat)?.items));
 			const onPhone = await until("the team result on the phone", () => teamResult((third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.event === "conversation" && line.id === teamChat).flatMap((line: any) => line.items)), { over: ended });
@@ -4387,11 +4433,108 @@ FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piec
 			assert.deepEqual(onPhone, { ...rest, details: null }, "the phone, no piece's registration: the entry without the slot");
 			const everything = JSON.stringify([(third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === teamChat), ordinary.conversations.get(teamChat)]);
 			assert.ok(!everything.includes('"h1"') && !everything.includes('"m1"'), "no part of the slot in anything either was sent of the conversation");
+			// The export (#1485): its JSON has the slot for the Mac's app alone, as the feeds; its Markdown shows none, to anyone.
+			const exportedBy = {
+				mac: (format: string) => itsMac.call("conversation.export", { id: teamChat, format }),
+				ordinary: (format: string) => ordinary.call("conversation.export", { id: teamChat, format }),
+				phone: async (format: string) => (await phone.ask("conversation.export", { id: teamChat, format })).result,
+			};
+			for (const [who, exported] of Object.entries(exportedBy)) {
+				const inJson = teamResult(JSON.parse((await exported("json")).text).items);
+				assert.deepEqual(inJson.details, who === "mac" ? { handoff: "h1", message: "m1" } : null, `the JSON export to ${who}`);
+				const inMarkdown = (await exported("markdown")).text as string;
+				assert.ok(inMarkdown.includes("Tool: team") && !inMarkdown.includes("h1") && !inMarkdown.includes("m1"), `the Markdown export to ${who} shows no slot`);
+			}
 		} finally {
 			ordinary.close();
 			rmSync(notTheApp, { force: true });
 		}
 		step("teams from a phone: a slot teams add to a transcript entry reaches the Mac's app as it is, and neither the phone, with no piece's registration, nor an ordinary local connection");
+
+		// No open waits on the app check where there is nothing to leave out (#1485): with pi2-peer held, a new ordinary
+		// connection opens a conversation of a project with no teams and one of a project whose teams the preview leaves off,
+		// and is sent their entries, the check never started for it; an entry with a slot is then sent it without the slot
+		// while its check is held.
+		const { id: flatProject } = await itsMac.call("projects.create", { folder: null });
+		const flatAgent = (await itsMac.call("projects.addAgent", { projectId: flatProject, template: "forge" })).id as string;
+		const { id: flatChat } = await itsMac.call("conversation.create", { agentId: flatAgent });
+		const { id: offChat } = await itsMac.call("conversation.create", { agentId: forge });
+		assert.equal((await itsMac.call("teams.list")).preview, false, "the preview off");
+		for (const chat of [flatChat, offChat]) {
+			await itsMac.call("conversation.open", { id: chat });
+			await itsMac.call("submit", { id: chat, text: "Hello" });
+			await itsMac.until("its answer", () => itsMac.conversations.get(chat)?.items.some((item: any) => item.kind === "assistant") && !itsMac.conversations.get(chat).state.busy);
+		}
+		writeFileSync(notTheApp, "");
+		writeFileSync(peerHeld, "");
+		const cold = await EngineClient.connect(child!, teamsHome);
+		try {
+			const askedBefore = timesAsked();
+			for (const chat of [flatChat, offChat]) {
+				assert.deepEqual(await cold.call("conversation.open", { id: chat }), {});
+				const items = await cold.until("its entries", () => cold.conversations.get(chat)?.items.length > 0 && cold.conversations.get(chat).items);
+				const kinds = items.map((item: any) => item.kind);
+				assert.ok(kinds.includes("user") && kinds.includes("assistant"), kinds.join(", "));
+			}
+			assert.equal(timesAsked(), askedBefore, "pi2-peer never asked for an open with nothing to leave out");
+			await cold.call("conversation.open", { id: teamChat });
+			const held = await cold.until("the team result, the check held", () => cold.conversations.get(teamChat)?.items.find((item: any) => item.kind === "tool" && item.name === "team"));
+			assert.equal(held.details, null, "while the check is held, the entry goes without its slot");
+			await until("the check asked", () => timesAsked() > askedBefore || undefined, { over: ended });
+			assert.equal(timesAsked(), askedBefore + 1, "the check asked once, for the entry with a slot");
+		} finally {
+			cold.close();
+			rmSync(peerHeld, { force: true });
+			rmSync(notTheApp, { force: true });
+		}
+		step("teams from a phone: an ordinary connection's open of a conversation with nothing to leave out never waits on the app check; an entry with a slot goes without it while the check is held");
+
+		// An older part (#1485): a team result, then more results than the first part holds, so that the team result is sent in
+		// a `conversation.older` part: to the phone when it asks for it (`tail`), and to an ordinary connection after the first
+		// part, each without the slot; the first list of each a reset.
+		const { id: pagedChat } = await itsMac.call("conversation.create", { model: { provider: "demo", modelId: "demo-1" } });
+		await itsMac.call("conversation.open", { id: pagedChat });
+		// Two answers: a part never begins with a tool result, so the team result is in an answer before the many results.
+		await itsMac.call("submit", { id: pagedChat, text: "/tool team {}" });
+		await itsMac.until("the team result", () => itsMac.conversations.get(pagedChat)?.items.some((item: any) => item.name === "team") && !itsMac.conversations.get(pagedChat).state.busy);
+		const calls = Array.from({ length: FIRST_COUNT + 5 }, () => ({ name: "bulk", arguments: {} }));
+		await itsMac.call("submit", { id: pagedChat, text: `/tools ${JSON.stringify(calls)}` });
+		await itsMac.until("the results", () => itsMac.conversations.get(pagedChat)?.items.filter((item: any) => item.name === "bulk").length === FIRST_COUNT + 5 && !itsMac.conversations.get(pagedChat).state.busy);
+		const isTeam = (item: any) => item.kind === "tool" && item.name === "team";
+		const phoneLines = () => (third.sessionLines.get(phone.session) ?? []).filter((line: any) => line.id === pagedChat && (line.event === "conversation" || line.event === "conversation.older"));
+		assert.ok("result" in (await phone.ask("conversation.open", { id: pagedChat, newestFirst: true, tail: true })));
+		const phoneFirst = await until("the phone's first part", () => phoneLines().find((line: any) => line.event === "conversation"), { over: ended });
+		assert.ok(phoneFirst.reset === true && !phoneFirst.items.some(isTeam), `the team result is not in the phone's first part: ${JSON.stringify({ items: phoneFirst.items.length, kinds: phoneFirst.items.map((item: any) => item.name ?? item.kind).join(" "), earlier: phoneFirst.earlier, more: phoneFirst.more, lines: phoneLines().length })}`);
+		assert.equal((await phone.ask("conversation.older", { id: pagedChat })).result?.more !== undefined, true);
+		const phoneOlder = await until("the phone's older part", () => phoneLines().find((line: any) => line.event === "conversation.older" && line.items.some(isTeam)), { over: ended });
+		assert.equal(phoneOlder.items.find(isTeam).details, null, "the phone's older part: the entry without the slot");
+		class Collecting extends EngineClient {
+			readonly all: any[] = [];
+			override receive(message: any): void {
+				this.all.push(message);
+				super.receive(message);
+			}
+		}
+		writeFileSync(notTheApp, "");
+		const paging = await Collecting.connect(child!, teamsHome);
+		try {
+			// Sent after the first part, and read from the store when asked for (`tail`), each its own way to older entries.
+			for (const tail of [false, true]) {
+				paging.all.length = 0;
+				await paging.call("conversation.close", { id: pagedChat });
+				await paging.call("conversation.open", { id: pagedChat, newestFirst: true, tail });
+				if (tail) await paging.call("conversation.older", { id: pagedChat });
+				const older = await paging.until("the ordinary connection's older part", () => paging.all.find((line) => line.event === "conversation.older" && line.id === pagedChat && line.items.some(isTeam)));
+				const first = paging.all.find((line) => line.event === "conversation" && line.id === pagedChat);
+				assert.ok(first.reset === true && !first.items.some(isTeam), `the team result is not in its first part (tail ${tail})`);
+				assert.equal(older.items.find(isTeam).details, null, `an ordinary connection's older part: the entry without the slot (tail ${tail})`);
+			}
+			assert.ok(!JSON.stringify(paging.all.filter((line) => line.id === pagedChat)).includes('"h1"'));
+		} finally {
+			paging.close();
+			rmSync(notTheApp, { force: true });
+		}
+		step("teams from a phone: a team result in an older part goes without its slot to the phone, asked for, and to an ordinary connection, sent after the first part");
 
 		// A lead's Start fresh from the phone (piece 3, #1373; iphone.md 4.6): with the conversation and the lead its
 		// confirmation showed, both; refused when the pair changed; a team it may not see (one removed) answered and logged as
@@ -5803,16 +5946,12 @@ try {
 			await sampled;
 			return { reply, took, before, peak };
 		};
-		// Measured as in step 1 (#1030): eight rounds of each (sixteen for the title), alternating which comes first, and the
-		// differences held in the result, which each assertion below takes its own figure of. A task is handed to an item of
-		// its own each round, since an item assigned once takes the same task no further. The path takes the least of its
-		// rounds, as #1219 says below. The task and the title stay on the mean, with the rounds shown in their messages:
-		// with the task's guard out the median passed in one run of two (#1030), so the mean, which read 170 and 209 MB
-		// against the 69 MB bound, is kept; with the title's out, its fault's median (70.5 in the guard-out run of #1030) is
-		// not clearly above the one-text bound.
+		// Measured as in step 1 (#1030): eight rounds of the task and path, alternating which comes first. A task is handed
+		// to an item of its own each round, since an item assigned once takes the same task no further. The path takes the
+		// least of its rounds (#1219); the task takes the mean, which read 170 and 209 MB against the 69 MB bound with its
+		// guard out, where the median passed in one run of two. The title only takes one pair for the time check.
 		const grew = (one: { before: number; peak: number }) => one.peak - one.before;
 		const mean = (values: number[]) => values.reduce((sum, one) => sum + one, 0) / values.length;
-		const median = (values: number[]) => { const sorted = [...values].sort((one, another) => one - another); const middle = sorted.length / 2; return sorted.length % 2 ? sorted[Math.floor(middle)]! : (sorted[middle - 1]! + sorted[middle]!) / 2; };
 		const againstTable = async (what: string, method: string, params: () => Record<string, unknown> | Promise<Record<string, unknown>>, rounds = 8) => {
 			const tableRounds: { reply: any; took: number; before: number; peak: number }[] = [];
 			const sizedRounds: { reply: any; took: number; before: number; peak: number }[] = [];
@@ -5823,7 +5962,7 @@ try {
 				if (!tableFirst) tableRounds.push(await cost(`huge-${what}-table-${round}`, "variables.set", { agentId: "forge", name: "HUGE", value: huge }));
 			}
 			const differences = sizedRounds.map((one, index) => grew(one) - grew(tableRounds[index]!));
-			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), median: median(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
+			return { table: tableRounds[0]!, sized: sizedRounds[0]!, more: mean(differences), least: Math.min(...differences), differences, tableGrowth: mean(tableRounds.map(grew)), rounds };
 		};
 		const hugeItem = (await app.call("work.create", { projectId: made.id, title: "Huge" })).id;
 		let items = 0;
@@ -5851,32 +5990,28 @@ try {
 		// The same in fields the devices' log's summary reads (#940's security read): a refused request is summarized by its
 		// method alone, so nothing cleans, masks or splits the title or the path first. Each field keeps its own bound.
 		// The path, two texts: were the summary made from it, previewedPath would split the whole 66 MiB into its names
-		// and join them again before keeping 120 characters (742 MB and 836 MB in two fault runs of #1030). The title,
-		// one text, as origin/main held it: were the summary made from it, the whole title would be unhidden and masked
-		// before the log clips it to 200 characters, then dropped, so the mean reads only what the process kept: 19 MB
-		// when a title's summary alone is made, 70 and 87 MB when the path's was made too in the same run. For a title
-		// alone it is the time assertion below that fails (2078 ms where the table's refusal took 227). The title takes
-		// sixteen rounds because its reading moves by a whole text in a round: the mean of eight landed on 33 to 35 MB,
-		// half of its bound, in four runs of five.
+		// and join them again before keeping 120 characters (742 MB and 836 MB in two fault runs of #1030). For the title,
+		// RSS swings by two texts either way, and even sixteen rounds can leave the mean above its one-text bound (#1499).
+		// A fresh 320 MB heap instead answers four refusals (256 MB was the lowest clean pass measured), but aborts if
+		// the title is unhidden and masked before clipping, even if the result is dropped and never logged. This does not
+		// detect a smaller or shorter-lived copy that fits under the cap; the timing and log checks below stay in place.
 		const { id: renamed } = (await ask("conversation.create", { model: demo })).result;
-		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: string; method: string; rounds: number; texts: number; measure: "mean" | "median" | "least" })[] = [];
-		for (const [what, method, params, rounds, texts, measure] of [
-			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8, 2, "least"],
-			["title", "conversation.rename", { id: renamed, title: huge }, 16, 1, "mean"],
+		const reads: (Awaited<ReturnType<typeof againstTable>> & { what: "path" | "title"; method: string })[] = [];
+		for (const [what, method, params, rounds] of [
+			["path", "files.preview", { id: renamed, path: "/ŧ".repeat(huge.length / 2) }, 8],
+			["title", "conversation.rename", { id: renamed, title: huge }, 1],
 		] as const)
-			reads.push({ what, method, texts, measure, ...(await againstTable(what, method, () => params, rounds)) });
-		// Both figures are printed before either is checked, so that one run shows what the summary does with both fields.
-		const figureOf = (read: (typeof reads)[number]) => (read.measure === "median" ? read.median : read.measure === "least" ? read.least : read.more);
-		for (const read of reads) console.log(`    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms; the ${read.measure} of its ${read.rounds} rounds grew the engine by ${mb(figureOf(read))} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})`);
+			reads.push({ what, method, ...(await againstTable(what, method, () => params, rounds)) });
+		for (const read of reads) {
+			const timing = `    66 MiB ${read.what}: refused in ${Math.round(read.sized.took)} ms`;
+			console.log(read.what === "path" ? `${timing}; the least of its ${read.rounds} rounds grew the engine by ${mb(read.least)} MB more than the table's refusal (rounds: ${read.differences.map(mb).join(", ")})` : timing);
+		}
 		// The path's own bound, as the typed text's above (#1030): an engine of the test's own, held to the same heap, is
 		// sent the same 66 MiB path four times over, and every round is refused with it still up. Measured on a quiet Mac at
 		// `nice -n 15`, with the summary made for every refused request in `engine/src/remote.ts`'s `deviceRequest` by hand
 		// (the method-only line still logged): refused in ten runs of ten, and the engine ends in ten runs of ten with the
-		// summary made. The title is not held to the heap: made for a refused title alone, the summary is a copy the engine
-		// makes and drops, 19 MB of resident size under its bound (the mean of its rounds above reads it), and at this limit
-		// the engine lives, ten runs of ten: the title keeps the mean of its rounds, and its time assertion is what fails
-		// for that fault, as #1040 said. The title keeps that mean too, asserted where #1060 asserts it: it catches one copy
-		// the heap lets through, as a single 69 MB text made and dropped would pass at 448 MB.
+		// summary made. The title uses a separate engine and a smaller heap: the 448 MB heap let a title-only summary
+		// through in #1060's runs.
 		//
 		// The path's figure is the least of its rounds, where it was the median (#1219). One reading of the engine's resident
 		// size moves by whole texts — the line's own copy still there, or collected, when the next round's start is taken — so
@@ -5890,9 +6025,12 @@ try {
 		// asserted everywhere, is what holds the path to its own copy.
 		const boundedPath = await (await boundedNow()).flood("path", "files.preview", async () => ({ id: await (await boundedNow()).conversation(), path: "/ŧ".repeat(huge.length / 2) }), BOUNDED_ROUNDS);
 		for (const read of reads) {
-			const figure = figureOf(read);
-			memoryOnlySaid(figure <= read.texts * huge.length, `with the engine grown by ${mb(figure)} MB more than the table's refusal of the same line, in the ${read.measure} of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB ${read.what} would show in every round`);
-			if (read.what === "path") assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
+			if (read.what === "path") {
+				memoryOnlySaid(read.least <= 2 * huge.length, `with the engine grown by ${mb(read.least)} MB more than the table's refusal of the same line, in the least of its ${read.rounds} rounds (rounds: ${read.differences.map(mb).join(", ")}) (the table's refusal grew it by ${mb(read.tableGrowth)} MB on average), where the summary reading the ${mb(huge.length)} MB path would show in every round`);
+				assert.deepEqual(boundedPath.answered, Array.from({ length: BOUNDED_ROUNDS }, () => overTheRest), `with an engine of the test's own held to ${BOUNDED_HEAP_MB} MB of heap, ${boundedPath.answered.filter((why) => why !== undefined).length} of its ${BOUNDED_ROUNDS} rounds of the ${mb(huge.length)} MB path were refused with it still up, where the summary reading the path would show in every round and ends it`);
+			} else {
+				await titleUnderHeap(huge, overTheRest);
+			}
 			assert.equal(read.sized.reply.error, overTheRest, `a ${read.what} of 66 MiB is past the rest's count`);
 			assert.ok(read.sized.took <= 2 * read.table.took + 1_000, `in ${Math.round(read.sized.took)} ms, where the same line refused by the table took ${Math.round(read.table.took)} ms`);
 			const entry = (await app.call("devices.log", { device: phone.id })).entries.find((one: any) => one.method === read.method && one.why === overTheRest);
@@ -6763,7 +6901,7 @@ try {
 		// One read at a time for a device, and a read that fails charged for how long it ran (#1363's security read): Kai's
 		// read held in gh, a second of Kai's is refused at once (counted as one); the first, failed after four and a half
 		// seconds (the engine's clock is its own: no time can be handed it), counts 1 + 2 at least.
-		assert.deepEqual([githubFailedPages(1_999), githubFailedPages(2_000), githubFailedPages(4_500), githubFailedPages(1e9)], [0, 1, 2, GITHUB_READS_PER_MINUTE]);
+		assert.deepEqual([githubElapsedPages(1_999), githubElapsedPages(2_000), githubElapsedPages(4_500), githubElapsedPages(1e9)], [0, 1, 2, GITHUB_READS_PER_MINUTE]);
 		const unheld = readFileSync(ghState, "utf8");
 		writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "issue view 3 ", when: "before", name: "kai" } }));
 		const heldRead = askKai("github.show", { projectId: widgets.id, number: 3 });
@@ -6785,6 +6923,213 @@ try {
 		assert.ok(kaiLeft <= 30 - 1 - 1 - 2, `${kaiLeft} left: the held read, the one refused while it ran, and at least 2 for the time the first ran`);
 		assert.equal((await app.call("github.show", { projectId: widgets.id, number: 3 })).item.id, 3, "and the Mac is not counted");
 		step(`from the phone: an issue and a pull request of the project's own repository read whole, masked, unlogged; refused with a repository, an address, a path or arguments beside them, by mailbox, for a project with none, and past ${GITHUB_READS_PER_MINUTE} a minute`);
+
+		const replies: Record<string, unknown> = {};
+		const expected: Record<string, unknown> = {};
+		const checkPhone = (label: string, value: unknown, words: string) => {
+			replies[label] = value;
+			expected[label] = words;
+		};
+
+		// A successful PR read that returns no countable extra pages still spends its time charge. Hold the same gh
+		// stand-in, but use a clock we advance only when it has reached the gate, not a wait for elapsed wall time.
+		{
+			let now = performance.now();
+			const clock = () => now;
+			const reader = "held-success";
+			const release = `${ghState}.release.success`;
+			writeFileSync(ghState, JSON.stringify({ ...JSON.parse(unheld), block: { match: "pr view 7 ", when: "before", name: "success" } }));
+			githubReadCounted(reader, clock());
+			const read = githubShowFor(reader, async () => {
+				const { stdout } = await execFileAsync(ghShim, ["pr", "view", "7", "--repo", "example/widgets", "--json", "number"]);
+				return { pull: JSON.parse(stdout) };
+			}, clock);
+			try {
+				await until("the successful read held in gh", () => existsSync(`${ghState}.blocked.success`));
+				now += 4_500;
+			} finally {
+				writeFileSync(release, "");
+				writeFileSync(ghState, unheld);
+			}
+			assert.deepEqual(await read, { pull: { number: 7 } });
+			for (let left = GITHUB_READS_PER_MINUTE - 3; left > 0; left--) githubReadCounted(reader, clock());
+			let refusal: string | undefined;
+			try {
+				githubReadCounted(reader, clock());
+			} catch (error) {
+				refusal = (error as Error).message;
+			}
+			checkPhone("successful held read spends two extra reads by time", refusal, TOO_MANY_GITHUB_READS);
+		}
+
+		// Without a cached list, work.list propagates a read failure instead of falling back to the last list.
+		const unread = await app.call("projects.create", { folder: realpathSync(mkdtempSync(join(work, "unread-"))), name: "Unread repository" });
+		const setDiagnostic = (command: string, words: string) => {
+			writeFileSync(`${ghState}.diagCommand`, command);
+			writeFileSync(`${ghState}.diag`, words);
+		};
+		const clearDiagnostic = () => {
+			rmSync(`${ghState}.diag`);
+			rmSync(`${ghState}.diagCommand`);
+		};
+		setDiagnostic("issue list", diagnostic);
+		await app.call("github.attach", { projectId: unread.id, repository: "example/unread" });
+		await app.until("the fresh listing's failed read", () => {
+			const listing = app.events.github?.projects?.[unread.id];
+			return listing?.reading === false && listing?.error?.includes(diagnostic);
+		});
+		clearDiagnostic();
+
+		const changeRefused = "GitHub refused this change. Look on the Mac for why.";
+		const listRefused = "GitHub did not give your Mac this list. Look on the Mac for why.";
+		const unknownWords = "pi² could not tell whether GitHub took this change. Look at the repository before trying again.";
+		const addressAndPath = "https://ghe.internal.example/api from /Users/someone/.config/gh/hosts.yml";
+		const diffParams = { projectId: widgets.id, number: 8 };
+		const failedRows = [
+			["github.diff", diffParams, "pr diff", "error connecting to", "GitHub cannot be reached", GITHUB_TROUBLE.unreachable],
+			["github.refresh", { projectId: unread.id }, "issue list", "gh auth login required at", "gh is not signed in to GitHub", GITHUB_TROUBLE.signed_out],
+			["github.merge", diffParams, "pr merge", "GraphQL: a required review is missing at", "GitHub would not merge pull request #8", unknownWords],
+			["github.merge", diffParams, "pr view", "HTTP 403: cannot read at", "GitHub refused it", changeRefused],
+			["github.sendBack", { ...diffParams, reason: "Needs changes." }, "pr comment", "HTTP 403: cannot comment at", "GitHub refused it", unknownWords],
+			["github.attach", { projectId: unread.id, repository: "example/unread" }, "repo view", "HTTP 503 from", "gh cannot reach example/unread", GITHUB_TROUBLE.unclear],
+			["work.list", { projectId: unread.id }, "issue list", "rate limit at", "GitHub's rate limit is reached", GITHUB_TROUBLE.rate_limited],
+			["github.refresh", { projectId: unread.id }, "issue list", "HTTP 403: refresh refused at", "GitHub refused it", listRefused],
+			["work.list", { projectId: unread.id }, "issue list", "HTTP 403: list refused at", "GitHub refused it", listRefused],
+			["work.create", { projectId: widgets.id, title: "File this", text: "For the test." }, "issue create", "HTTP 403: cannot file at", "GitHub refused it", unknownWords],
+			["work.act", { projectId: widgets.id, id: 3, action: "reopen" }, "issue reopen", "HTTP 403: cannot reopen at", "GitHub refused it", unknownWords],
+		] as const;
+		for (const [method, params, command, prefix, macPrefix, words] of failedRows) {
+			const said = `${prefix} ${addressAndPath} (${method}).`;
+			const suffix = prefix.startsWith("gh auth login") ? ". The person can sign in with gh auth login." : prefix.startsWith("rate limit") ? ". Try again later." : "";
+			const macWords = `${macPrefix}: ${said}${suffix}`;
+			setDiagnostic(command, said);
+			try {
+				const from = engineLog.length;
+				const calls = ghCalls().length;
+				const reply = await ask(method, params);
+				checkPhone(`${method}: ${prefix}`, reply.error, words);
+				if (command === "pr view") assert.ok(!ghCalls().slice(calls).some((args) => args[1] === "merge"), "a refusal before the merge never starts its write");
+				if (reply.error === words) {
+					assert.doesNotMatch(JSON.stringify(reply), /ghe\.internal|\/Users\/someone/, method);
+					await until(`${method}'s own diagnostic in engine.log`, () => engineLog.slice(from).includes(macWords));
+					if (deviceLogged(method, params)) {
+						const own = (await app.call("devices.log", { device: phone.id })).entries as DeviceLogEntry[];
+						assert.ok(own.some((entry) => entry.method === method && entry.why === words), `${method}'s log entry matches the reply`);
+					}
+				}
+				await assert.rejects(app.call(method, params), (error: Error) => error.message === macWords, `${method} on the Mac`);
+			} finally {
+				clearDiagnostic();
+			}
+		}
+		const issues = (): { number: number; state: string; comments: unknown[] }[] => JSON.parse(readFileSync(ghState, "utf8")).repos["example/widgets"].issues;
+		const beforeCreate = issues().length;
+		setDiagnostic("issue view", `error connecting to ${addressAndPath} on read-back`);
+		try {
+			const reply = await ask("work.create", { projectId: widgets.id, title: "Filed before its read failed", text: "Once only." });
+			checkPhone("work.create fails while reading back the new issue", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		assert.equal(issues().length, beforeCreate + 1, "the issue was filed exactly once despite the failed reply");
+		const created = issues().at(-1)!;
+		const beforeClose = created.comments.length;
+		setDiagnostic("issue close", `HTTP 403: cannot close at ${addressAndPath}`);
+		try {
+			const reply = await ask("work.act", { projectId: widgets.id, id: created.number, action: "close", as: "done", text: "Finished once." });
+			checkPhone("work.act posts a comment before a later step is refused", reply.error, unknownWords);
+		} finally {
+			clearDiagnostic();
+		}
+		const partlyClosed = issues().at(-1)!;
+		assert.equal(partlyClosed.comments.length, beforeClose + 1, "the comment was posted once");
+		assert.equal(partlyClosed.state, "OPEN", "but the issue was not closed");
+
+		const demoWorker = { provider: "demo", modelId: "demo-1" };
+		const worker = await app.call("projects.addAgent", { projectId: widgets.id, agent: { name: "Worktree check", access: "full", model: demoWorker } });
+		const assign = { projectId: widgets.id, id: created.number, action: "assign", agentId: worker.id, worktree: "main" };
+		const worktreeWords = "No worktree could be made for the sub-chat, so nothing was handed over. Look on the Mac for why.";
+		const worktreeReply = await ask("work.act", assign);
+		checkPhone("work.act cannot make a worktree", worktreeReply.error, worktreeWords);
+		await assert.rejects(app.call("work.act", assign), (error: Error) => error.message.startsWith("No worktree could be made for the sub-chat, so nothing was handed over: ") && error.message.includes(repoFolder));
+		assert.deepEqual(await byMailbox(phone, "work.act", assign), ["refused", ONLY_ON_THE_MAC], "assign is not a mailbox row");
+		if (worktreeReply.error === worktreeWords) {
+			assert.ok((await logOf(phone.id)).some((entry) => entry.method === "work.act" && entry.why === worktreeWords), "the devices' log keeps the fixed worktree refusal");
+			assert.ok((await ask("devices.selfLog")).result.entries.some((entry: DeviceLogEntry) => entry.method === "work.act" && entry.why === worktreeWords), "the phone's copy keeps the same fixed refusal");
+		}
+
+		// Old log entries may still have what gh or git said. Exact fixed words survive, not a prefix with more text.
+		const legacy = { at: 1, device: phone.id, path: "relay" as const, presence: true, outcome: "failed" as const, summary: "Old GitHub failure" };
+		const reasons = toldTheDevice([
+			{ ...legacy, method: "github.merge", why: `GitHub refused it: ${addressAndPath}` },
+			{ ...legacy, method: "work.act", why: `${worktreeWords} ${addressAndPath}` },
+			{ ...legacy, method: "github.sendBack", why: unknownWords },
+			{ ...legacy, method: "work.create", outcome: "done" },
+			{ ...legacy, method: "work.act", outcome: "refused", why: TOO_MANY_LOGGED },
+		]).map((entry) => entry.why);
+		checkPhone("old GitHub log entry", reasons[0], "Look on the Mac for why.");
+		checkPhone("old log entry mimicking a fixed refusal", reasons[1], "Look on the Mac for why.");
+		assert.deepEqual(reasons.slice(2, 4), [unknownWords, undefined], "exact fixed words and absent reasons are left alone");
+		checkPhone("a refused entry keeps the engine's own reason", reasons[4], TOO_MANY_LOGGED);
+
+		const invalidJson = `${addressAndPath} is not JSON`;
+		writeFileSync(`${ghState}.stdout`, invalidJson);
+		try {
+			const params = { projectId: unread.id };
+			const reply = await ask("github.refresh", params);
+			checkPhone("github.refresh with malformed JSON", reply.error, GITHUB_TROUBLE.unclear);
+			if (reply.error === GITHUB_TROUBLE.unclear) assert.doesNotMatch(JSON.stringify(reply), /ghe\.internal|\/Users\/someone/);
+			await assert.rejects(app.call("github.refresh", params), /JSON/);
+		} finally {
+			rmSync(`${ghState}.stdout`);
+		}
+		for (const [number, phoneWords, macWords] of [
+			[9, "This pull request is closed. It cannot be merged.", "Pull request #9 is closed, so it cannot be merged."],
+			[10, "This pull request conflicts with its base branch. Resolve the conflicts before merging.", "Pull request #10 cannot be merged: it conflicts with example-base."],
+		] as const) {
+			const params = { ...diffParams, number };
+			checkPhone(`merge #${number}`, (await ask("github.merge", params)).error, phoneWords);
+			await assert.rejects(app.call("github.merge", params), (error: Error) => error.message === macWords);
+		}
+		assert.deepEqual((await ask("github.merge", { ...diffParams, number: 7 })).result, {}, "a pull request already merged still succeeds");
+
+		// A write whose outcome is unknown calls for looking, not retrying. Settling it succeeds even when its
+		// background refresh fails. That failure reaches the phone in the listing alone, in fixed words.
+		const sendBack = { ...diffParams, reason: "Still needs changes." };
+		const connectionReset = `connection reset at ${addressAndPath}`;
+		setDiagnostic("pr comment", connectionReset);
+		const unknownFrom = engineLog.length;
+		const uncertain = await ask("github.sendBack", sendBack);
+		checkPhone("an uncertain write", uncertain.error, unknownWords);
+		if (uncertain.error === unknownWords) await until("engine.log keeps the uncertain write's original failure", () => engineLog.slice(unknownFrom).includes(connectionReset));
+		const { unknown } = await app.call("github.unknown", { projectId: widgets.id });
+		const intent = unknown.find((write: { summary: string }) => write.summary === "sending back pull request #8")?.intent;
+		assert.equal(typeof intent, "string", "the uncertain write is still offered for settlement");
+		clearDiagnostic();
+		const afterSettle = `gh auth login required at ${addressAndPath} (after github.settle)`;
+		setDiagnostic("issue list", afterSettle);
+		const settleFrom = remote.sessionLines.get(session)!.length;
+		assert.deepEqual((await ask("github.settle", { projectId: widgets.id, intent, happened: false })).result, {});
+		await app.until("the Mac keeps the failed refresh after settling", () => app.events.github?.projects?.[widgets.id]?.error?.includes(afterSettle));
+		await until("engine.log keeps the failed refresh after settling", () => engineLog.includes(`gh is not signed in to GitHub: ${afterSettle}. The person can sign in with gh auth login.`));
+		const settledEvent = await until("the phone's listing after settling", () => remote.sessionLines.get(session)!.slice(settleFrom).findLast((line) =>
+			line.event === "github" && line.projects?.[widgets.id]?.reading === false && line.projects[widgets.id].state === "signed_out",
+		));
+		checkPhone("github.settle's refresh event", settledEvent.projects[widgets.id].error, GITHUB_TROUBLE.signed_out);
+		assert.doesNotMatch(JSON.stringify(remote.sessionLines.get(session)!.slice(settleFrom)), /ghe\.internal|\/Users\/someone/);
+		clearDiagnostic();
+
+		// The repository check is a read. Refusing the local attachment must not sound like an uncertain GitHub write.
+		const local = await app.call("projects.create", { folder: realpathSync(mkdtempSync(join(work, "attach-"))), name: "Work before attaching" });
+		const title = "Left open in pi²";
+		const left = await app.call("work.create", { projectId: local.id, title });
+		const attach = { projectId: local.id, repository: "example/widgets" };
+		const openWork = `Close or move this project's open work first: #${left.id} “${title}”.`;
+		checkPhone("github.attach refuses open local work after checking the repository", (await ask("github.attach", attach)).error, openWork);
+		await assert.rejects(app.call("github.attach", attach), (error: Error) => error.message === openWork);
+
+		assert.deepEqual(replies, expected, "device GitHub replies, by row and kind");
+		step(`fixed device GitHub replies: ${Object.keys(expected).length} cases; the Mac keeps gh's words`);
 
 		// B. The default model for new agents: one the Mac offers now, or the model used last; logged, never notified.
 		eachRow.push(["settings.setAgentDefault", { model: null }]);

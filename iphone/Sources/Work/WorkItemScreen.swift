@@ -81,6 +81,7 @@ struct WorkItemScreen: View {
                     Text(listing.onGitHub ? "Issue #\(itemID) is no longer in the list." : "This piece of work is no longer in the list.")
                 }
             } actions: {
+                if unread != nil { tryAgain }
                 if placement == .screen {
                     Button("All Work") { dismiss() }
                         .buttonStyle(.bordered)
@@ -143,6 +144,7 @@ struct WorkItemScreen: View {
                 if listed.partial, let unread {
                     Label(Self.unreadWords(unread), systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.secondary)
+                    tryAgain
                 } else if listed.partial {
                     Label("Reading its text and comments from GitHub…", systemImage: "arrow.down.circle")
                         .foregroundStyle(.secondary)
@@ -347,16 +349,23 @@ struct WorkItemScreen: View {
         }
     }
 
+    private var tryAgain: some View {
+        Button("Try again") { Task { await fill(retry: true) } }
+            .buttonStyle(.bordered)
+            .disabled(filling == WorkWholeReads.key(project: project.id, item: itemID) || !live)
+    }
+
     /// Reads an issue whole when the list holds less of it than this screen shows (`github.show`), once the client is on
     /// the channel. What the list knows shows meanwhile; if the Mac will not read it, the screen says so where the text
-    /// would be.
-    private func fill() async {
+    /// would be, with a chance to ask again.
+    private func fill(retry: Bool = false) async {
         let (projectID, item) = (project.id, itemID)
         let key = WorkWholeReads.key(project: projectID, item: item)
-        guard Self.wantsWholeRead(listing, itemID: item, live: live), filling != key, unread == nil else { return }
+        guard Self.wantsWholeRead(listing, itemID: item, live: live), filling != key,
+              let request = reads.request(project: projectID, item: item, retry: retry) else { return }
         filling = key
         defer { if filling == key { filling = nil } }
-        let words = await WorkRequests.show(session.engine, project: projectID, number: item)
+        let words = await request(session.engine)
         // A read cancelled (the screen left, or shown for another item) leaves nothing, as the pull request page's does.
         reads.took(words, project: projectID, item: item, cancelled: Task.isCancelled)
     }
@@ -373,7 +382,7 @@ struct WorkItemScreen: View {
     /// What the screen says where an issue's text would be when the Mac did not read it whole for the phone, with the
     /// engine's words: GitHub out of reach, an issue it does not have, or a phone that asked for more than 30 in a minute.
     static func unreadWords(_ refusal: String) -> String {
-        "Its text and comments were not read for this iPhone. Your Mac answered: “\(refusal.trimmingCharacters(in: .whitespacesAndNewlines))” Open it again to try again, or read it on GitHub or on your Mac."
+        "Its text and comments were not read for this iPhone. Your Mac answered: “\(refusal.trimmingCharacters(in: .whitespacesAndNewlines))” You can also read it on GitHub or on your Mac."
     }
 
     #if DEBUG

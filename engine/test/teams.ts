@@ -1590,6 +1590,12 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	await pinTeamIn(commitOver(underGone), "p1", 62, { teamId: T2 });
 	await pinTeamIn(commitOver(underGone), "p1", 63, { parentId: 50 });
 	assert.deepEqual([pinsOf(underGone)["62"], pinsOf(underGone)["63"]], [undefined, T2], "none under a removed team; a sub-chat keeps its parent's lineage as stored");
+	// A paused team is live (it keeps its standing and resumes): a conversation made in it is pinned, as one under it is.
+	const paused = copyOf(draft);
+	paused.get(Teams).projects.p1.teams[T1].paused = { at: 70, by: "person" };
+	await pinTeamIn(commitOver(paused), "p1", 65, { teamId: T1 });
+	await pinTeamIn(commitOver(paused), "p1", 66, { teamId: T2 });
+	assert.deepEqual([pinsOf(paused)["65"], pinsOf(paused)["66"]], [T1, T2], "a paused team, and one under it, pinned");
 	for (const placement of [{}, { teamId: T2, parentId: 50 }, { parentId: "50" }, { teamId: 5 }, null]) {
 		await assert.rejects(pinTeamIn(tx, "p1", 64, placement as never), { message: "A conversation's team is pinned from exactly { teamId } or { parentId }." }, JSON.stringify(placement));
 	}
@@ -2230,6 +2236,37 @@ FEATURES.push((host) => {
 		assert.equal(orchestratorOf(), orchestratorBefore, "the roles as they were");
 		assert.ok(app.events.agents.agents.some((one: any) => one.id === forge), "the agent kept");
 		step("standing that cannot be read: projects.setOrchestrator and agents.delete refused in fixed words, nothing changed");
+
+		// The pin of a paused team's member, and of a removed team's (#1485's read): a paused team is live, so a conversation
+		// made of its member, and a fork of it, are pinned to it; one of a removed team's member is pinned to nothing.
+		const webTeam = (extra: Record<string, unknown>) => ({ id: web, projectId: made.id, lead: scout, above: made.id, conversation: null, earlier: [], list: "own", withoutAsking: allOn(), madeBy: { kind: "person" }, createdAt: 2, updatedAt: 2, ...extra });
+		const restartWith = async (projectTeams: Record<string, unknown>) => {
+			app.close();
+			await stop(engine!);
+			storeTeams({ preview: { on: true, at: 1 }, projects: { [made.id]: projectTeams } }, seamsHome);
+			app = await start();
+			await app.until("the projects", () => app.events.projects?.projects?.length);
+		};
+		const pinsHere = () => JSON.parse(storedText("pi2.teams", seamsHome)!).projects[made.id].conversationTeams ?? {};
+		await restartWith({ teams: { [web]: webTeam({ paused: { at: 3, by: "person" } }) }, members: { [scout]: web, [forge]: web }, news: {} });
+		const { id: ofPaused } = await app.call("conversation.create", { agentId: forge });
+		await app.call("conversation.open", { id: ofPaused });
+		await app.answer(ofPaused, "Hello");
+		const { id: pausedFork } = await app.call("conversation.fork", { id: ofPaused, entryId: app.conversations.get(ofPaused).items.at(-1).id });
+		assert.deepEqual(pinsHere(), { [ofPaused]: web, [pausedFork]: web }, "a paused team's member: made and forked, each pinned");
+		await restartWith({ teams: { [web]: webTeam({ removedAt: 3 }) }, members: { [forge]: web }, news: {} });
+		const { id: ofRemoved } = await app.call("conversation.create", { agentId: forge });
+		assert.equal(Object.hasOwn(pinsHere(), String(ofRemoved)), false, "a removed team's member: none");
+		step("a conversation of a paused team's member, made or forked, is pinned to it; one of a removed team's member is not");
+
+		// Membership that cannot be read beside rows that can (#1485's read): the conversation is made, pinned to nothing.
+		for (const members of [null, undefined]) {
+			await restartWith({ teams: { [web]: webTeam({}) }, ...(members === undefined ? {} : { members }), news: {} });
+			const { id: unread } = await app.call("conversation.create", { agentId: forge });
+			assert.equal(typeof unread, "number", `members ${String(members)}: made`);
+			assert.equal(Object.hasOwn(pinsHere(), String(unread)), false, `members ${String(members)}: pinned to nothing`);
+		}
+		step("a conversation made where the team's membership cannot be read is made, pinned to nothing");
 	} finally {
 		app.close();
 		if (engine !== undefined) await stop(engine);
