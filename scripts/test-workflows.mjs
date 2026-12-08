@@ -3009,6 +3009,44 @@ for (const [what, workflow, change, expect] of [
 	});
 }
 
+/** The iPhone job's tests and its Release build, made beside them (#1434): one step whose whole run is
+ * `scripts/iphone-sim test ci --with-release-build`, on one line, so that its status is the step's, and no
+ * `continue-on-error`. Without the flag the Release build would not be made; with anything after the command, or the
+ * step let fail, a failure of either would not fail the job. */
+function iphoneTestStepFaults(text) {
+	const j = jobs(text).get('iphone');
+	if (!j) return ['ci.yml: there is no job iphone'];
+	const own = step => step.split('\n').filter(line => !/^\s*#/.test(line));
+	const found = steps(j).filter(step => own(step).some(line => /scripts\/iphone-sim\s+test\b/.test(line)));
+	if (found.length !== 1) return [`ci.yml: the job iphone has ${found.length} steps that run scripts/iphone-sim test, where it should have one`];
+	const lines = own(found[0]);
+	const faults = [];
+	const run = lines.find(line => /^\s*(- )?run:/.test(line));
+	const command = run ? value(run.replace(/^\s*(- )?run:/, '')) : '';
+	if (command !== 'scripts/iphone-sim test ci --with-release-build') faults.push(`ci.yml: the iPhone job's test step runs "${command}", not exactly "scripts/iphone-sim test ci --with-release-build" on its line, so the Release build may not be made or a failure may not fail the step`);
+	if (lines.some(line => /^\s*(- )?continue-on-error:/.test(line))) faults.push("ci.yml: the iPhone job's test step has continue-on-error, so a failure of the tests or of the Release build would not fail the job");
+	return faults;
+}
+
+test("the iPhone job's tests and Release build: one step, its status the job's (#1434)", () => {
+	assert.deepEqual(iphoneTestStepFaults(read('ci.yml')), []);
+});
+
+for (const [what, change, expect] of [
+	['the flag gone', text => text.replace(/ --with-release-build$/m, ''), /runs "scripts\/iphone-sim test ci", not exactly/],
+	['its status ignored', text => text.replace(/--with-release-build$/m, '--with-release-build || true'), /runs "scripts\/iphone-sim test ci --with-release-build \|\| true"/],
+	['a block that ends well whatever it ran', text => text.replace(/run: scripts\/iphone-sim test ci --with-release-build$/m, 'run: |\n          scripts/iphone-sim test ci --with-release-build\n          exit 0'), /runs "\|", not exactly/],
+	['the step let fail', text => text.replace(/^( {6}- name: Unit tests, and the Release build beside them\n)/m, (_, name) => `${name}        continue-on-error: true\n`), /has continue-on-error/],
+]) {
+	test(`the iPhone job's test step, planted: ${what} (#1434)`, () => {
+		const original = read('ci.yml');
+		const text = change(original);
+		assert.notEqual(text, original, 'the plant no longer applies');
+		const found = iphoneTestStepFaults(text);
+		assert.ok(found.some(fault => expect.test(fault)), found.join('\n') || 'nothing');
+	});
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Where ci.yml's macOS jobs run (#1041, #1235). Every `runs-on` that reads a variable is evaluated as GitHub would, over
 // every combination of what it reads, and held to the rule: a job goes to the owner's runner only on attempt 1 of a pull

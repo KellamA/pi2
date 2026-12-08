@@ -52,7 +52,7 @@ import type { Socket } from "node:net";
 import { join } from "node:path";
 import { allowsHiddenApproval, type DevicePath, deviceLogged, deviceMay, devicePlacement, forTheHelper, hiddenFromThePhone, ONLY_ON_THE_MAC, OPEN_WITH_FACE_ID, typedRefusal } from "./answers.ts";
 import { isPicture } from "./attachments.ts";
-import { deviceSideChatRefusal, isOpenSideChatId } from "./sidechat.ts";
+import { deviceSideChatAllowed, deviceSideChatRefusal, isLegacySideChatId, isOpenSideChatId } from "./sidechat.ts";
 import { availableModels, deviceDefaultRefusal, MODEL_NOT_OFFERED } from "./settingsrequests.ts";
 import { GhError, GhOutputError, MergeBlocked, trackGithubWrites, UnknownWrite } from "./github.ts";
 import { AssignmentWorktreeError } from "./work.ts";
@@ -1096,20 +1096,26 @@ function hideSideChatLimits(fields: Record<string, unknown>): void {
 	fields.notices = fields.notices.flatMap((notice: unknown) => {
 		const one = recordOf(notice);
 		if (typeof one?.id !== "string" || !Array.isArray(one.runs)) return [];
-		const visible = deviceLimitNotice(one as LimitNotice, isOpenSideChatId);
+		const visible = deviceLimitNotice(one as LimitNotice, hideSideChatId);
 		return visible === undefined ? [] : [visible];
 	});
 }
 
+function hideLegacySideChatArchive(fields: Record<string, unknown>): void {
+	if (Array.isArray(fields.archived)) fields.archived = fields.archived.filter((row: unknown) => !isLegacySideChatId(recordOf(row)?.id));
+}
+
+const hideSideChatId = (id: unknown) => isOpenSideChatId(id) || isLegacySideChatId(id);
+
 function hideSideChatBranches(fields: Record<string, unknown>): void {
 	const conversations = recordOf(fields.conversations);
 	if (conversations === undefined) return;
-	for (const id of Object.keys(conversations)) if (isOpenSideChatId(Number(id))) delete conversations[id];
+	for (const id of Object.keys(conversations)) if (hideSideChatId(Number(id))) delete conversations[id];
 }
 
 function hideSideChatRecovery(fields: Record<string, unknown>): void {
 	const recovery = recordOf(fields.recovery);
-	if (Array.isArray(recovery?.conversations)) recovery.conversations = recovery.conversations.filter((row: unknown) => !isOpenSideChatId(recordOf(row)?.id));
+	if (Array.isArray(recovery?.conversations)) recovery.conversations = recovery.conversations.filter((row: unknown) => !hideSideChatId(recordOf(row)?.id));
 }
 
 /** When a line could not be made fit for a device, said in engine.log at most once a minute. */
@@ -1139,6 +1145,7 @@ export function forDevice(line: string): string | null {
 			// What teams add to a transcript's entries, each slot only through its piece's registration (#1485).
 			if (fields.event === "conversation" || fields.event === "conversation.older") entryPartsForDevice(fields);
 			if (fields.event === "providers") endpointsByName(fields);
+			else if (fields.event === "library") hideLegacySideChatArchive(fields);
 			else if (fields.event === "limits") hideSideChatLimits(fields);
 			else if (fields.event === "branches") hideSideChatBranches(fields);
 			else if (fields.event === "recovery") hideSideChatRecovery(fields);
@@ -1716,7 +1723,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	// A typed text over 1 MB first (#924), and any other text over its bound (#940), measured in place: nothing below
 	// reads or copies it before it is refused.
 	const tooLong = typedRefusal(method, params as Params);
-	const gate = { path, approvalSwitch, approvalHidden };
+	const gate = {
+		path, approvalSwitch, approvalHidden,
+		sideChatModel: (given: Params) => isOpenSideChatId(given.id) && !isLegacySideChatId(given.id) && deviceSideChatAllowed("conversation.configure", given, path),
+	};
 	const answer = tooLong === null ? deviceMay(method, params as Params, gate) : "no";
 	// The log's own names (a pairing, an offer of a Face ID key) are the engine's to write: a device's are "unknown" (#786).
 	// A request refused for its text is summarized by its method alone: a summary reads the title, path or folder it
@@ -1748,8 +1758,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		return true;
 	};
 	if (refuseGone()) return "refused";
-	// An absent conversation and an open side chat look alike on both paths and in the device's log.
-	const unavailable = await deviceSideChatRefusal(method, params as Params, () => deviceHolds(deviceId) === null);
+	// A side chat the device cannot reach looks absent on both paths and in the device's log.
+	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null);
 	if (refuseGone()) return "refused";
 	if (unavailable !== undefined) {
 		answerOnce({ error: unavailable });
@@ -1777,15 +1787,6 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 	}
 	const logged = deviceLogged(method, params as Params);
-	const summary = requestSummary();
-	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
-	const widens = answer === "face";
-	const writeLog = (outcome: "done" | "failed", why?: string) =>
-		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
-			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
-		);
-	// deviceHolds just checked that the device is still paired.
-	const device = pairedDevice(deviceId)!;
 	// No more than LOGGED_PER_MINUTE requests the log records, a minute (#1088).
 	if (logged) {
 		if (!loggedRoom(deviceId)) {
@@ -1795,6 +1796,25 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 		loggedSpent(deviceId);
 	}
+	const sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
+	if (sideChat && method === "conversation.configure" && params.model !== undefined) {
+		const unoffered = await modelRefusal(deviceId, params);
+		if (refuseGone()) return "refused";
+		if (unoffered !== undefined) {
+			answerOnce({ error: unoffered });
+			record("refused", unoffered);
+			return "refused";
+		}
+	}
+	const summary = logged ? summarize(requestLogged(method), params, sideChat || method === "sideChat.open") : "";
+	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
+	const widens = answer === "face";
+	const writeLog = (outcome: "done" | "failed", why?: string) =>
+		logDevice({ device: deviceId, path, method, summary, presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
+			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
+		);
+	// deviceHolds just checked that the device is still paired.
+	const device = pairedDevice(deviceId)!;
 	// Tell me when it answers (7): waited for from before the run the message starts, which may end before it is answered.
 	const conversation = (params as Params).id;
 	const tellMe = method === "submit" && (params as Params).tellWhenAnswered === true && typeof conversation === "number";
