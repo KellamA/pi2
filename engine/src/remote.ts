@@ -58,7 +58,10 @@ import { GhError, GhOutputError, MergeBlocked, trackGithubWrites, UnknownWrite }
 import { AssignmentWorktreeError } from "./work.ts";
 import { type Client, clients, send, type Wire } from "./clients.ts";
 import {
+	askWidening,
 	checkRequestItem,
+	completeWidening,
+	INTENT_NOT_SAVED,
 	ITEM_TAKEN_BEFORE,
 	ItemNotYet,
 	maskKeys,
@@ -794,9 +797,7 @@ async function mailboxIn(current: Helper, params: Params): Promise<{ taken: true
 	let outcome: "done" | "failed" | "refused";
 	let why: string | undefined;
 	try {
-		// What a live session's request does, the same function: its table on the path, the log (on disk first when it
-		// widens), and the person notified of a widening request (4.4). It checks the device again, with nothing awaited
-		// before the handler: one revoked or suspended, or remote access turned off, while the nonce was stored is refused (#1088).
+		// Both paths check the device again after any wait in admission, including the intent commit (4.4, #1088).
 		outcome = await deviceRequest(device, "mailbox", client, method, given, (body) => {
 			why = typeof body.error === "string" ? body.error : undefined;
 		});
@@ -1721,8 +1722,8 @@ function withPicture(out: string, data: string): string {
 /**
  * A device's request once the device is known, on either path: a live session's line (`deviceLine`) or an item from the
  * mailbox that `checkRequestItem` passed (`mailboxIn`). Checked against the device's table on its path, handled as from
- * the app, logged under the log's own rule for a device's names (#786), on disk before it is answered when it widens
- * (4.4), and the person notified of a widening request, done or tried (4.2, 4.4, 4.5). Both paths call this, so that no
+ * the app, logged under the log's own rule for a device's names (#786), with intent on disk before a widening handler
+ * runs (4.4), and the person notified of a widening request, done or tried. Both paths call this, so that no
  * duty is kept on one alone (#921's security read). `reply` is given the result or the refusal; the outcome is
  * returned. One answer per id (#905): a fault in a step after the answer sends nothing more, and the devices' log keeps
  * the request as done. What throws here before the answer (a fault of the engine's) is the caller's to catch, with
@@ -1814,7 +1815,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 		loggedSpent(deviceId);
 	}
-	const sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
+	let sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
 	let refundReset: (() => void) | undefined;
 	if (sideChat && method === "conversation.reset") {
 		try {
@@ -1835,17 +1836,47 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			return "refused";
 		}
 	}
+	const widens = answer === "face";
+	let intent: string | undefined;
+	const logFailed = (error: unknown) => log("devices: the log could not be written:", error instanceof Error ? error.message : error);
+	if (widens) {
+		try {
+			intent = await askWidening({ device: deviceId, path, method, summary: requestSummary, presence: true });
+		} catch (error) {
+			logFailed(error);
+			answerOnce({ error: INTENT_NOT_SAVED });
+			return "refused";
+		}
+		// While the commit waited, both the target's visibility and the caller's standing may have changed.
+		const stillHere = () => deviceHolds(deviceId) ??
+			(path !== "mailbox" && !sessions.has(client.device!.session) ? OPEN_WITH_FACE_ID : null);
+		const target = stillHere() === null ? await deviceSideChatRefusal(method, params, path, () => stillHere() === null) : undefined;
+		const why = stillHere() ?? target ??
+			(deviceMay(method, params, gate) !== "face" ? (allowsHiddenApproval(method, params, gate) ? hiddenFromThePhone(method, params) : ONLY_ON_THE_MAC) : null) ??
+			(deviceListRefused(method, params) ? unknownListWords(params.list) : undefined);
+		if (why !== undefined) {
+			await completeWidening(intent, "refused", { summary: requestSummary }, why).catch(logFailed);
+			answerOnce({ error: why });
+			return "refused";
+		}
+		sideChat = isOpenSideChatId(params.id) && deviceSideChatAllowed(method, params, path);
+	}
 	// Stopping a follow uses the existing activity's project, not the request's unused projectId.
 	const stopsFollow = logged && method === "pushes.follow" && params.on === false;
 	const follow = stopsFollow ? pushes?.followForLog(deviceId, params.activity) : undefined;
 	const logParams = stopsFollow ? { ...params, projectId: follow?.projectId } : params;
 	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom) : { summary: requestSummary };
-	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
-	const widens = answer === "face";
-	const writeLog = (outcome: "done" | "failed", why?: string) =>
-		logDevice({ device: deviceId, path, method, ...(outcome === "done" && (follow?.stillLive() ?? true) ? words : { summary: requestSummary }), presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
-			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
-		);
+	const writeLog = (outcome: "done" | "failed", why?: string) => {
+		const details = outcome === "done" && (follow?.stillLive() ?? true) ? words : { summary: requestSummary };
+		if (!widens) return logDevice({ device: deviceId, path, method, ...details, presence: true, outcome, why }).catch(logFailed);
+		if (intent === undefined) return; // A fault sending the answer doesn't complete the same intent twice.
+		const id = intent;
+		intent = undefined;
+		// Hand off the notice before committing the outcome; if the engine stops first, recovery still owes it.
+		try { notify("widening", deviceId, details.summary); }
+		catch (error) { log("devices: the widening notice could not be sent:", error); }
+		return completeWidening(id, outcome, details, why).catch(logFailed);
+	};
 	// deviceHolds just checked that the device is still paired.
 	const device = pairedDevice(deviceId)!;
 	// Tell me when it answers (7): waited for from before the run the message starts, which may end before it is answered.
@@ -1864,14 +1895,13 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		refundReset = undefined; // A reset placed or queued counts, even if the answer fails to reach the phone.
 		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
 		const result = Object.hasOwn(ANSWERS_FOR_A_DEVICE, method) ? ANSWERS_FOR_A_DEVICE[method]!(handled) : handled;
-		if (logged) await writeLog("done");
+		if (logged || widens) await writeLog("done");
 		// The rest of the answer is masked as any is; only the bytes the picture check took are left as they are.
 		const picture = PICTURE_ANSWERS.has(method) ? pictureAnswer(result) : undefined;
 		if (picture === undefined) answerOnce({ result });
 		else answerOnce({ result: { mimeType: picture.mimeType } }, picture.data);
 		// The folders offered, as this device was sent them, masked (#1464): what its next choice of one is checked against.
 		if (method === "projects.folders") offeredToDevice(deviceId, foldersSent(result));
-		if (widens) notify("widening", device.id, words.summary);
 		// A fault in a step after the answer, for a test (#905): `PI2_DEVICE_FAULT_AFTER`'s method, asked with the id
 		// "after-answer", throws here so that engine/test/devices.ts meets the one-answer-per-id rule. A development
 		// engine only; a release one ignores it.
@@ -1887,16 +1917,8 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 		const refused = deviceRequestRefusal(method, error, writeAttempt?.started);
 		if (tellMe) pushes?.answerNotWanted(device.id, conversation);
-		if (logged) await writeLog("failed", refused.error);
+		if (logged || widens) await writeLog("failed", refused.error);
 		answerOnce(refused);
-		if (widens) {
-			try {
-				notify("widening", device.id, requestSummary);
-			} catch (again) {
-				// The refusal has gone out: a fault in the notice after it sends nothing more, and is said after the answer.
-				faultAfterAnswer(device.id, path, method, again);
-			}
-		}
 		return "failed";
 	}
 }
