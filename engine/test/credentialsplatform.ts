@@ -1,13 +1,18 @@
-// The file stand-in is selected only off macOS; on a Mac even a direct call cannot create one.
+// Provider credentials and agent variable values: only tests off macOS may use the file stand-ins.
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Credential } from "@earendil-works/pi-ai";
-import { credentialStore, KeychainCredentialStore } from "../src/credentials.ts";
+import { credentialStore, KeychainCredentialStore, KeychainObjects } from "../src/credentials.ts";
 import { testCredentials } from "../src/testcredentials.ts";
+import { variablesAccount } from "../src/variables.ts";
+import { variableEngineArgs, variableObjects, VARIABLE_STORE_FILE } from "./fixtures/variable-store.ts";
+import { aProject, EngineClient, standInApp, stop, testKeychain } from "./patience.ts";
 
-const home = mkdtempSync(join(tmpdir(), "pi2-credential-platform-"));
+const home = realpathSync(mkdtempSync(join(tmpdir(), "pi2-credential-platform-")));
 try {
 	const store = credentialStore(home);
 	if (process.platform === "darwin") {
@@ -35,6 +40,81 @@ try {
 		writeFileSync(join(home, "test-credentials.json"), "broken");
 		await assert.rejects(store.read("test"), SyntaxError, "a broken file is not silently overwritten");
 	}
+	const fixture = new URL("./fixtures/variable-store.ts", import.meta.url);
+	const release = join(home, "release");
+	const copied = join(release, "test", "fixtures", "variable-store.ts");
+	mkdirSync(join(release, "src"), { recursive: true });
+	mkdirSync(join(release, "test", "fixtures"), { recursive: true });
+	copyFileSync(fixture, copied);
+	writeFileSync(join(release, "BUILD"), "test-release\n");
+	const releaseFixture = await import(pathToFileURL(copied).href) as typeof import("./fixtures/variable-store.ts");
+	assert.throws(() => releaseFixture.variableObjects(home), /release BUILD/);
+	const link = join(dirname(home), `pi2-credential-link-${basename(home).slice(-6)}`);
+	symlinkSync(home, link);
+	try {
+		assert.throws(() => variableObjects(link), /private non-symlink test folder/);
+	} finally {
+		rmSync(link);
+	}
+	chmodSync(home, 0o755);
+	try {
+		assert.throws(() => variableObjects(home), /private non-symlink test folder/);
+	} finally {
+		chmodSync(home, 0o700);
+	}
+	if (process.platform !== "linux") assert.throws(() => variableObjects(home), /only on Linux/);
+	console.log("ok  the variable fixture refuses a release BUILD, a symlink or non-private folder, and every platform but Linux");
+
+	const path = join(home, VARIABLE_STORE_FILE);
+	const service = testKeychain(`dev.pi2.credentials.test-variables-platform-${process.pid}`);
+	const env = { ...process.env, PI2_HOME: home, PI2_KEYCHAIN_SERVICE: service, PI2_APP_BUNDLE: standInApp(), PI2_LOGIN_SHELL: "off" };
+	const bare = [fileURLToPath(new URL("../src/main.ts", import.meta.url))];
+	async function withEngine(args: string[], action: (client: EngineClient) => Promise<void>, preload = false): Promise<void> {
+		const child = spawn(process.execPath, args, { env: { ...env, NODE_OPTIONS: preload ? `--import=${fixture.href}` : undefined }, stdio: ["ignore", "ignore", "inherit"] });
+		let client: EngineClient | undefined;
+		try {
+			client = await EngineClient.connect(child, home);
+			await action(client);
+		} finally {
+			client?.close();
+			await stop(child);
+		}
+	}
+
+	let agentId: string;
+	const variable = "VARIABLE_FIXTURE_TOKEN";
+	const value = "fake-fixture-value";
+	const planted = "not JSON: an engine that reads this fixture would fail";
+	writeFileSync(path, planted, { mode: 0o600 });
+	await withEngine(bare, async (client) => {
+		const project = await aProject(client, null, []);
+		agentId = (await client.call("projects.addAgent", { projectId: project.id, agent: { name: "Variable test", access: "full" } })).id;
+		const set = client.call("variables.set", { agentId, name: variable, value });
+		if (process.platform === "linux") await assert.rejects(set, /security/);
+		else await set;
+	}, true);
+	assert.equal(readFileSync(path, "utf8"), planted, "bare main with a preload and a planted file cannot use the fixture");
+	if (process.platform === "linux") {
+		rmSync(path);
+		await withEngine(variableEngineArgs(home), async (client) => {
+			await client.call("variables.set", { agentId, name: variable, value });
+		});
+		assert.equal(statSync(path).mode & 0o777, 0o600);
+	}
+	const objects = process.platform === "linux" ? variableObjects(home) : new KeychainObjects(service);
+	assert.deepEqual(await objects.read(variablesAccount(agentId!)), { [variable]: value });
+	await withEngine(variableEngineArgs(home), async (client) => {
+		const { id } = await client.call("conversation.create", { agentId, model: { provider: "demo", modelId: "demo-1" } });
+		await client.call("conversation.open", { id });
+		await client.call("submit", { id, text: `/bash printf '%s' "$${variable}"` });
+		const result = await client.until("the command's result after restart", () => client.conversations.get(id)?.items.find((item: any) => item.kind === "tool"), 30_000);
+		assert.equal(result.isError, false, result.text);
+		assert.equal(result.text.trim(), value);
+		await client.call("variables.remove", { agentId, name: variable });
+	});
+	assert.equal(await objects.read(variablesAccount(agentId!)), undefined);
+	if (process.platform === "darwin") assert.equal(readFileSync(path, "utf8"), planted);
+	console.log("ok  agent variable values use their selected store to set, read after an engine restart, and delete");
 	console.log("PASS credentialsplatform");
 } finally {
 	rmSync(home, { recursive: true, force: true });
