@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { wakeUpRowFor } from "../src/wakeuprows.ts";
-import { defineWakeKind, type WakeUp } from "../src/wakeups.ts";
+import { Teams, wireWakeupTeam } from "../src/teams.ts";
+import { wakeUpRowFor, wakeViewsIn } from "../src/wakeuprows.ts";
+import { defineWakeKind, Wakeups, type WakeUp } from "../src/wakeups.ts";
+import { Wakes } from "../src/wakes.ts";
+import { projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const mac = { kind: "mac", authenticated: true } as const;
 const device = { kind: "device", seesList: (list: string) => list === "own:visible" } as const;
@@ -81,3 +84,38 @@ eventProjection = tooMany;
 assert.ok(!Object.hasOwn(serializedWork(), "spec"));
 assert.equal(got, 0, "the work array length is bounded before its elements are inspected");
 console.log("ok  wake-up rows pick only the connection's fields and replace device diagnostics");
+
+await withWakeStore(async ({ commit, preview }) => {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	const now = new Date(2026, 11, 8, 12).getTime();
+	wireWakeupTeam(async (id, tx) => tx === undefined ? undefined : (await tx.doc(Wakeups)).items[id]?.team);
+	await commit(async (tx) => {
+		(await tx.doc(Wakes)).woken[ids.current] = [now - 100];
+		(await tx.doc(Wakeups)).items.u1 = { ...commandWake, ...scope };
+		(await tx.doc(Wakeups)).items.u2 = { ...commandWake, ...scope, id: "u2" };
+	});
+	const seen: [number, number | undefined][] = [];
+	const views = () => commit((tx) => wakeViewsIn(tx, now, true, async (got, id, at) => {
+		assert.equal(got, tx);
+		seen.push([id, at]);
+		return id === ids.current ? [{ at: now - 100, automatic: true, wakeups: ["u1", "u2"] }] : [];
+	}));
+	const before = (await views())!;
+	assert.deepEqual(seen, [[ids.root, now], [ids.current, now]], "one scan at one clock for counts, two rows and expiry");
+	assert.deepEqual(before.deviceCounts?.[ids.current], { thisHour: 1, today: 1 });
+	assert.equal(before.next, now - 100 + 3_600_000);
+	const rows = (event: typeof before.device) => event.projects[projectId]?.wakeups as { wokenThisHour: number; spec?: unknown }[] | undefined;
+	assert.deepEqual(rows(before.device)?.map((r) => r.wokenThisHour), [1, 1]);
+	assert.deepEqual(rows(before.device)?.[0]?.spec, { when: "changed", variableCount: 1 });
+	assert.equal(rows(before.socket)?.[0]?.spec, undefined);
+	assert.deepEqual(rows(before.mac)?.[0]?.spec, { command, variables: ["SELECTED"], when: "changed" });
+	await commit(async (tx) => { (await tx.doc(Teams)).projects[projectId]!.teams[scope.team]!.madeBy = { kind: "unknown" } as never; });
+	const after = (await views())!;
+	assert.deepEqual(after.wakes.leadCounts?.[ids.current], { thisHour: 1, today: 1 }, "still counts on the Mac");
+	assert.deepEqual(after.device.projects[projectId]?.teams, [], "the team dropped by the device projection");
+	assert.deepEqual(after.deviceCounts, { [ids.root]: { thisHour: 0, today: 0 } }, "no count key for the dropped row, even if its id resolves");
+	assert.equal(rows(after.device), undefined, "no wake-up of a dropped row either");
+	console.log("ok  rows, counts, visibility and expiry share one committed read");
+});

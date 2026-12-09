@@ -27,7 +27,7 @@ import { addNews, allProjects, type LimitReading, Projects, projectOf } from "./
 import { latestReport, type ReportWake, reportOf, reportWatched, settle, unreadReports, wakeFor } from "./reports.ts";
 import { Library, type Meta } from "./state.ts";
 import { subChatActivity } from "./subchats.ts";
-import { storedProjectTeamsIn, Teams } from "./teams.ts";
+import { STANDING_UNREADABLE, storedProjectTeamsIn, Teams } from "./teams.ts";
 import { testSwitch } from "./testswitches.ts";
 import { type WakeAdmission, wakeAdmissionIn, wakeTargetIn } from "./wakeadmission.ts";
 import { syncWorkForInput } from "./work.ts";
@@ -200,12 +200,25 @@ function putAway(id: number): "archived" | "deleted" | undefined {
 
 /** What the apps are sent: everything a conversation will be woken for, running or arrived, and why it is held. */
 function event() {
+	return wakesEventOf(mirror, Date.now());
+}
+
+/** The cutover supplies the counts only from the same committed read as this document. */
+export function wakesEventOf(doc: WakesDoc, now: number, leadCounts?: Record<string, { thisHour: number; today: number }>) {
 	const items = [
-		...Object.values(mirror.watching).map((watch) => ({ ...shown(watch), state: "running" })),
-		...Object.entries(mirror.arrived).flatMap(([id, list]) => list.map((item) => ({ ...shown({ ...item, conversationId: Number(id), startedAt: item.at }), state: "arrived" }))),
+		...Object.values(doc.watching).map((watch) => ({ ...shown(watch), state: "running" })),
+		...Object.entries(doc.arrived).flatMap(([id, list]) => list.map((item) => ({ ...shown({ ...item, conversationId: Number(id), startedAt: item.at }), state: "arrived" }))),
 	];
-	const held = Object.entries(mirror.held).map(([id, hold]) => ({ conversationId: Number(id), why: hold.why, since: hold.since, until: hold.why === "cap" ? capEnds(Number(id)) : null }));
-	return { event: "wakes", items, held, perHour: WAKES_PER_HOUR };
+	const held = Object.entries(doc.held).map(([id, hold]) => ({ conversationId: Number(id), why: hold.why as string, since: hold.since, until: hold.why === "cap" ? capEnd(recentWakes(doc, id, now)) : null }));
+	if (leadCounts !== undefined) for (const [id, waiting] of Object.entries(doc.arrived)) {
+		const reasons = new Set<string>();
+		for (const { placementHold: hold } of waiting) {
+			if ((hold?.why !== "limit" && hold?.why !== "paused") || reasons.has(hold.why)) continue;
+			reasons.add(hold.why);
+			held.push({ conversationId: Number(id), why: hold.why, since: hold.since, until: hold.until });
+		}
+	}
+	return { event: "wakes", items, held, perHour: WAKES_PER_HOUR, ...(leadCounts === undefined ? {} : { leadCounts }) };
 }
 const shown = (item: { key: string; conversationId: number; kind: WakeKind; ref: string; label: string; startedAt: number; wake?: ReportWake; batch?: string }) => ({
 	key: item.key,
@@ -318,7 +331,8 @@ async function hasTeamRecord(tx: Tx, id: number): Promise<boolean> {
 	const projectId = (await tx.doc(Library)).conversations[String(id)]?.projectId;
 	if (projectId === undefined) return false;
 	try {
-		return (await storedProjectTeamsIn(tx, projectId)).entry !== undefined;
+		const { entry } = await storedProjectTeamsIn(tx, projectId);
+		return entry !== undefined && Object.keys(entry.teams).length !== 0;
 	} catch {
 		// A failed teams read must not erase provenance or reject the person's answer. Placement rechecks.
 		return true;
@@ -338,7 +352,9 @@ export async function arrivedIn(conversationId: number): Promise<void> {
 	if (engine === undefined) return;
 	mirror = copy((await engine.harness().snapshot(Wakes, engine.context())) ?? empty());
 	announce();
-	void deliver(conversationId);
+	void deliver(conversationId, true).catch((error) => {
+		engine?.log(error instanceof Error && error.message === STANDING_UNREADABLE ? STANDING_UNREADABLE : "Could not deliver a wake.");
+	});
 }
 
 /** Wait for a sub-chat's submission to settle, then pass on its result. In memory: `start` picks the watches up again. */
@@ -496,14 +512,14 @@ export function watchedSubChats(conversationId: number): number[] {
 
 // ---- Waking
 
-function deliver(id: number): Promise<void> {
+function deliver(id: number, callerOwnsFailure = false): Promise<void> {
 	if (delivering.has(id)) {
 		again.add(id);
 		return Promise.resolve();
 	}
 	delivering.add(id);
-	return deliverNow(id)
-		.catch((error) => engine?.log("could not wake conversation", id, error instanceof Error ? error.message : error))
+	const delivery = deliverNow(id);
+	return (callerOwnsFailure ? delivery : delivery.catch((error) => engine?.log("could not wake conversation", id, error instanceof Error ? error.message : error)))
 		.finally(() => {
 			delivering.delete(id);
 			if (again.delete(id)) void deliver(id);
@@ -548,8 +564,7 @@ function placementHook({ key }: Arrived) {
 async function wakePath(id: number, legacy: (projectId?: string) => Promise<void>): Promise<void> {
 	if (reservedPlacement?.enabled() && mirror.arrived[String(id)]?.some(placementHook)) return deliverTeamed(id);
 	const meta = engine?.library().conversations[String(id)];
-	if (meta?.parent !== undefined) return legacy();
-	const projectId = meta?.projectId;
+	const projectId = meta?.parent === undefined ? meta?.projectId : undefined;
 	const project = projectId !== undefined && Object.hasOwn(allProjects(), projectId) ? projectId : undefined;
 	if (mirror.arrived[String(id)]?.some((item) => item.placementHold !== undefined) ||
 		(project !== undefined && (teamEntries === undefined || teamEntries.has(project)))) return deliverTeamed(id);
@@ -805,7 +820,8 @@ async function placeIn(tx: Tx, doc: Doc, id: number, handles: Map<number, Conver
 	const data = { items: given.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })) };
 	await syncWorkForInput(tx, conv.id, conversations[target]);
 	// Refused, writing nothing, if a run started meanwhile. Its end looks again.
-	if (running.hasSubmitGates?.()) {
+	const gates = running.hasSubmitGates?.(to, tx);
+	if (gates && await gates) {
 		const inputOrigin = { person: false, wakes: given.map(({ person, confirmed }) => person === true ? { person }
 			: confirmed === undefined ? { person: false } : { person: false, confirmed }) };
 		const marked = inputOrigin.wakes.some(({ person }) => !person) ? { ...data, automatic: true } : data;
@@ -835,7 +851,8 @@ async function steer(id: number, conv: { id: ConversationId; submit(tx: Tx, draf
 		const content = items.map((item) => item.text).join("\n\n---\n\n");
 		const data = { items: items.map((item) => ({ kind: item.kind, ref: item.ref, label: item.label, ended: item.ended })), steered: true };
 		const { conversations } = await tx.doc(Library);
-		const submission = engine!.hasSubmitGates?.() && items.some(({ person }) => person !== true)
+		const gates = engine!.hasSubmitGates?.(id, tx);
+		const submission = gates && await gates && items.some(({ person }) => person !== true)
 			? await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data: { ...data, automatic: true } }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never)
 			: await conv.submit(tx, { type: "input", content, entry: { kind: WAKE_ENTRY, data }, whenBusy: "steer", whenIdle: "reject", requestId: `steer:${id}:${items[0]!.key}` } as never);
 		await syncWorkForInput(tx, conv.id, conversations[String(id)]);

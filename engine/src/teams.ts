@@ -700,6 +700,35 @@ export type TeamRowField = (typeof TEAM_ROW_FIELDS)[number];
 type RowFill = (team: Team) => unknown;
 const parts = new Map<TeamsPart, { read: PartRead; forDevice?: PartForDevice }>();
 const rowFills = new Map<TeamRowField, RowFill>();
+
+export type TeamsViewer = "mac" | "socket" | "device";
+type SnapshotPart = (tx: Tx, viewer: TeamsViewer, projectId: string, row: Readonly<TeamsRow>) => unknown | Promise<unknown>;
+const snapshotParts = new Map<TeamsPart, SnapshotPart>();
+type TeamsReadFor = (connection?: object) => Promise<TeamsEvent | undefined>;
+let readFor: TeamsReadFor | undefined;
+
+/** The recipient-specific stored parts on teams.list. No stored part enters the shared greeting or broadcast. */
+export function wireTeamsReadFor(read: TeamsReadFor): () => void {
+	if (readFor !== undefined) throw wiredAlready("The teams recipient read");
+	readFor = read;
+	return () => { if (readFor === read) readFor = undefined; };
+}
+
+/** A stored part is built for its recipient, after the recipient's tree projection, not from a Mac payload. */
+export function wireTeamsPartIn(name: TeamsPart, read: SnapshotPart): () => void {
+	if (snapshotParts.has(name) || parts.has(name)) throw wiredAlready(`The teams event's part ${name}`);
+	snapshotParts.set(name, read);
+	return () => { if (snapshotParts.get(name) === read) snapshotParts.delete(name); };
+}
+
+type PreviewWrite = { in(tx: Tx, on: boolean): Promise<void>; commit<T>(write: (tx: Tx) => Promise<T>): Promise<T> };
+let previewWrite: PreviewWrite | undefined;
+/** Wrap the preview change in the ticket gate, and invalidate inside the preview's own write. */
+export function wirePreviewWrite(write: PreviewWrite): () => void {
+	if (previewWrite !== undefined) throw wiredAlready("The teams preview write");
+	previewWrite = write;
+	return () => { if (previewWrite === write) previewWrite = undefined; };
+}
 let announce = async (): Promise<void> => {};
 
 /**
@@ -708,7 +737,7 @@ let announce = async (): Promise<void> => {};
  * wired without one. Answers what sends the event again, for when what it reads changes.
  */
 export function wireTeamsPart(name: TeamsPart, read: PartRead, forDevice?: PartForDevice): () => void {
-	if (parts.has(name)) throw wiredAlready(`The teams event's part ${name}`);
+	if (parts.has(name) || snapshotParts.has(name)) throw wiredAlready(`The teams event's part ${name}`);
 	parts.set(name, { read, ...(forDevice === undefined ? {} : { forDevice }) });
 	return () => void announce();
 }
@@ -828,6 +857,30 @@ async function teamsEventOf(view: View): Promise<TeamsEvent> {
 		projects[projectId] = row;
 	}
 	return { event: "teams", preview: true, projects };
+}
+
+/** Used by the client-specific send path. Legacy parts keep their existing projection. */
+export async function teamsEventIn(tx: Tx, viewer: TeamsViewer, withParts = true): Promise<TeamsEvent> {
+	const stored = await storedIn(tx);
+	if (stored?.preview?.on !== true) return previewOff();
+	if (noTeamRecord(stored)) return { event: "teams", preview: true, projects: {} };
+	const view = await viewOf(tx);
+	const event = await teamsEventOf(view);
+	if (viewer === "device") {
+		for (const [id, row] of Object.entries(event.projects)) {
+			const shown = seesIn(view, { team: id }) ? projectRowForDevice(id, row, (target) =>
+				"wakeup" in target ? deviceSees(target) : seesIn(view, target)) : undefined;
+			if (shown === undefined) delete event.projects[id];
+			else event.projects[id] = shown as TeamsRow;
+		}
+	}
+	if (withParts) for (const [projectId, row] of Object.entries(event.projects)) {
+		for (const name of TEAMS_PARTS) {
+			const value = await snapshotParts.get(name)?.(tx, viewer, projectId, row);
+			if (value !== undefined) row[name] = value;
+		}
+	}
+	return event;
 }
 
 // ---- What a paired device may see (15.13; piece 2b)
@@ -1825,10 +1878,11 @@ export const teams: Feature = (host, engine) => {
 		agentDuplicatingIn,
 		handlers: {
 			/** `{}`: exactly the `teams` event's content, for a script that does not read events. */
-			"teams.list": async (params) => {
+			"teams.list": async (params, connection) => {
 				// Parameters given as null are none at both doors (mayanswer.ts, remote.ts), for every request, by their convention.
 				if (Object.keys(params).length > 0) throw new Error(TEAMS_LIST_TAKES_NOTHING);
-				const built = await build();
+				const forThis = readFor === undefined ? undefined : await readFor(connection);
+				const built = forThis === undefined ? await build() : { event: forThis };
 				if (built.unreadable !== undefined) throw new Error(PREVIEW_UNREADABLE);
 				const { event: _, ...content } = built.event;
 				return content;
@@ -1839,7 +1893,8 @@ export const teams: Feature = (host, engine) => {
 				if (Object.keys(params).some((key) => key !== "on")) throw new Error(SET_PREVIEW_TAKES_ON);
 				if (typeof params.on !== "boolean") throw new Error("on must be true or false");
 				const on = params.on;
-				const changed = await engine.harness().commit(async (tx) => {
+				const write = previewWrite;
+				const edit = async (tx: Tx) => {
 					const doc = stored ? ((await tx.doc(Teams)) as TeamsDoc) : emptyTeams();
 					if ((doc.preview?.on === true) === on) return false;
 					// One check of whether the stored teams can be read, from this commit's own documents: on, refused if not, so the
@@ -1858,9 +1913,11 @@ export const teams: Feature = (host, engine) => {
 					// deleted project's, one under a removed team, one that cannot be read) is kept as it is, and is as inactive with the
 					// preview off as it was with it on.
 					if (!on && projects !== undefined && liveLeads(doc, projects)) throw new Error(PREVIEW_STAYS_ON);
+					await write?.in(tx, on);
 					(await writable(tx)).preview = { on, at: Date.now() };
 					return true;
-				}, engine.context());
+				};
+				const changed = write === undefined ? await engine.harness().commit(edit, engine.context()) : await write.commit(edit);
 				if (changed) {
 					await reload();
 					engine.log(`teams preview turned ${on ? "on" : "off"}`);

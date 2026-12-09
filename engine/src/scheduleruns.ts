@@ -48,6 +48,13 @@ const recheckMs = 60_000;
 let retryWakeRuns = false;
 let manualWakeRuns = new Set<string>();
 const wakePrefix = "schedule-wake:";
+const lastWakeHolder = new Map<string, number>();
+const notThePerson = "Only the person can run a lead's schedule now. Nothing was run.";
+
+/** The socket class asks synchronously; the acting transaction still checks the current stamp. */
+export function runsLeadSchedule(id: unknown): boolean {
+	return scheduleLeadGate !== undefined && typeof id === "string" && Object.hasOwn(schedules, id) && schedules[id]?.lead !== undefined;
+}
 const promoted = "This schedule's agent now leads a team: allow this schedule again on its page.";
 const lostLead = "This schedule's agent no longer leads the team it was allowed for: allow this schedule again on its page.";
 class StampMismatch extends Error {}
@@ -57,8 +64,17 @@ async function mismatch(tx: Tx, schedule: Schedule): Promise<string | undefined>
 	return await scheduleLeadGate!(schedule, tx) === schedule.lead ? undefined : schedule.lead === undefined ? promoted : lostLead;
 }
 
+async function hasTeamHistory(tx: Tx, schedule: Schedule): Promise<boolean> {
+	const { agents } = await tx.doc(Agents);
+	const project = agents[scheduleRunsAs(schedule, agents)]?.projectId;
+	if (project === undefined) return false;
+	const { entry } = await storedProjectTeamsIn(tx, project);
+	return entry !== undefined && Object.keys(entry.teams).length !== 0;
+}
+
 async function sameEdit(tx: Tx, current: Schedule, schedule: Schedule, edit: string | undefined) {
-	return JSON.stringify(current) === JSON.stringify(schedule) && (await tx.doc(ScheduleWakeRuns)).edits[schedule.id] === edit;
+	return JSON.stringify(current) === JSON.stringify(schedule) &&
+		((current.lead === undefined && edit === undefined && !await hasTeamHistory(tx, current)) || (await tx.doc(ScheduleWakeRuns)).edits[schedule.id] === edit);
 }
 
 function advance(schedule: Schedule, now: number) {
@@ -68,8 +84,10 @@ function advance(schedule: Schedule, now: number) {
 
 /** Normally reservation and arrival are one commit. When an off-preview team has no retained conversation,
  * keep its reservation unanchored until there is an address or standing can be checked with preview on. */
-async function reserveWake(schedule: Schedule, now: number, edit: string | undefined, recover = false, manual?: Params) {
+async function reserveWake(schedule: Schedule, now: number, edit: string | undefined, recover = false,
+	manual?: { params: Params; provePerson: () => Promise<boolean> }) {
 	const result = await harness.commit(async (tx) => {
+		if (manual !== undefined && !await manual.provePerson()) throw new Error(notThePerson);
 		const current = (await tx.doc(Schedules)).schedules[schedule.id];
 		if (manual !== undefined && current?.holdReason !== undefined) throw new Error(current.holdReason);
 		if (current?.lead === undefined || current.holdReason !== undefined || !await sameEdit(tx, current, schedule, edit)) {
@@ -86,7 +104,7 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 			const holder = Object.entries((await tx.doc(Wakes)).arrived).find(([, items]) => items.some((item) => item.key === run!.key));
 			if (holder !== undefined) {
 				if (manual !== undefined) throw new Error(waiting);
-				return { anchor: Number(holder[0]) };
+				return { anchor: Number(holder[0]), key: run.key };
 			}
 			delete runs[current.id];
 			run = undefined;
@@ -111,10 +129,11 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 			const model = await nextInputModelIn(tx, anchor, "nextIdle");
 			const admission = await admit({ by: { kind: "person" }, agentId: lead, agentName: lead, kind: "wakeup", parent: null,
 				chat: anchor, work: null, title: null, task: current.prompt, options: { schedule: current.id, edit, team } },
-				startConfirmation(manual), { tx, projectId, model, keepConfirmation: true });
+				startConfirmation(manual.params), { tx, projectId, model, keepConfirmation: true });
 			if (!admission.ok) throw limitError(admission.limit);
 			confirmed = admission.confirmed;
 		}
+		if (manual !== undefined && !await manual.provePerson()) throw new Error(notThePerson);
 		if (run === undefined) {
 			run = { key: `${wakePrefix}${current.id}:${randomUUID()}`, at: now, anchored: anchor !== undefined, ...(manual === undefined ? {} : { manual: true }) };
 			runs[current.id] = run;
@@ -127,13 +146,15 @@ async function reserveWake(schedule: Schedule, now: number, edit: string | undef
 		await arriveIn(tx, anchor, { key: run.key, kind: "wakeup", ref: current.id, label: `schedule “${current.title}”`, ended: "was due", text: current.prompt,
 			...(confirmed === undefined ? {} : { confirmed }) });
 		runs[current.id]!.anchored = true;
-		return { anchor };
+		return { anchor, key: run.key };
 	}, context);
 	if (result?.refused !== undefined) throw new Error(result.refused);
 	// Start fresh can move an arrival before its first attempt, without itself scheduling a turn.
 	if (result !== undefined) retryWakeRuns = true;
-	if (result?.anchor !== undefined) {
-		await arrivedIn(result.anchor).catch((error) => log("schedule", schedule.id, "arrival notification failed:", error));
+	const anchor = result?.anchor, key = result?.key;
+	if (anchor !== undefined && key !== undefined) {
+		await arrivedIn(anchor).then(() => lastWakeHolder.set(key, anchor),
+			(error) => log("schedule", schedule.id, "arrival notification failed:", error));
 	}
 	return result?.anchor;
 }
@@ -343,8 +364,20 @@ export async function tickSchedules(): Promise<void> {
 		retryWakeRuns = false;
 		const store = await harness.snapshot(ScheduleWakeRuns, context);
 		manualWakeRuns = new Set(Object.entries(store?.runs ?? {}).filter(([, run]) => run.manual).map(([id]) => id));
-		for (const id of Object.keys(store?.runs ?? {})) if (schedules[id] !== undefined) {
+		const waiting = new Map<string, number>();
+		if (store !== undefined && Object.values(store.runs).some((run) => run.anchored)) {
+			const wakes = await harness.snapshot(Wakes, context);
+			for (const [to, items] of Object.entries(wakes?.arrived ?? {})) for (const item of items) if (item.key.startsWith(wakePrefix)) waiting.set(item.key, Number(to));
+		}
+		for (const key of lastWakeHolder.keys()) if (!waiting.has(key)) lastWakeHolder.delete(key);
+		for (const [id, run] of Object.entries(store?.runs ?? {})) if (schedules[id] !== undefined) {
 			retryWakeRuns = true;
+			const holder = waiting.get(run.key);
+			// Kick a moved/restored holder once; Wakes owns retries after the first kick.
+			if (run.anchored && holder !== undefined && holder === lastWakeHolder.get(run.key)) {
+				if (!run.manual) scheduleRecheck.set(id, now + recheckMs);
+				continue;
+			}
 			await reserveWake(schedules[id]!, now, store?.edits[id], true).catch((error) => log("schedule", id, "arrival failed:", error));
 		}
 	}
@@ -372,10 +405,10 @@ export async function runScheduleNow(params: Params, provePerson?: () => Promise
 	const id = text(params, "id");
 	const schedule = schedules[id];
 	if (schedule === undefined) throw new Error(`Unknown schedule: ${id}`);
-	if (scheduleLeadGate !== undefined && schedule.lead !== undefined) {
-		if (await provePerson?.() !== true) throw new Error("Only the person can run a lead's schedule now. Nothing was run.");
+	if (runsLeadSchedule(id)) {
+		if (provePerson === undefined || !await provePerson()) throw new Error(notThePerson);
 		const edit = (await harness.snapshot(ScheduleWakeRuns, context))?.edits[id];
-		const conversationId = await reserveWake(schedule, Date.now(), edit, false, params);
+		const conversationId = await reserveWake(schedule, Date.now(), edit, false, { params, provePerson });
 		manualWakeRuns.add(id);
 		scheduleRecheck.delete(id);
 		armSchedules();
@@ -427,13 +460,14 @@ export const scheduleRequests: Record<string, (params: Params) => Promise<unknow
 			if (scheduleLeadGate !== undefined) {
 				const lead = await scheduleLeadGate(schedule, tx);
 				const { schedules } = await tx.doc(Schedules);
-				const { edits, runs } = await tx.doc(ScheduleWakeRuns);
-				edits[id] = randomUUID();
-				delete runs[id];
 				const old = schedules[id];
-				const fresh = { ...schedule, pending: lead === undefined && old?.holdReason === undefined ? old?.pending ?? null : null };
-				schedules[id] = lead === undefined ? fresh : { ...fresh, lead };
-				return;
+				if (lead !== undefined || old?.lead !== undefined || await hasTeamHistory(tx, schedule)) {
+					const { edits, runs } = await tx.doc(ScheduleWakeRuns);
+					edits[id] = randomUUID();
+					delete runs[id];
+					schedules[id] = lead === undefined ? schedule : { ...schedule, pending: null, lead };
+					return;
+				}
 			}
 			(await tx.doc(Schedules)).schedules[id] = schedule;
 		}, context);
@@ -441,16 +475,16 @@ export const scheduleRequests: Record<string, (params: Params) => Promise<unknow
 	},
 	"schedules.delete": async (params) => {
 		const id = text(params, "id");
-		if (scheduleLeadGate !== undefined) {
-			await harness.commit(async (tx) => {
-				delete (await tx.doc(Schedules)).schedules[id];
+		await harness.commit(async (tx) => {
+			const { schedules } = await tx.doc(Schedules);
+			const old = schedules[id];
+			if (scheduleLeadGate !== undefined && old !== undefined && (old.lead !== undefined || await hasTeamHistory(tx, old))) {
 				const { edits, runs } = await tx.doc(ScheduleWakeRuns);
 				delete edits[id];
 				delete runs[id];
-			}, context);
-			return {};
-		}
-		await harness.commit(async (tx) => void delete (await tx.doc(Schedules)).schedules[id], context);
+			}
+			delete schedules[id];
+		}, context);
 		return {};
 	},
 	"schedules.runNow": runScheduleNow,

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { folderNow, putTeam } from "../src/teams.ts";
-import { allowWakeup, askWakeupIn, defineWakeKind, deleteWakeupIn, shownOf, type WakeCard, type WakeDraft, type WakeUp, Wakeups, saveWakeupIn } from "../src/wakeups.ts";
+import type { Engine } from "../src/features.ts";
+import { runScheduleNow, setSchedules, wireSchedules } from "../src/scheduleruns.ts";
+import { Schedules, ScheduleWakeRuns, wireScheduleLeadGate, type Schedule } from "../src/schedules.ts";
+import { folderNow, putTeam, scheduleLead } from "../src/teams.ts";
+import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { wireUsage } from "../src/usage.ts";
+import { Wakes } from "../src/wakes.ts";
+import { allowWakeup, askWakeupIn, createWakeupRuntime, defineWakeKind, deleteWakeupIn, shownOf, type WakeCard, type WakeDraft, type WakeUp, Wakeups, saveWakeupIn, wireWakeupDelivery } from "../src/wakeups.ts";
 import { lead, otherLead, otherScope, otherTeamFixture, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const draft = { ...scope, title: "Look", words: "Take a look", kind: "test-check", spec: { a: 1, b: 2 }, every: 5, tell: "fired", on: true } as const;
@@ -120,4 +126,94 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	await commit(async (tx) => { (await tx.doc(Wakeups)).next = Number.MAX_SAFE_INTEGER + 1; });
 	await assert.rejects(commit((tx) => saveWakeupIn(tx, draft)), /ids are exhausted/);
 	console.log("ok  wake-up persistence, never-reused ids, exact card/revision/binding, and no-op approval");
+});
+
+await withWakeStore(async ({ commit, read, restart, preview }) => {
+	const context = BACKGROUND_CONTEXT;
+	const ids = await commit(projectIn);
+	const publications: unknown[] = [];
+	const logs: string[] = [];
+	wireWakeupDelivery({ deviceStandingIn: async () => undefined, publish: (view) => publications.push(view) });
+	const due = new Date(2026, 11, 8, 23, 58).getTime();
+	let now = due + 5 * 60_000;
+	const engine = { harness: read, context: () => context, log: (line: string) => logs.push(line) } as unknown as Engine;
+	const runtime = createWakeupRuntime(engine, () => now);
+	await runtime.refresh();
+	assert.equal(runtime.views(), undefined);
+	assert.equal(await read().snapshot(Wakeups, context), undefined, "a preview-off refresh creates no store");
+	await preview();
+	await runtime.refresh();
+	assert.equal(runtime.views(), undefined, "an on preview with no teams has no added view");
+	await commit((tx) => teamIn(tx, ids));
+	await runtime.refresh();
+	assert.deepEqual(runtime.views()?.wakes.leadCounts, { [ids.root]: { thisHour: 0, today: 0 }, [ids.current]: { thisHour: 0, today: 0 } });
+	const before = publications.length;
+	await runtime.refresh();
+	assert.equal(publications.length, before, "unchanged reads don't re-emit");
+	const harness = read(), original = harness.commit.bind(harness);
+	Object.defineProperty(harness, "commit", { configurable: true, value: (edit: Parameters<typeof original>[0]) => original(async (tx) => {
+		await edit(tx); throw new Error("the read transaction rolled back");
+	}, context) });
+	await runtime.refresh();
+	assert.equal(runtime.views(), undefined, "do not keep a view after a fatal read");
+	assert.equal(publications.length, before, "a rolled-back read publishes nothing");
+	assert.deepEqual(logs, ["Could not read the wake-up views."]);
+	Reflect.deleteProperty(harness, "commit");
+	await runtime.stop();
+
+	wireUsage({ harness: read(), context, settings: {}, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	const kind = "test-due";
+	let found = true;
+	defineWakeKind(kind, { ...checkKind, isCheck: false, run: async () => ({ found: found ? ["private result"] : [] }) });
+	const row = async () => (await commit(async (tx) => {
+		const { wakeup } = await saveWakeupIn(tx, { ...draft, kind });
+		(await tx.doc(Wakeups)).items[wakeup.id]!.nextRunAt = due;
+		return wakeup;
+	})).id;
+	const request = (id: string, at = due) => ({ ...scope, id, revision: 1, due: at });
+	const makeRunner = () => createWakeRunner({ commit, snapshot: (token) => read().snapshot(token, context) }, (line) => logs.push(line), finishRunIn, () => now);
+	let runner = makeRunner();
+	const dispatch = async (id: string) => {
+		const run = await runner.reserve(request(id));
+		assert.ok(run.ok, JSON.stringify(run));
+		assert.deepEqual(await runner.dispatch(run.ticket), { ok: true });
+	};
+	const text = async (id: string) => (await read().snapshot(Wakes, context))?.arrived[ids.current]?.find((item) => item.ref === id)?.text;
+	const late = await row();
+	assert.deepEqual(await runner.reserve(request(late, due - 1)), { ok: false, why: "changed" }, "a superseded due time never runs");
+	await dispatch(late);
+	assert.equal(await text(late), `${draft.words}\n\npi² was not running between 8 Dec 23:58 and 9 Dec 00:03; this ran once when it started again.`);
+	now--;
+	const near = await row();
+	await dispatch(near);
+	assert.equal(await text(near), draft.words, "not a missed run before five minutes");
+	now++;
+	const waited = await row();
+	await commit((tx) => teamIn(tx, ids, { paused: { at: due, by: "person" } }));
+	assert.deepEqual(await runner.reserve(request(waited)), { ok: false, why: "paused" });
+	await runner.stop();
+	await restart();
+	runner = makeRunner();
+	await runner.recover();
+	await commit((tx) => teamIn(tx, ids));
+	await dispatch(waited);
+	assert.equal(await text(waited), draft.words, "a durable pause is not downtime after restart");
+	found = false;
+	const empty = await row();
+	await dispatch(empty);
+	assert.equal(await text(empty), undefined, "a missed check with no finds makes no wake");
+	await runner.stop();
+	const schedule: Schedule = { id: "s-person", title: "Check", agentId: lead, prompt: "Do the check", repeat: { kind: "once", at: now },
+		enabled: false, nextRunAt: null, lastRunAt: null, lastConversationId: null, pending: null, createdAt: now, lead: scope.team };
+	await commit(async (tx) => { (await tx.doc(Schedules)).schedules[schedule.id] = schedule; });
+	setSchedules({ [schedule.id]: schedule });
+	wireSchedules({ harness: read(), context, log() {} } as Parameters<typeof wireSchedules>[0]);
+	const unwire = wireScheduleLeadGate(scheduleLead);
+	let proof = 0;
+	try {
+		await assert.rejects(runScheduleNow({ id: schedule.id }, async () => ++proof < 3), /Only the person can run a lead's schedule now/);
+		assert.equal(proof, 3, "proof was checked again after admission's last read");
+		assert.equal(await read().snapshot(ScheduleWakeRuns, context), undefined, "withdrawing the proof rolls back reservation");
+	} finally { unwire(); setSchedules({}); }
+	console.log("ok  committed wake views, missed due checks, and schedule Run Now proof at its write");
 });
