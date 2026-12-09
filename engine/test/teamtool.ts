@@ -841,8 +841,37 @@ await test("read and wake settle once in both orders, with an atomic arrived rem
 	assert.doesNotMatch(await list(2, "after-wake"), /to wake/);
 }));
 
+await test("delivery to an earlier conversation leaves the message waiting for the current one", () => lists(async ({ write, give, change, arrived, doc, wakes, observeDocuments }) => {
+	const pending = await write("pending", opening);
+	await arrived(2, pending.message);
+	await change(async (tx) => {
+		const api = (await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!;
+		api.earlier = [2];
+		api.conversation = 9;
+		const library = (await tx.doc(Library)).conversations;
+		library["9"] = { ...library["2"]! };
+	});
+	const before = await doc(), queued = await wakes();
+	const changes: string[] = [];
+	const observer = observeDocuments(changes);
+	try {
+		assert.deepEqual(await give(2, pending.message), { given: [], letGo: [] });
+		assert.deepEqual(changes, []);
+		assert.deepEqual(await doc(), before);
+		assert.deepEqual(await wakes(), queued);
+	} finally {
+		observer.detach();
+	}
+	const delivery = await give(9, pending.message);
+	assert.deepEqual(delivery.given.map(({ message }) => [message.id, message.given]), [
+		[pending.message, { by: "wake", at: dec7(16), conversationId: 9 }],
+	]);
+	assert.deepEqual(delivery.letGo, []);
+	assert.deepEqual(await give(2, pending.message), { given: [], letGo: [] });
+}));
+
 await test("delivery lets go of invalid relationships without giving or retaining their words", async (t) => {
-	for (const when of ["moved", "sender removed", "receiver removed", "not current", "wrong direction"] as const) await t.test(when, () => lists(async ({ list, write, give, change, arrived, doc, wakes }) => {
+	for (const when of ["moved", "sender removed", "receiver removed", "wrong direction"] as const) await t.test(when, () => lists(async ({ list, write, give, change, arrived, doc, wakes }) => {
 		const id = when === "sender removed" ? 1 : when === "moved" ? 4 : 2;
 		const pending = await write("pending", when === "wrong direction" ? { ...report, from: root, to: lead.team, handoff: undefined, text: "PRIVATE" }
 			: when === "sender removed" ? { ...report, handoff: undefined, text: "PRIVATE" }
@@ -852,7 +881,6 @@ await test("delivery lets go of invalid relationships without giving or retainin
 			const teams = (await tx.doc(Teams)).projects[root.team]!.teams;
 			if (when === "moved") teams[paymentsTeam]!.above = webTeam;
 			if (when === "sender removed" || when === "receiver removed") teams[apiTeam]!.removedAt = 1;
-			if (when === "not current") { teams[apiTeam]!.earlier = [2]; teams[apiTeam]!.conversation = 9; }
 		});
 		if (when === "moved" || when === "sender removed" || when === "wrong direction") assert.doesNotMatch(await list(id, "stale"), /Saved carts|Please implement|PRIVATE/);
 		else assert.deepEqual(await give(id, pending.message), { given: [], letGo: [pending.message] });

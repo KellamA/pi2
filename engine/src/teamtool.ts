@@ -440,14 +440,15 @@ async function giveIn(tx: Tx, doc: HandoffsDoc, { ids, by = "wake", select, at =
 		if (message?.given !== null || message.to !== team || message.to === "person" || message.projectId !== tree.projectId) continue;
 		const { from, kind, to } = message;
 		const handoff = message.handoff === null ? undefined : doc.handoffs[message.handoff];
-		const adjacent = current && tree.levels.has(from.team) && (kind === "report"
+		// A valid relationship outlives an earlier conversation; only the current one can receive it.
+		const adjacent = tree.levels.has(from.team) && tree.levels.has(to) && (kind === "report"
 			? tree.rows.get(from.team)?.above === to : tree.rows.get(to)?.above === from.team);
 		if (adjacent && kind === "report" && !watchers.has(from.team)) watchers.set(from.team, await isWatcher(from.team, tx));
 		if (!adjacent || (kind === "report" && watchers.get(from.team) === true)) {
 			delete doc.messages[id];
 			if (handoff !== undefined) handoff.thread = handoff.thread.filter((key) => key !== id);
 			letGo.push(id);
-		} else {
+		} else if (current) {
 			eligible.push({ message, handoff: handoff && { id: handoff.id, title: handoff.title }, sender: tree.name(from.team) });
 		}
 	}
