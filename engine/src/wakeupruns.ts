@@ -65,9 +65,10 @@ function drift(wake: WakeUp): RunRefusal {
 type RecordedRun = { found: number; notify?: () => void | Promise<void> };
 const couldNotFinish = "The check could not finish.";
 
-function currentOccurrence(wake: WakeUp | undefined, ticket: RunTicket): wake is WakeUp {
+function stillCurrent(wake: WakeUp | undefined, ticket: RunTicket, scope: Slot["scope"]): wake is WakeUp {
 	const allowed = wake?.allowed;
 	return wake !== undefined && wake.generation === ticket.generation && wake.revision === ticket.revision && wake.on &&
+		(scope === undefined || (wake.projectId === scope.projectId && wake.team === scope.team && wake.kind === scope.kind)) &&
 		allowed != null && allowed.revision === ticket.revision && allowed.binding === ticket.binding && allowed.shown === shownOf(wake);
 }
 
@@ -91,9 +92,9 @@ function failedRun(wake: WakeUp, at: number, why: string) {
 }
 
 /** Fallback after a rolled-back completion, or when its claim is left over after both writes failed. */
-async function spendOccurrenceIn(tx: Tx, ticket: RunTicket) {
+async function spendOccurrenceIn(tx: Tx, ticket: RunTicket, scope: Slot["scope"]) {
 	const wake = (await tx.doc(Wakeups)).items[ticket.id];
-	if (currentOccurrence(wake, ticket)) failedRun(wake, Date.now(), couldNotFinish);
+	if (stillCurrent(wake, ticket, scope)) failedRun(wake, Date.now(), couldNotFinish);
 }
 
 type Missed = { due: number; started: number };
@@ -116,9 +117,8 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 	const initial = items[ticket.id];
 	if (initial === undefined) return;
 	const { projectId, team, kind: kindId } = slot.scope ?? initial;
-	const stillCurrent = (wake: WakeUp | undefined): wake is WakeUp =>
-		currentOccurrence(wake, ticket) && wake.projectId === projectId && wake.team === team && wake.kind === kindId;
-	if (!stillCurrent(initial)) return;
+	const scope = { projectId, team, kind: kindId };
+	if (!stillCurrent(initial, ticket, scope)) return;
 	if (outcome.kind === "uncertain") {
 		failedRun(initial, Date.now(), "pi² restarted while the check was running.");
 		return;
@@ -151,7 +151,7 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		}
 	} catch { target = undefined; }
 	const wake = items[ticket.id];
-	if (!stillCurrent(wake)) return;
+	if (!stillCurrent(wake, ticket, scope)) return;
 	const at = Date.now();
 	if (target === undefined) {
 		failedRun(wake, at, couldNotFinish);
@@ -248,7 +248,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			if (slot.owner !== incarnation || active.has(slot.ticket.runId)) return refuse("running");
 			delete slots![wake.id]; // A failed release from this engine, not another live reservation.
 			if (slot.phase === "claimed") {
-				await spendOccurrenceIn(tx, slot.ticket);
+				await spendOccurrenceIn(tx, slot.ticket, slot.scope);
 				return refuse("changed"); // This commit settles the old occurrence, never starts a new one.
 			}
 		}
@@ -292,7 +292,7 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 			const slot = items[run.ticket.id];
 			if (slot?.owner !== incarnation || !matches(slot.ticket, run.ticket)) return;
 			const confirmed = run.permit?.confirmed ?? run.req.now?.from?.confirmed;
-			if (fallback && slot.phase === "claimed" && result?.kind !== "aborted") await spendOccurrenceIn(tx, run.ticket);
+			if (fallback && slot.phase === "claimed" && result?.kind !== "aborted") await spendOccurrenceIn(tx, run.ticket, slot.scope);
 			const recorded = !fallback && result ? await completeIn?.(tx, run.ticket, result, confirmed === undefined ? undefined : { confirmed }, run.missed) : undefined;
 			delete items[run.ticket.id];
 			return recorded;

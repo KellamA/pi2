@@ -12,7 +12,7 @@ import { createWakeRunner, finishRunIn, invalidateWakeRunsIn, type FindResult, t
 import { allowWakeup, askWakeupIn, defineWakeKind, deleteWakeupIn, saveWakeupIn, shownOf, Wakeups } from "../src/wakeups.ts";
 import { lead, otherScope, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 
-const Slots = defineDoc<{ items: Record<string, { owner: string; ticket: RunTicket; phase: string }> }>({
+const Slots = defineDoc<{ items: Record<string, { owner: string; ticket: RunTicket; phase: string; scope?: { projectId: string; team: string; kind: string } }> }>({
 	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
 });
 const draft = { ...scope, title: "Look", words: "Look", kind: "runner-test", spec: {}, every: 1, tell: "fired", on: true } as const;
@@ -581,21 +581,29 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 			assert.deepEqual(after[ids.earlier]!.map((i) => i.key), [...before[ids.earlier]!.map((i) => i.key), ...(waiting < 50 ? [keyOf(run.ticket)] : [])], "keep existing items; never add a 51st");
 			assert.equal(notifications.length, notified + Number(waiting < 50));
 		}
-		for (const mode of ["fallback", "own", "restart"] as const) for (const mismatch of ["generation", "revision", "allowance"] as const) {
+		for (const mode of ["fallback", "own", "restart"] as const) for (const mismatch of ["generation", "revision", "allowance", "team", "kind"] as const) {
 			if (mode === "restart" && mismatch !== "revision") continue;
 			await edit((wake) => { Object.assign(wake, base, { on: true, nextRunAt: at }); });
 			const run = await start();
-			const change = () => edit((wake) => {
-				if (mismatch === "generation") wake.generation++;
-				if (mismatch === "revision") { wake.revision++; wake.allowed!.revision++; }
-				if (mismatch === "allowance") wake.allowed!.binding = "new allowance";
-			});
+			const change = () => {
+				// Vary just the recorded scope: changing the row's kind would also invalidate its shown digest.
+				if (mismatch === "team" || mismatch === "kind") return commit(async (tx) => {
+					const saved = (await tx.doc(Slots)).items[base.id]!.scope;
+					assert.ok(saved);
+					saved[mismatch] = mismatch === "team" ? otherScope.team : "another-kind";
+				});
+				return edit((wake) => {
+					if (mismatch === "generation") wake.generation++;
+					if (mismatch === "revision") { wake.revision++; wake.allowed!.revision++; }
+					if (mismatch === "allowance") wake.allowed!.binding = "new allowance";
+				});
+			};
 			if (mode === "fallback") await change();
 			const before = await committed();
 			completionFaults = mode === "fallback" ? 1 : 2;
 			settled.resolve({ found: [] });
 			await run.done;
-			assert.deepEqual(await committed(), before, `${mode}: completion must not spend the stale row`);
+			assert.deepEqual(await committed(), before, `${mode}: completion must not spend a claim with stale ${mismatch}`);
 			if (mode === "fallback") { assert.deepEqual(await slots(), {}); continue; }
 			assert.equal((await slots())?.[base.id]?.phase, "claimed");
 			await change();
