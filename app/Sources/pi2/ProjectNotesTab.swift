@@ -83,6 +83,7 @@ struct ProjectNotesTab: View {
             } else {
                 list(matching)
             }
+            TeamRulesNotes.notes(model: model, project: project)
             Divider().overlay(Theme.line)
             addField
         }

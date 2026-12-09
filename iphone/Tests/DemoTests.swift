@@ -93,6 +93,9 @@ enum DemoScreens {
             ("The Outbox (#692)", .outbox),
             // The demo starts with teams off (T68): the screen draws nothing of teams, and asks the demo nothing.
             ("The Teams screen, teams off (#1405)", .teams(project: project.id)),
+            ("Lead, teams off (#1406)", .lead(team: "t-demo", project: project.id)),
+            ("Team editor, teams off (#1407)", .teamEdit(project: project.id, team: nil, start: .make(.blank))),
+            ("Wake-up editor, teams off (#1407)", .wakeUpEdit(team: "t-demo", wakeUp: "w-demo")),
         ]
     }
 }
@@ -101,7 +104,7 @@ enum DemoScreens {
 /// `everyScreenOpensInTheDemoWithNoSocket` fails until `DemoScreens.all` opens a route of that case.
 enum DemoRoute: String, CaseIterable {
     case home, project, dashboard, conversation, needs, work, pullRequest, board, agent, templates, projectSettings, settings,
-         schedules, usage, conversations, archive, backgroundCommands, newProject, filePreview, outbox, teams
+         schedules, usage, conversations, archive, backgroundCommands, newProject, filePreview, outbox, teams, lead, teamEdit, wakeUpEdit
 
     init(_ route: Route) {
         switch route {
@@ -126,6 +129,9 @@ enum DemoRoute: String, CaseIterable {
         case .filePreview: self = .filePreview
         case .outbox: self = .outbox
         case .teams: self = .teams
+        case .lead: self = .lead
+        case .teamEdit: self = .teamEdit
+        case .wakeUpEdit: self = .wakeUpEdit
         }
     }
 }
@@ -217,7 +223,7 @@ struct DemoTests {
     }
 
     /// Draws `view` in a window of a phone's size, and says whether it drew anything: more than one colour.
-    private func draws(_ view: some View, session: AppSession, waitingFor ready: (() -> Bool)? = nil) async throws -> Bool {
+    func draws(_ view: some View, session: AppSession, waitingFor ready: (() -> Bool)? = nil) async throws -> Bool {
         // The host app's scene connects as it launches: run first, this test can be there before it. A host left in the
         // background gets none for the whole run, which no wait here mends: as the simulator boots, its SpringBoard can
         // crash just after the host was launched (#1122), so `scripts/iphone-sim test` boots it and lets SpringBoard
@@ -306,6 +312,11 @@ struct DemoTests {
                 #expect(try await draws(screen, session: session, waitingFor: askedForPicture), "\(name) draws")
             }
             try await settled(world)
+            switch route {
+            case .teams, .lead, .teamEdit, .wakeUpEdit:
+                #expect(world.asked[from...].isEmpty, "\(name) sends nothing")
+            default: break
+            }
             for asked in world.asked[from...] where withPresentation ? asked.refusal != nil : Self.notAnswered(asked.refusal) {
                 Issue.record("\(name) sent \(asked.method), which the demo answered: \(asked.refusal ?? "")")
             }

@@ -5,17 +5,22 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, defineTask, Harness, type TaskId } from "@earendil-works/pi-durable";
+import { createRegistry, defineTask, Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, type TeamCall, teamCallKey, type TeamCallReceipt, TeamCallReceipts } from "../src/teamtool.ts";
+import { PERMISSION_CHANGED, Projects, type Project, type requireSwitch } from "../src/projects.ts";
+import { Agents, Library, type AgentProfile, type Meta } from "../src/state.ts";
+import { putTeam, Teams, wireWatcher, type Team } from "../src/teams.ts";
+import { checkTeamCallerIn, Handoffs, type HandoffsDoc, pruneHandoffs, recordTeamCallIn, runTeamWrite, type ResolveTeamRef, type TeamCall,
+	teamCallKey, type TeamCallReceipt, TeamCallReceipts, type TeamWriteArgs } from "../src/teamtool.ts";
 
 const contextTask = defineTask({
 	name: "test.handoff-call", version: 1, initial: () => ({ phase: "held" as const }),
 	phases: { held: async () => { assert.fail("receipt fixture is never scheduled"); } }, abort: async () => { assert.fail("fixture is never aborted"); },
 });
 const root = { team: "p-shop", agentId: "top", conversationId: 1, callId: "open" };
-const lead = { team: "t-api", agentId: "api", conversationId: 2, callId: "report" };
-const ownRef = { list: "pi2:p-shop", number: 1 }, leadRef = { list: "pi2:t-api", number: 1 };
+const [apiTeam, webTeam, paymentsTeam, watcherTeam] = [1, 2, 3, 4].map((n) => `t-00000000-0000-0000-0000-00000000000${n}`) as [string, string, string, string];
+const lead = { team: apiTeam, agentId: "api", conversationId: 2, callId: "report" };
+const ownRef = { list: "pi2:p-shop", number: 1 }, leadRef = { list: `pi2:${apiTeam}`, number: 1 };
 const opening = { kind: "message", projectId: root.team, from: root, to: lead.team, text: "Saved carts\nPlease implement", refs: [ownRef] } as const;
 const report = { kind: "report", projectId: root.team, from: lead, to: root.team, text: "Update", handoff: "h1" } as const;
 const follow = { kind: "ask", projectId: root.team, from: { ...root, callId: "ask" }, to: lead.team, handoff: "h1" } as const;
@@ -23,6 +28,7 @@ const answer: Parameters<typeof recordTeamCallIn>[3] = (_message, handoff) => ha
 
 type Fixture = {
 	commit: Harness["commit"];
+	snapshot: Harness["snapshot"];
 	task: () => Promise<TaskId>;
 	reopen: () => Promise<void>;
 	doc: () => Promise<Readonly<HandoffsDoc> | undefined>;
@@ -45,7 +51,7 @@ async function store(check: (f: Fixture) => Promise<void>) {
 			const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
 			return tx.createTask(contextTask, null, { ownership: { kind: "conversation" }, conversationId: id });
 		}, context);
-		return { commit, task, reopen, doc: () => db!.snapshot(Handoffs, context),
+		return { commit, task, reopen, snapshot: db!.snapshot.bind(db), doc: () => db!.snapshot(Handoffs, context),
 			receipts: (id: TaskId) => db!.snapshot(TeamCallReceipts, id, context),
 			observeDocuments: (kinds: string[]) => db!.observeCommits({
 				advance({ changes }) {
@@ -69,7 +75,7 @@ await test("receipts and rows roll back together and replay unchanged after reop
 	assert.equal(await doc(), undefined);
 	assert.equal(await receipts(id), undefined);
 	const first = await write(id, opening);
-	assert.deepEqual(first, { handoff: "h1", message: "m2", opened: true, text: "Saved carts" });
+	assert.deepEqual(first, { handoff: "h1", message: "m2", opened: true, text: "Saved carts", from: root });
 	const stored = await doc();
 	assert.deepEqual(stored, { next: 3, handoffs: { h1: { id: "h1", projectId: root.team, from: root.team, to: lead.team,
 		title: "Saved carts", refs: [ownRef], state: "open", thread: ["m2"], createdAt: 1, updatedAt: 1, closedAt: null } },
@@ -255,4 +261,359 @@ await test("retention keeps live hand-offs and all unread messages without recyc
 	assert.deepEqual(Object.keys(kept!.messages).sort(), ["m10", "m5", "m7", "m8"], "only the live thread, inform given exactly 30 days ago, unread inform and new opener");
 	assert.deepEqual(await write(id, opening, late + 1), first, "retention does not forget any of the task's receipt");
 	assert.equal((await write(id, { ...opening, from: { ...root, callId: "next" } }, late + 2)).handoff, "h11");
+}));
+
+wireWatcher((team) => team === watcherTeam);
+const teamRows = [[1, root.team, "Top profile name", root.agentId], [2, lead.team, "API", lead.agentId],
+	[3, webTeam, "Web", "web"], [4, paymentsTeam, "Payments", "payments"], [5, watcherTeam, "Feedback", "feedback"]] as const;
+const msg = { action: "message", lead: "API", text: "Saved carts\nPlease implement" } as const;
+const update = { action: "report", handoff: "h1", text: "Update" } as const;
+const ask = { action: "ask", handoff: "h1" } as const;
+const cancel = { action: "cancel", handoff: "h1", text: "Superseded" } as const;
+const notLead = "team is for a lead, in its current conversation.";
+const notAccess = "This agent's access does not let it speak for its team.";
+const watcherOnly = "A watcher only reports, to the person: use team with report.";
+const unlinkedRefs = "Name work items only on a hand-off.";
+const rawRefs = "Name at most 20 work items in one call.";
+const mustSpeak = "A message must be 1 to 20,000 characters.";
+const allow: typeof requireSwitch = async () => ({ ok: true, by: "switch" });
+const resolve: ResolveTeamRef = async (_tx, sender, word) => word === "#1" ? { list: `pi2:${sender.team}`, number: 1 } : undefined;
+
+async function calls(check: (f: Awaited<ReturnType<typeof teamFixture>>) => Promise<void>) {
+	await store(async (f) => check(await teamFixture(f)));
+}
+async function teamFixture(f: Fixture) {
+	const task = await f.task();
+	const change = (mutate: (tx: Tx) => Promise<void>) => f.commit(mutate, context);
+	await change(async (tx) => {
+		const project = { id: root.team, orchestratorId: root.agentId, conversation: 1, earlier: [6], repository: null,
+			settings: { withoutAsking: { startAgents: true } } } as Project;
+		(await tx.doc(Projects)).projects[project.id] = project;
+		for (const [conversation, id, name, agentId] of teamRows) {
+			(await tx.doc(Agents)).agents[agentId] = { id: agentId, name, projectId: project.id } as AgentProfile;
+			(await tx.doc(Library)).conversations[String(conversation)] = { agentId, projectId: project.id, access: "full" } as Meta;
+			if (id === project.id) continue;
+			await putTeam(tx, { id, projectId: project.id, lead: agentId, above: conversation === 4 ? lead.team : project.id, conversation,
+				earlier: [], list: "own", withoutAsking: { startAgents: true } as Team["withoutAsking"], madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1 });
+		}
+		const library = (await tx.doc(Library)).conversations;
+		library["6"] = { ...library["1"]! };
+		library["7"] = { ...library["1"]!, parent: 1 };
+		(await tx.doc(Teams)).preview = { on: true, at: 1 };
+	});
+	const run = (conversationId: number, callId: string, args: TeamWriteArgs, permission = allow, resolver = resolve, snapshot = f.snapshot) => runTeamWrite({
+		conversationId, task, callId, context, api: { commit: f.commit, snapshot, memo: async () => assert.fail("no Inbox in this test") },
+	}, args, resolver, permission);
+	const refuse = async (message: string, conversation: number, args: TeamWriteArgs, permission: typeof requireSwitch = async () => assert.fail("refused before approval"), resolver: ResolveTeamRef = resolve) => {
+		const before = [await f.doc(), await f.receipts(task)];
+		await assert.rejects(run(conversation, "refuse", args, permission, resolver), { message });
+		assert.deepEqual([await f.doc(), await f.receipts(task)], before, "a refusal writes neither rows nor a receipt");
+	};
+	return { ...f, task, run, refuse, change, gate: (id: number, action: string) => f.commit((tx) => checkTeamCallerIn(tx, id, action), context) };
+}
+
+await test("first checks refuse before reading any argument other than action", () => calls(async ({ change, refuse, gate, run }) => {
+	const guarded = [msg, update, ask, cancel].map((args) => new Proxy(args, { get(target, key) { assert.equal(key, "action"); return target.action; } }));
+	const refuseAll = async (sentence: string, conversation: number, selected = guarded) => {
+		for (const args of selected) await refuse(sentence, conversation, args);
+	};
+	await change(async (tx) => { (await tx.doc(Library)).conversations["1"]!.access = "read"; });
+	await change(async (tx) => { (await tx.doc(Teams)).preview!.on = false; });
+	await refuseAll(notLead, 1);
+	await change(async (tx) => { (await tx.doc(Teams)).preview!.on = true; });
+	for (const field of ["archivedAt", "deletedAt"] as const) {
+		await change(async (tx) => { (await tx.doc(Projects)).projects[root.team]![field] = 1; });
+		await refuseAll(notLead, 1);
+		await change(async (tx) => { delete (await tx.doc(Projects)).projects[root.team]![field]; });
+	}
+	for (const conversation of [6, 7, 8]) await refuseAll(notLead, conversation);
+	await change(async (tx) => { (await tx.doc(Library)).conversations["2"]!.archivedAt = 1; });
+	await refuseAll(notLead, 2);
+	await change(async (tx) => { delete (await tx.doc(Library)).conversations["2"]!.archivedAt; });
+	await change(async (tx) => {
+		(await tx.doc(Teams)).projects[root.team]!.teams[watcherTeam]!.removedAt = 1;
+		(await tx.doc(Library)).conversations["5"]!.access = "read";
+	});
+	await refuseAll(notLead, 5);
+	await change(async (tx) => { delete (await tx.doc(Teams)).projects[root.team]!.teams[watcherTeam]!.removedAt; });
+	await refuseAll(watcherOnly, 5, guarded.filter(({ action }) => action !== "report"));
+	await refuseAll(notAccess, 1);
+	assert.equal((await gate(1, "list")).team, root.team);
+	assert.deepEqual(await run(5, "watcher", { action: "report", text: "Internal" }), {
+		text: "Reported to the person. Orchestrator is told only that you reported.",
+	});
+}));
+
+await test("message refusals precede approval and follow the action's order", () => calls(async ({ refuse }) => {
+	for (const [conversation, lead, sentence] of [
+		[1, undefined, "Name the lead to message: one directly under you."],
+		[1, "Unknown", "Unknown is not a lead you can see."],
+		[3, "api", "Web and API speak through Orchestrator."],
+		[2, "orchestrator", "Orchestrator is above you: use report."],
+		[1, "payments", "Payments is under API: message API, which hands it on."],
+	] as const) await refuse(sentence, conversation, { action: "message", lead, title: "t".repeat(201) });
+	await refuse(mustSpeak, 1, { ...msg, lead: "Feedback", text: undefined, title: "t".repeat(201) });
+	await refuse(mustSpeak, 1, { ...msg, text: "t".repeat(20_001) });
+	await refuse("A hand-off's title can be at most 200 characters.", 1, { ...msg, lead: "Feedback", title: "t".repeat(201) });
+	await refuse("Feedback is a watcher: it only proposes, reports and asks the person. Tell it something with inform: true.", 1,
+		{ ...msg, lead: "Feedback", refs: Array(21).fill("#1") });
+	for (const args of [{ ...msg, inform: true }, { action: "report", text: "Unasked" }] as const) {
+		const conversation = args.action === "report" ? 2 : 1;
+		const noResolve: ResolveTeamRef = async () => assert.fail("no refs resolved for these calls");
+		await refuse(rawRefs, conversation, { ...args, refs: Array(21).fill("#1") }, undefined, noResolve);
+		await refuse(unlinkedRefs, conversation, { ...args, refs: ["#1"] }, undefined, noResolve);
+	}
+	await refuse("API #45 is not on a list you can read.", 1, { ...msg, refs: ["API #45"] });
+	await refuse("Denied by test", 1, msg, async () => ({ ok: false, reason: "Denied by test" }));
+}));
+
+await test("each writing action commits its exact answer and replays without asking or writing", () => calls(async ({ run, doc, observeDocuments, task, receipts }) => {
+	for (const [id, conversation, args, answer, message, to, question] of [
+		["open", 1, { ...msg, lead: "aPi", title: "Saved carts endpoint", refs: ["#1"] }, "Opened h1 “Saved carts endpoint” for API. API reads it with team list: pi² does not wake it for this yet.", "m2", lead.team, "Send a message to a lead directly under this one, opening a hand-off."],
+		["inform", 1, { ...msg, lead: "Feedback", inform: true }, "Told Feedback. Feedback reads it with team list: pi² does not wake it for this yet.", "m3", watcherTeam, "Send a message to a lead directly under this one."],
+		["report", 2, { ...update, outcome: "blocked", refs: ["#1"] }, "Reported blocked on h1 “Saved carts endpoint” to Orchestrator.", "m4", root.team, undefined],
+		["ask", 1, { ...ask, text: "How close?" }, "Asked API how h1 stands; its report will come back to you.", "m5", lead.team, "Ask a lead directly under this one how hand-off h1 stands."],
+		["unasked", 2, { action: "report", text: "News" }, "Reported to Orchestrator.", "m6", root.team, undefined],
+		["cancel", 1, cancel, "Orchestrator cancelled h1 “Saved carts endpoint”: stop work on it.", "m7", lead.team, undefined],
+	] as const) {
+		let asked = 0;
+		const result = { text: answer, ...(id === "open" ? { details: { handoff: "h1", message } } : {}) };
+		assert.deepEqual(await run(conversation, id, args, async (call, name, words) => {
+			asked++;
+			assert.equal(words, question);
+			assert.equal(name, "startAgents");
+			assert.deepEqual([call.tool, call.arguments, call.id, call.callId, call.conversationId], ["team", args, String(task), id, conversation]);
+			return { ok: true, by: "switch" };
+		}), result);
+		assert.equal(asked, question === undefined ? 0 : 1);
+		const after = await doc();
+		assert.deepEqual(after?.messages[message]?.from, { team: conversation === 1 ? root.team : lead.team, agentId: conversation === 1 ? root.agentId : lead.agentId, conversationId: conversation, callId: id });
+		const row = after?.messages[message];
+		assert.deepEqual([row?.to, row?.text, row?.kind, row?.given], [to, args.text, args.action, null]);
+		assert.equal(row?.handoff, id === "unasked" || id === "inform" ? null : "h1");
+		const changes: string[] = [], observer = observeDocuments(changes);
+		try {
+			assert.deepEqual(await run(conversation, id, { action: args.action }, async () => assert.fail("replay asked again")), result);
+			assert.deepEqual(changes, []);
+			assert.deepEqual(await doc(), after);
+		} finally { observer.detach(); }
+		assert.equal((await receipts(task))?.results[teamCallKey(id)]?.message, message);
+	}
+	const final = (await doc())?.handoffs.h1;
+	assert.deepEqual([final?.state, final?.refs, final?.thread], ["cancelled", [ownRef, leadRef], ["m2", "m4", "m5", "m7"]]);
+}));
+
+await test("linked actions check form, live relationship, ownership and closed state", () => calls(async ({ run, refuse, change }) => {
+	await run(1, "open", msg);
+	await refuse("The orchestrator reports to nobody: the person reads this conversation.", 1, { ...update, handoff: "not an id", text: "" });
+	for (const [conversation, args, direction] of [[2, update, "to"], [1, ask, "by"], [1, cancel, "by"]] as const) {
+		for (const handoff of ["constructor", "h", "h-1", "h1\n", "h0000000000000001", "H1"])
+			await refuse(`That hand-off was not given ${direction} your team.`, conversation, { ...args, handoff });
+		for (const handoff of ["h999", "h123456789012345"]) await refuse(`${handoff} was not given ${direction} your team.`, conversation, { ...args, handoff });
+		await refuse(`h1 was not given ${direction} your team.`, 3, args);
+	}
+	await refuse("h1 was not given to your team.", 5, update);
+	await refuse(mustSpeak, 2, { ...update, text: "" });
+	await refuse(rawRefs, 2, { ...update, refs: Array(21).fill("#1") }, undefined, async () => assert.fail("raw count first"));
+	await refuse("Denied by test", 1, ask, async () => ({ ok: false, reason: "Denied by test" }));
+	await change(async (tx) => { (await tx.doc(Handoffs)).handoffs.h1!.projectId = "p-elsewhere"; });
+	await refuse("h1 was not given by your team.", 1, ask);
+	await change(async (tx) => { (await tx.doc(Handoffs)).handoffs.h1!.projectId = root.team; });
+	const changedAbove = async (above: string) => change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[lead.team]!.above = above; });
+	await changedAbove(webTeam);
+	await refuse("h1 was not given to your team.", 2, update);
+	await refuse("h1 was not given by your team.", 1, ask);
+	await refuse("h1 was not given by your team.", 1, cancel);
+	await changedAbove(root.team);
+	for (const state of ["done", "failed", "ended", "cancelled"] as const) {
+		await change(async (tx) => { (await tx.doc(Handoffs)).handoffs.h1!.state = state; });
+		const wording = state === "cancelled" ? "cancelled by Orchestrator" : state;
+		await refuse(`h1 is ${wording}: it takes no more reports.`, 2, { ...update, text: "" });
+		await refuse(`h1 is ${wording}: there is nothing to ask.`, 1, ask);
+		await refuse(`h1 is ${wording}: there is nothing to cancel.`, 1, cancel);
+	}
+	const toPayments = await run(2, "payments", { ...msg, lead: "Payments" });
+	const handoff = toPayments.details!.handoff;
+	assert.deepEqual(await run(2, "cancel-payments", { ...cancel, handoff }), { text: `API cancelled ${handoff} “Saved carts”: stop work on it.` });
+	await refuse(`${handoff} is cancelled by API: it takes no more reports.`, 4, { ...update, handoff });
+}));
+
+await test("the 200th message is accepted, the 201st report or ask is not, and cancel still commits", () => calls(async ({ run, refuse, change, doc, receipts, task }) => {
+	await run(1, "open", msg);
+	for (let i = 2; i < 200; i++) await run(2, `report-${i}`, update);
+	const cap = "h1 already has 200 messages: it takes no more.";
+	let full;
+	await assert.rejects(run(1, "waiting-ask", ask, async () => {
+		// An approval can be outstanding while a report fills the last slot.
+		await run(2, "last", update);
+		full = await doc();
+		return { ok: true, by: "switch" };
+	}), { message: cap });
+	assert.equal((await doc())?.handoffs.h1?.thread.length, 200);
+	assert.deepEqual(await doc(), full);
+	assert.equal((await receipts(task))?.results[teamCallKey("waiting-ask")], undefined);
+	await refuse(cap, 2, { ...update, outcome: "done" });
+	await refuse(cap, 1, ask);
+	await run(1, "cancel", cancel);
+	assert.deepEqual([(await doc())?.handoffs.h1?.thread.length, (await doc())?.handoffs.h1?.state], [201, "cancelled"]);
+	await change(async (tx) => { (await tx.doc(Handoffs)).next = 999_999_999_999_999; });
+	const last = (await run(1, "last-opening", msg)).details!;
+	assert.equal(last.handoff, "h999999999999999");
+	assert.deepEqual(await run(1, "last-cancel", { ...cancel, handoff: last.handoff }), { text: "Orchestrator cancelled h999999999999999 “Saved carts”: stop work on it." });
+	await refuse("Hand-off ids are exhausted.", 1, msg, allow);
+}));
+
+await test("start approval is checked again for its call, switch and standing at the write", () => calls(async ({ run, refuse, change }) => {
+	const setSwitch = (on: boolean) => change(async (tx) => { (await tx.doc(Projects)).projects[root.team]!.settings.withoutAsking.startAgents = on; });
+	await refuse(PERMISSION_CHANGED, 1, msg, async () => { await setSwitch(false); return { ok: true, by: "switch" }; });
+	const once = (task: string, call: string, conversation: number, name: "startAgents" | "merge" = "startAgents"): Awaited<ReturnType<typeof requireSwitch>> => ({
+		ok: true, by: "approval", receipt: { task, call, conversation, name },
+	});
+	await refuse(PERMISSION_CHANGED, 1, msg, async (call) => once(call.id, "not this call", call.conversationId));
+	await refuse(PERMISSION_CHANGED, 1, msg, async (call) => once("another-task", call.callId, call.conversationId));
+	await refuse(PERMISSION_CHANGED, 1, msg, async (call) => once(call.id, call.callId, 2));
+	await refuse(PERMISSION_CHANGED, 1, msg, async (call) => once(call.id, call.callId, call.conversationId, "merge"));
+	await refuse(PERMISSION_CHANGED, 1, msg, async (call) => {
+		await change(async (tx) => { (await tx.doc(Library)).conversations["1"]!.access = "read"; });
+		return once(call.id, call.callId, call.conversationId);
+	});
+	await change(async (tx) => { (await tx.doc(Library)).conversations["1"]!.access = "ask"; });
+	await refuse(PERMISSION_CHANGED, 1, msg, async (call) => {
+		await change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[lead.team]!.above = webTeam; });
+		return once(call.id, call.callId, call.conversationId);
+	});
+	await change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[lead.team]!.above = root.team; });
+	assert.ok((await run(1, "allowed", msg, async (call) => once(call.id, call.callId, call.conversationId))).details);
+}));
+
+const namedLead = "Name the lead to message: one directly under you.";
+const unseenLead = (name: string) => `${name} is not a lead you can see.`;
+
+await test("cousin, distant ancestor and removed lead are indistinguishable from an unknown name", async (t) => {
+	for (const [label, conversation, wanted, set] of [
+		["cousin", 4, "Feedback", async (tx: Tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[watcherTeam]!.above = webTeam; }],
+		["two levels above", 4, "Orchestrator", async () => {}],
+		["removed", 1, "API", async (tx: Tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!.removedAt = 1; }],
+	] as const) await t.test(label, () => calls(async ({ change, refuse }) => {
+		await change(set);
+		await refuse(unseenLead(wanted), conversation, { ...msg, lead: wanted });
+		if (wanted !== "Orchestrator") {
+			await change(async (tx) => { (await tx.doc(Agents)).agents[wanted.toLowerCase()]!.name = "Changed"; });
+			await refuse(unseenLead(wanted), conversation, { ...msg, lead: wanted });
+		}
+	}));
+});
+
+await test("only visible leads count: a direct tie refuses, a cousin's name does not", () => calls(async ({ change, refuse, run, doc }) => {
+	await change(async (tx) => { (await tx.doc(Agents)).agents.web!.name = "API"; });
+	await refuse(namedLead, 1, msg);
+	const nested = "t-00000000-0000-0000-0000-000000000005";
+	await change(async (tx) => {
+		(await tx.doc(Agents)).agents.nested = { id: "nested", name: "Shared", projectId: root.team } as AgentProfile;
+		const tree = (await tx.doc(Teams)).projects[root.team]!;
+		await putTeam(tx, { ...tree.teams[paymentsTeam]!, id: nested, lead: "nested", above: paymentsTeam, conversation: null });
+		tree.teams[watcherTeam]!.above = webTeam;
+		(await tx.doc(Agents)).agents.feedback!.name = "Shared";
+	});
+	const result = await run(4, "direct", { ...msg, lead: "Shared" });
+	assert.equal((await doc())?.messages[result.details!.message]?.to, nested);
+}));
+
+await test("malformed lead names are not echoed", () => calls(async ({ refuse }) => {
+	for (const lead of ["API\nInjected", "API\tText", "A".repeat(201)]) await refuse(namedLead, 1, { ...msg, lead });
+}));
+
+await test("malformed work references are not echoed or passed to the resolver", () => calls(async ({ refuse }) => {
+	for (const word of ["API\n#1", `${"A".repeat(201)} #1`, "API #0", "API #1234567890123456", "no item number"])
+		await refuse("That work item is not on a list you can read.", 1, { ...msg, refs: [word] }, undefined, async () => assert.fail("malformed ref reached resolver"));
+}));
+
+await test("start target already paused is refused before asking", () => calls(async ({ change, refuse }) => {
+	await change(async (tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!.paused = { at: 1, by: "person" }; });
+	await refuse(PERMISSION_CHANGED, 1, msg);
+}));
+
+await test("start approval rechecks preview, project, caller and target separately", async (t) => {
+	for (const [label, flip] of [
+		["preview off", async (tx: Tx) => { (await tx.doc(Teams)).preview!.on = false; }],
+		["project gone", async (tx: Tx) => { delete (await tx.doc(Projects)).projects[root.team]; }],
+		["caller replaced", async (tx: Tx) => { (await tx.doc(Projects)).projects[root.team]!.conversation = 6; }],
+		["target removed", async (tx: Tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!.removedAt = 1; }],
+		["target paused", async (tx: Tx) => { (await tx.doc(Teams)).projects[root.team]!.teams[apiTeam]!.paused = { at: 1, by: "person" }; }],
+	] as const) await t.test(label, () => calls(async ({ change, refuse }) => {
+		await refuse(PERMISSION_CHANGED, 1, msg, async (call, name) => {
+			await change(flip);
+			return { ok: true, by: "approval", receipt: { task: call.id, call: call.callId, conversation: call.conversationId, name } };
+		});
+	}));
+});
+
+await test("approval sees a frozen copy and later mutations of the input do not change the write", () => calls(async ({ run, doc }) => {
+	const args = { ...msg, title: "Approved title", text: "Approved text", inform: false, refs: ["#1"] };
+	const result = await run(1, "freeze", args, async ({ arguments: shown }) => {
+		const shownArgs = shown as typeof args;
+		assert.notEqual(shownArgs, args);
+		assert.notEqual(shownArgs.refs, args.refs);
+		assert.ok(Object.isFrozen(shownArgs) && Object.isFrozen(shownArgs.refs));
+		args.title = "Later title";
+		args.text = "Later text";
+		args.refs[0] = "#2";
+		args.inform = true;
+		return { ok: true, by: "switch" };
+	});
+	const after = await doc(), { handoff, message } = result.details!;
+	assert.deepEqual([after?.handoffs[handoff]?.title, after?.messages[message]?.text, after?.handoffs[handoff]?.refs], ["Approved title", "Approved text", [ownRef]]);
+}));
+
+await test("the complete prepared call must still match after approval", () => calls(async ({ refuse, commit, snapshot, task, doc, receipts }) => {
+	const ref = { ...ownRef };
+	await refuse(PERMISSION_CHANGED, 1, { ...msg, refs: ["#1"] }, async () => {
+		ref.number = 2; // A resolver can reuse an object; it does not own the approved value.
+		return { ok: true, by: "switch" };
+	}, async () => ref);
+	let visible = true;
+	await refuse(PERMISSION_CHANGED, 1, { ...msg, refs: ["#1"] }, async () => {
+		visible = false;
+		return { ok: true, by: "switch" };
+	}, async () => visible ? ownRef : undefined);
+	const site = { conversationId: 1, task, callId: "approved", context, api: { commit, snapshot, memo: async () => assert.fail("no Inbox") } };
+	await assert.rejects(runTeamWrite(site, msg, resolve, async () => {
+		site.callId = "different"; // Change one prepared field, keeping target and refs unchanged.
+		return { ok: true, by: "switch" };
+	}), { message: PERMISSION_CHANGED });
+	assert.equal(await doc(), undefined);
+	assert.equal(await receipts(task), undefined);
+}));
+
+await test("replay is owned on the snapshot and both writing-commit paths", async (t) => {
+	for (const where of ["snapshot", "non-start commit", "start commit"] as const) await t.test(where, () => calls(async ({ run, doc }) => {
+		const callId = "colliding-call";
+		let before;
+		if (where !== "start commit") {
+			await run(1, callId, msg);
+			before = await doc();
+			await assert.rejects(run(2, callId, update, undefined, undefined, where === "snapshot" ? undefined : async () => undefined), { message: PERMISSION_CHANGED });
+		} else {
+			await assert.rejects(run(1, callId, msg, async () => {
+				await run(2, callId, { action: "report", text: "Private report" });
+				before = await doc();
+				return { ok: true, by: "switch" };
+			}), { message: PERMISSION_CHANGED });
+		}
+		assert.deepEqual(await doc(), before);
+	}));
+});
+
+await test("twenty raw refs resolve and an ask can itself take slot 200", () => calls(async ({ run, refuse, doc, change }) => {
+	let resolved = 0;
+	const opener = await run(1, "open", { ...msg, refs: Array(20).fill("#1") }, allow, async (...args) => { resolved++; return resolve(...args); });
+	assert.equal(resolved, 40, "twenty before approval, twenty at the writing commit");
+	const { handoff, message } = opener.details!;
+	assert.deepEqual((await doc())?.handoffs[handoff]?.refs, [ownRef]);
+	await change(async (tx) => { (await tx.doc(Handoffs)).handoffs[handoff]!.thread = Array(199).fill(message); });
+	await run(1, "slot-200", { ...ask, handoff });
+	const after = await doc(), last = after?.handoffs[handoff]?.thread[199];
+	assert.equal(after?.handoffs[handoff]?.thread.length, 200);
+	assert.equal(after?.messages[last!]?.kind, "ask");
+	await refuse(`${handoff} already has 200 messages: it takes no more.`, 1, { ...ask, handoff });
 }));

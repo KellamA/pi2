@@ -314,6 +314,7 @@ private struct OrchestratorCard: View {
                     }
                     .controlSize(.small)
                 }
+                OrchestratorQuestionSwitch.control(model: model, project: project)
                 Text("A switch that is off makes each thing it governs wait for you to allow it under Needs you. What waits is answered there, and the change shows in the conversation as a line with Undo.")
                     .font(.system(size: 11.5)).foregroundStyle(Theme.tx3).fixedSize(horizontal: false, vertical: true)
             }
@@ -456,6 +457,7 @@ private struct AgentListRow: View {
         Button("Make Orchestrator…", systemImage: "crown") { promote() }
             .disabled(engine.freshRefusal(project) != nil)
             .help(engine.freshRefusal(project) ?? "Make \(agent.name) the project's orchestrator, with a fresh conversation")
+        MakeLeadButton.item(model: model, project: project, agent: agent)
     }
 
     /// Why a conversation cannot be started with this agent now, in the engine's words.

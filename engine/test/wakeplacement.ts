@@ -25,7 +25,7 @@ import { wireUsage } from "../src/usage.ts";
 import { checkQueuedWakeInput, leadSubmitGate } from "../src/wakeadmission.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
 import { defineWakeKind, saveWakeupIn } from "../src/wakeups.ts";
-import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
+import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeCapIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
 import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const chat = (id: number) => id as unknown as ConversationId;
@@ -868,6 +868,35 @@ await fixture(async (store) => {
 	assert.equal((await f.doc()).woken[fresh]?.length, 1);
 	assert.equal((await f.doc()).woken[f.root]?.length, 1);
 }, "background");
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	f.moveClock();
+	const now = Date.now(), hour = 3_600_000;
+	const cap = (id: number) => store.commit((tx) => wakeCapIn(tx, id));
+	await store.commit(async (tx) => {
+		const { woken } = await tx.doc(Wakes);
+		woken[f.current] = Array.from({ length: 29 }, (_, i) => now - 100 + i);
+		assert.equal(await wakeCapIn(tx, f.current), null);
+		woken[f.current]!.push(now);
+		assert.equal(await wakeCapIn(tx, f.current), now - 100 + hour, "the reader sees this transaction's uncommitted stamps");
+		woken[f.current]!.pop();
+	});
+	assert.equal(await cap(f.current), null);
+	await f.background(f.current, "thirtieth");
+	await f.given(f.current, "thirtieth", "29 wakes still allow one placement");
+	assert.equal(await cap(f.current), now - 100 + hour);
+	const { conversation: fresh } = await f.fresh.handlers!["teams.startFresh"]!({ teamId: team }, undefined as never) as { conversation: number };
+	assert.equal(await cap(fresh), now - 100 + hour, "Start fresh inherits the cap");
+	await f.refresh();
+	await f.background(fresh, "capped");
+	await eventually(f.doc, (doc) => doc.held[fresh]?.why === "cap", "30 wakes hold placement in the new conversation");
+	assert.equal(await f.entry(fresh, "capped"), undefined);
+	f.setClock(now - 100 + hour);
+	assert.equal(await cap(fresh), null);
+	await arrivedIn(fresh);
+	await f.given(fresh, "capped", "placement agrees when the oldest wake leaves the window");
+}, "transactional cap agrees with placement and follows Start fresh");
 
 await fixture(async (store) => {
 	const f = await placement(store);

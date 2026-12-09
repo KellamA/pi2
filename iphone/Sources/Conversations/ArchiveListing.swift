@@ -111,7 +111,8 @@ struct ArchiveListing: Equatable {
             return Conversation(id: row.id, title: row.title, chat: row.isChat, agentName: runsAs?.name, agentColor: runsAs?.color,
                                 detail: parts.joined(separator: " · "), sideChat: sideChat)
         }
-        return ArchiveListing(archivedProjects: archivedProjects, deletedProjects: deletedProjects, conversations: plain, autoArchiveDays: autoArchiveDays)
+        let listing = ArchiveListing(archivedProjects: archivedProjects, deletedProjects: deletedProjects, conversations: plain, autoArchiveDays: autoArchiveDays)
+        return LeadArchive.override(listing, archived: archived, projects: projects, agents: agents) ?? listing
     }
 
     /// The archived conversations whose title, agent, "Chat" or side chat's project has every word typed, as the Mac's

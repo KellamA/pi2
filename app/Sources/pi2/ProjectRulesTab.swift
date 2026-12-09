@@ -48,6 +48,7 @@ struct ProjectRulesTab: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            TeamRulesNotes.rules(model: model, project: project)
             Divider().overlay(Theme.line)
             AddRuleField(engine: engine, projectId: project.id, inset: inset)
         }

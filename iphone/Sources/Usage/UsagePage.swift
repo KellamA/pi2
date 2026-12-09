@@ -93,6 +93,7 @@ struct UsagePage: View {
 
             bars("By project, today", reading.projectRows, id: "projects",
                  footer: "Today's spend in each project's conversations, sub-chats included, with what its side chats spent of it, against its daily limit where it has one.")
+            TeamsUsage(engine: engine)
             bars("By model", reading.modelRows, id: "models")
             bars("By agent", reading.agentRows, id: "agents")
             bars("Conversations that used the most", reading.conversationRows, id: "conversations")

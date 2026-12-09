@@ -3,12 +3,17 @@ import SwiftUI
 
 /// The board reads the same ordered rows as the sidebar. List and folder are effective now, not the lead's own choices.
 struct TeamsTab: View {
-    let engine: EngineClient
+    let model: AppModel
     let project: TeamsRow
+    private var engine: EngineClient { model.engine }
 
     var body: some View {
+        if let page = LeadPage.selected(model: model, project: project) { page } else { board }
+    }
+
+    private var board: some View {
         let rows = engine.teamOverviews(project)
-        ScrollView {
+        return ScrollView {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                 GridRow {
                     Text("Lead").sectionLabel().frame(maxWidth: .infinity, alignment: .leading)
@@ -26,6 +31,10 @@ struct TeamsTab: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
+            TeamLifecycle.allControls(model: model, project: project)
+            TeamLoops.notices(model: model, project: project)
+            LookOverViews.section(model: model, project: project)
+            TeamsReportsToYou.section(engine: engine, project: project)
         }
         .background(Theme.window)
     }
