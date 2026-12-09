@@ -20,13 +20,17 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
-import { type DevicePath, deviceConversationParams, deviceMay, type DeviceSession, devicePlacement, forgetOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
+import { type DevicePath, DEVICE_REST_TOO_LONG, deviceConversationParams, deviceMay, type DeviceSession, devicePlacement, forgetOfferedTo, ONLY_ON_THE_MAC, REACH_HIDDEN_FROM_THE_PHONE } from "./answers.ts";
 import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verifyAttestation } from "./appattest.ts";
 import type { Client } from "./clients.ts";
-import { readFoldersAsStored } from "./reach.ts";
+import { NOT_OFFERED, TOO_MANY_PREVIEWS } from "./folders.ts";
+import { READ_FOLDER_NOT_OFFERED, readFoldersAsStored } from "./reach.ts";
+import { DEVICE_LINE_FAILED, TOO_MANY_LOGGED } from "./remote.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
-import { deviceSees, teamForLogLine, teamShown } from "./teams.ts";
+import { MODEL_NOT_OFFERED } from "./settingsrequests.ts";
+import { UNKNOWN_DEVICE_SUBMISSION } from "./sidechat.ts";
+import { deviceSees, PREVIEW_UNREADABLE, teamForLogLine, teamShown } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // ---- The records (3.2, 4.3, 4.4)
@@ -1597,24 +1601,15 @@ const COALESCE_MS = 60_000;
 
 /**
  * What makes a refusal or a failure one with another, for the log's merging (#997): the device, the path, the method,
- * the outcome and the summary as stored (cleaned and masked), so that only the same request about the same thing (the
- * same file, the same title, the same conversation) merges and a merged entry never reads as tries of something the
- * phone did not ask for (#1015's security read); and for a refusal the words of its why before the first number in
- * them. A refusal's words are the engine's own sentences, and one that carries a size (#924, #940: "this one has
- * 1.2 MB", "… 20,001 characters") is the same refusal whatever the size; a failure's are its handler's, which can
- * repeat what the phone sent, so such failures of one request about one thing are alike whatever they say. The fixed
- * storage and GitHub/Work reasons stay distinct: a refusal before a write and a failure after it must not share a reason.
- * What was done is never merged. Requests about other things are not merged: the split of a device's share bounds them.
+ * the outcome and the stored action, format, verified targets, labels and reason. Only approved reasons distinguish
+ * entries; two rows with no stored reason can merge. Done rows and rows with lossy labels are never merged.
  */
 function logIdentity(entry: DeviceLogEntry): string {
 	return JSON.stringify([entry.device, entry.path, entry.method, entry.outcome, entry.summary, entry.logFormat, entry.logTargets, entry.labels]);
 }
 function mergedBy(entry: DeviceLogEntry): string | undefined {
 	if (entry.outcome === "done" || entry.labels?.some(({ value }) => value.includes("…") || value.includes(KEY_HIDDEN) || value.includes(SECRET_HIDDEN))) return undefined;
-	const why = entry.why ?? "";
-	const kind = why === "No such device is paired with this Mac." || fixedFailureWhy(entry.method, why) ? why
-		: entry.outcome === "failed" ? null : why.replace(/[0-9][\s\S]*$/, "");
-	return JSON.stringify([logIdentity(entry), kind]);
+	return JSON.stringify([logIdentity(entry), entry.why]);
 }
 function sameRepeat(entry: DeviceLogEntry, other: DeviceLogEntry): boolean {
 	return entry.at === other.at && entry.why === other.why && logIdentity(entry) === logIdentity(other);
@@ -1736,7 +1731,8 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
 	const at = entry.at ?? Date.now();
 	const method = loggedMethod(entry.method);
 	const { labels: given, why: reason, ...rest } = entry;
-	const why = reason === undefined ? undefined : clip(logLine(entry.outcome === "done" ? reason : reason.replace(UNKNOWN_SENT, "$1.")), MAX_WHY);
+	const why = reason === undefined ? undefined
+		: entry.outcome === "done" ? clip(logLine(reason), MAX_WHY) : auditReason(reason);
 	const labels: LogLabel[] = [];
 	for (const label of given ?? []) {
 		if (!labelKinds.includes(label?.kind)) continue;
@@ -1852,22 +1848,33 @@ export const GITHUB_TROUBLE = {
 
 export const GITHUB_LIST_ROWS: ReadonlySet<string> = new Set(["github.refresh", "work.list"]);
 export const GITHUB_CHANGE_ROWS: ReadonlySet<string> = new Set(["github.attach", "github.merge", "github.sendBack", "work.create", "work.act"]);
-const GITHUB_FIXED_REASONS: ReadonlySet<string> = new Set(Object.values(GITHUB_TROUBLE));
 
 function hasGithubLogWhy(method: string): boolean {
 	return GITHUB_CHANGE_ROWS.has(method) || GITHUB_LIST_ROWS.has(method) || method === "github.diff" || method === "github.show" || method === "github.settle";
 }
 
 // These refusals quote what the phone sent; the RPC keeps that text, the audit record does not.
-const UNKNOWN_KIND = "(?:list|team|project|conversation|agent|model|work item|method)";
-const UNKNOWN_SENT = new RegExp(`^(Unknown ${UNKNOWN_KIND}):[\\s\\S]*$`);
-const UNKNOWN_FIXED = new RegExp(`^Unknown ${UNKNOWN_KIND}\\.$`);
-function fixedFailureWhy(method: string, why: string): boolean {
-	return why === STORAGE_COMMIT_FAILED || UNKNOWN_FIXED.test(why) || (hasGithubLogWhy(method) && GITHUB_FIXED_REASONS.has(why));
+const UNKNOWN_KINDS = ["list", "team", "project", "conversation", "agent", "model", "work item", "method"];
+const UNKNOWN_SENT = new RegExp(`^(Unknown (?:${UNKNOWN_KINDS.join("|")})):[\\s\\S]*$`);
+const UNKNOWN_WORDS = UNKNOWN_KINDS.map((kind) => `Unknown ${kind}.`);
+let auditReasons: ReadonlySet<string> | undefined;
+function auditReason(reason: string): string | undefined {
+	// Built at first write: several sources of these words themselves use the devices' log.
+	auditReasons ??= new Set([
+		ONLY_ON_THE_MAC, STORAGE_COMMIT_FAILED, ...Object.values(GITHUB_TROUBLE), ...UNKNOWN_WORDS,
+		"No such device is paired with this Mac.", "Reach from an iPhone is off on this Mac.", "This device is suspended. Resume it on the Mac's Devices page.",
+		"The item's presence signature is not the presence key's.", PRESENCE_BY_NEITHER_KEY, PRESENCE_NOT_THE_KEYS, PRESENCE_KEY_WAITS, PRESENCE_KEY_ALREADY_WAITS,
+		UNKNOWN_DEVICE_SUBMISSION, TOO_MANY_LOGGED, PREVIEW_UNREADABLE, MODEL_NOT_OFFERED, READ_FOLDER_NOT_OFFERED, DEVICE_LINE_FAILED,
+		REACH_HIDDEN_FROM_THE_PHONE, DEVICE_REST_TOO_LONG, TOO_MANY_PREVIEWS, NOT_OFFERED, "That conversation is not open",
+		"Start Fresh from a phone needs the conversation and the lead it showed you.",
+	]);
+	const fixed = reason.replace(UNKNOWN_SENT, "$1.");
+	return auditReasons.has(fixed) ? fixed : undefined;
 }
 
 function githubLogWhy(method: string, why: string): string {
-	return !hasGithubLogWhy(method) || fixedFailureWhy(method, why) ? why : "Look on the Mac for why.";
+	return !hasGithubLogWhy(method) || why === STORAGE_COMMIT_FAILED || UNKNOWN_WORDS.includes(why) || Object.values(GITHUB_TROUBLE).some((fixed) => fixed === why)
+		? why : "Look on the Mac for why.";
 }
 
 /**

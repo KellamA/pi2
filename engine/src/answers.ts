@@ -459,6 +459,7 @@ function textsOf(method: string): TextTree {
 }
 
 const characters = (n: number) => n.toLocaleString("en-US");
+export const DEVICE_REST_TOO_LONG = `A request from a phone can carry at most ${characters(MAX_OTHER_FROM_A_DEVICE)} characters beside its message or its longer texts; this one carries more. Shorten what it holds, or do this on the Mac.`;
 
 /**
  * Why the parameters are refused for their texts, or null: walked without recursion, a value at a time, each named text
@@ -468,7 +469,7 @@ const characters = (n: number) => n.toLocaleString("en-US");
  */
 function otherTextRefusal(params: Params, tree: TextTree): string | null {
 	let left = MAX_OTHER_FROM_A_DEVICE;
-	const over = `A request from a phone can carry at most ${characters(MAX_OTHER_FROM_A_DEVICE)} characters beside its message or its longer texts; this one carries more. Shorten what it holds, or do this on the Mac.`;
+	const over = DEVICE_REST_TOO_LONG;
 	const waiting: [unknown, TextTree | undefined][] = [];
 	// Each value is measured as it is met, so that what waits to be walked is never more than the count allows.
 	const meet = (value: unknown, node: TextTree | undefined): string | null => {

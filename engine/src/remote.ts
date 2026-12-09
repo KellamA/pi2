@@ -1836,13 +1836,14 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 		}
 	}
 	// Stopping a follow uses the existing activity's project, not the request's unused projectId.
-	const logParams = logged && method === "pushes.follow" && params.on === false
-		? { ...params, projectId: pushes?.settings(deviceId).follows.find(({ activity }) => activity === params.activity)?.projectId } : params;
+	const stopsFollow = logged && method === "pushes.follow" && params.on === false;
+	const follow = stopsFollow ? pushes?.followForLog(deviceId, params.activity) : undefined;
+	const logParams = stopsFollow ? { ...params, projectId: follow?.projectId } : params;
 	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom) : { summary: requestSummary };
 	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
 	const widens = answer === "face";
 	const writeLog = (outcome: "done" | "failed", why?: string) =>
-		logDevice({ device: deviceId, path, method, ...(outcome === "done" ? words : { summary: requestSummary }), presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
+		logDevice({ device: deviceId, path, method, ...(outcome === "done" && (follow?.stillLive() ?? true) ? words : { summary: requestSummary }), presence: true, outcome, ...(why === undefined ? {} : { why }), ...(widens ? { widens: true as const } : {}) }, widens).catch((error) =>
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 		);
 	// deviceHolds just checked that the device is still paired.

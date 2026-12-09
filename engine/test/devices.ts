@@ -1204,10 +1204,19 @@ class Phone {
 	const expected = { kind: dirty.kind, value: `one ${KEY_HIDDEN} ${"x".repeat(119 - 5 - KEY_HIDDEN.length)}…` };
 	await logDevice({ ...tagged, outcome: "done", labels: [{ kind: "unknown", value: "drop this" }, { kind: "model", value: 42 }, ...Array(5).fill(dirty)] });
 	await logDevice({ ...tagged, at: taggedAt + 1, outcome: "failed", labels: [dirty], why: "Unknown conversation: some supplied text" });
+	const echoes = [
+		["pushes.set", "Unknown setting: a key the phone made up"],
+		["agents.save", "There is already an agent called A name from the phone"],
+		["projects.rules.remove", "Unknown rule: a rule id from the phone"],
+	] as const;
+	for (const [method, why] of echoes) await logDevice({ ...tagged, method, outcome: "failed", why });
 	await flushDeviceLog();
 	const legacy: DeviceLogEntry = { at: taggedAt - 100, device: phone.id, path: "relay", method: "conversation.export", summary: "Private title from an old row", action: "Stray action without a format", presence: true, outcome: "done", labels: [{ kind: "conversationTitle", value: "Do not infer a format" }] };
 	await harness.commit(async (tx) => { (await tx.doc(DeviceLog)).entries.unshift(legacy); }, context);
 	const { labels: _legacyLabels, action: _legacyAction, ...legacyWire } = legacy;
+	const deviceClient = { device: { id: phone.id } } as Client;
+	const older = await deviceRequests["devices.selfLog"]!({ before: taggedAt }, deviceClient) as { entries: DeviceLogEntry[] };
+	assert.deepEqual(older.entries.find((row) => row.at === legacy.at && row.method === legacy.method), { ...legacyWire, summary: legacy.method }, "an older page projects the unmarked record too");
 	for (const [method, field] of [["devices.selfLog", "entries"], ["devices.self", "log"]] as const) {
 		const reply = await deviceRequests[method]!({}, { device: { id: phone.id } } as Client) as Record<string, DeviceLogEntry[]>;
 		const rows = reply[field]!;
@@ -1224,7 +1233,12 @@ class Phone {
 	assert.deepEqual(entries[0], legacy, "reading both projections left the unmarked record as stored");
 	const oversized = entries.findLast((row) => row.method === "unknown")!;
 	assert.equal(oversized.method, "unknown", "a method no list places is logged under one name, never its text");
-	assert.ok(oversized.summary.length <= 200 && oversized.why!.length <= 200, "summary and why are cut short");
+	assert.ok(oversized.summary.length <= 200 && !Object.hasOwn(oversized, "why"), "summary is bounded and unapproved why is absent");
+	for (const [method] of echoes) {
+		const row = entries.find((entry) => entry.at === taggedAt && entry.method === method && entry.outcome === "failed");
+		assert.ok(row !== undefined && !Object.hasOwn(row, "why"), method);
+	}
+	assert.equal(entries.find((entry) => entry.at === taggedAt + 1 && entry.method === tagged.method)?.why, "Unknown conversation.", "keeps the exact allow-listed reason");
 	const refusedOnce = { device: phone.id, path: "relay" as const, summary: "providers.setKey", presence: true, outcome: "refused" as const, why: ONLY_ON_THE_MAC };
 	for (let i = 0; i < 30; i++) {
 		await logDevice({ ...refusedOnce, method: "providers.setKey" });
@@ -6338,7 +6352,7 @@ try {
 		assert.equal((await ask("needs.answer", { id: "no-such", answer: { kind: "decision", text: overByOne } })).error, overAnswer("just over 1 MB"), "an answer under Needs you");
 		const fromMac = await app.call("submit", { id: typedIn, text: overByOne });
 		assert.ok(fromMac.submissionId !== undefined, "the same message from the Mac's own app is taken");
-		const logged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.why === overMessage("just over 1 MB"));
+		const logged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.why === undefined);
 		assert.ok(logged.some((entry: any) => entry.method === "submit" && entry.outcome === "refused" && entry.summary === "submit: refused for the text it carries"), "refused in the devices' log, summarized by its method alone (#940)");
 		assert.ok(!JSON.stringify(logged).includes("éééé"), "with nothing of the text");
 
@@ -6683,7 +6697,7 @@ try {
 		// Nothing of a refused text anywhere: the devices' log keeps the sentence, engine.log and the engine's files nothing.
 		const mark = refused(8);
 		const logged = (await app.call("devices.log", { device: phone.id })).entries;
-		assert.ok(logged.some((entry: any) => entry.method === "work.act" && entry.outcome === "refused" && entry.why === over("A task", 20_000, 20_001)), "refused in the devices' log, with its sentence");
+		assert.ok(logged.some((entry: any) => entry.method === "work.act" && entry.outcome === "refused" && entry.action === "work.act: refused for the text it carries" && entry.why === undefined), "refused in the devices' log, without request-derived size");
 		assert.ok(!JSON.stringify(logged).includes(mark), "the devices' log holds nothing of a refused text");
 		assert.ok(!engineLog.slice(logFrom).includes(mark), "nor engine.log");
 		const keptIn = (text: string) =>
@@ -6888,13 +6902,12 @@ try {
 		await flushDeviceLog();
 		assert.deepEqual((await stored()).filter((entry) => entry.device === asked).map(({ logTargets, labels, count }) => [logTargets?.[0], labels?.[0]?.value, count]),
 			[["dev_a", "One", 2], ["dev_b", "One", undefined], ["dev_a", "Two", undefined]], "same time and action: only identical full target and label merge");
-		// Refusals in 2,500 words of their own, which nothing merges: they push out only one another, past half the share.
-		const words = (i: number) => [...i.toString(26)].map((digit) => String.fromCharCode(97 + Number.parseInt(digit, 26))).join("");
-		for (let i = 0; i < 2_500; i++) await logDevice({ device, path: "relay", method: "variables.set", summary: "variables.set", presence: true, outcome: "refused", why: `Refused for ${words(i)}`, at: base + 200_000 + i });
+		// Distinct synthetic actions keep these refusals apart even without a stored reason.
+		for (let i = 0; i < 2_500; i++) await logDevice({ device, path: "relay", method: "variables.set", summary: `Refused action ${i}`, presence: true, outcome: "refused", why: `Refused for supplied value ${i}`, at: base + 200_000 + i });
 		mine = (await stored()).filter((entry) => entry.device === device);
 		assert.equal(mine.filter((entry) => entry.outcome === "done").length, 5, "2,500 refusals in words of their own push out no file shown");
 		assert.equal(mine.length, 2_000, "and the device keeps its share of 2,000");
-		assert.ok(mine.some((entry) => entry.why === `Refused for ${words(2_499)}`) && !mine.some((entry) => entry.why === `Refused for ${words(0)}`), "the newest refusals, the oldest gone first");
+		assert.ok(mine.some((entry) => entry.summary === "Refused action 2499" && entry.why === undefined) && !mine.some((entry) => entry.summary === "Refused action 0"), "the newest refusals, the oldest gone first");
 		// And the reverse: what the device did pushes out no more than half its share of refusals.
 		for (let i = 0; i < 2_500; i++) await logDevice({ device, path: "relay", method: "submit", summary: `Sent a message ${i}`, presence: true, outcome: "done" });
 		mine = (await stored()).filter((entry) => entry.device === device);
@@ -7021,7 +7034,7 @@ try {
 			const mine = entries.filter((entry) => entry.method === method && entry.outcome === outcome && why(entry.why ?? ""));
 			return { entries: mine.length, count: mine.reduce((sum, entry) => sum + (entry.count ?? 1), 0) };
 		};
-		const compacting = (text: string) => text.startsWith("Instructions for compacting from a phone can be at most 20,000 characters; this one has ");
+		const compacting = (text: string) => text === "";
 		const pinning = (text: string) => text === "Unknown conversation.";
 		const before = await logged();
 		const { id: compacted } = (await ask("conversation.create", { model: { provider: "demo", modelId: "demo-1" } })).result;
