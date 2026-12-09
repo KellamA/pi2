@@ -3739,9 +3739,12 @@ FEATURES.push((host, engine) => {
 		const begin = (title: string) => heldReport(local, "Builder", title);
 		const wokenForReport = async (run: Awaited<ReturnType<typeof begin>>, id: number) => {
 			await run.ending();
-			await app.until(`wake for ${run.chat}`, () => run.read()?.delivered, SOON);
-			assert.equal(run.read()?.delivered?.by, "wake");
-			assert.equal(run.read()?.delivered?.conversationId, id);
+			const row = await app.until(`wake for ${run.chat}`, () => {
+				const row = run.read();
+				return row?.delivered?.by ? row : undefined;
+			}, SOON);
+			assert.equal(row.delivered.by, "wake");
+			assert.equal(row.delivered.conversationId, id);
 			await app.until(`wake answered by ${id}`, () => app.state(id)?.busy === false && app.items(id, "marker").some((item) => item.text.startsWith("pi² woke the agent") && item.text.includes(String(run.chat))), SOON);
 		};
 		await setProject({ wakeOnReports: true });

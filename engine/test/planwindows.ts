@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { GITHUB_COPILOT_MODELS } from "@earendil-works/pi-ai/providers/github-copilot.models";
-import { KeychainCredentialStore } from "../src/credentials.ts";
+import { credentialStore } from "../src/credentials.ts";
 import { limitsReport, nearlyUsedUp, type ProviderLimits, refusedWindow, resetWords, windowWords } from "../src/limits.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain } from "./patience.ts";
 // The engine takes changes to what the person set only from its app's connection (#513): this test's connection stands
@@ -98,15 +98,9 @@ function step(name: string): void {
 
 const home = mkdtempSync(join(tmpdir(), "pi2-planwindows-"));
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-planwindows-${process.pid}`);
-const store = new KeychainCredentialStore(home, KEYCHAIN_SERVICE);
-process.on("exit", () => {
-	rmSync(home, { recursive: true, force: true });
-	for (const account of ["anthropic", "github-copilot"]) {
-		try {
-			execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account], { stdio: "ignore" });
-		} catch {}
-	}
-});
+process.env.PI2_KEYCHAIN_SERVICE = KEYCHAIN_SERVICE; // Seed the same store the engine will read.
+const store = credentialStore(home);
+process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 
 const fiveReset = Date.now() + 2 * 3_600_000;
 const monthReset = Date.now() + 9 * 86_400_000;

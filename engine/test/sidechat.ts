@@ -32,6 +32,7 @@ import { Providers } from "../src/providers.ts";
 import { MODEL_NOT_OFFERED, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { checkSideChatCarryOn, deviceSideChatAllowed, entryLines, reserveSideChat, sideChatNext, sideChatProvidersMoved, sideChatReady, thinkingFor, wireSideChat } from "../src/sidechat.ts";
 import { makeScratch, scratchRoot } from "../src/scratch.ts";
+import { variableEngineArgs } from "./fixtures/variable-store.ts";
 import { EngineClient, exited, running, standInApp, stop, testKeychain, until } from "./patience.ts";
 
 function step(name: string): void {
@@ -274,9 +275,8 @@ function step(name: string): void {
 
 // ---- A real engine
 
-const home = mkdtempSync(join(tmpdir(), "pi2-side-"));
+const home = realpathSync(mkdtempSync(join(tmpdir(), "pi2-side-")));
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pi2-side-work-")));
-const main = join(import.meta.dirname, "..", "src", "main.ts");
 const KEYCHAIN_SERVICE = testKeychain(`dev.pi2.credentials.test-sidechat-${process.pid}`);
 const engineLog = join(home, "engine.log");
 const folder = join(scratch, "project");
@@ -521,11 +521,7 @@ function removeWhatItMade(): void {
 	rmSync(home, { recursive: true, force: true });
 	rmSync(scratch, { recursive: true, force: true });
 	rmSync(scratchRoot(home), { recursive: true, force: true });
-	try {
-		while (true) execFileSync("/usr/bin/security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE], { stdio: "ignore" });
-	} catch {
-		// None left.
-	}
+	// testKeychain removes this run's items on macOS; Linux's fixture goes with home.
 }
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
 	process.once(signal, () => {
@@ -542,7 +538,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 const boot = () => {
 	const log = openSync(engineLog, "a");
 	try {
-		return spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", log] });
+		return spawn(process.execPath, variableEngineArgs(home), { env, stdio: ["ignore", "ignore", log] });
 	} finally {
 		closeSync(log);
 	}
