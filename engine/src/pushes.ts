@@ -580,6 +580,16 @@ export class Pushes {
 		return { needs, limits, answers, quiet: [...quiet], follows: follows.map(({ projectId, activity }) => ({ projectId, activity })) };
 	}
 
+	/** Audit snapshot only: no change to the follow or its settings. */
+	followForLog(device: string, activity: unknown): { projectId: string; stillLive: () => boolean } | undefined {
+		const follow = this.#own(device).follows.find((one) => one.activity === activity);
+		if (follow === undefined) return undefined;
+		const stillLive = () => this.#liveFollow(follow, this.#parts.now());
+		return stillLive() ? { projectId: follow.projectId, stillLive } : undefined;
+	}
+
+	#liveFollow(follow: Follow, now: number): boolean { return now - follow.since < FOLLOW_KEPT_MS; }
+
 	#own(device: string): PushSettings {
 		return this.#settings.get(device) ?? defaults();
 	}
@@ -650,8 +660,8 @@ export class Pushes {
 	/** Follows past FOLLOW_KEPT_MS are dropped from `settings`. */
 	#forgetActivity(device: string, settings: PushSettings): void {
 		const now = this.#parts.now();
-		for (const one of settings.follows.filter((follow) => now - follow.since >= FOLLOW_KEPT_MS)) this.#activities.delete(`${device}:${one.activity}`);
-		settings.follows = settings.follows.filter((follow) => now - follow.since < FOLLOW_KEPT_MS);
+		for (const one of settings.follows.filter((follow) => !this.#liveFollow(follow, now))) this.#activities.delete(`${device}:${one.activity}`);
+		settings.follows = settings.follows.filter((follow) => this.#liveFollow(follow, now));
 	}
 
 	// -- What happened in the engine

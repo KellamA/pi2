@@ -1,9 +1,10 @@
 // The transaction-scoped part of wake admission (15.8). Nothing here places input or changes a hold.
-import { AgentDoc, type ConversationId, type Tx } from "@earendil-works/pi-durable";
+import type { Tx } from "@earendil-works/pi-durable";
 import { isPutAway } from "./archive.ts";
 import type { FeatureParts } from "./features.ts";
+import { nextInputModelIn } from "./followmodel.ts";
 import { durableProjectAgentIds } from "./projectagents.ts";
-import { admit, limitError, wakePastLimit } from "./projectlimits.ts";
+import { admit, limitError } from "./projectlimits.ts";
 import { type LimitReading, Projects } from "./projects.ts";
 import { Agents, Library, runsAs } from "./state.ts";
 import { pathOf, STANDING_UNREADABLE, storedProjectTeamsIn, storedTeamOfAgentIn, teamOf, teamOfConversation, teamsOn, unavailableTeamPlacement } from "./teams.ts";
@@ -75,18 +76,14 @@ async function targetIn(tx: Tx, conversationId: number, followEarlier: boolean, 
 }
 
 /** The person bypasses project limits only, never standing. Unmarked inputs and old records are automatic. */
-export async function wakeAdmissionIn(tx: Tx, conversationId: number, from: WakeOrigin = {}): Promise<WakeAdmission> {
+export async function wakeAdmissionIn(tx: Tx, conversationId: number, from: WakeOrigin = {}, when?: Parameters<typeof nextInputModelIn>[2]): Promise<WakeAdmission> {
 	const standing = await wakeTargetIn(tx, conversationId);
 	if (standing.kind !== "lead" || from.person === true) return standing;
 	const { target } = standing;
 	const { projectId, conversationId: current, lead } = target;
+	// Even without a receipt, use admit's read-only card path: no new card or token, no passLimits.
 	const confirmed = from.confirmed ?? [];
-	if (confirmed.length === 0) {
-		const limit = await wakePastLimit(tx, projectId, current);
-		return limit === null ? standing : { kind: "hold", why: "limit", target, limit };
-	}
-	// A receipt takes admit's read-only card path: all current breaches, no new card or token, no passLimits.
-	const model = (await tx.doc(AgentDoc, current as unknown as ConversationId)).model;
+	const model = await nextInputModelIn(tx, current, when);
 	const result = await admit({ kind: "wakeup", by: { kind: "agent", agentId: lead, conversationId: current }, agentId: lead,
 		agentName: lead, chat: current, parent: null, work: null, title: null, task: "", options: {} }, undefined, { tx, projectId, model, card: confirmed });
 	return result.ok ? standing : { kind: "hold", why: "limit", target, limit: result.limit };
