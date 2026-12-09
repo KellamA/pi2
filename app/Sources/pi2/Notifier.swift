@@ -48,8 +48,9 @@ final class Notifier {
     func needsYou(_ need: NeedItem) {
         guard enabled, !NSApp.isActive else { return }
         let content = UNMutableNotificationContent()
+        let words = TeamNotificationWords.words(for: need)
         let who = need.agentName ?? "An agent"
-        content.title = switch need.kind {
+        let title = switch need.kind {
         case "approval": "\(who) needs approval"
         case "question", "decision": "\(who) has a question"
         case "reach": "\(who) asks for more reach"
@@ -57,7 +58,8 @@ final class Notifier {
         case "limit": "\(who) is held back by a limit"
         default: "\(who) needs you"
         }
-        content.body = need.short
+        content.title = words?.title ?? title
+        content.body = words?.body ?? need.short
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: need.id, content: content, trigger: nil))
     }
