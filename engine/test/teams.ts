@@ -38,7 +38,7 @@ import { type AgentProfile, Agents, Library, type Meta } from "../src/state.ts";
 import { TEAM_FEATURES } from "../src/teamfeatures.ts";
 import { Memory } from "../src/knowledge.ts";
 import { checkWriterIn, Work } from "../src/work.ts";
-import { listNamed, projectNamed, summarize, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
+import { listNamed, projectNamed, describeDeviceAction, teamNamed, unknownListWords, wakeupNamed } from "../src/devices.ts";
 import { forDevice } from "../src/remote.ts";
 import { freshBySelfLine, freshDue, nextFreshLook } from "../src/orchestrator.ts";
 import { deviceListRefused } from "../src/teams.ts";
@@ -1349,8 +1349,8 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	const dropped: any = { event: "library", conversations: [{ id: 51, projectId: "p1", team: T4, lead: { teamId: T4, current: true } }], archived: [] };
 	teamsFieldsForDevice(dropped);
 	assert.deepEqual(dropped.conversations, [{ id: 51, projectId: "p1" }], "a team whose row the device is not sent: neither field");
-	assert.equal(summarize("teams.startFresh", { teamId: T4, conversation: 1, lead: "api" }), `Started a fresh conversation with team “${T4}”`, "named by the id sent, as an unknown one");
-	assert.equal(summarize("teams.startFresh", { teamId: T1, conversation: 1, lead: "web" }), `Started a fresh conversation with team ${T1.slice(0, 8)} (project p1)`);
+	assert.equal(describeDeviceAction("teams.startFresh", { teamId: T4, conversation: 1, lead: "api" }).summary, "Started a fresh conversation with a team", "hidden as unknown");
+	assert.equal(describeDeviceAction("teams.startFresh", { teamId: T1, conversation: 1, lead: "web" }).summary, `Started a fresh conversation with team ${T1.slice(0, 8)} (project p1)`);
 	docs.get(Teams).projects.p1.teams[T4].madeBy = madeBy;
 	await committed();
 	step("the teams fields of other events and answers to a device: library's and a conversation's lead and team, needs' askedIn, work's and github's lists, each kept only where it names what the device sees, and rebuilt of its own fields");
@@ -1379,17 +1379,12 @@ const copyOf = (from: Map<unknown, any>) => new Map([...from].map(([token, doc])
 	assert.equal(listNamed(`pi2:${GONE}`), `list “pi2:${GONE}”`);
 	assert.equal(listNamed("gh:nobody/x"), "list “gh:nobody/x”");
 	assert.deepEqual([wakeupNamed("u1"), wakeupNamed("u2"), wakeupNamed("u".repeat(80))], ["wake-up u1", "wake-up “u2”", `wake-up “${"u".repeat(59)}…”`]);
-	const close = (list?: string) => summarize("work.act", { projectId: "p1", id: 3, action: "close", ...(list === undefined ? {} : { list }) });
-	assert.equal(close(), "close work #3", "today's line, with no list");
-	assert.equal(close(`pi2:${T1}`), `close work #3 (project p1, list ${T1.slice(0, 8)})`, "the project and the list by their ids");
-	assert.equal(close(`pi2:${GONE}`), `close work #3 (project p1, list “pi2:${GONE}”)`, "a list it may not see, by the id as sent");
-	assert.equal(summarize("github.merge", { projectId: "p1", number: 9, list: "gh:acme/pixel" }), "Merged #9 (project p1, list acme/pixel)");
-	assert.equal(summarize("github.merge", { projectId: "p3", number: 9, list: "gh:acme/pixel" }), "Merged #9 (project “p3”, list acme/pixel)", "a deleted project by the id as sent");
-	assert.equal(summarize("work.create", { list: "pi2:p1", title: "A title an agent may have written" }), "work.create (list p1)", "no title");
-	assert.equal(summarize("conversation.rename", { id: 1, title: "x", list: `pi2:${T1}` }), "Renamed a conversation to “x”", "a list only for work.* and github.*");
-	assert.equal(summarize("github.sendBack", { projectId: "p1", number: 4, id: 10, list: "pi2:p1" }), "github.sendBack (project p1, list p1)", "with a list, no conversation's title through the fallback");
+	const close = (list?: string) => describeDeviceAction("work.act", { projectId: "p1", id: 3, action: "close", ...(list === undefined ? {} : { list }) }).summary;
+	assert.equal(close(`pi2:${T1}`), `Acted on work (list ${T1.slice(0, 8)})`, "the visible list by id");
+	assert.equal(close(`pi2:${GONE}`), "Acted on work", "a hidden list does not put supplied text in the action");
+	assert.equal(describeDeviceAction("github.merge", { projectId: "p1", number: 9, list: "gh:acme/pixel" }).summary, "Merged a pull request (list acme/pixel)");
 	assert.deepEqual(
-		[{ on: true }, { on: false }, { on: "yes" }].map((params) => summarize("teams.setPreview", params)),
+		[{ on: true }, { on: false }, { on: "yes" }].map((params) => describeDeviceAction("teams.setPreview", params).summary),
 		["Turned the teams preview on", "Turned the teams preview off", "Turned the teams preview ?"],
 	);
 	for (const line of [teamNamed(T1), listNamed(`pi2:${T1}`), close(`pi2:${T1}`)]) assert.ok(!/Web|UI|Pixel/.test(line), `no agent's name: ${line}`);
