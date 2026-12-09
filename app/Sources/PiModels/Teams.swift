@@ -26,19 +26,19 @@ public struct TeamsRow: Decodable, Equatable, Sendable {
     public let teams: [TeamRow]
     /// By agent id; a lead belongs to its own team.
     public let members: [String: String]
-    /// The pieces that own these parts will interpret their payloads. Absent is different from empty.
-    public let handoffs: [JSONValue]?
-    public let reports: [JSONValue]?
-    public let wakeups: [JSONValue]?
-    public let proposals: [JSONValue]?
-    public let answered: [JSONValue]?
-    public let lookOvers: [JSONValue]?
+    /// Absent means the part wasn't sent. It isn't a reading of no rows.
+    public let handoffs: [HandoffRow]?
+    public let reports: [TeamMessage]?
+    public let wakeups: [WakeUpRow]?
+    public let proposals: [ProposalRow]?
+    public let answered: [AnsweredRow]?
+    public let lookOvers: [TeamLookOverRow]?
     public let topPaused: Bool?
     public let removed: [TeamRow]?
     public let releases: [TeamReleaseRow]?
     public let loops: [TeamLoopRow]?
     public let spend: TeamSpendRow?
-    public let data: [String: JSONValue]?
+    public let data: [String: TeamOwnDataRow]?
     public let adoptions: [TeamAdoptionRow]?
 
     private enum CodingKeys: String, CodingKey {
@@ -52,18 +52,18 @@ public struct TeamsRow: Decodable, Equatable, Sendable {
         answerQuestions = try fields.decode(Bool.self, forKey: .answerQuestions)
         teams = try fields.decode([TeamWireRow<TeamRow>].self, forKey: .teams).compactMap(\.value)
         members = try fields.decode([String: String].self, forKey: .members)
-        handoffs = try fields.decodeIfPresent([JSONValue].self, forKey: .handoffs)
-        reports = try fields.decodeIfPresent([JSONValue].self, forKey: .reports)
-        wakeups = try fields.decodeIfPresent([JSONValue].self, forKey: .wakeups)
-        proposals = try fields.decodeIfPresent([JSONValue].self, forKey: .proposals)
-        answered = try fields.decodeIfPresent([JSONValue].self, forKey: .answered)
-        lookOvers = try fields.decodeIfPresent([JSONValue].self, forKey: .lookOvers)
+        handoffs = fields.teamRows(HandoffRow.self, forKey: .handoffs)
+        reports = fields.teamRows(TeamMessage.self, forKey: .reports)
+        wakeups = fields.teamRows(WakeUpRow.self, forKey: .wakeups)
+        proposals = fields.teamRows(ProposalRow.self, forKey: .proposals)
+        answered = fields.teamRows(AnsweredRow.self, forKey: .answered)
+        lookOvers = fields.teamRows(TeamLookOverRow.self, forKey: .lookOvers)
         topPaused = try? fields.decode(Bool.self, forKey: .topPaused)
         removed = fields.teamRows(TeamRow.self, forKey: .removed)
         releases = fields.teamRows(TeamReleaseRow.self, forKey: .releases)
         loops = fields.teamRows(TeamLoopRow.self, forKey: .loops)
         spend = try? fields.decode(TeamSpendRow.self, forKey: .spend)
-        data = try fields.decodeIfPresent([String: JSONValue].self, forKey: .data)
+        data = fields.teamRowsByID(TeamOwnDataRow.self, forKey: .data)
         adoptions = fields.teamRows(TeamAdoptionRow.self, forKey: .adoptions)
     }
 
