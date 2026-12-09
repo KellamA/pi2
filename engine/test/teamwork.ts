@@ -21,7 +21,7 @@ import { pinnedTeamOf, pinTeamIn, Teams, teams, TEAM_SWITCHES, wireWatcher, type
 import { checkTeamWorkIn, recheckTeamWorkWriteIn, type TeamWorkAction, type TeamWorkAuthorization, type TeamWorkInvocation, type TeamWorkSite } from "../src/teamworkpolicy.ts";
 import { localWork, resolveLocalWorkItemIn, TeamWork, type LocalWorkTarget, type LocalWorkWrite } from "../src/teamwork.ts";
 import { Handoffs, runTeamWrite, type ResolveTeamRef, type TeamCaller } from "../src/teamtool.ts";
-import { actedAnswer, createTeamWorkAdapters, githubListShim, listWorkBackend, prepareWorkResolvers, readWork, replayListWork, teamWorkNewsLine, Work, workListLabelIn, workNewsText, workReceipt, workReceiptOf, type Call, type WorkAction, type WorkItem, type WorkState } from "../src/work.ts";
+import { actedAnswer, createTeamWorkAdapters, githubListShim, listWorkBackend, prepareWorkResolvers, readWork, replayListWork, teamWorkNewsLine, wireGithubWork, Work, work, workListLabelIn, workNewsText, workReceipt, workReceiptOf, type Call, type WorkAction, type WorkItem, type WorkState } from "../src/work.ts";
 
 const project: Project = { id: "p-shop", name: "Shop", folder: null, repository: null, orchestratorId: "shop", conversation: 11, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1 };
 const list = (owner: string): LocalWorkTarget => ({ project, list: `pi2:${owner}`, owner });
@@ -313,8 +313,6 @@ test("list adapters distinguish #1 in list, show, one-line answer, receipt, repl
 		const child = await tx.createConversation({ ownership: { kind: "ownerless" } });
 		return tx.createTask(receiptTask, null, { ownership: { kind: "conversation" }, conversationId: child.id });
 	});
-	const legacy = await workReceiptOf({ context, api: { taskId, callId, snapshot: read().snapshot.bind(read()) } } as Call);
-	assert.equal(legacy, undefined);
 	for (const [target, label, name, change] of [[api, "Api", "API secret", 4], [web, "Other", "Web secret", 5]] as const) {
 		const call = { context, api: { taskId, callId: `${callId}-${label}`, snapshot: read().snapshot.bind(read()) } } as Call;
 		// A person's request has no tool invocation or switch permission.
@@ -352,6 +350,33 @@ test("list adapters distinguish #1 in list, show, one-line answer, receipt, repl
 	assert.deepEqual((await read().snapshot(Handoffs, context))?.handoffs[opened.details!.handoff]?.refs, [ref(api), ref(web)]);
 	await assert.rejects(backend.apply(api, "file", null, person, title("Unbound")), { message: denied });
 	assert.equal((await backend.list(api, {})).length, 1);
+}));
+
+test("legacy work receipts replay through the old tool and overwrite list metadata", () => fixture(async ({ commit, read }) => {
+	const { taskId, conversationId, item } = await commit(async (tx) => {
+		const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+		const taskId = await tx.createTask(receiptTask, null, { ownership: { kind: "conversation" }, conversationId: id });
+		const { item } = await localWork.applyIn(tx, shop, "file", null, person, title("Legacy item"));
+		return { taskId, conversationId: id, item };
+	});
+	const call = { context, api: { taskId, conversationId, callId: "replay",
+		snapshot: read().snapshot.bind(read()), commit: async () => assert.fail("a receipt must not write again") } } as unknown as Call;
+	const tool = work({ meta: () => undefined } as unknown as Host, readEngine(read)).tools![0]!;
+	const done = { item, change: 12 };
+	const verifyLegacy = async () => {
+		const stored = await workReceiptOf(call);
+		assert.deepEqual(stored, { call: call.api.callId, ...done });
+		assert.deepEqual(await tool.execute({ action: "file" }, call.api, context), {
+			output: [{ type: "text", text: 'Filed #1 “Legacy item”, no tier.' }], details: { id: 1, state: "open", change: 12 },
+		});
+		assert.equal(replayListWork(stored, shop, "file", person, {}, identity), undefined);
+	};
+	await commit((tx) => workReceipt(tx, call, done));
+	await verifyLegacy();
+	await commit((tx) => workReceipt(tx, call, { ...done, list: shop.list, listName: "Shop" }));
+	assert.deepEqual(replayListWork(await workReceiptOf(call), shop, "file", person, {}, identity), { text: 'Filed Shop #1 “Legacy item”, no tier.', change: 12 });
+	await commit((tx) => workReceipt(tx, call, done));
+	await verifyLegacy();
 }));
 
 test("checked refs refuse without echo or writes and reread list, standing and item in the supplied transaction", () => withPolicy(async ({ commit, read }) => {
@@ -394,6 +419,21 @@ test("checked refs refuse without echo or writes and reread list, standing and i
 	assert.equal(await commit((tx) => resolve(tx, topCaller, "example/deep #1")), undefined);
 }));
 
+test("checked refs accept 217 characters but refuse 218 even with a valid list and item", () => withPolicy(async ({ commit, read }) => {
+	const name = "A".repeat(200);
+	await commit(async (tx) => {
+		(await tx.doc(Agents)).agents[apiLead.agentId]!.name = name;
+		await localWork.applyIn(tx, api, "file", null, person, title("One"));
+	});
+	const { resolveWorkRefForTeamIn: resolve } = await prepareWorkResolvers(read(), context);
+	const atLimit = `${name} #${String(1).padStart(15, "0")}`;
+	assert.equal(atLimit.length, 217);
+	await commit(async (tx) => {
+		assert.deepEqual(await resolve(tx, topCaller, atLimit), ref(api));
+		assert.equal(await resolve(tx, topCaller, `${atLimit} `), undefined);
+	});
+}));
+
 test("resolver presence hints never open missing work documents, even when a refusal commits", () => withPolicy(async ({ commit, read }) => {
 	const { resolveWorkRefForTeamIn: resolve, resolveWorkItemIn: raw } = await prepareWorkResolvers(read(), context);
 	const opened: unknown[] = [];
@@ -422,6 +462,91 @@ test("list-aware read hides a list the checked caller can no longer read", () =>
 	assert.equal(called, false, "no hidden item reached the formatter or masker");
 }));
 
+for (const action of ["list", "show"] as const) {
+	test(`checked local ${action} reads before a queued revocation and edit`, () => withPolicy(async ({ commit, check, read }) => {
+		await commit((tx) => localWork.applyIn(tx, api, "file", null, person, title("Authorized version")));
+		const site = await check(shared, action, api.list);
+		let revoked = false;
+		const harness = new Proxy(read(), { get(target, key) {
+			if (key === "commit") return async (...args: unknown[]) => {
+				const result = await Reflect.apply(target.commit, target, args);
+				if (!revoked) {
+					revoked = true;
+					await commit(async (tx) => {
+						(await storedEntry(tx)).teams["t-shared"]!.above = web.owner;
+						await localWork.applyIn(tx, api, "edit", 1, person, title("Never authorized"));
+					});
+				}
+				return result;
+			};
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		} });
+		const answer = await readWork(readEngine(() => harness), project, action, { id: 1 }, identity, site);
+		assert.equal(revoked, true);
+		assert.match(answer, /Authorized version/);
+		assert.doesNotMatch(answer, /Never authorized/);
+		assert.equal((await localWork.show(read(), context, api, 1)).title, "Never authorized");
+	}));
+}
+
+const attached = { ...project, repository: { owner: "example", name: "shop" } };
+function stubGithub(load: () => Promise<WorkItem>) {
+	wireGithubWork({
+		backend: () => ({ list: async () => [await load()], show: load, apply: async () => assert.fail("unexpected GitHub write") }),
+		readAt: () => null, pulls: () => [{ number: 19, title: "Repository pull", state: "open", draft: false, checks: "none", findings: [] }],
+		listingNote: () => "Repository listing.",
+		pull: async () => assert.fail("unexpected pull action"), assignHeld: async () => assert.fail("unexpected assignment"),
+	});
+}
+
+for (const action of ["list", "show"] as const) {
+	test(`checked GitHub ${action} refuses after reach changes during the legacy backend read`, () => withPolicy(async ({ commit, check, read }) => {
+		const { item } = await commit(async (tx) => {
+			(await tx.doc(Projects)).projects[project.id]!.repository = attached.repository;
+			(await storedEntry(tx)).teams["t-shared"]!.above = project.id;
+			return localWork.applyIn(tx, api, "file", null, person, title("Authorized version"));
+		});
+		const site = await check(shared, action, "gh:example/shop");
+		const engine = readEngine(read);
+		stubGithub(async () => item);
+		assert.match(await readWork(engine, attached, action, { id: 1 }, identity, site), /Authorized version/);
+		stubGithub(async () => {
+			await commit(async (tx) => {
+				const { teams } = await storedEntry(tx);
+				teams[web.owner]!.list = "above";
+				teams["t-shared"]!.above = web.owner;
+			});
+			return item;
+		});
+		await assert.rejects(readWork(engine, attached, action, { id: 1 }, identity, site), { message: denied });
+		assert.equal((await check(shared, action, site.target.list)).target.list, site.target.list, "the list is still readable but the binding changed");
+		await commit(async (tx) => { (await storedEntry(tx)).teams["t-shared"]!.above = project.id; });
+		let revoked = false;
+		stubGithub(async () => {
+			await commit(async (tx) => { (await storedEntry(tx)).teams["t-shared"]!.above = api.owner; });
+			revoked = true;
+			return { ...item, title: "Never authorized" };
+		});
+		await assert.rejects(readWork(engine, attached, action, { id: 1 }, () => assert.fail("no hidden item reached the masker"), site), { message: denied });
+		assert.equal(revoked, true);
+	}));
+}
+
+test("checked local list never includes a GitHub project's pull requests", () => withPolicy(async ({ commit, check, read }) => {
+	const { item } = await commit(async (tx) => {
+		(await tx.doc(Projects)).projects[project.id]!.repository = attached.repository;
+		return localWork.applyIn(tx, api, "file", null, person, title("Local team work"));
+	});
+	stubGithub(async () => item);
+	const engine = readEngine(read);
+	assert.match(await readWork(engine, attached, "list", {}, identity, await check(top, "list", "gh:example/shop")), /#19 pull request open .*Repository pull/);
+	const local = await check(top, "list", api.list);
+	const answer = await readWork(engine, attached, "list", {}, identity, local);
+	assert.match(answer, /^Api #1 open .*Local team work\n1 item: 1 open\.$/);
+	await assert.rejects(readWork(engine, attached, "list", { states: ["merged"] }, identity, local), /this project's work is kept by pi²/);
+}));
+
 test("only one list with multiple inheritors gives byte-for-byte legacy words and does not rewrite legacy docs", () => withPolicy(async ({ commit, check, read }) => {
 	const { item } = await commit(async (tx) => {
 		for (const row of Object.values((await storedEntry(tx)).teams)) row.list = "above";
@@ -446,7 +571,7 @@ test("only one list with multiple inheritors gives byte-for-byte legacy words an
 		assert.equal(commits, commitCount, "the legacy read does not start a commit");
 		assert.equal(await readWork(engine, project, action, args, identity, await check(deep, action)), legacy);
 	}
-	assert.equal(snapshots, 4, "both paths snapshot only the requested list once per read");
+	assert.equal(snapshots, 2, "only the legacy path snapshots the requested list");
 	assert.equal(JSON.stringify(await read().snapshot(Work, context)), before);
 	assert.equal(await read().snapshot(TeamWork, context), undefined);
 	const label = await commit((tx) => workListLabelIn(tx, shop));
@@ -476,6 +601,33 @@ test("outside attribution is evidence by exact ref and the device projection fil
 		[web.list]: [item], "pi2:t-malformed": { items: [item] }, [shop.list]: [item],
 	}, (target) => "list" in target && target.list !== web.list);
 	assert.deepEqual(projected, { [api.list]: [{ ...item, authorTag: "outside" }, { ...item, id: 2 }] });
+}));
+
+test("device work projection leaves out hidden or unresolved actors and rebuilds visible actors", () => fixture(async ({ commit }) => {
+	const { item } = await commit((tx) => localWork.applyIn(tx, api, "file", null, person, title("Visible")));
+	const visible = { agentId: apiLead.agentId, conversationId: apiLead.conversationId };
+	const hidden = { agentId: watcher.agentId, conversationId: watcher.conversationId };
+	const unresolved = { agentId: "unknown", conversationId: 999 };
+	const first = { at: 1, by: person, text: "Person's note" };
+	const last = { at: 5, by: apiLead, text: "Visible agent's note" };
+	const rows = { [api.list]: [
+		item,
+		{ ...item, id: 2, filedBy: { kind: "agent", ...hidden }, title: "Hidden filing" },
+		{ ...item, id: 3, takenBy: hidden, text: "Hidden holder" },
+		{ ...item, id: 4, filedBy: { kind: "agent", ...unresolved } },
+		{ ...item, id: 5, takenBy: unresolved },
+		{ ...item, id: 6, filedBy: { ...apiLead, extra: "extra filer" }, takenBy: { ...visible, extra: "extra holder" }, notes: [
+			first, { at: 2, by: { kind: "agent", ...hidden }, text: "Hidden note" },
+			{ at: 3, by: { kind: "agent", ...unresolved }, text: "Unresolved note" }, { ...last, by: { ...apiLead, extra: "extra author" } },
+		] },
+	] };
+	const sees = (target: { list: string } | { team: string } | { wakeup: string }) =>
+		("list" in target && target.list === api.list) || ("team" in target && target.team === api.owner);
+	const execute = async () => ({ output: [] });
+	const { listsForDevice } = createTeamWorkAdapters(execute, () => false,
+		(id) => id === visible.conversationId ? api.owner : id === hidden.conversationId ? "t-watcher" : undefined);
+	assert.deepEqual(listsForDevice(rows, sees), { [api.list]: [item, { ...item, id: 6, filedBy: apiLead, takenBy: visible, notes: [first, last] }] });
+	assert.deepEqual(createTeamWorkAdapters(execute, () => false).listsForDevice(rows, sees), { [api.list]: [item] });
 }));
 
 test("GitHub shim forwards only the legacy project's exact repository and never reads or writes a team repo as local", () => fixture(async ({ read }) => {

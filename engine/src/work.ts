@@ -260,8 +260,11 @@ function workWho(value: unknown): Who | undefined {
 	return by === undefined ? undefined : { kind: "agent", ...by };
 }
 
+type WorkActor = NonNullable<WorkItem["takenBy"]>;
+type WorkActorTeam = (conversationId: number) => string | undefined;
+
 // Rebuild the known row and nested fields; do not trust arbitrary additions from a stored document or an event.
-function workItemForDevice(value: unknown): WorkItem | undefined {
+function workItemForDevice(value: unknown, seesActor: (actor: WorkActor) => boolean): WorkItem | undefined {
 	const fields = workFields(value);
 	if (fields === undefined) return undefined;
 	const { id, title, text, state, tier, takenBy, notes, result, filedBy, createdAt, updatedAt, closedAt } = fields;
@@ -271,24 +274,32 @@ function workItemForDevice(value: unknown): WorkItem | undefined {
 	const holder = takenBy === null ? null : workHolder(takenBy);
 	const filed = workWho(filedBy);
 	if (holder === undefined || filed === undefined) return undefined;
+	if ((holder !== null && !seesActor(holder)) || (filed.kind === "agent" && !seesActor(filed))) return undefined;
 	const shown: WorkItem["notes"] = [];
 	for (const note of notes) {
 		const row = workFields(note);
 		const by = workWho(row?.by);
 		if (row === undefined || !workTime(row.at) || by === undefined || typeof row.text !== "string") return undefined;
+		if (by.kind === "agent" && !seesActor(by)) continue;
 		shown.push({ at: row.at, by, text: row.text });
 	}
 	return { id, title, text, state: state as WorkState, tier, takenBy: holder, notes: shown, result, filedBy: filed, createdAt, updatedAt, closedAt };
 }
 
-function projectWorkLists(outside: WorkOutside): ListsForDevice {
-	return (lists, sees) => Object.fromEntries(Object.entries(lists).flatMap(([list, items]) => {
-		if (!/^pi2:t-[^\p{C}\s]+$/u.test(list) || !sees({ list }) || !Array.isArray(items)) return [];
-		return [[list, items.flatMap((value) => {
-			const item = workItemForDevice(value);
-			return item === undefined ? [] : [{ ...item, ...(outside({ list, number: item.id }) === true ? { authorTag: "outside" } : {}) }];
-		})]];
-	}));
+function projectWorkLists(outside: WorkOutside, teamOfActor?: WorkActorTeam): ListsForDevice {
+	return (lists, sees) => {
+		const seesActor = ({ conversationId }: WorkActor) => {
+			const team = teamOfActor?.(conversationId);
+			return team !== undefined && sees({ team });
+		};
+		return Object.fromEntries(Object.entries(lists).flatMap(([list, items]) => {
+			if (!/^pi2:t-[^\p{C}\s]+$/u.test(list) || !sees({ list }) || !Array.isArray(items)) return [];
+			return [[list, items.flatMap((value) => {
+				const item = workItemForDevice(value, seesActor);
+				return item === undefined ? [] : [{ ...item, ...(outside({ list, number: item.id }) === true ? { authorTag: "outside" } : {}) }];
+			})]];
+		}));
+	};
 }
 
 const workDescription = "Keep this project's work list. Use list or show to read it (list answers a line an item, and on GitHub a line an open pull request, the merged and closed ones only when states asks for them; show one item's text and notes); file, take, release, note, wait, block, resume or finish to keep it up to date. Only the orchestrator can assign, close, reopen, edit or classify work. When the work list is a GitHub repository's issues: pull_request opens a pull request from the branch this conversation's folder is on (with id, it fixes that issue); update_pull_request replaces the text, and the title if given, of open pull request id that this conversation opened with pull_request, keeping the line naming its agent, its Fixes lines and pi²'s marker (use it, never gh pr edit, on a pull request the tool opened; the orchestrator may update any the tool opened); review posts what you found on pull request id; only the orchestrator can merge a pull request or send_back one to the conversation that opened it. A long text, such as a pull request's body, can be written to a file and given as text_file; a path given as text is refused.";
@@ -319,8 +330,8 @@ const teamWorkParameters = obj({
 });
 type TeamWorkExecute = ToolRegistration<typeof teamWorkParameters>["execute"];
 
-/** An unregistered variant and projection. Cutover supplies the checked dispatcher, and piece 7 supplies evidence. */
-export function createTeamWorkAdapters(execute: TeamWorkExecute, outside: WorkOutside) {
+/** The actor lookup is synchronous, from the same reading as the team rows; no reading means no agent visibility. */
+export function createTeamWorkAdapters(execute: TeamWorkExecute, outside: WorkOutside, teamOfActor?: WorkActorTeam) {
 	return {
 		variant: defineTool({
 			name: "work",
@@ -329,7 +340,7 @@ export function createTeamWorkAdapters(execute: TeamWorkExecute, outside: WorkOu
 			replay: "safe",
 			execute,
 		}),
-		listsForDevice: projectWorkLists(outside),
+		listsForDevice: projectWorkLists(outside, teamOfActor),
 	};
 }
 
@@ -757,22 +768,43 @@ export async function readWork(engine: Engine, project: Project, action: "list" 
 
 async function readListWork(engine: Engine, project: Project, action: "list" | "show", args: { states?: unknown; cursor?: unknown; id?: unknown }, mask: (text: string) => string, checked: TeamWorkSite, outside?: WorkOutside): Promise<string> {
 	if (checked.action !== action || checked.target.project.id !== project.id) throw new Error(PERMISSION_CHANGED);
-	const { target, label } = await engine.harness().commit(async (tx) => {
+	const harness = engine.harness(), context = engine.context();
+	const check = async (tx: Tx) => {
 		const site = await checkTeamWorkIn(tx, project.id, checked.by, action, checked.target.list, checked.invocation);
 		if (site.binding !== checked.binding) throw new Error(PERMISSION_CHANGED);
-		return { target: site.target, label: await workListLabelIn(tx, site.target) };
-	}, engine.context());
-	const backend = listWorkBackend(engine);
+		return site.target;
+	};
+	const read = await harness.commit(async (tx) => {
+		const target = await check(tx);
+		const label = await workListLabelIn(tx, target);
+		const onGithub = target.list.startsWith("gh:");
+		if (action === "show") {
+			const id = numberId(args.id);
+			return { target, label, id, item: onGithub ? undefined : await localWork.showIn(tx, target, id) };
+		}
+		// A local team list has no pull requests, even in a project whose own list is on GitHub.
+		const listed = onGithub ? target.project : { ...target.project, repository: null };
+		const asked = listAsked(listed, args.states, args.cursor);
+		return { target, label, listed, asked, items: onGithub ? undefined : await localWork.listIn(tx, target, { states: asked.work }) };
+	}, context);
+	const githubRead = async <T>(load: (backend: WorkBackend) => Promise<T>): Promise<T> => {
+		try {
+			return await load(listWorkBackend(engine));
+		} finally {
+			// The external read cannot share the standing transaction. Even its error can name the item.
+			await harness.commit(check, context).catch(() => { throw new Error(PERMISSION_CHANGED); });
+		}
+	};
 	const names = (id: string) => engine.agents()[id]?.name ?? id;
-	const display = { label, outside };
-	if (action === "show") {
-		const item = await backend.show(target, numberId(args.id));
+	const display = { label: read.label, outside };
+	if (read.id !== undefined) {
+		const id = read.id;
+		const item = read.item ?? await githubRead((backend) => backend.show(read.target, id));
 		return showAnswer({ ...item, title: mask(item.title), text: mask(item.text), result: item.result === null ? null : mask(item.result), notes: item.notes.map((note) => ({ ...note, text: mask(note.text) })) }, names, display);
 	}
-	// A local team list has no pull requests, even in a project whose own list is on GitHub.
-	const listed = target.list.startsWith("gh:") ? target.project : { ...target.project, repository: null };
-	const asked = listAsked(listed, args.states, args.cursor);
-	return listAnswer(listed, await backend.list(target, { states: asked.work }), names, asked, display);
+	const { listed, asked } = read;
+	const items = read.items ?? await githubRead((backend) => backend.list(read.target, { states: asked.work }));
+	return listAnswer(listed, items, names, asked, display);
 }
 
 const tierWords = (item: WorkItem) => isWorkTier(item.tier) ? `tier ${item.tier}` : "no tier";
