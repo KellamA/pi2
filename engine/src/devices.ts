@@ -98,7 +98,8 @@ export const DeviceNonces = defineDoc<{ taken: Record<string, number> }>({
 	checkpointWhen: () => true,
 });
 
-type LabelKind = "projectName" | "conversationTitle" | "requestedTitle" | "model" | "thinking" | "foldersAdded" | "foldersRemoved" | "projectFolder" | "filePath" | "device" | "replacedDevice";
+const labelKinds = ["projectName", "conversationTitle", "requestedTitle", "model", "thinking", "foldersAdded", "foldersRemoved", "projectFolder", "filePath", "device", "replacedDevice"] as const;
+type LabelKind = (typeof labelKinds)[number];
 type LogLabel = { kind: LabelKind; value: string };
 
 export type DeviceLogEntry = {
@@ -201,7 +202,6 @@ type Names = {
 	conversation: (id: number) => string | undefined;
 	project: (id: string) => string | undefined;
 	sideChat?: (id: number) => string | undefined; // its project's id, never the side chat's title
-	withdrawnFrom?: (submissionId: unknown) => Promise<number | undefined>;
 	needProject?: (id: string) => string | undefined;
 	/** The folders an agent may read beside its own, as stored now (#1464): what a phone's save adds or removes. */
 	readFolders?: (id: string) => readonly string[] | undefined;
@@ -1237,10 +1237,6 @@ function logLabel(kind: LabelKind, value: unknown, show: (text: string) => strin
 	return shown === "" ? undefined : { kind, value: shown };
 }
 
-export async function withdrawnConversation(submissionId: unknown): Promise<number | undefined> {
-	return names?.withdrawnFrom?.(submissionId);
-}
-
 /** Snapshot an admitted request before it changes its target. Only a successful handler publishes these details. */
 export function describeDeviceAction(given: string, params: Params, side = false, withdrawnFrom?: number): LogWords {
 	const method = loggedMethod(given);
@@ -1253,9 +1249,9 @@ export function describeDeviceAction(given: string, params: Params, side = false
 		const list = work && typeof params.list === "string" ? params.list : undefined;
 		const id = params.id;
 		const project = side && method !== "sideChat.open" ? (wholeNumber(id) ? names?.sideChat?.(id) : undefined)
-			: method === "projects.archive" || method === "projects.set" ? id
+			: method === "projects.archive" || method === "projects.set" || method === "projects.startFresh" ? id
 				: method === "pushes.set" ? fields(params.project).id : method === "needs.answer" ? (typeof id === "string" ? names?.needProject?.(id) : undefined)
-					: work || ["projects.startFresh", "projects.rules.add", "projects.addAgent", "sideChat.open", "pushes.follow"].includes(method) ? params.projectId : undefined;
+					: work || ["projects.rules.add", "projects.addAgent", "sideChat.open", "pushes.follow"].includes(method) ? params.projectId : undefined;
 		const name = projectId(project) ? names?.project(project) : undefined;
 		const p = name === undefined ? "" : ` in project ${shortId(project as string)}`;
 		if (name !== undefined) {
@@ -1291,12 +1287,8 @@ export function describeDeviceAction(given: string, params: Params, side = false
 			case "agents.save": {
 				const agent = fields(params.agent);
 				const stored = typeof agent.id === "string" ? names?.readFolders?.(agent.id) : undefined;
-				if (stored !== undefined && typeof agent.id === "string") {
-					// Project agent ids start with a slug taken from their name; only the random part is an audit id.
-					const safe = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.exec(agent.id)?.[0];
-					if (safe !== undefined) { summary = `Changed settings for agent ${safe.slice(0, 8)}`; logTargets.push(safe); }
-					for (const entry of foldersChanged(stored, agent.readFolders)) add(entry);
-				}
+				// These records don't attest which characters were generated rather than taken from a name.
+				if (stored !== undefined) for (const entry of foldersChanged(stored, agent.readFolders)) add(entry);
 				break;
 			}
 			case "settings.setAgentDefault": if (params.model === null) summary += " to the model used last"; else addModel(); break;
@@ -1336,7 +1328,8 @@ function foldersChanged(stored: readonly string[], wanted: unknown): LogLabel[] 
 	const given = readFoldersAsStored(stored, wanted.filter((path): path is string => typeof path === "string"), maskKeys);
 	const changed = (paths: readonly string[], other: readonly string[], kind: LabelKind): LogLabel[] => {
 		const names = paths.filter((path) => !other.includes(path)).map((path) => lastPart(logLine(path))).filter(Boolean);
-		return names.length === 0 ? [] : [{ kind, value: logValue(names.join(", ")) }];
+		const label = logLabel(kind, names.join(", "));
+		return label === undefined ? [] : [label];
 	};
 	return [...changed(given, stored, "foldersAdded"), ...changed(stored, given, "foldersRemoved")];
 }
@@ -1619,8 +1612,7 @@ function logIdentity(entry: DeviceLogEntry): string {
 function mergedBy(entry: DeviceLogEntry): string | undefined {
 	if (entry.outcome === "done" || entry.labels?.some(({ value }) => value.includes("…") || value.includes(KEY_HIDDEN) || value.includes(SECRET_HIDDEN))) return undefined;
 	const why = entry.why ?? "";
-	// The reason may itself identify what the phone sent. Do not give one refusal another target's reason.
-	const kind = /^(?:Unknown list: |Unknown team: )/.test(why) || why === "No such device is paired with this Mac." || fixedFailureWhy(entry.method, why) ? why
+	const kind = why === "No such device is paired with this Mac." || fixedFailureWhy(entry.method, why) ? why
 		: entry.outcome === "failed" ? null : why.replace(/[0-9][\s\S]*$/, "");
 	return JSON.stringify([logIdentity(entry), kind]);
 }
@@ -1743,9 +1735,17 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
 	if (unreadable !== null) return;
 	const at = entry.at ?? Date.now();
 	const method = loggedMethod(entry.method);
-	const why = entry.why === undefined ? undefined : clip(logLine(entry.why), MAX_WHY);
+	const { labels: given, why: reason, ...rest } = entry;
+	const why = reason === undefined ? undefined : clip(logLine(entry.outcome === "done" ? reason : reason.replace(UNKNOWN_SENT, "$1.")), MAX_WHY);
+	const labels: LogLabel[] = [];
+	for (const label of given ?? []) {
+		if (!labelKinds.includes(label?.kind)) continue;
+		const cleaned = logLabel(label.kind, label.value);
+		if (cleaned !== undefined) labels.push(cleaned);
+		if (labels.length === 4) break;
+	}
 	const action = clip(logLine(entry.summary), MAX_SUMMARY);
-	const made: DeviceLogEntry = { ...entry, at, method, logFormat: 1, action, summary: action, ...(why === undefined ? {} : { why }) };
+	const made: DeviceLogEntry = { ...rest, at, method, logFormat: 1, action, summary: action, ...(labels.length === 0 ? {} : { labels }), ...(why === undefined ? {} : { why }) };
 	const key = mergedBy(made);
 	const known = key === undefined ? undefined : refusalsMade.get(key);
 	if (known !== undefined && at - known.entry.at < COALESCE_MS) {
@@ -1858,8 +1858,12 @@ function hasGithubLogWhy(method: string): boolean {
 	return GITHUB_CHANGE_ROWS.has(method) || GITHUB_LIST_ROWS.has(method) || method === "github.diff" || method === "github.show" || method === "github.settle";
 }
 
+// These refusals quote what the phone sent; the RPC keeps that text, the audit record does not.
+const UNKNOWN_KIND = "(?:list|team|project|conversation|agent|model|work item|method)";
+const UNKNOWN_SENT = new RegExp(`^(Unknown ${UNKNOWN_KIND}):[\\s\\S]*$`);
+const UNKNOWN_FIXED = new RegExp(`^Unknown ${UNKNOWN_KIND}\\.$`);
 function fixedFailureWhy(method: string, why: string): boolean {
-	return why === STORAGE_COMMIT_FAILED || (hasGithubLogWhy(method) && GITHUB_FIXED_REASONS.has(why));
+	return why === STORAGE_COMMIT_FAILED || UNKNOWN_FIXED.test(why) || (hasGithubLogWhy(method) && GITHUB_FIXED_REASONS.has(why));
 }
 
 function githubLogWhy(method: string, why: string): string {

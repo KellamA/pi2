@@ -695,11 +695,7 @@ await wireDevices({
 		return meta?.deleted || meta?.sideChat !== undefined ? undefined : meta?.title;
 	}, sideChat: (id) => library.conversations[String(id)]?.sideChat?.projectId,
 	needProject: (id) => needItems().find((item) => item.id === id)?.projectId ?? undefined,
-	withdrawnFrom: async (id) => {
-		if (!isSubmissionId(id)) return undefined;
-		const record = await harness.commit((tx) => tx.submission(id as SubmissionId), context);
-		return record === undefined ? undefined : Number(record.conversationId);
-	}, project: (id) => {
+	project: (id) => {
 		const projects = allProjects();
 		const project = Object.hasOwn(projects, id) ? projects[id] : undefined;
 		return project?.deletedAt === undefined ? project?.name : undefined;

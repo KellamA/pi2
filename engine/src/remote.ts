@@ -103,7 +103,7 @@ import {
 	remoteHooks,
 	requestLogged,
 	sessionsChanged,
-	summarize, describeDeviceAction, withdrawnConversation,
+	summarize, describeDeviceAction,
 	unknownListWords,
 	DEVICE_FAULT,
 	DEVICE_FAULT_AFTER,
@@ -1774,7 +1774,9 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	};
 	if (refuseGone()) return "refused";
 	// A side chat the device cannot reach looks absent on both paths and in the device's log.
-	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null);
+	let withdrawnFrom: number | undefined;
+	const unavailable = await deviceSideChatRefusal(method, params, path, () => deviceHolds(deviceId) === null,
+		method === "withdraw" ? (id) => { withdrawnFrom = id; } : undefined);
 	if (refuseGone()) return "refused";
 	if (unavailable !== undefined || answer === "no") {
 		const why = unavailable ?? ONLY_ON_THE_MAC;
@@ -1833,9 +1835,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			return "refused";
 		}
 	}
-	const withdrawnFrom = logged && method === "withdraw" ? await withdrawnConversation(params.submissionId).catch(() => undefined) : undefined;
-	if (method === "withdraw" && refuseGone()) return "refused";
-	const words = logged ? describeDeviceAction(requestLogged(method), params, sideChat || method === "sideChat.open", withdrawnFrom) : { summary: requestSummary };
+	// Stopping a follow uses the existing activity's project, not the request's unused projectId.
+	const logParams = logged && method === "pushes.follow" && params.on === false
+		? { ...params, projectId: pushes?.settings(deviceId).follows.find(({ activity }) => activity === params.activity)?.projectId } : params;
+	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom) : { summary: requestSummary };
 	// A request that widens is on disk before it is answered (4.4): the log keeps the rest in memory a moment.
 	const widens = answer === "face";
 	const writeLog = (outcome: "done" | "failed", why?: string) =>
