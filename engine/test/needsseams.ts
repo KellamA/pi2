@@ -625,8 +625,8 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 	const unread = { get text(): string { throw new Error("a refusal read the answer"); } };
 	const forbidden = (id: string) => `${id} was not asked in your team: only the person answers it.`;
 	const refuse = async (id: string, message: string, from = web) => {
-		assert.ok(!(await list(from)).some((row) => row.id === id));
 		await assert.rejects(take(id, "refused", unread, from), { message });
+		assert.ok(!(await list(from)).some((row) => row.id === id));
 	};
 	await run([901, 903]); // The latest recorded hand-off (902) is not the run's first input.
 
@@ -668,12 +668,17 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		assert.ok((await list()).some((row) => row.id === id));
 		assert.deepEqual([(await queue()).length, (await receipts()).length], start);
 		for (const text of ["", " ", "x".repeat(20_001)]) await assert.rejects(take(id, "rollback", { text }), { message: "An answer must be 1 to 20,000 characters." });
-		const text = "x".repeat(20_000);
+		const workerName = (name: string) => commit(async (tx) => { (await tx.doc(Agents)).agents.forge!.name = name; });
+		await workerName("F".repeat(99) + "🪶g");
+		const text = "x".repeat(1_998) + "🪶" + "x".repeat(18_000);
 		await take(id, "rollback", { text });
+		await workerName("Forge");
 		const wake = (await queue()).at(-1)!;
 		assert.equal(wake.submissionId, 910);
 		assert.ok(wake.text.endsWith(text + "."));
-		assert.equal((await receipts()).find(({ row }) => row.need === id)?.row.answer, "x".repeat(1_999) + "…");
+		const row = (await receipts()).find(({ row }) => row.need === id)?.row;
+		assert.equal(row?.answer, "x".repeat(1_998) + "…");
+		assert.equal(row?.askedBy, "F".repeat(99));
 	});
 
 	await t.test("person/lead, lead/lead and withdraw have one durable winner", async () => {
@@ -702,14 +707,15 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 
 	await t.test("both readers apply inherited switches and reject wrong scope, moves, rotation and archived projects", async () => {
 		await changeTree(({ teams }) => Object.assign(teams[otherTeam]!, { confirmedName: "API" }));
-		const id = await ask(apiLead);
-		assert.equal((await list()).find((row) => row.id === id)?.askedBy, "API");
+		const askedId = await ask(apiLead);
+		const { id, askedBy } = (await list()).find((row) => row.id === askedId)!;
+		assert.equal(askedBy, "API");
 		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = false; });
 		await refuse(id, `Answering for the person is off for Renamed: ${id} waits for the person.`);
 		await changeTree((entry) => { entry.teams[team]!.withoutAsking.answerQuestions = true; entry.answerQuestions = true; });
 		await refuse(id, `${id} was asked by a lead under you: only the person answers it.`, top);
 		await changeTree(({ teams }) => { teams[otherTeam]!.above = projectId; });
-		await refuse(id, forbidden(id));
+		await refuse(id, GONE);
 		await changeTree(({ teams }) => { teams[otherTeam]!.above = team; teams[team]!.conversation = earlier; teams[team]!.earlier = [web]; });
 		await refuse(id, forbidden(id));
 		assert.ok((await list(earlier)).some((row) => row.id === id));
@@ -732,17 +738,29 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		const deeper = await ask(nestedWorker);
 		await refuse(deeper, `${deeper} was asked under API: API answers it, if the person allowed it, or the person.`, earlier);
 		await changeTree((entry) => { entry.answerQuestions = false; });
-		assert.ok((await list(apiLead)).some((row) => row.id === deeper), "the top switch doesn't cap a lead");
+		const old = (await list(apiLead)).find((row) => row.id === deeper);
+		assert.ok(old, "the top switch doesn't cap a lead");
 		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = false; });
-		await refuse(deeper, `Answering for the person is off for API: ${deeper} waits for the person.`, apiLead);
+		await refuse(old.id, `Answering for the person is off for API: ${deeper} waits for the person.`, apiLead);
 		await changeTree(({ teams }) => { teams[team]!.withoutAsking.answerQuestions = true; });
 		await take(deeper, "nested-team", { text: "Yes" }, apiLead);
 		await changeTree(({ teams }) => { teams[team]!.conversation = web; teams[team]!.earlier = [earlier]; });
 	});
 
+	await t.test("a second project's card is invisible and answers exactly like a missing card", async () => {
+		const card = await commit(async (tx) => {
+			const id = Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
+			(await tx.doc(Projects)).projects.foreign = project("foreign", { conversation: id });
+			(await tx.doc(Library)).conversations[id] = meta("Foreign", { projectId: "foreign" });
+			return putNeed(tx, { projectId: "foreign", conversationId: id, callId: null, kind: "rule", text: "Private", binds: "everyone", why: null });
+		});
+		await refuse(card.id, GONE);
+		await refuse("n999999", GONE);
+	});
+
 	await t.test("an ended or replaced run is not eligible, even if a newer tool or hand-off exists", async () => {
-		const id = await ask();
-		assert.ok((await list()).some((row) => row.id === id));
+		const askedId = await ask();
+		const { id } = (await list()).find((row) => row.id === askedId)!;
 		const message = `Sub-chat ${worker}'s run has ended, so your answer would come back to you: continue the sub-chat with delegate, or leave ${id} for the person.`;
 		await run();
 		await refuse(id, message);
@@ -832,5 +850,35 @@ await test("unwired lead claims", async (t) => withWakeStore(async ({ commit, re
 		assert.deepEqual((await history(worker)).map(({ need }) => need), Array.from({ length: 100 }, (_, i) => `n${301 - i}`));
 		assert.deepEqual(await history(0), []);
 		assert.deepEqual(await history(-2), []);
+	});
+
+	await t.test("a write ages out receipts and keeps the newest 200 per project without breaking their replay", async (t) => {
+		const now = Date.now();
+		let clock = now - 30 * 86_400_000 - 1;
+		t.mock.method(Date, "now", () => clock);
+		await commit(async (tx) => { delete (await needsIn(tx)).leadReceipts; });
+		const age = await ask();
+		const agedStatus = await take(age, "age");
+		assert.equal(await take(age, "age", unread), agedStatus);
+		clock = now;
+		const cap = await ask();
+		await take(cap, "cap");
+		assert.equal((await receipts()).length, 1, "age alone prunes below the cap");
+		await assert.rejects(take(age, "age", unread), { message: GONE });
+		clock++;
+		const keep = await ask();
+		const status = await take(keep, "keep");
+		await commit(async (tx) => {
+			const doc = await needsIn(tx);
+			const receipt = Object.values(doc.leadReceipts!)[0]!;
+			for (let i = 0; i < 198; i++) doc.leadReceipts![`cap-${i}`] = { ...receipt, row: { ...receipt.row, need: `n${i + 500}`, at: clock + 1 } };
+			doc.leadReceipts!.foreign = { ...receipt, refs: { ...receipt.refs, projectId: "foreign" } };
+		});
+		clock += 2;
+		await take(await ask(), "prune");
+		assert.equal((await receipts()).filter((r) => r.refs.projectId === projectId).length, 200);
+		assert.equal((await receipts()).filter((r) => r.refs.projectId === "foreign").length, 1);
+		assert.equal(await take(keep, "keep", unread), status);
+		await assert.rejects(take(cap, "cap", unread), { message: GONE });
 	});
 }));

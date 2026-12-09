@@ -36,6 +36,7 @@ const question = (asker: NeedAsker, changes: Partial<LeadNeed> = {}): LeadNeed =
 });
 const webQuestion = question(worker([web]));
 const notYours = `${id} was not asked in your team: only the person answers it.`;
+const gone = "This is no longer waiting: it was answered or withdrawn.";
 const noProvenance = `${id} was not put with needs_you: only the person answers it.`;
 const off = (name: string) => `Answering for the person is off for ${name}: ${id} waits for the person.`;
 
@@ -46,7 +47,8 @@ const claimRefusal = (by: NeedAnswerSite | undefined, need: LeadNeed | undefined
 test("only a current, proven answering site may list or claim", () => {
 	assert.equal(leadNeedRefusal(undefined, undefined, undefined), "Name the item to answer: need, as n12.");
 	assert.equal(leadNeedRefusal("   ", webLead, webQuestion), "Name the item to answer: need, as n12.");
-	assert.equal(claimRefusal(site(web, false), undefined), "This is no longer waiting: it was answered or withdrawn.");
+	assert.equal(claimRefusal(site(web, false), undefined), gone);
+	assert.equal(claimRefusal(undefined, undefined), notYours);
 	assert.equal(claimRefusal(undefined, webQuestion), notYours);
 	assert.equal(claimRefusal({ ...webLead, current: false }, webQuestion), notYours);
 	const forbidden = { ...webQuestion, kind: "approval", named: "an approval" };
@@ -83,12 +85,12 @@ test("only its own active sub-chat or the current lead directly under it may ask
 	assert.equal(claimRefusal(webLead, question(lead([web, api, db]))), underApi);
 	assert.equal(claimRefusal(webLead, question(worker([web, api]))), underApi);
 	assert.equal(claimRefusal(webLead, question(worker([web, { id: api.id }]))), `${id} was asked under t-api: t-api answers it, if the person allowed it, or the person.`);
-	assert.equal(claimRefusal(webLead, question(worker([api]))), notYours);
+	assert.equal(claimRefusal(webLead, question(worker([api]))), gone);
 	assert.equal(claimRefusal(webLead, question(worker([web], api.id))), notYours);
-	assert.equal(claimRefusal(webLead, question(worker([api], web.id))), notYours);
-	assert.equal(claimRefusal(webLead, question({ ...worker([web]), projectId: "other" })), notYours);
-	assert.equal(claimRefusal(webLead, { ...webQuestion, projectId: "other" }), notYours);
-	assert.equal(claimRefusal(webLead, { ...webQuestion, asker: undefined }), notYours);
+	assert.equal(claimRefusal(webLead, question(worker([api], web.id))), gone);
+	assert.equal(claimRefusal(webLead, question({ ...worker([web]), projectId: "other" })), gone);
+	assert.equal(claimRefusal(webLead, { ...webQuestion, projectId: "other" }), gone);
+	assert.equal(claimRefusal(webLead, { ...webQuestion, asker: undefined }), gone);
 	assert.equal(claimRefusal(webLead, question({ ...worker([web]), source: { kind: "agent" } })), notYours);
 	assert.ok(!listed(top, direct));
 	assert.ok(!listed(webLead, question(worker([web, api, db]))));
@@ -159,10 +161,12 @@ test("the orchestrator may not answer a lower team's sub-chat", () => {
 test("paired failures report the first refusal", () => {
 	assert.equal(claimRefusal(site(null, false), question(lead([web]))), "Answering for the person is off for Orchestrator: n12 waits for the person.");
 	const sibling = question(worker([api]));
-	assert.equal(claimRefusal(webLead, { ...sibling, kind: "reach", named: "a request for more reach" }), "n12 is a request for more reach: only the person answers it.");
-	assert.equal(claimRefusal(webLead, { ...sibling, asked: undefined }), "n12 was not put with needs_you: only the person answers it.");
-	const siblingWatcher = question(lead([feedback], true, true));
-	assert.equal(claimRefusal(webLead, siblingWatcher), "n12 was not asked in your team: only the person answers it.");
+	const reach = { ...sibling, kind: "reach", named: "a request for more reach" };
+	assert.equal(claimRefusal(site(web, false), reach), gone);
+	assert.equal(claimRefusal(webLead, { ...sibling, asked: undefined }), gone);
+	assert.equal(claimRefusal(webLead, question(lead([feedback], true, true))), gone);
+	assert.equal(claimRefusal(top, { ...reach, asker: undefined }), "n12 is a request for more reach: only the person answers it.");
+	assert.equal(claimRefusal(top, { ...reach, projectId: "other" }), gone);
 });
 
 test("askedIn only frames teams under the top, using confirmed names or ids and the attributed worker name", () => {

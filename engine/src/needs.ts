@@ -667,7 +667,8 @@ export async function leadNeedIn(tx: Tx, id: string): Promise<(LeadNeed & { conv
 	if (inbox !== undefined) {
 		const kind = inbox.kind === "question" && inbox.choices !== undefined ? "decision" : inbox.kind;
 		const asker = await askingSite(inbox.conversationId, tx);
-		return { kind, named: NAMED[kind], blocking: true, conversationId: inbox.conversationId, projectId: asker?.projectId ?? null, asker };
+		const projectId = (await tx.doc(Library)).conversations[String(inbox.conversationId)]?.projectId ?? null;
+		return { kind, named: NAMED[kind], blocking: true, conversationId: inbox.conversationId, projectId, asker };
 	}
 	const doc = await needsIn(tx);
 	const need = Object.hasOwn(doc.items, id) ? doc.items[id] : Object.hasOwn(doc.registeredItems ?? {}, id) ? doc.registeredItems?.[id] : undefined;
@@ -775,14 +776,28 @@ function leadAnswer(need: QuestionOrDecision, answer: { text?: string; choice?: 
 	return { said: text, choice: false };
 }
 
-const displayAnswer = (answer: string) => answer.length <= 2_000 ? answer : `${answer.slice(0, 1_999)}…`;
+const wholePrefix = (text: string, end: number) => text.slice(0, end).replace(/[\uD800-\uDBFF]$/, "");
+const displayAnswer = (answer: string) => answer.length <= 2_000 ? answer : `${wholePrefix(answer, 1_999)}…`;
+const DAY = 86_400_000;
+const newestReceipt = (a: LeadReceipt, b: LeadReceipt) => b.row.at - a.row.at || Number(b.row.need.slice(1)) - Number(a.row.need.slice(1));
+
+function saveLeadReceipt(doc: NeedsDoc, key: string, receipt: LeadReceipt): void {
+	if (doc.leadReceipts === undefined) doc.leadReceipts = { [key]: receipt };
+	else doc.leadReceipts[key] = receipt;
+	const counts = new Map<string, number>();
+	for (const [id, saved] of Object.entries(doc.leadReceipts).sort(([, a], [, b]) => newestReceipt(a, b))) {
+		const project = saved.refs.projectId;
+		const count = counts.get(project) ?? 0;
+		if (count >= 200 || saved.row.at < receipt.row.at - 30 * DAY) delete doc.leadReceipts[id];
+		else counts.set(project, count + 1);
+	}
+}
 
 /** Cutover supplies live reference visibility for the recipient; a stored label does not establish visibility. */
 export async function leadAnsweredIn(tx: Tx, visible: (tx: Tx, refs: Readonly<LeadReceipt["refs"]>, row: Readonly<AnsweredRow>) => Promise<boolean>, now = Date.now()): Promise<AnsweredRow[]> {
-	const day = 24 * 60 * 60 * 1000;
-	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => row.at >= now - 7 * day && row.at <= now);
+	const receipts = Object.values((await needsIn(tx)).leadReceipts ?? {}).filter(({ row }) => row.at >= now - 7 * DAY && row.at <= now);
 	const rows: AnsweredRow[] = [];
-	for (const { row, refs } of receipts.sort((a, b) => b.row.at - a.row.at || Number(b.row.need.slice(1)) - Number(a.row.need.slice(1)))) {
+	for (const { row, refs } of receipts.sort(newestReceipt)) {
 		if (!(await visible(tx, refs, row))) continue;
 		const { need, kind, question, askedBy, lead, team, confirmedName, answer, at } = row;
 		rows.push({ need, kind, question, askedBy, lead, ...(team === undefined ? {} : { team }),
@@ -799,10 +814,10 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 	const key = JSON.stringify([by.conversationId, by.taskId, by.callId]);
 	const result = await engine.harness().commit(async (tx) => {
 		const doc = await needsIn(tx);
-		const receipt = doc.leadReceipts?.[key];
-		if (receipt !== undefined && receipt.row.need === id) return { status: receipt.status };
 		const site = await leadAnswerSiteIn(tx, by.conversationId);
-		const facts = id === undefined ? undefined : await leadNeedIn(tx, id);
+		const receipt = doc.leadReceipts?.[key];
+		if (site?.current === true && receipt !== undefined && receipt.refs.projectId === site.projectId && receipt.row.need === id) return { status: receipt.status };
+		const facts = id === undefined || site === undefined ? undefined : await leadNeedIn(tx, id);
 		const refusal = leadNeedRefusal(id, site, facts);
 		if (refusal !== undefined) throw new Error(refusal);
 		// Success from the predicate proves this is a waiting stored question/decision with a live, eligible asker.
@@ -825,13 +840,11 @@ export async function claimAsLead(id: string | undefined, answer: { text?: strin
 			const conversationId = taken.conversationId;
 			const relay = sub ? { label, text: `Answer for sub-chat ${conversationId}${taken.work === undefined ? "" : ` (on #${taken.work})`}:\n\n${text}\n\nSub-chat ${conversationId}'s run had ended, so it has not been told. To carry on with the answer, continue the sub-chat: delegate with chat: ${conversationId}.` } : undefined;
 			await arriveLeadAnswerIn(tx, { needId: taken.id, conversationId, label, text, ...(relay === undefined ? {} : { relay, submissionId: facts!.submissionId! }) });
-			const saved: LeadReceipt = { status, refs: { projectId, asker: conversationId, answerer: by.conversationId }, row: {
-				need: taken.id, kind: taken.kind, question: taken.question, askedBy, lead,
+			saveLeadReceipt(doc, key, { status, refs: { projectId, asker: conversationId, answerer: by.conversationId }, row: {
+				need: taken.id, kind: taken.kind, question: taken.question, askedBy: wholePrefix(askedBy, 100), lead,
 				...(team === null ? {} : { team: team.id, ...(team.confirmedName ? { confirmedName: team.confirmedName } : {}) }),
 				answer: displayAnswer(said), at: Date.now(),
-			} };
-			if (doc.leadReceipts === undefined) doc.leadReceipts = { [key]: saved };
-			else doc.leadReceipts[key] = saved;
+			} });
 			return undefined;
 		});
 		return { status, conversationId: need.conversationId };
