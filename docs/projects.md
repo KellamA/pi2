@@ -2398,7 +2398,7 @@ type Handoff = {
 	to: string;
 	/** 1 to 200 characters: `message`'s `title`, or its text's first line cut to 200. */
 	title: string;
-	/** The work items it names, by list (15.6): from `message`'s `refs` and any later report's. */
+	/** The work items it names, by list (15.6): from `message`'s `refs` and any later report's; at most 100 distinct items. */
 	refs: WorkRef[];
 	state: "open" | "done" | "failed" | "blocked" | "cancelled" | "ended";
 	/** The message that opened it; then each report, ask and cancel on it, oldest first: ids in `messages`. */
@@ -2810,7 +2810,7 @@ team {
 	inform?: boolean;       // message: true to tell, opening no hand-off; default false
 	handoff?: string;       // report, ask, cancel: a hand-off's id, "h12"
 	outcome?: "done" | "failed" | "blocked" | "progress";   // report on a hand-off; default "progress"
-	refs?: string[];        // message, report: work items, "#45" on your list, "API #45" or "acme/shop-api #45" on another
+	refs?: string[];        // message, report: "#45" on your list, "API #45" or "acme/shop-api #45" on another. "Name at most 20 work items in one call." Above 100 on a hand-off after deduplication, refuse the whole report: "h12 already names 100 work items: it takes no more."
 	need?: string;          // answer: a Needs you item's id, "n12"
 	choice?: string;        // answer a decision: a choice's id, "c2" (labels can repeat; ids are by position)
 	proposal?: { kind: string } & Record<string, unknown>;  // propose: its kind's fields (15.7 lead and settings, 15.8 wakeup, 15.10 rule, 15.12 removal)

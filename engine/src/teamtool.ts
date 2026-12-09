@@ -48,11 +48,11 @@ export const teamCallKey = (callId: string): string => `call:${callId}`;
 
 const KEEP = 30 * 86_400_000;
 
-/** An unread message outlives even a pruned hand-off. Never rewind the shared counter. */
+/** Keep the hand-off's title for unread messages. Never rewind the shared counter. */
 export function pruneHandoffs(doc: HandoffsDoc, at: number): void {
 	const since = at - KEEP;
 	for (const [id, row] of Object.entries(doc.handoffs)) {
-		if (row.closedAt !== null && row.closedAt < since) delete doc.handoffs[id];
+		if (row.closedAt !== null && row.closedAt < since && !row.thread.some((message) => doc.messages[message]?.given === null)) delete doc.handoffs[id];
 	}
 	for (const [id, row] of Object.entries(doc.messages)) {
 		if (row.given === null) continue;
@@ -95,7 +95,12 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	if (words.length > 20_000 || ((kind === "message" || kind === "report") && words.trim() === "")) throw new Error("A message must be 1 to 20,000 characters.");
 	const text = hideHome(words);
 	const opening = kind === "message" && call.inform !== true;
-	if (opening && (call.title?.length ?? 0) > 200) throw new Error("A hand-off's title can be at most 200 characters.");
+	if (kind === "message" && call.title !== undefined) {
+		if (call.title.length > 200) throw new Error("A hand-off's title can be at most 200 characters.");
+		if (call.title.trim() === "" || /[\n\r\v\f\u0085\u2028\u2029]/u.test(call.title)) throw new Error("A hand-off's title must be one line of 1 to 200 characters.");
+	}
+	const refs = kind === "message" || kind === "report" ? call.refs : undefined;
+	if ((refs?.length ?? 0) > 20) throw new Error("Name at most 20 work items in one call.");
 	const doc = await tx.doc(Handoffs);
 	const old = kind !== "message" && call.handoff !== undefined ? linked(doc, call, call.handoff) : undefined;
 	const count = opening ? 2 : 1;
@@ -105,10 +110,12 @@ export async function recordTeamCallIn(tx: Tx, task: TaskId, call: TeamCall,
 	let handoff: Handoff | undefined;
 	if (opening) {
 		const title = hideHome(call.title?.trim() || text.trim().split(/\r?\n/u, 1)[0]!).slice(0, 200);
-		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, refs: union([], call.refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
+		handoff = { id: `h${doc.next}`, projectId, from: from.team, to, title, refs: union([], refs), state: "open", thread: [id], createdAt: at, updatedAt: at, closedAt: null };
 	} else if (old !== undefined) {
+		const joined = union(old.refs, refs);
+		if (kind === "report" && joined.length > 100) throw new Error(`${old.id} already names 100 work items: it takes no more.`);
 		const state = kind === "cancel" ? "cancelled" : outcome === "progress" ? "open" : outcome ?? old.state;
-		handoff = { ...old, state, refs: union(old.refs, kind === "report" ? call.refs : []), thread: [...old.thread, id], updatedAt: at,
+		handoff = { ...old, state, refs: joined, thread: [...old.thread, id], updatedAt: at,
 			closedAt: state === "open" || state === "blocked" ? null : at };
 	}
 	const { team, agentId, conversationId, callId } = from;

@@ -21,8 +21,10 @@ import { Agents, Library } from "../src/state.ts";
 import { pinnedTeamOf, putMember, putTeam, scheduleLead, STANDING_UNREADABLE, Teams } from "../src/teams.ts";
 import { wireUsage } from "../src/usage.ts";
 import { checkQueuedWakeInput, leadSubmitGate } from "../src/wakeadmission.ts";
+import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
+import { defineWakeKind, saveWakeupIn } from "../src/wakeups.ts";
 import { arrive, arrivedIn, arriveIn, reloadWakes, reportArrival, sentBackIn, wakeUp, Wakes, wakes as wakesFeature, watch } from "../src/wakes.ts";
-import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, team, teamIn, withWakeStore } from "./wakefixtures.ts";
+import { lead, otherLead, otherTeam, otherTeamFixture, projectId, projectIn, scope, team, teamIn, withWakeStore } from "./wakefixtures.ts";
 
 const chat = (id: number) => id as unknown as ConversationId;
 const item = (key: string, kind: "team" | "wakeup" | "answer" = "team") => ({ key, kind, ref: key, label: key, ended: "arrived", text: key });
@@ -100,6 +102,43 @@ async function placement(store: Parameters<Parameters<typeof withWakeStore>[0]>[
 	};
 	return { ...feature, ...ids, boot, doc, queue, held, entry, given, background, answer, logs, moveClock: () => { now = tomorrow; }, tick: () => { now++; }, setClock: (at: number) => { now = at; }, busy: (value: boolean) => { busy = value; }, budget: (value: number | undefined) => { budget = value; }, refresh: async () => { people = await loadPeople(); } };
 }
+
+await fixture(async (store) => {
+	const f = await placement(store);
+	const { commit, read } = store;
+	wireUsage({ harness: read(), context, host: {} as never, settings: {}, providers: {} as never, log() {}, stopping: () => false });
+	const kind = "fired-placement-test";
+	const limit = (max: number) => commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = max; });
+	let started!: () => void, done!: () => void;
+	const invoked = new Promise<void>((yes) => { started = yes; });
+	const settled = new Promise<void>((yes) => { done = yes; });
+	defineWakeKind(kind, { isCheck: false, carriesOutsideText: true, check: async () => {}, binding: async () => ({ digest: "bound", handle: null }),
+		run: async () => { started(); await settled; return { found: ["outside text"] }; } });
+	const { wakeup } = await commit((tx) => saveWakeupIn(tx, { ...scope, kind, title: "Check", words: "Look again.", spec: {}, every: 1, tell: "fired", on: true }));
+	const runner = createWakeRunner({ commit, snapshot: (doc) => read().snapshot(doc, context) }, (line) => f.logs.push(line), finishRunIn);
+	const confirmed = [(await commit((tx) => wakePastLimit(tx, projectId, f.current)))!];
+	const issued = await runner.reserve({ ...scope, id: wakeup.id, revision: wakeup.revision, now: { from: { confirmed }, authorize: () => true } });
+	assert.ok(issued.ok);
+	const completion = runner.dispatch(issued.ticket);
+	await Promise.race([invoked, completion.then((r) => assert.fail(`did not dispatch: ${JSON.stringify(r)}`))]);
+	await limit(4); // The person confirmed 5, not this tighter limit.
+	done();
+	assert.deepEqual(await completion, { ok: true });
+	const key = `wakeup:${wakeup.id}:${issued.ticket.runId}`;
+	const [item] = await f.held(f.current, "limit", [key], "the runner's notification reaches placement; an uncovered limit holds it");
+	assert.deepEqual(item!.confirmed, confirmed, "only the run's actual confirmed readings survive completion");
+	assert.equal(item!.person, undefined);
+	assert.equal(await f.entry(f.current, key), undefined);
+	await commit((tx) => teamIn(tx, f, { paused: { at: Date.now(), by: "person" } }));
+	await limit(5);
+	await arrivedIn(f.current);
+	await f.held(f.current, "paused", [key], "a pause after completion keeps the arrival, even after the limit lifts");
+	await commit((tx) => teamIn(tx, f));
+	await arrivedIn(f.current);
+	await f.given(f.current, key, "Resume gives the same held arrival using its confirmed readings");
+	assert.deepEqual(await f.queue(f.current), [], "the committed wake takes the arrival once");
+	assert.deepEqual(f.logs, [`woke conversation ${f.current} for wake-up “Check”`], "only one wake placement was logged");
+}, "fired check held after completion");
 
 let scheduleClock = Date.now();
 async function scheduled(store: Parameters<Parameters<typeof withWakeStore>[0]>[0], gated = true) {
