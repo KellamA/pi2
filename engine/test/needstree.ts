@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
+import { claim, leadAnswerSiteIn, leadNeedIn, needItems, needs, needsIn, onAnswer, putTeamNeed, teamsNeedItems, teamsNeedsYouTool } from "../src/needs.ts";
+import { defaultProjectSettings, type News, type Project, projects, SWITCH_NAMES } from "../src/projects.ts";
+import { Inbox, type InboxItem, type Meta } from "../src/state.ts";
+import { teams, type Team, wireWatcher } from "../src/teams.ts";
 import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "../src/needstree.ts";
 
 const id = "n12";
@@ -174,4 +182,216 @@ test("news uses fixed status words rather than the card's text", () => {
 	assert.equal(needStatus(lead([web]), "question"), "Web asked the person a question only the person answers.");
 	assert.equal(needStatus(lead([]), "question"), "Orchestrator asked the person a question only the person answers.");
 	assert.equal(needStatus(lead([web, feedback], true, true), "approval"), "Feedback asked the person a question.");
+});
+
+// The real Needs and Teams code, with a serial rollback-capable document store and real Inbox. No feature cutover.
+test("unwired Teams Needs you", async (t) => {
+	const ctx = BACKGROUND_CONTEXT;
+	const project = (id: string, conversation: number): Project => ({
+		id, conversation, earlier: [], name: id, folder: null, repository: null, orchestratorId: id, settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1,
+	});
+	const agent = (id: string, name: string, projectId = "p") => ({ id, name, projectId });
+	const meta = (agentId: string, more: Partial<Meta> = {}): Meta => ({ agentId, projectId: "p", access: "ask", title: agentId, createdAt: 1, updatedAt: 1, ...more });
+	const agents = { p: agent("p", "Top profile"), flat: agent("flat", "Flat", "flat"), web: agent("web", "Unconfirmed profile"), api: agent("api", "Not a breadcrumb"), forge: agent("forge", "Forge"), feedback: agent("feedback", "Watcher profile") };
+	const conversations = { 1: meta("p"), 2: meta("web"), 3: meta("api"), 4: meta("feedback"), 14: meta("forge", { parent: 2, subChatTask: 902 }), 15: meta("forge", { parent: 1, version: true }), 16: meta("feedback"), 20: meta("flat", { projectId: "flat" }) };
+	const team = (id: string, lead: string, above: string, conversation: number, confirmedName?: string): Team & { confirmedName?: string } => ({
+		id, projectId: "p", lead, above, conversation, earlier: [], list: "above", madeBy: { kind: "person" }, createdAt: 1, updatedAt: 1,
+		withoutAsking: { ...Object.fromEntries(SWITCH_NAMES.map((name) => [name, false])), answerQuestions: true } as Team["withoutAsking"],
+		...(confirmedName === undefined ? {} : { confirmedName }),
+	});
+	const tree = {
+		preview: { on: false }, projects: { p: { teams: { "t-web": team("t-web", "web", "p", 2, "Web"), "t-api": team("t-api", "api", "t-web", 3), "t-feedback": team("t-feedback", "feedback", "t-web", 4, "Feedback") }, members: { web: "t-web", api: "t-api", forge: "t-web", feedback: "t-feedback" }, news: {} as Record<string, News[]> } },
+	};
+	const projectsDoc = { projects: { p: project("p", 1), flat: project("flat", 20) }, news: {} as Record<string, News[]>, nextNews: 1 };
+	const key = (token: { definition: { kind: string } }, id?: number) => `${token.definition.kind}${id === undefined ? "" : `:${id}`}`;
+	let docs: Record<string, any> = { "pi2.teams": tree, "pi2.projects": projectsDoc, "pi2.agents": { agents }, "pi2.library": { conversations } };
+	let chain = Promise.resolve();
+	let beforeCommit: ((draft: typeof docs) => void) | undefined;
+	const harness = {
+		snapshot: async (token: Parameters<typeof key>[0]) => structuredClone(docs[key(token)]),
+		commit<T>(edit: (tx: Tx) => Promise<T>): Promise<T> {
+			const run = chain.then(async () => {
+				const draft = structuredClone(docs);
+				const value = await edit({ doc: async (token: Parameters<typeof key>[0] & { definition: { initial(): unknown } }, id?: number) => draft[key(token, id)] ??= token.definition.initial() } as unknown as Tx);
+				beforeCommit?.(draft);
+				docs = draft;
+				return value;
+			});
+			chain = run.then(() => {}, () => {});
+			return run;
+		},
+		observeCommits: () => ({ detach() {} }),
+	};
+	const inbox = new Inbox();
+	const engine = { harness: () => harness, context: () => ctx, agents: () => agents, library: () => ({ conversations }), broadcast: () => {}, log: () => {}, setting: () => undefined } as unknown as Engine;
+	const host = { inbox, conversations: () => conversations, working: () => false } as unknown as Host;
+	const baseFeature = needs(host, engine);
+	const teamsFeature = teams(host, engine);
+	await projects(host, engine).start!();
+	await teamsFeature.start!();
+	await baseFeature.start!();
+	wireWatcher((id) => id === "t-feedback");
+	const base = baseFeature.tools![0]!;
+	const variant = teamsNeedsYouTool();
+	const call = (tool: typeof variant, conversationId: number, callId: string, args: object = {}, taskId = 71) =>
+		tool.execute({ action: "ask", question: "ASKER WORDS", ...args }, { conversationId, callId, taskId } as never, ctx);
+	const needId = (result: Awaited<ReturnType<typeof call>>) => (result.details as { need: string }).need;
+	const originDoc = () => docs["pi2.needs"]?.origins;
+	const read = (id: string) => harness.commit((tx) => leadNeedIn(tx, id));
+	const teamNews = (id: string): News[] => (id === "p" ? docs["pi2.projects"].news[id] : docs["pi2.teams"].projects.p.news[id]) ?? [];
+	const setRun = (inputs: number[], taskId = 71) => { docs[key(LiveDoc, 14)] = { run: { inputs }, tools: [{ taskId }] }; };
+	const setPreview = async (on: boolean) => { docs["pi2.teams"].preview.on = on; await teamsFeature.start!(); };
+
+	await t.test("only the variant adds the contract sentence and one optional boolean; preview-off and flat output bytes are unchanged", async () => {
+		const schema = structuredClone(variant.parameters) as { properties: Record<string, object> };
+		assert.equal(variant.name, base.name);
+		assert.equal(variant.description, `${base.description}\nIn a project with teams, a lead the person allowed may answer a question or decision of yours for them, and says so; give for_person: true when only the person should answer.`);
+		assert.deepEqual(schema.properties.for_person, { type: "boolean" });
+		delete schema.properties.for_person;
+		assert.equal(JSON.stringify(schema), JSON.stringify(base.parameters));
+		for (const [conversation, ref] of [[14, "off"], [20, "flat"]] as const) {
+			if (ref === "flat") await setPreview(true);
+			const expected = await call(base, conversation, ref);
+			const inScope = (need: { conversationId: number }) => ref === "off" || need.conversationId === conversation;
+			const wire = JSON.stringify(needItems().filter(inScope));
+			assert.equal(JSON.stringify(await call(variant, conversation, ref, { for_person: true })), JSON.stringify(expected));
+			assert.equal(JSON.stringify((await teamsNeedItems()).items.filter(inScope)), wire);
+			const fresh = needId(await call(variant, conversation, `${ref}-fresh`, { for_person: true }));
+			assert.equal((await read(fresh))?.asked, undefined);
+			assert.equal(originDoc(), undefined);
+		}
+	});
+
+	let liveId: string;
+	let privateId: string;
+	await t.test("put and status-only news commit once with the exact run and original quote permission", async () => {
+		setRun([901, 903]); // 902 in Library is a newer hand-off; it is not an input of the run that is asking.
+		const [first, replay] = await Promise.all([call(variant, 14, "live", { for_person: false }), call(variant, 14, "live", { for_person: true })]);
+		liveId = needId(first);
+		assert.deepEqual(first, replay);
+		assert.equal((await read(liveId))?.asked, "needs_you");
+		assert.equal((await read(liveId))?.forPerson, undefined);
+		assert.equal((await read(liveId))?.submissionId, 901);
+		assert.equal((await read(liveId))?.quoteTeam, "t-web");
+		assert.deepEqual(teamNews("t-web").map(({ kind, text, ref }) => ({ kind, text, ref })), [
+			{ kind: "need", text: "Forge's sub-chat 14 asked the person a question only the person answers.", ref: liveId },
+		]);
+		assert.deepEqual(teamNews("p"), []);
+		await baseFeature.start!(); // Replay after a fresh reload doesn't stamp or publish again.
+		assert.deepEqual(await call(variant, 14, "live"), first);
+		assert.equal(teamNews("t-web").length, 1);
+		privateId = needId(await call(variant, 14, "private", { choices: ["ONE", "TWO"], for_person: true }));
+		assert.equal((await read(privateId))?.forPerson, true);
+		assert.equal((await read(privateId))?.quoteTeam, undefined);
+		assert.deepEqual(originDoc()[privateId], { asked: "needs_you", forPerson: true, submissionId: 901, news: { recipient: "t-web" } });
+		assert.equal((await read(needId(await call(variant, 14, "old-task", {}, 70))))?.submissionId, undefined);
+	});
+
+	await t.test("status from each supported stored kind goes only to the nearest lead; legacy and present never gain provenance", async () => {
+		const person = { projectId: "p", conversationId: 3, callId: null };
+		const present = await harness.commit((tx) => putTeamNeed(tx, { ...person, kind: "decision", question: "PRESENT WORDS", choices: [{ id: "c1", label: "CHOICE WORDS" }], words: true, presentation: { conversationId: 3, presentation: "display", version: 1 } }));
+		await harness.commit(async (tx) => {
+			await putTeamNeed(tx, { ...person, kind: "rule", text: "RULE WORDS", why: "WHY WORDS", binds: "everyone" });
+			await putTeamNeed(tx, { ...person, kind: "reach", change: { summary: "REACH WORDS", target: { kind: "project" }, fields: [], op: {} }, why: null });
+			await putTeamNeed(tx, { ...person, kind: "limit", start: { input: "LIMIT WORDS" } as never, limit: { id: "reading" } as never });
+		});
+		assert.equal((await read(present.id))?.asked, undefined);
+		assert.equal((await read(present.id))?.quoteTeam, undefined);
+		assert.equal((await read(needId(await call(base, 14, "legacy"))))?.asked, undefined);
+		assert.equal((await read(needId(await call(variant, 14, "off"))))?.asked, undefined, "a replay cannot upgrade a pre-Teams ask");
+		const watch = needId(await call(variant, 4, "watcher"));
+		const directlyUnder = needId(await call(variant, 3, "lead"));
+		assert.equal((await read(watch))?.quoteTeam, undefined);
+		assert.equal((await read(directlyUnder))?.quoteTeam, "t-web");
+		assert.deepEqual(teamNews("t-web").map((item) => item.text).slice(-6), [
+			"t-api asked the person a question only the person answers.", "t-api proposed a rule to the person.",
+			"t-api asked the person for more reach.", "t-api is held by the project's limit.",
+			"Feedback asked the person a question.", "t-api asked the person a question only the person answers.",
+		]);
+		assert.ok(!JSON.stringify(originDoc()).includes(" WORDS"));
+		assert.deepEqual(teamNews("p"), []);
+		const toTop = needId(await call(variant, 2, "to-top"));
+		assert.deepEqual(teamNews("p").map(({ ref, text }) => ({ ref, text })), [{ ref: toTop, text: "Web asked the person a question only the person answers." }]);
+		assert.equal((await read(toTop))?.quoteTeam, undefined);
+	});
+
+	await t.test("framing is engine-owned for all built-ins, using the original Inbox conversation rather than its display chat", async () => {
+		const wait = (id: string, item: Partial<InboxItem>) => inbox.ask({ id, conversationId: 15, callId: id, kind: "question", tool: "ask_user", arguments: { command: "ARGUMENT WORDS" }, question: "INBOX WORDS", createdAt: 1, ...item }, { memo: async () => undefined } as never, ctx);
+		const ready = new Promise<void>((resolve) => {
+			inbox.onChange = () => { if (inbox.list().length === 4) resolve(); };
+		});
+		const pending = [wait("101", { kind: "approval" }), wait("102", {}), wait("103", { choices: [{ id: "c1", label: "choice" }], conversationId: 4 }), wait("104", { conversationId: 16 })];
+		try {
+			await ready;
+			const legacy = needItems();
+			const { items } = await teamsNeedItems();
+			const byId = (id: string) => items.find((need) => need.id === id)!;
+			for (const id of ["101", "102"]) {
+				assert.equal(byId(id).conversationId, 1);
+				assert.deepEqual(byId(id).askedIn, { team: "t-web", line: "Web › Forge", watcher: false });
+				assert.equal((await read(id))?.conversationId, 15);
+			}
+			assert.deepEqual(byId("103").askedIn, { team: "t-feedback", line: "Web › Feedback", watcher: true });
+			assert.deepEqual(byId("104").askedIn, { team: "t-feedback", line: "Web › Feedback", watcher: false });
+			assert.deepEqual(byId(privateId).askedIn, { team: "t-web", line: "Web › Forge", watcher: false });
+			for (const kind of ["decision", "rule", "reach", "limit"]) {
+				assert.deepEqual(items.find((need) => need.kind === kind && need.conversationId === 3)?.askedIn, { team: "t-api", line: "Web › t-api", watcher: false });
+			}
+			assert.deepEqual(byId(liveId).askedIn, { team: "t-web", line: "Web › Forge", watcher: false });
+			assert.deepEqual(items.map(({ askedIn: _, ...row }) => row), legacy);
+			assert.equal(JSON.stringify(teamNews("t-web")).includes("ARGUMENT WORDS"), false);
+			const topId = needId(await call(variant, 1, "top"));
+			assert.equal(Object.hasOwn((await teamsNeedItems()).items.find((item) => item.id === topId)!, "askedIn"), false);
+		} finally {
+			for (const id of ["101", "102", "103", "104"]) inbox.answer(id, "fixture");
+			await Promise.all(pending);
+		}
+	});
+
+	await t.test("placement requires the original recipient and fresh eligibility; a new run or revoked switch cannot quote", async () => {
+		const quote = (id: string, conversation: number) => harness.commit(async (tx) => {
+			const need = await leadNeedIn(tx, id);
+			const by = await leadAnswerSiteIn(tx, conversation);
+			const recipient = by?.team?.id ?? by?.projectId;
+			return recipient !== undefined && need?.quoteTeam === recipient && leadNeedRefusal(id, by, need) === undefined
+				? ((await needsIn(tx)).items[id] as { question: string }).question : undefined;
+		});
+		assert.equal(await quote(liveId, 2), "ASKER WORDS");
+		assert.equal(await quote(liveId, 1), undefined);
+		setRun([999, 901]);
+		assert.equal(await quote(liveId, 2), undefined);
+		setRun([901]);
+		docs["pi2.teams"].projects.p.teams["t-web"].withoutAsking.answerQuestions = false;
+		assert.equal(await quote(liveId, 2), undefined);
+		const initiallyOff = needId(await call(variant, 14, "revoked"));
+		docs["pi2.teams"].projects.p.teams["t-web"].withoutAsking.answerQuestions = true;
+		assert.equal(await quote(initiallyOff, 2), undefined);
+		assert.equal(await quote(liveId, 2), "ASKER WORDS");
+	});
+
+	await t.test("rollback and both removal paths keep provenance in lockstep with the stored card", async () => {
+		const before = structuredClone(docs);
+		const id = `n${before["pi2.needs"].next}`;
+		beforeCommit = (draft) => {
+			assert.equal(draft["pi2.needs"].items[id].callId, "rollback");
+			assert.equal(draft["pi2.needs"].origins[id].asked, "needs_you");
+			assert.equal(draft["pi2.teams"].projects.p.news["t-web"].at(-1).ref, id);
+			throw new Error("fixture rollback");
+		};
+		try { await assert.rejects(call(variant, 14, "rollback"), /fixture rollback/); } finally { beforeCommit = undefined; }
+		assert.deepEqual(docs, before);
+		assert.equal(await read("__proto__"), undefined);
+		const taken = needId(await call(variant, 14, "taken"));
+		onAnswer("question", async () => { throw new Error("handler rollback"); });
+		await assert.rejects(claim(taken, { kind: "question", text: "answer" }), /handler rollback/);
+		assert.equal((await read(taken))?.asked, "needs_you");
+		onAnswer("question", async () => undefined);
+		await claim(taken, { kind: "question", text: "answer" });
+		assert.equal(await read(taken), undefined);
+		assert.equal(originDoc()[taken], undefined);
+		await call(variant, 14, "withdraw", { action: "withdraw", id: privateId });
+		assert.equal(await read(privateId), undefined);
+		assert.equal(originDoc()[privateId], undefined);
+		assert.ok(teamNews("t-web").some((item) => item.ref === taken), "a kept status is harmless without a live card");
+	});
 });

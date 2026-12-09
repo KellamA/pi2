@@ -21,14 +21,16 @@
 // the conversation that handed it the work, saying whose question it was (#507; wakes.ts, `relay`).
 
 import type { Context } from "@earendil-works/chord/context";
-import { type CommitChange, defineDoc, defineTool, type JsonObject, type ToolExecutionResult, type Tx } from "@earendil-works/pi-durable";
+import { type CommitChange, type ConversationId, defineDoc, defineTool, type JsonObject, LiveDoc, type TaskId, type ToolExecutionResult, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Client } from "./clients.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, Feature } from "./features.ts";
 import { allProjects, inProject, type LimitReading, Projects, type Start, type SwitchName } from "./projects.ts";
 import { latestReport } from "./reports.ts";
-import { type AgentProfile, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
+import { type AgentProfile, Agents, type InboxItem, Library, type Meta, runsAs } from "./state.ts";
+import { askedInOf, leadNeedRefusal, needStatus, type LeadNeed, type NeedAnswerSite, type NeedAsker } from "./needstree.ts";
+import { addTeamNews, effectiveSwitches, isWatcher, pathOf, storedTeamIn, teamOf, teamOfConversation, teamRecord, teamsOn, unavailableTeamPlacement } from "./teams.ts";
 import { chatIdOf } from "./versions.ts";
 import { arrivedIn, arriveIn } from "./wakes.ts";
 import { answerGoesTo } from "./orchestrator.ts";
@@ -83,11 +85,19 @@ export type StoredNeed =
 	| (StoredBase & { kind: "limit"; start: Start; limit: LimitReading; confirmed?: LimitReading[] });
 
 type AnyStoredNeed = StoredNeed | RegisteredStoredNeed;
+/** Engine-owned facts, never card data. News itself has only a status and a reference, not the words to quote. */
+type NeedOrigin = {
+	asked?: "needs_you";
+	forPerson?: true;
+	submissionId?: number;
+	news?: { recipient: string; quote?: true };
+};
 export type NeedsDoc = {
 	items: Record<string, StoredNeed>;
 	next: number;
 	/** Kept apart from the built-in store's readers. Absent until the first registered card is put. */
 	registeredItems?: Record<string, RegisteredStoredNeed>;
+	origins?: Record<string, NeedOrigin>;
 };
 
 const emptyNeeds = (): NeedsDoc => ({ items: {}, next: 1 });
@@ -285,7 +295,18 @@ type NeedToPut<T> = DistributiveOmit<T, "id" | "createdAt"> & { createdAt?: numb
  */
 export function putNeed(tx: Tx, given: NeedToPut<StoredNeed>): Promise<StoredNeed>;
 export function putNeed(tx: Tx, given: NeedToPut<RegisteredStoredNeed>): Promise<RegisteredStoredNeed>;
-export async function putNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnyStoredNeed> {
+export function putNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnyStoredNeed> {
+	return insertNeed(tx, given);
+}
+
+/** Unwired Teams producers opt in here, without stamping needs_you provenance. */
+export function putTeamNeed(tx: Tx, given: NeedToPut<StoredNeed>): Promise<StoredNeed>;
+export function putTeamNeed(tx: Tx, given: NeedToPut<RegisteredStoredNeed>): Promise<RegisteredStoredNeed>;
+export function putTeamNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnyStoredNeed> {
+	return insertNeed(tx, given, recordNeedNews);
+}
+
+async function insertNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>, placed?: (tx: Tx, doc: NeedsDoc, need: AnyStoredNeed) => Promise<void>): Promise<AnyStoredNeed> {
 	const doc = await needsIn(tx);
 	const registered = registeredKinds.has(given.kind);
 	if (!registered && !isBuiltinStoredKind(given.kind)) throw new Error("This need kind is not registered");
@@ -300,7 +321,14 @@ export async function putNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<
 	doc.next += 1;
 	const items: Record<string, AnyStoredNeed> = registered ? (doc.registeredItems ??= {}) : doc.items;
 	items[need.id] = need;
+	if (placed !== undefined) await placed(tx, doc, need);
 	return need;
+}
+
+function clearNeedOrigin(doc: NeedsDoc, id: string): void {
+	if (doc.origins === undefined || !Object.hasOwn(doc.origins, id)) return;
+	delete doc.origins[id];
+	if (Object.keys(doc.origins).length === 0) delete doc.origins;
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -308,6 +336,7 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K>
 /** Take a need off the list without an answer, in the commit `tx`: the item, or undefined if it was not waiting. */
 export async function withdrawNeed(tx: Tx, id: string): Promise<AnyStoredNeed | undefined> {
 	const doc = await needsIn(tx);
+	if (doc.origins !== undefined) clearNeedOrigin(doc, id);
 	const need = doc.items[id];
 	if (need === undefined && doc.registeredItems !== undefined) {
 		const registered = doc.registeredItems[id];
@@ -488,6 +517,7 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		delete items[id];
 		const outcome = await handler(tx, taken as never, answer as never);
 		if (outcome?.keep === true) items[id] = taken;
+		else if (doc.origins !== undefined) clearNeedOrigin(doc, id);
 		return outcome;
 	}, engine.context());
 	await reload();
@@ -563,13 +593,122 @@ onAnswer("decision", async (tx, need, answer) => {
 	return wakeWith(tx, need, "chose" in end ? end.chose : end.words);
 });
 
+// ---- Teams policy and status-only news (unwired)
+
+async function askingSite(conversationId: number, tx?: Tx, submissionId?: number): Promise<(NeedAsker & { leadAgent: boolean }) | undefined> {
+	const conversations = tx === undefined ? running?.library().conversations : (await tx.doc(Library)).conversations;
+	const meta = conversations?.[String(conversationId)];
+	const projectId = meta?.projectId;
+	if (conversations === undefined || projectId === undefined || putAway(conversations, conversationId) || !(await teamsOn(projectId, tx))) return;
+	const project = (tx === undefined ? allProjects() : (await tx.doc(Projects)).projects)[projectId];
+	if (project === undefined || project.deletedAt !== undefined) return;
+	const agents = (tx === undefined ? running?.agents() : (await tx.doc(Agents)).agents) ?? {};
+	const agentId = runsAs(meta, agents);
+	const agent = agentId === undefined ? undefined : agents[agentId];
+	if (agentId !== undefined && (await unavailableTeamPlacement(projectId, agentId, tx))) return;
+	const standing = await teamOfConversation(conversationId, tx);
+	const team = await teamOf(conversationId, tx);
+	if (team === undefined) return;
+	const [root, ...line] = await pathOf(team, tx);
+	if (root !== projectId) return;
+	const rows = await Promise.all(line.map((id) => tx === undefined ? teamRecord(id) : storedTeamIn(tx, id)));
+	if (rows.some((row) => row?.projectId !== projectId || row.removedAt !== undefined)) return;
+	const path = line.map((id, i) => {
+		const row = rows[i];
+		return row !== undefined && "confirmedName" in row && typeof row.confirmedName === "string" ? { id, confirmedName: row.confirmedName } : { id };
+	});
+	const activeAgent = agent !== undefined && agent.projectId === projectId && agent.removedAt === undefined;
+	const leadAgent = activeAgent && agentId === (rows.at(-1)?.lead ?? project.orchestratorId);
+	let source: NeedAsker["source"] = { kind: "agent" };
+	if (leadAgent && standing?.team === team) source = { kind: "lead", current: standing.current };
+	else if (activeAgent && meta?.parent !== undefined && meta.version !== true) {
+		const owner = await teamOfConversation(meta.parent, tx);
+		const runGoing = tx !== undefined && submissionId !== undefined
+			&& (await tx.doc(LiveDoc, conversationId as ConversationId)).run?.inputs[0] === submissionId;
+		if (owner !== undefined) source = { kind: "subchat", id: conversationId, ownerTeamId: owner.team, runGoing };
+	}
+	// A separate conversation the person started with the watcher's agent is not the watcher's (15.9).
+	const watcher = !(leadAgent && source.kind === "agent") && await isWatcher(team, tx);
+	return { projectId, path, watcher, agentName: agent?.name ?? agentId, source, leadAgent };
+}
+
+/** Asker's breadcrumb, not a permission check. Use the original conversation, even when a card is shown on its chat. */
+export async function askedInFor(conversationId: number, tx?: Tx): Promise<WireBase["askedIn"]> {
+	const asker = await askingSite(conversationId, tx);
+	if (asker === undefined) return;
+	return askedInOf(asker.leadAgent ? { ...asker, source: { kind: "lead", current: false } } : asker);
+}
+
+/** Current answering identity and switch, read in the same transaction as the need. */
+export async function leadAnswerSiteIn(tx: Tx, conversationId: number): Promise<NeedAnswerSite | undefined> {
+	const by = await askingSite(conversationId, tx);
+	if (by?.source.kind !== "lead" || !by.source.current) return;
+	const team = by.path.at(-1) ?? null;
+	return { projectId: by.projectId, team, current: true, answerQuestions: !by.watcher && (await effectiveSwitches(team?.id ?? by.projectId, tx)).answerQuestions };
+}
+
+/** Policy facts for part 4's claim and part 14's placement, never a card or a source of its words. */
+export async function leadNeedIn(tx: Tx, id: string): Promise<(LeadNeed & { conversationId: number; submissionId?: number; quoteTeam?: string }) | undefined> {
+	const inbox = wired?.inbox.get(id);
+	if (inbox !== undefined) {
+		const kind = inbox.kind === "question" && inbox.choices !== undefined ? "decision" : inbox.kind;
+		const asker = await askingSite(inbox.conversationId, tx);
+		return { kind, named: NAMED[kind], blocking: true, conversationId: inbox.conversationId, projectId: asker?.projectId ?? null, asker };
+	}
+	const doc = await needsIn(tx);
+	const need = Object.hasOwn(doc.items, id) ? doc.items[id] : Object.hasOwn(doc.registeredItems ?? {}, id) ? doc.registeredItems?.[id] : undefined;
+	if (need === undefined) return;
+	const origin = doc.origins?.[id];
+	return storedLeadNeed(need, await askingSite(need.conversationId, tx, origin?.submissionId), origin);
+}
+
+function storedLeadNeed(need: AnyStoredNeed, asker: NeedAsker | undefined, origin?: NeedOrigin) {
+	return {
+		kind: need.kind, named: NAMED[need.kind]!, blocking: false, projectId: need.projectId, conversationId: need.conversationId, asker,
+		asked: origin?.asked, forPerson: origin?.forPerson, submissionId: origin?.submissionId,
+		quoteTeam: origin?.news?.quote === true ? origin.news.recipient : undefined,
+	};
+}
+
+async function recordNeedNews(tx: Tx, doc: NeedsDoc, need: AnyStoredNeed, ask?: { forPerson?: boolean; taskId: TaskId }): Promise<void> {
+	if (!(await teamsOn(need.projectId, tx))) return;
+	const meta = (await tx.doc(Library)).conversations[String(need.conversationId)];
+	const origin: NeedOrigin = {};
+	if (ask !== undefined && (need.kind === "question" || need.kind === "decision")) {
+		origin.asked = "needs_you";
+		if (ask.forPerson === true) origin.forPerson = true;
+		if (meta?.parent !== undefined && meta.version !== true) {
+			const live = await tx.doc(LiveDoc, need.conversationId as ConversationId);
+			// A run appends steered inputs. Its first input identifies it even when the latest hand-off is queued.
+			const submissionId = live.run?.inputs[0];
+			if (submissionId !== undefined && [...(live.tools ?? []), ...(live.nestedTools ?? [])].some((slot) => slot.taskId === ask.taskId)) origin.submissionId = submissionId;
+		}
+	}
+	const asker = await askingSite(need.conversationId, tx, origin.submissionId);
+	if (asker?.projectId === need.projectId) {
+		const own = asker.path.at(-1)?.id ?? need.projectId;
+		const recipient = asker.source.kind === "lead" ? asker.path.at(-2)?.id ?? (own === need.projectId ? undefined : need.projectId) : own;
+		const status = needStatus(asker, need.kind);
+		if (recipient !== undefined && status !== undefined) {
+			const conversation = recipient === need.projectId ? (await tx.doc(Projects)).projects[recipient]?.conversation : (await storedTeamIn(tx, recipient))?.conversation;
+			const by = conversation == null ? undefined : await leadAnswerSiteIn(tx, conversation);
+			const quote = leadNeedRefusal(need.id, by, storedLeadNeed(need, asker, origin)) === undefined;
+			origin.news = { recipient, ...(quote ? { quote: true } : {}) };
+			await addTeamNews(tx, recipient, { kind: "need", text: status, ref: need.id, at: need.createdAt });
+		}
+	}
+	if (origin.asked !== undefined || origin.news !== undefined) (doc.origins ??= {})[need.id] = origin;
+}
+
 // ---- The list, as sent
 
 /** The agent a conversation runs as (state.ts, `runsAs`): its `agentId`, but for a conversation carried over. */
 const agentOf = (meta: Meta | undefined, agents: Record<string, AgentProfile>): string | null => runsAs(meta, agents) ?? null;
 
-function needFrame(conversations: Record<string, Meta>, agents: Record<string, AgentProfile>) {
-	return (id: string, conversation: number, projectId: string | null | undefined, blocking: boolean, createdAt: number): WireBase => {
+type AskedInBy = ReadonlyMap<number, WireBase["askedIn"]>;
+
+function needFrame(conversations: Record<string, Meta>, agents: Record<string, AgentProfile>, framing?: AskedInBy) {
+	return (id: string, conversation: number, projectId: string | null | undefined, blocking: boolean, createdAt: number, original = conversation): WireBase => {
 		const meta = conversations[String(conversation)];
 		const root = meta?.parent ?? conversation;
 		const agentId = agentOf(meta, agents);
@@ -584,19 +723,24 @@ function needFrame(conversations: Record<string, Meta>, agents: Record<string, A
 			agentName: agentId === null ? null : (agents[agentId]?.name ?? null),
 			blocking,
 			createdAt,
+			...(framing?.get(original) === undefined ? {} : { askedIn: framing.get(original) }),
 		};
 	};
 }
 
 /** Every built-in item waiting, of every project and of none, oldest first (3.9). */
 export function needItems(): NeedItem[] {
+	return projectNeedItems();
+}
+
+function projectNeedItems(framing?: AskedInBy): NeedItem[] {
 	if (wired === undefined || running === undefined) return [];
 	const conversations = running.library().conversations;
 	const agents = running.agents();
-	const base = needFrame(conversations, agents);
+	const base = needFrame(conversations, agents, framing);
 	const waiting: NeedItem[] = wired.inbox.list().map((item) => {
 		// A question from a chat's version is the chat's: the app shows the chat under its own id, as the Inbox does.
-		const wire = base(item.id, chatIdOf(conversations, item.conversationId), undefined, true, item.createdAt);
+		const wire = base(item.id, chatIdOf(conversations, item.conversationId), undefined, true, item.createdAt, item.conversationId);
 		// A `present` question that waits is a decision that blocks, which takes words too (#946).
 		if (item.kind === "question" && item.choices !== undefined) {
 			return { ...wire, kind: "decision", question: item.question ?? "", choices: item.choices, words: true, ...(item.presentation === undefined ? {} : { presentation: item.presentation }) };
@@ -627,8 +771,12 @@ export function needItems(): NeedItem[] {
 
 /** Registered cards' human projection, oldest first. Not routed to any client or push yet. */
 export function registeredNeedItems(): RegisteredNeedItem[] {
+	return projectRegisteredNeedItems();
+}
+
+function projectRegisteredNeedItems(framing?: AskedInBy): RegisteredNeedItem[] {
 	if (running === undefined) return [];
-	const base = needFrame(running.library().conversations, running.agents());
+	const base = needFrame(running.library().conversations, running.agents(), framing);
 	const items: RegisteredNeedItem[] = [];
 	for (const need of Object.values(structuredClone(current.registeredItems ?? {}))) {
 		const registered = registeredKinds.get(need.kind);
@@ -648,6 +796,13 @@ export function registeredNeedItems(): RegisteredNeedItem[] {
 		} as RegisteredNeedItem);
 	}
 	return items.sort(oldestFirst);
+}
+
+/** For cutover only: frame both buckets without routing either to a client. They stay separate. */
+export async function teamsNeedItems(): Promise<{ items: NeedItem[]; registered: RegisteredNeedItem[] }> {
+	const ids = new Set([...(wired?.inbox.list() ?? []), ...allStored(current)].map((need) => need.conversationId));
+	const framing = new Map(await Promise.all([...ids].map(async (id) => [id, await askedInFor(id)] as const)));
+	return { items: projectNeedItems(framing), registered: projectRegisteredNeedItems(framing) };
 }
 
 const needsEvent = () => ({ event: "needs" as const, items: needItems() });
@@ -704,16 +859,24 @@ function listed(need: AnyStoredNeed): string {
 	return `- ${need.id}: ${NAMED[need.kind]}`;
 }
 
-function needsYouTool() {
+const TEAMS_NEEDS_YOU_DESCRIPTION = "In a project with teams, a lead the person allowed may answer a question or decision of yours for them, and says so; give for_person: true when only the person should answer.";
+
+/** The Teams variant is not installed until cutover. */
+export function teamsNeedsYouTool(): ToolRegistration {
+	return needsYouTool(true);
+}
+
+function needsYouTool(teamVariant = false) {
 	return defineTool({
 		name: "needs_you",
-		description: NEEDS_YOU_DESCRIPTION,
+		description: teamVariant ? `${NEEDS_YOU_DESCRIPTION}\n${TEAMS_NEEDS_YOU_DESCRIPTION}` : NEEDS_YOU_DESCRIPTION,
 		parameters: obj({
 			action: str({ description: "ask, withdraw or list" }),
 			question: opt(str({ description: "For ask: the question, as the person will read it" })),
 			choices: opt(arr(str(), { description: "For ask: 2 to 6 short choices, shown as buttons; leave out for an answer in words" })),
 			words: opt(bool({ description: "For ask with choices: whether the person may also answer in words instead. Default true" })),
 			id: opt(str({ description: "For withdraw: the item's id, such as n12" })),
+			...(teamVariant ? { for_person: opt(bool()) } : {}),
 		}),
 		// A call run again after a crash finds what it put by its call id; withdrawing and listing again change nothing more.
 		replay: "safe",
@@ -745,8 +908,11 @@ function needsYouTool() {
 				// A worker's question names the piece of work its run was handed, if any, for the card (#507).
 				const work = meta?.parent === undefined ? null : (latestReport(conversationId)?.work ?? null);
 				const base = { projectId: project.id, conversationId, callId: api.callId, ...(work === null ? {} : { work }) };
+				const given: NeedToPut<StoredNeed> = choices === undefined ? { ...base, kind: "question", question } : { ...base, kind: "decision", question, choices, words: args.words !== false };
 				const need = await commit(
-					(tx) => putNeed(tx, choices === undefined ? { ...base, kind: "question", question } : { ...base, kind: "decision", question, choices, words: args.words !== false }),
+					(tx) => teamVariant
+						? insertNeed(tx, given, (tx, doc, need) => recordNeedNews(tx, doc, need, { forPerson: args.for_person === true, taskId: api.taskId }))
+						: putNeed(tx, given),
 					context,
 				);
 				return {
