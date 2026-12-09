@@ -691,6 +691,8 @@ type Op =
 type Field = { name: string; before: unknown; after: unknown };
 ```
 
+For `work.local`, the optional `list` names a team's pi² list (`pi2:t-…`); absent means the project's own pi² list, and old records need no rewrite. With a list name the change line names the item as `Filed work Api #3 “…”`; without one it stays `Filed work #3 “…”`.
+
 - **One validator for each.** Each operation is applied by the same function that applies the person's own request for it (`agents.save`'s checks for `agent.change`, `projects.set`'s for `project.change`, and so on), so an operation cannot do what the person's request could not.
 - **Undo** applies the inverse, after two checks: the target still exists and is still what the operation left it (each `Field`'s `after` still holds; the rule, note or agent is still there, or still removed; the work item is still in the state it was put in), and the inverse is still allowed (the project is not archived or deleted; an agent's undo is checked against [section 7](#7-reach-what-an-agent-can-only-ask-for): undoing the addition of a rule removes a rule, so an agent's undo of it becomes a request; the person's never does). If a check fails, nothing is done: "This was changed again since, so it was not undone. Change it by hand." An Undo is itself a change, recorded with its own inverse.
 - **Removing an agent through a tool** sets `removedAt`; nothing is deleted, its variables' values stay in the Keychain, and `agent.restore` puts it back whole. Deleting for good, which also removes its values from the Keychain and its name from others' `delegates`, as `agents.delete` does today, is the person's alone.
@@ -3109,7 +3111,7 @@ A project where teams are not on is as today (a report held past a limit, throug
 - **Given once.** `deliverNow` gives a `team` item only through `giveTeamItems(tx, items, conversationId)` (`teamtool.ts`), which marks each message `given: { by: "wake" }` in the commit that submits the wake and leaves out one already given by a read, as `settle` does for reports ([3.10](#310-reports-and-waking-pi2reports-pi2wakes)). A `team` `list` that gives one marks it `given: { by: "read" }`, and takes its item out of `arrived` in the same commit (15.5). Piece 12 makes that call in `deliverNow` itself: it is the one teams change to `wakes.ts` in wave 7, after piece 10's.
 - **What the lead reads**, each as one item of the wake, oldest first, after the wake's heading:
   - "Orchestrator gave you h12 “Saved carts endpoint”:" and the text; with `inform`, "Orchestrator tells you:" and the text;
-  - "Orchestrator asks how h12 “Saved carts endpoint” stands. Answer with team report.";
+  - "Orchestrator asks how h12 “Saved carts endpoint” stands. Answer with team report.", and the text if any;
   - "Orchestrator cancelled h12 “Saved carts endpoint”: stop work on it.", and the text if any;
   - "API reported done on h12 “Saved carts endpoint”:" and the text, then what pi² sees beside the claim (piece 22's independent evidence, 15.12); "API reported:" for a report made unasked.
 - **Nothing folded is lost**: what arrives while the lead answers comes in one wake when it is done, oldest first, as wakes do today.
