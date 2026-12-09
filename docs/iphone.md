@@ -382,7 +382,7 @@ Format 1 stores pi²'s action and supplied words separately. Labels are snapshot
 | `device` | Device name |
 | `replacedDevice` | Replaced device name |
 
-The two screens put action first and the attributed labels on a separate line. Unmarked old entries stay as stored and read as a fixed action by method or kind; the Mac alone can reveal their stored summary under **Original log wording — may contain supplied names**. No reread infers labels. Between the engine and screen changes, the Mac draws the stored summary, and the phone keeps showing its generic action as before.
+Screens that read format 1 put the action first and the attributed labels on separate lines. Unmarked old entries stay as stored and show a fixed action by method or kind, with no labels inferred. Only the Mac receives their stored summary, which its format-1 screen can reveal under **Original log wording — may contain supplied names**.
 
 When the log is written, entries expire 90 days after their last occurrence. The log holds at most 10,000 entries in all, dropping the oldest first when over that cap. Each device's regular entries share 2,000 slots: 1,000 for done and 1,000 for refused or failed (#997), both subject to the age and global caps. Either side can use spare slots, but it gives up its oldest entries above 1,000 when the other side needs the space. Done entries for pairing, suspension, and Face ID key offers and answers (`LOG_KEPT`) don't count against a device's share, but are still subject to the age and global caps.
 
@@ -398,7 +398,7 @@ If the outcome cannot be saved, the device still gets the handler's answer, and 
 
 When the engine cannot commit a phone's change, the reply or mailbox receipt and both views of the devices' log say "Your Mac could not save this. Look on the Mac for why.", with the storage diagnostic kept on the Mac; if a GitHub write may already have started, the phone is still told that its outcome is unknown.
 
-**A phone's change to the folders an agent may read** (#1464): a successful `agents.save` records the added and removed folders in separately attributed labels, against the list stored before the handler. Each is shown only by its last part, never by more of its path than `projects.folders` sends a phone. A save that keeps the list has neither label. A widening notice carries the action without any name; the screen change will show the attributed labels separately there too.
+**A phone's change to the folders an agent may read** (#1464): a successful `agents.save` records the added and removed folders in separately attributed labels, against the list stored before the handler. Each is shown only by its last part, never by more of its path than `projects.folders` sends a phone. A save that keeps the list has neither label. These labels belong to the log, not the widening notice. The notice uses only pi²'s id-only action sentence, with no names, labels or other text appended.
 
 **What the person at the Mac sees**, so that someone driving the agents from across town is not invisible at the desk: while a device is attached, the menu bar item and the sidebar say so (*Alex's iPhone · through the relay*); and the Mac posts a notification when a pairing is claimed, when a device is paired, when a new Face ID key waits to be accepted, when a device sends a request that widens reach (the rows of [4.2](#42-what-a-device-may-send) that say so), and when a device is suspended. The Devices page also says when pi² Remote stopped unexpectedly more than three times in an hour.
 
