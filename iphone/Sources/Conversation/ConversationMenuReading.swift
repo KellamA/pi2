@@ -319,10 +319,11 @@ extension ConversationMenuReading {
     static func of(_ id: Int, in session: AppSession) -> ConversationMenuReading {
         let engine = session.engine
         let data = engine.open[id]
-        return make(
+        let reading = make(
             conversationID: id, live: HubRequests.isLive(session), state: data?.state, items: data?.items ?? [],
             conversations: engine.conversations, archived: engine.archived, projects: engine.projects, agents: engine.allAgents,
             models: engine.allModels, defaultModel: engine.defaultModel, inbox: engine.inbox, outgoing: engine.outgoing[id] ?? []
         )
+        return LeadConversationActions.override(reading, in: session) ?? reading
     }
 }

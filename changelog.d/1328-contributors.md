@@ -1,3 +1,0 @@
-### For contributors
-- `pi2-presented-check` sends the presented view a click as AppKit makes a mouse's, to check what the person's own click does, and has a measurement that runs only when given its flag, never in CI: `--measure-lan <address>`, whether WebKit opens a connection to that address of this Mac or the local network for a presented page. It waits for the word of whoever hands out the work; the header of `Measure.swift` says why.
-- `pi2-presented-check` and the presentation window's model are now the owner's to review (`.github/CODEOWNERS`), and `scripts/check-protected-targets` holds `app/Package.swift` to building the check from its own folder alone.

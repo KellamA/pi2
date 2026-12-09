@@ -486,7 +486,9 @@
 			const next = visible[index + 1];
 			if (item.kind === "assistant" && (index === 0 || visible[index - 1].kind !== "assistant")) turnStart = item.id;
 			if (failures.hidden.has(item.id)) return;
-			if (item.kind === "user") {
+			const team = window.PiTeams?.entrySpec(item);
+			if (team) specs.push(team);
+			else if (item.kind === "user") {
 				const point = versionAt.get(item.id) ?? null;
 				const own = chat.enabled ? [chatRevision, live.busy ? 1 : 0, editing && editing.id === item.id ? 1 : 0, pointKey(point)].join("/") : "";
 				specs.push({ key: "i" + item.id, sig: "u" + rev(item) + "/" + own + "/" + sideKey(item.id), build: () => userRow(item, point) });

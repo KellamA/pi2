@@ -468,6 +468,20 @@ struct TestCopyControl: NSViewRepresentable {
             return nil
         }
 
+        // #teams keeps using ProjectCopyView's existing tab. A lead page has no route until the finish.
+        private static func leadPageResponse(_ show: String?) -> [String: String]? {
+            guard let show, show.hasPrefix("project:"), let hash = show.firstIndex(of: "#") else { return nil }
+            let selection = show[show.index(after: hash)...]
+            guard selection.hasPrefix("lead:") else { return nil }
+            let project = show[show.index(show.startIndex, offsetBy: "project:".count)..<hash]
+            guard !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ["error": "Give a project name or id before #lead:."]
+            }
+            let name = selection.dropFirst("lead:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return ["error": "Give a lead name after #lead:."] }
+            return ["result": "Parsed a lead page selector; nothing opened"]
+        }
+
         /// The answer to a request, or nil when it is to wait.
         private func apply(_ request: Request, to window: NSWindow, dir: URL) -> [String: String]? {
             switch request.command {
@@ -475,6 +489,7 @@ struct TestCopyControl: NSViewRepresentable {
                 guard let paths = request.paths else { return ["error": "missing panel answer"] }
                 return TestCopyPanels.choose(paths)
             case "show":
+                if let response = Self.leadPageResponse(request.show) { return response }
                 // A section the page does not have is refused, with those it has.
                 if let page = request.page, let refusal = AgentSection.refusal(page) ?? SettingsLaunch.refusal(page) {
                     return ["error": refusal]

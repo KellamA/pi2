@@ -85,7 +85,7 @@ import { NO_RELAY, PAIRING_NEEDS_ADDRESS, RELAY_SWITCHED } from "../src/devices.
 import { blanksCollapsed, logLine, MARKS_ON_ONE, maskedUnhidden, unhidden } from "../src/devices.ts";
 import { NOTHING_TO_START_AGAIN, PAIRING_UNKNOWN_AT_RELAY, PENDING_FRESH_MS, relayHeard, RENEW_CHANGED, UNKNOWN_CLOSED, UNKNOWN_CLOSED_RENEWS } from "../src/devices.ts";
 import { DatabaseSync } from "node:sqlite";
-import { GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
+import { askWidening, completeWidening, devicesClientGone, GITHUB_TROUBLE, shownToTheDevice, toldTheDevice } from "../src/devices.ts";
 import { settingsRequests, wireSettingsRequests } from "../src/settingsrequests.ts";
 import { wireDefaultModel } from "../src/defaultmodel.ts";
 import type { ModelInfo, Providers } from "../src/providers.ts";
@@ -1334,7 +1334,7 @@ class Phone {
 		};
 	wireRemote({ log: () => {}, bundle: null, handlers: { "inbox.decide": ranHandler("inbox.decide"), abort: ranHandler("abort") }, greet: () => {}, drop: () => {}, approvalSwitch: () => null, approvalHidden: () => false });
 	const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } as unknown as Client;
-	const current = { hello: { addresses: [] } } as unknown as Parameters<(typeof helperRequests)[string]>[0];
+	const current = { hello: { addresses: [] }, wire: { writable: true, destroyed: false } } as unknown as Parameters<(typeof helperRequests)[string]>[0];
 	const mailbox = (phone: Phone, item: ReturnType<Phone["item"]>) => helperRequests["remote.mailboxIn"]!(current, { device: phone.id, id: JSON.parse(item.signed).nonce, item }) as Promise<{ taken: boolean; outcome: string }>;
 	const entries = async () => {
 		await flushDeviceLog();
@@ -3352,6 +3352,7 @@ console.log(JSON.stringify({ team: IPHONE_TEAM_ID, outcome }));
 	kept = null;
 	await deviceRequests["devices.watch"]!({}, client);
 	assert.equal(readies, 1, "nor within the minute for the same pairing and address");
+	devicesClientGone(client);
 	// A pi² Remote that cannot start: nothing thrown to the request, and the page no longer told a word is awaited.
 	remoteHooks.ready = async () => {
 		throw new Error("pi² Remote is not part of this engine.");
@@ -4103,9 +4104,20 @@ const storageRefusalFailures: string[] = [];
 	const path = join(folder, "engine.log");
 	const log = (...parts: unknown[]) => appendFileSync(path, `${parts.join(" ")}\n`);
 	writeFileSync(path, "");
-	const harness = await Harness.open(markStorageCommits(await openNodeSqliteStorage(join(folder, "session.sqlite")), log), { registry: createRegistry(), models: createModels() }, context);
-	const phone = new Phone("Storage check iPhone");
-	phone.id = `dev_${b64url(randomBytes(16))}`;
+	const file = join(folder, "session.sqlite");
+	const open = async () => Harness.open(markStorageCommits(await openNodeSqliteStorage(file), log), { registry: createRegistry(), models: createModels() }, context);
+	let harness = await open();
+	const wire = () => wireDevices({ harness, context, log, release: false, names: { conversation: () => undefined, project: () => undefined } });
+	const disk = (kind: string) => {
+		using db = new DatabaseSync(file, { readOnly: true });
+		const row = db.prepare(`SELECT r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id
+			WHERE d.kind = ? ORDER BY r.seq DESC LIMIT 1`).get(JSON.stringify(kind)) as { content: string };
+		return JSON.parse(row.content);
+	};
+	const wideningRows = (): DeviceLogEntry[] => disk("pi2.deviceLog").entries.filter((row: DeviceLogEntry) =>
+		row.intentId !== undefined && (row.method === "teams.setPreview" || row.method === "inbox.decide"));
+	const [phone, other, toRevoke] = [new Phone("Storage check iPhone"), new Phone(), new Phone()];
+	for (const device of [phone, other, toRevoke]) device.id = `dev_${b64url(randomBytes(16))}`;
 	const pairing = b64url(randomBytes(16));
 	const savedHooks = { ...remoteHooks };
 	const standby = process.env.PI2_REMOTE_STAND_IN;
@@ -4126,17 +4138,52 @@ const storageRefusalFailures: string[] = [];
 			await edits.close(context);
 		}
 	};
+	let phase = "";
+	let handled = 0;
+	let cut = false;
+	let beforeCommit: (() => Promise<unknown>) | undefined;
+	const installCommitFault = () => {
+		const commit = harness.commit.bind(harness);
+		harness.commit = (async (...args: Parameters<typeof commit>) => {
+			const step = beforeCommit;
+			beforeCommit = undefined;
+			await step?.();
+			return commit(...args);
+		}) as typeof commit;
+	};
+	const cannotWrite = async () => { throw new Error("fixture: the devices log write failed"); };
+	const starts: string[] = [];
+	const latch = () => {
+		let resolve!: () => void;
+		const promise = new Promise<void>((done) => { resolve = done; });
+		return { promise, resolve };
+	};
+	const finishWidening = latch();
+	const widen = async (params: Record<string, unknown>, client: Client) => {
+		starts.push(params.on === false ? client.device!.id : "widening");
+		if (params.on === false) return {};
+		if (phase === "ordering") await finishWidening.promise;
+		const row = wideningRows().at(-1)!;
+		assert.deepEqual([row.outcome, row.labels, row.logTargets, row.why], ["asked", undefined, undefined, "Waiting for the Mac to finish."]);
+		handled++;
+		await harness.commit(async (tx) => { (await tx.doc(Devices)).macName = phase; }, context);
+		if (cut) beforeCommit = cannotWrite;
+		return { phase };
+	};
 	try {
 		await harness.commit(async (tx) => {
 			const doc = await tx.doc(Devices);
 			Object.assign(doc, { pairing, relay: "ws://127.0.0.1:9/v1" });
 			doc.remote = { ...doc.remote, preview: true, on: true };
-			doc.devices.push({ id: phone.id, ...phone.description(), pendingPresenceKey: null, attestKeyId: phone.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null });
+			for (const device of [phone, other, toRevoke]) doc.devices.push({ id: device.id, ...device.description(), pendingPresenceKey: null, attestKeyId: device.keyId, suspendedAt: null, pairedAt: Date.now(), lastSeenAt: null, lastPath: null, revokedAt: null });
 		}, context);
-		await wireDevices({ harness, context, log, release: false, names: { conversation: () => undefined, project: () => undefined } });
+		await wire();
+		installCommitFault();
 		process.env.PI2_REMOTE_STAND_IN = standIn;
 		wireRemote({ log, bundle: null, handlers: {
 			...deviceRequests,
+			"teams.setPreview": widen,
+			"inbox.decide": widen,
 			"conversation.open": conversationRequests["conversation.open"]!,
 			"conversation.close": conversationRequests["conversation.close"]!,
 			"conversation.older": conversationRequests["conversation.older"]!,
@@ -4162,7 +4209,7 @@ const storageRefusalFailures: string[] = [];
 			assert.equal(receipt.item.body.nonce, nonce);
 			return receipt.item.body;
 		};
-		const mac = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() } satisfies Client;
+		const mac: Client = { socket: { write: () => true, destroyed: false, destroy: () => {} }, subscriptions: new Map(), shown: new Set() };
 		const logRows = async (method: string, path: DevicePath) => {
 			await flushDeviceLog();
 			const stored = (await deviceRequests["devices.log"]!({ device: phone.id }, mac) as { entries: DeviceLogEntry[] }).entries;
@@ -4232,6 +4279,222 @@ const storageRefusalFailures: string[] = [];
 			assert.deepEqual((await ask("conversation.close", { id: ordinary.id })).result, {});
 		}
 		step("a paired device can close an ordinary conversation during the first lookup and open it again");
+
+		await flushDeviceLog();
+		const notices: string[] = [];
+		let written: ((error?: Error | null) => void) | undefined;
+		mac.socket.write = (line: string, done?: typeof written) => {
+			const { notice } = JSON.parse(line);
+			if (notice?.kind === "widening" && phase !== "") {
+				if (phase !== "recovery") {
+					assert.equal(disk("pi2.devices").macName, phase, "the effect is durable at the notice");
+					assert.equal(wideningRows().at(-1)?.outcome, "asked", "notice before the outcome commit");
+				}
+				notices.push(notice.text);
+				written = done;
+			}
+			return true;
+		};
+		const watch = () => deviceRequests["devices.watch"]!({}, mac);
+		await watch();
+		const live = [...liveClients].find((client) => client.device?.session === session)!;
+		const write = live.socket.write;
+		const seen: [string, string | undefined, number][] = [];
+		live.socket.write = (line) => {
+			const value = JSON.parse(line);
+			if (value.id === "intent") seen.push([value.error ?? value.result.phase, wideningRows().at(-1)?.outcome, notices.length]);
+			return write(line);
+		};
+		const request = () => deviceLine(session, { id: "intent", method: "teams.setPreview", params: { on: true } });
+		const denied = "Your Mac could not write to the devices log, so it did not run this request.";
+		const mailbox = helperRequests["remote.mailboxIn"]!;
+		let receiptOutcome: string | undefined;
+		let stopMailbox = false;
+		helperRequests["remote.mailboxIn"] = async (current, params) => {
+			const write = current.wire.write;
+			current.wire.write = ((line: string) => {
+				if (JSON.parse(line).kind === "mailboxOut") receiptOutcome = wideningRows().at(-1)?.outcome;
+				return write.call(current.wire, line);
+			}) as typeof write;
+			try {
+				if (stopMailbox) beforeCommit = async () => { beforeCommit = async () => { current.stopping = true; }; };
+				return await mailbox(current, params);
+			} finally {
+				if (stopMailbox) current.stopping = false;
+				current.wire.write = write;
+			}
+		};
+		const item = () => phone.item(pairing, "inbox.decide", { id: "fixture", decision: "always" });
+		const take = (given: ReturnType<typeof item>) => remote.call("remote.mailboxIn", { device: phone.id, id: JSON.parse(given.signed).nonce, item: given });
+		const deliver = async (given = item()) => {
+			const from = remote.events.length;
+			const answer = (await take(given)).result;
+			return [answer.outcome, (await remote.event("mailboxOut", from)).item.body.why];
+		};
+		try {
+			beforeCommit = cannotWrite;
+			await request();
+			assert.deepEqual(seen, [[denied, undefined, 0]], "one refusal, with no notice or log row");
+			assert.equal(handled, 0);
+			phase = "live";
+			await request();
+			assert.deepEqual(seen.at(-1), ["live", "done", 1], "the reply sees the outcome and the notice");
+			assert.equal(notices[0], "Turned the teams preview on");
+			phase = "mailbox";
+			beforeCommit = async () => { beforeCommit = cannotWrite; }; // The nonce commit is first.
+			assert.deepEqual(await deliver(), ["refused", denied]);
+			assert.equal(handled, 1);
+			assert.deepEqual(await deliver(), ["done", undefined]);
+			assert.equal(receiptOutcome, "done", "completion is durable at the mailbox receipt write");
+			assert.equal(notices[1], "Answered an approval: always");
+			stopMailbox = true;
+			assert.deepEqual(await deliver(), ["refused", OPEN_WITH_FACE_ID]);
+			assert.equal(receiptOutcome, "refused");
+			stopMailbox = false;
+			// Change standing in the new window (after the checks, just before the intent commit).
+			const device = devicesState().devices.find((one) => one.id === phone.id)!;
+			beforeCommit = async () => { device.suspendedAt = Date.now(); };
+			try { await request(); } finally { device.suspendedAt = null; }
+			assert.deepEqual(seen.at(-1), ["This device is suspended. Resume it on the Mac's Devices page.", "refused", 2]);
+			assert.equal(handled, 2, "a device suspended while the log waits never reaches the handler");
+			phase = "cut";
+			cut = true;
+			const given = item();
+			assert.deepEqual(await deliver(given), ["done", undefined]);
+			assert.equal(receiptOutcome, "asked", "a completion-write failure leaves the intent at receipt");
+			const receipts = remote.events.filter((event) => event.kind === "mailboxOut").length;
+			assert.deepEqual((await take(given)).result, { taken: true, outcome: "refused" });
+			assert.deepEqual([handled, remote.events.filter((event) => event.kind === "mailboxOut").length], [3, receipts], "the same nonce neither runs nor gets a second receipt");
+			cut = false;
+			assert.equal(seen.length, 3, "one reply per live call");
+			assert.ok(readFileSync(path, "utf8").includes("fixture: the devices log write failed"));
+		} finally {
+			helperRequests["remote.mailboxIn"] = mailbox;
+			live.socket.write = write;
+			devicesClientGone(mac);
+		}
+		const interrupted = wideningRows().at(-1)!.intentId;
+		const row = () => wideningRows().find((entry) => entry.intentId === interrupted)!;
+		const checkViews = async (why: string) => {
+			for (const [method, client, field] of [["devices.log", mac, "entries"], ["devices.self", live, "log"], ["devices.selfLog", live, "entries"]] as const) {
+				const rows = (await deviceRequests[method]!({ device: phone.id }, client) as Record<string, DeviceLogEntry[]>)[field]!;
+				const unknown = rows.find((entry) => entry.outcome === "unknown");
+				assert.equal(unknown?.why, why, method);
+				assert.ok(rows.every((entry) => !Object.hasOwn(entry, "intentId") && !Object.hasOwn(entry, "intentNoticeHanded")), method);
+			}
+		};
+		await checkViews("Not known: the Mac could not save the outcome.");
+		const restart = async (fault = false) => {
+			await harness.close(context);
+			harness = await open();
+			const commit = harness.commit.bind(harness);
+			if (fault) harness.commit = (...[edit, ...args]: Parameters<typeof commit>) => {
+				harness.commit = commit;
+				return commit(async (tx) => { await edit(tx); throw new Error("fixture: recovery rolled back"); }, ...args);
+			};
+			await wire();
+		};
+		phase = "recovery";
+		await restart(true);
+		assert.equal(row().outcome, "asked", "recovery rolled back on disk");
+		await checkViews("Not known: the Mac stopped.");
+		await deviceRequests["devices.revoke"]!({ device: toRevoke.id }, mac);
+		assert.ok(disk("pi2.devices").devices.find((entry: Device) => entry.id === toRevoke.id)?.revokedAt);
+		await restart();
+		assert.deepEqual([disk("pi2.devices").macName, row().outcome, row().intentNoticeHanded], ["cut", "unknown", false]);
+		await checkViews("Not known: the Mac stopped.");
+		await restart(); // No Mac watcher saw the recovered notice on the previous start.
+		const beforeRecovery = notices.length;
+		await watch();
+		assert.deepEqual(notices.slice(beforeRecovery), ["Answered an approval"]);
+		await harness.commit(async () => {}, context);
+		assert.equal(row().intentNoticeHanded, false, "write return is not hand-over");
+		written!(new Error("fixture: asynchronous socket failure"));
+		assert.equal(row().intentNoticeHanded, false);
+		await watch();
+		assert.deepEqual(notices.slice(beforeRecovery), ["Answered an approval", "Answered an approval"]);
+		const stalled = written!;
+		let finishSecond: typeof written;
+		const secondMac: Client = { ...mac, socket: { ...mac.socket, write(line: string, done?: typeof written) {
+			const { notice } = JSON.parse(line);
+			if (notice?.kind === "widening") { assert.equal(notice.text, "Answered an approval"); finishSecond = done; }
+			return true;
+		} } };
+		await deviceRequests["devices.watch"]!({}, secondMac);
+		assert.ok(finishSecond, "an in-flight write to the first watcher does not hold up the second");
+		const commit = harness.commit.bind(harness);
+		let marks = 0;
+		harness.commit = ((...args: Parameters<typeof commit>) => { marks++; return commit(...args); }) as typeof commit;
+		try {
+			finishSecond();
+			await Promise.resolve();
+			await commit(async () => {}, context);
+			assert.equal(row().intentNoticeHanded, true);
+			stalled(); // Even a late success cannot mark the notice again.
+			await Promise.resolve();
+			assert.equal(marks, 1);
+		} finally {
+			harness.commit = commit;
+			devicesClientGone(mac);
+			devicesClientGone(secondMac);
+		}
+		await restart();
+		await watch();
+		devicesClientGone(mac);
+		assert.deepEqual([notices.length, handled], [beforeRecovery + 2, 3], "the handed notice does not recur, and recovery never runs a handler");
+		const binding2 = randomBytes(32);
+		const challenge2 = (await remote.call("remote.attachBegin")).result.challenge;
+		const { session: secondSession } = (await remote.call("remote.attach", { attach: other.attach({ pairing, challenge: challenge2, binding: binding2 }), binding: b64url(binding2), path: "relay" })).result;
+		installCommitFault();
+		phase = "ordering";
+		starts.length = 0;
+		const entered = latch(), release = latch();
+		beforeCommit = async () => { entered.resolve(); await release.promise; };
+		const firstStart = request();
+		await entered.promise;
+		const narrow = (session: string) => deviceLine(session, { id: "narrow", method: "teams.setPreview", params: { on: false } });
+		const sameDevice = narrow(session);
+		try {
+			await narrow(secondSession);
+			assert.deepEqual(starts, [other.id], "only the other device can start during the intent write");
+			release.resolve();
+			await sameDevice;
+			assert.deepEqual(starts, [other.id, "widening", phone.id], "same-device order does not wait for completion");
+		} finally {
+			release.resolve();
+			finishWidening.resolve();
+			await Promise.all([firstStart, sameDevice]);
+		}
+		const input = { device: phone.id, method: "teams.setPreview", path: "relay" as const, summary: "Changed the teams preview", presence: true, at: Date.now() };
+		const first = await askWidening(input), second = await askWidening(input);
+		assert.notEqual(first, second);
+		// Complete in reverse order, including failure, despite indistinguishable starting rows (same time too).
+		await completeWidening(second, "failed", { summary: "Changed the teams preview" });
+		await completeWidening(first, "done", { summary: "Turned the teams preview on" });
+		assert.deepEqual(wideningRows().slice(-2).map(({ intentId, outcome }) => [intentId, outcome]), [[first, "done"], [second, "failed"]]);
+		const fillWithIntents = (length: number, deviceAt: (index: number) => string) => harness.commit(async (tx) => {
+			(await tx.doc(DeviceLog)).entries = Array.from({ length }, (_, index) => ({
+				...input, device: deviceAt(index), outcome: "asked", widens: true, logFormat: 1, action: input.summary, intentId: `fixture-${index}`,
+			}));
+		}, context);
+		await fillWithIntents(2_000, () => input.device);
+		await logDevice({ ...input, device: "another fixture phone", method: "conversation.pin", outcome: "done" });
+		await assert.rejects(askWidening(input), /no room for another intent/);
+		await flushDeviceLog();
+		assert.equal(wideningRows().length, 2_000, "no intent is evicted to make room at the per-device cap");
+		assert.ok(disk("pi2.deviceLog").entries.some((row: DeviceLogEntry) => row.device === "another fixture phone"), "an intent refusal doesn't drain the ordinary batch");
+		await fillWithIntents(10_000, (index) => `other-${Math.floor(index / 2_000)}`);
+		const protectedIds = () => wideningRows().map((row) => row.intentId);
+		const ids = protectedIds();
+		assert.equal((await ask("teams.setPreview", { on: true })).error, denied);
+		await flushDeviceLog();
+		assert.deepEqual(protectedIds(), ids, "the global cap refuses dispatch without evicting another device's open row");
+		await harness.commit(async (tx) => { (await tx.doc(DeviceLog)).entries = []; }, context);
+		beforeCommit = async () => { stopRemote(); };
+		await request();
+		assert.equal(wideningRows().at(-1)?.outcome, "refused", "shutdown during a live intent write stops dispatch");
+		assert.equal(handled, 4);
+		step("widening intent, effect, notice and reply are ordered at their sources; refused writes never run, and restart hands over the pending notice once");
 	} finally {
 		stopRemote();
 		if (standby === undefined) delete process.env.PI2_REMOTE_STAND_IN;
@@ -4568,16 +4831,7 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 			const challenge = (await via.call("remote.attachBegin")).result.challenge;
 			const session = (await via.call("remote.attach", { attach: itsPhone.attach({ pairing, challenge, binding: channel }), binding: b64url(channel), path: "relay" })).result.session as string;
 			const teamsEvent = (preview: boolean) => until("the teams event on the phone", () => via.sessionLines.get(session)?.findLast((line) => line.event === "teams" && line.preview === preview), { over: ended });
-			/** A request's answer, and whether its log entry was on disk when the answer was first seen. */
-			const askWatchingDisk = async (method: string, params: Record<string, unknown>, onDisk: (entry: any) => boolean) => {
-				const id = `watched-${randomUUID()}`;
-				via.socket.write(`${JSON.stringify({ session, message: { id, method, params } })}\n`);
-				return until(`the answer to ${method}`, () => {
-					const answer = via.sessionLines.get(session)?.find((message) => message.id === id);
-					return answer === undefined ? undefined : { answer, onDisk: onDiskIn(teamsHome, onDisk), seenAt: Date.now() };
-				}, { over: ended });
-			};
-			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent, askWatchingDisk };
+			return { session, ask: (method: string, params: Record<string, unknown> = {}) => via.inSession(session, method, params), teamsEvent };
 		};
 		const mailbox = async (via: Remote, method: string, params: Record<string, unknown>) => {
 			const item = itsPhone.item(pairing, method, params);
@@ -4605,16 +4859,8 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 
 		// The preview from the phone: on widens (the Mac told, the log keeps it apart), off narrows; neither by the mailbox.
 		const before = itsMac.devicesEvents.length;
-		// What this shows of the order (#1482 changes it, and tests it at its source): the log's line is on disk by the poll
-		// that first sees the answer, and the notice's time is not earlier than the line's. It shows nothing finer: not that
-		// the line was on disk at the very moment of the answer, nor when the handler's change took effect.
-		const turnedOn = await phone.askWatchingDisk("teams.setPreview", { on: true }, (entry) => entry.method === "teams.setPreview" && entry.widens === true);
-		assert.deepEqual(turnedOn.answer.result, {});
-		assert.equal(turnedOn.onDisk, true, "the log's line is on disk by the poll that first sees the answer");
-		const notice = await itsMac.notice("widening", before);
-		assert.match(notice.text, /Turned the teams preview on/, "the Mac tells the person");
-		const entryAt = ((await logOf("teams.setPreview"))[0] as any).at as number;
-		assert.ok(notice.at >= entryAt, `the notice's time is not earlier than the line's (${notice.at} against ${entryAt})`);
+		assert.deepEqual((await phone.ask("teams.setPreview", { on: true })).result, {});
+		assert.equal((await itsMac.notice("widening", before)).text, "Turned the teams preview on", "the Mac tells the person");
 		// Exactly { on } and exactly {}, from a phone as from the Mac: refused in fixed words, nothing changed.
 		assert.equal((await phone.ask("teams.setPreview", { on: false, projectId: "p-anything" })).error, "teams.setPreview takes on alone, true or false.");
 		assert.equal((await phone.ask("teams.list", { projectId: "p-anything" })).error, "teams.list takes no parameters.");
@@ -6352,8 +6598,9 @@ try {
 		assert.equal((await ask("needs.answer", { id: "no-such", answer: { kind: "decision", text: overByOne } })).error, overAnswer("just over 1 MB"), "an answer under Needs you");
 		const fromMac = await app.call("submit", { id: typedIn, text: overByOne });
 		assert.ok(fromMac.submissionId !== undefined, "the same message from the Mac's own app is taken");
-		const logged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: any) => entry.why === undefined);
-		assert.ok(logged.some((entry: any) => entry.method === "submit" && entry.outcome === "refused" && entry.summary === "submit: refused for the text it carries"), "refused in the devices' log, summarized by its method alone (#940)");
+		const logged = (await app.call("devices.log", { device: phone.id })).entries.filter((entry: DeviceLogEntry) => entry.method === "submit" && entry.outcome === "refused" && entry.action === "submit: refused for the text it carries");
+		assert.ok(logged.length > 0, "the size refusals are logged (#940)");
+		assert.ok(logged.every((entry: DeviceLogEntry) => entry.why === undefined), "no submit size refusal exposes a size reason");
 		assert.ok(!JSON.stringify(logged).includes("éééé"), "with nothing of the text");
 
 		// By mailbox: the item's signed text, which holds the request whole, is at most 16 KB (`readSigned`, as pi² Remote's

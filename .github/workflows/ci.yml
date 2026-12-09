@@ -22,8 +22,9 @@ concurrency:
 jobs:
   # Decides which of the jobs a change needs, one at a time, since each macOS job builds and reads different parts of
   # the tree and macOS runners are GitHub's scarcer ones (#245, #1034). A job runs for a file its steps read; one for
-  # none of them is skipped, and a skipped job reports its check as passed, so its required check does not hold a pull
-  # request up. Any doubt runs a job: it runs unless this job says "false" for it, so if this job fails they all run,
+  # none of them is skipped. GitHub does not evaluate a skipped job's name expression, so when neither Engine path
+  # is needed, a short Linux job reports its required name instead. For a skipped job with a literal name, its check
+  # still counts as passed. Any doubt runs a job: it runs unless this job says "false" for it, so if this job fails they all run,
   # and so do they for every push to main. The iPhone app's job is decided the other way round, on a push to main too:
   # it runs only for a change to what the phone is built from, and if this job fails (#871). scripts/ci-changes
   # decides each, from what the jobs' steps read.
@@ -352,6 +353,19 @@ jobs:
         continue-on-error: true
         working-directory: ${{ github.workspace }}
         run: scripts/ci-runner-clean end
+
+  # A skipped job's name expression stays unevaluated. When Engine is needed this job is skipped, and only the
+  # Engine job that runs the tests may report the required name; a literal name here would report it twice.
+  engine-not-needed:
+    name: >-
+      ${{ needs.changes.result == 'success' && needs.changes.outputs.engine == 'false' && 'Engine (type-check and tests)' || 'Engine (skip check, not selected)' }}
+    needs: changes
+    if: ${{ needs.changes.result == 'success' && needs.changes.outputs.engine == 'false' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - run: echo "Engine type-check and tests are not needed for this change."
 
   engine-linux:
     name: Engine (Linux tests)
