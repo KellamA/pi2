@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { AgentDoc, defineDoc, type ConversationId } from "@earendil-works/pi-durable";
 import { SETTINGS_ONLY_IN_THE_APP } from "../src/answers.ts";
+import { wireDefaultModel } from "../src/defaultmodel.ts";
 import { Needs, needsIn, putNeed, withdrawNeed } from "../src/needs.ts";
-import { Projects, PROJECT_ARCHIVED } from "../src/projects.ts";
-import { deleteWakeup, saveWakeup, turnOffWakeup, type WakeupSettings, type WakeupRequester } from "../src/wakeuprequests.ts";
+import { nextInputModelIn } from "../src/followmodel.ts";
+import { admit, wireProjectSpend } from "../src/projectlimits.ts";
+import { Projects, PROJECT_ARCHIVED, type LimitReading } from "../src/projects.ts";
+import { refusal } from "../src/requesterror.ts";
+import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupSettings, type WakeupRequester, type WakeupNow } from "../src/wakeuprequests.ts";
 import { createWakeRunner, finishRunIn } from "../src/wakeupruns.ts";
-import { allowWakeup, defineWakeKind, shownOf, type WakeCard, WakeKindRefusal, Wakeups } from "../src/wakeups.ts";
+import { allowWakeup, askWakeupIn, defineWakeKind, saveWakeupIn, shownOf, type WakeCard, WakeKindRefusal, Wakeups } from "../src/wakeups.ts";
 import { arriveIn, Wakes } from "../src/wakes.ts";
 import { lead, otherScope, otherTeamFixture, projectId, projectIn, scope, teamIn, withWakeStore } from "./wakefixtures.ts";
 import { Agents } from "../src/state.ts";
@@ -294,4 +300,202 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 		await reject(save({ id, on: true }, phone), unknown(id));
 	}
 	console.log("ok  unwired wake-up settings, cards, commit checks, cancellation and restart");
+});
+
+const Slots = defineDoc<{ items: Record<string, { phase: string }> }>({
+	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
+});
+const offMessage = "Turn this wake-up on first: it is off.";
+const changed = "This wake-up has changed since it was allowed: allow it again.";
+const running = "This wake-up is running now.", unavailable = "This wake-up cannot be run now.";
+const paused = "Resume this team first: it is paused.";
+const budget = "Today's budget of $0.00 is used up.";
+const past = (max: number) => `Past the project's limit: the project has spent $10.00 today, reaching its daily limit of $${max.toFixed(2)}. Work already running carries on.`;
+
+function runNowTest(name: string, check: (f: Awaited<ReturnType<typeof nowFixture>>) => Promise<void>) {
+	return test(name, () => withWakeStore(async (store) => { await check(await nowFixture(store)); }));
+}
+
+let testKind = 0;
+async function nowFixture({ commit, read, restart, preview }: Parameters<Parameters<typeof withWakeStore>[0]>[0]) {
+	const ids = await commit(projectIn);
+	await preview();
+	await commit((tx) => teamIn(tx, ids));
+	const settings: { dailyBudget?: number } = {};
+	const wire = () => wireUsage({ harness: read(), context, settings, providers: {} as never, host: {} as never, log() {}, stopping: () => false });
+	wire(); wireProjectSpend(async () => 10);
+	let calls = 0, finds: string[] = [], hold: Promise<void> | undefined;
+	let digest = "bound", broken = false;
+	let started = deferred<void>();
+	const kindId = `run-now-${++testKind}`;
+	defineWakeKind(kindId, { ...kind, isCheck: true,
+		binding: async () => { if (broken) throw new Error(privateMarker); return { digest, handle: null }; },
+		run: async () => { calls++; started.resolve(); await hold; return { found: finds }; },
+	});
+	const saved = await commit((tx) => saveWakeupIn(tx, { ...draft, kind: kindId, spec: {}, tell: "fired" }));
+	const { id } = saved.wakeup;
+	const change = (fn: (wake: typeof saved.wakeup) => void) => commit(async (tx) => fn((await tx.doc(Wakeups)).items[id]!));
+	const snapshot = () => read().snapshot(Wakeups, context);
+	const row = async () => (await snapshot())!.items[id]!;
+	const approve = async () => {
+		const wake = await row();
+		const card = { ...scope, id: "card", wakeupId: id, lead, revision: wake.revision, shown: shownOf(wake), binding: wake.lastBinding };
+		await commit(async (tx) => {
+			assert.ok(await askWakeupIn(tx, id, card, card.revision));
+			assert.ok(await allowWakeup(tx, id, card, card.revision));
+		});
+	};
+	const runner = createWakeRunner({ commit, snapshot: (doc) => read().snapshot(doc, context) }, assert.fail, finishRunIn);
+	const deps: WakeupNow = { ...runner, commit, admit, nextInputModelIn, overBudget: () => settings.dailyBudget === 0 ? budget : undefined };
+	const run = (params: Record<string, unknown> = {}, who: WakeupRequester = mac) => runWakeupNow(deps, who, { id, ...params });
+	const slots = () => read().snapshot(Slots, context);
+	const wakes = () => read().snapshot(Wakes, context);
+	const denied = async (message: string, params?: Record<string, unknown>, who?: WakeupRequester, drift = false) => {
+		const before = await Promise.all([snapshot(), slots(), wakes(), calls]);
+		await assert.rejects(async () => run(params, who), (error) => {
+			assert.deepEqual(refusal(error), { error: message }); return true;
+		});
+		assert.deepEqual(await Promise.all([drift ? before[0] : snapshot(), slots(), wakes(), calls]), before);
+	};
+	const limit = async (confirmLimit?: string, max = 5) => {
+		const before = await Promise.all([snapshot(), slots(), wakes(), calls]);
+		let reading!: LimitReading;
+		await assert.rejects(async () => run(confirmLimit === undefined ? {} : { confirmLimit }), (error) => {
+			const envelope = refusal(error);
+			reading = envelope.data?.limit as LimitReading;
+			assert.deepEqual(envelope, { error: past(max), data: { limit: reading } });
+			assert.equal(typeof reading?.id, "string"); assert.equal(reading.max, max);
+			return true;
+		});
+		assert.deepEqual(await Promise.all([snapshot(), slots(), wakes(), calls]), before);
+		return reading.id;
+	};
+	const spend = (max: number) => commit(async (tx) => { (await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = max; });
+	wireDefaultModel({ settings: {}, saveSettings() {}, providers: { models: { getModel: () => ({}) } } as never,
+		host: {} as never, log() {}, followersChanged() {} });
+	await commit(async (tx) => { (await tx.doc(AgentDoc, ids.current as unknown as ConversationId)).model = { provider: "demo", modelId: "stored" }; });
+	const model = (id: string) => commit(async (tx) => { (await tx.doc(Agents)).agents[lead]!.model = { provider: "demo", modelId: id }; });
+	return { id, ids, run, denied, limit, change, approve, row, deps, runner, spend, model, settings, commit, wakes, slots,
+		restart: async () => { await restart(); wire(); await runner.recover(); },
+		target: (extra?: Parameters<typeof teamIn>[2]) => commit((tx) => teamIn(tx, ids, extra)),
+		bind: (value: string) => { digest = value; }, broken: (value: boolean) => { broken = value; },
+		setResult: (value: string[], until?: Promise<void>) => { finds = value; hold = until; started = deferred(); return started.promise; } };
+}
+
+await runNowTest("Run Now validates shape and does not disclose a missing or hidden wake-up", async (f) => {
+	await f.denied("id must be text", { id: 1 });
+	await f.denied("confirmLimit must be the id of the limit reading", { confirmLimit: null });
+	await f.denied("wakeups.runNow has unexpected fields", { person: true });
+	const hidden = { ...mac, device: { standingIn: () => undefined, seesIn: (_tx: unknown, target: object) => !("team" in target) } };
+	const revoked = { ...mac, device: { standingIn: () => "Device no longer stands.", seesIn: () => assert.fail("visibility before standing") } };
+	for (const who of [mac, { provePerson: () => false }, hidden, revoked]) await f.denied(unknown("absent"), { id: "absent" }, who);
+	for (const who of [{ provePerson: () => false }, hidden, revoked]) await f.denied(unknown(f.id), {}, who);
+	await f.approve();
+	await f.commit(async (tx) => { (await tx.doc(Teams)).preview = { on: false, at: 1 }; });
+	await f.denied(previewOff);
+});
+
+await runNowTest("Run Now refusals precede spending or reserving", async (f) => {
+	await f.spend(5);
+	await f.denied(offMessage);
+	await f.change((wake) => { wake.asking = "card"; });
+	await f.denied("Allow this wake-up first: its card is under Needs you.");
+	await f.change((wake) => { wake.asking = null; });
+	await f.approve();
+	const confirmLimit = await f.limit();
+	await f.target({ paused: { at: 1, by: "person" } });
+	await f.denied(paused, { confirmLimit });
+	await f.target({ removedAt: 1 });
+	await f.denied(unknown(f.id), { confirmLimit });
+	await f.target();
+	f.settings.dailyBudget = 0;
+	await f.denied(`${budget} Raise it in Usage to carry on.`, { confirmLimit });
+	delete f.settings.dailyBudget;
+	f.broken(true);
+	await f.denied(unavailable, { confirmLimit });
+	f.broken(false);
+	const phone = { ...mac, device: { standingIn: () => undefined, seesIn: deviceSeesIn } };
+	assert.deepEqual(await f.run({ confirmLimit }, phone), { ran: true, found: 0 }, "refusals kept the token unspent");
+	await f.limit(confirmLimit);
+	f.bind("drifted");
+	await f.denied(changed, {}, mac, true);
+	assert.equal((await f.row()).offBecause, changed);
+});
+
+await runNowTest("Run Now binds a confirmation to the approved revision, shown, binding, next model and conversation", async (f) => {
+	await f.approve(); await f.model("one"); await f.spend(5);
+	const token = await f.limit();
+	await f.model("two"); await f.limit(token); await f.model("one");
+	await f.target({ conversation: f.ids.earlier, earlier: [f.ids.current] }); await f.limit(token); await f.target();
+	await f.change((wake) => { wake.revision++; wake.allowed!.revision++; });
+	await f.limit(token);
+	await f.change((wake) => { wake.revision--; wake.allowed!.revision--; });
+	await f.change((wake) => { wake.words = "reapproved words"; wake.allowed!.shown = shownOf(wake); });
+	await f.limit(token);
+	await f.change((wake) => { wake.words = draft.words; wake.allowed!.shown = shownOf(wake); wake.allowed!.binding = "rebound"; });
+	f.bind("rebound"); await f.limit(token);
+	f.bind("bound"); await f.change((wake) => { wake.allowed!.binding = "bound"; });
+	assert.deepEqual(await f.run({ confirmLimit: token }), { ran: true, found: 0 }, "mismatches did not consume the original token");
+});
+
+await runNowTest("Run Now fences stale revision and rechecks authority, identity and coverage at claim", async (f) => {
+	await f.approve(); await f.model("one"); await f.spend(5);
+	const token = await f.limit();
+	f.deps.reserve = async (request) => { await f.change((wake) => { wake.revision++; wake.allowed!.revision++; }); return f.runner.reserve(request); };
+	await assert.rejects(f.run({ confirmLimit: token }), { message: changed });
+	assert.equal(await f.slots(), undefined);
+	f.deps.reserve = f.runner.reserve;
+	await f.change((wake) => { wake.revision--; wake.allowed!.revision--; });
+	let sees = true;
+	const phone = { ...mac, device: { standingIn: () => undefined, seesIn: () => sees } };
+	f.deps.dispatch = async (ticket) => { sees = false; return f.runner.dispatch(ticket); };
+	await assert.rejects(f.run({ confirmLimit: token }, phone), { message: unknown(f.id) });
+	assert.deepEqual((await f.slots())?.items, {});
+	const second = await f.limit(token);
+	f.deps.dispatch = async (ticket) => { await f.model("two"); return f.runner.dispatch(ticket); };
+	await assert.rejects(f.run({ confirmLimit: second }), { message: changed });
+	await f.model("one");
+	const third = await f.limit();
+	f.deps.dispatch = async (ticket) => { await f.spend(4); return f.runner.dispatch(ticket); };
+	assert.equal((await f.row()).lastRun, null);
+	let retry!: string;
+	await assert.rejects(f.run({ confirmLimit: third }), (error) => {
+		const answer = refusal(error); assert.equal(answer.error, past(4)); retry = (answer.data?.limit as LimitReading).id; return true;
+	});
+	assert.deepEqual((await f.slots())?.items, {});
+	assert.equal((await f.row()).lastRun, null);
+	f.deps.dispatch = f.runner.dispatch;
+	assert.deepEqual(await f.run({ confirmLimit: retry }), { ran: true, found: 0 });
+});
+
+await runNowTest("Run Now waits for its committed count and carries only confirmed readings", async (f) => {
+	await f.approve(); await f.spend(5);
+	const token = await f.limit(), release = deferred<void>();
+	const started = f.setResult(["first", "second", "third"], release.promise);
+	let settled = false;
+	const clock = Date.now;
+	Date.now = () => clock() + 90_000;
+	const done = f.run({ confirmLimit: token }).finally(() => { settled = true; });
+	try {
+		await Promise.race([started, done.then(() => assert.fail("did not wait for the kind"))]);
+		assert.equal(settled, false);
+		assert.equal((await f.row()).lastRun, null);
+		await f.denied(running, { confirmLimit: token });
+	} finally { release.resolve(); Date.now = clock; await done; }
+	assert.deepEqual(await done, { ran: true, found: 3 });
+	await f.restart();
+	assert.equal((await f.row()).lastRun?.outcome, "found");
+	const item = (await f.wakes())!.arrived[f.ids.current]![0]!;
+	assert.deepEqual(item.confirmed?.map(({ id, max }) => ({ id, max })), [{ id: token, max: 5 }]);
+	assert.equal(item.person, undefined);
+	assert.equal(item.text, draft.words);
+
+	const another = await f.limit(), discard = deferred<void>();
+	const invoked = f.setResult(["not recorded"], discard.promise);
+	const refused = assert.rejects(f.run({ confirmLimit: another }), { message: unavailable });
+	try {
+		await Promise.race([invoked, refused.then(() => assert.fail("run refused before invocation"))]);
+		await f.change((wake) => { wake.generation++; });
+	} finally { discard.resolve(); await refused; }
+	assert.deepEqual((await f.wakes())!.arrived[f.ids.current], [item]);
 });

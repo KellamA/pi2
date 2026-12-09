@@ -1,11 +1,13 @@
 // The person's wake-up settings (15.4, 15.8). The connection layer is not wired here.
 import type { JsonObject, Tx } from "@earendil-works/pi-durable";
 import { SETTINGS_ONLY_IN_THE_APP } from "./answers.ts";
+import type { nextInputModelIn } from "./followmodel.ts";
 import { withdrawNeed } from "./needs.ts";
-import { PROJECT_ARCHIVED, Projects } from "./projects.ts";
+import { type admit, confirmLimit, limitError } from "./projectlimits.ts";
+import { PROJECT_ARCHIVED, Projects, type Start } from "./projects.ts";
 import { storedProjectTeamsIn, storedTeamIn, type DeviceTarget } from "./teams.ts";
 import type { WakeTarget } from "./wakeadmission.ts";
-import type { createWakeRunner } from "./wakeupruns.ts";
+import type { createWakeRunner, RunRefusal, RunRequest } from "./wakeupruns.ts";
 import { askWakeupIn, deleteWakeupIn, saveWakeupIn, wakeKind, WakeKindRefusal, wakeSiteIn, Wakeups, type WakeCard, type WakeDraft, type WakeUp } from "./wakeups.ts";
 import { reloadWakes, Wakes } from "./wakes.ts";
 
@@ -26,6 +28,7 @@ async function authorize(tx: Tx, who: WakeupRequester) {
 }
 const unknownWake = (id: string) => new Error(`Unknown wake-up: ${id}`);
 const unknownTeam = (team: string) => new Error(`Unknown team: ${team}`);
+const previewOff = "Teams are off. Turn on the teams preview in Settings first.";
 // Read in team–wake-up order from the same transaction, then decide without another read.
 async function visibilityIn(tx: Tx, { device }: WakeupRequester, team?: string, id?: string) {
 	const teamSeen = team === undefined || device === undefined || await device.seesIn(tx, { team });
@@ -36,7 +39,7 @@ async function visibilityIn(tx: Tx, { device }: WakeupRequester, team?: string, 
 	};
 }
 async function previewIn(tx: Tx) {
-	if (!(await storedProjectTeamsIn(tx, "")).preview) throw new Error("Teams are off. Turn on the teams preview in Settings first.");
+	if (!(await storedProjectTeamsIn(tx, "")).preview) throw new Error(previewOff);
 }
 async function projectIn(tx: Tx, id: string) {
 	const { projects } = await tx.doc(Projects);
@@ -169,3 +172,76 @@ async function narrow(deps: WakeupSettings, who: WakeupRequester, params: Record
 
 export const deleteWakeup = (deps: WakeupSettings, who: WakeupRequester, params: Record<string, unknown>) => narrow(deps, who, params, true);
 export const turnOffWakeup = (deps: WakeupSettings, who: WakeupRequester, params: Record<string, unknown>) => narrow(deps, who, params, false);
+
+export type WakeupNow = Pick<ReturnType<typeof createWakeRunner>, "reserve" | "dispatch"> & {
+	commit<T>(read: (tx: Tx) => Promise<T>): Promise<T>;
+	admit: typeof admit;
+	nextInputModelIn: typeof nextInputModelIn;
+	/** Engine.overBudget: the same budget reading used to refuse messages. */
+	overBudget(): string | undefined;
+};
+
+const unavailable = "This wake-up cannot be run now.";
+const changed = "This wake-up has changed since it was allowed: allow it again.";
+function runError(id: string, result: RunRefusal): Error {
+	switch (result.why) {
+		case "standing": return unknownWake(id);
+		case "off": return new Error("Turn this wake-up on first: it is off.");
+		case "asking": return new Error("Allow this wake-up first: its card is under Needs you.");
+		case "running": return new Error("This wake-up is running now.");
+		case "changed": return new Error(changed);
+		case "paused": return new Error("Resume this team first: it is paused.");
+		case "preview": return new Error(previewOff);
+		case "unavailable": return new Error(unavailable);
+		case "budget": return new Error(result.message === undefined ? unavailable : `${result.message} Raise it in Usage to carry on.`);
+		case "limit": return limitError(result.limit);
+	}
+}
+
+export async function runWakeupNow(deps: WakeupNow, who: WakeupRequester, params: Record<string, unknown>): Promise<{ ran: true; found: number }> {
+	keys(object(params, "wakeups.runNow"), "id confirmLimit", "wakeups.runNow");
+	const id = text(params.id, "id");
+	const confirm = confirmLimit(params.confirmLimit);
+	const { device } = who;
+	const personIn = async (tx: Tx) => await who.provePerson(tx) && await device?.standingIn(tx) === undefined;
+	const seesIn = async (tx: Tx, team: string) => device === undefined || await device.seesIn(tx, { team }) && await device.seesIn(tx, { wakeup: id });
+	const request = await deps.commit(async (tx) => {
+		if (!await personIn(tx)) throw unknownWake(id);
+		const { items } = await tx.doc(Wakeups);
+		const wake = Object.hasOwn(items, id) ? items[id] : undefined;
+		if (!wake || !await seesIn(tx, wake.team)) throw unknownWake(id);
+		await previewIn(tx);
+		return { id, projectId: wake.projectId, team: wake.team, revision: wake.revision };
+	});
+	const now: NonNullable<RunRequest["now"]> = {
+		authorize: async (tx, wake) => await personIn(tx) && await seesIn(tx, wake.team),
+		overBudget: () => deps.overBudget(),
+		async admitIn(tx, wake, { lead, conversationId, projectId }) {
+			const { revision, allowed } = wake;
+			const { shown, binding } = allowed!; // launchIn has checked the live approval before admission.
+			const chosen = await deps.nextInputModelIn(tx, conversationId, "nextIdle");
+			const model = chosen === undefined ? undefined : { provider: chosen.provider, modelId: chosen.modelId };
+			const start: Start = { kind: "wakeup", by: { kind: "person" }, agentId: lead, agentName: lead, parent: null,
+				chat: conversationId, work: null, title: null, task: "", options: { wakeup: id, revision, shown, binding } };
+			const admitted = await deps.admit(start, confirm, { tx, projectId, model, keepConfirmation: true });
+			if (!admitted.ok) return { ok: false, why: "limit", limit: admitted.limit };
+			const { confirmed } = admitted;
+			return { ok: true, permit: { confirmed, async claimIn(tx, current, target) {
+				if (target.lead !== lead || target.conversationId !== conversationId || current.allowed?.shown !== shown) return { ok: false, why: "changed" };
+				const next = await deps.nextInputModelIn(tx, conversationId, "nextIdle");
+				if (next?.provider !== model?.provider || next?.modelId !== model?.modelId) return { ok: false, why: "changed" };
+				const site = { tx, projectId, model: next };
+				if ((await deps.admit(start, undefined, { ...site, card: confirmed ?? [] })).ok) return;
+				// The previous token was spent in reserve. Offer a usable reading for a new attempt, not a card-only id.
+				const retry = await deps.admit(start, undefined, site);
+				return retry.ok ? { ok: false, why: "unavailable" } : { ok: false, why: "limit", limit: retry.limit };
+			} } };
+		},
+	};
+	const reservation = await deps.reserve({ ...request, now });
+	if (!reservation.ok) throw runError(id, reservation);
+	const result = await deps.dispatch(reservation.ticket);
+	if (!result.ok) throw runError(id, result);
+	if (result.found === undefined) throw new Error(unavailable);
+	return { ran: true, found: result.found };
+}
