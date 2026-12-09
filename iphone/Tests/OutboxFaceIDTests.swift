@@ -1,5 +1,6 @@
 
 import CryptoKit
+import EngineKit
 import Foundation
 import RemoteKit
 import Synchronization
@@ -542,6 +543,68 @@ struct OutboxFaceIDTests {
             fellBack = true
             put.append(item.id)
             return .inMailbox
+        }
+    }
+
+    @Test func onlyAKeptStopSendsTheOutboxIDAndOldMacsStillSettleIt() async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let kept = try phone.outbox.add("abort", ["id": 1])
+        let message = try phone.outbox.add("submit", ["id": 1, "text": "Kept message"])
+        let answer = try phone.outbox.add("inbox.answer", ["id": "question", "text": "Kept answer"])
+        let app = AppSession()
+        let mac = StandInMac(answer: nil)
+        app.start(mac, as: .connected(.home))
+        try #require(await Wait.until { app.engine.status == .connected })
+        #expect(await SideChatRequests(session: app, attachedNow: { true }).abort(2) == nil)
+        #expect(await ConversationRequests(engine: app.engine, conversationID: 3).stop() == nil)
+        #expect(await phone.outbox.send(through: EngineOutboxCourier(app.engine)).taken == [kept.id, message.id])
+        #expect(phone.outbox.items.map(\.id) == [answer.id], "the replay does not answer inbox.answer")
+        let stops = mac.sent.filter { $0.method == "abort" }.map(\.params)
+        try #require(stops.count == 3)
+        for (params, id) in zip(stops.prefix(2), [2, 3]) {
+            #expect(params.keys.sorted() == ["id"] && params["id"] as? Int == id)
+        }
+        #expect(stops[2].keys.sorted() == ["id", "outboxId"] && stops[2]["outboxId"] as? String == kept.id)
+        #expect(kept.id.count == 22 && ItemID(kept.id) != nil)
+        let others = mac.sent.filter { $0.method == "submit" || $0.method == "inbox.answer" }
+        #expect(others.map(\.method) == ["submit", "inbox.answer"])
+        #expect(others.allSatisfy { $0.params["outboxId"] == nil })
+    }
+
+    @Test(arguments: [#"{"alreadyTaken":true}"#, #"{"alreadyTaken":true,"extra":true}"#,
+                      #"{"alreadyTaken":"true"}"#, #"{"alreadyTaken":1}"#, #"{"alreadyTaken":null}"#, "wrong-id"])
+    func onlyAnExactLiveAcknowledgementSettlesTheCard(_ result: String) async throws {
+        let phone = try await MailboxTests.phone()
+        defer { phone.end() }
+        let stop = try phone.outbox.add("abort", ["id": 1])
+        let app = AppSession()
+        let valid = result == #"{"alreadyTaken":true}"#
+        app.start(StopReplyMac(result), as: .connected(.home))
+        try #require(await Wait.until { app.engine.status == .connected })
+        #expect(await phone.outbox.send(through: EngineOutboxCourier(app.engine)).taken.isEmpty)
+        #expect(phone.outbox.items.map(\.id) == [stop.id])
+        #expect(phone.outbox.waitingCount == (valid ? 0 : 1))
+        #expect(phone.outbox.shown.first?.state == (valid ? .alreadyTaken : .waiting))
+    }
+
+    private final class StopReplyMac: EngineTransport {
+        let result: String
+        let inner = StandInMac(answer: nil)
+        var receive: (@MainActor (EngineTransportEvent) -> Void)?
+
+        init(_ result: String) { self.result = result }
+        func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) { receive = handler; inner.start(handler) }
+        func cancel() { receive = nil; inner.cancel() }
+        func send(_ data: Data) {
+            guard let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  request["method"] as? String == "abort", let id = request["id"] as? Int else { inner.send(data); return }
+            if result == "wrong-id" {
+                receive?(.received(Data("{\"id\":\(id + 10_000),\"result\":{\"alreadyTaken\":true}}\n".utf8)))
+                receive?(.cut([id]))
+            } else {
+                receive?(.received(Data("{\"id\":\(id),\"result\":\(result)}\n".utf8)))
+            }
         }
     }
 

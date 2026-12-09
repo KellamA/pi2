@@ -247,23 +247,41 @@ final class Outbox {
         try store.setOutbox(items.filter { $0.id != id })
     }
 
-    /// Writes an item that was not sent again, as a new one: a new id and a new date, the same request, at the end.
+    /// Writes the request again at the end, with a new date; an uncertain Stop remains the same item.
     @discardableResult
     func sendAgain(_ shown: OutboxItem) throws -> OutboxItem {
         let id = shown.id
-        guard let old = items.first(where: { $0.id == id }) else { throw StoreError("That is no longer in the Outbox.") }
+        guard let old = items.first(where: { $0.id == id }), old.state != .alreadyTaken else {
+            throw StoreError("That is no longer in the Outbox.")
+        }
+        let date = now()
+        let current = effectiveState(of: old, at: date)
+        var retryStop = false
+        if old.kind == .stop {
+            guard old.writtenAt == shown.writtenAt, sendingItemID != id, current.isSettled else {
+                throw StoreError("That is no longer waiting in the Outbox.")
+            }
+            // A stored first refusal can settle a mailbox hand-off. A merely drawn Not sent card cannot.
+            let firstRefusal: Bool = if case .notSent = old.state { old.tries == 0 } else { false }
+            retryStop = current == .notKnown || old.handedOnTheChannel || old.tries > 0
+                || (old.handedToMailbox && !firstRefusal)
+        }
         var params = old.parameters
         // A message the Mac refused, or that never left the phone, is a new message to the engine, so it needs a request
         // id of its own. One the Mac may have taken (`notKnown`) keeps its own: the engine finds a submission by it and
         // does not take it twice, whichever way the first one came. Trust uncertainty shown by the card even if the
         // phone's clock moved back since it was drawn; also keep the id if the item became uncertain after the draw.
-        let date = now()
-        if old.method == "submit", shown.state != .notKnown, effectiveState(of: old, at: date) != .notKnown {
-            params["requestId"] = UUID().uuidString
-        }
+        let uncertain = shown.state == .notKnown || current == .notKnown
+        if old.method == "submit", !uncertain { params["requestId"] = UUID().uuidString }
         let rest = items.filter { $0.id != id }
-        switch OutboxItem.make(old.method, params, at: date) {
-        case .success(let item):
+        switch OutboxItem.make(old.method, params, at: date, id: retryStop ? id : nil) {
+        case .success(var item):
+            if retryStop {
+                item.mailbox = old.handedToMailbox ? true : old.mailbox
+                item.handedAt = old.handedAt
+                item.mailboxUntil = old.mailboxUntil
+                item.tries = max(1, old.tries)
+            }
             try store.setOutbox(rest + [item])
             return item
         case .failure(.because(let why)):
@@ -338,6 +356,8 @@ final class Outbox {
             // for the mailbox, only through the mailbox, and is not offered to be sent again while the Mac may still take
             // it from there (`handed(at:)`, #1254, item 128).
             guard update(next.id, {
+                // Keep evidence of a Stop interrupted by a restart distinct from this attempt.
+                if next.kind == .stop && next.state == .sending { $0.tries = max(1, $0.tries) }
                 $0.state = .sending
                 if mailbox {
                     $0.mailbox = true
@@ -357,15 +377,19 @@ final class Outbox {
             case .taken:
                 guard (try? store.setOutbox(items.filter { $0.id != next.id })) != nil else { return report }
                 report.taken.append(next.id)
+            case .alreadyTaken:
+                guard alreadyTaken(next.id) else { return report }
             case .refused(let why):
+                if items.contains(where: { $0.id == next.id && $0.state == .alreadyTaken }) { continue }
                 // A refusal can come before the Mac looks up the request ID, so it only settles this attempt.
-                let unansweredSubmit = next.method == "submit" && (next.tries > 0 || next.state == .sending)
+                let unanswered = (next.kind == .message || next.kind == .stop) && (next.tries > 0 || next.state == .sending)
                 guard update(next.id, {
                     putEnded(&$0)
-                    if stillSending($0) { $0.state = unansweredSubmit ? .notKnown : .notSent(why) }
+                    if stillSending($0) { $0.state = unanswered ? .notKnown : .notSent(why) }
                 }) else { return report }
-                if !unansweredSubmit { report.notSent.append(next.id) }
+                if !unanswered { report.notSent.append(next.id) }
             case .inMailbox:
+                if items.contains(where: { $0.id == next.id && $0.state == .alreadyTaken }) { continue }
                 let date = now()
                 guard update(next.id, {
                     $0.handed(at: date)
@@ -437,11 +461,21 @@ final class Outbox {
     /// receipt says, on disk (true for an id it does not hold); false when it could not be kept (the store closed).
     @discardableResult
     func receipt(for id: String, taken: Bool, why: String? = nil) -> Bool {
-        guard items.contains(where: { $0.id == id }) else { return true }
+        guard let item = items.first(where: { $0.id == id }) else { return true }
         if taken {
             return (try? store.setOutbox(items.filter { $0.id != id })) != nil
         }
-        return update(id) { $0.state = .notSent(why ?? "Your Mac did not take this.") }
+        guard item.state != .alreadyTaken else { return true }
+        // The receipt identifies the Stop, not which attempt was refused. Expiry alone does not make a first put a
+        // retry, and an active first delivery is not a prior attempt. Send again from Can't tell records the prior one.
+        let uncertainStop = item.kind == .stop && (item.tries > 0 || (item.state == .sending && sendingItemID != id))
+        return update(id) { $0.state = uncertainStop ? .notKnown : .notSent(why ?? "Your Mac did not take this.") }
+    }
+
+    /// Records a duplicate acknowledgement, not a delivery outcome, before the channel or mailbox moves on.
+    func alreadyTaken(_ id: String) -> Bool {
+        guard items.contains(where: { $0.id == id && $0.state != .alreadyTaken }) else { return true }
+        return update(id) { $0.state = .alreadyTaken }
     }
 
     /// Marks as not sent what waited past its lifetime: what was never sent, and what lies in the mailbox with no
@@ -464,6 +498,8 @@ final class Outbox {
     private func update(_ id: String, _ change: (inout OutboxItem) -> Void) -> Bool {
         var all = items
         guard let index = all.firstIndex(where: { $0.id == id }) else { return true }
+        // A legacy Stop may carry the mailbox mark only in its state. Preserve it when that state changes.
+        if all[index].kind == .stop, case .inMailbox = all[index].state { all[index].mailbox = true }
         change(&all[index])
         return (try? store.setOutbox(all)) != nil
     }

@@ -193,6 +193,71 @@ struct OutboxLateTests {
         #expect(try outbox.sendAgain(#require(outbox.shown.first { $0.id == lost.id })).parameters["requestId"] as? String == "r-lost")
     }
 
+    @Test(arguments: [false, true])
+    func sendAgainKeepsAnUncertainStopsIDAndMailboxMark(_ mailbox: Bool) async throws {
+        let clock = StoreOutboxTests.Clock()
+        let (_, outbox, folder) = open(clock)
+        defer { try? folder.remove() }
+        let stop = try outbox.add("abort", ["id": 9])
+        let courier = MailboxTests.Courier(mailbox ? .inMailbox : .unreachable("No reply."), mailbox: mailbox)
+        await outbox.send(through: courier)
+        clock.advance(Self.day + Self.margin + 1)
+        let drawn = try #require(outbox.shown.first)
+        #expect(drawn.state == .notKnown)
+        let retry = try outbox.sendAgain(drawn)
+        #expect(retry.id == stop.id && (retry.mailbox == true) == mailbox)
+        #expect(MailboxTests.ChannelCourier().carries(retry) == !mailbox)
+    }
+
+    @Test func aStaleNotSentCardCannotMintAStopIDAfterTheClockMovesBack() async throws {
+        let clock = StoreOutboxTests.Clock()
+        let (_, outbox, folder) = open(clock)
+        defer { try? folder.remove() }
+        let stop = try outbox.add("abort", ["id": 9])
+        clock.advance(Self.day + 1)
+        let drawn = try #require(outbox.shown.first)
+        #expect(drawn.state == .notSent(stop.tooLate))
+        clock.date = stop.writtenAt
+        await outbox.send(through: MailboxTests.Courier(.unreachable("No reply."), mailbox: false))
+        #expect(outbox.items.first?.handedOnTheChannel == true)
+        #expect(throws: StoreError.self) { try outbox.sendAgain(drawn) }
+        #expect(outbox.items.map(\.id) == [stop.id])
+    }
+
+    @Test func expiryKeepsALegacyMailboxStopOffTheChannel() async throws {
+        let clock = StoreOutboxTests.Clock()
+        let (store, outbox, folder) = open(clock)
+        defer { try? folder.remove() }
+        var stop = try outbox.add("abort", ["id": 9])
+        stop.state = .inMailbox(clock.date)
+        try store.setOutbox([stop])
+        #expect(store.outbox.first?.mailbox == nil)
+        clock.advance(Self.day + Self.margin + 1)
+        outbox.expire()
+        let expired = try #require(store.outbox.first)
+        #expect(expired.state == .notKnown && expired.mailbox == true)
+        let retry = try outbox.sendAgain(expired)
+        #expect(retry.id == stop.id && retry.mailbox == true)
+        let channel = MailboxTests.ChannelCourier()
+        await outbox.send(through: channel)
+        #expect(channel.handed.isEmpty)
+    }
+
+    @Test func aLaterLiveRefusalDoesNotSettleAnUnansweredStop() async throws {
+        let (_, outbox, folder) = open(StoreOutboxTests.Clock())
+        defer { try? folder.remove() }
+        let first = try outbox.add("abort", ["id": 9])
+        let channel = MailboxTests.Courier(.unreachable("No reply."), mailbox: false)
+        await outbox.send(through: channel)
+        let other = try outbox.add("abort", ["id": 10])
+        let why = "The conversation is archived."
+        channel.outcome = .refused(why)
+        #expect(await outbox.send(through: channel).notSent == [other.id])
+        #expect(outbox.shown.map(\.state) == [.notKnown, .notSent(why)])
+        #expect(try outbox.sendAgain(#require(outbox.shown.first)).id == first.id)
+        #expect(try outbox.sendAgain(#require(outbox.shown.first)).id != other.id)
+    }
+
     @Test func aRefusalDoesNotSettleAnEarlierUnansweredSubmit() async throws {
         let (_, outbox, folder) = open(StoreOutboxTests.Clock())
         defer { try? folder.remove() }
