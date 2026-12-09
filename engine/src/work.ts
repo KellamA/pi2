@@ -140,7 +140,7 @@ export type GithubWork = {
 	/** A line for the tool's `list` and `show`: when the listing was read, and why it is not newer. */
 	listingNote(project: Project): string;
 	/** A pull request's action (5.7): the text the model is given, and the change it was recorded as. */
-	pull(project: Project, action: PullAction, by: Who, args: Record<string, unknown>, call: Call): Promise<{ text: string; change?: number }>;
+	pull(project: Project, action: PullAction, by: Who, args: Record<string, unknown>, call: Call, check?: (tx: Tx) => Promise<void>): Promise<{ text: string; change?: number }>;
 	/** Start Anyway on a limit card for an assignment: claim the item on GitHub, then start (`launch`), once the card's commit is made. */
 	assignHeld(project: Project, start: Start, launch: (tx: Tx, item: WorkItem) => Promise<NonNullable<WorkItem["takenBy"]>>): Promise<WorkItem>;
 };

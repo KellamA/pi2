@@ -1452,14 +1452,14 @@ export function githubItem(entry: EntryRecord): { id: number; kind: "marker"; te
  * Send back pull request `number`: the reason on it, then to the conversation that opened it, as an input of its own
  * kind (`pi2.sentBack`). Answers what was done, in words.
  */
-async function sendBack(project: Project, number: number, reason: string, by: Who, key: string): Promise<string> {
+async function sendBack(project: Project, number: number, reason: string, by: Who, key: string, check?: (tx: Tx) => Promise<void>): Promise<string> {
 	if (reason.trim() === "") throw new Error("Say why it goes back, in text.");
 	// An earlier conversation with a lead takes no input (15.11): refused before anything is written on GitHub, until pieces
 	// 7 and 10 route it to the team's current conversation.
 	const opener = mirror.projects[project.id]?.openedBy[String(number)];
 	if (opener !== undefined && (await earlierLeadNow(opener.conversationId)) !== undefined) throw new Error(SENT_BACK_TO_EARLIER(number));
 	const pull = await viewPull(project, number);
-	await write(project, key, "pr.comment", { by, number, role: "send_back", body: compose(project, by, `**Sent back.** ${reason}`, key), summary: `sending back pull request #${number}` });
+	await write(project, key, "pr.comment", { by, number, role: "send_back", body: compose(project, by, `**Sent back.** ${reason}`, key), summary: `sending back pull request #${number}` }, check);
 	await readMirror();
 	const opened = mirror.projects[project.id]?.openedBy[String(number)];
 	const data = { by, number, reason };
@@ -1514,7 +1514,7 @@ const closingWarning = ({ issue, words }: { issue: number; words: string }) =>
  * putting back what opening added: the line naming its agent, each issue it closed, and its marker, as they were. Only
  * the conversation that opened it, or the orchestrator, may. Answers what was done, and the title it has after.
  */
-async function updatePull(project: Project, number: number, by: Who, args: Record<string, unknown>, key: string, call: string): Promise<{ text: string; title: string }> {
+async function updatePull(project: Project, number: number, by: Who, args: Record<string, unknown>, key: string, call: string, check?: (tx: Tx) => Promise<void>): Promise<{ text: string; title: string }> {
 	const given = typeof args.text === "string" && args.text.trim() !== "" ? args.text.trimEnd() : undefined;
 	const retitled = typeof args.title === "string" ? args.title.trim() : "";
 	if (given === undefined && retitled === "") throw new Error("Give the pull request's new text, in text or text_file, or a new title.");
@@ -1558,7 +1558,7 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 		edited = publicText(`${head}${said}\n\n${tail[0]}`);
 	}
 	if (title === pr.title && edited === body) return { text: `Pull request #${number} “${title}” already says that: nothing changed.`, title };
-	await write(project, key, "pr.edit", { call, by, number, role: "update_pull_request", title, body: edited, summary: `updating pull request #${number}` });
+	await write(project, key, "pr.edit", { call, by, number, role: "update_pull_request", title, body: edited, summary: `updating pull request #${number}` }, check);
 	await readMirror();
 	keepInListing(project, undefined, pullOf(await viewPull(project, number), intentsOf(project), mirror.projects[project.id]?.openedBy));
 	const what = [title !== pr.title ? "title" : null, edited !== body ? "text" : null].filter((one) => one !== null).join(" and ");
@@ -1569,7 +1569,7 @@ async function updatePull(project: Project, number: number, by: Who, args: Recor
 }
 
 /** Every pull-request action of `work` (5.7); the tool has checked who may. */
-async function pull(project: Project, action: PullAction, by: Who, args: Record<string, unknown>, call: Call): Promise<{ text: string; change?: number }> {
+export async function pull(project: Project, action: PullAction, by: Who, args: Record<string, unknown>, call: Call, check?: (tx: Tx) => Promise<void>): Promise<{ text: string; change?: number }> {
 	const receipt = await workReceiptOf(call);
 	if (receipt?.text !== undefined) return { text: receipt.text, ...(receipt.change === undefined ? {} : { change: receipt.change }) };
 	const keys = keysOf(project, call.api.callId);
@@ -1596,7 +1596,7 @@ async function pull(project: Project, action: PullAction, by: Who, args: Record<
 		// Of the text the agent gave, so not of the Fixes line added below for `id`.
 		const closing = closingPhrases(said).filter(({ issue }) => issue !== fixes);
 		if (fixes !== null && !closes(fixes, said)) said = said.trim() === "" ? `Fixes #${fixes}` : `${said}\n\nFixes #${fixes}`;
-		const made = (await write(project, key, "pr.create", { call: keys.call, by, role: "pull_request", head, base: baseBranch, title: publicText(title), body: compose(project, by, said, key), openedBy: by.conversationId, summary: `opening the pull request “${short(title)}”` })) as { number: number; url: string };
+		const made = (await write(project, key, "pr.create", { call: keys.call, by, role: "pull_request", head, base: baseBranch, title: publicText(title), body: compose(project, by, said, key), openedBy: by.conversationId, summary: `opening the pull request “${short(title)}”` }, check)) as { number: number; url: string };
 		text = `Opened pull request #${made.number} from ${head} into ${baseBranch}: ${made.url}`;
 		for (const one of closing) text += `\n${closingWarning(one)}`;
 		summary = `Opened pull request #${made.number} “${short(title)}” on GitHub`;
@@ -1608,36 +1608,40 @@ async function pull(project: Project, action: PullAction, by: Who, args: Record<
 		const n = number();
 		const pr = await viewPull(project, n);
 		const name = by.kind === "agent" ? agentName(by.agentId) : "the person";
-		const made = (await write(project, key, "pr.comment", { call: keys.call, by, number: n, role: "review", verdict, agentName: name, body: compose(project, by, `**${VERDICTS[verdict]}.** ${finding}`, key), summary: `posting a finding on pull request #${n}` })) as { url: string };
+		const made = (await write(project, key, "pr.comment", { call: keys.call, by, number: n, role: "review", verdict, agentName: name, body: compose(project, by, `**${VERDICTS[verdict]}.** ${finding}`, key), summary: `posting a finding on pull request #${n}` }, check)) as { url: string };
 		text = `Posted your finding (${VERDICTS[verdict].toLowerCase()}) on pull request #${n} “${pr.title}”: ${made.url}`;
 		summary = `Reviewed pull request #${n} “${short(pr.title)}” on GitHub: ${VERDICTS[verdict].toLowerCase()}`;
 	} else if (action === "update_pull_request") {
 		const n = number();
-		const updated = await updatePull(project, n, by, args, key, keys.call);
+		const updated = await updatePull(project, n, by, args, key, keys.call, check);
 		text = updated.text;
 		summary = `Updated pull request #${n} “${short(updated.title)}” on GitHub`;
 	} else if (action === "merge") {
 		const n = number();
 		const pr = await viewPull(project, n);
-		let check: ((tx: Tx) => Promise<void>) | undefined;
+		let mergeCheck: ((tx: Tx) => Promise<void>) | undefined;
 		if (by.kind === "agent") {
 			const site = await call.api.commit((tx) => switchSiteIn(tx, project.id, by.conversationId, by.agentId, true), call.context);
 			const task = String(call.api.taskId);
 			const answer = pr.state.toUpperCase() === "OPEN" ? await requireSwitch({ conversationId: by.conversationId, id: task, callId: call.api.callId, tool: "work", arguments: { action, id: n }, api: call.api, context: call.context }, "merge", `Merge pull request #${n} “${pr.title}”?`) : undefined;
 			if (answer?.ok === false) throw new Error(answer.reason);
-			check = async (tx) => {
+			mergeCheck = async (tx) => {
 				if (answer === undefined || site !== await switchSiteIn(tx, project.id, by.conversationId, by.agentId, true)) throw new Error(PERMISSION_CHANGED);
 				const live = (await tx.doc(Projects)).projects[project.id];
 				if (live?.repository == null || !sameRepository(live.repository, repositoryOf(project))) throw new Error(PERMISSION_CHANGED);
 				await checkSwitchIn(tx, { conversationId: by.conversationId, task, call: call.api.callId }, "merge", answer);
 			};
 		}
-		await mergePull(project, n, key, by, check);
+		const both = mergeCheck === undefined ? check : check === undefined ? mergeCheck : async (tx: Tx) => {
+			await mergeCheck(tx);
+			await check(tx);
+		};
+		await mergePull(project, n, key, by, both);
 		text = `Merged pull request #${n} “${pr.title}”.`;
 		summary = `Merged pull request #${n} “${short(pr.title)}” on GitHub`;
 	} else {
 		const n = number();
-		text = await sendBack(project, n, reasonOf(), by, key);
+		text = await sendBack(project, n, reasonOf(), by, key, check);
 		summary = `Sent back pull request #${n} on GitHub`;
 	}
 	const done = await commit(async (tx) => {
@@ -1803,7 +1807,7 @@ export const github: Feature = (host, running) => {
 		readAt: (project) => listingOf(project)?.readAt ?? null,
 		pulls: (project) => listingOf(project)?.pulls ?? [],
 		listingNote,
-		pull: (project, action, by, args, call) => noting(project, pull(project, action, by, args, call)),
+		pull: (project, action, by, args, call, check) => noting(project, pull(project, action, by, args, call, check)),
 		assignHeld,
 	});
 	wireWorkState(async (tx, project, local) => {
