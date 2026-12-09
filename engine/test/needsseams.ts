@@ -11,9 +11,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { Host } from "../src/extensions.ts";
 import { type Engine, FEATURES } from "../src/features.ts";
-import { answerText, checkAnswer, claim, GONE, type NeedItem, needItems, needs, onAnswer, putNeed, type StoredNeed, storedNeeds, withdrawNeed } from "../src/needs.ts";
+import { answerText, checkAnswer, claim, defineNeedKind, GONE, type NeedItem, needItems, needs, needsIn, onAnswer, putNeed, registeredNeedItems, type StoredNeed, storedNeeds, withdrawNeed } from "../src/needs.ts";
 import { defaultProjectSettings, type Project, projects, type Start } from "../src/projects.ts";
 import { Inbox, type InboxItem, type Meta } from "../src/state.ts";
+import { teams } from "../src/teams.ts";
 import { until } from "./patience.ts";
 
 function step(name: string): void {
@@ -363,3 +364,175 @@ await put({ kind: "question", projectId: "p1", conversationId: 1, callId: null, 
 assert.equal(((await handlers["needs.list"]!({ projectId: "p1" })) as { items: NeedItem[] }).items.length, 1);
 await assert.rejects(handlers["needs.list"]!({ projectId: "p9" }), { message: "Unknown project: p9" });
 step("needs.list of one project; an unknown project refused");
+
+// ---- The nine person-only kinds are absent to the attributed conversation, even without registration or preview
+
+const teamsFeature = teams(host, engine);
+await teamsFeature.start!();
+const needsYou = (args: { action: "list" | "withdraw"; id?: string }) =>
+	needsFeature.tools![0]!.execute(args as never, { conversationId: 1, callId: "agent-read" } as never, BACKGROUND_CONTEXT);
+const personOnlyKinds = ["teamLead", "teamSettings", "teamPlanItem", "commandCheck", "toolCheck", "workWake", "lookOver", "teamRemoval", "teamRule"];
+const ownList = await needsYou({ action: "list" });
+const ownLine = ownList.output?.[0];
+assert.ok(ownLine?.type === "text" && ownLine.text.includes("Kept?"));
+for (const on of [false, true]) {
+	await teamsFeature.handlers!["teams.setPreview"]!({ on });
+	assert.equal((await teamsFeature.handlers!["teams.list"]!({}) as { preview: boolean }).preview, on);
+	const { cards, marker } = await harness.commit(async (tx) => {
+		// These rows simulate retained cards; no owner of one of the nine kinds is registered by this test.
+		const doc = await needsIn(tx);
+		const cards = personOnlyKinds.map((kind) => {
+			const card = { id: `n${doc.next++}`, kind, projectId: "p1", conversationId: 1, callId: null, createdAt: 38 };
+			doc.items[card.id] = card as never;
+			return card;
+		});
+		const marker = await putNeed(tx, { kind: "question", projectId: "p1", conversationId: 3, callId: null, question: "Read back?" });
+		return { cards, marker };
+	});
+	await until("the fixture commit read back", () => storedNeeds().some(({ id }) => id === marker.id));
+	assert.deepEqual(storedNeeds().map(({ kind }) => kind), ["question", "question"]);
+	assert.deepEqual(lastNeeds().map(({ kind }) => kind), ["question", "question"]);
+	assert.deepEqual(await needsYou({ action: "list" }), ownList, `agent list with preview ${on}`);
+	const refused = new Map();
+	for (const { id, kind } of cards) {
+		const result = await needsYou({ action: "withdraw", id });
+		assert.equal(result.isError, true, `${kind} withdrawal refused with preview ${on}`);
+		assert.ok(docs.get("pi2.needs").items[id], `${kind} stays waiting`);
+		refused.set(id, result);
+	}
+	await harness.commit(async (tx) => {
+		for (const { id } of [...cards, marker]) await withdrawNeed(tx, id);
+	});
+	for (const { id, kind } of cards) {
+		assert.deepEqual(await needsYou({ action: "withdraw", id }), refused.get(id), `${kind} treated exactly as absent with preview ${on}`);
+	}
+}
+step("all nine person-only kinds are treated as absent by the agent's list and withdraw, preview off and on");
+
+// ---- Byte-for-byte legacy projection, before and after a test-only kind is stored
+
+const [kept] = storedNeeds();
+assert.ok(kept?.kind === "question");
+type CardPayload<T> = T extends StoredNeed ? Omit<T, "id" | "projectId" | "conversationId" | "createdAt" | "callId"> : never;
+const payloads = [
+	{ kind: "decision", question: "Go?", choices: [{ id: "c1", label: "Yes" }, { id: "c2", label: "No" }], words: false },
+	{ kind: "reach", change: { summary: "Let Forge run commands without asking", target: { kind: "agent", id: "forge" }, fields: [], op: {} }, why: null },
+	{ kind: "rule", text: "Run tests.", binds: "everyone", why: null },
+	{ kind: "limit", start, limit: { id: "r1", limit: "dailySpend", reason: "Over", provider: null, window: null, used: 21, max: 20, resetsAt: null } },
+] satisfies CardPayload<StoredNeed>[];
+const baseOf = (id: string, createdAt: number, blocking = false) => ({
+	id, projectId: "p1", conversationId: 1, rootConversationId: 1, title: "Plan", rootTitle: "Plan",
+	agentId: "orchestrator-p1", agentName: "Orchestrator", blocking, createdAt,
+});
+const legacyStored = await harness.commit(async (tx) => {
+	const rows = [];
+	for (const [index, payload] of payloads.entries()) {
+		const createdAt = kept.createdAt + index + 1;
+		rows.push(await putNeed(tx, { ...payload, projectId: "p1", conversationId: 1, callId: null, createdAt }));
+	}
+	return rows;
+});
+const approvalAt = kept.createdAt + 5;
+const legacyApproval = asked({ id: "35", createdAt: approvalAt, projectSwitch: "merge" });
+await until("all six built-in kinds sent", () => lastNeeds().length === 6);
+const legacyItems = [
+	{ ...baseOf(kept.id, kept.createdAt), kind: "question", question: "Kept?" },
+	...legacyStored.map(({ id, createdAt }, index) => ({ ...baseOf(id, createdAt), ...payloads[index] })),
+	{ ...baseOf("35", approvalAt, true), kind: "approval", tool: "bash", arguments: { command: "make" }, question: null, projectSwitch: "merge", answers: ["once", "deny"] },
+];
+const legacyJSON = JSON.stringify(legacyItems);
+const legacyEventJSON = JSON.stringify({ event: "needs", items: legacyItems });
+const assertLegacy = () => {
+	assert.equal(JSON.stringify(needItems()), legacyJSON);
+	assert.equal(JSON.stringify(needsFeature.greeting!()[0]), legacyEventJSON);
+	assert.equal(JSON.stringify(broadcasts.filter((message) => message.event === "needs").at(-1)), legacyEventJSON);
+};
+assertLegacy();
+assert.deepEqual(registeredNeedItems(), []);
+const legacyEventCount = broadcasts.filter((message) => message.event === "needs").length;
+step("with nothing registered, the six kinds' list and event match the main JSON");
+
+const TEST_KIND = "testCard";
+declare module "../src/needs.ts" {
+	interface NeedKindTypes {
+		testCard: { data: { label: string; internal: string }; answer: { allow: boolean }; item: { label: string } };
+	}
+}
+const definition = {
+	named: "a test card",
+	check: (answer: Readonly<Record<string, unknown>>): answer is { kind: typeof TEST_KIND; allow: boolean } => {
+		if (typeof answer.allow === "string") throw new Error(answer.allow); // Even a mistaken validator cannot echo input.
+		return answer.kind === TEST_KIND && typeof answer.allow === "boolean" && Object.keys(answer).length === 2;
+	},
+	item: ({ label }: { label: string }) => ({ label }),
+};
+for (const kind of ["approval", "question", "decision", "reach", "rule", "limit"]) {
+	assert.throws(() => defineNeedKind(kind as never, definition), { message: `Need kind already defined: ${kind}` });
+}
+const answer = { kind: TEST_KIND, allow: true } as const;
+const data = { label: "Public card", internal: "Only the owner reads this" };
+const given = { kind: TEST_KIND, projectId: "p1", conversationId: 1, callId: "internal-call", createdAt: 40, data } as const;
+assert.throws(() => checkAnswer(answer), { message: `Unknown kind of answer: ${TEST_KIND}` });
+await assert.rejects(harness.commit((tx) => putNeed(tx, given)), { message: "This need kind is not registered" });
+assert.equal(docs.get("pi2.needs").registeredItems, undefined);
+defineNeedKind(TEST_KIND, definition);
+assert.throws(() => defineNeedKind(TEST_KIND, definition), { message: `Need kind already defined: ${TEST_KIND}` });
+step("registration rejects built-in kinds and duplicates; an unregistered answer kind is unknown");
+
+const card = await harness.commit(async (tx) => Object.assign(await putNeed(tx, given), { provenance: "engine-only" }));
+assert.deepEqual(await harness.commit((tx) => putNeed(tx, given)), card, "registered puts also replay by call id");
+const findCard = (items: readonly { id: string }[]) => items.find(({ id }) => id === card.id);
+await until("the registered card read back", () => findCard(registeredNeedItems()));
+assert.deepEqual(docs.get("pi2.needs").registeredItems[card.id], { ...given, id: card.id, provenance: "engine-only" });
+assert.equal(docs.get("pi2.needs").items[card.id], undefined);
+const publicCard = { ...baseOf(card.id, 40), kind: TEST_KIND, label: data.label };
+assert.deepEqual(registeredNeedItems(), [publicCard]);
+assert.equal(findCard(storedNeeds()), undefined);
+assertLegacy();
+assert.equal(broadcasts.filter((message) => message.event === "needs").length, legacyEventCount);
+assert.equal(JSON.stringify(await handlers["needs.list"]!({})), JSON.stringify({ items: legacyItems }));
+const agentList = (await needsYou({ action: "list" })).output?.[0];
+assert.ok(agentList?.type === "text" && !agentList.text.includes(card.id));
+assert.equal((await needsYou({ action: "withdraw", id: card.id })).isError, true);
+await assert.rejects(claim(card.id, { kind: "question", text: "Do not echo" }), { message: "This is a test card, not a question" });
+await assert.rejects(claim(card.id, answer), { message: "pi² cannot act on an answer to a test card yet" });
+step("a registered card appears only in its human projection; the six-kind list and event are unchanged");
+
+let keepRegistered = true;
+let registeredAnswers = 0;
+onAnswer(TEST_KIND, async (tx, taken, checked) => {
+	assert.deepEqual(checked, answer);
+	assert.equal((await needsIn(tx)).registeredItems?.[taken.id], undefined, "the handler runs in the claim commit");
+	registeredAnswers++;
+	if (!keepRegistered) return undefined;
+	assert.deepEqual(taken.data, data);
+	taken.data.label = "Still waiting";
+	return { keep: true };
+});
+const badForm = { message: "The answer to a test card is not in the right form." };
+const beforeMalformed = commits;
+await assert.rejects(claim(card.id, { kind: TEST_KIND, allow: "secret answer" } as never), badForm);
+await assert.rejects(handlers["needs.answer"]!({ id: card.id, answer: { kind: TEST_KIND, text: "another secret answer" } }), badForm);
+assert.equal(commits, beforeMalformed);
+assert.ok(findCard(registeredNeedItems()));
+assert.deepEqual(await handlers["needs.answer"]!({ id: card.id, answer }), {});
+assert.equal(registeredNeedItems()[0]?.label, "Still waiting");
+keepRegistered = false;
+const racing = await Promise.allSettled([claim(card.id, answer), claim(card.id, answer)]);
+assert.deepEqual(racing.map((result) => result.status), ["fulfilled", "rejected"]);
+assert.equal((racing[1] as PromiseRejectedResult).reason.message, GONE);
+assert.equal(registeredAnswers, 2, "one call to keep, one winning claim");
+assert.deepEqual(registeredNeedItems(), []);
+assertLegacy();
+await claim("35", { kind: "approval", decision: "deny" });
+assert.equal(await legacyApproval, "deny");
+step("claim validates registered answers without echo, keeps by handler outcome, and takes a racing answer once");
+
+const forArchive = await harness.commit((tx) => putNeed(tx, { ...given, conversationId: 3, callId: null }));
+await until("registered card before its conversation is archived", () => registeredNeedItems().some(({ id }) => id === forArchive.id));
+conversations["3"]!.archivedAt = 50;
+needsFeature.putAwayChanged!();
+await harness.commit(async () => {}); // The archive hook queues its commit synchronously, before this one.
+assert.equal(docs.get("pi2.needs").registeredItems[forArchive.id], undefined);
+assert.deepEqual(registeredNeedItems(), []);
+step("the built-in archive cleanup also withdraws a registered card");
