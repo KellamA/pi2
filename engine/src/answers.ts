@@ -1035,6 +1035,7 @@ export function forTheHelper(method: string): boolean {
  * table does not hold is "no". From the mailbox, only what its row lets wait there (5.3).
  */
 export function deviceMay(method: string, params: Params, session: DeviceSession): DeviceAnswer {
+	if (Object.hasOwn(params, "outboxId") && (method !== "abort" || session.path === "mailbox")) return "no";
 	if (deviceConversationParams(method) === undefined || FOR_THE_HELPER.has(method) || allowsHiddenApproval(method, params, session)) return "no";
 	if (Object.hasOwn(WITH_FACE_ID, method)) {
 		if (session.path === "mailbox" || FOLDER_KEPT_TO_THE_MAC[method]?.(params) === true) return "no";
