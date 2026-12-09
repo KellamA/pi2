@@ -293,6 +293,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/reading.ts` | `read` of several files, or several ranges of one, in one call. See [Reading files](#reading-files) |
 | `src/verifiedfile.ts` | Opens the regular file a path check approved, verifies its device and inode, and returns its open descriptor |
 | `src/wakeadmission.ts` | Transaction-scoped lead standing and project-limit admission for wakes, including the scope of an already-confirmed limit. Used at wake placement in 10(b). |
+| `src/toolchecks.ts` | Unwired tool check spec validation and stable binding to one configured MCP tool and its declared input schema (projects.md 15.8). |
 | `src/wakeuprequests.ts` | Unregistered person-only save, turn-off and delete handlers for wake-ups; settings, their cards and revoked finds change together. |
 | `src/wakeups.ts` | The `pi2.wakeups` store, kind definitions and revision-bound approval primitives. |
 | `src/checks.ts` | Unwired command-check helpers: validate the spec against the lead's variable names, bind it to a resolved directory identity and opaque variable revisions (never values), and project just the mode and count for a device row. |
