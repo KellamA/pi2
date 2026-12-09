@@ -34,6 +34,8 @@ public struct WorkPiece: Identifiable, Equatable, Sendable {
     public let url: String?
     /// GitHub only: only what its row shows was read, a closed issue's until it is opened (#599).
     public let partial: Bool
+    /// Raw list provenance. Only `outside` is a known tag; absent is not an inside claim.
+    public let authorTag: String?
 
     public init?(_ value: JSONValue?) {
         guard let value, let id = value["id"]?.intValue, let title = value["title"]?.stringValue else { return nil }
@@ -64,6 +66,7 @@ public struct WorkPiece: Identifiable, Equatable, Sendable {
         updatedAt = Date(timeIntervalSince1970: written / 1000)
         url = value["url"]?.stringValue
         partial = value["partial"] == .bool(true)
+        authorTag = value["author"]?.stringValue
     }
 
     /// The piece as it will be once the change on its way is made: shown at once, until the engine says how it went
@@ -114,6 +117,68 @@ public struct ProjectWork: Sendable {
     /// The word the tab shows for a state; a state it does not know reads as the engine sent it.
     public static func name(of state: String) -> String {
         groups.first { $0.state == state }?.name ?? state
+    }
+}
+
+/// A reading of the `work` event already kept by EngineSession.extras. List ids, not numbers, scope the rows.
+public struct WorkLists: Sendable {
+    public let projects: [String: ProjectWork]
+    public let lists: [String: ProjectWork]?
+
+    public init(_ event: JSONValue?) {
+        projects = WorkWire.object(event?["projects"])?.mapValues(ProjectWork.init) ?? [:]
+        lists = WorkWire.object(event?["lists"])?.compactMapValues { value in
+            value.arrayValue.map { rows in ProjectWork(pieces: rows.filter(WorkWire.item).compactMap(WorkPiece.init)) }
+        }
+    }
+}
+
+/// The team-list paths must not let a legacy adapter turn a missing state into `open`, a missing date into the epoch,
+/// or missing detail into a full row. The legacy project path keeps its established reading.
+enum WorkWire {
+    static func object(_ value: JSONValue?) -> [String: JSONValue]? {
+        guard case .object(let fields)? = value else { return nil }
+        return fields
+    }
+
+    static func number(_ value: JSONValue?) -> Bool {
+        guard case .number(let number)? = value else { return false }
+        return number.isFinite
+    }
+
+    static func id(_ value: JSONValue?) -> Bool {
+        guard case .number(let number)? = value, let integer = Int(exactly: number) else { return false }
+        return (1...9_007_199_254_740_991).contains(integer)
+    }
+
+    static func tag(_ value: JSONValue?, _ known: [String]) -> Bool {
+        value?.stringValue.map(known.contains) == true
+    }
+
+    static func holder(_ value: JSONValue?) -> Bool {
+        value?["agentId"]?.stringValue?.isEmpty == false && id(value?["conversationId"])
+    }
+
+    private static func who(_ value: JSONValue?) -> Bool {
+        value?["kind"] == .string("person") || (value?["kind"] == .string("agent") && holder(value))
+    }
+
+    static func strings(_ row: JSONValue, _ keys: [String]) -> Bool {
+        keys.allSatisfy { row[$0]?.stringValue != nil }
+    }
+
+    static func partial(_ row: JSONValue) -> Bool {
+        row["partial"] == nil || row["partial"] == .bool(true)
+    }
+
+    static func item(_ row: JSONValue) -> Bool {
+        id(row["id"]) && strings(row, ["title", "text"]) && tag(row["state"], ProjectWork.groups.map(\.state)) &&
+        (row["tier"] == .null || [1, 2, 3, 4].contains { row["tier"] == .number(Double($0)) }) &&
+        (row["takenBy"] == .null || holder(row["takenBy"])) &&
+        row["notes"]?.arrayValue?.allSatisfy { number($0["at"]) && who($0["by"]) && strings($0, ["text"]) } == true &&
+        (row["result"] == .null || strings(row, ["result"])) && who(row["filedBy"]) &&
+        number(row["createdAt"]) && number(row["updatedAt"]) && (row["closedAt"] == .null || number(row["closedAt"])) &&
+        (row["url"] == nil || strings(row, ["url"])) && (row["heldAtClose"] == nil || holder(row["heldAtClose"])) && partial(row)
     }
 }
 

@@ -73,6 +73,58 @@ func checkTeamEventExtensions() {
         conversations.play(lines[12])
         let legacy = session.open[2]?.state
         check(legacy?.busy == false && legacy?.lead == nil && legacy?.team == nil && legacy?.readOnly == nil, "old state without Teams fields")
+        conversations.play(lines[13])
+        let live = session.open[2]?.items ?? []
+        conversations.play(lines[14])
+        let paged = session.open[2]?.items ?? []
+        check(live.count == 3 && paged.map(\.id) == Array(1...9) + [11, 12, 13], "live and paged visible entries")
+        check(live.first?.handoffLink?.handoff == "h1" && live.first?.handoffLink?.message == "m1", "successful result link")
+        let wake = live.first { $0.id == 12 }
+        check(wake?.outsideText == true && wake?.wakeLinks.map(\.message) == ["m1", "m2"], "outside bit and only valid wake slots in batch order")
+        check(wake?.wakeLinks.first?.kind == .report && wake?.wakeLinks.first?.from == "t-api" &&
+              wake?.wakeLinks.first?.handoff == "h1" && wake?.wakeLinks.first?.outcome == .done && wake?.wakeLinks.first?.text == nil,
+              "linked report keeps outcome, not text")
+        check(wake?.wakeLinks.last?.kind == .message && wake?.wakeLinks.last?.handoff == nil && wake?.wakeLinks.last?.text == "As delivered",
+              "explicit null keeps the unlinked words as delivered")
+        check(live.last?.loopLink?.kind == .exchange && live.last?.loopLink?.notice == "l1", "exchange notice")
+        for (var entry, older) in zip(live, paged) {
+            let old = try JSONEncoder().encode(older)
+            let roundTrip = try JSONDecoder().decode(Item.self, from: old)
+            check(roundTrip == older, "transcript metadata round-trip including required null")
+            // Compare all fields other than the entry id, which is different in each stream.
+            let encoded = try JSONEncoder().encode(entry)
+            var fields = try JSONDecoder().decode([String: JSONValue].self, from: encoded)
+            fields["id"] = .number(Double(older.id))
+            entry = try JSONDecoder().decode(Item.self, from: JSONEncoder().encode(fields))
+            check(entry == older, "live/paged entry reading matches")
+        }
+        let safe = paged.filter { (4...9).contains($0.id) }
+        check(safe.allSatisfy { $0.handoffLink == nil && $0.wakeLinks.isEmpty && $0.loopLink == nil && $0.outsideText == nil }, "no link on withheld, failed, foreign or malformed details")
+        check(safe.first { $0.id == 7 }?.details?["exit"] == .number(0) && safe.first { $0.id == 8 }?.details?["wake"]?["text"] == .string("Kept"),
+              "general tool metadata and old wake details unchanged")
+
+        conversations.play(lines[15])
+        let work = WorkLists(session.extras["work"])
+        check(work.projects["p"]?.items.first?.title == "Legacy project" && WorkLists(nil).lists == nil, "legacy work")
+        check(work.lists?["pi2:t-a"]?.items.map(\.title) == ["First list"] && work.lists?["pi2:t-b"]?.items.map(\.title) == ["Second list"],
+              "local numbers are scoped and invalid rows are dropped")
+        check(work.lists?["empty"]?.items == [] && work.lists?["bad"] == nil && work.lists?["pi2:t-b"]?.items.first?.notes.first?.agentId == "a",
+              "empty vs malformed list, and work notes")
+        conversations.play(lines[16])
+        let github = GitHubWorkLists(session.extras["github"], taggedProjects: ["p"])
+        check(github.projects["p"]?.issues.map(\.authorTag) == ["outside", nil] && github.projects["p"]?.pulls.map(\.authorTag) == ["outside", nil],
+              "tag, absence and wrong type in a tagged project")
+        check(github.projects["flat"]?.pulls.first?.author == "outside" && github.projects["flat"]?.pulls.first?.authorTag == nil,
+              "same bytes in an old project are a login, not provenance")
+        let one = github.lists?["gh:example/one"]
+        let two = github.lists?["gh:example/two"]?.work
+        check(one?.projectId == "p" && one?.work.troubled == true && one?.work.reading == true &&
+              one?.work.error == "GitHub’s rate limit was reached." && one?.work.unknown.first?.intent == "merge:9", "keep GitHub listing state and trouble unchanged")
+        check(one?.work.issues.first?.authorTag == "futureTag" && one?.work.pulls.first?.authorTag == "futureTag" && one?.work.pulls.first?.author == "" &&
+              two?.pulls.first?.authorTag == "outside" && two?.pulls.first?.partial == true, "raw provenance without author names or number remapping")
+        check(Set(github.lists?.keys.map { $0 } ?? []) == ["gh:example/one", "gh:example/two", "gh:example/optional"] &&
+              github.lists?["gh:example/optional"]?.work.firstRead == true && two?.readAt == nil && GitHubWorkLists(nil).lists == nil,
+              "only complete listing shapes survive, with optional error and date")
         check(session.lastError == nil, "optional extensions do not break events")
         if !failures.isEmpty { fail("team event extensions: \(failures.joined(separator: "; "))") }
     } catch { fail("team event fixtures: \(error)") }

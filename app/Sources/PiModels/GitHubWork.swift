@@ -51,10 +51,14 @@ public struct GitHubPull: Identifiable, Equatable, Sendable {
     public let work: Int?
     /// Only what its row shows was read: a closed one, until it is opened (`github.show`, #599).
     public let partial: Bool
+    /// The provenance slot in a Teams listing, not the login in the legacy listing or a pull detail.
+    public let authorTag: String?
 
     public var id: Int { number }
 
-    public init?(_ value: JSONValue?) {
+    public init?(_ value: JSONValue?) { self.init(value, taggedAuthor: false) }
+
+    fileprivate init?(_ value: JSONValue?, taggedAuthor: Bool) {
         guard let value, let number = value["number"]?.intValue, let title = value["title"]?.stringValue else { return nil }
         var draft = false
         if case .bool(let isDraft)? = value["draft"] { draft = isDraft }
@@ -63,7 +67,8 @@ public struct GitHubPull: Identifiable, Equatable, Sendable {
         url = value["url"]?.stringValue ?? ""
         head = value["head"]?.stringValue ?? ""
         base = value["base"]?.stringValue ?? ""
-        author = value["author"]?.stringValue ?? ""
+        author = taggedAuthor ? "" : value["author"]?.stringValue ?? ""
+        authorTag = taggedAuthor ? value["author"]?.stringValue : nil
         state = value["state"]?.stringValue ?? "open"
         self.draft = draft
         checks = value["checks"]?.stringValue ?? "none"
@@ -151,7 +156,9 @@ public struct GitHubWork: Sendable {
     public let openPulls: [GitHubPull]
     public let closedPulls: [GitHubPull]
 
-    public init(_ value: JSONValue?) {
+    public init(_ value: JSONValue?) { self.init(value, taggedAuthors: false) }
+
+    fileprivate init(_ value: JSONValue?, taggedAuthors: Bool) {
         state = value?["state"]?.stringValue ?? "loading"
         error = value?["error"]?.stringValue
         var read = 0.0
@@ -159,7 +166,7 @@ public struct GitHubWork: Sendable {
         readAt = read > 0 ? Date(timeIntervalSince1970: read / 1000) : nil
         reading = value?["reading"] == .bool(true)
         issues = (value?["issues"]?.arrayValue ?? []).compactMap(WorkPiece.init)
-        pulls = (value?["pulls"]?.arrayValue ?? []).compactMap(GitHubPull.init)
+        pulls = (value?["pulls"]?.arrayValue ?? []).compactMap { GitHubPull($0, taggedAuthor: taggedAuthors) }
         unknown = (value?["unknown"]?.arrayValue ?? []).compactMap(GitHubUnknownWrite.init)
         grouped = ProjectWork(pieces: issues).grouped
         let newest = pulls.sorted { $0.number > $1.number }
@@ -173,4 +180,51 @@ public struct GitHubWork: Sendable {
 
     /// Nothing has been read yet, and the first read is under way: the page shows its frame, calmly, until it lands.
     public var firstRead: Bool { readAt == nil && !troubled }
+}
+
+/// Reads `github` from EngineSession.extras. The caller selects which project entries use piece 7's tagged shape;
+/// a legacy pull login is also a string and can even be `outside`. Team-list entries always use the tagged shape.
+public struct GitHubWorkLists: Sendable {
+    public struct Listing: Sendable {
+        public let projectId: String
+        public let work: GitHubWork
+    }
+
+    public let projects: [String: GitHubWork]
+    public let lists: [String: Listing]?
+
+    public init(_ event: JSONValue?, taggedProjects: Set<String> = []) {
+        var projects: [String: GitHubWork] = [:]
+        for (id, value) in WorkWire.object(event?["projects"]) ?? [:] {
+            projects[id] = GitHubWork(value, taggedAuthors: taggedProjects.contains(id))
+        }
+        self.projects = projects
+        lists = WorkWire.object(event?["lists"])?.compactMapValues { value in
+            guard let projectId = value["projectId"]?.stringValue, !projectId.isEmpty,
+                  WorkWire.tag(value["state"], ["ok", "loading", "signed_out", "unreachable", "rate_limited"]),
+                  value["error"] == nil || value["error"] == .null || WorkWire.strings(value, ["error"]),
+                  value["readAt"] == nil || value["readAt"] == .null || WorkWire.number(value["readAt"]),
+                  case .bool? = value["reading"],
+                  value["issues"]?.arrayValue?.allSatisfy(WorkWire.item) == true,
+                  value["pulls"]?.arrayValue?.allSatisfy(Self.pull) == true,
+                  value["unknown"]?.arrayValue?.allSatisfy({ WorkWire.strings($0, ["intent", "summary"]) && WorkWire.number($0["at"]) }) == true
+            else { return nil }
+            return Listing(projectId: projectId, work: GitHubWork(value, taggedAuthors: true))
+        }
+    }
+
+    private static func pull(_ row: JSONValue) -> Bool {
+        WorkWire.id(row["number"]) && WorkWire.strings(row, ["title", "url", "head", "base"]) &&
+        WorkWire.tag(row["state"], ["open", "merged", "closed"]) &&
+        (row["draft"] == .bool(true) || row["draft"] == .bool(false)) &&
+        WorkWire.tag(row["checks"], ["passing", "failing", "pending", "none"]) &&
+        row["failingChecks"]?.arrayValue?.allSatisfy { WorkWire.strings($0, ["name", "url"]) } == true &&
+        WorkWire.tag(row["mergeable"], ["yes", "no", "unknown"]) &&
+        row["findings"]?.arrayValue?.allSatisfy {
+            WorkWire.strings($0, ["agentName", "url", "text"]) &&
+            WorkWire.tag($0["verdict"], ["approve", "changes", "comment"]) && WorkWire.number($0["at"])
+        } == true &&
+        (row["openedBy"] == .null || WorkWire.id(row["openedBy"]?["conversationId"])) &&
+        (row["work"] == .null || WorkWire.id(row["work"])) && WorkWire.partial(row)
+    }
 }

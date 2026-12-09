@@ -56,6 +56,54 @@ struct TeamEventDecodingTests {
         let malformed = try decode(ConversationState.self, base + #", "lookOver":{"watcher":null},"readOnly":["lookOver",{}]}"#)
         #expect(malformed.lookOver == nil && malformed.readOnly == nil)
     }
+
+    @MainActor @Test func liveAndPagedTranscriptKeepTheSameProjectedLinksAndSafeLines() throws {
+        let session = AppSession().engine
+        let transport = TeamEventTransport()
+        session.connect(transport)
+        session.openConversation(2)
+        let live = #"[{"id":12,"kind":"tool","name":"team","isError":false,"text":"Opened","details":{"handoff":"h2","message":"m2"}},{"id":13,"kind":"marker","text":"Delivered","outsideText":true,"data":{"items":[{"kind":"team","team":{"message":"m3","kind":"report","from":"t1","handoff":null,"text":"Given here","outcome":"blocked"}}]}},{"id":14,"kind":"marker","text":"These two leads have woken each other 10 times in an hour.","data":{"loop":{"kind":"exchange","notice":"l1"}}}]"#
+        let state = #"{"busy":false,"tools":[],"queued":[],"agent":{"access":"none"},"usage":{"cost":0,"tokens":0},"context":{"used":0},"compacting":false}"#
+        transport.play("{\"event\":\"conversation\",\"id\":2,\"reset\":true,\"earlier\":4,\"more\":true,\"items\":\(live),\"state\":\(state)}")
+        let before = try #require(session.open[2]?.items)
+        let older = live.replacingOccurrences(of: #""id":12"#, with: #""id":2"#)
+            .replacingOccurrences(of: #""id":13"#, with: #""id":3"#)
+            .replacingOccurrences(of: #""id":14"#, with: #""id":4"#)
+        let withheld = #"{"id":5,"kind":"marker","text":"Visible safe line","outsideText":"true","details":{"wake":{"text":"Kept"}},"data":{"items":[{"kind":"team","team":{"message":"m4","kind":"message","from":"t1","text":"No handoff slot"}}],"loop":{"kind":"exchange","notice":false}}}"#
+        transport.play("{\"event\":\"conversation.older\",\"id\":2,\"earlier\":0,\"more\":false,\"items\":\(older.dropLast()),\(withheld)]}")
+        let after = try #require(session.open[2]?.items)
+        #expect(after.map(\.id) == [2, 3, 4, 5, 12, 13, 14])
+        #expect(before.first?.handoffLink?.handoff == "h2" && before.first?.handoffLink?.message == "m2")
+        let wake = before.first { $0.id == 13 }
+        #expect(wake?.outsideText == true && wake?.wakeLinks.first?.outcome == .blocked && wake?.wakeLinks.first?.text == "Given here")
+        #expect(before.last?.loopLink?.notice == "l1")
+        #expect(after.prefix(3).map(\.handoffLink) == before.map(\.handoffLink))
+        #expect(after.prefix(3).map(\.wakeLinks) == before.map(\.wakeLinks))
+        #expect(after.prefix(3).map(\.loopLink) == before.map(\.loopLink))
+        let line = after.first { $0.id == 5 }
+        #expect(line?.text == "Visible safe line" && line?.wakeLinks.isEmpty == true && line?.loopLink == nil && line?.outsideText == nil)
+        #expect(line?.details?["wake"]?["text"] == .string("Kept"))
+        #expect(session.lastError == nil)
+    }
+
+    @Test func projectedListsKeepNumbersScopedAndDoNotInventReadyRows() throws {
+        let a = #"{"id":1,"title":"First list","text":"","state":"open","tier":null,"takenBy":null,"notes":[],"result":null,"filedBy":{"kind":"person"},"createdAt":1,"updatedAt":2,"closedAt":null}"#
+        let b = a.replacingOccurrences(of: "First list", with: "Second list")
+        let local = try decode(JSONValue.self, "{\"lists\":{\"a\":[\(a),{\"id\":2,\"title\":\"No state\"}],\"b\":[\(b)]}}")
+        let work = WorkLists(local)
+        #expect(work.lists?["a"]?.items.map(\.title) == ["First list"])
+        #expect(work.lists?["b"]?.items.map(\.title) == ["Second list"])
+        let issue = a.dropLast() + #", "author":"outside"}"#
+        let github = try decode(JSONValue.self, """
+            {"lists":{"repo":{"projectId":"p","state":"unreachable","error":"GitHub could not be reached.","reading":false,"issues":[\(issue)],"pulls":[],"unknown":[]},
+                      "wrongReading":{"projectId":"p","state":"ok","reading":0,"issues":[],"pulls":[],"unknown":[]},
+                      "missingPulls":{"projectId":"p","state":"ok","reading":false,"issues":[],"unknown":[]}}}
+            """)
+        let lists = GitHubWorkLists(github).lists
+        #expect(lists?.count == 1 && lists?["repo"]?.projectId == "p")
+        #expect(lists?["repo"]?.work.error == "GitHub could not be reached.")
+        #expect(lists?["repo"]?.work.issues.first?.authorTag == "outside")
+    }
 }
 
 @MainActor

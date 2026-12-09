@@ -235,6 +235,23 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
     public var images: Int?
     /// What a message was sent with: its pictures and files, by name.
     public var attachments: [AttachmentNote]?
+    @TeamEventField var outsideTextMarker: TeamOutsideText? = nil
+    @TeamEventField var teamEntryData: TeamEntryData? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, text, thinking, toolCalls, stop, error, model, callId, name, isError, details, images, attachments
+        case outsideTextMarker = "outsideText"
+        case teamEntryData = "data"
+    }
+
+    /// Nil is no recorded marker, not a claim that the text is safe.
+    public var outsideText: Bool? { outsideTextMarker.map { _ in true } }
+    public var handoffLink: TeamHandoffLink? {
+        guard kind == "tool", name == "team", isError == false else { return nil }
+        return TeamHandoffLink(details)
+    }
+    public var wakeLinks: [TeamWakeLink] { kind == "marker" ? teamEntryData?.items?.map(\.team) ?? [] : [] }
+    public var loopLink: TeamLoopLink? { kind == "marker" ? teamEntryData?.loop : nil }
 }
 
 public struct PartialAnswer: Codable, Equatable, Sendable {
