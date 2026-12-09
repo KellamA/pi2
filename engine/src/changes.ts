@@ -38,6 +38,7 @@ import { Work, type WorkAction, type WorkItem, type WorkOperation } from "./work
 import { type AgentProfile, Agents, Library, runsAs } from "./state.ts";
 import { arrivedIn, arriveIn, reloadWakes } from "./wakes.ts";
 import { leadRefusal, putTeam, storedTeamIn, storedTeamOfAgentIn, TEAM_SWITCHES, type Team, type TeamSwitch, teamsOn } from "./teams.ts";
+import { TeamWork } from "./teamwork.ts";
 
 export type { Field } from "./reach.ts";
 
@@ -58,7 +59,7 @@ export type Op =
 	| { kind: "note.add"; note: ProjectNote }
 	| { kind: "note.remove"; note: ProjectNote }
 	// before or after empty ({}): the item was not there (filed, or the Undo of filing).
-	| { kind: "work.local"; id: number; action: WorkAction; before: Partial<WorkItem>; after: Partial<WorkItem> }
+	| { kind: "work.local"; id: number; action: WorkAction; before: Partial<WorkItem>; after: Partial<WorkItem>; list?: string }
 	| { kind: "work.github"; intent: string; action: WorkAction | "pull_request" | "update_pull_request" | "review" | "merge" | "send_back"; summary: string }
 	// after: one choice for every run, or one each (an Undo's); batches: the batch each run was in, and is put in.
 	| { kind: "wake.choice"; submissions: number[]; before: (string | null)[]; after: string | (string | null)[]; batches?: { before: (string | null)[]; after: (string | null)[] } }
@@ -509,21 +510,38 @@ defineOp("note.remove", {
 	widens: () => false,
 });
 
+// Retained data can still be read by reference after a list is detached, but Undo must not write it.
+async function teamWorkListForUndoIn(tx: Tx, projectId: string, list: string) {
+	if (typeof list !== "string" || !/^pi2:t-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(list)) return undefined;
+	const team = await storedTeamIn(tx, list.slice(4));
+	if (team?.projectId !== projectId || team.removedAt !== undefined || team.list !== "own") return undefined;
+	return (await tx.doc(TeamWork)).lists[list];
+}
+
 // Work kept by pi² (#467): put back as it was. For `assign`, the sub-chat started is not stopped (5.9).
 defineOp("work.local", {
 	check: async (tx, projectId, op) => {
-		const item = (await tx.doc(Work)).projects[projectId]?.items[String(op.id)];
+		const list = op.list === undefined ? (await tx.doc(Work)).projects[projectId] : await teamWorkListForUndoIn(tx, projectId, op.list);
+		if (op.list !== undefined && list === undefined) return CHANGED_SINCE;
+		const item = list?.items[String(op.id)];
 		if (Object.keys(op.before).length === 0) return item === undefined ? undefined : CHANGED_SINCE;
 		return item !== undefined && same(item, op.before) ? undefined : CHANGED_SINCE;
 	},
 	apply: async (tx, projectId, op) => {
-		const doc = await tx.doc(Work);
-		doc.projects[projectId] ??= { items: {}, next: 1 };
-		const list = doc.projects[projectId]!;
+		let list: { items: Record<string, WorkItem> };
+		if (op.list === undefined) {
+			const doc = await tx.doc(Work);
+			doc.projects[projectId] ??= { items: {}, next: 1 };
+			list = doc.projects[projectId]!;
+		} else {
+			const found = await teamWorkListForUndoIn(tx, projectId, op.list);
+			if (found === undefined) throw new Error(CHANGED_SINCE);
+			list = found;
+		}
 		if (Object.keys(op.after).length === 0) delete list.items[String(op.id)];
 		else list.items[String(op.id)] = copy(op.after) as WorkItem;
 	},
-	inverse: (op) => ({ kind: "work.local", id: op.id, action: op.action, before: copy(op.after), after: copy(op.before) }),
+	inverse: (op) => ({ kind: "work.local", id: op.id, action: op.action, before: copy(op.after), after: copy(op.before), ...(op.list === undefined ? {} : { list: op.list }) }),
 	// Work never widens reach, whatever the agent (7.1).
 	widens: () => false,
 });
@@ -551,9 +569,13 @@ const WORK_DONE: Record<WorkAction, string> = {
 export async function recordWorkChange(tx: Tx, operation: WorkOperation): Promise<number | undefined> {
 	if (operation.by.kind !== "agent") return undefined;
 	const after = copy(operation.after);
-	const op: Op = { kind: "work.local", id: after.id, action: operation.action, before: operation.before === null ? {} : copy(operation.before), after };
+	const op: Op = {
+		kind: "work.local", id: after.id, action: operation.action, before: operation.before === null ? {} : copy(operation.before), after,
+		...(operation.list === undefined ? {} : { list: operation.list }),
+	};
 	const title = after.title.replace(/\s+/g, " ");
-	const summary = `${WORK_DONE[operation.action]} work #${after.id} “${title.length > 60 ? `${title.slice(0, 59).trimEnd()}…` : title}”`;
+	const number = operation.listName === undefined ? `#${after.id}` : `${operation.listName} #${after.id}`;
+	const summary = `${WORK_DONE[operation.action]} work ${number} “${title.length > 60 ? `${title.slice(0, 59).trimEnd()}…` : title}”`;
 	const by: ChangeBy = { kind: "agent", agentId: operation.by.agentId, conversationId: operation.by.conversationId, callId: operation.callId ?? "" };
 	return (await record(tx, operation.projectId, { by, op, inverse: inverseOf(op), summary })).id;
 }

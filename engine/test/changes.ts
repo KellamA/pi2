@@ -13,7 +13,17 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ASKED_CHANGED, CHANGED_SINCE } from "../src/changes.ts";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai";
+import { createRegistry, Harness, type Tx } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { applyOp, ASKED_CHANGED, checkOp, CHANGED_SINCE, Changes, type ChangesDoc, type Op, undoIn } from "../src/changes.ts";
+import type { Host } from "../src/extensions.ts";
+import type { Engine } from "../src/features.ts";
+import { defaultProjectSettings, Projects, type Project } from "../src/projects.ts";
+import { Teams, teams, TEAM_SWITCHES, type Team } from "../src/teams.ts";
+import { localWork, TeamWork } from "../src/teamwork.ts";
+import { recordWork, Work, type WorkItem } from "../src/work.ts";
 import { EngineClient, leaveOut, standInApp, stop, testKeychain } from "./patience.ts";
 
 const home = mkdtempSync(join(tmpdir(), "pi2-changes-"));
@@ -106,6 +116,154 @@ const refused = async (promise: Promise<unknown>, message: string | RegExp) => {
 };
 /** The number at the end of a change's result: "(change 31)". */
 const changeIn = (text: string): number => Number(/\(change (\d+)\)/.exec(text)?.[1]);
+
+// List-tagged changes are not wired to a live caller. Exercise the same record/Undo transactions on a separate store.
+const undoProject: Project = { id: "p-shop", name: "Shop", folder: null, repository: null, orchestratorId: "shop", conversation: 11, earlier: [], settings: defaultProjectSettings("new"), createdAt: 1, updatedAt: 1 };
+const undoAgent = { kind: "agent", agentId: "shop", conversationId: 11 } as const;
+const undoPerson = { kind: "person" } as const;
+const undoItem: WorkItem = { id: 1, title: "Fix\n  login", text: "", state: "open", tier: null, takenBy: null, notes: [], result: null, filedBy: undoAgent, createdAt: 2, updatedAt: 2, closedAt: null };
+
+async function withWorkUndo(name: string, run: (read: Harness, commit: <T>(edit: (tx: Tx) => Promise<T>) => Promise<T>) => Promise<void>): Promise<void> {
+	const read = await Harness.open(await openNodeSqliteStorage(join(home, `${name}.sqlite`)), { registry: createRegistry(), models: createModels() }, context);
+	const commit = <T>(edit: (tx: Tx) => Promise<T>) => read.commit(edit, context);
+	try {
+		await commit(async (tx) => { (await tx.doc(Projects)).projects[undoProject.id] = undoProject; });
+		await run(read, commit);
+	} finally {
+		await read.close(context);
+	}
+}
+
+await withWorkUndo("legacy-undo", async (read, commit) => {
+	const projectId = undoProject.id;
+	const savedList = () => JSON.stringify({ projects: { [projectId]: { items: { 1: undoItem }, next: 2 } } });
+	const emptyList = () => JSON.stringify({ projects: { [projectId]: { items: {}, next: 2 } } });
+	const fileOp = { kind: "work.local", id: 1, action: "file", before: {}, after: undoItem };
+	const unfileOp = { kind: "work.local", id: 1, action: "file", before: undoItem, after: {} };
+	const id = await commit(async (tx) => {
+		(await tx.doc(Work)).projects[projectId] = { items: { 1: undoItem }, next: 2 };
+		return recordWork(tx, { projectId, action: "file", by: undoAgent, before: null, after: undoItem, callId: "old-call" });
+	});
+	assert.equal(id, 1);
+	const stored = async () => (await read.snapshot(Changes, context)) as unknown as ChangesDoc;
+	const workBytes = async () => JSON.stringify(await read.snapshot(Work, context));
+	const original = { id, at: (await stored()).projects[projectId]![0]!.at, by: { ...undoAgent, callId: "old-call" }, op: fileOp, summary: "Filed work #1 “Fix login”", inverse: unfileOp };
+	const bytes = (projects: unknown[], next: number) => JSON.stringify({ projects: { [projectId]: projects }, next });
+	assert.equal(JSON.stringify(await stored()), bytes([original], 2));
+	assert.equal(await workBytes(), savedList());
+
+	const undo = await commit((tx) => undoIn(tx, id, undoPerson, undoPerson));
+	const undoneAt = (await stored()).projects[projectId]![0]!.undone!.at;
+	const marked = { ...original, undone: { at: undoneAt, by: undoPerson, change: 2 } };
+	const reversed = { id: 2, at: undo.at, by: undoPerson, op: unfileOp, summary: `Undid: ${original.summary}`, inverse: fileOp };
+	assert.equal(JSON.stringify(await stored()), bytes([marked, reversed], 3));
+	assert.equal(await workBytes(), emptyList());
+
+	const redo = await commit((tx) => undoIn(tx, undo.id, undoPerson, undoPerson));
+	const redoneAt = (await stored()).projects[projectId]![1]!.undone!.at;
+	assert.equal(JSON.stringify(await stored()), bytes([marked, { ...reversed, undone: { at: redoneAt, by: undoPerson, change: 3 } },
+		{ id: 3, at: redo.at, by: undoPerson, op: fileOp, summary: `Undid: ${reversed.summary}`, inverse: unfileOp }], 4));
+	assert.equal(await workBytes(), savedList());
+	step("legacy work record and list bytes match before Undo, after Undo, and after redo");
+});
+
+const apiTeam = "t-00000000-0000-4000-8000-000000000001";
+const webTeam = "t-00000000-0000-4000-8000-000000000002";
+const teamList = (owner: string) => `pi2:${owner}`;
+// Discover the stored tree the same way as the SQLite teamwork fixture, without starting an engine.
+const loadUndoTeams = (read: Harness) => teams({} as Host, { harness: () => read, context: () => context, broadcast() {}, log() {} } as unknown as Engine).start!();
+async function seedUndoTeam(tx: Tx, id: string, projectId: string) {
+	const doc = await tx.doc(Teams);
+	doc.projects[projectId] ??= { teams: {}, members: {}, news: {} };
+	const team: Team = { id, projectId, above: projectId, list: "own", lead: id, conversation: null, earlier: [],
+		withoutAsking: Object.fromEntries(TEAM_SWITCHES.map((key) => [key, true])) as Team["withoutAsking"], madeBy: undoPerson, createdAt: 1, updatedAt: 1 };
+	doc.projects[projectId]!.teams[id] = team;
+}
+
+await withWorkUndo("list-undo", async (read, commit) => {
+	const projectId = undoProject.id;
+	const saved = { items: { 1: undoItem }, next: 2 };
+	const ledger = async () => ((await read.snapshot(Changes, context)) as unknown as ChangesDoc).projects[projectId]!;
+	const lists = [undefined, teamList(apiTeam), teamList(webTeam)];
+	const names = [undefined, "Api", undefined];
+	const ids = await commit(async (tx) => {
+		(await tx.doc(Work)).projects[projectId] = saved;
+		for (const team of [apiTeam, webTeam]) {
+			await seedUndoTeam(tx, team, projectId);
+			(await tx.doc(TeamWork)).lists[teamList(team)] = saved;
+		}
+		const ids: number[] = [];
+		for (const [i, list] of lists.entries()) {
+			ids.push((await recordWork(tx, { projectId, action: "file", by: undoAgent, before: null, after: undoItem, list, listName: names[i] }))!);
+		}
+		return ids;
+	});
+	await loadUndoTeams(read);
+	const summaries = (await ledger()).map(({ summary }) => summary);
+	assert.deepEqual(summaries, ["Filed work #1 “Fix login”", "Filed work Api #1 “Fix login”", "Filed work #1 “Fix login”"]);
+	for (const [i, list] of lists.entries()) {
+		const id = ids[i]!;
+		const original = (await ledger()).find((change) => change.id === id)!;
+		assert.equal(original.op.kind, "work.local");
+		assert.equal(original.op.list, list);
+		assert.deepEqual(original.inverse, { ...original.op, before: undoItem, after: {} });
+		const reads = async () => {
+			const top = (await read.snapshot(Work, context))!.projects[projectId];
+			const teams = (await read.snapshot(TeamWork, context))!.lists;
+			return [top, teams[teamList(apiTeam)], teams[teamList(webTeam)]];
+		};
+		const before = await reads();
+		const undone = await commit((tx) => undoIn(tx, id, undoPerson, undoPerson));
+		assert.deepEqual(undone.op, original.inverse);
+		assert.deepEqual(undone.inverse, original.op);
+		assert.deepEqual(await reads(), before.map((one, at) => at === i ? { items: {}, next: 2 } : one), `Undo: ${list}`);
+		const expectedRedo = [...before];
+		if (list !== undefined) {
+			const { item } = await commit((tx) => localWork.applyIn(tx, { project: undoProject, list, owner: list.slice(4) }, "file", null, undoPerson, { title: "Second" }));
+			assert.equal(item.id, 2, `number after Undo: ${list}`);
+			expectedRedo[i] = { items: { 1: undoItem, 2: item }, next: 3 };
+		}
+		const redone = await commit((tx) => undoIn(tx, undone.id, undoPerson, undoPerson));
+		assert.deepEqual(redone.op, original.op);
+		assert.deepEqual(await reads(), expectedRedo, `redo: ${list}`);
+	}
+	step("Undo and redo bind three identical #1s to their own lists; file numbers are not reused and the summary uses only the supplied name");
+});
+
+await withWorkUndo("refused-list-undo", async (read, commit) => {
+	const projectId = undoProject.id;
+	await commit((tx) => seedUndoTeam(tx, apiTeam, projectId));
+	await loadUndoTeams(read);
+	const bytes = async () => JSON.stringify(await Promise.all([read.snapshot(Work, context), read.snapshot(TeamWork, context), read.snapshot(Changes, context)]));
+	for (const reason of ["edited", "removed", "detached", "foreign", "malformed", "missing"] as const) {
+		const team = reason === "malformed" ? "t-not-a-uuid" : reason === "foreign" ? webTeam : apiTeam;
+		const owner = reason === "foreign" ? "p-elsewhere" : projectId;
+		const list = teamList(team);
+		const id = await commit(async (tx) => {
+			await seedUndoTeam(tx, team, owner);
+			const lists = (await tx.doc(TeamWork)).lists;
+			const teams = (await tx.doc(Teams)).projects[owner]!.teams;
+			if (reason === "removed") teams[team]!.removedAt = 3;
+			if (reason === "detached") teams[team]!.list = "above";
+			lists[list] = { items: { 1: reason === "edited" ? { ...undoItem, text: "Edited later" } : undoItem }, next: 2 };
+			return (await recordWork(tx, { projectId, action: "file", by: undoAgent, before: null, after: undoItem, list }))!;
+		});
+		let target = id;
+		if (reason === "missing") {
+			// Redo expects an absent item; that is not the same as an absent list.
+			target = (await commit((tx) => undoIn(tx, id, undoPerson, undoPerson))).id;
+			await commit(async (tx) => { delete (await tx.doc(TeamWork)).lists[list]; });
+		}
+		const before = await bytes();
+		const ledger = (await read.snapshot(Changes, context)) as unknown as ChangesDoc;
+		const op: Op = ledger.projects[projectId]!.find((change) => change.id === target)!.inverse!;
+		assert.equal(await commit((tx) => checkOp(tx, projectId, op)), CHANGED_SINCE, reason);
+		if (reason !== "edited") await refused(commit((tx) => applyOp(tx, projectId, op)), CHANGED_SINCE);
+		await refused(commit((tx) => undoIn(tx, target, undoPerson, undoPerson)), CHANGED_SINCE);
+		assert.equal(await bytes(), before, reason);
+		step(`Undo refuses ${reason} team work without writing`);
+	}
+});
 
 const start = () => spawn(process.execPath, [main], { env, stdio: ["ignore", "ignore", "inherit"] });
 engine = start();
