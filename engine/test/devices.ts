@@ -4413,11 +4413,31 @@ const storageRefusalFailures: string[] = [];
 		assert.equal(row().intentNoticeHanded, false);
 		await watch();
 		assert.deepEqual(notices.slice(beforeRecovery), ["Answered an approval", "Answered an approval"]);
-		written!();
-		devicesClientGone(mac);
-		await Promise.resolve();
-		await harness.commit(async () => {}, context);
-		assert.equal(row().intentNoticeHanded, true);
+		const stalled = written!;
+		let finishSecond: typeof written;
+		const secondMac: Client = { ...mac, socket: { ...mac.socket, write(line: string, done?: typeof written) {
+			const { notice } = JSON.parse(line);
+			if (notice?.kind === "widening") { assert.equal(notice.text, "Answered an approval"); finishSecond = done; }
+			return true;
+		} } };
+		await deviceRequests["devices.watch"]!({}, secondMac);
+		assert.ok(finishSecond, "an in-flight write to the first watcher does not hold up the second");
+		const commit = harness.commit.bind(harness);
+		let marks = 0;
+		harness.commit = ((...args: Parameters<typeof commit>) => { marks++; return commit(...args); }) as typeof commit;
+		try {
+			finishSecond();
+			await Promise.resolve();
+			await commit(async () => {}, context);
+			assert.equal(row().intentNoticeHanded, true);
+			stalled(); // Even a late success cannot mark the notice again.
+			await Promise.resolve();
+			assert.equal(marks, 1);
+		} finally {
+			harness.commit = commit;
+			devicesClientGone(mac);
+			devicesClientGone(secondMac);
+		}
 		await restart();
 		await watch();
 		devicesClientGone(mac);
@@ -4452,11 +4472,18 @@ const storageRefusalFailures: string[] = [];
 		await completeWidening(second, "failed", { summary: "Changed the teams preview" });
 		await completeWidening(first, "done", { summary: "Turned the teams preview on" });
 		assert.deepEqual(wideningRows().slice(-2).map(({ intentId, outcome }) => [intentId, outcome]), [[first, "done"], [second, "failed"]]);
-		await harness.commit(async (tx) => {
-			(await tx.doc(DeviceLog)).entries = Array.from({ length: 10_000 }, (_, index) => ({
-				...input, device: `other-${Math.floor(index / 2_000)}`, outcome: "asked", widens: true, logFormat: 1, action: input.summary, intentId: `fixture-${index}`,
+		const fillWithIntents = (length: number, deviceAt: (index: number) => string) => harness.commit(async (tx) => {
+			(await tx.doc(DeviceLog)).entries = Array.from({ length }, (_, index) => ({
+				...input, device: deviceAt(index), outcome: "asked", widens: true, logFormat: 1, action: input.summary, intentId: `fixture-${index}`,
 			}));
 		}, context);
+		await fillWithIntents(2_000, () => input.device);
+		await logDevice({ ...input, device: "another fixture phone", method: "conversation.pin", outcome: "done" });
+		await assert.rejects(askWidening(input), /no room for another intent/);
+		await flushDeviceLog();
+		assert.equal(wideningRows().length, 2_000, "no intent is evicted to make room at the per-device cap");
+		assert.ok(disk("pi2.deviceLog").entries.some((row: DeviceLogEntry) => row.device === "another fixture phone"), "an intent refusal doesn't drain the ordinary batch");
+		await fillWithIntents(10_000, (index) => `other-${Math.floor(index / 2_000)}`);
 		const protectedIds = () => wideningRows().map((row) => row.intentId);
 		const ids = protectedIds();
 		assert.equal((await ask("teams.setPreview", { on: true })).error, denied);

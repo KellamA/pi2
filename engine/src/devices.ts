@@ -1986,7 +1986,7 @@ const watchers = new Set<Client>();
 let window: PairingWindow | null = null;
 let closed: { why: string; at: number } | null = null;
 const recoveredNotices = new Map<string, DeviceLogEntry>();
-const recoveryWrites = new Map<string, { client: Client }>();
+const recoveryWrites = new Map<string, Set<Client>>();
 const waitingNotices: Notice[] = [];
 let wideningAt = 0;
 
@@ -2025,24 +2025,26 @@ function markNoticeHanded(id: string): void {
 }
 
 function handOverWideningNotices(): void {
-	const client = [...watchers].find((one) => !one.socket.destroyed);
-	if (client === undefined) return;
-	// devices.watch is the Mac's alone; its wire is a Node socket with write completion callbacks.
-	const socket = client.socket as { write(line: string, done: (error?: Error | null) => void): unknown };
 	for (const [id, row] of recoveredNotices) {
-		if (recoveryWrites.has(id)) continue;
-		const attempt = { client };
-		recoveryWrites.set(id, attempt);
-		const done = (error?: Error | null) => {
-			if (recoveryWrites.get(id) !== attempt) return;
-			if (error != null) return devicesClientGone(client);
-			recoveryWrites.delete(id);
-			recoveredNotices.delete(id);
-			markNoticeHanded(id);
-		};
-		try { socket.write(`${JSON.stringify(devicesEvent(wideningNotice(row.device, summarize(row.method))))}\n`, done); }
-		catch { devicesClientGone(client); }
-		if (!watchers.has(client)) return;
+		const attempted = recoveryWrites.get(id) ?? new Set<Client>();
+		recoveryWrites.set(id, attempted);
+		let line: string | undefined;
+		for (const client of watchers) {
+			if (client.socket.destroyed || attempted.has(client)) continue;
+			attempted.add(client);
+			line ??= `${JSON.stringify(devicesEvent(wideningNotice(row.device, summarize(row.method))))}\n`;
+			// devices.watch is the Mac's alone; its wire is a Node socket with write completion callbacks.
+			const socket = client.socket as { write(line: string, done: (error?: Error | null) => void): unknown };
+			const done = (error?: Error | null) => {
+				if (recoveryWrites.get(id) !== attempted || !attempted.has(client) || !watchers.has(client)) return;
+				if (error != null) return devicesClientGone(client);
+				recoveryWrites.delete(id);
+				recoveredNotices.delete(id);
+				markNoticeHanded(id);
+			};
+			try { socket.write(line, done); }
+			catch { devicesClientGone(client); }
+		}
 	}
 	while (waitingNotices.length !== 0 && announce(waitingNotices[0]!)) waitingNotices.shift();
 }
@@ -2127,9 +2129,7 @@ function wideningNotice(device: string | null, text: string): Notice {
 /** A connection that went: it is sent nothing more. */
 export function devicesClientGone(client: Client): void {
 	watchers.delete(client);
-	let retry = false;
-	for (const [id, attempt] of recoveryWrites) if (attempt.client === client) { recoveryWrites.delete(id); retry = true; }
-	if (retry) handOverWideningNotices();
+	for (const attempted of recoveryWrites.values()) attempted.delete(client);
 }
 
 /** Tells the person at the Mac: an event the app turns into a notification. */
