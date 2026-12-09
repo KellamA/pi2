@@ -36,6 +36,7 @@ export const Wakeups = defineDoc<WakeupsDoc>({
 type WakeKind = {
 	isCheck: boolean;
 	carriesOutsideText: boolean;
+	forDevice?(spec: WakeUp["spec"]): unknown;
 	check(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<void>;
 	binding(tx: Tx, spec: WakeUp["spec"], team: WakeTarget): Promise<BoundWake>;
 	/** Recheck external identity against bound.handle immediately before spawning or calling; do not substitute a handle. */
