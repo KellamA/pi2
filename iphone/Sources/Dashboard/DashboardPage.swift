@@ -16,6 +16,7 @@ struct DashboardPage: View {
             List {
                 overview
                 projectSummary
+                TeamsDashboardLine(projectID: project.id)
                 HubProjectSections(project: project, showsEmptyFinished: false)
                 DashboardPulls(project: project)
                 Section {

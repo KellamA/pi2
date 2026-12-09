@@ -54,6 +54,12 @@ enum Route: Hashable, Sendable {
     /// A project's leads in tree order, from its hub's More tab while the teams preview is on and the project has a live
     /// team (#1405, `Teams/`; docs/iphone-app.md, "Teams").
     case teams(project: String)
+    /// A lead's page (36).
+    case lead(team: String, project: String)
+    /// Make, edit or join a team, or act on a proposal (37).
+    case teamEdit(project: String, team: String?, start: TeamEditStart)
+    /// Add a wake-up or edit one by its id (37).
+    case wakeUpEdit(team: String, wakeUp: String?)
 }
 
 extension Route {
@@ -140,6 +146,9 @@ struct RouteView: View {
         case .filePreview(let conversation, let path): FilePreviewView(conversationID: conversation, path: path)
         case .outbox: OutboxView()
         case .teams(let project): TeamsView(projectID: project)
+        case .lead(let team, let project): LeadView(teamID: team, projectID: project)
+        case .teamEdit(let project, let team, let start): TeamEditView(projectID: project, teamID: team, start: start)
+        case .wakeUpEdit(let team, let wakeUp): WakeUpEditView(teamID: team, wakeUpID: wakeUp)
         }
     }
 }

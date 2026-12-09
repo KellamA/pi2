@@ -31,6 +31,7 @@ struct ConversationHeader: View {
                         .lineLimit(1)
                 }
             }
+            LeadConversationHeader(conversationID: conversationID)
             if busy {
                 ProgressView()
                     .controlSize(.small)
