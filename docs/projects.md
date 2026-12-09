@@ -691,6 +691,8 @@ type Op =
 type Field = { name: string; before: unknown; after: unknown };
 ```
 
+For `work.local`, the optional `list` names a team's pi² list (`pi2:t-…`); absent means the project's own pi² list, and old records need no rewrite. With a list name the change line names the item as `Filed work Api #3 “…”`; without one it stays `Filed work #3 “…”`.
+
 - **One validator for each.** Each operation is applied by the same function that applies the person's own request for it (`agents.save`'s checks for `agent.change`, `projects.set`'s for `project.change`, and so on), so an operation cannot do what the person's request could not.
 - **Undo** applies the inverse, after two checks: the target still exists and is still what the operation left it (each `Field`'s `after` still holds; the rule, note or agent is still there, or still removed; the work item is still in the state it was put in), and the inverse is still allowed (the project is not archived or deleted; an agent's undo is checked against [section 7](#7-reach-what-an-agent-can-only-ask-for): undoing the addition of a rule removes a rule, so an agent's undo of it becomes a request; the person's never does). If a check fails, nothing is done: "This was changed again since, so it was not undone. Change it by hand." An Undo is itself a change, recorded with its own inverse.
 - **Removing an agent through a tool** sets `removedAt`; nothing is deleted, its variables' values stay in the Keychain, and `agent.restore` puts it back whole. Deleting for good, which also removes its values from the Keychain and its name from others' `delegates`, as `agents.delete` does today, is the person's alone.

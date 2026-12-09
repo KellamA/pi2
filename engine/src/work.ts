@@ -106,7 +106,7 @@ export function replayListWork(receipt: WorkReceipt | undefined, target: WorkLis
 	return text === undefined ? undefined : { text, ...(receipt.change === undefined ? {} : { change: receipt.change }) };
 }
 
-export type WorkOperation = { projectId: string; action: WorkAction; by: Who; before: WorkItem | null; after: WorkItem; callId?: string };
+export type WorkOperation = { projectId: string; action: WorkAction; by: Who; before: WorkItem | null; after: WorkItem; callId?: string; list?: string; listName?: string };
 /** Record an agent's write in the record of changes (changes.ts), in this transaction: the change's id, or none for the person's. */
 export function recordWork(tx: Tx, operation: WorkOperation): Promise<number | undefined> {
 	return recordWorkChange(tx, operation);
