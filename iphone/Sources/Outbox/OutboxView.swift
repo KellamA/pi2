@@ -98,7 +98,17 @@ struct OutboxCard: View {
     @Binding var problem: String?
     let outbox: Outbox
 
+    enum Action: Hashable { case sendAgain, sendNow, remove }
+
+    var actions: [Action] {
+        if item.state == .alreadyTaken { return [.remove] }
+        if item.state.isSettled { return [.sendAgain, .remove] }
+        if outbox.offersSendNow(item) { return [.sendNow, .remove] }
+        return item.state == .waiting ? [.remove] : []
+    }
+
     var body: some View {
+        let actions = actions
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Label(kindTitle, systemImage: kindSymbol)
@@ -114,31 +124,30 @@ struct OutboxCard: View {
                 .lineLimit(item.kind == .message ? 6 : 2)
                 .textSelection(.enabled)
             OutboxStateLine(state: item.state, widens: item.widens)
-            if item.state.isSettled {
-                HStack(spacing: 12) {
-                    Button("Send again") { act { try outbox.sendAgain(item) } }
-                        .buttonStyle(.borderedProminent)
-                    Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
-                        .buttonStyle(.bordered)
-                }
-                .controlSize(.small)
-            } else if outbox.offersSendNow(item) {
+            if actions.contains(.sendNow) {
                 // Each put in pi²'s relay asks Face ID here (4.3's fallback), so nothing goes there unless the person asks
                 // (#1254, item 64): what is marked for the relay goes no other way, whether the Mac is away or not.
                 Text(item.mailbox == true ? Self.waitsForTheRelay : Self.waitsForYou)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+            if !actions.isEmpty {
                 HStack(spacing: 12) {
-                    Button("Send now") { act { try outbox.sendNow(item.id) } }
-                        .buttonStyle(.borderedProminent)
-                    Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
-                        .buttonStyle(.bordered)
+                    ForEach(actions, id: \.self) { action in
+                        switch action {
+                        case .sendAgain:
+                            Button("Send again") { act { try outbox.sendAgain(item) } }
+                                .buttonStyle(.borderedProminent)
+                        case .sendNow:
+                            Button("Send now") { act { try outbox.sendNow(item.id) } }
+                                .buttonStyle(.borderedProminent)
+                        case .remove:
+                            Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
+                                .buttonStyle(.bordered)
+                        }
+                    }
                 }
                 .controlSize(.small)
-            } else if item.state == .waiting {
-                Button("Remove", role: .destructive) { act { try outbox.remove(item.id) } }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
             }
         }
         .padding(14)
@@ -248,6 +257,10 @@ struct OutboxStateLine: View {
             NotSentLine(why: OutboxItem.unsaid, symbol: "questionmark.circle")
         case .notSent(let why):
             NotSentLine(why: why)
+        case .alreadyTaken:
+            Text(OutboxItem.alreadyTakenWords)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -278,12 +291,13 @@ struct OutboxLine: View {
         let notSent = outbox.notSentCount
         let notKnown = outbox.notKnownCount
         let warns = notSent > 0 || notKnown > 0 || sharesNotSent > 0
-        if waiting > 0 || inRelay > 0 || warns {
+        let hasCounts = waiting > 0 || inRelay > 0 || warns
+        if hasCounts || outbox.items.contains(where: { $0.state == .alreadyTaken }) {
             HStack(spacing: 8) {
                 Image(systemName: warns ? "exclamationmark.triangle" : "tray.and.arrow.up")
                     .foregroundStyle(warns ? .orange : .secondary)
                     .accessibilityHidden(true)
-                Text(Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent, inRelay: inRelay, notKnown: notKnown))
+                Text(hasCounts ? Self.words(waiting: waiting, notSent: notSent, sharesNotSent: sharesNotSent, inRelay: inRelay, notKnown: notKnown) : "Outbox")
                     .font(.subheadline)
                 Spacer(minLength: 0)
             }

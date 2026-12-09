@@ -180,13 +180,16 @@ struct ConversationStatus: Equatable {
             status.chips.append(Chip(id: "out-\(message.id)", kind: kind, label: label, summary: message.summary))
         }
         for item in mine {
-            let (kind, label): (Chip.Kept, String) = switch item.state {
+            let chip: (Chip.Kept, String)? = switch item.state {
             case .waiting, .sending: (.waiting, "Waiting for your Mac")
             case .inMailbox: (.inRelay, "Left in pi²’s relay for your Mac")
             case .notKnown: (.notKnown, "Can’t tell if your Mac got it")
             case .notSent: (.notSent, "Not sent")
+            case .alreadyTaken: nil
             }
-            status.chips.append(Chip(id: "kept-\(item.id)", kind: .kept(kind), label: label, summary: item.summary))
+            if let (kind, label) = chip {
+                status.chips.append(Chip(id: "kept-\(item.id)", kind: .kept(kind), label: label, summary: item.summary))
+            }
         }
         for item in state?.queued ?? [] {
             status.chips.append(Chip(id: "queued-\(item.id)", kind: .queued(submission: item.id), label: queuedLabel(item, state: state), summary: summary(of: item)))

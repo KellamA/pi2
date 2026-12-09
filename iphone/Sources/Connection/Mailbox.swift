@@ -103,7 +103,7 @@ final class PhoneMailbox {
     /// Called when what waits in the Outbox may have changed: what the connection puts in the mailbox follows it.
     var outboxChanged: (@MainActor () -> Void)?
     /// What `MailboxCourier` sealed for the items still pending, for a put again (#1254).
-    let sealed = MailboxSealed()
+    let sealed: MailboxSealed
 
     private let recordKey: @MainActor () throws -> P256.KeyAgreement.PrivateKey?
     let now: @MainActor () -> Date
@@ -113,6 +113,7 @@ final class PhoneMailbox {
     init(store: PhoneStore, outbox: Outbox, recordKey: @escaping @MainActor () throws -> P256.KeyAgreement.PrivateKey?, now: @escaping @MainActor () -> Date = { Date() }) {
         self.store = store
         self.outbox = outbox
+        sealed = MailboxSealed(writtenAt: { id in outbox.items.first { $0.id == id }?.writtenAt })
         self.recordKey = recordKey
         self.now = now
     }
@@ -253,9 +254,11 @@ final class PhoneMailbox {
                 counts.unread += 1
                 return false
             }
-            let settles = outbox.items.contains { $0.id == receipt.nonce }
+            let settles = outbox.items.contains { $0.id == receipt.nonce && ($0.state != .alreadyTaken || receipt.taken) }
             // Kept on disk before it is acknowledged: a store that cannot be written acknowledges nothing.
-            guard outbox.receipt(for: receipt.nonce, taken: receipt.taken, why: receipt.why) else { throw MailboxNotNow.notKept }
+            let saved = receipt.alreadyTaken ? outbox.alreadyTaken(receipt.nonce)
+                : outbox.receipt(for: receipt.nonce, taken: receipt.taken, why: receipt.why)
+            guard saved else { throw MailboxNotNow.notKept }
             counts.receipts += 1
             return settles
         case "state":
@@ -284,19 +287,22 @@ final class PhoneMailbox {
 }
 
 /// The Mac's receipt for an item the phone left in its mailbox (5.3; `receipt` in engine/src/remote.ts): `{ nonce,
-/// method, outcome, why? }`, the nonce being the Outbox item's id, the outcome `done`, `failed` or `refused`.
+/// method, outcome, why? }`, the nonce being the Outbox item's id. `alreadyTaken` has a null method and no `why`.
 struct MacReceipt: Equatable, Sendable {
     let nonce: String
-    /// The Mac ran it (`done`); anything else, it did not take it.
+    /// The Mac ran it (`done`).
     let taken: Bool
+    let alreadyTaken: Bool
     /// Why not, in the Mac's words.
     let why: String?
 
     init?(_ body: JSONValue) {
         guard let keys = body.keys, Set(keys).isSubset(of: ["nonce", "method", "outcome", "why"]),
               let nonce = body["nonce"]?.stringValue, ItemID(nonce) != nil,
-              let outcome = body["outcome"]?.stringValue, ["done", "failed", "refused"].contains(outcome)
+              let outcome = body["outcome"]?.stringValue, ["done", "failed", "refused", "alreadyTaken"].contains(outcome)
         else { return nil }
+        alreadyTaken = outcome == "alreadyTaken"
+        if alreadyTaken, !(Set(keys) == ["nonce", "method", "outcome"] && body["method"]?.isNull == true) { return nil }
         if let method = body["method"], method.stringValue == nil, !method.isNull { return nil }
         var why: String?
         if let given = body["why"] {
@@ -341,16 +347,18 @@ enum MailboxPadding {
 /// before `at`, ends before the Mac would refuse it as old.
 @MainActor
 final class MailboxSealed {
-    private var kept: [String: (item: Data, presenceKey: Data)] = [:]
+    private var kept: [String: (item: Data, presenceKey: Data, writtenAt: Date?)] = [:]
+    private let writtenAt: (String) -> Date?
+    init(writtenAt: @escaping (String) -> Date? = { _ in nil }) { self.writtenAt = writtenAt }
 
-    /// The item sealed before for the Outbox item `id`, when `presenceKey` signed it.
+    /// The item sealed before for `id` and `presenceKey`, unless Send again renewed its lifetime.
     func item(for id: String, presenceKey: Data) -> Data? {
-        guard let found = kept[id], found.presenceKey == presenceKey else { return nil }
+        guard let found = kept[id], found.presenceKey == presenceKey, found.writtenAt == writtenAt(id) else { return nil }
         return found.item
     }
 
     func keep(_ item: Data, for id: String, presenceKey: Data) {
-        kept[id] = (item, presenceKey)
+        kept[id] = (item, presenceKey, writtenAt(id))
     }
 
     /// Forgets what was sealed for any other item than `ids`.
