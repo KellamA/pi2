@@ -20,13 +20,17 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
-import { type DevicePath, deviceMay, type DeviceSession, devicePlacement, forgetOfferedTo, ONLY_ON_THE_MAC } from "./answers.ts";
+import { type DevicePath, DEVICE_REST_TOO_LONG, deviceConversationParams, deviceMay, type DeviceSession, devicePlacement, forgetOfferedTo, ONLY_ON_THE_MAC, REACH_HIDDEN_FROM_THE_PHONE } from "./answers.ts";
 import { AppAttestError, type AppAttestEnvironment, type AppAttestResult, verifyAttestation } from "./appattest.ts";
 import type { Client } from "./clients.ts";
-import { readFoldersAsStored } from "./reach.ts";
+import { NOT_OFFERED, TOO_MANY_PREVIEWS } from "./folders.ts";
+import { READ_FOLDER_NOT_OFFERED, readFoldersAsStored } from "./reach.ts";
+import { DEVICE_LINE_FAILED, TOO_MANY_LOGGED } from "./remote.ts";
 import { RequestError } from "./requesterror.ts";
 import { SECRET_HIDDEN, secretSpans } from "./secrets.ts";
-import { deviceSees, teamForLogLine, teamShown } from "./teams.ts";
+import { MODEL_NOT_OFFERED } from "./settingsrequests.ts";
+import { UNKNOWN_DEVICE_SUBMISSION } from "./sidechat.ts";
+import { deviceSees, PREVIEW_UNREADABLE, teamForLogLine, teamShown } from "./teams.ts";
 import { releaseEngine, testCopySuffix, testSwitch } from "./testswitches.ts";
 
 // ---- The records (3.2, 4.3, 4.4)
@@ -98,12 +102,20 @@ export const DeviceNonces = defineDoc<{ taken: Record<string, number> }>({
 	checkpointWhen: () => true,
 });
 
+const labelKinds = ["projectName", "conversationTitle", "requestedTitle", "model", "thinking", "foldersAdded", "foldersRemoved", "projectFolder", "filePath", "device", "replacedDevice"] as const;
+type LabelKind = (typeof labelKinds)[number];
+type LogLabel = { kind: LabelKind; value: string };
+
 export type DeviceLogEntry = {
 	at: number;
 	device: string;
 	path: DevicePath;
 	method: string; // or "pair", "attach", "resume", "suspend"
-	summary: string; // made by `summarize`
+	summary: string; // legacy wording, or the same as action in format 1
+	logFormat?: 1;
+	action?: string;
+	labels?: LogLabel[];
+	logTargets?: string[]; // full verified ids for repeat matching; Mac only
 	presence: boolean; // the session or item was opened under a valid presence signature
 	outcome: "done" | "refused" | "failed";
 	why?: string;
@@ -193,7 +205,8 @@ export const IPHONE_TEAM_ID: string | null = releaseEngine ? bundledTeam(join(di
 type Names = {
 	conversation: (id: number) => string | undefined;
 	project: (id: string) => string | undefined;
-	sideChat?: (id: number) => string | undefined;
+	sideChat?: (id: number) => string | undefined; // its project's id, never the side chat's title
+	needProject?: (id: string) => string | undefined;
 	/** The folders an agent may read beside its own, as stored now (#1464): what a phone's save adds or removes. */
 	readFolders?: (id: string) => readonly string[] | undefined;
 };
@@ -1177,148 +1190,152 @@ export const DEVICE_FAULT = testSwitch("PI2_DEVICE_FAULT");
  */
 export const DEVICE_FAULT_AFTER = testSwitch("PI2_DEVICE_FAULT_AFTER");
 
-/**
- * A line for the log saying what a request did (`summaryLine`), or, should that fail, the method's name alone. It never
- * throws: a device chooses every parameter it reads, and it runs before the request's own `try` (remote.ts), where a
- * throw would end the engine.
- */
-export function summarize(given: string, params: Params, admittedSideChat = false): string {
-	try {
-		return summaryLine(given, params, admittedSideChat);
-	} catch {
-		return loggedMethod(given);
-	}
-}
+const actions: Record<string, string> = {
+	pair: "Paired", attach: "Attached", resume: "Resumed", suspend: "Suspended", leave: "Unpaired itself on the phone",
+	presenceKey: "Offered a new Face ID key",
+	"devices.acceptPresenceKey": "Its new Face ID key was accepted on the Mac",
+	"devices.refusePresenceKey": "Its new Face ID key was refused on the Mac",
+	"devices.forgetSelf": "Unpaired itself", "sideChat.open": "Opened the side chat",
+	submit: "Sent a message", continue: "Continued", abort: "Stopped", withdraw: "Took back a message",
+	"conversation.create": "Started a conversation", "conversation.export": "Exported",
+	"conversation.rename": "Renamed a conversation", "conversation.delete": "Deleted",
+	"conversation.configure": "Changed settings for a conversation", "conversation.archive": "Archived a conversation",
+	"inbox.decide": "Answered an approval", "inbox.answer": "Answered a question", "needs.answer": "Answered under Needs you",
+	"agents.allowEverything": "Changed Allow everything", "agents.save": "Changed an agent's settings",
+	"settings.setAgentDefault": "Set the default model for new agents",
+	"github.merge": "Merged a pull request", "github.settle": "Marked a write", "work.act": "Acted on work",
+	"pushes.set": "Changed notifications", "pushes.follow": "Changed a Live Activity",
+	"projects.folders": "Asked for the folders offered for a new project", "projects.create": "Made a project",
+	"projects.archive": "Archived a project", "files.preview": "Showed a file",
+	"teams.setPreview": "Changed the teams preview", "teams.startFresh": "Started a fresh conversation with a team",
+};
+const sideActions: Record<string, string> = {
+	"sideChat.open": "Opened the side chat", submit: "Asked the side chat", continue: "Continued the side chat",
+	abort: "Stopped the side chat", "conversation.archive": "Put away the side chat",
+	"conversation.compact": "Summarised the side chat", "conversation.reset": "Started the side chat afresh",
+	"conversation.dismissCompactionError": "Dismissed a failed summary in the side chat",
+	"conversation.carryOn": "Carried on in the side chat", "conversation.configure": "Changed the side chats' settings",
+};
+const workVerbs: Record<string, string> = {
+	file: "Filed", take: "Took", assign: "Assigned", release: "Released", wait: "Marked waiting on", block: "Blocked",
+	resume: "Resumed", finish: "Finished", close: "Closed", reopen: "Reopened", note: "Noted", edit: "Edited", classify: "Classified",
+};
+const wholeNumber = (id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+const projectId = (id: unknown): id is string => typeof id === "string" && /^p-[0-9a-f]{6}(?:[0-9a-f]{2}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$/.test(id);
+const lastPart = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
+const fields = (value: unknown): Params => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Params : {};
 
-/**
- * A line for the log saying what a request did, by its method and parameters: the conversation or project it names, by
- * name. An issue that lets a device send a new request adds its line here (12.1). Never the text of a message, which
- * may hold anything.
- */
-function summaryLine(given: string, params: Params, admittedSideChat: boolean): string {
+export function summarize(given: string, oversized = false): string {
 	const method = loggedMethod(given);
-	if (DEVICE_FAULT !== undefined && method === DEVICE_FAULT) throw new Error("PI2_DEVICE_FAULT: the log line");
-	const title = typeof params.id === "number" ? names?.conversation(params.id) : undefined;
-	const project = typeof params.projectId === "string" && (method !== "sideChat.open" || admittedSideChat) ? names?.project(params.projectId) : undefined;
-	// A conversation not named yet has an empty title: it is left out, as one not found is.
-	const inConversation = title === undefined || title === "" ? "" : ` in “${title}”`;
-	// A `list` given to `work.*` or `github.*` (projects.md 15.6, T10; iphone.md 4.6): the line names the project and the
-	// list by their ids, "(project p-6f0c1a, list t-3f2a9c)", never the project's name; with no `list`, today's line.
-	const list = (method.startsWith("work.") || method.startsWith("github.")) && params.list !== undefined ? listNamed(params.list) : undefined;
-	const inProject =
-		list !== undefined ? ` (${params.projectId === undefined ? "" : `${projectNamed(params.projectId)}, `}${list})` : project === undefined || project === "" ? "" : ` (${project})`;
-	// Refusals at the door never look up a side chat's project. Only admitted requests get these lines.
-	if (admittedSideChat && typeof params.id === "number") {
-		const name = names?.sideChat?.(params.id);
-		const inSideProject = name ? ` (${name})` : "";
-		const sideLines: Record<string, () => string> = {
-			submit: () => `Asked the side chat${inSideProject}`,
-			continue: () => `Continued the side chat${inSideProject}`,
-			abort: () => `Stopped the side chat${inSideProject}`,
-			"conversation.archive": () => `Put away the side chat${inSideProject}`,
-			"conversation.compact": () => `Summarised the side chat${inSideProject}`,
-			"conversation.reset": () => `Started the side chat afresh${inSideProject}`,
-			"conversation.dismissCompactionError": () => `Dismissed a failed summary in the side chat${inSideProject}`,
-			"conversation.carryOn": () => {
-				const model = params.model as Params;
-				return `Carried on in the side chat${inSideProject} with ${clip(logLine(`${said(model.provider)}/${said(model.modelId)}`), 60)}`;
-			},
-			"conversation.configure": () => {
-				const model = params.model as Params | undefined;
-				const choices = [];
-				if (model !== undefined) choices.push(clip(logLine(`${said(model.provider)}/${said(model.modelId)}`), 60));
-				if (params.thinkingLevel !== undefined) choices.push(`thinking ${params.thinkingLevel === null ? "off" : said(params.thinkingLevel)}`);
-				return `Chose the side chats' model${inSideProject}${choices.length === 0 ? "" : `: ${choices.join(", ")}`}`;
-			},
-		};
-		if (Object.hasOwn(sideLines, method)) return clip(logLine(sideLines[method]!()), MAX_SUMMARY);
-	}
-	const lines: Record<string, () => string> = {
-		"sideChat.open": () => admittedSideChat ? `Opened the side chat${inProject}` : method,
-		submit: () => `Sent a message${inConversation}`,
-		continue: () => `Continued${inConversation}`,
-		abort: () => `Stopped${inConversation}`,
-		withdraw: () => `Took back a message${inConversation}`,
-		"conversation.create": () => `Started a conversation${params.confirmLimit !== undefined ? " past a limit" : ""}`,
-		"conversation.export": () => `Exported${inConversation}`,
-		"conversation.rename": () => `Renamed a conversation to “${said(params.title ?? "")}”`,
-		"conversation.delete": () => `Deleted${inConversation}`,
-		"conversation.configure": () => `Changed the settings of${inConversation || " a conversation"}`,
-		"inbox.decide": () => `Answered an approval: ${["once", "always", "rule", "deny"].includes(params.decision as string) ? String(params.decision) : "?"}`,
-		"inbox.answer": () => "Answered a question",
-		"needs.answer": () => `Answered under Needs you${inProject}`,
-		"agents.allowEverything": () => `Turned Allow everything ${params.on === true ? "on" : "off"}`,
-		"agents.save": () => `Changed an agent's settings${foldersChanged(params.agent)}`,
-		// #1363: the model by its provider and id, as the request names it; none is the model used last.
-		"settings.setAgentDefault": () => {
-			const model = typeof params.model === "object" && params.model !== null ? (params.model as Params) : null;
-			return model === null
-				? "Set the default model for new agents to the model used last"
-				: `Set the default model for new agents to ${clip(`${said(model.provider)}/${said(model.modelId)}`, 80)}`;
-		},
-		"github.merge": () => `Merged #${said(params.number)}${inProject}`,
-		"github.settle": () => `Marked a write ${params.happened === true ? "done" : "not done"}${inProject}`,
-		"work.act": () => `${clip(said(params.action ?? "Acted on"), 24)} work #${clip(said(params.id), 12)}${inProject}`,
-		"devices.forgetSelf": () => "Unpaired itself",
-		"devices.acceptPresenceKey": () => "Its new Face ID key was accepted on the Mac",
-		"devices.refusePresenceKey": () => "Its new Face ID key was refused on the Mac",
-		presenceKey: () => "Offered a new Face ID key",
-		"pushes.set": () => {
-			const switches = (["needs", "limits", "answers"] as const).filter((key) => typeof params[key] === "boolean").map((key) => `${key} ${params[key] === true ? "on" : "off"}`);
-			// Whatever the device sent: null or a string is read as an object with nothing in it.
-			const chosen = typeof params.project === "object" && params.project !== null ? (params.project as Params) : {};
-			const name = typeof chosen.id === "string" ? names?.project(chosen.id) : undefined;
-			const quieted = params.project === undefined ? [] : [`${chosen.quiet === true ? "quieted" : "unquieted"} ${name === undefined || name === "" ? "a project" : `“${name}”`}`];
-			return `Notifications: ${[...switches, ...quieted].join(", ") || "read"}`;
-		},
-		"pushes.follow": () => `${params.on === true ? "Followed" : "Stopped following"}${inProject || " a project"} in a Live Activity`,
-		// Teams (iphone.md 4.6; #1462).
-		"teams.setPreview": () => `Turned the teams preview ${params.on === true ? "on" : params.on === false ? "off" : "?"}`,
-		// A lead's Start fresh (piece 3, #1373): the team by id and its project, the project only from a team the device sees.
-		"teams.startFresh": () => {
-			// The one rule of what a device is shown of a team (`teamShown`), as its request is decided by: a team named only
-			// where its row is the device's, with its project; else by the id as sent, as an unknown one.
-			const team = typeof params.teamId === "string" ? teamForLogLine(params.teamId) : undefined;
-			const shown = team !== undefined && teamShown(team.id, team.projectId, "device");
-			return `Started a fresh conversation with team ${shown ? `${shortId(team.id)} (project ${shortId(team.projectId)})` : sentId(params.teamId)}`;
-		},
-		// #698: the folders offered for a new project, a project made from one, and a file shown on the phone, by its name.
-		"projects.folders": () => "Asked for the folders offered for a new project",
-		"projects.create": () => `Made a project ${typeof params.folder === "string" ? `from the folder “${clip(params.folder.split("/").filter(Boolean).at(-1) ?? params.folder, 60)}”` : "with no folder"}${params.template != null ? " and a copy of a template" : ""}`,
-		"files.preview": () => `Showed the file “${previewedPath(params.path)}”${inConversation}`,
-		pair: () => "Paired",
-		attach: () => "Attached",
-		resume: () => "Resumed",
-		suspend: () => "Suspended",
-		leave: () => "Unpaired itself on the phone",
-	};
-	// With a list, the line a request with none falls back to names no conversation: the list is what it is about.
-	return clip(logLine(lines[method]?.() ?? `${method}${list === undefined ? inConversation : ""}${inProject}`), MAX_SUMMARY);
+	return oversized ? `${method}: refused for the text it carries` : actions[method] ?? method;
 }
 
-/**
- * What a phone's save of an agent adds to or removes from the folders it may read (#1464), against the list stored as
- * the line is made, before the handler: ": folders it may read, added “docs”, removed “old”", each folder by its last
- * name alone, as `projects.create`'s line names one (iphone.md 4.4), never more of its path than `projects.folders`
- * sends a phone, and only as masked as the phone was sent it: so what groups a device's entries in its own log is only
- * what that device sent or was sent. Nothing when the save carries no list, or the same folders.
- */
-function foldersChanged(agent: unknown): string {
-	if (typeof agent !== "object" || agent === null || Array.isArray(agent)) return "";
-	const { id, readFolders: wanted } = agent as Params;
-	if (!Array.isArray(wanted)) return "";
-	const stored = typeof id === "string" ? (names?.readFolders?.(id) ?? []) : [];
-	// A folder the phone was shown masked, sent back so, is the one stored (reach.ts, `readFoldersAsStored`).
+type LogWords = Pick<DeviceLogEntry, "summary" | "labels" | "logTargets">;
+const logValue = (value: string, tail = false): string => {
+	if (value.length <= 120) return value;
+	return tail ? `…${value.slice(-119).replace(/^\p{Cs}/u, "")}` : `${value.slice(0, 119).replace(/\p{Cs}$/u, "")}…`;
+};
+function logLabel(kind: LabelKind, value: unknown, show: (text: string) => string = (text) => text): LogLabel | undefined {
+	if (typeof value !== "string") return undefined;
+	const shown = logValue(logLine(show(logLine(value))), kind === "filePath");
+	return shown === "" ? undefined : { kind, value: shown };
+}
+
+/** Snapshot an admitted request before it changes its target. Only a successful handler publishes these details. */
+export function describeDeviceAction(given: string, params: Params, side = false, withdrawnFrom?: number): LogWords {
+	const method = loggedMethod(given);
+	const generic = summarize(method);
+	try {
+		const labels: LogLabel[] = [];
+		const logTargets: string[] = [];
+		const add = (entry: LogLabel | undefined) => { if (entry !== undefined) labels.push(entry); };
+		const work = method.startsWith("work.") || method.startsWith("github.");
+		const list = work && typeof params.list === "string" ? params.list : undefined;
+		const id = params.id;
+		const project = side && method !== "sideChat.open" ? (wholeNumber(id) ? names?.sideChat?.(id) : undefined)
+			: method === "projects.archive" || method === "projects.set" || method === "projects.startFresh" ? id
+				: method === "pushes.set" ? fields(params.project).id : method === "needs.answer" ? (typeof id === "string" ? names?.needProject?.(id) : undefined)
+					: work || ["projects.rules.add", "projects.addAgent", "sideChat.open", "pushes.follow"].includes(method) ? params.projectId : undefined;
+		const name = projectId(project) ? names?.project(project) : undefined;
+		const p = name === undefined ? "" : ` in project ${shortId(project as string)}`;
+		if (name !== undefined) {
+			logTargets.push(project as string);
+			if (list === undefined) add(logLabel("projectName", name));
+		}
+		const conversation = side ? undefined : method === "withdraw" ? withdrawnFrom : id;
+		const title = (method === "withdraw" || deviceConversationParams(method)?.includes("id")) && wholeNumber(conversation) ? names?.conversation(conversation) : undefined;
+		const c = title === undefined ? "" : ` conversation #${conversation}`;
+		if (title !== undefined) {
+			logTargets.push(String(conversation));
+			if (method !== "conversation.rename") add(logLabel("conversationTitle", title));
+		}
+		const model = fields(params.model);
+		const addModel = () => {
+			if (typeof model.provider === "string" && typeof model.modelId === "string") add(logLabel("model", `${logLine(model.provider)}/${logLine(model.modelId)}`));
+		};
+		let summary = generic;
+		if (side && Object.hasOwn(sideActions, method) && p !== "") {
+			summary = sideActions[method] + p;
+			if (method === "conversation.carryOn" || method === "conversation.configure") addModel();
+			if (method === "conversation.configure") add(logLabel("thinking", params.thinkingLevel === null ? "off" : params.thinkingLevel));
+		} else switch (method) {
+			case "submit": case "withdraw": summary += c && ` in${c}`; break;
+			case "continue": case "abort": case "conversation.export": case "conversation.delete": summary += c; break;
+			case "conversation.configure": if (c) summary = `Changed settings for${c}`; break;
+			case "conversation.archive": if (c) summary = `Archived${c}`; break;
+			case "conversation.rename": if (c) { summary = `Renamed${c}`; add(logLabel("requestedTitle", params.title)); } break;
+			case "files.preview": if (c) { summary += ` in${c}`; add(logLabel("filePath", params.path, previewedPath)); } break;
+			case "conversation.create": if (params.confirmLimit !== undefined) summary += " past a limit"; break;
+			case "inbox.decide": if (["once", "always", "rule", "deny"].includes(params.decision as string)) summary += `: ${params.decision}`; break;
+			case "agents.allowEverything": summary = `Turned Allow everything ${params.on === true ? "on" : "off"}`; break;
+			case "agents.save": {
+				const agent = fields(params.agent);
+				const stored = typeof agent.id === "string" ? names?.readFolders?.(agent.id) : undefined;
+				// These records don't attest which characters were generated rather than taken from a name.
+				if (stored !== undefined) for (const entry of foldersChanged(stored, agent.readFolders)) add(entry);
+				break;
+			}
+			case "settings.setAgentDefault": if (params.model === null) summary += " to the model used last"; else addModel(); break;
+			case "projects.archive": if (p) summary = `Archived project ${shortId(project as string)}`; break;
+			case "needs.answer": summary += p; break;
+			case "github.merge": if (p && wholeNumber(params.number)) summary = `Merged pull request #${params.number}${p}`; break;
+			case "github.settle": if (p) summary += ` ${params.happened === true ? "done" : "not done"}${p}`; break;
+			case "work.act": if (p && wholeNumber(id) && typeof params.action === "string" && Object.hasOwn(workVerbs, params.action)) summary = `${workVerbs[params.action]} work #${id}${p}`; break;
+			case "pushes.set": {
+				const switches = (["needs", "limits", "answers"] as const).filter((key) => typeof params[key] === "boolean").map((key) => `${key} ${params[key] === true ? "on" : "off"}`);
+				if (p) switches.push(`${fields(params.project).quiet === true ? "quieted" : "unquieted"} project ${shortId(project as string)}`);
+				if (switches.length) summary = `Notifications: ${switches.join(", ")}`;
+				break;
+			}
+			case "pushes.follow": if (p) summary = `${params.on === true ? "Followed" : "Stopped following"} project ${shortId(project as string)} in a Live Activity`; break;
+			case "projects.create": add(logLabel("projectFolder", params.folder, lastPart)); if (params.template != null) summary += " with a copy of a template"; break;
+			case "teams.setPreview": summary = `Turned the teams preview ${params.on === true ? "on" : params.on === false ? "off" : "?"}`; break;
+			case "teams.startFresh": {
+				const team = typeof params.teamId === "string" ? teamForLogLine(params.teamId) : undefined;
+				if (team !== undefined && teamShown(team.id, team.projectId, "device")) summary = `Started a fresh conversation with team ${shortId(team.id)} (project ${shortId(team.projectId)})`;
+				break;
+			}
+			default: summary += c ? ` in${c}` : p;
+		}
+		if (list !== undefined && deviceSees({ list })) {
+			const verified = /^gh:[\w.-]+\/[\w.-]+$/.test(list) ? list.slice(3) : /^pi2:[pt]-[0-9a-f-]{6,36}$/.test(list) ? shortId(list.slice(4)) : "";
+			if (verified) { summary += ` (list ${verified})`; logTargets.push(list); }
+		}
+		return { summary, ...(labels.length ? { labels: labels.slice(0, 4) } : {}), ...(logTargets.length ? { logTargets } : {}) };
+	} catch {
+		return { summary: generic };
+	}
+}
+
+function foldersChanged(stored: readonly string[], wanted: unknown): LogLabel[] {
+	if (!Array.isArray(wanted)) return [];
 	const given = readFoldersAsStored(stored, wanted.filter((path): path is string => typeof path === "string"), maskKeys);
-	// Masked whole first, as the phone was sent it, then its last part taken and cut, so that no part of a key a mask
-	// hides is left by the cut (#1464's security read); the line is cleaned and masked again and cut whole below.
-	const lastPart = (path: string) => {
-		const masked = maskKeys(path);
-		return clip(masked.split("/").filter(Boolean).at(-1) ?? masked, 60);
+	const changed = (paths: readonly string[], other: readonly string[], kind: LabelKind): LogLabel[] => {
+		const names = paths.filter((path) => !other.includes(path)).map((path) => lastPart(logLine(path))).filter(Boolean);
+		const label = logLabel(kind, names.join(", "));
+		return label === undefined ? [] : [label];
 	};
-	const named = (verb: string, paths: string[]) => (paths.length === 0 ? [] : [`${verb} ${paths.map((path) => `“${lastPart(path)}”`).join(", ")}`]);
-	const parts = [...named("added", given.filter((path) => !stored.includes(path))), ...named("removed", stored.filter((path) => !given.includes(path)))];
-	return parts.length === 0 ? "" : `: folders it may read, ${parts.join(", ")}`;
+	return [...changed(given, stored, "foldersAdded"), ...changed(stored, given, "foldersRemoved")];
 }
 
 // ---- How the lines teams add name what they name (iphone.md 4.6, projects.md 15.9 "Names too"; #1462)
@@ -1535,8 +1552,7 @@ function previewedPath(path: unknown): string {
 		if (name === ".." && names.length > 0 && names.at(-1) !== "..") names.pop();
 		else names.push(name);
 	}
-	const shown = `${text.startsWith("/") ? "/" : ""}${names.join("/")}`;
-	return shown.length <= 120 ? shown : `…${shown.slice(shown.length - 119)}`;
+	return `${text.startsWith("/") ? "/" : ""}${names.join("/")}`;
 }
 
 /** At most `max` characters of `text`, with an ellipsis where it was cut. */
@@ -1585,20 +1601,18 @@ const COALESCE_MS = 60_000;
 
 /**
  * What makes a refusal or a failure one with another, for the log's merging (#997): the device, the path, the method,
- * the outcome and the summary as stored (cleaned and masked), so that only the same request about the same thing (the
- * same file, the same title, the same conversation) merges and a merged entry never reads as tries of something the
- * phone did not ask for (#1015's security read); and for a refusal the words of its why before the first number in
- * them. A refusal's words are the engine's own sentences, and one that carries a size (#924, #940: "this one has
- * 1.2 MB", "… 20,001 characters") is the same refusal whatever the size; a failure's are its handler's, which can
- * repeat what the phone sent, so such failures of one request about one thing are alike whatever they say. The fixed
- * storage and GitHub/Work reasons stay distinct: a refusal before a write and a failure after it must not share a reason.
- * What was done is never merged. Requests about other things are not merged: the split of a device's share bounds them.
+ * the outcome and the stored action, format, verified targets, labels and reason. Only approved reasons distinguish
+ * entries; two rows with no stored reason can merge. Done rows and rows with lossy labels are never merged.
  */
+function logIdentity(entry: DeviceLogEntry): string {
+	return JSON.stringify([entry.device, entry.path, entry.method, entry.outcome, entry.summary, entry.logFormat, entry.logTargets, entry.labels]);
+}
 function mergedBy(entry: DeviceLogEntry): string | undefined {
-	if (entry.outcome === "done") return undefined;
-	const why = entry.why ?? "";
-	const kind = entry.outcome === "failed" ? (fixedFailureWhy(entry.method, why) ? why : null) : why.replace(/[0-9][\s\S]*$/, "");
-	return JSON.stringify([entry.device, entry.path, entry.method, entry.outcome, entry.summary, kind]);
+	if (entry.outcome === "done" || entry.labels?.some(({ value }) => value.includes("…") || value.includes(KEY_HIDDEN) || value.includes(SECRET_HIDDEN))) return undefined;
+	return JSON.stringify([logIdentity(entry), entry.why]);
+}
+function sameRepeat(entry: DeviceLogEntry, other: DeviceLogEntry): boolean {
+	return entry.at === other.at && entry.why === other.why && logIdentity(entry) === logIdentity(other);
 }
 
 /** How long new entries wait in memory before they are written together. */
@@ -1642,7 +1656,7 @@ async function writePending(alongside?: (doc: DevicesState) => void): Promise<vo
 		if (alongside !== undefined) alongside(await tx.doc(Devices));
 		const doc = await tx.doc(DeviceLog);
 		for (const { entry, more, lastAt } of counts) {
-			const stored = doc.entries.findLast((one) => one.at === entry.at && one.device === entry.device && one.path === entry.path && one.method === entry.method && one.summary === entry.summary && one.why === entry.why && one.outcome === entry.outcome);
+			const stored = doc.entries.findLast((one) => sameRepeat(one, entry));
 			if (stored === undefined) continue;
 			stored.count = (stored.count ?? 1) + more;
 			stored.lastAt = lastAt;
@@ -1716,8 +1730,18 @@ export async function logDevice(entry: Omit<DeviceLogEntry, "at"> & { at?: numbe
 	if (unreadable !== null) return;
 	const at = entry.at ?? Date.now();
 	const method = loggedMethod(entry.method);
-	const why = entry.why === undefined ? undefined : clip(logLine(entry.why), MAX_WHY);
-	const made: DeviceLogEntry = { ...entry, at, method, summary: clip(logLine(entry.summary), MAX_SUMMARY), ...(why === undefined ? {} : { why }) };
+	const { labels: given, why: reason, ...rest } = entry;
+	const why = reason === undefined ? undefined
+		: entry.outcome === "done" ? clip(logLine(reason), MAX_WHY) : auditReason(reason);
+	const labels: LogLabel[] = [];
+	for (const label of given ?? []) {
+		if (!labelKinds.includes(label?.kind)) continue;
+		const cleaned = logLabel(label.kind, label.value);
+		if (cleaned !== undefined) labels.push(cleaned);
+		if (labels.length === 4) break;
+	}
+	const action = clip(logLine(entry.summary), MAX_SUMMARY);
+	const made: DeviceLogEntry = { ...rest, at, method, logFormat: 1, action, summary: action, ...(labels.length === 0 ? {} : { labels }), ...(why === undefined ? {} : { why }) };
 	const key = mergedBy(made);
 	const known = key === undefined ? undefined : refusalsMade.get(key);
 	if (known !== undefined && at - known.entry.at < COALESCE_MS) {
@@ -1763,7 +1787,7 @@ async function logEntries(device: string | null, before: number | undefined, cou
 	const stored = ((await harness.snapshot(DeviceLog, context))?.entries ?? []).map((entry) => ({ ...entry }));
 	for (const one of [...refusalsMade.values(), ...refusalsOwed]) {
 		if (one.more === 0) continue;
-		const entry = stored.findLast((e) => e.at === one.entry.at && e.device === one.entry.device && e.path === one.entry.path && e.method === one.entry.method && e.summary === one.entry.summary && e.why === one.entry.why && e.outcome === one.entry.outcome);
+		const entry = stored.findLast((e) => sameRepeat(e, one.entry));
 		if (entry === undefined) continue;
 		entry.count = (entry.count ?? 1) + one.more;
 		entry.lastAt = one.lastAt;
@@ -1824,18 +1848,33 @@ export const GITHUB_TROUBLE = {
 
 export const GITHUB_LIST_ROWS: ReadonlySet<string> = new Set(["github.refresh", "work.list"]);
 export const GITHUB_CHANGE_ROWS: ReadonlySet<string> = new Set(["github.attach", "github.merge", "github.sendBack", "work.create", "work.act"]);
-const GITHUB_FIXED_REASONS: ReadonlySet<string> = new Set(Object.values(GITHUB_TROUBLE));
 
 function hasGithubLogWhy(method: string): boolean {
 	return GITHUB_CHANGE_ROWS.has(method) || GITHUB_LIST_ROWS.has(method) || method === "github.diff" || method === "github.show" || method === "github.settle";
 }
 
-function fixedFailureWhy(method: string, why: string): boolean {
-	return why === STORAGE_COMMIT_FAILED || (hasGithubLogWhy(method) && GITHUB_FIXED_REASONS.has(why));
+// These refusals quote what the phone sent; the RPC keeps that text, the audit record does not.
+const UNKNOWN_KINDS = ["list", "team", "project", "conversation", "agent", "model", "work item", "method"];
+const UNKNOWN_SENT = new RegExp(`^(Unknown (?:${UNKNOWN_KINDS.join("|")})):[\\s\\S]*$`);
+const UNKNOWN_WORDS = UNKNOWN_KINDS.map((kind) => `Unknown ${kind}.`);
+let auditReasons: ReadonlySet<string> | undefined;
+function auditReason(reason: string): string | undefined {
+	// Built at first write: several sources of these words themselves use the devices' log.
+	auditReasons ??= new Set([
+		ONLY_ON_THE_MAC, STORAGE_COMMIT_FAILED, ...Object.values(GITHUB_TROUBLE), ...UNKNOWN_WORDS,
+		"No such device is paired with this Mac.", "Reach from an iPhone is off on this Mac.", "This device is suspended. Resume it on the Mac's Devices page.",
+		"The item's presence signature is not the presence key's.", PRESENCE_BY_NEITHER_KEY, PRESENCE_NOT_THE_KEYS, PRESENCE_KEY_WAITS, PRESENCE_KEY_ALREADY_WAITS,
+		UNKNOWN_DEVICE_SUBMISSION, TOO_MANY_LOGGED, PREVIEW_UNREADABLE, MODEL_NOT_OFFERED, READ_FOLDER_NOT_OFFERED, DEVICE_LINE_FAILED,
+		REACH_HIDDEN_FROM_THE_PHONE, DEVICE_REST_TOO_LONG, TOO_MANY_PREVIEWS, NOT_OFFERED, "That conversation is not open",
+		"Start Fresh from a phone needs the conversation and the lead it showed you.",
+	]);
+	const fixed = reason.replace(UNKNOWN_SENT, "$1.");
+	return auditReasons.has(fixed) ? fixed : undefined;
 }
 
 function githubLogWhy(method: string, why: string): string {
-	return !hasGithubLogWhy(method) || fixedFailureWhy(method, why) ? why : "Look on the Mac for why.";
+	return !hasGithubLogWhy(method) || why === STORAGE_COMMIT_FAILED || UNKNOWN_WORDS.includes(why) || Object.values(GITHUB_TROUBLE).some((fixed) => fixed === why)
+		? why : "Look on the Mac for why.";
 }
 
 /**
@@ -1850,13 +1889,13 @@ export function toldTheDevice(entries: DeviceLogEntry[]): DeviceLogEntry[] {
 	const shown: DeviceLogEntry[] = [];
 	for (const entry of entries) {
 		if (!shownToTheDevice(entry)) continue;
-		if (LOG_OWN.has(entry.method) && entry.method !== "unknown") {
-			const { why: _, ...rest } = entry;
-			shown.push({ ...rest, summary: summarize(entry.method, {}) });
-		} else {
-			const { why, ...rest } = entry;
-			shown.push({ ...rest, summary: loggedMethod(entry.method), ...(why === undefined ? {} : { why: entry.outcome === "failed" ? githubLogWhy(entry.method, why) : why }) });
-		}
+		const { at, device, path, method, presence, outcome, why, count, lastAt, widens, logFormat, action, labels } = entry;
+		const own = LOG_OWN.has(method) && method !== "unknown";
+		shown.push({ at, device, path, method, presence, outcome, summary: own ? summarize(method) : loggedMethod(method),
+			...(count === undefined ? {} : { count }), ...(lastAt === undefined ? {} : { lastAt }), ...(widens === undefined ? {} : { widens }),
+			...(own || why === undefined ? {} : { why: outcome === "failed" ? githubLogWhy(method, why) : why }),
+			...(logFormat === 1 && typeof action === "string" ? { logFormat, action, ...(outcome !== "done" || labels === undefined ? {} : { labels: labels.map(({ kind, value }) => ({ kind, value })) }) } : {}),
+		});
 	}
 	return shown;
 }
@@ -2438,8 +2477,9 @@ export async function pairUnkept(id: unknown): Promise<void> {
 	// Which phone, by its name as shown (the record is gone, so the Devices page cannot name it), and the device it
 	// replaced, which stays revoked.
 	const replaced = last.replaced === null ? undefined : state.devices.find((one) => one.id === last.replaced);
-	const summary = `Pairing of “${device.name}” taken back${replaced === undefined ? "" : `; it had replaced “${replaced.name}”, which stays revoked`}`;
-	await logDevice({ device: device.id, path: last.path, method: "pair", summary, presence: false, outcome: "failed", why: "pi² Remote could not keep the pairing on this Mac." }, true);
+	const summary = `Took back pairing for device ${device.id}${replaced === undefined ? "" : `; replaced device ${replaced.id} stays revoked`}`;
+	const labels = [logLabel("device", device.name), logLabel("replacedDevice", replaced?.name)].filter((label) => label !== undefined);
+	await logDevice({ device: device.id, path: last.path, method: "pair", summary, labels, presence: false, outcome: "failed", why: "pi² Remote could not keep the pairing on this Mac." }, true);
 	announce();
 }
 
@@ -2631,7 +2671,7 @@ async function pairConfirm(params: Params): Promise<{ device: string }> {
 		device: { id: device.id, deviceKey: device.deviceKey, presenceKey: device.presenceKey, channelKey: device.channelKey, recordKey: device.recordKey, attestKeyId: device.attestKeyId === "" ? null : device.attestKeyId },
 		paired: { device: device.id, pairing: state.pairing, name: macName(), addresses },
 	});
-	await logDevice({ device: device.id, path: claim.path, method: "pair", summary: summarize("pair", {}), presence: false, outcome: "done" }, true);
+	await logDevice({ device: device.id, path: claim.path, method: "pair", summary: summarize("pair"), presence: false, outcome: "done" }, true);
 	// pi² Remote may have taken it back meanwhile (`pairUnkept`).
 	if (pairedDevice(device.id) !== undefined) notify("paired", device.id, `${device.name} was paired with this Mac.`);
 	return { device: device.id };
@@ -2885,7 +2925,7 @@ export async function deviceLeft(params: Params): Promise<{ revoked: boolean }> 
 	}
 	log("devices: a phone unpaired itself: its leave, signed by its device key and passed on by the relay, was checked, and the device revoked");
 	// The device is revoked whatever the log's write does: a failure to write it is said in engine.log, not to pi² Remote.
-	await logDevice({ device: record.id, path: "relay", method: "leave", summary: summarize("leave", {}), presence: false, outcome: "done" }, true).catch((error) =>
+	await logDevice({ device: record.id, path: "relay", method: "leave", summary: summarize("leave"), presence: false, outcome: "done" }, true).catch((error) =>
 		log("devices: the log could not be written:", error instanceof Error ? error.message : error),
 	);
 	return { revoked: true };
@@ -2930,18 +2970,18 @@ const failures = new Map<string, number[]>();
  * counting, then logged. Only what the device key proved is the device's can count: a stranger who signs with a key of
  * its own, or none, neither suspends the real device nor writes its log.
  */
-async function refused(device: Device, path: DevicePath, method: string, why: string, params: Params = {}): Promise<void> {
+async function refused(device: Device, path: DevicePath, method: string, why: string): Promise<void> {
 	const now = Date.now();
 	const recent = [...(failures.get(device.id) ?? []), now].filter((at) => now - at < SUSPEND_WITHIN);
 	failures.set(device.id, recent);
-	await refusedUncounted(device, path, method, why, params);
+	await refusedUncounted(device, path, method, why);
 	if (recent.length >= SUSPEND_AFTER && device.suspendedAt === null) await suspend(device, path);
 }
 
 /** A refusal of something the device key signed, logged and not counted towards the device's suspension. */
-async function refusedUncounted(device: Device, path: DevicePath, method: string, why: string, params: Params = {}): Promise<void> {
+async function refusedUncounted(device: Device, path: DevicePath, method: string, why: string): Promise<void> {
 	try {
-		await logDevice({ device: device.id, path, method, summary: summarize(method, params), presence: false, outcome: "refused", why });
+		await logDevice({ device: device.id, path, method, summary: summarize(method), presence: false, outcome: "refused", why });
 	} catch (error) {
 		log("devices: the log could not be written:", error instanceof Error ? error.message : error);
 	}
@@ -2965,7 +3005,7 @@ async function suspend(device: Device, path: DevicePath): Promise<void> {
 	if (unreadable !== null) throw new Error(unreadable);
 	const why = `${SUSPEND_AFTER} refused presence signatures or attaches in ten minutes`;
 	const at = Date.now();
-	await logDevice({ at, device: device.id, path, method: "suspend", summary: summarize("suspend", {}), presence: false, outcome: "done", why });
+	await logDevice({ at, device: device.id, path, method: "suspend", summary: summarize("suspend"), presence: false, outcome: "done", why });
 	await flushDeviceLog((doc) => {
 		for (const one of doc.devices) if (one.id === device.id && one.revokedAt === null) one.suspendedAt = at;
 	});
@@ -3089,7 +3129,7 @@ export function attachHolds(attached: Pick<Attached, "device" | "presenceKey">):
 /** An attach or resume taken, in the log (4.4). */
 export async function attachTaken(device: string, path: DevicePath, resumed: boolean): Promise<void> {
 	const method = resumed ? "resume" : "attach";
-	await logDevice({ device, path, method, summary: summarize(method, {}), presence: true, outcome: "done" });
+	await logDevice({ device, path, method, summary: summarize(method), presence: true, outcome: "done" });
 }
 
 // ---- A new Face ID key (3.2, 4.3, 4.4; #786)
@@ -3114,7 +3154,8 @@ async function changeLogged(edit: (doc: DevicesState) => boolean, entry: Omit<De
 	let changed = false;
 	await harness.commit(async (tx) => {
 		changed = edit(await tx.doc(Devices));
-		if (changed) (await tx.doc(DeviceLog)).entries.push({ ...entry, at: Date.now(), summary: summarize(entry.method, {}), presence: false, outcome: "done" });
+		const action = summarize(entry.method);
+		if (changed) (await tx.doc(DeviceLog)).entries.push({ ...entry, at: Date.now(), summary: action, logFormat: 1, action, presence: false, outcome: "done" });
 	}, context);
 	state = (await harness.snapshot(Devices, context)) ?? state;
 	announce();
@@ -3301,7 +3342,7 @@ export async function checkRequestItem(device: string, item: unknown, approvals:
 	// From here on the device key proved the item is the device's own.
 	const refuse = async (why: string, method = requestLogged(String(request.method))): Promise<never> => {
 		try {
-			await logDevice({ device, path: "mailbox", method, summary: summarize(method, request.params as Params), presence: false, outcome: "refused", why });
+			await logDevice({ device, path: "mailbox", method, summary: summarize(method), presence: false, outcome: "refused", why });
 		} catch (error) {
 			log("devices: the log could not be written:", error instanceof Error ? error.message : error);
 		}

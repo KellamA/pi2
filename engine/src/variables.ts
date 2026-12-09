@@ -69,6 +69,8 @@ export function variableValue(value: unknown): string {
 export const withValue = (list: readonly AgentVariable[], name: string): AgentVariable[] =>
 	list.some((variable) => variable.name === name) ? list.map((variable) => (variable.name === name ? { name, set: true } : variable)) : [...list, { name, set: true }];
 
+export type VariableObjects = Pick<KeychainObjects, "read" | "write" | "delete" | "exclusive">;
+
 /**
  * The values of variables in the Keychain, one item to an owner (an agent, an MCP server) named by its account, each
  * read once and then kept in memory, so that what starts a command or a server does not ask the Keychain each time.
@@ -76,10 +78,10 @@ export const withValue = (list: readonly AgentVariable[], name: string): AgentVa
  * moment it is read or given.
  */
 export class VariableValues {
-	readonly #keychain: KeychainObjects;
+	readonly #keychain: VariableObjects;
 	readonly #known = new Map<string, Record<string, string>>();
 
-	constructor(keychain = new KeychainObjects()) {
+	constructor(keychain: VariableObjects = new KeychainObjects()) {
 		this.#keychain = keychain;
 	}
 
