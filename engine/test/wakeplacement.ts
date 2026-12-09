@@ -853,7 +853,6 @@ for (const receipt of [false, true]) await fixture(async (store) => {
 await fixture(async (store) => {
 	const { commit } = store;
 	const f = await placement(store, true, Date.now(), () => true);
-	const counts = () => commit((tx) => leadCountsIn(tx, Date.now()));
 	await commit(async (tx) => {
 		(await tx.doc(Projects)).projects[projectId]!.settings.limits.dailySpend = 11;
 		await arriveIn(tx, f.current, item("automatic", "wakeup"));
@@ -865,13 +864,16 @@ await fixture(async (store) => {
 		{ kind: "wakeup", ref: "automatic", label: "automatic", ended: "arrived" },
 		{ kind: "answer", ref: "person", label: "person", ended: "arrived" },
 	] });
+	// The store captured its clock before placement froze Date.now(). Read at the committed wake's own time.
+	const now = entry.model![0]!.timestamp;
+	const counts = () => commit((tx) => leadCountsIn(tx, now));
 	assert.deepEqual((await counts())?.[f.current], { thisHour: 1, today: 1 });
-	assert.equal(await commit(async (tx) => wokenThisHour("automatic", (await wakePlacementsIn(tx, f.current))!, Date.now())), 1);
+	assert.equal(await commit(async (tx) => wokenThisHour("automatic", (await wakePlacementsIn(tx, f.current, now))!, now)), 1);
 	const { conversation: fresh } = await f.fresh.handlers!["teams.startFresh"]!({ teamId: team }, undefined as never) as { conversation: number };
 	await store.restart();
 	assert.deepEqual((await counts())?.[fresh], { thisHour: 1, today: 0 }, "Start fresh inherits cap stamps, not the day");
 	assert.ok(!Object.hasOwn((await counts())!, f.current));
-	assert.equal(await commit(async (tx) => wokenThisHour("automatic", (await wakePlacementsIn(tx, fresh))!, Date.now())), 0);
+	assert.equal(await commit(async (tx) => wokenThisHour("automatic", (await wakePlacementsIn(tx, fresh, now))!, now)), 0);
 }, "mixed gated wake counts and Start fresh", { checkQueuedInput: queuedWakeGate });
 
 for (const gated of [false, true]) await fixture(async ({ commit, read, ...store }) => {

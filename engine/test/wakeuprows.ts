@@ -26,9 +26,11 @@ assert.deepEqual(wakeUpRowFor(workWake, mac, 0)?.spec, workWake.spec);
 assert.ok(!Object.hasOwn(wakeUpRowFor(commandWake, device, 0)!, "spec"), "no projection yet: don't send the spec at all");
 
 defineWakeKind("command", { ...registration, forDevice: (spec) => ({ when: spec.when, variableCount: 1, command, path }) });
-defineWakeKind("tool", { ...registration, forDevice: (spec) => ({ server: "Configured name", tool: spec.tool, wakeForExisting: true,
+let toolProjection: (() => unknown) | undefined;
+let eventProjection: unknown;
+defineWakeKind("tool", { ...registration, forDevice: (spec) => toolProjection ? toolProjection() : ({ server: "Configured name", tool: spec.tool, wakeForExisting: true,
 	argumentCount: 1, endpoint, arguments: { arg }, serverId: "internal-id" }) });
-defineWakeKind("work", { ...registration, forDevice: (spec) => ({ list: spec.projectedList ?? spec.list, events: spec.events, path }) });
+defineWakeKind("work", { ...registration, forDevice: (spec) => ({ list: spec.projectedList ?? spec.list, events: eventProjection ?? spec.events, path }) });
 defineWakeKind("test-later", { ...registration, forDevice: () => ({ list: "own:visible", events: [], path }) });
 const commandRow = wakeUpRowFor(commandWake, device, 3)!;
 assert.deepEqual(commandRow, {
@@ -56,4 +58,26 @@ const serialized = JSON.stringify([commandRow, toolRow, workRow, unknownRow]);
 for (const fragment of [...secret, "SELECTED", "internal-id", "old-card", '"generation"', '"lastBinding"', '"arguments"']) assert.ok(!serialized.includes(fragment!), fragment);
 assert.equal(wakeUpRowFor(commandWake, mac, 3)?.lastRun?.why, commandWake.lastRun?.why);
 assert.ok(!Object.hasOwn(wakeUpRowFor(commandWake, mac, 3)!, "lastBinding"));
+const plainTool = { server: "Configured name", tool: "Lookup", wakeForExisting: true, argumentCount: 1 };
+const serializedTool = () => JSON.parse(JSON.stringify(wakeUpRowFor(toolWake, device, 0)));
+toolProjection = () => Object.assign(Object.create({ server: plainTool.server }), { tool: "Lookup", wakeForExisting: true, argumentCount: 1 });
+assert.ok(!Object.hasOwn(serializedTool(), "spec"), "inherited fields do not make a spec");
+let got = 0;
+toolProjection = () => ({ ...plainTool, get server() { got++; throw new Error("not data"); } });
+assert.ok(!Object.hasOwn(serializedTool(), "spec"));
+assert.equal(got, 0, "a throwing accessor is rejected without calling it");
+toolProjection = () => ({ ...plainTool, get argumentCount() { return ++got === 1 ? 1 : path; } });
+assert.ok(!Object.hasOwn(serializedTool(), "spec"), "even an accessor that first looks valid is rejected");
+assert.equal(got, 0);
+const unusual = ["itemOpened", "labelAdded"];
+Object.defineProperty(unusual, Symbol.iterator, { value: function* () { got++; yield path; } });
+eventProjection = unusual;
+const serializedWork = () => JSON.parse(JSON.stringify(wakeUpRowFor(workWake, device, 0)));
+assert.deepEqual(serializedWork().spec, { list: "own:visible", events: ["itemOpened", "labelAdded"] });
+assert.equal(got, 0, "only checked array indices are written; the iterator never runs");
+const tooMany = ["itemOpened", "pullOpened", "labelAdded", "itemOpened"];
+Object.defineProperty(tooMany, 0, { get() { got++; return "itemOpened"; } });
+eventProjection = tooMany;
+assert.ok(!Object.hasOwn(serializedWork(), "spec"));
+assert.equal(got, 0, "the work array length is bounded before its elements are inspected");
 console.log("ok  wake-up rows pick only the connection's fields and replace device diagnostics");

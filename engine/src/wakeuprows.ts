@@ -1,5 +1,6 @@
 // Unpublished wake-up rows and counts. The caller supplies a single clock reading and connection authority.
-import type { ConversationId, Cursor, Tx } from "@earendil-works/pi-durable";
+import { types } from "node:util";
+import type { ConversationId, Cursor, EntryId, Tx } from "@earendil-works/pi-durable";
 import { Projects } from "./projects.ts";
 import { Teams, teamsOn } from "./teams.ts";
 import { wakeTargetIn } from "./wakeadmission.ts";
@@ -19,17 +20,25 @@ function dayOf(now: number) {
 	return { start, end: day.setHours(0, 0, 0, 0) };
 }
 
-/** An inherited entry may be visible in the transcript but is not a placement owned by this conversation. */
-export async function wakePlacementsIn(tx: Tx, id: number): Promise<WakePlacement[] | undefined> {
+/** Read the newest dated segment of this conversation's own transcript for the day and hour counts. */
+export async function wakePlacementsIn(tx: Tx, id: number, now = Date.now()): Promise<WakePlacement[] | undefined> {
 	try {
 		const conversationId = id as unknown as ConversationId;
-		if (await tx.conversation(conversationId) === undefined) return undefined;
+		const conversation = await tx.conversation(conversationId);
+		if (conversation === undefined) return undefined;
+		const cut = Math.min(dayOf(now).start, now - WAKE_HOUR_MS);
+		// Durable's entry IDs are ordered. Bound the scan itself so SQLite never fills a page from a parent.
+		const minEntryId = conversation.parent === undefined ? undefined : (Number(conversation.parent.at) + 1) as EntryId;
 		const placements: WakePlacement[] = [];
 		let cursor: Cursor | undefined;
 		do {
-			const page = await tx.scanEntries({ conversationId }, 200, cursor);
+			const page = await tx.scanEntries({ conversationId, minEntryId, order: "descending" }, 200, cursor);
 			for (const entry of page.items) {
-				if (entry.conversationId !== conversationId || entry.kind !== WAKE_ENTRY) continue;
+				if (entry.conversationId !== conversationId) return placements;
+				// Display-only entries have no time; keep looking for a dated boundary.
+				const message = entry.model?.[0];
+				if (message !== undefined && Number.isSafeInteger(message.timestamp) && message.timestamp < cut) return placements;
+				if (entry.kind !== WAKE_ENTRY) continue;
 				const data = record(entry.data);
 				const automatic = data?.automatic === true;
 				const wakeups = new Set<string>();
@@ -39,7 +48,6 @@ export async function wakePlacementsIn(tx: Tx, id: number): Promise<WakePlacemen
 				}
 				if (!automatic && wakeups.size === 0) continue;
 				// Durable stamps this message in appendInput, at placement, not at steer acceptance.
-				const message = entry.model?.[0];
 				if (message?.role !== "user" || !Number.isSafeInteger(message.timestamp)) return undefined;
 				placements.push({ at: message.timestamp, automatic, wakeups: [...wakeups] });
 			}
@@ -49,9 +57,9 @@ export async function wakePlacementsIn(tx: Tx, id: number): Promise<WakePlacemen
 	} catch { return undefined; }
 }
 
-export async function leadCountsIn(tx: Tx, now: number): Promise<LeadCounts | undefined> {
+export async function leadCountsIn(tx: Tx, now: number, readPlacements: typeof wakePlacementsIn = wakePlacementsIn): Promise<LeadCounts | undefined> {
 	const counts: LeadCounts = {};
-	const { start, end } = dayOf(now);
+	const { start } = dayOf(now);
 	try {
 		const view = await tx.doc(Teams);
 		if (view.preview?.on !== true) return undefined;
@@ -66,11 +74,12 @@ export async function leadCountsIn(tx: Tx, now: number): Promise<LeadCounts | un
 					try {
 						const standing = await wakeTargetIn(tx, id, true); // Paused is still live for reads.
 						if (standing.kind !== "lead" || standing.target.conversationId !== id || standing.target.projectId !== projectId) continue;
-						const stamps = wakes.woken[String(id)] ?? [];
+						const key = String(id);
+						const stamps = Object.hasOwn(wakes.woken, key) ? wakes.woken[key] : [];
 						if (!Array.isArray(stamps) || !stamps.every(Number.isSafeInteger)) continue;
-						const entries = await wakePlacementsIn(tx, id);
+						const entries = await readPlacements(tx, id, now);
 						if (entries === undefined) continue;
-						const today = entries.filter((e) => e.automatic && e.at >= start && e.at < end).length;
+						const today = entries.filter((e) => e.automatic && e.at >= start && e.at <= now).length;
 						counts[String(id)] = { thisHour: recentWakes(wakes, String(id), now).length, today };
 					} catch { /* Unreadable conversation: omit its key, not a known zero. */ }
 				}
@@ -93,14 +102,18 @@ export function wakeCountsChangeAt(stamps: readonly number[], entries: readonly 
 	const expires = (at: number) => { if (at + WAKE_HOUR_MS > now) next = Math.min(next, at + WAKE_HOUR_MS); };
 	for (const at of stamps) expires(at);
 	for (const entry of entries) {
+		if (entry.at > now) {
+			if (entry.automatic || entry.wakeups.length !== 0) next = Math.min(next, entry.at);
+			continue;
+		}
 		if (entry.wakeups.length !== 0) expires(entry.at);
-		if (entry.automatic && entry.at >= start && entry.at < end) next = Math.min(next, end);
+		if (entry.automatic && entry.at >= start) next = Math.min(next, end);
 	}
 	return Number.isFinite(next) ? next : undefined;
 }
 
 export function wokenThisHour(id: string, entries: readonly WakePlacement[], now: number): number {
-	return entries.filter((entry) => entry.at > now - WAKE_HOUR_MS && entry.wakeups.includes(id)).length;
+	return entries.filter((entry) => entry.at <= now && entry.at > now - WAKE_HOUR_MS && entry.wakeups.includes(id)).length;
 }
 
 type CommandMode = "nonempty" | "changed";
@@ -121,8 +134,35 @@ const commandMode = (value: unknown): value is CommandMode => value === "nonempt
 const workEvent = (value: unknown): value is WorkEvent => value === "itemOpened" || value === "pullOpened" || value === "labelAdded";
 const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+function plainProjection(value: unknown): Record<string, unknown> | undefined {
+	const object = record(value);
+	if (object === undefined || types.isProxy(object)) return;
+	const prototype = Object.getPrototypeOf(object);
+	if (prototype !== null && prototype !== Object.prototype) return;
+	const copy: Record<string, unknown> = Object.create(null);
+	for (const key of Reflect.ownKeys(object)) {
+		const field = Object.getOwnPropertyDescriptor(object, key);
+		if (field === undefined || !Object.hasOwn(field, "value")) return;
+		if (typeof key === "string" && field.enumerable) copy[key] = field.value;
+	}
+	return copy;
+}
+
+function deviceEvents(value: unknown): WorkEvent[] | undefined {
+	if (!Array.isArray(value) || types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype) return;
+	const length = value.length;
+	if (length < 1 || length > 3) return; // 15.8 lists exactly three distinct event kinds.
+	const events: WorkEvent[] = [];
+	for (let index = 0; index < length; index++) {
+		const field = Object.getOwnPropertyDescriptor(value, index);
+		if (field === undefined || !field.enumerable || !Object.hasOwn(field, "value") || !workEvent(field.value) || events.includes(field.value)) return;
+		events.push(field.value);
+	}
+	return events;
+}
+
 function specFor(kind: string, value: unknown, device: boolean): RowSpec | undefined {
-	const spec = record(value);
+	const spec = device ? plainProjection(value) : record(value);
 	if (spec === undefined) return undefined;
 	switch (kind) {
 		case "command": {
@@ -135,14 +175,22 @@ function specFor(kind: string, value: unknown, device: boolean): RowSpec | undef
 		case "tool": {
 			const { server, serverId, tool, wakeForExisting } = spec;
 			if (typeof tool !== "string" || typeof wakeForExisting !== "boolean") return;
-			if (device) return typeof server === "string" && count(spec.argumentCount) ? { server, tool, wakeForExisting, argumentCount: spec.argumentCount } : undefined;
+			if (device) {
+				const { argumentCount } = spec;
+				return typeof server === "string" && count(argumentCount) ? { server, tool, wakeForExisting, argumentCount } : undefined;
+			}
 			const args = record(spec.arguments);
 			if (typeof serverId === "string" && args !== undefined) return { serverId, tool, wakeForExisting, argumentCount: Object.keys(args).length };
 			return;
 		}
 		case "work": {
 			const { list, events } = spec;
-			if (typeof list === "string" && Array.isArray(events) && events.length > 0 && new Set(events).size === events.length && Array.from(events).every(workEvent)) return { list, events: [...events] };
+			if (typeof list !== "string") return;
+			if (device) {
+				const copied = deviceEvents(events);
+				return copied === undefined ? undefined : { list, events: copied };
+			}
+			if (Array.isArray(events) && events.length > 0 && new Set(events).size === events.length && Array.from(events).every(workEvent)) return { list, events: [...events] };
 		}
 	}
 }
