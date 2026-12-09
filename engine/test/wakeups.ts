@@ -310,11 +310,12 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	const tick = await runner.reserve(request(uncertain));
 	if (tick.ok) await runner.dispatch(tick.ticket);
 	assert.equal(launches, beforeTick, "a due tick cannot replay the occurrence under a new ticket");
-	assert.deepEqual(savedClaim?.ticket, claim.ticket, "unreadable recovery retains the claim");
+	assert.equal(savedClaim, undefined, "recovery spends and releases the claim even when binding cannot be read");
 	await runner.recover();
 	assert.equal((await read().snapshot(slots, context))?.items[uncertain], undefined);
 	const recorded = (await read().snapshot(Wakeups, context))!.items[uncertain]!;
 	assert.equal(recorded.lastRun?.outcome, "failed");
+	assert.equal(recorded.lastRun?.why, "pi² restarted while the check was running.");
 	assert.equal(recorded.nextRunAt, recorded.lastRun!.at + recorded.every * 60_000);
 
 	result = { failed: "The test check failed." };

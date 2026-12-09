@@ -35,6 +35,7 @@ const unknownWake = (id: string) => new Error(unknownWakeWords(id));
 const unknownTeam = (team: string) => new Error(unknownTeamWords(team));
 const previewOff = "Teams are off. Turn on the teams preview in Settings first.";
 // Read in team–wake-up order from the same transaction, then decide without another read.
+// A row omitted because it cannot be rendered does not change the device's visibility under 15.13.
 async function visibilityIn(tx: Tx, { device }: WakeupRequester, team?: string, id?: string) {
 	const teamSeen = team === undefined || device === undefined || await device.seesIn(tx, { team });
 	let wakeSeen = true;

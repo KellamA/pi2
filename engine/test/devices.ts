@@ -5301,6 +5301,7 @@ defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ whe
 			return rows?.length === 1 && rows[0].id === "u14";
 		});
 		assert.equal(sentWithoutWake, true);
+		assert.equal(itsMac.events.teams?.preview, true);
 		for (const [method, summary] of [["wakeups.turnOff", `Turned wake-up u12 of team ${web.slice(0, 8)} off (project ${shop.slice(0, 8)})`],
 			["wakeups.delete", `Deleted wake-up u12 of team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`]])
 			assert.ok((await logOf(method!)).some((entry) => entry.outcome === "done" && entry.summary === summary && entry.labels === undefined));

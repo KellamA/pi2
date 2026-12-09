@@ -34,7 +34,7 @@ type RunNow = { /** Read-only proof of the act and of a device's live standing a
 );
 export type RunRequest = WakeScope & { id: string; revision: number; now?: RunNow; due?: number };
 
-type Slot = { ticket: RunTicket; owner: string; phase: "reserved" | "claimed"; completed?: true };
+type Slot = { ticket: RunTicket; owner: string; phase: "reserved" | "claimed"; scope?: WakeScope & Pick<WakeUp, "kind">; completed?: true };
 type SlotsDoc = { items: Record<string, Slot> };
 const Slots = defineDoc<SlotsDoc>({
 	kind: "pi2.wakeRunSlots", scope: "session", version: 1, initial: () => ({ items: {} }), checkpointWhen: () => true,
@@ -62,9 +62,7 @@ function drift(wake: WakeUp): RunRefusal {
 	return refuse("changed");
 }
 
-type RecordedRun = { found: number; notify?: () => void | Promise<void>; unreadable?: never };
-// No result means stale; only an unreadable recovery keeps the claim for another attempt.
-type Completion = RecordedRun | { unreadable: true; found?: never; notify?: never };
+type RecordedRun = { found: number; notify?: () => void | Promise<void> };
 const couldNotFinish = "The check could not finish.";
 
 function currentOccurrence(wake: WakeUp | undefined, ticket: RunTicket): wake is WakeUp {
@@ -109,21 +107,26 @@ function missedLine({ due, started }: Missed): string {
 }
 
 /** Complete only an invoked or recovered claimed run, in the commit that releases its slot. */
-export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin, missed?: Missed): Promise<void | Completion> {
+export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome, from?: WakeOrigin, missed?: Missed): Promise<void | RecordedRun> {
 	const slot = (await tx.doc(Slots)).items[ticket.id];
 	if (slot?.phase !== "claimed" || !matches(slot.ticket, ticket) || slot.completed) return;
-	// An unreadable uncertain result can be retried by a later recovery of this same claim.
-	if (outcome.kind !== "uncertain") slot.completed = true;
+	slot.completed = true;
 	if (outcome.kind === "aborted") return;
 	const { items } = await tx.doc(Wakeups);
-	let wake = items[ticket.id];
-	if (!currentOccurrence(wake, ticket)) return;
-	const { projectId, team, kind: kindId } = wake;
+	const initial = items[ticket.id];
+	if (initial === undefined) return;
+	const { projectId, team, kind: kindId } = slot.scope ?? initial;
+	const stillCurrent = (wake: WakeUp | undefined): wake is WakeUp =>
+		currentOccurrence(wake, ticket) && wake.projectId === projectId && wake.team === team && wake.kind === kindId;
+	if (!stillCurrent(initial)) return;
+	if (outcome.kind === "uncertain") {
+		failedRun(initial, Date.now(), "pi² restarted while the check was running.");
+		return;
+	}
 	const kind = wakeKind(kindId);
-	if (kind === undefined) return;
 	const result = outcome.kind === "finished" ? outcome.result : undefined;
 	const count = result !== undefined && "found" in result ? result.found.length : 0;
-	const fired = count > 0 && wake.tell === "fired";
+	const fired = count > 0 && initial.tell === "fired";
 	const resolveTarget = async () => {
 		const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
 		const conversation = entry?.teams[team]?.conversation;
@@ -131,38 +134,30 @@ export async function finishRunIn(tx: Tx, ticket: RunTicket, outcome: RunOutcome
 		const standing = await wakeTargetIn(tx, conversation);
 		return standing.kind === "lead" ? standing.target : undefined;
 	};
-	let target: WakeTarget, digest: string;
+	let target: WakeTarget | undefined, waiting = 0, name!: string;
 	try {
-		const boundFor = await resolveTarget();
-		if (boundFor?.team !== team || boundFor.projectId !== projectId) return;
-		digest = (await kind.binding(tx, copy(wake.spec), { ...boundFor })).digest;
-		// Binding is handed this transaction; do not act on standing or queue depth from before it ran.
-		const current = await resolveTarget();
-		if (current === undefined || current.team !== boundFor.team || current.projectId !== boundFor.projectId ||
-			current.lead !== boundFor.lead || current.conversationId !== boundFor.conversationId) return;
-		target = current;
-	} catch {
-		// Unreadable is not stale: a live check already ran and must spend its occurrence.
-		wake = items[ticket.id];
-		if (currentOccurrence(wake, ticket) && wake.projectId === projectId && wake.team === team && wake.kind === kindId) {
-			if (outcome.kind === "uncertain") return { unreadable: true };
-			failedRun(wake, Date.now(), couldNotFinish);
+		const boundFor = kind === undefined ? undefined : await resolveTarget();
+		if (kind !== undefined && boundFor?.team === team && boundFor.projectId === projectId &&
+			(await kind.binding(tx, copy(initial.spec), { ...boundFor })).digest === ticket.binding) {
+			// Binding is handed this transaction; recheck standing before acting on the result.
+			const current = await resolveTarget();
+			if (current?.team === team && current.projectId === projectId && current.lead === boundFor.lead &&
+				current.conversationId === boundFor.conversationId) target = current;
 		}
+		if (fired && target !== undefined) {
+			const { arrived } = await tx.doc(Wakes);
+			waiting = (arrived[target.conversationId] ?? []).filter((item) => item.kind === "wakeup" && item.ref === ticket.id).length;
+			if (waiting >= 49) name = await teamName(team, tx);
+		}
+	} catch { target = undefined; }
+	const wake = items[ticket.id];
+	if (!stillCurrent(wake)) return;
+	const at = Date.now();
+	if (target === undefined) {
+		failedRun(wake, at, couldNotFinish);
 		return;
 	}
-	if (digest !== ticket.binding) return;
-	let waiting = 0, name!: string;
-	if (fired) {
-		const { arrived } = await tx.doc(Wakes);
-		waiting = (arrived[target.conversationId] ?? []).filter((item) => item.kind === "wakeup" && item.ref === ticket.id).length;
-		if (waiting >= 49) name = await teamName(team, tx);
-	}
-	wake = items[ticket.id];
-	if (!currentOccurrence(wake, ticket) || wake.projectId !== projectId || wake.team !== team || wake.kind !== kindId) return;
-
-	slot.completed = true;
-	const at = Date.now();
-	const why = outcome.kind === "threw" ? couldNotFinish : outcome.kind === "uncertain" ? "pi² restarted while the check was running."
+	const why = outcome.kind === "threw" ? couldNotFinish
 		: result !== undefined && "failed" in result ? result.failed : undefined;
 	if (why !== undefined) {
 		failedRun(wake, at, why);
@@ -346,7 +341,8 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 				if (stopped || slots?.[id] !== undefined) return reject(refuse(stopped ? "unavailable" : "running"));
 				if (admission?.ok === false) return admission;
 				const ticket = Object.freeze({ id, revision, generation, binding: ready.bound.digest, runId: randomUUID() });
-				slots![id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved" };
+				const { projectId, team, kind } = ready.wake;
+				slots![id] = { ticket: { ...ticket }, owner: incarnation, phase: "reserved", scope: { projectId, team, kind } };
 				return { ok: true, ticket, bound: ready.bound, permit: admission?.permit } as const;
 			});
 			if (!prepared.ok) return prepared;
@@ -430,19 +426,14 @@ export function createWakeRunner({ commit, snapshot }: { commit: Commit; snapsho
 		/** Run at startup, with exclusive ownership; do not resurrect a ticket even if it was only reserved. */
 		recover: () => serial(async () => {
 			if (await snapshot(Slots) === undefined) return;
-			const notifications = await commit(async (tx) => {
+			await commit(async (tx) => {
 				const { items } = await tx.doc(Slots);
-				const after: [string, NonNullable<RecordedRun["notify"]>][] = [];
 				for (const [id, slot] of Object.entries(items)) {
 					if (slot.owner === incarnation) continue;
-					const recorded = slot.phase === "claimed" ? await completeIn?.(tx, copy(slot.ticket), { kind: "uncertain" }) : undefined;
-					if (recorded?.unreadable) continue;
-					if (recorded?.notify) after.push([id, recorded.notify]);
+					if (slot.phase === "claimed") await completeIn?.(tx, copy(slot.ticket), { kind: "uncertain" });
 					delete items[id];
 				}
-				return after;
 			});
-			for (const [id, after] of notifications) await notify(id, after);
 		}),
 	};
 }
