@@ -207,7 +207,9 @@ export type AnswerResult = Record<string, never> | { held: true; limit: LimitRea
  * What a kind's answer does (3.9): run inside the commit that takes the item off the list, so the answer and its effect
  * are stored together, once. Throwing refuses the answer and leaves the item waiting, as it was.
  */
-export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>) => Promise<AnswerOutcome | undefined>;
+export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>, prepared?: unknown) => Promise<AnswerOutcome | undefined>;
+export type PreparedAnswer = { value: unknown; settle(committed: boolean): Promise<void> };
+type AnswerPreparer<K extends StoredKind> = (need: Extract<AnyStoredNeed, { kind: K }>, answer: NeedAnswer, device?: string) => Promise<PreparedAnswer | undefined> | undefined;
 
 // ---- Words
 
@@ -250,6 +252,8 @@ let reads = 0;
 /** The last `needs` event sent, so a change that changes nothing in it sends none (4.3). */
 let sent = "";
 const handlers = new Map<StoredKind, AnswerHandler<never>>();
+const preparers = new Map<StoredKind, AnswerPreparer<never>>();
+const preparing = new Map<string, Promise<void>>();
 
 export type NeedKindDefinition<K extends RegisteredKind> = {
 	/** Fixed words of pi²'s for a refusal, never words taken from a card or an answer. */
@@ -286,6 +290,11 @@ function checkRegistered(definition: RegisteredDefinition, answer: unknown): voi
  */
 export function onAnswer<K extends StoredKind>(kind: K, handler: AnswerHandler<K>): void {
 	handlers.set(kind, handler as unknown as AnswerHandler<never>);
+}
+
+/** Prepare a stored kind's answer outside its claim commit. One preparer a kind; a second replaces the first. */
+export function onPrepare<K extends StoredKind>(kind: K, prepare: AnswerPreparer<K>): void {
+	preparers.set(kind, prepare as unknown as AnswerPreparer<never>);
 }
 
 type NeedToPut<T> = DistributiveOmit<T, "id" | "createdAt"> & { createdAt?: number };
@@ -504,9 +513,15 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		return {};
 	}
 	const seen = current.items[id] ?? current.registeredItems?.[id];
-	if (seen === undefined) throw new Error(GONE);
+	const previous = preparing.get(id);
+	if (seen === undefined && previous === undefined) throw new Error(GONE);
 	const engine = running;
-	const outcome = await engine.harness().commit(async (tx) => {
+	const checkReading = (need: AnyStoredNeed) => {
+		if (need.kind === "limit" && seen?.kind === "limit" && answer.kind === "limit" && answer.start && need.limit.id !== seen.limit.id) {
+			throw new Error("The limit reading changed. Look at it again before allowing this start.");
+		}
+	};
+	const take = (prepared?: unknown) => engine.harness().commit(async (tx) => {
 		// From a paired device: the agent's save this answer makes holds a folder it adds for the agent to read to what that
 		// device may add, at the write itself (agentrequests.ts, #1464).
 		if (device !== undefined) actingForDevice(tx, device);
@@ -515,16 +530,51 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		const need = items[id];
 		if (need === undefined) throw new Error(GONE);
 		checkStored(need, answer);
-		if (need.kind === "limit" && seen.kind === "limit" && answer.kind === "limit" && answer.start && need.limit.id !== seen.limit.id) {
-			throw new Error("The limit reading changed. Look at it again before allowing this start.");
-		}
+		checkReading(need);
 		const handler = handlers.get(need.kind) as AnswerHandler<StoredKind> | undefined;
 		// Until the issue that puts this kind registers what its answer does (12.1), nothing could act on it: the answer is
 		// refused rather than lost, and the item stays.
 		if (handler === undefined) throw new Error(`pi² cannot act on an answer to ${NAMED[need.kind]} yet`);
-		return takeStoredIn(doc, items, id, need, (taken) => handler(tx, taken as never, answer as never));
+		return takeStoredIn(doc, items, id, need, (taken) => handler(tx, taken as never, answer as never, prepared));
 	}, engine.context());
-	await reload();
+	const prepare = seen === undefined ? undefined : preparers.get(seen.kind);
+	let release: (() => void) | undefined;
+	let outcome: AnswerOutcome | undefined;
+	try {
+		let prepared: PreparedAnswer | undefined;
+		if (prepare !== undefined || previous !== undefined) {
+			let done!: () => void;
+			const turn = new Promise<void>((resolve) => { done = resolve; });
+			preparing.set(id, turn);
+			release = () => {
+				if (preparing.get(id) === turn) preparing.delete(id);
+				done();
+			};
+			if (previous !== undefined) await previous;
+			const latest = current.items[id] ?? current.registeredItems?.[id];
+			if (latest === undefined) throw new Error(GONE);
+			checkReading(latest);
+			const pending = prepare?.(structuredClone(latest) as never, answer, device);
+			if (pending !== undefined) prepared = await pending;
+			else { release(); release = undefined; } // A disabled preparer does not add an await or serialize the old claim path.
+		}
+		let committed = false;
+		try {
+			outcome = await take(prepared?.value);
+			committed = true;
+		} finally {
+			if (prepared !== undefined) {
+				try { await prepared.settle(committed); }
+				catch (error) {
+					try { engine.log("could not settle a prepared Needs you answer:", error); }
+					catch { /* A diagnostic must not change the answer's outcome. */ }
+				}
+			}
+		}
+		await reload(); // The next claim must see a kept card's new reading or that the card is gone.
+	} finally {
+		release?.();
+	}
 	await outcome?.after?.();
 	return outcome?.held === undefined ? {} : { held: true, limit: outcome.held };
 }

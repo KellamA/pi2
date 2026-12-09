@@ -3,7 +3,7 @@ import { AgentDoc, type AgentChange, configure, type ConversationId, defineDoc, 
 import { isArchived, isPutAway } from "./archive.ts";
 import type { Host } from "./extensions.ts";
 import type { Engine, FeatureParts } from "./features.ts";
-import { needsIn, type StoredNeed, onAnswer } from "./needs.ts";
+import { needsIn, type PreparedAnswer, type StoredNeed, onAnswer, onPrepare } from "./needs.ts";
 import { ownsSubChat } from "./orchestrator.ts";
 import { checkDelegateIn, type DelegateGate, delegateStartFence } from "./projectagents.ts";
 import { admit, rememberReading } from "./projectlimits.ts";
@@ -63,11 +63,15 @@ export async function createDelegateChild(tx: Tx, args: { parent: number; target
 
 type LimitNeed = Extract<StoredNeed, { kind: "limit" }>;
 /** `child` null: work on GitHub, where the claim and the start come after this commit (github.ts, #468). */
-type AssignmentAnswer = (tx: Tx, need: LimitNeed) => Promise<{ limit: LimitNeed["limit"] } | { child: number | null; after?: () => Promise<void> }>;
+type AssignmentAnswer = (tx: Tx, need: LimitNeed, prepared?: unknown) => Promise<{ limit: LimitNeed["limit"] } | { child: number | null; after?: () => Promise<void> }>;
+type PrepareAssignment = (need: LimitNeed, device?: string) => Promise<PreparedAnswer | undefined>;
+type PreparedAssignment = { card: string; value: unknown };
 let startAssignment: AssignmentAnswer | undefined;
+let prepareAssignment: PrepareAssignment | undefined;
 /** #467 registers the same atomic assignment used by `work`, with the exact task held in the card. */
-export function onLimitAssignment(start: AssignmentAnswer): void {
+export function onLimitAssignment(start: AssignmentAnswer, prepare?: PrepareAssignment): void {
 	startAssignment = start;
+	prepareAssignment = prepare;
 }
 
 /** A continued child can have been archived, but not deleted, moved or switched to a different agent. */
@@ -163,7 +167,17 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 		return run;
 	}
 
-	onAnswer("limit", async (tx, need, answer) => {
+	onPrepare("limit", (need, answer, device) => {
+		if (prepareAssignment === undefined || answer.kind !== "limit" || answer.start !== true || need.start.kind !== "assign") return undefined;
+		const card = JSON.stringify(need);
+		return prepareAssignment(need, device).then((prepared) => prepared === undefined ? undefined : {
+			value: { card, value: prepared.value } satisfies PreparedAssignment,
+			settle: (committed) => prepared.settle(committed),
+		});
+	});
+	onAnswer("limit", async (tx, need, answer, prepared) => {
+		const assignment = prepared as PreparedAssignment | undefined;
+		if (assignment !== undefined && assignment.card !== JSON.stringify(need)) throw new Error("The limit reading changed. Look at it again before allowing this start.");
 		const { id, projectId, start } = need;
 		if (!answer.start) {
 			if (heldDelegatesStored && start.kind !== "assign") delete (await tx.doc(HeldDelegates)).cards[id];
@@ -175,7 +189,7 @@ export function installLimitAnswers(host: Host, engine: Engine): FeatureParts {
 		if (project.archivedAt !== undefined) throw new Error(PROJECT_ARCHIVED);
 		if (start.kind === "assign") {
 			if (startAssignment === undefined) throw new Error("Work assignment is not available yet.");
-			const result = await startAssignment(tx, need);
+			const result = await startAssignment(tx, need, assignment?.value);
 			if ("limit" in result) {
 				need.confirmed = rememberReading(need.confirmed ?? [], need.limit);
 				need.limit = result.limit;
