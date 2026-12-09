@@ -5,7 +5,7 @@
 import type { Feature } from "./features.ts";
 import { teams } from "./teams.ts";
 // import { teamTool } from "./teamtool.ts"; // piece 9
-// import { wakeups } from "./wakeups.ts"; // piece 10
+import { wakeups } from "./wakeups.ts"; // piece 10
 // import { watchers } from "./watchers.ts"; // piece 11
 // import { commandChecks } from "./checks.ts"; // piece 17
 // import { toolChecks } from "./toolchecks.ts"; // piece 18
@@ -16,7 +16,7 @@ export const TEAM_FEATURES: Feature[] = [
 	// The document, the preview switch, the `teams` event, `teams.list` and `teams.setPreview` (piece 2).
 	teams,
 	// teamTool, // piece 9
-	// wakeups, // piece 10
+	wakeups, // piece 10
 	// watchers, // piece 11
 	// commandChecks, // piece 17
 	// toolChecks, // piece 18

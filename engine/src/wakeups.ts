@@ -2,16 +2,20 @@
 import { createHash } from "node:crypto";
 import { defineDoc, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import { canonical, copy } from "./reach.ts";
-import type { Client } from "./clients.ts";
+import { wireWakeupAnswers } from "./answers.ts";
+import { unknownWakeWords } from "./devices.ts";
+import { runsLeadSchedule } from "./scheduleruns.ts";
+import { broadcastWatchers, type Client } from "./clients.ts";
 import type { Engine, Feature } from "./features.ts";
 import { nextInputModelIn } from "./followmodel.ts";
 import { mayAnswer } from "./mayanswer.ts";
 import { holdLimitConfirmation } from "./projectlimits.ts";
 import { wireScheduleLeadGate } from "./schedules.ts";
-import { deviceSeesIn, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, wirePreviewWrite, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
+import { deviceSeesIn, PREVIEW_UNREADABLE, PreviewInvalidationError, scheduleLead, storedProjectTeamsIn, wirePreviewWrite, wireTeamsPart, wireTeamsReadFor, wireWakeupTeam, type TeamsViewer } from "./teams.ts";
 import { leadSubmitGate, type WakeTarget, wakeTargetIn } from "./wakeadmission.ts";
 import { deleteWakeup, runWakeupNow, saveWakeup, turnOffWakeup, type WakeupRequester } from "./wakeuprequests.ts";
 import { wakeViewsIn } from "./wakeuprows.ts";
+import { Wakes, wakesEventOf } from "./wakes.ts";
 import { type BoundWake, createWakeRunner, type FindResult, finishRunIn, invalidateWakeRunsIn, type RunTicket } from "./wakeupruns.ts";
 
 type Shown = { title: string; words: string; kind: string; spec: JsonObject; every: number; tell: "fired" | "found" };
@@ -178,11 +182,15 @@ export async function deleteWakeupIn(tx: Tx, scope: WakeScope, id: string, revis
 	return { asking };
 }
 
-export type WakeViews = NonNullable<Awaited<ReturnType<typeof wakeViewsIn>>>;
-type Delivery = { deviceStandingIn(tx: Tx, client: Client): Promise<string | undefined>; publish(views: WakeViews | undefined): void };
+export type WakeViews = Omit<NonNullable<Awaited<ReturnType<typeof wakeViewsIn>>>, "mac">;
+type Delivery = { deviceStandingIn(tx: Tx, client: Client): Promise<string | undefined>; publish(views: WakeViews | undefined): void; invalidate?(): void };
 let delivery: Delivery | undefined;
-/** The protected send path will supply the live session proof and recipient-specific publisher (k2). */
-export function wireWakeupDelivery(next: Delivery): void { delivery = next; }
+let committedViews: WakeViews | undefined;
+/** The device door may be wired after feature startup, before it serves the first greeting. */
+export function wireWakeupDelivery(next: Delivery): void {
+	delivery = next;
+	if (committedViews !== undefined) next.publish(committedViews);
+}
 
 export async function wakeViewer(client?: Client): Promise<TeamsViewer> {
 	if (client?.device !== undefined) return "device";
@@ -201,7 +209,25 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 	const manual = { ...runner, commit, holdLimitConfirmation, nextInputModelIn, overBudget: () => engine.overBudget() };
 	let timer: ReturnType<typeof setTimeout> | undefined, stopped = false, ready = false, previewOff = false;
 	let views: WakeViews | undefined, kept: Readonly<WakeupsDoc> | undefined, seen = 0;
-	let serialized: string | undefined, refreshQueued = false;
+	let serialized: string | undefined, wakesLine: string | undefined, refreshQueued = false;
+	let announceTeams: (() => void) | undefined;
+	function publish(next: WakeViews | undefined, legacyWakes?: ReturnType<typeof wakesEventOf>) {
+		committedViews = next;
+		delivery?.publish(next);
+		announceTeams?.();
+		const event = next?.wakes ?? legacyWakes;
+		if (event === undefined || (next === undefined && wakesLine === undefined)) return;
+		const line = next === undefined ? undefined : JSON.stringify(event);
+		if (line !== wakesLine) engine.broadcast(event);
+		wakesLine = line;
+	}
+	const legacyWake = (message: unknown) => {
+		if (views === undefined || message === null || typeof message !== "object" || !("event" in message) || message.event !== "wakes" || "leadCounts" in message) return;
+		// A legacy refresh can arrive after the committed one. Read again, never just resend an old view.
+		wakesLine = "legacy";
+		serialized = undefined;
+		requestRefresh();
+	};
 	const requestRefresh = () => {
 		if (refreshQueued || stopped || previewOff) return;
 		refreshQueued = true;
@@ -222,12 +248,16 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 		const version = ++seen;
 		try {
 			const hasStore = await snapshot() !== undefined;
-			const read = await commit(async (tx) => {
+			const read = await commit<{ preview: boolean; next?: WakeViews; doc?: Readonly<WakeupsDoc>; legacyWakes?: ReturnType<typeof wakesEventOf> }>(async (tx) => {
 				const preview = (await storedProjectTeamsIn(tx, "")).preview;
-				if (!preview) return { preview };
+				const now = clock();
+				const legacy = async () => ({ preview, legacyWakes: wakesLine === undefined ? undefined : wakesEventOf(await tx.doc(Wakes), now) });
+				if (!preview) return legacy();
 				const doc = hasStore ? copy(await tx.doc(Wakeups)) : undefined;
-				const next = await wakeViewsIn(tx, clock(), hasStore);
-				return { preview, next, doc: next ? doc : undefined };
+				const built = await wakeViewsIn(tx, now, hasStore, undefined, false);
+				if (built === undefined) return legacy();
+				const { mac: _, ...next } = built;
+				return { preview, next, doc };
 			});
 			if (version !== seen || stopped) return;
 			previewOff = !read.preview;
@@ -235,12 +265,15 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			kept = read.doc;
 			// An unchanged timestamp for the next expiry is not wire data.
 			const line = JSON.stringify(views === undefined ? null : { ...views, next: undefined });
-			if (line !== serialized) { serialized = line; delivery?.publish(views); }
+			if (line !== serialized) { serialized = line; publish(views, read.legacyWakes); }
 			arm();
 		} catch {
 			if (version !== seen || stopped) return;
 			views = undefined;
 			kept = undefined;
+			serialized = undefined;
+			committedViews = undefined;
+			delivery?.invalidate?.();
 			clearTimeout(timer);
 			engine.log("Could not read the wake-up views.");
 			if (ready && !previewOff) timer = setTimeout(() => void tick(), 60_000).unref();
@@ -270,6 +303,8 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 	return {
 		refresh, tick, views: () => views,
 		async start() {
+			announceTeams = wireTeamsPart("wakeups", (projectId) => views?.socket.projects[projectId]?.wakeups);
+			broadcastWatchers.add(legacyWake);
 			wireWakeupTeam((id, tx) => tx === undefined ? kept?.items[id]?.team : tx.doc(Wakeups).then((doc) => doc.items[id]?.team));
 			const existing = new WeakSet<Tx>();
 			wirePreviewWrite({
@@ -291,14 +326,21 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 					clearTimeout(timer);
 					views = kept = undefined;
 					serialized = undefined;
-					delivery?.publish(undefined);
+					publish(undefined);
+					void refresh();
 				},
 			});
 			wireScheduleLeadGate(scheduleLead);
+			wireWakeupAnswers(runsLeadSchedule, unknownWakeWords);
 			wireTeamsReadFor(async (connection) => {
 				const viewer = await wakeViewer(connection as Client | undefined);
-				const hasStore = await snapshot() !== undefined;
-				return (await commit((tx) => wakeViewsIn(tx, clock(), hasStore)))?.[viewer];
+				try {
+					const hasStore = await snapshot() !== undefined;
+					return (await commit((tx) => wakeViewsIn(tx, clock(), hasStore, undefined, viewer === "mac")))?.[viewer];
+				} catch (error) {
+					if (error instanceof Error && error.message === PREVIEW_UNREADABLE) throw error;
+					throw new Error("Could not read the wake-up views.");
+				}
 			});
 			await runner.recover();
 			engine.harness().observeCommits({ advance({ changes }) {
@@ -308,7 +350,14 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 			await refresh();
 		},
 		ready() { ready = true; return tick(); },
-		async stop() { stopped = true; clearTimeout(timer); await runner.stop(); },
+		async stop() {
+			stopped = true;
+			broadcastWatchers.delete(legacyWake);
+			clearTimeout(timer);
+			committedViews = views = undefined;
+			delivery?.invalidate?.();
+			await runner.stop();
+		},
 		handlers: {
 			"wakeups.save": (params: Record<string, unknown>, client?: Client) => saveWakeup(settings, requester(client), params),
 			"wakeups.turnOff": (params: Record<string, unknown>, client?: Client) => turnOffWakeup(settings, requester(client), params),
@@ -321,6 +370,7 @@ export function createWakeupRuntime(engine: Engine, clock = Date.now) {
 export const wakeups: Feature = (host, engine) => {
 	const runtime = createWakeupRuntime(engine);
 	return { handlers: runtime.handlers as NonNullable<ReturnType<Feature>["handlers"]>, submitGate: leadSubmitGate,
+		greeting: () => { const view = runtime.views(); return view === undefined ? [] : [view.wakes]; },
 		submitGateAppliesIn: async (tx, id) => (await wakeTargetIn(tx, id, true)).kind !== "legacy",
 		start: async () => { await runtime.start(); void host.ready.then(runtime.ready); }, stopping: runtime.stop };
 };

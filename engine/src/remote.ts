@@ -46,6 +46,7 @@
 // device's table (`deviceMay`) before its handler runs, and logged (devices.ts).
 
 import { type ChildProcess, spawn } from "node:child_process";
+import type { Tx } from "@earendil-works/pi-durable";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
@@ -76,6 +77,7 @@ import {
 	deviceHolds,
 	deviceLeft,
 	devicesState,
+	Devices,
 	fromBase64url,
 	GITHUB_CHANGE_ROWS,
 	GITHUB_LIST_ROWS,
@@ -113,7 +115,7 @@ import {
 	DEVICE_FAULT,
 	DEVICE_FAULT_AFTER,
 } from "./devices.ts";
-import type { SwitchName } from "./projects.ts";
+import { allProjects, type SwitchName } from "./projects.ts";
 import { type NeedItem, needItems } from "./needs.ts";
 import { deviceLimitNotice, type LimitNotice } from "./limits.ts";
 import { pushes } from "./pushes.ts";
@@ -122,7 +124,9 @@ import { refusal } from "./requesterror.ts";
 import { isStorageCommitFailure } from "./storagecommit.ts";
 import { testSwitch } from "./testswitches.ts";
 import { deviceListRefused, teamsFieldsForDevice, teamsForDevice } from "./teams.ts";
-import { type DeviceTarget, deviceSees } from "./teams.ts";
+import { type DeviceTarget, deviceSees, teamForLogLine, type TeamsEvent } from "./teams.ts";
+import { wireWakeupDelivery, type WakeViews } from "./wakeups.ts";
+import { isDeviceWakeRow } from "./wakeuprows.ts";
 
 type Handler = (params: Params, client: Client) => Promise<unknown>;
 type RemoteParts = {
@@ -173,8 +177,21 @@ let stops: number[] = [];
 const waiters = new Set<{ resolve: (hello: { addresses: string[] }) => void }>();
 let saidMissing = false;
 
-type Session = { id: string; device: string; path: Exclude<DevicePath, "mailbox">; since: number; client: Client; closed: boolean; limit?: ReturnType<typeof setTimeout> };
+type Session = { id: string; device: string; path: Exclude<DevicePath, "mailbox">; since: number; client: Client; closed: boolean; limit?: ReturnType<typeof setTimeout>; teamsLine?: string };
 const sessions = new Map<string, Session>();
+let wakeView: WakeViews | undefined;
+
+async function wakeDeviceStandingIn(tx: Tx, client: Client): Promise<string | undefined> {
+	const proof = client.device;
+	const live = () => proof !== undefined && sessions.get(proof.session)?.client === client && !client.socket.destroyed && !stopping && helper?.stopping === false;
+	if (!live()) return OPEN_WITH_FACE_ID;
+	const holdings = await tx.doc(Devices);
+	if (!live()) return OPEN_WITH_FACE_ID;
+	if (!holdings.remote.on || !holdings.remote.preview) return "Reach from an iPhone is off on this Mac.";
+	const device = holdings.devices.find(({ id }) => id === proof!.id);
+	if (!device || device.revokedAt !== null) return "No such device is paired with this Mac.";
+	if (device.suspendedAt !== null) return "This device is suspended. Resume it on the Mac's Devices page.";
+}
 
 /**
  * The engine's own bound on a session, whatever pi² Remote does: a session ends when the helper's connection closes,
@@ -198,6 +215,10 @@ function bound(session: Session): void {
 
 export function wireRemote(parts: RemoteParts): void {
 	({ log, bundle, handlers, greet, drop, approvalSwitch } = parts);
+	wireWakeupDelivery({ deviceStandingIn: wakeDeviceStandingIn, invalidate: () => { wakeView = undefined; }, publish(view) {
+		wakeView = view;
+		if (view !== undefined) for (const session of sessions.values()) send(session.client, view.socket);
+	} });
 	// The card a device's allowing answer is judged by (#1116): an approval, as the engine's own record has it, or a
 	// request for more reach, as a device is sent it under Needs you. Either hidden in part, no device may allow it.
 	approvalHidden = (id) => parts.approvalHidden(id) || reachHidden(id);
@@ -887,8 +908,13 @@ function deviceWire(session: Session): Wire {
 			if (session.closed) return;
 			for (const line of text.split("\n")) {
 				if (line === "") continue;
-				const out = forDevice(line);
-				if (out !== null) toSession(session.id, out);
+				const out = forDevice(line, wakeView);
+				if (out === null) continue;
+				if (out.startsWith('{"event":"teams",')) {
+					if (wakeView !== undefined && session.teamsLine === out) continue;
+					session.teamsLine = out;
+				}
+				toSession(session.id, out);
 			}
 		},
 		destroy() {
@@ -1080,7 +1106,7 @@ export function withoutEntryParts<T extends object>(item: T): T {
  * event's (`teamsFieldsForDevice`).
  */
 const ANSWERS_FOR_A_DEVICE: Readonly<Record<string, (result: unknown) => unknown>> = {
-	"teams.list": (result) => teamsForDevice(plainCopy(result)),
+	"teams.list": (result) => storedTeamsForDevice(result),
 	"needs.list": (result) => {
 		// A copy: what the handler answered may be the engine's own records, which the Mac's app is sent whole.
 		const copy = plainCopy(result);
@@ -1095,6 +1121,67 @@ const plainCopy = (value: unknown): unknown => (value === undefined ? undefined 
 
 const recordOf = (value: unknown): Record<string, unknown> | undefined =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+function storedTeamsForDevice(given: unknown) {
+	const shown = teamsForDevice(given);
+	const source = recordOf(recordOf(given)?.projects);
+	for (const [projectId, row] of Object.entries(shown.projects)) {
+		const wakeups = recordOf(source?.[projectId])?.wakeups;
+		if (!Array.isArray(wakeups)) continue;
+		const projected = row as TeamsEvent["projects"][string];
+		const visible = wakeups.filter((wake) => isDeviceWakeRow(wake, (list) => deviceSees({ list })) && wake.projectId === projectId &&
+			projected.teams.some(({ id, conversation }) => id === wake.team && !hideSideChatId(conversation)) && deviceSees({ wakeup: wake.id }));
+		if (visible.length) projected.wakeups = visible;
+	}
+	return shown;
+}
+
+function wakeTargetForLog(id: string) {
+	const view = wakeView;
+	if (view === undefined) return;
+	for (const row of Object.values(storedTeamsForDevice(view.device).projects)) {
+		const wakes = recordOf(row)?.wakeups;
+		const wake = Array.isArray(wakes) ? wakes.find((one) => recordOf(one)?.id === id) : undefined;
+		if (isDeviceWakeRow(wake, (list) => deviceSees({ list }))) return wake;
+	}
+}
+
+function wakesForDevice(fields: Record<string, unknown>, view?: WakeViews) {
+	delete fields.leadCounts; // Common counts are never a source of device counts.
+	const shown = view === undefined ? undefined : storedTeamsForDevice(view.device);
+	const visible = new Set<string>();
+	for (const [id, { projectId, team }] of Object.entries(view?.deviceLeads ?? {})) {
+		const key = Number(id);
+		if (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(key) || hideSideChatId(key) || !deviceSees({ team })) continue;
+		const row = shown?.projects[projectId] as TeamsEvent["projects"][string] | undefined;
+		if (row !== undefined && (team === projectId ? allProjects()[projectId]?.conversation === key :
+			teamForLogLine(team)?.conversation === key && row.teams.some((one) => one.id === team && one.conversation === key))) visible.add(id);
+	}
+	const see = (id: unknown) => typeof id === "number" && visible.has(String(id));
+	if (Array.isArray(fields.items)) fields.items = fields.items.filter((item: unknown) => {
+		const row = recordOf(item);
+		if (row?.kind !== "team" && row?.kind !== "wakeup") return true;
+		return see(row.conversationId) && (row.kind !== "wakeup" || typeof row.key === "string" &&
+			(row.key.startsWith("schedule-wake:") || typeof row.ref === "string" && wakeTargetForLogIn(shown, row.ref)));
+	});
+	if (Array.isArray(fields.held)) {
+		const legacy = fields.held.filter((item: unknown) => {
+			const row = recordOf(item);
+			return row?.why !== "paused" && row?.why !== "limit";
+		});
+		const extra = (view?.wakes.held ?? []).filter(({ why, conversationId }) => (why === "limit" || why === "paused") && see(conversationId));
+		fields.held = [...legacy, ...extra];
+	}
+	if (view?.deviceCounts !== undefined && visible.size) fields.leadCounts = Object.fromEntries(Object.entries(view.deviceCounts)
+		.filter(([id, { thisHour, today }]) => visible.has(id) && Number.isSafeInteger(thisHour) && thisHour >= 0 && thisHour <= 30 && Number.isSafeInteger(today) && today >= 0));
+}
+
+function wakeTargetForLogIn(shown: ReturnType<typeof storedTeamsForDevice> | undefined, id: string) {
+	return Object.values(shown?.projects ?? {}).some((row) => {
+		const wakes = recordOf(row)?.wakeups;
+		return Array.isArray(wakes) && wakes.some((wake) => recordOf(wake)?.id === id);
+	});
+}
 
 /** What a phone sees of plan notices, on the event and in the answer to limits.refresh. */
 function hideSideChatLimits(fields: Record<string, unknown>): void {
@@ -1137,7 +1224,7 @@ let droppedSaid = 0;
  * never sent unmasked, and never throws into what wrote it. The limits, branches and recovery views leave open side chats out.
  * The answers whose picture bytes go unmasked are put together by `deviceRequest` (PICTURE_ANSWERS).
  */
-export function forDevice(line: string): string | null {
+export function forDevice(line: string, view?: WakeViews): string | null {
 	try {
 		const message: unknown = JSON.parse(line);
 		if (typeof message !== "object" || message === null || Array.isArray(message)) return null;
@@ -1145,7 +1232,9 @@ export function forDevice(line: string): string | null {
 		if (Object.hasOwn(fields, "event")) {
 			if (typeof fields.event !== "string" || !TO_A_DEVICE.has(fields.event)) return null;
 			// The teams event, field by field (projects.md 15.13): nothing of it is sent as it came.
-			if (fields.event === "teams") return JSON.stringify(maskValue({ event: "teams", ...teamsForDevice(fields) }));
+			if (fields.event === "teams") return JSON.stringify(maskValue({ event: "teams", ...(fields.preview === true && view !== undefined
+				? storedTeamsForDevice(view.device) : teamsForDevice(fields)) }));
+			if (fields.event === "wakes") wakesForDevice(fields, view);
 			// The teams fields of other events (library's, a conversation's state's, needs', work's and github's).
 			teamsFieldsForDevice(fields);
 			// What teams add to a transcript's entries, each slot only through its piece's registration (#1485).
@@ -1914,7 +2003,7 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 	const stopsFollow = logged && method === "pushes.follow" && params.on === false;
 	const follow = stopsFollow ? pushes?.followForLog(deviceId, params.activity) : undefined;
 	const logParams = stopsFollow ? { ...params, projectId: follow?.projectId } : params;
-	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom) : { summary: requestSummary };
+	const words = logged ? describeDeviceAction(requestLogged(method), logParams, sideChat || method === "sideChat.open", withdrawnFrom, wakeTargetForLog) : { summary: requestSummary };
 	const writeLog = (outcome: "done" | "failed", why?: string) => {
 		const details = outcome === "done" && (follow?.stillLive() ?? true) ? words : { summary: requestSummary };
 		if (!widens) return logDevice({ device: deviceId, path, method, ...details, presence: true, outcome, why }).catch(logFailed);
@@ -1944,6 +2033,10 @@ async function deviceRequest(deviceId: string, path: DevicePath, client: Client,
 			finally { turn?.[Symbol.dispose](); }
 		};
 		const handled = method === "github.show" ? await githubShowFor(deviceId, run) : writeAttempt === undefined ? await run() : await trackGithubWrites(writeAttempt, run);
+		if (method === "teams.list") {
+			const gone = stillHere();
+			if (gone !== null) { answerOnce({ error: gone }); return "refused"; }
+		}
 		refundReset = undefined; // A reset placed or queued counts, even if the answer fails to reach the phone.
 		// What a device is sent of an answer with a projection of its own (`teams.list`'s, projects.md 15.13).
 		const result = Object.hasOwn(ANSWERS_FOR_A_DEVICE, method) ? ANSWERS_FOR_A_DEVICE[method]!(handled) : handled;

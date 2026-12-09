@@ -143,7 +143,7 @@ await withWakeStore(async ({ commit, read, restart, preview }) => {
 	wireWakeupDelivery({ deviceStandingIn: async () => undefined, publish: (view) => publications.push(view) });
 	const due = new Date(2026, 11, 8, 23, 58).getTime();
 	let now = due + 5 * 60_000;
-	const engine = { harness: read, context: () => context, log: (line: string) => logs.push(line) } as unknown as Engine;
+	const engine = { harness: read, context: () => context, broadcast() {}, log: (line: string) => logs.push(line) } as unknown as Engine;
 	const runtime = createWakeupRuntime(engine, () => now);
 	await runtime.refresh();
 	assert.equal(runtime.views(), undefined);

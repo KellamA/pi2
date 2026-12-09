@@ -99,6 +99,7 @@ import * as answers from "../src/answers.ts";
 import type { Engine } from "../src/features.ts";
 import { Library, type Meta } from "../src/state.ts";
 import { Teams } from "../src/teams.ts";
+import { Wakeups, type WakeUp } from "../src/wakeups.ts";
 import { holdFirstConversationLookup } from "./heldconversation.ts";
 import { EngineClient, PATIENT_MS, standInApp, stop, testKeychain, until } from "./patience.ts";
 
@@ -231,6 +232,10 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	"teams.setPreview": ["the teams preview, as on the Mac: off narrows; on offers agents a new tool, which widens (projects.md 15.16, answer 1)", "by its parameters"],
 	// Teams, piece 3 (#1373): Start fresh for a lead, as projects.startFresh.
 	"teams.startFresh": ["the person's ordinary act, as projects.startFresh: with the conversation and the lead the phone's confirmation showed (iphone.md 4.6)", "never"],
+	"wakeups.save": ["stores a wake-up that may run with nobody there", "always"],
+	"wakeups.turnOff": ["turning off a wake-up only narrows", "never"],
+	"wakeups.delete": ["deleting a wake-up only narrows", "never"],
+	"wakeups.runNow": ["running an allowed wake-up; past a limit, it widens", "by its parameters"],
 };
 
 {
@@ -363,7 +368,30 @@ const PERSON_REQUESTS_A_DEVICE_MAY_SEND: Record<string, [reason: string, widens:
 	for (const method of ["presented.list", "presented.file", "presented.page"]) assert.equal(personOnly(method, picture), undefined, `${method} on the socket is open to any, as reading`);
 	step("presenting's requests: a phone may send presented.picture and presented.list, with a channel, as reading; the other five are the Mac's by every path, and three the app's alone on the socket");
 
-	// Teams (#1462; iphone.md 4.6): teams.list reads, on a channel, unlogged; teams.setPreview off narrows and on widens, on a
+	// Wake-ups never enter the Outbox; the two nested text fields alone are outside the rest budget.
+for (const path of ["home", "direct", "relay", "mailbox"] as const) {
+	const gate = { path, approvalSwitch: () => null, approvalHidden: () => false } satisfies DeviceSession;
+	for (const [method, params, may] of [
+		["wakeups.save", { wakeup: { id: "u1", on: true } }, "face"],
+		["wakeups.save", { wakeup: { projectId: "p-one", team: "t-one" } }, "face"],
+		["wakeups.turnOff", { id: "u1" }, "yes"], ["wakeups.delete", { id: "u1" }, "yes"],
+		["wakeups.runNow", { id: "u1" }, "yes"], ["wakeups.runNow", { id: "u1", confirmLimit: "r1" }, "face"],
+	] as const) {
+		assert.equal(deviceMay(method, params, gate), path === "mailbox" ? "no" : may);
+		assert.deepEqual(deviceConversationParams(method), []);
+	}
+}
+const wakeText = (wakeup: Record<string, unknown>) => typedRefusal("wakeups.save", { wakeup });
+assert.equal(wakeText({ title: "×".repeat(200), words: "🌱".repeat(10_000) }), null);
+assert.match(wakeText({ title: "×".repeat(201) })!, /200 characters/);
+assert.match(wakeText({ words: "🌱".repeat(10_000) + "x" })!, /20,000 characters/);
+assert.match(wakeText({ words: [] })!, /must be text/);
+const specAt = MAX_OTHER_FROM_A_DEVICE - 4 - "wakeupspecparametertitlewords".length;
+const sizedWake = (size: number) => ({ title: "a".repeat(200), words: "a".repeat(20_000), spec: { parameter: "a".repeat(size) } });
+assert.equal(wakeText(sizedWake(specAt)), null);
+assert.match(wakeText(sizedWake(specAt + 1))!, /65,536 characters/);
+
+// Teams (#1462; iphone.md 4.6): teams.list reads, on a channel, unlogged; teams.setPreview off narrows and on widens, on a
 	// channel only; on the socket the switch is the app's both ways and the list open to any.
 	assert.deepEqual(devicePlacement("teams.list"), { list: "FROM_A_DEVICE", why: "reading: the teams event's content, through the projection the event reaches a device through (projects.md 15.13)" });
 	for (const path of ["relay", "home", "direct"] as const) {
@@ -4996,6 +5024,10 @@ FEATURES.push(() => ({ submitGate: async (_tx, conversationId, from, kind, phase
 import { obj } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-schema"))};
 FEATURES.push(() => ({ tools: [{ name: "team", description: "A stand-in for piece 9's tool (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "Handed to Web." }], details: { handoff: "h1", message: "m1" } }) }], toolNames: () => ["team"] }));
 FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results, more than the first part of a conversation holds (#1485).", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "More." }] }) }], toolNames: () => ["bulk"] }));
+import { defineWakeKind } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "wakeups.ts")).href)};
+const inert = { isCheck: false, carriesOutsideText: false, check: async () => {}, binding: async () => ({ digest: "test", handle: null }), run: async () => ({ found: [] }) };
+defineWakeKind("test-empty", inert);
+defineWakeKind("command", { ...inert, isCheck: true, forDevice: (spec) => ({ when: spec.when, variableCount: spec.variables.length }) });
 `,
 	);
 	// A connection the engine does not take for the app's while this file is there: an ordinary local connection (#1485).
@@ -5025,12 +5057,13 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		if (child !== undefined) await stop(child);
 	};
 	/** Write `pi2.teams` with the engine stopped, in place of what it holds. */
-	const storeTeams = async (doc: Record<string, unknown>) => {
+	const storeTeams = async (doc: Record<string, unknown>, wakes?: WakeUp[]) => {
 		const store = await Harness.open(await openNodeSqliteStorage(join(teamsHome, "session.sqlite")), { registry: createRegistry(), models: createModels() }, context);
 		await store.commit(async (tx) => {
 			const stored = (await tx.doc(Teams)) as unknown as Record<string, unknown>;
 			for (const key of Object.keys(stored)) delete stored[key];
 			Object.assign(stored, structuredClone(doc));
+			if (wakes !== undefined) (await tx.doc(Wakeups)).items = Object.fromEntries(wakes.map((wake) => [wake.id, wake]));
 		}, context);
 		await store.close(context);
 	};
@@ -5109,6 +5142,7 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		const scout = (await itsMac.call("projects.addAgent", { projectId: shop, template: "scout" })).id as string;
 		const forge = (await itsMac.call("projects.addAgent", { projectId: shop, template: "forge" })).id as string;
 		const hidden = (await itsMac.call("agents.duplicate", { id: forge })).id as string;
+		const { id: scoutChat } = await itsMac.call("conversation.create", { agentId: scout, model: { provider: "demo", modelId: "demo-1" } });
 		await stopIt();
 		const web = `t-${randomUUID()}`;
 		const gone = `t-${randomUUID()}`;
@@ -5118,13 +5152,19 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 			preview: { on: true, at: 1 },
 			projects: {
 				[shop]: {
-					teams: { [web]: teamOf(web, scout, { secretly: "a stored property no projection names", outsideTextIn: [4] }), [gone]: teamOf(gone, hidden, { removedAt: 3 }) },
+					teams: { [web]: teamOf(web, scout, { conversation: scoutChat, secretly: "a stored property no projection names", outsideTextIn: [4] }), [gone]: teamOf(gone, hidden, { removedAt: 3 }) },
 					members: { [scout]: web, [forge]: web, [hidden]: gone },
 					news: {},
 				},
 			},
 		};
-		await storeTeams(stored);
+		const command = "private-command-marker";
+		const wake: WakeUp = { id: "u12", projectId: shop, team: web, title: "Check", words: "Look", kind: "command",
+			spec: { command, variables: ["PRIVATE_VARIABLE"], when: "changed" }, every: 1, tell: "fired", on: false, allowed: null,
+			asking: null, lastBinding: "private-binding-marker", generation: 1, revision: 1, nextRunAt: null,
+			lastRun: { at: 1, outcome: "failed", why: command }, failures: 1, offBecause: command, found: [], pending: [],
+			createdAt: 1, updatedAt: 1, createdBy: { kind: "person" } };
+		await storeTeams(stored, [wake, { ...wake, id: "u13", team: gone }]);
 		itsMac = await startIt();
 		const second = await until("the teams engine's second pi² Remote", () => (itsRemotes[1] !== undefined && itsRemotes[1].standIn !== null ? itsRemotes[1] : undefined), { over: ended });
 		await second.event("start");
@@ -5148,6 +5188,74 @@ FEATURES.push(() => ({ tools: [{ name: "bulk", description: "One of many results
 		const { event: __, ...content } = toPhone;
 		assert.deepEqual(listed, content, "teams.list answers the phone through the same projection");
 		assert.ok(!JSON.stringify(listed).includes("secretly"));
+		const safeWake = { ...macEvent.wakeups[0] };
+		assert.equal(safeWake.id, wake.id);
+		assert.equal(safeWake.spec, undefined);
+		assert.equal(safeWake.lastRun.why, "The command failed.");
+		assert.equal(safeWake.offBecause, "Allow this wake-up again.");
+		assert.deepEqual(listed.projects[shop].wakeups, [{ ...safeWake, spec: { when: "changed", variableCount: 1 } }]);
+		assert.ok(!JSON.stringify(toPhone).includes(command));
+		const waking = await until("the phone's committed wake counts", () => second.sessionLines.get(phone.session)?.findLast((line) => line.event === "wakes" && line.leadCounts !== undefined), { over: ended });
+		assert.deepEqual(waking.leadCounts[String(scoutChat)], { thisHour: 0, today: 0 });
+		assert.equal(Object.hasOwn(waking.leadCounts, chat), false, "a flat conversation gives no count key");
+		assert.equal(Object.hasOwn(JSON.parse(forDevice(JSON.stringify({ event: "wakes", items: [], held: [], leadCounts: { [scoutChat]: { thisHour: 1, today: 3 } } }))!), "leadCounts"), false,
+			"common wire counts are never used as phone counts");
+		const macListed = await itsMac.call("teams.list");
+		const privateWake = macListed.projects[shop].wakeups[0];
+		assert.deepEqual(privateWake.spec, wake.spec);
+		assert.equal(privateWake.lastRun.why, command);
+		assert.equal(privateWake.offBecause, command);
+		macListed.projects[shop].wakeups = [safeWake];
+		assert.deepEqual(macListed, { preview: true, projects: { [shop]: macEvent } });
+		const savedSchedule = await phone.ask("schedules.save", { schedule: { title: "Check the lead", agentId: scout, prompt: "Check", repeat: { kind: "once", at: Date.now() + 3_600_000 } } });
+		assert.equal(typeof savedSchedule.result?.id, "string");
+		const scheduleId = savedSchedule.result.id;
+		await itsMac.until("the lead schedule's stored stamp", () => itsMac.events.schedules?.schedules?.some((one: any) => one.id === scheduleId && one.lead === web));
+		writeFileSync(notTheApp, "not the app");
+		const script = await App.connect(child!, teamsHome);
+		try {
+			const greeted = await script.until("the script's safe greeting", () => script.events.teams?.projects?.[shop]);
+			assert.deepEqual(greeted, macEvent);
+			assert.deepEqual(await script.call("teams.list"), macListed);
+			await assert.rejects(script.call("wakeups.runNow", { id: wake.id }), /Unknown wake-up: u12/);
+			await assert.rejects(script.call("schedules.runNow", { id: scheduleId }), /Only the person can answer this/);
+			assert.deepEqual((await phone.ask("wakeups.turnOff", { id: wake.id })).result, {});
+			const update = (app: App) => app.until("the safe changed wake-up", () => {
+				const row = app.events.teams?.projects?.[shop]?.wakeups?.[0];
+				return row?.updatedAt > safeWake.updatedAt ? row : undefined;
+			});
+			const [macUpdated, scriptUpdated] = await Promise.all([update(itsMac), update(script)]);
+			assert.deepEqual(scriptUpdated, macUpdated);
+			assert.deepEqual({ ...macUpdated, updatedAt: safeWake.updatedAt }, safeWake);
+		} finally { script.close(); rmSync(notTheApp); }
+		const draft = { projectId: shop, team: web, title: "No registered check", words: "Look", kind: "tool", spec: {}, every: 1, tell: "fired", on: true };
+		const widening = itsMac.devicesEvents.length;
+		assert.equal((await phone.ask("wakeups.save", { wakeup: draft })).error, "pi² cannot make this kind of wake-up yet.");
+		assert.equal((await itsMac.notice("widening", widening)).text, "Saved a wake-up");
+		assert.equal((await phone.ask("wakeups.save", { wakeup: { ...draft, kind: "test-empty", tell: "found" } })).error, "pi² cannot yet tell a lead what a check found.");
+		const created = await phone.ask("wakeups.save", { wakeup: { ...draft, kind: "test-empty" } });
+		assert.deepEqual(created.result, { id: "u1", asking: null });
+		assert.deepEqual((await phone.ask("wakeups.runNow", { id: "u1" })).result, { ran: true, found: 0 });
+		assert.deepEqual((await phone.ask("wakeups.delete", { id: "u1" })).result, {});
+		for (const [method, params, action] of [
+			["wakeups.save", (id: string) => ({ wakeup: { id, on: true } }), "Saved a wake-up"],
+			["wakeups.turnOff", (id: string) => ({ id }), "Turned a wake-up off"],
+			["wakeups.delete", (id: string) => ({ id }), "Deleted a wake-up"],
+			["wakeups.runNow", (id: string) => ({ id }), "Ran a wake-up now"],
+		] as const) {
+			for (const id of ["u13", "u94"]) assert.equal((await phone.ask(method, params(id))).error, `Unknown wake-up: ${id}`);
+			assert.deepEqual(await mailbox(second, method, params("u12")), { outcome: "refused", why: ONLY_ON_THE_MAC });
+			const denied = (await logOf(method)).filter((entry) => entry.outcome === "refused" || entry.outcome === "failed");
+			assert.ok(denied.some((entry) => entry.summary === action && entry.labels === undefined));
+		}
+		assert.equal((await phone.ask("wakeups.runNow", { id: wake.id })).error, "Turn this wake-up on first: it is off.");
+		assert.deepEqual((await phone.ask("schedules.runNow", { id: scheduleId })).result, { conversationId: scoutChat });
+		assert.deepEqual((await phone.ask("wakeups.delete", { id: wake.id })).result, {});
+		const sentWithoutWake = await itsMac.until("a safe teams broadcast after deletion", () => itsMac.events.teams?.projects?.[shop]?.wakeups === undefined && itsMac.events.teams?.preview === true);
+		assert.equal(sentWithoutWake, true);
+		for (const [method, summary] of [["wakeups.turnOff", `Turned wake-up u12 of team ${web.slice(0, 8)} off (project ${shop.slice(0, 8)})`],
+			["wakeups.delete", `Deleted wake-up u12 of team ${web.slice(0, 8)} (project ${shop.slice(0, 8)})`]])
+			assert.ok((await logOf(method!)).some((entry) => entry.outcome === "done" && entry.summary === summary && entry.labels === undefined));
 		// Until pieces 6 and 7 route by list, a phone names only its project's own: a write with none, or that one, acts and
 		// is logged as today or by ids; any other list, seen or hidden, or a forged one, is refused before its handler as a
 		// list that does not exist, and logged as refused, never as done.
