@@ -18,7 +18,8 @@
 // The engine sets some variables of commands itself, and a name that would undo or weaken one of them is refused,
 // saying why (`refusal`).
 
-import type { Context } from "@earendil-works/chord/context";
+import { createHash, randomUUID } from "node:crypto";
+import { defineDoc, type Tx } from "@earendil-works/pi-durable";
 import { KeychainObjects } from "./credentials.ts";
 import type { Engine, Feature } from "./features.ts";
 import { addSecrets, forgetSecrets, knowSecrets } from "./secrets.ts";
@@ -71,6 +72,51 @@ export const withValue = (list: readonly AgentVariable[], name: string): AgentVa
 
 export type VariableObjects = Pick<KeychainObjects, "read" | "write" | "delete" | "exclusive">;
 
+// Older engines read only string members and discard this member when rewriting the item.
+const MARKER = "!pi2-variable-generation";
+type Stamp = { generation: string | null; names: Record<string, { revision: string; set: boolean }> };
+const VariableRevisions = defineDoc<{ agents: Record<string, Stamp> }>({
+	kind: "pi2.variableRevisions", scope: "session", version: 1, initial: () => ({ agents: {} }), checkpointWhen: () => true,
+});
+type SelectedValue = Readonly<{ revision: string; value: string | undefined }>;
+const own = <T>(record: Record<string, T> | undefined, key: string): T | undefined =>
+	record && Object.hasOwn(record, key) ? record[key] : undefined;
+const uuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+
+// This seal stays in the item, not in the revision document or binding. It detects edits leaving the generation intact.
+const seal = (generation: string, values: Record<string, string>) =>
+	createHash("sha256").update(JSON.stringify([generation, Object.keys(values).sort().map((name) => [name, values[name]])])).digest("hex");
+
+function revisions(stamp: Stamp | undefined, list: readonly AgentVariable[] | undefined, names: readonly string[]): ReadonlyMap<string, string> | undefined {
+	if (!list) return undefined;
+	if (names.length === 0) return new Map();
+	if (!uuid(stamp?.generation)) return undefined;
+	const selected = new Map<string, string>();
+	for (const name of names) {
+		const variable = list.find((each) => each.name === name), entry = own(stamp?.names, name);
+		if (!variable || entry?.set !== variable.set || !uuid(entry?.revision)) return undefined;
+		selected.set(name, entry.revision);
+	}
+	return selected;
+}
+
+/** Private transaction read for binding. This never consults the Keychain or reads any value. */
+export async function variableRevisionsIn(tx: Tx, agentId: string, names: readonly string[]): Promise<ReadonlyMap<string, string> | undefined> {
+	const agent = own((await tx.doc(Agents)).agents, agentId);
+	const stamp = names.length === 0 || !running?.hasRevisionDocument() ? undefined : own((await tx.doc(VariableRevisions)).agents, agentId);
+	return revisions(stamp, agent && (agent.variables ?? []), names);
+}
+
+/** Call outside a commit. A repair makes old revisions unusable; it never authorizes the new ones. */
+export async function prepareVariableValues(agentId: string, names: readonly string[]): Promise<ReadonlyMap<string, SelectedValue> | undefined> {
+	return running?.prepare(agentId, [...names]);
+}
+
+/** No I/O or await: launch uses this to compare with the already prepared revisions. */
+export function variableRevisionsNow(agentId: string, names: readonly string[]): ReadonlyMap<string, string> | undefined {
+	return running?.revisionsNow(agentId, names);
+}
+
 /**
  * The values of variables in the Keychain, one item to an owner (an agent, an MCP server) named by its account, each
  * read once and then kept in memory, so that what starts a command or a server does not ask the Keychain each time.
@@ -95,11 +141,29 @@ export class VariableValues {
 	async read(account: string): Promise<Record<string, string>> {
 		const cached = this.#known.get(account);
 		if (cached !== undefined) return cached;
+		return (await this.#load(account)).values;
+	}
+
+	async #load(account: string) {
 		const stored = (await this.#keychain.read(account)) ?? {};
-		const values: Record<string, string> = {};
-		for (const [name, value] of Object.entries(stored)) if (typeof value === "string") values[name] = value;
+		const values = Object.fromEntries(Object.entries(stored)
+			.filter((entry): entry is [string, string] => entry[0] !== MARKER && typeof entry[1] === "string"));
 		this.#keep(account, values);
-		return values;
+		return { values, marker: stored[MARKER] };
+	}
+
+	/** The marker and the values must come from the very same read, never from the command cache. */
+	async readItem(account: string): Promise<{ values: Record<string, string>; generation: string | undefined }> {
+		const { values, marker } = await this.#load(account);
+		const generation = Array.isArray(marker) && marker.length === 2 && uuid(marker[0]) && marker[1] === seal(marker[0], values) ? marker[0] : undefined;
+		return { values, generation };
+	}
+
+	/** Used by the agent owner under its write gate, after the durable pending mark. */
+	async writeStamped(account: string, values: Record<string, string>, generation: string, what: string): Promise<void> {
+		addSecrets(account, Object.values(values));
+		await this.#keychain.write(account, { ...values, [MARKER]: [generation, seal(generation, values)] }, what);
+		this.#keep(account, values);
 	}
 
 	/** Set or replace one value. */
@@ -122,7 +186,7 @@ export class VariableValues {
 		return this.#keychain.exclusive(account, async () => {
 			this.#known.delete(account);
 			const kept = await this.read(account);
-			if (name in kept) return kept[name] === value;
+			if (Object.hasOwn(kept, name)) return kept[name] === value;
 			const next = { ...kept, [name]: value };
 			addSecrets(account, [value]);
 			await this.#keychain.write(account, next, "the value");
@@ -136,7 +200,7 @@ export class VariableValues {
 		return this.#keychain.exclusive(account, async () => {
 			this.#known.delete(account);
 			const values = { ...(await this.read(account)) };
-			if (!(name in values)) return;
+			if (!Object.hasOwn(values, name)) return;
 			delete values[name];
 			if (Object.keys(values).length === 0) await this.#keychain.delete(account);
 			else await this.#keychain.write(account, values, "the change");
@@ -160,6 +224,9 @@ let running:
 			meta(id: number): Meta | undefined;
 			agents(): Record<string, AgentProfile>;
 			copy(from: string, to: string, names: readonly string[]): Promise<void>;
+			prepare(agentId: string, names: readonly string[]): Promise<ReadonlyMap<string, SelectedValue> | undefined>;
+			revisionsNow(agentId: string, names: readonly string[]): ReadonlyMap<string, string> | undefined;
+			hasRevisionDocument(): boolean;
 	  }
 	| undefined;
 
@@ -195,14 +262,102 @@ export async function agentVariables(id: number): Promise<Record<string, string>
 export const variables = (host: Parameters<Feature>[0], engine: Engine, values = new VariableValues()): ReturnType<Feature> => {
 	const read = (agentId: string): Promise<Record<string, string>> => values.read(variablesAccount(agentId));
 
-	/** Change an agent's list of variables in its profile. */
-	const edit = async (agentId: string, change: (list: AgentVariable[]) => AgentVariable[], context: Context = engine.context()) => {
+	const context = () => engine.context();
+	const proof = new Map<string, Stamp>();
+	const locks = new Map<string, Promise<unknown>>();
+	// Hold across both stores, not just the item write. Launch consults only the last verified, uninvalidated proof.
+	async function gated<T>(id: string, fn: () => Promise<T>): Promise<T> {
+		const next = (locks.get(id) ?? Promise.resolve()).catch(() => {}).then(fn);
+		locks.set(id, next);
+		try { return await next; } finally { if (locks.get(id) === next) locks.delete(id); }
+	}
+	const stored = async (id: string) => own((await engine.harness().snapshot(Agents, context()))?.agents, id);
+	const stampOf = async (id: string) => own((await engine.harness().snapshot(VariableRevisions, context()))?.agents, id);
+	// tx.doc would create a document that did not exist. Cold startup reads metadata only.
+	let hasRevisionDocument = false;
+	const putStamp = async (id: string, stamp: Stamp | undefined) => {
+		await engine.harness().commit(async (tx) => {
+			const { agents } = await tx.doc(VariableRevisions);
+			if (stamp) agents[id] = stamp;
+			else delete agents[id];
+		}, context());
+		hasRevisionDocument = true;
+	};
+
+	/** Change the profile and publish any new stamp in one commit. */
+	const edit = async (agentId: string, change: (list: AgentVariable[]) => AgentVariable[], stamp?: (list: AgentVariable[]) => Stamp) => {
 		await engine.harness().commit(async (tx) => {
 			const agent = (await tx.doc(Agents)).agents[agentId];
 			if (agent === undefined) throw new Error(`Unknown agent: ${agentId}`);
-			agent.variables = change(JSON.parse(JSON.stringify(agent.variables ?? [])));
-		}, context);
+			const list = change(JSON.parse(JSON.stringify(agent.variables ?? [])));
+			if (stamp) (await tx.doc(VariableRevisions)).agents[agentId] = stamp(list);
+			agent.variables = list;
+		}, context());
 	};
+	const minted = (generation: string, list: readonly AgentVariable[], before?: Stamp, changed?: string): Stamp => ({
+		generation, names: Object.fromEntries(list.map(({ name, set }) => {
+			const old = own(before?.names, name);
+			return [name, { set, revision: name !== changed && old?.set === set && uuid(old.revision) ? old.revision : randomUUID() }];
+		})),
+	});
+
+	// No item access is added for unstamped accounts. Owners of MCP variables never go through this path.
+	const changeValue = (id: string, name: string, value: string | undefined, copy = false): Promise<void> => gated(id, async () => {
+		const account = variablesAccount(id);
+		const change = (list: AgentVariable[]) => value === undefined ? list.filter((each) => each.name !== name)
+			: copy ? list.map((each) => each.name === name ? { name, set: true } : each) : withValue(list, name);
+		if (copy) {
+			const variable = (await stored(id))?.variables?.find((each) => each.name === name);
+			if (!variable || variable.set) return;
+		}
+		const stamp = await stampOf(id);
+		if (!stamp) {
+			if (value === undefined) { await edit(id, change); await values.remove(account, name); }
+			else if (!copy) { await values.set(account, name, value); await edit(id, change); }
+			else if (await values.setUnlessSet(account, name, value)) await edit(id, change);
+			return;
+		}
+		proof.delete(id);
+		const generation = randomUUID();
+		let before: Stamp | undefined;
+		try {
+			const item = await values.readItem(account);
+			if (item.generation !== undefined && item.generation === stamp.generation) before = stamp;
+			if (copy && Object.hasOwn(item.values, name) && item.values[name] !== value) return;
+			const next = value === undefined ? { ...item.values } : { ...item.values, [name]: value };
+			if (value === undefined) delete next[name];
+			await putStamp(id, { generation: null, names: {} });
+			await values.writeStamped(account, next, generation, value === undefined ? "the change" : "the value");
+		} catch (error) {
+			// As before, a failed removal must not leave the value available to ordinary commands.
+			if (value === undefined) await edit(id, change);
+			throw error;
+		}
+		await edit(id, change, (list) => minted(generation, list, before, name));
+	});
+
+	const prepare = (id: string, names: readonly string[]) => gated(id, async () => {
+		if (names.length === 0) return await stored(id) ? new Map<string, SelectedValue>() : undefined;
+		proof.delete(id);
+		try {
+			const list = (await stored(id))?.variables;
+			if (!list || names.some((name) => !list.some((each) => each.name === name && refusal(name) === undefined))) return undefined;
+			const account = variablesAccount(id), stamp = await stampOf(id);
+			const item = await values.readItem(account);
+			// An absent or damaged item can be stamped empty only when the profile expects no set values.
+			if (list.some(({ name, set }) => set && !Object.hasOwn(item.values, name))) return undefined;
+			const selected = stamp && item.generation === stamp.generation ? revisions(stamp, list, names) : undefined;
+			if (!selected) {
+				const next = minted(randomUUID(), list);
+				await putStamp(id, { generation: null, names: {} });
+				await values.writeStamped(account, item.values, next.generation!, "the change");
+				await putStamp(id, next);
+				return undefined; // Repair is not verification of the previously allowed binding.
+			}
+			proof.set(id, stamp!);
+			return new Map([...selected].map(([name, revision]) => [name, { revision, value: list.find((each) => each.name === name)!.set ? item.values[name] : undefined }]));
+		} catch { return undefined; }
+	});
 
 	const agentOf = (params: Record<string, unknown>): AgentProfile => {
 		const id = params.agentId;
@@ -219,10 +374,17 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 		for (const agent of Object.values(engine.agents())) {
 			if (!(agent.variables ?? []).some((variable) => variable.set)) continue;
 			try {
-				const kept = await read(agent.id);
-				if (agent.variables!.every((variable) => !variable.set || variable.name in kept)) continue;
-				await edit(agent.id, (list) => list.map((variable) => ({ ...variable, set: variable.set && variable.name in kept })));
-				engine.log(`variables of agent ${agent.id}: some had no value in the Keychain, and are shown as not set`);
+				await gated(agent.id, async () => {
+					const list = (await stored(agent.id))?.variables;
+					if (!list?.some((each) => each.set)) return;
+					const kept = await read(agent.id);
+					if (list.every((variable) => !variable.set || Object.hasOwn(kept, variable.name))) return;
+					proof.delete(agent.id);
+					const stamp = await stampOf(agent.id);
+					await edit(agent.id, (current) => current.map((variable) => ({ ...variable, set: variable.set && Object.hasOwn(kept, variable.name) })),
+						stamp ? () => ({ generation: null, names: {} }) : undefined);
+					engine.log(`variables of agent ${agent.id}: some had no value in the Keychain, and are shown as not set`);
+				});
 			} catch (error) {
 				engine.log(`variables of agent ${agent.id} could not be read from the Keychain:`, error instanceof Error ? error.message : error);
 			}
@@ -232,33 +394,39 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 	running = {
 		values: async (agent) => {
 			const kept = await read(agent.id);
-			const given: Record<string, string> = {};
-			for (const variable of agent.variables ?? []) if (variable.set && variable.name in kept) given[variable.name] = kept[variable.name]!;
-			return given;
+			return Object.fromEntries((agent.variables ?? []).flatMap(({ name, set }) => {
+				const value = set ? own(kept, name) : undefined;
+				return value === undefined ? [] : [[name, value]];
+			}));
 		},
 		meta: (id) => host.meta(id as never),
 		agents: () => engine.agents(),
+		prepare,
+		hasRevisionDocument: () => hasRevisionDocument,
+		revisionsNow: (id, names) => {
+			if (names.length > 0 && locks.has(id)) return undefined;
+			const agent = own(engine.agents(), id);
+			return revisions(proof.get(id), agent && (agent.variables ?? []), names);
+		},
 		copy: async (from, to, names) => {
 			// Only what the source's profile, as stored now, says has a value: its account may hold values a deleted agent of
 			// the same id left there (its clean-up failed), which are no one's to copy (#1462).
 			const marked = new Set(((await engine.harness().snapshot(Agents, engine.context()))?.agents[from]?.variables ?? []).filter((each) => each.set).map((each) => each.name));
 			if (!names.some((name) => marked.has(name))) return;
 			const source = await read(from);
-			const stored = async () => (await engine.harness().snapshot(Agents, engine.context()))?.agents[to];
 			for (const name of names) {
-				const value = marked.has(name) ? source[name] : undefined;
-				const variable = (await stored())?.variables?.find((each) => each.name === name);
-				if (value === undefined || variable === undefined || variable.set) continue;
-				if (!(await values.setUnlessSet(variablesAccount(to), name, value))) continue;
-				// Marked only while still listed: a variable the person removed meanwhile is not brought back.
-				await edit(to, (list) => list.map((each) => (each.name === name ? { name, set: true } : each)));
+				const value = marked.has(name) ? own(source, name) : undefined;
+				if (value !== undefined) await changeValue(to, name, value, true);
 			}
 		},
 	};
 
 	return {
 		// Not waited for: the engine need not wait for the Keychain to start, and a command reads what it needs anyway.
-		start: async () => void check(),
+		start: async () => {
+			hasRevisionDocument = (await engine.harness().snapshot(VariableRevisions, context())) !== undefined;
+			void check();
+		},
 		handlers: {
 			/** Set or replace the value of one of an agent's variables, adding the name if it is new. */
 			"variables.set": async (params) => {
@@ -267,9 +435,7 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 				const value = variableValue(params.value);
 				const list = agent.variables ?? [];
 				if (!list.some((variable) => variable.name === name) && list.length >= MAX_VARIABLES) throw new Error(`An agent can have ${MAX_VARIABLES} variables at most.`);
-				// The value first: the profile never says there is one that the Keychain does not hold.
-				await values.set(variablesAccount(agent.id), name, value);
-				await edit(agent.id, (current) => withValue(current, name));
+				await changeValue(agent.id, name, value);
 				return {};
 			},
 			/** Remove one of an agent's variables, its value with it. */
@@ -277,24 +443,29 @@ export const variables = (host: Parameters<Feature>[0], engine: Engine, values =
 				const agent = agentOf(params);
 				if (typeof params.name !== "string") throw new Error("Say which variable to remove.");
 				const name = params.name;
-				// The name first: from then on no command gets it, even if the Keychain cannot be changed now.
-				await edit(agent.id, (current) => current.filter((variable) => variable.name !== name));
-				await values.remove(variablesAccount(agent.id), name);
+				await changeValue(agent.id, name, undefined);
 				return {};
 			},
 		},
 		// The copy gets the names, not the values: a secret is not copied without the person doing it.
 		agentDuplicated: async (sourceId, copyId) => {
 			const names = (engine.agents()[sourceId]?.variables ?? []).map((variable) => ({ name: variable.name, set: false }));
-			if (names.length > 0) await edit(copyId, () => names);
+			if (names.length > 0) await gated(copyId, async () => {
+				proof.delete(copyId);
+				await edit(copyId, () => names);
+			});
 		},
 		// Once the agent is deleted (agents.delete asks it after its commit): what it throws is said in engine.log.
-		deletingAgent: async (agentId) => {
+		deletingAgent: (agentId) => gated(agentId, async () => {
+			proof.delete(agentId);
+			const stamp = await stampOf(agentId);
+			if (stamp) await putStamp(agentId, { generation: null, names: {} });
 			try {
 				await values.forget(variablesAccount(agentId));
 			} catch (error) {
 				throw new Error(`Its variables could not be removed from the Keychain, and are left under its account, which no agent reads (${error instanceof Error ? error.message : String(error)}).`);
 			}
-		},
+			if (stamp) await putStamp(agentId, undefined);
+		}),
 	};
 };
