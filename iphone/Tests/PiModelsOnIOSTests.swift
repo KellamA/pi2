@@ -25,7 +25,7 @@ struct PiModelsOnIOSTests {
     @Test func projectedTeamsDoNotFillInWithheldParts() throws {
         let payload = Data(#"""
             {"preview":true,"projects":{"p":{"depth":3,"answerQuestions":false,"members":{},"topPaused":false,
-            "teams":[{"id":"t-future","projectId":"p","lead":"a","above":"p","conversation":null,"earlier":[],
+            "teams":[{"id":"t-b531621d-f6d3-48d4-8ce2-183ff63edb8b","projectId":"p","lead":"a","above":"p","conversation":null,"earlier":[],
             "list":"future-list","withoutAsking":{},"effective":{},"madeBy":{"kind":"future-origin","project":"not-a-join"},
             "createdAt":1,"updatedAt":1,"level":1,"listNow":"pi2:p","folderNow":null,"watcher":null}]}}}
             """#.utf8)
@@ -37,7 +37,7 @@ struct PiModelsOnIOSTests {
         #expect(team.sharedFiles == nil && team.sharedWithYou == nil && team.ownedListId == nil)
         #expect(team.list == .named("future-list") && team.madeBy.kind == "future-origin" && team.madeBy.project == nil)
         #expect(TeamWords.name(of: team, leadName: "Profile") == "Profile")
-        #expect(TeamWords.confirmedName(of: team) == "t-future")
+        #expect(TeamWords.confirmedName(of: team) == "t-b531621d-f6d3-48d4-8ce2-183ff63edb8b")
     }
 
     @Test func teamWordsFollowTheCommonStateOrder() throws {

@@ -23,12 +23,12 @@ public enum TeamWords {
     }
 
     public static func name(of team: TeamRow, leadName: String?) -> String {
-        team.confirmedName ?? leadName ?? confirmedName(of: team)
+        team.confirmedName ?? leadName ?? String(team.id.prefix(8))
     }
 
     /// For statements made by pi², do not substitute a profile name supplied by an agent (T44).
     public static func confirmedName(of team: TeamRow) -> String {
-        team.confirmedName ?? String(team.id.prefix(8))
+        team.confirmedName ?? team.id
     }
 
     public static func switchTitle(_ key: String, top: Bool = false) -> String {

@@ -61,8 +61,9 @@ func checkTeams(fixture: URL) async {
     project["loops"] = [["id": "l1", "kind": "future-loop", "teams": [ids[0], ids[1]], "since": 50, "count": 10], ["id": "broken"]]
     project["adoptions"] = [["teamId": ids[0], "formerProject": "source", "canReverse": false], ["teamId": "broken"]]
     let amount = ["cost": 1.25, "tokens": 10] as [String: Any]
+    let teamTotal = ["cost": 3.75, "tokens": 30] as [String: Any]
     let spend: [String: Any] = ["day": "2026-12-07", "agents": ["web": amount, "broken": ["tokens": 4]], "leads": ["web": amount],
-                               "teams": [ids[0]: ["own": amount, "total": amount], "broken": ["own": amount]], "unattributed": ["cost": 0, "tokens": 2]]
+                               "teams": [ids[0]: ["own": amount, "total": teamTotal], "broken": ["own": amount]], "unattributed": ["cost": 0, "tokens": 2]]
     project["spend"] = spend
     project["data"] = [ids[0]: ["notes": ["note"]]]
     project["futurePart"] = ["ignored": true]
@@ -88,8 +89,11 @@ func checkTeams(fixture: URL) async {
     expect(later.adoptions?.map(\.id) == [ids[0]] && later.adoptions?.first?.formerProject == "source"
            && later.adoptions?.first?.canReverse == false, "adoption keeps its source and explicit reversal status")
     expect(later.spend?.day == "2026-12-07" && later.spend?.agents.keys.sorted() == ["web"] && later.spend?.leads["web"]?.cost == 1.25
-           && later.spend?.teams.keys.sorted() == [ids[0]] && later.spend?.teams[ids[0]]?.own.tokens == 10
-           && later.spend?.teams[ids[0]]?.total.cost == 1.25 && later.spend?.unattributed.tokens == 2, "spend preserves measured values and drops only broken rows")
+           && later.spend?.teams.keys.sorted() == [ids[0]] && later.spend?.unattributed.tokens == 2,
+           "spend preserves measured values and drops only broken rows")
+    let teamSpend = later.spend?.teams[ids[0]]
+    expect(teamSpend?.own.cost == 1.25 && teamSpend?.own.tokens == 10, "team own spend is not the total")
+    expect(teamSpend?.total.cost == 3.75 && teamSpend?.total.tokens == 30, "team total spend is not its own")
     transport.play(line(["event": "usage", "models": [], "agents": [], "conversations": [], "days": [],
                          "total": amount, "today": amount, "budget": [:], "overBudget": false,
                          "teamSpend": ["p1": spend, "broken": ["day": "2026-12-07"]]]))
@@ -153,6 +157,22 @@ func checkTeams(fixture: URL) async {
     expect(listed?.teams.last?.madeBy.project == "source" && listed?.teams.last?.ownedListId == "pi2:source"
            && listed?.teams.last?.sharedFiles?.map(\.path) == ["README.md"]
            && listed?.teams.last?.sharedFiles?.first?.readers == [ids[0]], "Mac row keeps adoption origin, owned list and valid outgoing shares")
+
+    var emptyReleases = project
+    emptyReleases["releases"] = [[String: Any]]()
+    transport.play(line(["event": "teams", "preview": true, "projects": ["p1": emptyReleases]]))
+    expect(original.releases == nil && session.teams?.projects["p1"]?.releases == [],
+           "an omitted typed release collection differs from one sent empty")
+
+    for missingKey in ["folderNow", "watcher"] {
+        var middle = teams[1]
+        middle.removeValue(forKey: missingKey)
+        var projected = project
+        projected["teams"] = [teams[0], middle, teams[2]]
+        transport.play(line(["event": "teams", "preview": true, "projects": ["p1": projected]]))
+        expect(session.teams?.projects["p1"]?.teams.map(\.id) == [ids[0], ids[2]],
+               "omitting required nullable \(missingKey) drops only its row, not either neighbour")
+    }
 
     transport.play(#"{"event":"teams","preview":false,"projects":{}}"#)
     // The Settings binding uses this exact request and reads only session.teams.preview back. The reply alone is not
