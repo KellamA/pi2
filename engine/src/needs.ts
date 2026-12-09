@@ -82,7 +82,13 @@ export type StoredNeed =
 	| (StoredBase & { kind: "rule"; text: string; binds: "orchestrator" | "everyone"; why: string | null })
 	| (StoredBase & { kind: "limit"; start: Start; limit: LimitReading; confirmed?: LimitReading[] });
 
-export type NeedsDoc = { items: Record<string, StoredNeed>; next: number };
+type AnyStoredNeed = StoredNeed | RegisteredStoredNeed;
+export type NeedsDoc = {
+	items: Record<string, StoredNeed>;
+	next: number;
+	/** Kept apart from the built-in store's readers. Absent until the first registered card is put. */
+	registeredItems?: Record<string, RegisteredStoredNeed>;
+};
 
 const emptyNeeds = (): NeedsDoc => ({ items: {}, next: 1 });
 
@@ -149,6 +155,8 @@ export type NeedItem =
 	| (WireBase & { kind: "rule"; text: string; binds: "orchestrator" | "everyone"; why: string | null })
 	| (WireBase & { kind: "limit"; start: Start; limit: LimitReading });
 
+export type NeedKind = NeedItem["kind"] | RegisteredKind;
+
 /** One shape for every answer, by kind. */
 export type NeedAnswer =
 	| { kind: "approval"; decision: ApprovalAnswer }
@@ -158,9 +166,23 @@ export type NeedAnswer =
 	| { kind: "reach"; allow: boolean }
 	| { kind: "rule"; accept: false }
 	| { kind: "rule"; accept: true; text?: string; binds?: "orchestrator" | "everyone" }
-	| { kind: "limit"; start: boolean };
+	| { kind: "limit"; start: boolean }
+	| RegisteredNeedAnswer;
 
-export type StoredKind = StoredNeed["kind"];
+/**
+ * A kind's owner augments this map with `{ data, answer, item }` payload types, and registers the kind below.
+ * None of the payload types include `kind`. `data` lives inside the stored card; engine-wide marks stay beside it.
+ */
+export interface NeedKindTypes {}
+
+type BuiltinNeedKind = NeedItem["kind"];
+type RegisteredKind = Exclude<keyof NeedKindTypes & string, BuiltinNeedKind>;
+type KindField<K extends RegisteredKind, F extends "data" | "answer" | "item"> = NeedKindTypes[K] extends Record<F, object> ? NeedKindTypes[K][F] : never;
+type RegisteredStoredNeed = { [K in RegisteredKind]: StoredBase & { kind: K; data: KindField<K, "data"> } }[RegisteredKind];
+export type RegisteredNeedItem = { [K in RegisteredKind]: WireBase & { kind: K } & KindField<K, "item"> }[RegisteredKind];
+type RegisteredNeedAnswer = { [K in RegisteredKind]: { kind: K } & KindField<K, "answer"> }[RegisteredKind];
+
+export type StoredKind = AnyStoredNeed["kind"];
 
 /**
  * What a kind's handler may ask of `claim`: keep the item waiting (as it changed it), and do something once stored.
@@ -174,7 +196,7 @@ export type AnswerResult = Record<string, never> | { held: true; limit: LimitRea
  * What a kind's answer does (3.9): run inside the commit that takes the item off the list, so the answer and its effect
  * are stored together, once. Throwing refuses the answer and leaves the item waiting, as it was.
  */
-export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<StoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>) => Promise<AnswerOutcome | undefined>;
+export type AnswerHandler<K extends StoredKind> = (tx: Tx, need: Extract<AnyStoredNeed, { kind: K }>, answer: Extract<NeedAnswer, { kind: K }>) => Promise<AnswerOutcome | undefined>;
 
 // ---- Words
 
@@ -189,10 +211,14 @@ export const MAX_CHOICE = 60;
 export const MIN_CHOICES = 2;
 export const MAX_CHOICES = 6;
 
-const KINDS: readonly NeedItem["kind"][] = ["approval", "question", "decision", "reach", "rule", "limit"];
+const KINDS: readonly BuiltinNeedKind[] = ["approval", "question", "decision", "reach", "rule", "limit"];
+// These are never owned by the conversation that their card names, even without Teams or a registered kind (15.4).
+const PERSON_ONLY_KINDS: ReadonlySet<string> = new Set([
+	"teamLead", "teamSettings", "teamPlanItem", "commandCheck", "toolCheck", "workWake", "lookOver", "teamRemoval", "teamRule",
+]);
 const DECISIONS: readonly ApprovalAnswer[] = ["once", "always", "rule", "deny"];
 /** How each kind is named in a refusal. */
-const NAMED: Record<NeedItem["kind"], string> = {
+const NAMED: Record<BuiltinNeedKind, string> & Partial<Record<RegisteredKind, string>> = {
 	approval: "a request for approval",
 	question: "a question",
 	decision: "a decision",
@@ -214,6 +240,34 @@ let reads = 0;
 let sent = "";
 const handlers = new Map<StoredKind, AnswerHandler<never>>();
 
+export type NeedKindDefinition<K extends RegisteredKind> = {
+	/** Fixed words of pi²'s for a refusal, never words taken from a card or an answer. */
+	named: string;
+	/** Pure form check. False or a throw gives the same fixed error; no answer data is echoed. */
+	check: (answer: Readonly<Record<string, unknown>>) => answer is Extract<NeedAnswer, { kind: K }>;
+	/** Select only public fields. Receives the card's data and public frame, not the stored item or its marks. */
+	item: (data: Readonly<KindField<K, "data">>, frame: Readonly<WireBase>) => KindField<K, "item"> & Partial<Pick<WireBase, "agentId" | "agentName">>;
+};
+type RegisteredDefinition = { named: string; check: (answer: Readonly<Record<string, unknown>>) => boolean; item: (data: never, frame: WireBase) => object };
+const registeredKinds = new Map<NeedKind, RegisteredDefinition>();
+
+/** Install a kind's shape and projection. Its transactional handler is still registered through `onAnswer`. */
+export function defineNeedKind<K extends RegisteredKind>(kind: K, definition: NeedKindDefinition<K>): void {
+	if (KINDS.some((builtin: NeedKind) => builtin === kind) || registeredKinds.has(kind)) throw new Error(`Need kind already defined: ${kind}`);
+	const { named, check, item } = definition;
+	Object.defineProperty(NAMED, kind, { value: named });
+	registeredKinds.set(kind, { named, check, item });
+}
+
+function checkRegistered(definition: RegisteredDefinition, answer: unknown): void {
+	try {
+		if (isObject(answer) && definition.check(answer)) return;
+	} catch {
+		// A validator's exception is not a refusal to send: it might include the input.
+	}
+	throw new Error(`The answer to ${definition.named} is not in the right form.`);
+}
+
 /**
  * What a kind's answer does, set by the issue that puts that kind (12.1): questions and decisions here, reach requests
  * and proposed rules #465, limit cards #464. One handler a kind; a second replaces the first. Approvals have none: their
@@ -223,30 +277,43 @@ export function onAnswer<K extends StoredKind>(kind: K, handler: AnswerHandler<K
 	handlers.set(kind, handler as unknown as AnswerHandler<never>);
 }
 
+type NeedToPut<T> = DistributiveOmit<T, "id" | "createdAt"> & { createdAt?: number };
+
 /**
  * Put a need on the list, in the commit `tx` that makes what it is about. A call run again after a crash (same
  * `callId`) gets the one it put. The project must exist and not be deleted.
  */
-export async function putNeed(tx: Tx, given: DistributiveOmit<StoredNeed, "id" | "createdAt"> & { createdAt?: number }): Promise<StoredNeed> {
+export function putNeed(tx: Tx, given: NeedToPut<StoredNeed>): Promise<StoredNeed>;
+export function putNeed(tx: Tx, given: NeedToPut<RegisteredStoredNeed>): Promise<RegisteredStoredNeed>;
+export async function putNeed(tx: Tx, given: NeedToPut<AnyStoredNeed>): Promise<AnyStoredNeed> {
 	const doc = await needsIn(tx);
-	if (given.callId !== null) {
-		const earlier = Object.values(doc.items).find((need) => need.callId === given.callId);
+	const registered = registeredKinds.has(given.kind);
+	if (!registered && !isBuiltinStoredKind(given.kind)) throw new Error("This need kind is not registered");
+	const previous = registered ? doc.registeredItems : doc.items;
+	if (given.callId !== null && previous !== undefined) {
+		const earlier = Object.values(previous).find((need) => need.callId === given.callId);
 		if (earlier !== undefined) return earlier;
 	}
 	const project = (await tx.doc(Projects)).projects[given.projectId];
 	if (project === undefined || project.deletedAt !== undefined) throw new Error(`Unknown project: ${given.projectId}`);
-	const need = { ...given, id: `n${doc.next}`, createdAt: given.createdAt ?? Date.now() } as StoredNeed;
+	const need = { ...given, id: `n${doc.next}`, createdAt: given.createdAt ?? Date.now() } as AnyStoredNeed;
 	doc.next += 1;
-	doc.items[need.id] = need;
+	const items: Record<string, AnyStoredNeed> = registered ? (doc.registeredItems ??= {}) : doc.items;
+	items[need.id] = need;
 	return need;
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 /** Take a need off the list without an answer, in the commit `tx`: the item, or undefined if it was not waiting. */
-export async function withdrawNeed(tx: Tx, id: string): Promise<StoredNeed | undefined> {
+export async function withdrawNeed(tx: Tx, id: string): Promise<AnyStoredNeed | undefined> {
 	const doc = await needsIn(tx);
 	const need = doc.items[id];
+	if (need === undefined && doc.registeredItems !== undefined) {
+		const registered = doc.registeredItems[id];
+		if (registered !== undefined) delete doc.registeredItems[id];
+		return registered;
+	}
 	if (need !== undefined) delete doc.items[id];
 	if (need?.kind === "decision" && need.presentation !== undefined) await presentationEnded?.(tx, need, { ended: "withdrawn" });
 	return need;
@@ -267,10 +334,14 @@ export function onPresentationEnded(handler: typeof presentationEnded): void {
  */
 export type PresentedAnswer = { chose: string; choice: string } | { words: string };
 
-/** The needs stored and waiting, oldest first: a plain copy. */
+const isBuiltinStoredKind = (kind: string) => kind !== "approval" && (KINDS as readonly string[]).includes(kind);
+
+/** The built-in needs stored and waiting, oldest first: a plain copy. */
 export function storedNeeds(): StoredNeed[] {
-	return Object.values(structuredClone(current.items)).sort(oldestFirst);
+	return Object.values(structuredClone(current.items)).filter((need) => isBuiltinStoredKind(need.kind)).sort(oldestFirst);
 }
+
+const allStored = (doc: NeedsDoc): AnyStoredNeed[] => [...Object.values(doc.items), ...Object.values(doc.registeredItems ?? {})];
 
 const oldestFirst = (a: { createdAt: number; id: string }, b: { createdAt: number; id: string }) => a.createdAt - b.createdAt || a.id.localeCompare(b.id, "en", { numeric: true });
 
@@ -289,7 +360,12 @@ function words(value: unknown, field: string): string {
 /** An answer as a request gives it, checked against the shape of its kind (3.9), whatever it answers. */
 export function checkAnswer(given: unknown): NeedAnswer {
 	if (!isObject(given)) throw new Error("answer must be an object with a kind");
-	const kind = given.kind as NeedItem["kind"];
+	const kind = given.kind as BuiltinNeedKind;
+	const registered = registeredKinds.get(kind);
+	if (registered !== undefined) {
+		checkRegistered(registered, given);
+		return given as NeedAnswer;
+	}
 	if (!KINDS.includes(kind)) throw new Error(`Unknown kind of answer: ${repeated(given.kind)}`);
 	const flag = (field: string) => {
 		if (typeof given[field] !== "boolean") throw new Error(`${field} must be true or false`);
@@ -365,8 +441,10 @@ function inboxAnswer(item: InboxItem, answer: NeedAnswer): string {
 }
 
 /** Why `answer` does not answer the stored `need`; nothing when it does. */
-function checkStored(need: StoredNeed, answer: NeedAnswer): void {
+function checkStored(need: AnyStoredNeed, answer: NeedAnswer): void {
 	if (answer.kind !== need.kind) throw new Error(`This is ${NAMED[need.kind]}, not ${NAMED[answer.kind]}`);
+	const registered = registeredKinds.get(need.kind);
+	if (registered !== undefined) return checkRegistered(registered, answer);
 	if (need.kind === "decision" && answer.kind === "decision") {
 		if ("choice" in answer && !need.choices.some((choice) => choice.id === answer.choice)) throw new Error(`There is no choice ${repeated(answer.choice)} in this decision`);
 		if ("text" in answer && !need.words) throw new Error("This decision takes one of its choices, not an answer in words");
@@ -387,7 +465,7 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		if (wired.inbox.take(id, (item) => inboxAnswer(item, answer)) === undefined) throw new Error(GONE);
 		return {};
 	}
-	const seen = current.items[id];
+	const seen = current.items[id] ?? current.registeredItems?.[id];
 	if (seen === undefined) throw new Error(GONE);
 	const engine = running;
 	const outcome = await engine.harness().commit(async (tx) => {
@@ -395,7 +473,8 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		// device may add, at the write itself (agentrequests.ts, #1464).
 		if (device !== undefined) actingForDevice(tx, device);
 		const doc = await needsIn(tx);
-		const need = doc.items[id];
+		const items: Record<string, AnyStoredNeed> = doc.items[id] === undefined ? doc.registeredItems ?? doc.items : doc.items;
+		const need = items[id];
 		if (need === undefined) throw new Error(GONE);
 		checkStored(need, answer);
 		if (need.kind === "limit" && seen.kind === "limit" && answer.kind === "limit" && answer.start && need.limit.id !== seen.limit.id) {
@@ -405,10 +484,10 @@ export async function claim(id: string, answer: NeedAnswer, device?: string): Pr
 		// Until the issue that puts this kind registers what its answer does (12.1), nothing could act on it: the answer is
 		// refused rather than lost, and the item stays.
 		if (handler === undefined) throw new Error(`pi² cannot act on an answer to ${NAMED[need.kind]} yet`);
-		const taken = JSON.parse(JSON.stringify(need)) as StoredNeed;
-		delete doc.items[id];
+		const taken = JSON.parse(JSON.stringify(need)) as AnyStoredNeed;
+		delete items[id];
 		const outcome = await handler(tx, taken as never, answer as never);
-		if (outcome?.keep === true) doc.items[id] = taken;
+		if (outcome?.keep === true) items[id] = taken;
 		return outcome;
 	}, engine.context());
 	await reload();
@@ -489,12 +568,8 @@ onAnswer("decision", async (tx, need, answer) => {
 /** The agent a conversation runs as (state.ts, `runsAs`): its `agentId`, but for a conversation carried over. */
 const agentOf = (meta: Meta | undefined, agents: Record<string, AgentProfile>): string | null => runsAs(meta, agents) ?? null;
 
-/** Every item waiting, of every project and of none, oldest first (3.9). */
-export function needItems(): NeedItem[] {
-	if (wired === undefined || running === undefined) return [];
-	const conversations = running.library().conversations;
-	const agents = running.agents();
-	const base = (id: string, conversation: number, projectId: string | null | undefined, blocking: boolean, createdAt: number): WireBase => {
+function needFrame(conversations: Record<string, Meta>, agents: Record<string, AgentProfile>) {
+	return (id: string, conversation: number, projectId: string | null | undefined, blocking: boolean, createdAt: number): WireBase => {
 		const meta = conversations[String(conversation)];
 		const root = meta?.parent ?? conversation;
 		const agentId = agentOf(meta, agents);
@@ -511,6 +586,14 @@ export function needItems(): NeedItem[] {
 			createdAt,
 		};
 	};
+}
+
+/** Every built-in item waiting, of every project and of none, oldest first (3.9). */
+export function needItems(): NeedItem[] {
+	if (wired === undefined || running === undefined) return [];
+	const conversations = running.library().conversations;
+	const agents = running.agents();
+	const base = needFrame(conversations, agents);
 	const waiting: NeedItem[] = wired.inbox.list().map((item) => {
 		// A question from a chat's version is the chat's: the app shows the chat under its own id, as the Inbox does.
 		const wire = base(item.id, chatIdOf(conversations, item.conversationId), undefined, true, item.createdAt);
@@ -542,6 +625,31 @@ export function needItems(): NeedItem[] {
 	return [...waiting, ...stored].sort(oldestFirst);
 }
 
+/** Registered cards' human projection, oldest first. Not routed to any client or push yet. */
+export function registeredNeedItems(): RegisteredNeedItem[] {
+	if (running === undefined) return [];
+	const base = needFrame(running.library().conversations, running.agents());
+	const items: RegisteredNeedItem[] = [];
+	for (const need of Object.values(structuredClone(current.registeredItems ?? {}))) {
+		const registered = registeredKinds.get(need.kind);
+		if (registered === undefined) continue;
+		const { id, projectId, conversationId, createdAt, kind, data } = need;
+		const frame = base(id, conversationId, projectId, false, createdAt);
+		// Only the engine supplies framing, including absent optional fields. The projector may attribute the agent.
+		const { agentId, agentName, askedIn: _askedIn, conversation: _conversation, ...payload } = {
+			...registered.item(data as never, structuredClone(frame)),
+		} as Partial<WireBase> & { conversation?: unknown };
+		items.push({
+			...payload,
+			...frame,
+			agentId: typeof agentId === "string" ? agentId : frame.agentId,
+			agentName: typeof agentName === "string" ? agentName : frame.agentName,
+			kind,
+		} as RegisteredNeedItem);
+	}
+	return items.sort(oldestFirst);
+}
+
 const needsEvent = () => ({ event: "needs" as const, items: needItems() });
 
 function announce(): void {
@@ -563,11 +671,11 @@ async function reload(): Promise<void> {
 }
 
 /** Withdraw in one commit every stored need `gone` picks; nothing is written when none is. */
-async function withdrawWhere(gone: (need: StoredNeed) => boolean, why: string): Promise<void> {
-	if (running === undefined || !Object.values(current.items).some(gone)) return;
+async function withdrawWhere(gone: (need: AnyStoredNeed) => boolean, why: string): Promise<void> {
+	if (running === undefined || !allStored(current).some(gone)) return;
 	const taken = await running.harness().commit(async (tx) => {
 		const doc = await needsIn(tx);
-		const ids = Object.values(doc.items)
+		const ids = allStored(doc)
 			.filter(gone)
 			.map((need) => need.id);
 		for (const id of ids) await withdrawNeed(tx, id);
@@ -590,7 +698,7 @@ const NEEDS_YOU_DESCRIPTION =
 	"- list: this conversation's items still waiting.";
 
 /** How a stored question or decision is listed to the agent. */
-function listed(need: StoredNeed): string {
+function listed(need: AnyStoredNeed): string {
 	if (need.kind === "decision") return `- ${need.id}: “${need.question}”, choices: ${need.choices.map((choice) => choice.label).join(", ")}${need.words ? ", or an answer in words" : ""}`;
 	if (need.kind === "question") return `- ${need.id}: “${need.question}”`;
 	return `- ${need.id}: ${NAMED[need.kind]}`;
@@ -651,14 +759,16 @@ function needsYouTool() {
 				if (id === "") return refuse("Give the id of the item to withdraw, such as n12.");
 				const taken = await commit(async (tx) => {
 					const need = (await needsIn(tx)).items[id];
-					if (need === undefined || need.conversationId !== conversationId) return undefined;
+					if (need === undefined || PERSON_ONLY_KINDS.has(need.kind) || need.conversationId !== conversationId) return undefined;
 					return withdrawNeed(tx, id);
 				}, context);
 				if (taken === undefined) return refuse(`${id} is not waiting from this conversation: it was answered or withdrawn, or was not put here. list shows what is.`);
 				return { output: text(`Withdrew ${id}. The person no longer sees it.`), details: { need: id } };
 			}
 			if (action === "list") {
-				const mine = storedNeeds().filter((need) => need.conversationId === conversationId);
+				const mine = Object.values(structuredClone(current.items))
+					.filter((need) => !PERSON_ONLY_KINDS.has(need.kind) && need.conversationId === conversationId)
+					.sort(oldestFirst);
 				if (mine.length === 0) return { output: text("Nothing from this conversation is waiting for the person.") };
 				return { output: text(`Waiting for the person, oldest first:\n${mine.map(listed).join("\n")}`) };
 			}
