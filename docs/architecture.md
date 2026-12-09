@@ -273,6 +273,7 @@ A development build measures this when asked: see [Measuring the app's speed](de
 | `src/reading.ts` | `read` of several files, or several ranges of one, in one call. See [Reading files](#reading-files) |
 | `src/verifiedfile.ts` | Opens the regular file a path check approved, verifies its device and inode, and returns its open descriptor |
 | `src/wakeadmission.ts` | Transaction-scoped lead standing and project-limit admission for wakes, including the scope of an already-confirmed limit. Used at wake placement in 10(b). |
+| `src/wakeuprequests.ts` | Unregistered person-only save, turn-off and delete handlers for wake-ups; settings, their cards and revoked finds change together. |
 | `src/wakeups.ts` | The `pi2.wakeups` store, kind definitions and revision-bound approval primitives. |
 | `src/wakeupruns.ts` | Unwired runner for registered wake-up kinds: private reservations, generation-checked launch, cancellation, restart recovery, and completion that records the run and queues a fired wake in the slot-release commit. |
 | `src/wakes.ts` | Waking an agent that is not answering when a sub-chat it did not wait for answers, or a background command it asked to be woken for ends, within the budget, the turn limit and an hourly cap. For a lead, splits held items from admitted ones at placement. See [wakes.md](wakes.md) |

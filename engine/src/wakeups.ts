@@ -52,11 +52,12 @@ export function shownOf({ title, words, kind, spec, every, tell }: Shown): strin
 	return createHash("sha256").update(canonical({ title, words, kind, spec, every, tell })).digest("hex");
 }
 
-async function siteIn(tx: Tx, { projectId, team }: WakeScope): Promise<WakeTarget | undefined> {
+/** Settings can be edited while a lead is paused; launch and Allow keep their own standing checks. */
+export async function wakeSiteIn(tx: Tx, { projectId, team }: WakeScope, settings = false): Promise<WakeTarget | undefined> {
 	const { preview, entry } = await storedProjectTeamsIn(tx, projectId);
 	const candidate = entry?.teams[team];
 	if (!preview || candidate?.projectId !== projectId || candidate.conversation === null) return undefined;
-	const standing = await wakeTargetIn(tx, candidate.conversation);
+	const standing = await wakeTargetIn(tx, candidate.conversation, settings);
 	return standing.kind === "lead" && standing.target.team === team && standing.target.projectId === projectId ? standing.target : undefined;
 }
 
@@ -68,24 +69,36 @@ function fieldsOf({ title, words, kind, spec, every, tell }: Shown): Shown {
 	return { title, words, kind, spec: copy(spec), every, tell };
 }
 
+type SettingsSave = { revision?: number; binding?: string; invalid: string };
+
 /** Save only the writable fields. The caller must withdraw returned superseded cards in this same commit. */
-export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["createdBy"] = { kind: "person" }): Promise<{ wakeup: WakeUp; withdrawn: string | null }> {
+export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["createdBy"] = { kind: "person" }, settings?: SettingsSave): Promise<{ wakeup: WakeUp; withdrawn: string | null }> {
 	const { id, projectId, team, on } = draft;
 	if (team === projectId) throw new Error("Wake-ups are for leads: this project's orchestrator has none in this version.");
-	const target = await siteIn(tx, { projectId, team });
+	const target = await wakeSiteIn(tx, { projectId, team }, settings !== undefined);
 	if (target === undefined) throw new Error(`Unknown team: ${team}`);
 	const fields = fieldsOf(draft);
 	const kind = wakeKind(fields.kind);
 	if (kind === undefined) throw new Error("pi² cannot make this kind of wake-up yet.");
 	if (fields.tell === "found") throw new Error("pi² cannot yet tell a lead what a check found.");
-	await kind.check(tx, fields.spec, target);
+	const validate = async <T>(read: () => Promise<T>): Promise<T> => {
+		try { return await read(); }
+		catch (error) { throw settings === undefined ? error : new Error(settings.invalid); }
+	};
+	await validate(() => kind.check(tx, settings === undefined ? fields.spec : copy(fields.spec), target));
 	const doc = await tx.doc(Wakeups);
 	const old = id === undefined ? undefined : doc.items[id];
-	if (id !== undefined && (old === undefined || old.team !== team || old.projectId !== projectId)) throw new Error(`Unknown wake-up: ${id}`);
+	const checkRevision = () => {
+		if (id !== undefined && (old === undefined || old.team !== team || old.projectId !== projectId ||
+			(settings !== undefined && doc.items[id]?.revision !== settings.revision))) throw new Error(`Unknown wake-up: ${id}`);
+	};
+	checkRevision();
 	const shown = shownOf(fields);
 	const sameShown = old !== undefined && shownOf(old) === shown;
 	if (sameShown && old.on === on) return { wakeup: copy(old), withdrawn: null };
-	const binding = !on && sameShown ? old.lastBinding : (await kind.binding(tx, fields.spec, target)).digest;
+	const binding = !on && sameShown ? old.lastBinding : (await validate(() => kind.binding(tx, settings === undefined ? fields.spec : copy(fields.spec), target))).digest;
+	checkRevision();
+	if (settings?.binding !== undefined && settings.binding !== binding) throw new Error(settings.invalid);
 	const at = Date.now();
 	if (old === undefined && !(Number.isSafeInteger(doc.next) && doc.next > 0)) throw new Error("Wake-up ids are exhausted.");
 	const revision = (old?.revision ?? 0) + 1;
@@ -104,8 +117,8 @@ export async function saveWakeupIn(tx: Tx, draft: WakeDraft, by: WakeUp["created
 /** From the actual card written/claimed in this transaction, not from request arguments or a cached card. */
 export type WakeCard = WakeScope & { id: string; wakeupId: string; lead: string; shown: string; binding: string; revision: number };
 
-async function matchingCardIn(tx: Tx, id: string, need: WakeCard, revision: number, allowing: boolean): Promise<WakeUp | undefined> {
-	const target = await siteIn(tx, need);
+async function matchingCardIn(tx: Tx, id: string, need: WakeCard, revision: number, allowing: boolean, settings = false): Promise<WakeUp | undefined> {
+	const target = await wakeSiteIn(tx, need, settings);
 	if (target?.lead !== need.lead) return undefined;
 	const wakeup = (await tx.doc(Wakeups)).items[id];
 	if (wakeup === undefined || !wakeup.on || wakeup.allowed !== null || wakeup.projectId !== need.projectId || wakeup.team !== need.team ||
@@ -116,8 +129,8 @@ async function matchingCardIn(tx: Tx, id: string, need: WakeCard, revision: numb
 	return wakeup;
 }
 
-export async function askWakeupIn(tx: Tx, id: string, need: WakeCard, revision: number): Promise<boolean> {
-	const wakeup = await matchingCardIn(tx, id, need, revision, false);
+export async function askWakeupIn(tx: Tx, id: string, need: WakeCard, revision: number, settings = false): Promise<boolean> {
+	const wakeup = await matchingCardIn(tx, id, need, revision, false, settings);
 	if (wakeup === undefined) return false;
 	wakeup.asking = need.id;
 	return true;
@@ -135,9 +148,10 @@ export async function allowWakeup(tx: Tx, id: string, need: WakeCard, revision: 
 }
 
 /** Delete just the inspected revision. Its card id goes back to the caller for withdrawal in this commit. */
-export async function deleteWakeupIn(tx: Tx, scope: WakeScope, id: string, revision: number): Promise<{ asking: string | null } | undefined> {
-	if (await siteIn(tx, scope) === undefined) return undefined;
+export async function deleteWakeupIn(tx: Tx, scope: WakeScope, id: string, revision: number, beforeDelete?: () => Promise<void>): Promise<{ asking: string | null } | undefined> {
+	if (await wakeSiteIn(tx, scope, beforeDelete !== undefined) === undefined) return undefined;
 	const { items } = await tx.doc(Wakeups);
+	if (beforeDelete !== undefined) await beforeDelete();
 	const wakeup = items[id];
 	if (wakeup === undefined || wakeup.revision !== revision || wakeup.projectId !== scope.projectId || wakeup.team !== scope.team) return undefined;
 	const { asking } = wakeup;
