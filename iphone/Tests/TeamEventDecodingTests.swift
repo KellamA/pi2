@@ -50,7 +50,7 @@ struct TeamEventDecodingTests {
 
     @Test func projectedStateKeepsFencesWithoutInventingLineage() throws {
         let base = #"{"busy":false,"tools":[],"queued":[],"agent":{"access":"none"},"usage":{"cost":0,"tokens":0},"context":{"used":0},"compacting":false"#
-        let state = try decode(ConversationState.self, base + #", "lookOver":{"watcher":"t-watch"},"readOnly":["previewOff","lookOver","removedLead","futureFence"]}"#)
+        let state = try decode(ConversationState.self, base + #", "team":"","lookOver":{"watcher":"t-watch"},"readOnly":["previewOff","lookOver","removedLead","futureFence"]}"#)
         #expect(state.lead == nil && state.team == nil && state.lookOver?.watcher == "t-watch")
         #expect(state.readOnly == [.previewOff, .lookOver, .removedLead, .unknown("futureFence")])
         let malformed = try decode(ConversationState.self, base + #", "lookOver":{"watcher":null},"readOnly":["lookOver",{}]}"#)
@@ -93,16 +93,35 @@ struct TeamEventDecodingTests {
         let work = WorkLists(local)
         #expect(work.lists?["a"]?.items.map(\.title) == ["First list"])
         #expect(work.lists?["b"]?.items.map(\.title) == ["Second list"])
-        let issue = a.dropLast() + #", "author":"outside"}"#
+        let issue = a.dropLast() + #", "authorTag":"outside"}"#
+        func pull(_ number: Int, author: String, tag: String? = nil, draft: String = "false") -> String {
+            let mark = tag.map { #", "authorTag":"\#($0)""# } ?? ""
+            return """
+                {"number":\(number),"title":"Pull","url":"https://example.com/pull/\(number)","head":"patch","base":"main",
+                 "author":"\(author)","state":"open","draft":\(draft),"checks":"none","failingChecks":[],"mergeable":"unknown",
+                 "findings":[],"openedBy":null,"work":null\(mark)}
+                """
+        }
+        let legacy = pull(1, author: "outside")
+        let pulls = [pull(1, author: "contributor", tag: "outside"), pull(2, author: "member"), pull(3, author: "another", tag: "futureTag")]
+        let malformed = pull(1, author: "contributor", tag: "outside", draft: #""false""#)
         let github = try decode(JSONValue.self, """
-            {"lists":{"repo":{"projectId":"p","state":"unreachable","error":"GitHub could not be reached.","reading":false,"issues":[\(issue)],"pulls":[],"unknown":[]},
+            {"projects":{"legacy":{"state":"ok","reading":false,"issues":[],"pulls":[\(legacy)],"unknown":[]}},
+             "lists":{"repo":{"projectId":"p","state":"unreachable","error":"GitHub could not be reached.","reading":false,"issues":[\(issue)],"pulls":[\(pulls.joined(separator: ","))],"unknown":[]},
                       "wrongReading":{"projectId":"p","state":"ok","reading":0,"issues":[],"pulls":[],"unknown":[]},
-                      "missingPulls":{"projectId":"p","state":"ok","reading":false,"issues":[],"unknown":[]}}}
+                      "missingPulls":{"projectId":"p","state":"ok","reading":false,"issues":[],"unknown":[]},
+                      "badPull":{"projectId":"p","state":"ok","reading":false,"issues":[],"pulls":[\(malformed)],"unknown":[]}}}
             """)
-        let lists = GitHubWorkLists(github).lists
-        #expect(lists?.count == 1 && lists?["repo"]?.projectId == "p")
-        #expect(lists?["repo"]?.work.error == "GitHub could not be reached.")
-        #expect(lists?["repo"]?.work.issues.first?.authorTag == "outside")
+        let reading = GitHubWorkLists(github)
+        let oldPull = try #require(reading.projects["legacy"]?.pulls.first)
+        #expect(oldPull.author == "outside" && oldPull.authorTag == nil)
+        #expect(reading.lists?.count == 1 && reading.lists?["badPull"] == nil)
+        let repo = try #require(reading.lists?["repo"])
+        #expect(repo.projectId == "p")
+        #expect(repo.work.error == "GitHub could not be reached.")
+        #expect(repo.work.issues.first?.authorTag == "outside")
+        #expect(repo.work.pulls.map(\.author) == ["contributor", "member", "another"])
+        #expect(repo.work.pulls.map(\.authorTag) == ["outside", nil, "futureTag"])
     }
 }
 

@@ -98,8 +98,53 @@ public struct TeamHandoffLink: Equatable, Sendable {
 }
 
 public struct TeamWakeLink: Codable, Equatable, Sendable {
-    public enum Kind: String, Codable, Sendable { case message, report, ask, cancel }
-    public enum Outcome: String, Codable, Sendable { case done, failed, blocked, progress }
+    public enum Kind: RawRepresentable, Codable, Equatable, Sendable {
+        case message, report, ask, cancel, unknown(String)
+
+        public init(rawValue: String) {
+            self = switch rawValue {
+            case "message": .message
+            case "report": .report
+            case "ask": .ask
+            case "cancel": .cancel
+            default: .unknown(rawValue)
+            }
+        }
+
+        public var rawValue: String {
+            switch self {
+            case .message: "message"
+            case .report: "report"
+            case .ask: "ask"
+            case .cancel: "cancel"
+            case .unknown(let kind): kind
+            }
+        }
+    }
+
+    public enum Outcome: RawRepresentable, Codable, Equatable, Sendable {
+        case done, failed, blocked, progress, unknown(String)
+
+        public init(rawValue: String) {
+            self = switch rawValue {
+            case "done": .done
+            case "failed": .failed
+            case "blocked": .blocked
+            case "progress": .progress
+            default: .unknown(rawValue)
+            }
+        }
+
+        public var rawValue: String {
+            switch self {
+            case .done: "done"
+            case .failed: "failed"
+            case .blocked: "blocked"
+            case .progress: "progress"
+            case .unknown(let outcome): outcome
+            }
+        }
+    }
 
     public let message: String
     public let kind: Kind
@@ -116,14 +161,18 @@ public struct TeamWakeLink: Codable, Equatable, Sendable {
         message = try fields.decode(String.self, forKey: .message)
         guard !message.isEmpty else { throw fields.teamInvalid(.message) }
         kind = try fields.decode(Kind.self, forKey: .kind)
+        guard !kind.rawValue.isEmpty else { throw fields.teamInvalid(.kind) }
         from = try fields.decode(String.self, forKey: .from)
         guard !from.isEmpty else { throw fields.teamInvalid(.from) }
         // Absent is not an unlinked message: the producer must send explicit null.
         handoff = try fields.decode(String?.self, forKey: .handoff)
         guard handoff?.isEmpty != true else { throw fields.teamInvalid(.handoff) }
-        outcome = kind == .report ? try fields.teamOptional(Outcome.self, .outcome) : nil
-        text = handoff == nil && (kind == .message || kind == .report) ? try fields.teamOptional(String.self, .text) : nil
-        if let text, !(1...20_000).contains(text.utf16.count) { throw fields.teamInvalid(.text) }
+        let reported = try fields.teamOptional(Outcome.self, .outcome)
+        guard reported?.rawValue.isEmpty != true else { throw fields.teamInvalid(.outcome) }
+        outcome = kind == .report ? reported : nil
+        let delivered = try fields.teamOptional(String.self, .text)
+        if let delivered, !(1...20_000).contains(delivered.utf16.count) { throw fields.teamInvalid(.text) }
+        text = handoff == nil && (kind == .message || kind == .report) ? delivered : nil
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -138,7 +187,18 @@ public struct TeamWakeLink: Codable, Equatable, Sendable {
 }
 
 public struct TeamLoopLink: Codable, Equatable, Sendable {
-    public enum Kind: String, Codable, Sendable { case exchange }
+    public enum Kind: RawRepresentable, Codable, Equatable, Sendable {
+        case exchange, unknown(String)
+
+        public init(rawValue: String) { self = rawValue == "exchange" ? .exchange : .unknown(rawValue) }
+
+        public var rawValue: String {
+            switch self {
+            case .exchange: "exchange"
+            case .unknown(let kind): kind
+            }
+        }
+    }
     public let kind: Kind
     public let notice: String
 
@@ -147,6 +207,8 @@ public struct TeamLoopLink: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         kind = try fields.decode(Kind.self, forKey: .kind)
+        // Check streaks are line-only; other future kinds may be read but are not exchange links.
+        guard !kind.rawValue.isEmpty, kind.rawValue != "check" else { throw fields.teamInvalid(.kind) }
         notice = try fields.decode(String.self, forKey: .notice)
         guard !notice.isEmpty else { throw fields.teamInvalid(.notice) }
     }

@@ -37,7 +37,14 @@ public struct WorkPiece: Identifiable, Equatable, Sendable {
     /// Raw list provenance. Only `outside` is a known tag; absent is not an inside claim.
     public let authorTag: String?
 
-    public init?(_ value: JSONValue?) {
+    public init?(_ value: JSONValue?) { self.init(value, validatedList: false) }
+
+    static func listItem(_ value: JSONValue) -> WorkPiece? {
+        guard WorkWire.item(value) else { return nil }
+        return WorkPiece(value, validatedList: true)
+    }
+
+    private init?(_ value: JSONValue?, validatedList: Bool) {
         guard let value, let id = value["id"]?.intValue, let title = value["title"]?.stringValue else { return nil }
         var written = 0.0
         if case .number(let milliseconds)? = value["updatedAt"] { written = milliseconds }
@@ -57,16 +64,15 @@ public struct WorkPiece: Identifiable, Equatable, Sendable {
             guard let text = note["text"]?.stringValue else { return nil }
             var at = 0.0
             if case .number(let milliseconds)? = note["at"] { at = milliseconds }
-            return WorkPiece.Note(
-                at: Date(timeIntervalSince1970: at / 1000),
-                agentId: note["by"]?["agentId"]?.stringValue, text: text
-            )
+            let by = note["by"]
+            let agentId = !validatedList || by?["kind"] == .string("agent") ? by?["agentId"]?.stringValue : nil
+            return WorkPiece.Note(at: Date(timeIntervalSince1970: at / 1000), agentId: agentId, text: text)
         }
         result = value["result"]?.stringValue
         updatedAt = Date(timeIntervalSince1970: written / 1000)
         url = value["url"]?.stringValue
         partial = value["partial"] == .bool(true)
-        authorTag = value["author"]?.stringValue
+        authorTag = WorkWire.authorTag(value)
     }
 
     /// The piece as it will be once the change on its way is made: shown at once, until the engine says how it went
@@ -128,7 +134,7 @@ public struct WorkLists: Sendable {
     public init(_ event: JSONValue?) {
         projects = WorkWire.object(event?["projects"])?.mapValues(ProjectWork.init) ?? [:]
         lists = WorkWire.object(event?["lists"])?.compactMapValues { value in
-            value.arrayValue.map { rows in ProjectWork(pieces: rows.filter(WorkWire.item).compactMap(WorkPiece.init)) }
+            value.arrayValue.map { rows in ProjectWork(pieces: rows.compactMap(WorkPiece.listItem)) }
         }
     }
 }
@@ -171,7 +177,12 @@ enum WorkWire {
         row["partial"] == nil || row["partial"] == .bool(true)
     }
 
-    static func item(_ row: JSONValue) -> Bool {
+    static func authorTag(_ row: JSONValue) -> String? {
+        guard let tag = row["authorTag"]?.stringValue, !tag.isEmpty else { return nil }
+        return tag
+    }
+
+    fileprivate static func item(_ row: JSONValue) -> Bool {
         id(row["id"]) && strings(row, ["title", "text"]) && tag(row["state"], ProjectWork.groups.map(\.state)) &&
         (row["tier"] == .null || [1, 2, 3, 4].contains { row["tier"] == .number(Double($0)) }) &&
         (row["takenBy"] == .null || holder(row["takenBy"])) &&

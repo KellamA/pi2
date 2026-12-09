@@ -8,7 +8,7 @@ func checkTeamEventExtensions() {
         let fixture = URL(fileURLWithPath: "Sources/pi2-client-check/Fixture/teams-event-extensions.jsonl")
         let lines = try String(contentsOf: fixture, encoding: .utf8).split(separator: "\n").map(String.init)
         let session = EngineSession<NoDraft>()
-        let transport = Recording()
+        let transport = TeamEventRecording()
         session.connect(transport)
         var failures: [String] = []
         func check(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -33,6 +33,11 @@ func checkTeamEventExtensions() {
               malformed?.lookOver == nil && malformed?.readOnly == nil, "malformed standing does not erase library rows or become a complete array")
         transport.play(lines[3])
         check(session.activity.map(\.teamId) == ["t-start", nil, nil], "pinned activity, old run and wrong type")
+        transport.play(#"{"event":"library","conversations":[{"id":7,"title":"No pin","updatedAt":0,"busy":false,"team":""}],"archived":[{"id":8,"title":"Archived without a pin","archivedAt":0,"subChats":0,"team":""}]}"#)
+        check(session.conversations.first?.id == 7 && session.conversations.first?.team == nil &&
+              session.archived.first?.id == 8 && session.archived.first?.team == nil, "empty library and archive pins stay unknown")
+        transport.play(#"{"event":"activity","runs":[{"conversationId":7,"rootConversationId":7,"title":"Unpinned","status":"running","since":0,"teamId":""}]}"#)
+        check(session.activity.first?.conversationId == 7 && session.activity.first?.teamId == nil, "empty activity pin stays unknown")
 
         transport.play(lines[4])
         check(session.mcpServers.map(\.id) == ["s1", "s2"] && session.mcpOwnData == ["s1": true, "s2": false], "Mac own-data snapshot")
@@ -45,6 +50,16 @@ func checkTeamEventExtensions() {
             transport.play(line)
             check(session.mcpOwnData == nil && session.mcpServers.map(\.id) == ["s1"], "unreadable or incomplete MCP map")
         }
+        transport.play(lines[4])
+        let servers = session.mcpServers
+        transport.play(#"{"event":"mcp","servers":[{"id":"s1"}],"ownData":{"s1":false}}"#)
+        check(session.mcpOwnData == nil && session.mcpServers == servers &&
+              session.lastError == "The engine sent something the app could not read (mcp).", "unreadable catalogue clears own data, not the legacy servers or error")
+        session.lastError = nil
+        transport.play(lines[4])
+        transport.close()
+        check(session.transport == nil && session.mcpOwnData == nil, "connection loss clears own data")
+        session.connect(transport)
         transport.play(lines[4])
         session.connect(Recording())
         check(session.mcpOwnData == nil, "replacement clears own data")
@@ -77,10 +92,16 @@ func checkTeamEventExtensions() {
         let live = session.open[2]?.items ?? []
         conversations.play(lines[14])
         let paged = session.open[2]?.items ?? []
-        check(live.count == 3 && paged.map(\.id) == Array(1...9) + [11, 12, 13], "live and paged visible entries")
+        check(live.count == 3 && paged.map(\.id) == Array(1...13), "live and paged visible entries")
         check(live.first?.handoffLink?.handoff == "h1" && live.first?.handoffLink?.message == "m1", "successful result link")
         let wake = live.first { $0.id == 12 }
-        check(wake?.outsideText == true && wake?.wakeLinks.map(\.message) == ["m1", "m2"], "outside bit and only valid wake slots in batch order")
+        check(wake?.outsideText == true && wake?.wakeLinks.map(\.message) == ["m1", "m3", "m2"], "outside bit and only valid wake links in batch order")
+        let entries = wake?.teamWakeEntries ?? []
+        let future = entries.first { $0.message == "z" }
+        check(entries.map(\.message) == ["m1", "z", "m3", "m2"] && future?.kind == .unknown("future") && future?.from == "t-api" && future?.text == nil,
+              "future kind is kept in place without a link or attributed text")
+        let futureReport = wake?.wakeLinks.first { $0.message == "m3" }
+        check(futureReport?.handoff == "h3" && futureReport?.outcome == .unknown("futureOutcome"), "future report outcome, not a known outcome")
         check(wake?.wakeLinks.first?.kind == .report && wake?.wakeLinks.first?.from == "t-api" &&
               wake?.wakeLinks.first?.handoff == "h1" && wake?.wakeLinks.first?.outcome == .done && wake?.wakeLinks.first?.text == nil,
               "linked report keeps outcome, not text")
@@ -99,7 +120,11 @@ func checkTeamEventExtensions() {
             check(entry == older, "live/paged entry reading matches")
         }
         let safe = paged.filter { (4...9).contains($0.id) }
-        check(safe.allSatisfy { $0.handoffLink == nil && $0.wakeLinks.isEmpty && $0.loopLink == nil && $0.outsideText == nil }, "no link on withheld, failed, foreign or malformed details")
+        check(safe.allSatisfy { $0.handoffLink == nil && $0.teamWakeEntries.isEmpty && $0.teamLoopEntry == nil && $0.outsideText == nil },
+              "withheld, failed or malformed entries and check notices stay line-only")
+        let futureLoop = paged.first { $0.id == 10 }
+        check(futureLoop?.teamLoopEntry?.kind == .unknown("futureNotice") && futureLoop?.teamLoopEntry?.notice == "l2" && futureLoop?.loopLink == nil,
+              "future loop is kept without becoming an exchange link")
         check(safe.first { $0.id == 7 }?.details?["exit"] == .number(0) && safe.first { $0.id == 8 }?.details?["wake"]?["text"] == .string("Kept"),
               "general tool metadata and old wake details unchanged")
 
@@ -108,24 +133,39 @@ func checkTeamEventExtensions() {
         check(work.projects["p"]?.items.first?.title == "Legacy project" && WorkLists(nil).lists == nil, "legacy work")
         check(work.lists?["pi2:t-a"]?.items.map(\.title) == ["First list"] && work.lists?["pi2:t-b"]?.items.map(\.title) == ["Second list"],
               "local numbers are scoped and invalid rows are dropped")
-        check(work.lists?["empty"]?.items == [] && work.lists?["bad"] == nil && work.lists?["pi2:t-b"]?.items.first?.notes.first?.agentId == "a",
-              "empty vs malformed list, and work notes")
+        check(work.lists?["empty"]?.items == [] && work.lists?["bad"] == nil, "empty vs malformed list")
+        let listNotes = work.lists?["pi2:t-b"]?.items.first?.notes
+        let legacyNotes = ProjectWork(session.extras["work"]?["lists"]?["pi2:t-b"]).items.first?.notes
+        check(listNotes?.map(\.agentId) == ["a", nil] && listNotes?.map(\.text) == ["Done", "Thanks"] &&
+              legacyNotes?.map(\.agentId) == ["a", "not-an-agent"], "validated work notes honour the author kind; legacy reading is unchanged")
         conversations.play(lines[16])
-        let github = GitHubWorkLists(session.extras["github"], taggedProjects: ["p"])
-        check(github.projects["p"]?.issues.map(\.authorTag) == ["outside", nil] && github.projects["p"]?.pulls.map(\.authorTag) == ["outside", nil],
-              "tag, absence and wrong type in a tagged project")
+        let github = GitHubWorkLists(session.extras["github"])
+        check(github.projects["p"]?.issues.map(\.authorTag) == ["outside", nil] && github.projects["p"]?.pulls.map(\.authorTag) == ["outside", nil] &&
+              github.projects["p"]?.pulls.first?.author == "octocat", "tag, absence and wrong type with an independent login")
         check(github.projects["flat"]?.pulls.first?.author == "outside" && github.projects["flat"]?.pulls.first?.authorTag == nil,
               "same bytes in an old project are a login, not provenance")
         let one = github.lists?["gh:example/one"]
         let two = github.lists?["gh:example/two"]?.work
         check(one?.projectId == "p" && one?.work.troubled == true && one?.work.reading == true &&
               one?.work.error == "GitHub’s rate limit was reached." && one?.work.unknown.first?.intent == "merge:9", "keep GitHub listing state and trouble unchanged")
-        check(one?.work.issues.first?.authorTag == "futureTag" && one?.work.pulls.first?.authorTag == "futureTag" && one?.work.pulls.first?.author == "" &&
-              two?.pulls.first?.authorTag == "outside" && two?.pulls.first?.partial == true, "raw provenance without author names or number remapping")
+        check(one?.work.issues.first?.authorTag == "futureTag" && one?.work.pulls.first?.authorTag == "futureTag" && one?.work.pulls.first?.author == "example-login" &&
+              two?.pulls.first?.authorTag == "outside" && two?.pulls.first?.author == "another-login" && two?.pulls.first?.partial == true,
+              "raw provenance separate from the login and scoped by list")
         check(Set(github.lists?.keys.map { $0 } ?? []) == ["gh:example/one", "gh:example/two", "gh:example/optional"] &&
               github.lists?["gh:example/optional"]?.work.firstRead == true && two?.readAt == nil && GitHubWorkLists(nil).lists == nil,
               "only complete listing shapes survive, with optional error and date")
         check(session.lastError == nil, "optional extensions do not break events")
         if !failures.isEmpty { fail("team event extensions: \(failures.joined(separator: "; "))") }
     } catch { fail("team event fixtures: \(error)") }
+}
+
+@MainActor
+private final class TeamEventRecording: EngineTransport {
+    private var handler: (@MainActor (EngineTransportEvent) -> Void)?
+
+    func start(_ handler: @escaping @MainActor (EngineTransportEvent) -> Void) { self.handler = handler }
+    func send(_ data: Data) {}
+    func cancel() { handler = nil }
+    func play(_ line: String) { handler?(.received(Data((line + "\n").utf8))) }
+    func close() { handler?(.closed("Fixture connection lost")) }
 }

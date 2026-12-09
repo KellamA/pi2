@@ -60,6 +60,14 @@ public enum JSONValue: Codable, Equatable, Sendable {
     }
 }
 
+extension KeyedDecodingContainer {
+    /// The string slots using this adapter in the event models are pinned team IDs.
+    func decode(_ type: TeamEventField<String>.Type, forKey key: Key) throws -> TeamEventField<String> {
+        let value = try? decode(String.self, forKey: key)
+        return TeamEventField(wrappedValue: value.flatMap { $0.isEmpty ? nil : $0 })
+    }
+}
+
 public struct ModelRef: Codable, Hashable, Sendable {
     public let provider: String
     public let modelId: String
@@ -250,8 +258,19 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
         guard kind == "tool", name == "team", isError == false else { return nil }
         return TeamHandoffLink(details)
     }
-    public var wakeLinks: [TeamWakeLink] { kind == "marker" ? teamEntryData?.items?.map(\.team) ?? [] : [] }
-    public var loopLink: TeamLoopLink? { kind == "marker" ? teamEntryData?.loop : nil }
+    /// Readable entries in delivery order, including future kinds that have no link.
+    public var teamWakeEntries: [TeamWakeLink] { kind == "marker" ? teamEntryData?.items?.map(\.team) ?? [] : [] }
+    public var wakeLinks: [TeamWakeLink] {
+        teamWakeEntries.filter { entry in
+            if case .unknown = entry.kind { return false }
+            return true
+        }
+    }
+    public var teamLoopEntry: TeamLoopLink? { kind == "marker" ? teamEntryData?.loop : nil }
+    public var loopLink: TeamLoopLink? {
+        guard let entry = teamLoopEntry, entry.kind == .exchange else { return nil }
+        return entry
+    }
 }
 
 public struct PartialAnswer: Codable, Equatable, Sendable {
